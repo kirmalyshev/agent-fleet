@@ -141,7 +141,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -1008,6 +1008,29 @@ pub fn behind_findings(s: &State, looked: &BTreeMap<String, Option<Behind>>) -> 
                 format!(
                     "runs {kind} {}, {} is installed: `agent-fleet restart {id}`",
                     b.running, b.installed
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// #2012: the repositories whose checks got slower.
+pub fn ci_findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
+    s.ci.iter()
+        .filter_map(|(repo, h)| {
+            let c = h.slower(now)?;
+            let job = c.job.map_or(String::new(), |(j, more)| {
+                format!("; {j} grew most (+{more} s)")
+            });
+            Some(finding(
+                "slow-ci",
+                repo.clone(),
+                format!(
+                    "checks take {} s, {} s before{job}; from head {}, seen {}",
+                    c.now,
+                    c.before,
+                    c.slow.head.get(..8).unwrap_or(&c.slow.head),
+                    c.slow.since.format("%d %b %H:%M UTC"),
                 ),
             ))
         })
@@ -2722,6 +2745,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             ),
         ));
     }
+    out.extend(ci_findings(s, now));
     out
 }
 

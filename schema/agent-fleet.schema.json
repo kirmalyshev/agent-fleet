@@ -1040,6 +1040,29 @@
           ],
           "type": "object"
         },
+        "CiTimes": {
+          "additionalProperties": false,
+          "description": "How long one head's checks took, in seconds: from the first check's start to the end of the\nlast required one, and each job's own run.",
+          "properties": {
+            "jobs": {
+              "additionalProperties": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "secs"
+          ],
+          "type": "object"
+        },
         "DeclaredLead": {
           "additionalProperties": false,
           "description": "One standing lead: the repository it leads, its agent id on the declaring host, the profile\nit starts with and the brief file it is given there.",
@@ -2273,6 +2296,18 @@
                   "type": "null"
                 }
               ]
+            },
+            "ci": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CiTimes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "writers; no writer sets it yet (wire rule, step 1).",
+              "title": "2012: how long `head`'s checks took, once all are green. Absent otherwise and from older"
             },
             "head": {
               "description": "The head commit.",
@@ -6545,6 +6580,92 @@
             }
           ]
         },
+        "CiHistory": {
+          "description": "One repository's: `base` then `recent`, oldest first, one entry per head.",
+          "properties": {
+            "base": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CiRun"
+              },
+              "type": "array"
+            },
+            "recent": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/CiRun"
+              },
+              "type": "array"
+            },
+            "slow": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CiSlow"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "CiRun": {
+          "description": "One head's checks.",
+          "properties": {
+            "head": {
+              "type": "string"
+            },
+            "times": {
+              "$ref": "#/$defs/CiTimes"
+            }
+          },
+          "required": [
+            "head",
+            "times"
+          ],
+          "type": "object"
+        },
+        "CiSlow": {
+          "description": "When the checks were first seen to be slow, and the first slow head among the ten.",
+          "properties": {
+            "head": {
+              "type": "string"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "since",
+            "head"
+          ],
+          "type": "object"
+        },
+        "CiTimes": {
+          "additionalProperties": false,
+          "description": "How long one head's checks took, in seconds: from the first check's start to the end of the\nlast required one, and each job's own run.",
+          "properties": {
+            "jobs": {
+              "additionalProperties": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "type": "object"
+            },
+            "secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "secs"
+          ],
+          "type": "object"
+        },
         "Compactions": {
           "description": "An agent's automatic context compactions (#457).",
           "properties": {
@@ -9595,6 +9716,18 @@
                   "type": "null"
                 }
               ]
+            },
+            "ci": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CiTimes"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "writers; no writer sets it yet (wire rule, step 1).",
+              "title": "2012: how long `head`'s checks took, once all are green. Absent otherwise and from older"
             },
             "head": {
               "description": "The head commit.",
@@ -13206,6 +13339,14 @@
           },
           "type": "array",
           "uniqueItems": true
+        },
+        "ci": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CiHistory"
+          },
+          "description": "slow (`ci`).",
+          "title": "2012: how long each repository's checks took, keyed `owner/repo`, and whether they are",
+          "type": "object"
         },
         "compactions": {
           "additionalProperties": {

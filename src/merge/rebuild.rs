@@ -11,7 +11,7 @@ use super::{Ask, GATE_LOCK, GATE_MAX, GateTree, git, grouped, reap_scratch, shor
 /// The base branch's script: `--list` prints the built paths, without arguments it builds them.
 const SCRIPT: &str = ".agent-fleet/rebuild.sh";
 
-const AS_FLEET: [&str; 4] = [
+pub(super) const AS_FLEET: [&str; 4] = [
     "-c",
     "user.name=agent-fleet",
     "-c",
@@ -81,7 +81,7 @@ pub(super) async fn merge_tree(
 }
 
 /// `git merge-tree --write-tree`: its tree and the paths that conflict.
-async fn git_merge_tree(
+pub(super) async fn git_merge_tree(
     co: &Path,
     ours: &str,
     theirs: &str,
@@ -479,6 +479,23 @@ esac
             assert!(!f.calls().contains("pr merge"));
             assert_eq!(sh(&co, &["worktree", "list"]).lines().count(), 1);
         }
+    }
+
+    /// #1989: a script that stops on a missing tool says why: its line reaches whoever merges,
+    /// and the PR stays as it was.
+    #[tokio::test]
+    async fn the_line_a_stopped_build_prints_is_shown_and_nothing_is_pushed() {
+        let build = "echo 'rebuild.sh needs Bun 1.2.3, found none' >&2; exit 1";
+        let (f, co, x) = conflicting(build, THEIRS);
+        let (r, said) = merge(&f, &x, &x).await;
+        assert!(r.is_err());
+        assert!(
+            said.iter()
+                .any(|l| l.contains("rebuild.sh needs Bun 1.2.3, found none")),
+            "{said:?}"
+        );
+        assert_eq!(feat(&co), x);
+        assert!(!f.calls().contains("pr merge"));
     }
 
     #[tokio::test]

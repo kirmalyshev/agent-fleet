@@ -8,7 +8,9 @@ runs:
   steps:
   - id: playwright
     shell: bash
-    run: echo "version=$(jq -er '.packages["node_modules/playwright-core"].version' web/package-lock.json)" >>"$GITHUB_OUTPUT"
+    run: |
+      version=$(grep -oP '"playwright-core": \["playwright-core@\K[0-9][^"]*' web/bun.lock)
+      echo "version=$version" >>"$GITHUB_OUTPUT"
   - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
       path: ~/.cache/ms-playwright

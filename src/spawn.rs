@@ -367,12 +367,12 @@ async fn repo_ready(wt: &Path) -> bool {
 }
 
 async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
-    let script = checkout.join(ready);
+    let (script, args) = crate::fleet_config::command_in(checkout, ready);
     if !script.is_file() {
         bail!("ready script {ready:?} is not in {}", checkout.display());
     }
     let mut cmd = tokio::process::Command::new(&script);
-    cmd.arg(worktree).current_dir(worktree);
+    cmd.args(args).arg(worktree).current_dir(worktree);
     let out = crate::kill::limited(cmd, Duration::from_secs(15 * 60))
         .await
         .with_context(|| "ready script did not finish".to_string())?;
@@ -11570,10 +11570,17 @@ profile = "devin"
         let d = co.join(".agent-fleet");
         std::fs::write(
             d.join("fleet.toml"),
-            HOST_CFG.replacen("brief = \"b.md\"", "brief = \"b.md\"\nready = \"r.sh\"", 1),
+            HOST_CFG.replacen(
+                "brief = \"b.md\"",
+                "brief = \"b.md\"\nready = \"./r.sh ready\"",
+                1,
+            ),
         )
         .unwrap();
-        crate::write_script(&co.join("r.sh"), "#!/bin/sh\ntouch \"$1/ready-ran\"\n");
+        crate::write_script(
+            &co.join("r.sh"),
+            "#!/bin/sh\n[ \"$1\" = ready ] && touch \"$2/ready-ran\"\n",
+        );
         let wt = co.join("wt");
         std::fs::create_dir(&wt).unwrap();
         // A worktree copy that would fail proves the checkout's copy is the one that runs.

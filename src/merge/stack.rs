@@ -1,0 +1,1215 @@
+//! `agent-fleet merge --batch <owner/repo>` (#2006): approved PRs stacked as their squash merges
+//! would land, the stack checked by the repository's gate, and each PR merged by the plain
+//! merge's own rules once the check covers it. `batch::Batch` is the table; this file does what
+//! `Batch::next` says and writes each step it took as `merge.batch`.
+//!
+//! Nothing merges that the check did not cover: the base must have the tree of the stack under
+//! the PR, and the merge about to be issued the tree of the stack with it (`Covered`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+
+use super::{
+    Ask, BATCH_LOCK, Config, HubNow, UpdateFirst, admit, checks, git, merged_line, pr_view,
+    rebuild, run_detaching, run_gate, terminal_done,
+};
+use crate::agent_id::agent_place;
+use crate::batch::{Batch, MemberState, Next};
+use crate::event::{BatchMember, BatchStep, Envelope, Known, MsgSent, TellKind};
+use crate::pr_lifecycle::{PrLifecycle, VerdictState};
+use crate::state::State;
+
+/// The most a `report` or a `why` holds: an event has a size limit (`event::MAX_EVENT_BYTES`),
+/// and escaping can make a byte six.
+const TEXT_MAX: usize = 4096;
+
+/// How long a running batch waits for a hub that does not answer: each of its merges moves
+/// main, and the hub then updates and restarts.
+pub(crate) const HUB_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// `read`, again every `pause` while nothing answers or the answer breaks off, for at most
+/// `bound`. Every other error is the answer: a status, or a body that does not parse.
+pub(crate) async fn when_up<T, F, Fut>(
+    bound: std::time::Duration,
+    pause: std::time::Duration,
+    say: &(dyn Fn(String) + Sync),
+    read: F,
+) -> Result<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let start = std::time::Instant::now();
+    let mut told = false;
+    loop {
+        match read().await {
+            Err(e)
+                if start.elapsed() < bound
+                    && e.downcast_ref::<reqwest::Error>().is_some_and(broke_off) =>
+            {
+                if !told {
+                    say(format!("batch: waiting for the hub ({e:#})"));
+                    told = true;
+                }
+                tokio::time::sleep(pause).await;
+            }
+            answer => return answer,
+        }
+    }
+}
+
+/// No hub, or one that stopped in the middle: the connection refused or closed, or the body
+/// cut off.
+fn broke_off(e: &reqwest::Error) -> bool {
+    e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
+}
+
+/// A change under one of these is judged by the base's copy, so the PRs stacked on it would be
+/// checked by the old one: such a PR goes alone.
+const ALONE: [&str; 4] = [
+    ".github/",
+    "scripts/merge-gate",
+    "scripts/lint-agents.sh",
+    ".agent-fleet/rebuild.sh",
+];
+
+/// The trees of the stack on each side of one PR.
+pub(crate) struct Covered {
+    pub before: String,
+    pub after: String,
+}
+
+impl Covered {
+    /// Whether `head` conflicts with `base` as it is now.
+    pub(super) async fn conflicts(&self, a: &Ask<'_>, base: &str, head: &str) -> Result<bool> {
+        let co = (a.checkout)()?;
+        let tip = fetch(&co, base, &[a.pr]).await?;
+        let (_, conflicts) = rebuild::git_merge_tree(&co, head, &tip)
+            .await
+            .map_err(|e| anyhow!("git merge-tree: {e}"))?;
+        Ok(!conflicts.is_empty())
+    }
+
+    /// The base still has the tree the check built on, and merging `head` into it gives the tree
+    /// the check ran.
+    pub(super) async fn holds(&self, a: &Ask<'_>, base: &str, head: &str) -> Result<()> {
+        let n = a.pr;
+        let co = (a.checkout)()?;
+        let tip = fetch(&co, base, &[n]).await?;
+        if tree_of(&co, &tip).await? != self.before {
+            bail!(
+                "#{n}: {base} moved by a merge that is not the batch's: the check covers it no more"
+            );
+        }
+        let (tree, conflicts) = rebuild::git_merge_tree(&co, head, &tip)
+            .await
+            .map_err(|e| anyhow!("git merge-tree: {e}"))?;
+        if !conflicts.is_empty() || tree != self.after {
+            bail!("#{n}: merging {head} into {base} does not give the tree the check ran");
+        }
+        Ok(())
+    }
+}
+
+/// The base's tip, fetched with the heads of `prs`.
+async fn fetch(co: &Path, base: &str, prs: &[u64]) -> Result<String> {
+    let remote = format!("refs/remotes/origin/{base}");
+    let mut args = vec![
+        "fetch".to_string(),
+        "-q".into(),
+        "origin".into(),
+        format!("+refs/heads/{base}:{remote}"),
+    ];
+    args.extend(prs.iter().map(|n| format!("pull/{n}/head")));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    crate::update::retry_fetch(|| git(co, &args))
+        .await
+        .map_err(|e| anyhow!("git fetch in {}: {e}", co.display()))?;
+    git(co, &["rev-parse", &remote])
+        .await
+        .map_err(|e| anyhow!("git rev-parse {remote}: {e}"))
+}
+
+async fn tree_of(co: &Path, commit: &str) -> Result<String> {
+    git(co, &["rev-parse", &format!("{commit}^{{tree}}")])
+        .await
+        .map_err(|e| anyhow!("git rev-parse {commit}: {e}"))
+}
+
+/// The hub, as the runner reads and writes it.
+pub(crate) trait Hub {
+    async fn state(&self) -> Result<State>;
+    /// Writes one event as the runner and returns its id.
+    async fn write(&self, re: Option<&str>, body: Known) -> Result<String>;
+}
+
+/// What a batch of one repository runs with.
+pub(crate) struct Setup<'a> {
+    pub gh: &'a str,
+    pub repo: &'a str,
+    /// Who runs it: its id writes the steps.
+    pub caller: &'a str,
+    pub project: &'a str,
+    pub machine: &'a Config,
+    pub checkout: &'a (dyn Fn() -> Result<PathBuf> + Sync),
+    pub hub_now: &'a HubNow,
+    pub tick: std::time::Duration,
+}
+
+impl Setup<'_> {
+    fn ask<'b>(&'b self, pr: u64, sha: &'b str, hub: &'b State) -> Ask<'b> {
+        Ask {
+            gh: self.gh,
+            repo: self.repo,
+            pr,
+            sha,
+            allow_pin_rewind: None,
+            skip_review: None,
+            caller: Some(self.caller),
+            hub: Some(hub),
+            hub_now: Some(self.hub_now),
+            machine: self.machine,
+            checkout: self.checkout,
+            tick: self.tick,
+            gh_limit: crate::gh::LIMIT,
+        }
+    }
+
+    async fn gh(&self, args: &[&str]) -> Result<String> {
+        super::gh(self.gh, args, &[]).await
+    }
+}
+
+/// One PR ready for a batch.
+#[derive(Debug, Clone)]
+pub(crate) struct Candidate {
+    pub pr: u64,
+    /// The head to merge.
+    pub sha: String,
+    pub base: String,
+    ready: DateTime<Utc>,
+    fixes_main: bool,
+    alone: bool,
+}
+
+/// The batch this run would take, in merge order, at most `max`; `say` names each PR left out
+/// and why.
+pub(crate) async fn gather(
+    s: &Setup<'_>,
+    state: &State,
+    max: usize,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<Vec<Candidate>> {
+    let mut ready = Vec::new();
+    for (key, life) in &state.prs {
+        let PrLifecycle::Open(open) = life else {
+            continue;
+        };
+        let Some((repo, n)) = key.rsplit_once('#') else {
+            continue;
+        };
+        let VerdictState::Ready { at, .. } = &open.verdict else {
+            continue;
+        };
+        let (true, Ok(n)) = (repo.eq_ignore_ascii_case(s.repo), n.parse::<u64>()) else {
+            continue;
+        };
+        match candidate(s, state, n, *at, say).await {
+            Ok(c) => ready.push(c),
+            Err(e) => say(format!("#{n} left out: {e:#}")),
+        }
+    }
+    let Some(base) = ready.first().map(|c| c.base.clone()) else {
+        return Ok(ready);
+    };
+    let ci = crate::red_main::read(s.gh, s.repo, &base, &Default::default())
+        .await
+        .with_context(|| format!("cannot tell whether {base} is red"))?;
+    for note in &ci.unread {
+        say(format!("CI of {base}: {note}"));
+    }
+    let reds = ci.red;
+    if !reds.is_empty() {
+        for c in &mut ready {
+            let args = [
+                "pr",
+                "view",
+                &c.pr.to_string(),
+                "-R",
+                s.repo,
+                "--json",
+                "body",
+            ];
+            let body: Value = serde_json::from_str(&s.gh(&args).await?)?;
+            c.fixes_main =
+                crate::red_main::fix_named(body["body"].as_str().unwrap_or_default(), &reds);
+        }
+    }
+    Ok(order(ready, !reds.is_empty(), max, say))
+}
+
+/// The order and the cut: `Fixes-main` first, then the oldest READY; while main is red its fix
+/// only; a PR that goes alone is a batch of its own when it is first, else waits.
+fn order(
+    mut ready: Vec<Candidate>,
+    red: bool,
+    max: usize,
+    say: &(dyn Fn(String) + Sync),
+) -> Vec<Candidate> {
+    ready.sort_by_key(|c| (!c.fixes_main, c.ready, c.pr));
+    let Some(first) = ready.first().cloned() else {
+        return ready;
+    };
+    if red {
+        ready.retain(|c| c.fixes_main);
+        if ready.is_empty() {
+            say("main is red and no approved PR names itself its fix".into());
+        }
+        ready.truncate(1);
+        return ready;
+    }
+    if first.alone {
+        say(format!("#{}: goes alone", first.pr));
+        return vec![first];
+    }
+    ready.retain(|c| {
+        let why = if c.alone {
+            "goes alone: the next run takes it".to_string()
+        } else if c.base != first.base {
+            format!("its base is {}, not {}", c.base, first.base)
+        } else {
+            return true;
+        };
+        say(format!("#{} left out: {why}", c.pr));
+        false
+    });
+    ready.truncate(max);
+    ready
+}
+
+async fn candidate(
+    s: &Setup<'_>,
+    state: &State,
+    n: u64,
+    ready: DateTime<Utc>,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<Candidate> {
+    let view = pr_view(&s.ask(n, "", state)).await?;
+    if view.state != "OPEN" {
+        bail!("it is {}", view.state);
+    }
+    let sha = view.head.clone();
+    let blamed = state.batches.values().any(|b| {
+        b.repo.eq_ignore_ascii_case(s.repo)
+            && b.members
+                .iter()
+                .any(|m| m.pr == n && m.sha == sha && matches!(m.state, MemberState::Broke { .. }))
+    });
+    if blamed {
+        bail!(
+            "it broke a batch at this head: it needs a new one (if the host was at fault, `agent-fleet merge {}#{n} {sha}` still takes it)",
+            s.repo
+        );
+    }
+    let a = s.ask(n, &sha, state);
+    let admitted = admit(&a, &view, say).await?;
+    if admitted.cfg.merge.gate.is_none() {
+        bail!("no [merge] gate to check a stack with");
+    }
+    if admitted.cfg.merge.up_to_date {
+        bail!("[merge] up_to_date allows no stack");
+    }
+    let pr = n.to_string();
+    let args = [
+        "pr",
+        "checks",
+        &pr,
+        "-R",
+        s.repo,
+        "--required",
+        "--json",
+        "name,bucket,link",
+    ];
+    let out = match super::gh(s.gh, &args, &[1, 8]).await {
+        Ok(out) => out,
+        Err(e) if format!("{e:#}").contains("checks reported") => "[]".into(),
+        Err(e) => return Err(e),
+    };
+    match checks(&serde_json::from_str(&out).context("gh pr checks: bad JSON")?) {
+        Ok(None) => {}
+        Ok(Some(running)) => bail!("checks still run: {}", running.join(", ")),
+        // No required check at all: the gate is what proves it.
+        Err(failed) if failed.is_empty() => {}
+        Err(failed) => bail!("required check failed: {}", failed.join(", ")),
+    }
+    let files = format!("repos/{}/pulls/{n}/files", s.repo);
+    let out = s
+        .gh(&[
+            "api",
+            "--paginate",
+            &files,
+            "--jq",
+            ".[] | .filename, (.previous_filename // empty)",
+        ])
+        .await?;
+    let alone = out.lines().any(|f| ALONE.iter().any(|a| f.starts_with(a)));
+    let args = ["pr", "view", &pr, "-R", s.repo, "--json", "isDraft"];
+    let draft: Value = serde_json::from_str(&s.gh(&args).await?)?;
+    if draft["isDraft"].as_bool() == Some(true) {
+        bail!("it is a draft");
+    }
+    Ok(Candidate {
+        pr: n,
+        sha,
+        base: view.base,
+        ready,
+        fixes_main: false,
+        alone,
+    })
+}
+
+/// How a batch ended.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Ran {
+    pub merged: Vec<u64>,
+    pub broke: Vec<u64>,
+    pub checks: u32,
+    pub flakes: Vec<Vec<u64>>,
+}
+
+struct Runner<'a, H: Hub> {
+    s: &'a Setup<'a>,
+    hub: &'a H,
+    say: &'a (dyn Fn(String) + Sync),
+    id: String,
+    table: Batch,
+    base: String,
+    co: PathBuf,
+    /// The stack of the newest check, by PR.
+    stack: BTreeMap<u64, Covered>,
+    /// The tree the base must have: the one the last stack was built on, or the one the last
+    /// merge left. `None` before the first stack.
+    expect: Option<String>,
+    report: String,
+    /// The PRs of the newest red stack.
+    red: Vec<u64>,
+    /// Gate runs beside the table's rounds: a PR run alone before it is blamed.
+    alone: u32,
+    ran: Ran,
+}
+
+/// Runs the batch of `members` (two or more) to its end. A kernel lock on this checkout says for
+/// as long as the run lives that it does: one whose runner was killed is ended by its host
+/// (`end_dead`) or by the next batch.
+pub(crate) async fn run<H: Hub>(
+    s: &Setup<'_>,
+    hub: &H,
+    members: &[Candidate],
+    say: &(dyn Fn(String) + Sync),
+) -> Result<Ran> {
+    let co = (s.checkout)()?;
+    let co = co
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", co.display()))?;
+    let lock = batch_lock(&co).await?;
+    let Some(_held) = crate::lock::try_lock(&lock)? else {
+        bail!("a batch of {} runs from this checkout already", s.repo);
+    };
+    // Whoever left one open is dead: it held this lock while it lived.
+    for (id, b) in hub.state().await?.batches {
+        if b.repo.eq_ignore_ascii_case(s.repo) && !b.ended() {
+            let why = "ended by the next batch of this repository".into();
+            let stop = Known::MergeBatch(BatchStep::Stopped { why });
+            hub.write(Some(&id), stop).await?;
+        }
+    }
+    let first = members.first().context("an empty batch")?;
+    let listed: Vec<BatchMember> = members
+        .iter()
+        .map(|m| BatchMember {
+            pr: m.pr,
+            sha: m.sha.clone(),
+        })
+        .collect();
+    let table = Batch::new(s.repo, &listed, s.caller, s.project, Utc::now())
+        .context("a PR twice in one batch")?;
+    let started = BatchStep::Started {
+        repo: s.repo.into(),
+        members: listed,
+    };
+    let id = hub.write(None, Known::MergeBatch(started)).await?;
+    let mut r = Runner {
+        s,
+        hub,
+        say,
+        id,
+        table,
+        base: first.base.clone(),
+        co,
+        stack: BTreeMap::new(),
+        expect: None,
+        report: String::new(),
+        red: Vec::new(),
+        alone: 0,
+        ran: Ran::default(),
+    };
+    match r.drive().await {
+        Ok(()) => {
+            r.ran.checks = r.table.round + r.alone;
+            r.ran.flakes = r.table.flakes.clone();
+            Ok(r.ran)
+        }
+        Err(e) => {
+            let why = crate::cmdline::tail_bytes(&format!("{e:#}"), TEXT_MAX);
+            if let Err(w) = r.step(BatchStep::Stopped { why }).await {
+                say(format!("the batch's end was not written: {w:#}"));
+            }
+            Err(e.context(format!(
+                "batch stopped after {} checks, merged {:?}",
+                r.table.round, r.ran.merged
+            )))
+        }
+    }
+}
+
+async fn batch_lock(co: &Path) -> Result<PathBuf> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = git(co, &args)
+        .await
+        .map_err(|e| anyhow!("git rev-parse in {}: {e}", co.display()))?;
+    Ok(PathBuf::from(common).join(BATCH_LOCK))
+}
+
+impl<H: Hub> Runner<'_, H> {
+    /// The table first: a step it refuses is a bug here and is not written.
+    async fn step(&mut self, step: BatchStep) -> Result<()> {
+        if !self.table.apply(self.s.caller, &step, Utc::now()) {
+            bail!("the batch table refuses {step:?} in {:?}", self.table.phase);
+        }
+        self.hub
+            .write(Some(&self.id), Known::MergeBatch(step))
+            .await?;
+        Ok(())
+    }
+
+    async fn drive(&mut self) -> Result<()> {
+        loop {
+            let ended = self
+                .hub
+                .state()
+                .await?
+                .batches
+                .get(&self.id)
+                .is_some_and(Batch::ended);
+            if ended {
+                bail!("another writer ended this batch");
+            }
+            match self.table.next().context("the batch has no next step")? {
+                Next::Done => return self.step(BatchStep::Done {}).await,
+                Next::Merge(pr) => self.merge(pr).await?,
+                Next::Blame(pr) => self.blame(pr).await?,
+                Next::Check(n) => self.check(n).await?,
+            }
+        }
+    }
+
+    fn sha_of(&self, pr: u64) -> Result<String> {
+        let m = self.table.members.iter().find(|m| m.pr == pr);
+        Ok(m.context("not a member")?.sha.clone())
+    }
+
+    /// The stack of the first `n` queued PRs on the base as it is, run through the gate.
+    async fn check(&mut self, n: usize) -> Result<()> {
+        let prs = self.table.queued()[..n].to_vec();
+        let Some((state, tip, tree)) = self.build(&prs).await? else {
+            return Ok(());
+        };
+        let round = self.table.round + 1;
+        self.step(BatchStep::Checking {
+            round,
+            prs: prs.clone(),
+            tree: tree.clone(),
+        })
+        .await?;
+        (self.say)(format!("batch: check {round}: the stack of {prs:?}"));
+        let ok = self.gate(&state, &prs, &tip, &tree).await?;
+        if !ok {
+            self.red = prs;
+        }
+        self.step(BatchStep::Checked { round, ok }).await
+    }
+
+    /// Stacks `prs` on the base as it is: the state it was built from, its tip and the tip's
+    /// tree. `None`: one conflicts, and was left out instead.
+    async fn build(&mut self, prs: &[u64]) -> Result<Option<(State, String, String)>> {
+        let tip = fetch(&self.co, &self.base, prs).await?;
+        let mut prev = tip.clone();
+        let mut before = tree_of(&self.co, &tip).await?;
+        if self.expect.as_ref().is_some_and(|t| *t != before) {
+            bail!(
+                "{} moved by a merge that is not the batch's: the proof is void",
+                self.base
+            );
+        }
+        self.expect = Some(before.clone());
+        let state = self.hub.state().await?;
+        self.stack.clear();
+        for &pr in prs {
+            let sha = self.sha_of(pr)?;
+            let a = self.s.ask(pr, &sha, &state);
+            // The head as it is now: a batch's own rebuild has not moved it yet.
+            let tree = rebuild::merge_tree(&a, &self.co, &self.base, &sha, &prev, self.say).await;
+            let tree = match tree {
+                Ok(t) => t,
+                Err(e) => {
+                    let why = format!("CONFLICTS with {} and the PRs under it: {e}", self.base);
+                    self.leave_out(pr, &why).await?;
+                    return Ok(None);
+                }
+            };
+            let message = format!("batch: #{pr}");
+            prev = stack_commit(&self.co, &tree, &prev, &message).await?;
+            self.stack.insert(
+                pr,
+                Covered {
+                    before: before.clone(),
+                    after: tree.clone(),
+                },
+            );
+            before = tree;
+        }
+        Ok(Some((state, prev, before)))
+    }
+
+    async fn leave_out(&mut self, pr: u64, why: &str) -> Result<()> {
+        (self.say)(format!("#{pr} left out: {why}"));
+        let why = crate::cmdline::tail_bytes(why, TEXT_MAX);
+        self.step(BatchStep::LeftOut { pr, why }).await
+    }
+
+    /// Ok(false) only when a step of the gate failed on the stack: everything else that goes
+    /// wrong proves nothing about a PR and stops the batch.
+    async fn gate(&mut self, state: &State, prs: &[u64], tip: &str, tree: &str) -> Result<bool> {
+        let pr = *prs.last().context("an empty stack")?;
+        let mut heads = Vec::new();
+        for &n in prs {
+            heads.push(format!("{n}:{}", self.sha_of(n)?));
+        }
+        let heads = heads.join(" ");
+        let a = self.s.ask(pr, tip, state);
+        let cfg = super::base_config(self.s.gh, self.s.repo, &self.base, self.s.machine).await?;
+        let gate = cfg.merge.gate.context("the [merge] gate is gone")?;
+        let said = std::sync::Mutex::new(Vec::<String>::new());
+        let say = |l: String| {
+            (self.say)(l.clone());
+            said.lock().unwrap().push(l);
+        };
+        let out = loop {
+            let out = run_gate(&a, &gate, &self.base, tip, Some(&heads), &say, &|_| {}).await;
+            match out {
+                Err(e) => match e.downcast::<UpdateFirst>() {
+                    Ok(first) => {
+                        (self.say)(format!("batch: {first}"));
+                        first.wait().await;
+                    }
+                    Err(e) => break Err(e),
+                },
+                out => break out,
+            }
+        };
+        match out {
+            Ok(out) => {
+                // A gate that does not know stacks may have checked something else.
+                if !out
+                    .lines()
+                    .any(|l| l.ends_with(&format!("passed tree {tree}")))
+                {
+                    bail!(
+                        "the gate passed without saying `passed tree {tree}`: it did not check the stack"
+                    );
+                }
+                Ok(true)
+            }
+            Err(e) if step_failed(&format!("{e:#}")) => {
+                let said = said.into_inner().unwrap().join("\n");
+                self.report = format!("{said}\n{e:#}");
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn merge(&mut self, pr: u64) -> Result<()> {
+        let sha = self.sha_of(pr)?;
+        let state = self.hub.state().await?;
+        let covered = self.stack.get(&pr).context("merging a PR no stack holds")?;
+        let a = self.s.ask(pr, &sha, &state);
+        let merged = run_detaching(&a, None, Some(covered), self.say).await?;
+        let commit = merged.commit.clone();
+        if commit.is_none() {
+            bail!("#{pr}: the merge is only queued: a merge queue allows no batch");
+        }
+        (self.say)(merged_line(self.s.repo, pr, &merged));
+        let after = covered.after.clone();
+        self.step(BatchStep::Merged { pr, commit }).await?;
+        self.ran.merged.push(pr);
+        if let Some(done) = terminal_done(self.s.repo, pr, merged, None) {
+            self.hub.write(None, Known::MergeDone(done)).await?;
+        }
+        let tip = fetch(&self.co, &self.base, &[]).await?;
+        if tree_of(&self.co, &tip).await? != after {
+            bail!(
+                "{} after #{pr} is not the tree the check ran: a merge that is not the batch's went in",
+                self.base
+            );
+        }
+        self.expect = Some(after);
+        Ok(())
+    }
+
+    /// A red stack that held more PRs than this one proves nothing about it by itself: the
+    /// gate compares with the base and asks things of single PRs, so it runs alone first.
+    async fn blame(&mut self, pr: u64) -> Result<()> {
+        if self.red.len() > 1 {
+            let others: Vec<String> = self
+                .red
+                .iter()
+                .filter(|n| **n != pr)
+                .map(|n| format!("#{n}"))
+                .collect();
+            let Some((state, tip, tree)) = self.build(&[pr]).await? else {
+                return Ok(());
+            };
+            (self.say)(format!("batch: #{pr} alone, before it is blamed"));
+            self.alone += 1;
+            if self.gate(&state, &[pr], &tip, &tree).await? {
+                let why = format!("red only together with {}", others.join(" "));
+                return self.leave_out(pr, &why).await;
+            }
+        }
+        let report = crate::cmdline::tail_bytes(&self.report, TEXT_MAX);
+        let under = self.ran.merged.clone();
+        let sha = self.sha_of(pr)?;
+        self.step(BatchStep::Broke {
+            pr,
+            report: report.clone(),
+        })
+        .await?;
+        self.ran.broke.push(pr);
+        let state = self.hub.state().await?;
+        let to = state.open_pr(self.s.repo, pr).and_then(|o| {
+            o.implementer
+                .clone()
+                .or_else(|| o.ready.as_ref().map(|r| r.worker.clone()))
+        });
+        let Some(to) = to else {
+            (self.say)(format!(
+                "#{pr} breaks the check; no implementer is known to tell"
+            ));
+            return Ok(());
+        };
+        let on = if under.is_empty() {
+            String::new()
+        } else {
+            format!(" (on top of {under:?}, merged in the same batch)")
+        };
+        let text = format!(
+            "merge gate refused at {sha} in a batch{on}; fix, send READY. The gate said:\n{report}"
+        );
+        (self.say)(format!("#{pr} breaks the check: telling {to}"));
+        let tell = MsgSent {
+            to,
+            kind: TellKind::Changes.wire().into(),
+            reference: format!("{}#{pr}", self.s.repo),
+            text,
+            closes: Vec::new(),
+            group: None,
+        };
+        self.hub.write(None, Known::MsgSent(tell)).await?;
+        Ok(())
+    }
+}
+
+/// The gate's own lines for a step that ran on the stack and failed.
+fn step_failed(refusal: &str) -> bool {
+    [
+        "failed on the merge result",
+        "tripped on the merge result",
+        "the fold of the event log changed",
+    ]
+    .iter()
+    .any(|m| refusal.contains(m))
+}
+
+/// One commit of the stack, as the squash merge of one PR: its tree on the commit before it.
+async fn stack_commit(co: &Path, tree: &str, parent: &str, message: &str) -> Result<String> {
+    let mut args = rebuild::AS_FLEET.to_vec();
+    args.extend(["commit-tree", tree, "-p", parent, "-m", message]);
+    git(co, &args)
+        .await
+        .map_err(|e| anyhow!("git commit-tree: {e}"))
+}
+
+/// The host's part: ends each open batch of a runner of this host that is dead. Its lock file
+/// is in the checkout and nobody holds it; a batch that ran elsewhere has none here and stays.
+pub(super) fn end_dead(host: &std::sync::Arc<crate::host::Host>, state: &State) {
+    let open: Vec<(String, String, String)> = state
+        .batches
+        .iter()
+        .filter(|(_, b)| !b.ended())
+        .filter(|(_, b)| agent_place(&b.by).is_some_and(|(h, _)| h == host.cfg.host))
+        .map(|(id, b)| (id.clone(), b.repo.clone(), b.project.clone()))
+        .collect();
+    if open.is_empty() {
+        return;
+    }
+    let Ok(mut checkouts) = host.cfg.checkouts_now() else {
+        return;
+    };
+    for (id, repo, project) in open {
+        let Some(co) = checkouts.remove(&repo) else {
+            continue;
+        };
+        let host = host.clone();
+        tokio::spawn(async move {
+            if !dead(&co).await {
+                return;
+            }
+            let why = "its command ended without finishing it".into();
+            let stop = Known::MergeBatch(BatchStep::Stopped { why });
+            host.publish(Envelope::new(host.actor(), &project, stop).re(&id))
+                .await;
+        });
+    }
+}
+
+/// A batch ran from `co` and none does now.
+async fn dead(co: &Path) -> bool {
+    match batch_lock(co).await {
+        Ok(lock) => lock.exists() && !crate::lock::is_held(&lock),
+        Err(_) => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::batch::BatchPhase;
+    use crate::event::{Actor, ActorKind, AgentRole, Level, ReviewVerdict, ReviewerNamed, Verdict};
+
+    const ME: &str = "agent:h/s/lead";
+    const ROOT: &str = "agent:h/s/root";
+
+    fn apply(state: &mut State, by: &str, re: Option<&str>, body: Known) -> String {
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: by.into(),
+        };
+        let mut e = Envelope::new(actor, "p", body);
+        e.re = re.map(Into::into);
+        let e = e.into_event();
+        state.apply(&e);
+        e.id
+    }
+
+    #[derive(Default)]
+    struct Memory(std::sync::Mutex<(State, Vec<Known>)>);
+
+    impl Hub for Memory {
+        async fn state(&self) -> Result<State> {
+            Ok(self.0.lock().unwrap().0.clone())
+        }
+        async fn write(&self, re: Option<&str>, body: Known) -> Result<String> {
+            let mut hub = self.0.lock().unwrap();
+            hub.1.push(body.clone());
+            Ok(apply(&mut hub.0, ME, re, body))
+        }
+    }
+
+    fn sh(dir: &Path, args: &[&str]) -> String {
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let out = std::process::Command::new("git")
+            .args(id)
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// A bare origin, a checkout on main with a gate that fails on a tree with a file `broken`,
+    /// and a `gh` that squash-merges into the origin.
+    struct Fleet {
+        dir: tempfile::TempDir,
+        gh: String,
+        work: PathBuf,
+        hub: Memory,
+    }
+
+    impl Fleet {
+        /// PR `n` of `prs` adds the file named beside it.
+        fn new(prs: &[(u64, &str)]) -> Self {
+            Self::with(prs, false)
+        }
+
+        /// `built`: main commits `built`, the list of the PRs' files, which every PR rewrites
+        /// and `.agent-fleet/rebuild.sh` builds.
+        fn with(prs: &[(u64, &str)], built: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let d = dir.path().to_path_buf();
+            let work = d.join("work");
+            sh(&d, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+            sh(&d, &["clone", "-q", "origin.git", "work"]);
+            sh(&work, &["checkout", "-q", "-b", "main"]);
+            crate::write_script(
+                &work.join("gate.sh"),
+                &format!(
+                    "#!/bin/sh\necho \"$AGENT_FLEET_MERGE_STACK\" >> {d}/gated\n\
+                     pair() {{ [ -f {d}/pair ] && case \"$AGENT_FLEET_MERGE_STACK\" in \"1:\"*\" 2:\"*) ;; *) false ;; esac; }}\n\
+                     if pair || git cat-file -e \"$1:broken\" 2>/dev/null; then\n\
+                     echo 'MERGE GATE: cargo test failed on the merge result' >&2; exit 1; fi\n\
+                     echo \"merge gate: passed tree $(git rev-parse \"$1^{{tree}}\")\"\n",
+                    d = d.display()
+                ),
+            );
+            const BUILD: &str = "ls src > built\n";
+            if built {
+                std::fs::create_dir_all(work.join("src")).unwrap();
+                std::fs::create_dir_all(work.join(".agent-fleet")).unwrap();
+                std::fs::write(work.join("src/z"), "z\n").unwrap();
+                std::fs::write(work.join("built"), "z\n").unwrap();
+                let script =
+                    format!("if [ \"${{1:-}}\" = --list ]; then echo built; exit 0; fi\n{BUILD}");
+                std::fs::write(work.join(".agent-fleet/rebuild.sh"), script).unwrap();
+            }
+            sh(&work, &["add", "-A"]);
+            sh(&work, &["commit", "-qm", "gate"]);
+            sh(&work, &["push", "-q", "origin", "main"]);
+            let hub = Memory::default();
+            {
+                let mut h = hub.0.lock().unwrap();
+                let role = |agent: &str, level| {
+                    Known::AgentRole(AgentRole {
+                        agent: agent.into(),
+                        level: Some(level),
+                        lead: None,
+                        domain: None,
+                    })
+                };
+                apply(&mut h.0, ROOT, None, role(ROOT, Level::RootCoordinator));
+                apply(&mut h.0, ME, None, role(ME, Level::DomainLead));
+            }
+            for &(n, file) in prs {
+                sh(&work, &["checkout", "-q", "-b", &format!("pr{n}"), "main"]);
+                if built {
+                    std::fs::write(work.join("src").join(file), format!("{n}\n")).unwrap();
+                    std::process::Command::new("sh")
+                        .args(["-c", BUILD])
+                        .current_dir(&work)
+                        .status()
+                        .unwrap();
+                } else {
+                    std::fs::write(work.join(file), format!("{n}\n")).unwrap();
+                }
+                sh(&work, &["add", "-A"]);
+                sh(&work, &["commit", "-qm", file]);
+                let head = sh(&work, &["rev-parse", "HEAD"]);
+                sh(
+                    &work,
+                    &["push", "-q", "origin", &format!("HEAD:refs/pull/{n}/head")],
+                );
+                std::fs::write(d.join(format!("head{n}")), &head).unwrap();
+                sh(
+                    &work,
+                    &["push", "-q", "origin", &format!("HEAD:refs/heads/pr{n}")],
+                );
+                sh(&work, &["checkout", "-q", "main"]);
+                let mut h = hub.0.lock().unwrap();
+                let named = ReviewerNamed {
+                    repo: "o/r".into(),
+                    pr: n,
+                    reviewer: ME.into(),
+                };
+                apply(&mut h.0, ROOT, None, Known::ReviewerNamed(named));
+                let ready = ReviewVerdict {
+                    repo: "o/r".into(),
+                    pr: n,
+                    sha: head,
+                    verdict: Verdict::Ready,
+                    at_head: None,
+                };
+                apply(&mut h.0, ME, None, Known::ReviewVerdict(ready));
+            }
+            let gh = d.join("gh");
+            let script = r#"#!/bin/sh
+d=@D@
+g="git -C $d/origin.git -c user.name=t -c user.email=t@example.com"
+case "$*" in
+  "pr view "*" --json headRefName,isCrossRepository")
+    echo "{\"headRefName\":\"pr$3\",\"isCrossRepository\":false}" ;;
+  "pr view "*" --json state,headRefOid,"*)
+    # A push to the PR's branch moves its head.
+    h=$($g rev-parse -q --verify refs/heads/pr$3) && { echo $h > $d/head$3; $g update-ref refs/pull/$3/head $h; }
+    st=OPEN; mc=null; [ -f $d/merged$3 ] && { st=MERGED; mc="{\"oid\":\"$(cat $d/merged$3)\"}"; }
+    echo "{\"state\":\"$st\",\"headRefOid\":\"$(cat $d/head$3)\",\"baseRefName\":\"main\",\"mergeable\":\"MERGEABLE\",\"mergeCommit\":$mc}" ;;
+  "pr view "*" --json isDraft") echo '{"isDraft":false}' ;;
+  "pr checks "*) echo '[{"name":"build","bucket":"pass"}]' ;;
+  "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/fleet.toml"*)
+    echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  "api --paginate repos/o/r/pulls/"*) cat $d/files 2>/dev/null; true ;;
+  "api repos/o/r/branches/main") echo '{"protection":{"required_status_checks":{"enforcement_level":"everyone","contexts":["build"]}}}' ;;
+  "api repos/o/r/rules/branches/main") echo '[]' ;;
+  "run list -R o/r --limit 50 --event push "*) echo '[]' ;;
+  "run list -R o/r --limit 50 --event pull_request "*) echo '[{"workflowName":"ci"}]' ;;
+  "pr merge "*)
+    tree=$($g merge-tree --write-tree main $(cat $d/head$3)) || exit 1
+    c=$($g commit-tree $tree -p main -m "squash $3") || exit 1
+    $g update-ref refs/heads/main $c; echo $c > $d/merged$3
+    # Somebody else's push lands right after the merge named in `elsewhere`.
+    if [ "$(cat $d/elsewhere 2>/dev/null)" = "$3" ]; then
+      blob=$(echo x | $g hash-object -w --stdin)
+      tree=$( { $g ls-tree main; printf '100644 blob %s\tother\n' $blob; } | $g mktree )
+      $g update-ref refs/heads/main $($g commit-tree $tree -p main -m other)
+    fi ;;
+  *) echo "fake gh: unexpected $*" >&2; exit 3 ;;
+esac
+"#;
+            crate::write_script(&gh, &script.replace("@D@", &d.display().to_string()));
+            Self {
+                gh: gh.display().to_string(),
+                dir,
+                work,
+                hub,
+            }
+        }
+
+        async fn run(&self) -> (Result<Ran>, Vec<String>) {
+            let machine = Config {
+                gate: Some("gate.sh".into()),
+                ..Config::default()
+            };
+            let work = self.work.clone();
+            let co = move || Ok(work.clone());
+            let now = self.hub.0.lock().unwrap().0.clone();
+            let hub_now = move || {
+                let now = now.clone();
+                Box::pin(async move { Some(now) })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>>
+            };
+            let setup = Setup {
+                gh: &self.gh,
+                repo: "o/r",
+                caller: ME,
+                project: "p",
+                machine: &machine,
+                checkout: &co,
+                hub_now: &hub_now,
+                tick: std::time::Duration::ZERO,
+            };
+            let said = std::sync::Mutex::new(Vec::new());
+            let say = |l| said.lock().unwrap().push(l);
+            let state = self.hub.state().await.unwrap();
+            let members = gather(&setup, &state, 4, &say).await.unwrap();
+            let ran = run(&setup, &self.hub, &members, &say).await;
+            (ran, said.into_inner().unwrap())
+        }
+
+        fn main_files(&self) -> String {
+            let origin = self.dir.path().join("origin.git");
+            sh(&origin, &["ls-tree", "--name-only", "main"])
+        }
+
+        fn phase(&self) -> BatchPhase {
+            let h = self.hub.0.lock().unwrap();
+            h.0.batches.values().next().unwrap().phase.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_green_batch_merges_every_pr_after_one_check() {
+        let f = Fleet::new(&[(1, "a"), (2, "b"), (3, "c")]);
+        let (ran, said) = f.run().await;
+        let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!((ran.checks, ran.merged), (1, vec![1, 2, 3]), "{said:?}");
+        assert_eq!(f.main_files(), "a\nb\nc\ngate.sh");
+        assert_eq!(f.phase(), BatchPhase::Done);
+        let written = &f.hub.0.lock().unwrap().1;
+        let done = written.iter().filter(|k| matches!(k, Known::MergeDone(_)));
+        assert_eq!(done.count(), 3);
+    }
+
+    /// Two PRs that change what a built file is made of always conflict in it (#1459): the
+    /// stack builds it, and the second is pushed rebuilt once the first is in.
+    #[tokio::test]
+    async fn a_batch_rebuilds_the_built_files_and_merges_both() {
+        let f = Fleet::with(&[(1, "a"), (2, "b")], true);
+        let (ran, said) = f.run().await;
+        let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!((ran.checks, ran.merged), (1, vec![1, 2]), "{said:?}");
+        let origin = f.dir.path().join("origin.git");
+        assert_eq!(sh(&origin, &["show", "main:built"]), "a\nb\nz");
+    }
+
+    #[tokio::test]
+    async fn a_red_batch_blames_the_broken_pr_and_merges_the_rest() {
+        let f = Fleet::new(&[(1, "a"), (2, "broken"), (3, "c")]);
+        let (ran, said) = f.run().await;
+        let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!((ran.merged, ran.broke), (vec![1, 3], vec![2]), "{said:?}");
+        assert_eq!(f.main_files(), "a\nc\ngate.sh");
+        // [1,2,3] twice, [1] once, merge it; 2 is red twice already; then [3].
+        assert_eq!(ran.checks, 6, "{said:?}");
+        let h = f.hub.0.lock().unwrap();
+        let b = h.0.batches.values().next().unwrap();
+        let MemberState::Broke { report } = &b.members[1].state else {
+            panic!("{b:?}");
+        };
+        assert!(report.contains("cargo test failed"), "{report}");
+    }
+
+    /// The gate judges more than the tree: #1 and #2 are red together, each is green alone.
+    #[tokio::test]
+    async fn a_pr_red_only_in_company_is_left_out_and_not_blamed() {
+        let f = Fleet::new(&[(1, "a"), (2, "b")]);
+        std::fs::write(f.dir.path().join("pair"), "").unwrap();
+        let (ran, said) = f.run().await;
+        let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!((ran.merged, ran.broke), (vec![1], vec![]), "{said:?}");
+        // [1,2] twice, [1] once, then #2 alone.
+        assert_eq!(ran.checks, 4, "{said:?}");
+        let h = f.hub.0.lock().unwrap();
+        let b = h.0.batches.values().next().unwrap();
+        let why = "red only together with #1".to_string();
+        assert_eq!(b.members[1].state, MemberState::LeftOut { why });
+        assert!(!h.1.iter().any(|k| matches!(k, Known::MsgSent(_))));
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_restarts_is_waited_for_and_only_so_long() {
+        // A port nothing listens on: the error a restarting hub gives.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let url = format!("http://127.0.0.1:{port}/");
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        let read = |up_at: u32| {
+            let (url, tries) = (url.clone(), &tries);
+            async move {
+                if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < up_at {
+                    reqwest::Client::new().get(url).send().await?;
+                }
+                Ok(())
+            }
+        };
+        let (second, quiet) = (std::time::Duration::from_secs(1), |_| {});
+        let pause = std::time::Duration::from_millis(1);
+        when_up(second * 30, pause, &quiet, || read(3))
+            .await
+            .unwrap();
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 4);
+        let gone = when_up(second / 50, pause, &quiet, || read(u32::MAX)).await;
+        assert!(gone.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_hub_that_stops_in_the_middle_of_an_answer_is_waited_for() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let head = "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 4\r\n\r\n";
+            // Closed without a word, cut off in the body, then whole.
+            for answer in [None, Some("ab"), Some("abcd")] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                if let Some(body) = answer {
+                    let _ = stream.write_all(format!("{head}{body}").as_bytes());
+                }
+            }
+        });
+        let http = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .build()
+            .unwrap();
+        let (bound, pause) = (
+            std::time::Duration::from_secs(30),
+            std::time::Duration::from_millis(1),
+        );
+        let quiet = |_| {};
+        let body = when_up(bound, pause, &quiet, || async {
+            Ok(http.get(&url).send().await?.bytes().await?)
+        });
+        assert_eq!(&body.await.unwrap()[..], b"abcd");
+
+        // A body that does not parse is an answer: it is not asked for again.
+        let tries = std::sync::atomic::AtomicU32::new(0);
+        let bad = when_up(bound, pause, &quiet, || async {
+            tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(serde_json::from_str::<Value>("{")?)
+        });
+        assert!(bad.await.is_err());
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_merge_that_is_not_the_batchs_stops_it() {
+        let f = Fleet::new(&[(1, "a"), (2, "b")]);
+        std::fs::write(f.dir.path().join("elsewhere"), "1").unwrap();
+        let (ran, _) = f.run().await;
+        let e = format!("{:#}", ran.unwrap_err());
+        assert!(e.contains("is not the tree the check ran"), "{e}");
+        assert!(!f.dir.path().join("merged2").exists(), "2 merged");
+        assert!(matches!(f.phase(), BatchPhase::Stopped { .. }));
+    }
+
+    #[tokio::test]
+    async fn an_open_batch_is_dead_only_once_its_lock_is_free() {
+        let f = Fleet::new(&[]);
+        assert!(!dead(&f.work).await, "no batch ever ran from here");
+        let lock = batch_lock(&f.work).await.unwrap();
+        let held = crate::lock::try_lock(&lock).unwrap().unwrap();
+        assert!(!dead(&f.work).await, "its runner lives");
+        drop(held);
+        assert!(dead(&f.work).await);
+    }
+
+    #[test]
+    fn the_order_is_the_fix_then_the_oldest_and_some_prs_go_alone() {
+        let c = |pr, ago: i64, fixes_main, alone| Candidate {
+            pr,
+            sha: String::new(),
+            base: "main".into(),
+            ready: Utc::now() - chrono::Duration::minutes(ago),
+            fixes_main,
+            alone,
+        };
+        let prs = |v: Vec<Candidate>| v.iter().map(|c| c.pr).collect::<Vec<_>>();
+        let quiet = |_| {};
+        let all = || {
+            vec![
+                c(1, 1, false, false),
+                c(2, 9, false, false),
+                c(3, 5, false, true),
+            ]
+        };
+        assert_eq!(prs(order(all(), false, 4, &quiet)), [2, 1]);
+        assert_eq!(prs(order(all(), false, 1, &quiet)), [2]);
+        let mut first_alone = all();
+        first_alone[2].ready = Utc::now() - chrono::Duration::hours(1);
+        assert_eq!(prs(order(first_alone, false, 4, &quiet)), [3]);
+        assert!(order(all(), true, 4, &quiet).is_empty());
+        let mut fix = all();
+        fix[0].fixes_main = true;
+        assert_eq!(prs(order(fix, true, 4, &quiet)), [1]);
+    }
+}

@@ -3,6 +3,7 @@
 # that change `web/` always conflict in them, so `agent-fleet merge` rebuilds them itself. It
 # runs the base branch's copy of this file with `sh`: `--list` prints the built paths, one per
 # line; without it, it builds them in the current directory, a scratch worktree of the merge.
+# needs-bun: web/package.json
 set -eu
 
 if [ "${1:-}" = --list ]; then
@@ -12,5 +13,19 @@ if [ "${1:-}" = --list ]; then
     exit 0
 fi
 cd web
-npm ci --no-audit --no-fund
-npm run build
+# Another Bun may print another page, so only the pinned one builds (#1989): the PATH's own, else
+# the one where Bun's installer puts it, which a host service that merges has not on its PATH. Its
+# directory goes in front, for the `bun` the build's own scripts call.
+want=$(sed -n 's/.*"packageManager": "bun@\([^"]*\)".*/\1/p' package.json)
+have=$(bun --version 2>/dev/null) || have=
+if [ "$have" != "$want" ]; then
+    dir=${BUN_INSTALL:-$HOME/.bun}/bin
+    installed=$("$dir/bun" --version 2>/dev/null) || installed=
+    if [ "$installed" != "$want" ]; then
+        echo "rebuild.sh needs Bun $want, found ${have:-none} on PATH and ${installed:-none} in $dir; install it: curl -fsSL https://bun.sh/install | bash -s bun-v$want" >&2
+        exit 1
+    fi
+    PATH="$dir:$PATH"
+fi
+bun install --frozen-lockfile
+bun run build
