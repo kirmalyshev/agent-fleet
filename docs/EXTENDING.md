@@ -26,6 +26,17 @@ answer gets the careful answer, the one an unknown program gets:
 | `process` | its process's name and its executable on `PATH`, at most 15 characters | the kind |
 | `coordinator.args` | the arguments that start it as the coordinator, with `{prompt}` and `{opening}` in them | it is no coordinator |
 | `offered = "alone"` | `init` writes it a profile. Shipped files only | `init` does not look for it |
+| `screen.state` | the phrases of its screen, in `working` and `idle` (both needed), `asking` and `limited` | the screen tells nothing, and tmux does not start it |
+| `screen.blocking` | a screen that holds it before its brief: a `cause` and the `lines` that all show | no such screen is known |
+
+`programs/opencode.toml` shows both tables; its words are not proven on a real pane. A phrase set
+matches when one of the screen's last 15 lines holds every phrase of it, case ignored. Read the
+words off real panes: a wrong one leaves an agent `unknown`, or rings it while it works.
+
+**What a file's word proves:** nothing. On tmux it is all the fleet has of the state, so it rings
+and shows the agent, and no rule retires the agent on it: not `idle.auto_retire` for a finished
+task or a recorded review, and not the release of an implementer's pane. Its lead is rung and
+retires it. herdr reads states itself, and there those rules act as for any program.
 
 - **On one machine:** put it in `programs/` in that machine's agent-fleet config folder
   (`AGENT_FLEET_CONFIG_DIR`, else the platform's; the default instance's, for every instance).
@@ -37,7 +48,8 @@ answer gets the careful answer, the one an unknown program gets:
   `src/program/file.rs`, then do steps 3 and 4 below.
 
 On herdr, only a kind `herdr agent start --kind` takes can be spawned. tmux starts only a program
-whose screen tells its state, which no file says yet.
+whose screen tells its state. A host refuses to spawn a kind it knows no program for, and
+`agent-fleet doctor` lists the profiles that name one.
 
 ### In Rust
 

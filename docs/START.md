@@ -457,8 +457,9 @@ token stops working.
 
 ## Any other program
 
-The fleet starts only the programs with a name in brackets in the table. If yours is not one of
-them, it can still do two things.
+The fleet has tried only the programs with a name in brackets in the table. A host refuses to spawn
+a program it does not know; [a file](EXTENDING.md#as-a-file) can tell it one. Without that, your
+program can still do two things.
 
 **Set the fleet up.** The steps above are ordinary commands. You need one program from the table
 too, installed and signed in, for the workers and the coordinator.
