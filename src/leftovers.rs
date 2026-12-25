@@ -117,9 +117,10 @@ pub fn plan(
     now: DateTime<Utc>,
 ) -> (Vec<Step>, Ledger) {
     let mut steps = Vec::new();
+    // `Kept` stays: an agent may work in a kept tree for a while, and it is not asked again.
     ledger
         .trees
-        .retain(|p, _| trees.iter().any(|t| t.path == *p));
+        .retain(|p, s| *s == Stage::Kept || trees.iter().any(|t| t.path == *p));
     let mut answered = false;
     if let Some(c) = card
         && let Some(answer) = &c.answer
@@ -311,14 +312,14 @@ fn who(s: &State, path: &str) -> (Option<String>, Option<String>) {
     (s.agents.contains_key(&maker).then_some(maker), lead)
 }
 
-fn ask_text(path: &str, lead: bool) -> String {
+fn ask_text(path: &str, host: &str, lead: bool) -> String {
     match lead {
         false => format!(
-            "the worktree {path} has no owner, and its name says you made it. If you did, run \
+            "the worktree {path} on host {host} has no owner, and its name says you made it. If you did, run \
              `agent-fleet worktree claim {path}`."
         ),
         true => format!(
-            "the worktree {path} has no owner, and the agent its name points to did not take it. \
+            "the worktree {path} on host {host} has no owner, and the agent its name points to did not take it. \
              Look inside: if nothing in it is needed, remove the tree with git. Leave unsaved or \
              unpushed work; the operator gets a card for what stays."
         ),
@@ -326,14 +327,14 @@ fn ask_text(path: &str, lead: bool) -> String {
 }
 
 /// The card: what to answer, then one line a tree with its size, age, likely maker and contents.
-fn question(s: &State, host: &str, paths: &[String]) -> String {
+fn question(s: &State, host: &str, paths: &[String], sizes: &[(u64, bool)]) -> String {
     let mut out = format!(
         "Worktrees on {host} that no agent claimed. Keep or give up each: a tree given up is \
          removed, and its branch with its commits stays. Answer one, or several like \
          `keep 1, 3; give up 2`."
     );
     for (i, path) in paths.iter().enumerate() {
-        let (bytes, exact) = crate::tmpdir::size_known(Path::new(path));
+        let (bytes, exact) = sizes.get(i).copied().unwrap_or_default();
         let at_least = if exact { "" } else { "at least " };
         let age = crate::sweep::made_at(path)
             .and_then(|m| m.elapsed().ok())
@@ -353,6 +354,17 @@ fn question(s: &State, host: &str, paths: &[String]) -> String {
         );
     }
     out
+}
+
+/// Each tree's bytes and whether all of it was read, walked off the host's loop.
+async fn sizes(paths: Vec<String>) -> Vec<(u64, bool)> {
+    let walk = move || {
+        paths
+            .iter()
+            .map(|p| crate::tmpdir::size_known(Path::new(p)))
+            .collect()
+    };
+    tokio::task::spawn_blocking(walk).await.unwrap_or_default()
 }
 
 fn options(n: usize) -> Vec<String> {
@@ -382,16 +394,58 @@ fn asked_about<'a>(s: &'a State, host: &str) -> Vec<&'a Worktree> {
         .collect()
 }
 
-/// What the loop remembers: when the pass last ran.
+/// Only the disk says a kept tree is gone for good.
+fn forget_gone(ledger: &mut Ledger) {
+    ledger
+        .trees
+        .retain(|p, s| *s != Stage::Kept || Path::new(p).join(".git").exists());
+}
+
+/// Walk the trees at `paths` and raise their card. A task of its own: the walk is long, and the
+/// host's loop does not wait for it.
+async fn raise(host: Arc<Host>, paths: Vec<String>) {
+    let sizes = sizes(paths.clone()).await;
+    let name = host.cfg.host.as_str();
+    let view = match host.view() {
+        Ok(view) => view,
+        Err(err) => return eprintln!("agent-fleet host: replica: {err}"),
+    };
+    let card = host.presence(Known::AskRaised(AskRaised {
+        question: question(&view.state, name, &paths, &sizes),
+        options: options(paths.len()),
+        recommendation: None,
+        context: None,
+        cause: Some(cause(name)),
+        note_options: vec![],
+        not_urgent: false,
+        lead: None,
+        reference: None,
+        rule: Some("only a person decides on work nobody owns".into()),
+        why: Some("No maker or lead answered for these trees.".into()),
+        addressee: None,
+        passes: vec![],
+    }));
+    if !host.publish(card).await {
+        eprintln!("agent-fleet host: the ownerless-worktree card was not sent");
+    }
+}
+
+/// What the loop remembers: when the pass last ran, and the card still being written.
 #[derive(Default)]
-pub struct Seen(Option<Instant>);
+pub struct Seen {
+    at: Option<Instant>,
+    raising: Option<tokio::task::JoinHandle<()>>,
+}
 
 /// Ask about this host's ownerless trees and keep its card.
 pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
-    if seen.0.is_some_and(|at| at.elapsed() < PASS_EVERY) {
+    // No pass while a card is being written: it would not see it, and might raise another.
+    if seen.raising.as_ref().is_some_and(|t| !t.is_finished())
+        || seen.at.is_some_and(|at| at.elapsed() < PASS_EVERY)
+    {
         return;
     }
-    seen.0 = Some(Instant::now());
+    seen.at = Some(Instant::now());
     let now = Utc::now();
     let name = host.cfg.host.as_str();
     let file = host.cfg.data_dir.join("ownerless.json");
@@ -404,6 +458,8 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
         Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
     };
+    let mut ledger = before.clone();
+    forget_gone(&mut ledger);
     let trees: Vec<Tree> = asked_about(s, name)
         .into_iter()
         .filter(|w| {
@@ -419,7 +475,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             }
         })
         .collect();
-    let (steps, after) = plan(&trees, before.clone(), card_of(s, name).as_ref(), now);
+    let (steps, after) = plan(&trees, ledger, card_of(s, name).as_ref(), now);
     // Saved first: a pass that cannot remember what it asked asks nothing.
     if after != before {
         let tmp = file.with_extension("json.tmp");
@@ -436,26 +492,15 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             Step::Ask { to, path, lead } => host.presence(Known::MsgSent(MsgSent {
                 to,
                 kind: "OWNERLESS".into(),
-                text: ask_text(&path, lead),
+                text: ask_text(&path, name, lead),
                 reference: path,
                 closes: Vec::new(),
                 group: None,
             })),
-            Step::Raise(paths) => host.presence(Known::AskRaised(AskRaised {
-                question: question(s, name, &paths),
-                options: options(paths.len()),
-                recommendation: None,
-                context: None,
-                cause: Some(cause(name)),
-                note_options: vec![],
-                not_urgent: false,
-                lead: None,
-                reference: None,
-                rule: Some("only a person decides on work nobody owns".into()),
-                why: Some("No maker or lead answered for these trees.".into()),
-                addressee: None,
-                passes: vec![],
-            })),
+            Step::Raise(paths) => {
+                seen.raising = Some(tokio::spawn(raise(host.clone(), paths)));
+                continue;
+            }
             Step::Withdraw(ask) => host
                 .presence(Known::AskWithdrawn(AskWithdrawn {
                     reason: "the list of ownerless worktrees changed".into(),
@@ -602,6 +647,41 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_tree_that_left_the_list_is_still_kept_when_it_returns() {
+        let now = Utc::now();
+        let trees = [tree("/w/a", None, None)];
+        let mut kept = Ledger::default();
+        kept.trees.insert("/w/a".into(), Stage::Kept);
+        let (_, away) = plan(&[], kept, None, now);
+        let (steps, _) = plan(&trees, away, None, now);
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+
+    #[test]
+    fn a_kept_tree_is_forgotten_only_once_it_leaves_the_disk() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".git"), "gitdir: x").unwrap();
+        let here = d.path().to_str().unwrap().to_string();
+        let mut l = Ledger::default();
+        l.trees.insert(here.clone(), Stage::Kept);
+        l.trees.insert("/w/gone".into(), Stage::Kept);
+        l.trees.insert("/w/carded".into(), Stage::Card);
+        forget_gone(&mut l);
+        let left: Vec<&str> = l.trees.keys().map(String::as_str).collect();
+        let mut want = ["/w/carded", here.as_str()];
+        want.sort();
+        assert_eq!(left, want);
+    }
+
+    #[test]
+    fn the_message_names_the_host_the_tree_is_on() {
+        for lead in [false, true] {
+            let text = ask_text("/w/a", "box", lead);
+            assert!(text.contains("/w/a on host box "), "{text}");
+        }
+    }
+
+    #[test]
     fn answers_name_trees_by_their_number() {
         let l: Vec<String> = ["/w/a", "/w/b"].map(String::from).into();
         let all = |keep| vec![("/w/a".to_string(), keep), ("/w/b".to_string(), keep)];
@@ -645,7 +725,7 @@ mod tests {
     #[test]
     fn the_card_read_back_is_this_hosts_latest_with_the_trees_it_was_written_with() {
         let paths: Vec<String> = ["/w/a b", "/w/c"].map(String::from).into();
-        let text = question(&State::default(), "h", &paths);
+        let text = question(&State::default(), "h", &paths, &[(1, true), (1, false)]);
         assert_eq!(listed(&text), paths, "{text}");
 
         let mut s = State::default();
