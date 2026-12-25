@@ -2477,6 +2477,11 @@ refuses, killing nothing, when any pid is:
   applies to it: killable when
   the ownership rules make it the caller's (rooted in a
   worktree the caller owns or leads), and the `killed` line says so (#840).
+  A hub started by hand from a session's scratchpad is that session's throwaway (#2033): the
+  caller's agent process names its session (`sessions/<pid>.json`), the session's transcript
+  records its `scratchpadDirectory`, and the hub's `--db` and `--token-file` both lie there, in
+  no registered instance's data dir, while no agent's `AGENT_FLEET_HUB` names its port. A
+  refusal says which of these failed.
   A host hides its environment on Linux, so its database proves it instead (#1589): one that
   hides, run as `agent-fleet host` with no registered instance's name, is a scratch host of the
   caller's when `/proc/locks` shows it holding the lock on a `replica.db` in the caller's own

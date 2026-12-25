@@ -244,6 +244,44 @@ pub fn test_daemon(
         .any(|(n, d)| d != &base && (n == &instance || d == &dir) && !(n == &instance && d == &dir))
 }
 
+/// Why the hub `args` runs is not the throwaway of the session that records the scratchpads
+/// `pads` (#2033): its `--db` and `--token-file` both lie in them and in no registered
+/// instance's data dir, and no agent (`clients`: the `AGENT_FLEET_HUB` of each) talks to it.
+pub fn scratchpad_hub(
+    args: &str,
+    pads: &[String],
+    registered: &[(String, String)],
+    clients: &[String],
+) -> std::result::Result<(), String> {
+    for flag in ["--db", "--token-file"] {
+        let Some(file) = flag_value(args, flag).filter(|f| Path::new(f).is_absolute()) else {
+            return Err(format!("it names no absolute {flag}"));
+        };
+        let file = crate::scan::real(file);
+        if !pads.iter().any(|p| crate::scan::inside(&file, p)) {
+            return Err(format!("its {flag} is not in your session's scratchpad"));
+        }
+        if let Some((name, _)) = registered
+            .iter()
+            .find(|(_, d)| crate::scan::inside(&file, d))
+        {
+            return Err(format!("its {flag} is instance {name}'s"));
+        }
+    }
+    let Some(port) = flag_value(args, "--listen").and_then(|l| l.rsplit_once(':')) else {
+        return Err("it names no --listen port".into());
+    };
+    let port = format!(":{}", port.1);
+    let talks = |urls: &String| {
+        urls.split(',')
+            .any(|u| u.trim_end_matches('/').ends_with(&port))
+    };
+    if clients.iter().any(talks) {
+        return Err("an agent talks to it".into());
+    }
+    Ok(())
+}
+
 /// Every process on this machine: pid → parent and name.
 pub type Table = HashMap<u32, Proc>;
 
@@ -1532,6 +1570,34 @@ mod tests {
         assert!(why.contains("another agent"), "{why}");
         // And the watch and the sweep still never signal one.
         assert!(never_killable(&t, 601).is_some());
+    }
+
+    /// #2033: a hub on a database and a token in the caller's session scratchpad is its own
+    /// throwaway; one condition failing names itself.
+    #[test]
+    fn a_hub_in_the_callers_scratchpad_is_its_throwaway() {
+        let pads = ["/nx/s/1/scratchpad".to_string()];
+        let registered = [("default".to_string(), "/nx/data".to_string())];
+        let hub = |db: &str, token: &str| {
+            format!("agent-fleet hub --db {db} --listen 127.0.0.1:7791 --token-file {token}")
+        };
+        let mine = hub("/nx/s/1/scratchpad/a/hub.db", "/nx/s/1/scratchpad/token");
+        let why = |args: &str, clients: &[&str]| {
+            let clients: Vec<String> = clients.iter().map(|c| c.to_string()).collect();
+            scratchpad_hub(args, &pads, &registered, &clients).err()
+        };
+        assert_eq!(why(&mine, &["http://127.0.0.1:7710"]), None);
+        let talked = why(&mine, &["http://h:1,http://127.0.0.1:7791/"]).unwrap();
+        assert!(talked.contains("an agent talks to it"), "{talked}");
+        let db = hub("/nx/s/2/scratchpad/hub.db", "/nx/s/1/scratchpad/token");
+        assert!(why(&db, &[]).unwrap().contains("--db is not in"));
+        let token = hub("/nx/s/1/scratchpad/hub.db", "/nx/data/token");
+        assert!(why(&token, &[]).unwrap().contains("--token-file is not in"));
+        assert!(
+            why("agent-fleet hub", &[])
+                .unwrap()
+                .contains("no absolute --db")
+        );
     }
 
     /// #800: a hub on its own `--db` inside a per-agent ground is that agent's throwaway even
