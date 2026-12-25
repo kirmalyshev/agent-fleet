@@ -1,6 +1,7 @@
 Give this repository the scripts agent-fleet calls, or improve the ones it has.
 
 The scripts live in `.agent-fleet/`: `ready.sh`, `retire.sh`, `clean.sh`, `left.sh`.
+Delete the `agent-fleet:sample` line of a script you fill in, else the fleet ignores the script.
 `agent-fleet repo sample --print <ready|retire|clean|left>` prints the starting point of each,
 with what the fleet passes and what the script must refuse. `agent-fleet repo check` says which
 are usable.
