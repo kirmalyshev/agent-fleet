@@ -21,7 +21,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::{OnceCell, mpsc, watch};
 
 use super::{Scope, Shared, Tokens, error, operator_only, reject};
 use crate::event::AgentState;
@@ -294,6 +294,16 @@ enum Input {
         rows: u16,
     },
     Release,
+    /// Answered at once with `probed`: the page asks whether this socket still reaches the hub.
+    Probe,
+}
+
+/// One message and the page's number for it: `typed` and `refused` name it back.
+#[derive(Deserialize)]
+struct Sent {
+    n: Option<u64>,
+    #[serde(flatten)]
+    input: Input,
 }
 
 impl Input {
@@ -356,6 +366,11 @@ fn refused(why: &str) -> String {
     json!({ "type": "refused", "reason": why }).to_string()
 }
 
+/// Everything numbered up to `n` is written to the pane, or was refused by a message before this one.
+fn confirmed(n: u64) -> Message {
+    Message::Text(json!({ "type": "typed", "n": n }).to_string().into())
+}
+
 /// Whether this socket holds the pane's size.
 fn fitted(on: bool) -> String {
     json!({ "type": "fit", "on": on }).to_string()
@@ -387,20 +402,41 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         let said = json!({ "type": "reads" }).to_string();
         let _ = out.send(Message::Text(said.into())).await;
     }
+    // Before any frame: from a hub that says so, silence means the socket is dead.
+    let said = json!({ "type": "answers" }).to_string();
+    let _ = out.send(Message::Text(said.into())).await;
     let heard = Arc::new(Mutex::new(Instant::now()));
     let (sizes, mut resize) = mpsc::channel(4);
     // The socket is read apart from the pane's calls, so a slow one does not hide a pong.
-    let (typed, mut inputs) = mpsc::channel(1024);
+    let (typed, mut inputs) = mpsc::channel::<(Input, Option<u64>)>(1024);
+    // Apart from the input task, so a probe's answer never waits for a pane call. Only the newest
+    // waits: the page asks several at once and listens for the last one's number.
+    let (probe, mut probes) = watch::channel(None);
+    let prober = {
+        let out = out.clone();
+        async move {
+            while probes.changed().await.is_ok() {
+                let n = *probes.borrow_and_update();
+                let said = json!({ "type": "probed", "n": n }).to_string();
+                if out.send(Message::Text(said.into())).await.is_err() {
+                    return;
+                }
+            }
+        }
+    };
     let reader = {
         let heard = heard.clone();
         async move {
             while let Some(Ok(message)) = stream.next().await {
                 *heard.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 if let Message::Text(text) = message
-                    && let Ok(input) = serde_json::from_str::<Input>(&text)
-                    && typed.send(input).await.is_err()
+                    && let Ok(Sent { n, input }) = serde_json::from_str(&text)
                 {
-                    return;
+                    if matches!(input, Input::Probe) {
+                        let _ = probe.send(n);
+                    } else if typed.send((input, n)).await.is_err() {
+                        return;
+                    }
                 }
             }
         }
@@ -410,20 +446,37 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         let (hub, seat, target, out) = (hub.clone(), seat.clone(), target.clone(), out.clone());
         async move {
             let mut held = None;
+            // The last number written and not yet said. It waits for room, never the typing.
+            let mut unsaid = None;
             loop {
                 let next = match held.take() {
                     Some(input) => Some(input),
-                    None => inputs.recv().await,
+                    None => loop {
+                        tokio::select! {
+                            room = out.reserve(), if unsaid.is_some() => {
+                                let Ok(room) = room else { return };
+                                if let Some(n) = unsaid.take() {
+                                    room.send(confirmed(n));
+                                }
+                            }
+                            input = inputs.recv() => break input,
+                        }
+                    },
                 };
-                let Some(mut input) = next else { return };
+                let Some((mut input, mut n)) = next else {
+                    return;
+                };
                 // A call can take 100 ms while panes render: what was typed meanwhile
                 // goes as one write. Enter and every control key stay their own write, so a
                 // program cannot read a burst ending in one as a paste.
                 while input.is_plain() {
                     let Ok(more) = inputs.try_recv() else { break };
                     match (&mut input, more) {
-                        (Input::Text { text }, Input::Text { text: more }) if printable(&more) => {
-                            text.push_str(&more)
+                        (Input::Text { text }, (Input::Text { text: more }, last))
+                            if printable(&more) =>
+                        {
+                            text.push_str(&more);
+                            n = last;
                         }
                         (_, other) => {
                             held = Some(other);
@@ -445,12 +498,36 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
                         }
                         Err(why) => Some(refused(&why)),
                     },
-                    other => take(&hub, &seat, &target, other).await,
+                    other => match take(&hub, &seat, &target, other).await {
+                        None => {
+                            unsaid = n.or(unsaid);
+                            if let Some(written) = unsaid
+                                && let Ok(room) = out.try_reserve()
+                            {
+                                room.send(confirmed(written));
+                                unsaid = None;
+                            }
+                            None
+                        }
+                        Some(answer) => Some(answer),
+                    },
                 };
-                if let Some(answer) = answer
-                    && out.send(Message::Text(answer.into())).await.is_err()
-                {
-                    return;
+                if let Some(mut answer) = answer {
+                    // What was written before it is said first, so it does not cover this one.
+                    if let Some(written) = unsaid.take()
+                        && out.send(confirmed(written)).await.is_err()
+                    {
+                        return;
+                    }
+                    if let Some(n) = n
+                        && let Ok(Value::Object(mut said)) = serde_json::from_str(&answer)
+                    {
+                        said.insert("n".into(), n.into());
+                        answer = Value::Object(said).to_string();
+                    }
+                    if out.send(Message::Text(answer.into())).await.is_err() {
+                        return;
+                    }
                 }
             }
         }
@@ -463,6 +540,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
         }
         () = reader => {}
         () = input => {}
+        () = prober => {}
     }
     drop(out);
     let abort = writer.abort_handle();
@@ -489,7 +567,7 @@ async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<
             });
         }
         // Sizes are the pane's processes' owner's, not typing.
-        Input::Fit { .. } | Input::Release => return None,
+        Input::Fit { .. } | Input::Release | Input::Probe => return None,
         typed => typed,
     };
     let sent = match still_there(hub, seat, target).await {
@@ -501,7 +579,7 @@ async fn take(hub: &Shared, seat: &Seat, target: &View, input: Input) -> Option<
                 None => Err("the hub no longer has that file".into()),
             },
             Input::Key { key } => target.key(key.name()).await,
-            Input::History | Input::Fit { .. } | Input::Release => Ok(()),
+            Input::History | Input::Fit { .. } | Input::Release | Input::Probe => Ok(()),
         },
         Err(why) => Err(why),
     };
