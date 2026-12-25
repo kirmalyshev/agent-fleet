@@ -111,6 +111,10 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
     )
 }
 
+pub fn memory_pressed() -> bool {
+    false
+}
+
 pub fn full_swap_is_a_shortage() -> bool {
     true
 }

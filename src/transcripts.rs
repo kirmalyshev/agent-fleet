@@ -793,8 +793,10 @@ profile = "sonnet"
         // prefix: only a `-` boundary decodes a path under the root.
         let inside = projects.join(enc(&fleet_root.join("dead")));
         let outside = projects.join(enc(&root.join("scratchx/dead")));
+        // With a file in each: an empty folder holds no bytes on APFS.
         for f in [&inside, &outside] {
             std::fs::create_dir_all(f).unwrap();
+            std::fs::write(f.join("t.jsonl"), "x").unwrap();
         }
         let got = sweep(
             std::slice::from_ref(&projects),
