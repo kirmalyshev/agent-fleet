@@ -142,9 +142,38 @@ said "The fleet runs agents, so nothing was taken away"
 said "s-first-agent"
 [ "$(panes)" -eq "$before" ]
 
+# The host's processes, by their command line: it runs this test's own `agent-fleet`. Not by
+# their folder, which nothing can read: the host is not dumpable.
+hosts() {
+  ps -A -ww -o pid=,args= | awk -v f="$t/bin/agent-fleet" '$2 == f && $3 == "host" { print $1 }'
+}
+# Waits until the hub's port refuses and each process given has ended, and says which did not.
+# `agent-fleet ps` cannot tell: with the hub gone it answers from the replica and succeeds.
+await_gone() {
+  until_at=$(($(date +%s) + ${SETUP_E2E_GONE_SECONDS:-30}))
+  while :; do
+    rc=0
+    curl -s -o /dev/null -m 2 "http://127.0.0.1:$port/" || rc=$?
+    alive=
+    for p in "$@"; do
+      if kill -0 "$p" 2>/dev/null; then alive="$alive $p"; fi
+    done
+    if [ "$rc" -eq 7 ] && [ -z "$alive" ]; then return 0; fi
+    if [ "$(date +%s)" -ge "$until_at" ]; then
+      [ "$rc" -eq 7 ] || echo "setup-e2e: the hub's port $port still does not refuse (curl exit $rc)" >&2
+      [ -z "$alive" ] || echo "setup-e2e: the old host still runs:$alive" >&2
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
 # A restart of the machine: the server and all in it are gone. One command brings the fleet back.
+old=$(hosts)
+[ -n "$old" ] || { echo "setup-e2e: no host process found before the restart" >&2; exit 1; }
 run herdr server stop >/dev/null
-for i in $(seq 1 30); do run agent-fleet ps >/dev/null 2>&1 || break; sleep 1; done
+# shellcheck disable=SC2086
+await_gone $old
 show
 [ "$code" -eq 0 ]
 for line in "started the herdr server" "started the hub" "started the host" "the coordinator is up"; do
