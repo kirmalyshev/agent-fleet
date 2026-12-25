@@ -28,6 +28,9 @@ pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
 pub use leads::{DAY_CAP, LeadPhase, LeadSlot, START_CAP, START_GRACE};
+#[cfg(test)]
+pub use load::area;
+pub use load::{ANSWERS_KEPT, CARD, LeadLoad, Wait};
 pub use restarts::Restart;
 
 mod asks;
@@ -38,6 +41,7 @@ mod gates;
 mod given;
 mod jobs;
 mod leads;
+mod load;
 mod mail;
 mod org;
 pub(crate) mod pr;
@@ -163,6 +167,9 @@ pub struct State {
     /// each one's holder, its last starts and its phase (`leads::LeadPhase`).
     #[serde(default)]
     pub standing_leads: BTreeMap<String, LeadSlot>,
+    /// What waits on each lead, and where its reports' trees change files (#2009).
+    #[serde(default)]
+    pub lead_load: LeadLoad,
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
@@ -1750,10 +1757,10 @@ impl State {
             self.canonical(&mut c);
             let c = c.into_event();
             if c != *e {
-                return self.fold_one(&c);
+                return self.fold_counted(&c);
             }
         }
-        self.fold_one(e)
+        self.fold_counted(e)
     }
 
     /// Moves the merge request `e` answers.

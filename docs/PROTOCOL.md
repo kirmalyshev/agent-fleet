@@ -2354,6 +2354,12 @@ Rollout of the machine fleet.toml keys `[coordinator] mcp`, `connectors` and `ru
 read a fleet.toml that sets them. Set them only once the new binary runs on every host that
 reads that file; absent, they change nothing.
 
+`[lead_limits."owner/repo"]` in the machine's fleet.toml (#2009) sets when `agent-fleet leads`
+calls a lead of the repository overloaded: `reports` (10), `waited_hours` (4.0), `oldest_min`
+(30), `hold_min` (30). Rollout of the key `lead_limits`: a binary from before refuses a
+fleet.toml with the table, so set it only once every `agent-fleet` on the machine knows it, and
+remove it before a rollback.
+
 Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
 to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (default
 400000, #1168) and its snapshot is fresh (written in the last 10 minutes) and at or over the
