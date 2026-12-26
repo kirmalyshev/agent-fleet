@@ -889,12 +889,14 @@ pub enum TellKind {
     OrphanPr,
     /// #848: the coordinator tick's word to a PR's agent that its checks ended.
     Checks,
+    /// #2173: a card that waits on the operator, brought to the coordinator's conversation.
+    Card,
     Other,
 }
 
 impl TellKind {
     /// Every named kind and its wire spelling.
-    pub const NAMED: [(TellKind, &'static str); 53] = [
+    pub const NAMED: [(TellKind, &'static str); 54] = [
         (Self::Ready, "READY"),
         (Self::Done, "DONE"),
         (Self::Merged, "MERGED"),
@@ -948,6 +950,7 @@ impl TellKind {
         (Self::Hold, "HOLD"),
         (Self::OrphanPr, "orphan-pr"),
         (Self::Checks, "CHECKS"),
+        (Self::Card, "CARD"),
     ];
 
     /// The wire spelling of a named kind; `Other` has none, so naming it fails the build.

@@ -9,6 +9,7 @@ import {commands, type Command} from './commands.ts';
 import {FILTER} from './Filter.tsx';
 import {setFilter} from './inboxStore.ts';
 import {KeyList} from './KeyList.tsx';
+import {hasMessageField} from './composing.ts';
 import {read, type Does, type Focus, type Waiting} from './keys.ts';
 import {marker} from './mark.ts';
 import {openStartNew} from './StartNew.tsx';
@@ -140,7 +141,7 @@ export function BoardKeys({
   return (
     <>
       {used.menu && <CommandMenu isOpen={open === 'menu'} onOpenChange={is => setOpen(is ? 'menu' : null)} all={all} icons={views} onRun={run} />}
-      {used.help && <KeyList isOpen={open === 'help'} onOpenChange={is => setOpen(is ? 'help' : null)} />}
+      {used.help && <KeyList isOpen={open === 'help'} hasField={hasMessageField(!!board?.pane_message_field)} onOpenChange={is => setOpen(is ? 'help' : null)} />}
     </>
   );
 }

@@ -536,14 +536,14 @@ async fn main() -> Result<()> {
             }
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
             // A broken fleet.toml never keeps the hub down: the switch is off then.
-            let open_asks = match crate::fleet_config::machine_dir(&ctx.cli.instance)
+            let switches = match crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| crate::fleet_config::hub_config(&d))
                 .transpose()
             {
-                Ok(c) => c.is_some_and(|c| c.open_asks),
+                Ok(c) => c.unwrap_or_default(),
                 Err(e) => {
-                    eprintln!("agent-fleet hub: [hub]: {e:#}; not opening asks in the browser");
-                    false
+                    eprintln!("agent-fleet hub: [hub]: {e:#}; going by its defaults");
+                    Default::default()
                 }
             };
             let phones = match crate::fleet_config::machine_dir(&ctx.cli.instance)
@@ -564,7 +564,7 @@ async fn main() -> Result<()> {
                 &db,
                 hub_file.as_deref(),
                 tokens,
-                open_asks,
+                switches,
                 host,
                 ctx.cli.instance.clone(),
                 phones,
@@ -966,11 +966,22 @@ async fn main() -> Result<()> {
             flow,
             disk,
             did,
+            tokens,
+            parts,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *did {
+            if *tokens {
+                let state = client.state().await?;
+                let days = since.map_or(14, |s| s.unsigned_abs().div_ceil(86_400));
+                let v = tokens::report::report(&state, chrono::Utc::now().date_naive(), days);
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", tokens::report::render(&v, *parts));
+                }
+            } else if *did {
                 let v = client.did().await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);

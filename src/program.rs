@@ -43,6 +43,9 @@ pub(crate) struct Program {
     /// The tell that was the prompt of the turn its `Stop` hook just ended, read from the
     /// session's transcript (#2160); `None`: it does not prove that, so the tell is rung again.
     pub turn_prompt: Option<fn(&std::path::Path) -> Option<String>>,
+    /// What Shift+Enter in its pane types (#2093): the bytes its input box takes for a new line;
+    /// `None`: not known, and the terminal's own Enter goes to it.
+    pub newline: Option<&'static str>,
     /// How its screen is read.
     pub screen: screen::ProgramScreen,
     /// How it is started, resumed and made the coordinator.

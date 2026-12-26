@@ -26,6 +26,7 @@ pub(super) const CODEX: Program = Program {
     cache_dir: Some("codex"),
     ends_turn_with: Some(StuckCause::Quota),
     turn_prompt: None,
+    newline: Some("\n"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
         state: StateReader::Notice(codex_screen),

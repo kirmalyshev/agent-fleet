@@ -24,6 +24,7 @@ pub(super) const AGY: Program = Program {
     cache_dir: None,
     ends_turn_with: Some(StuckCause::Quota),
     turn_prompt: None,
+    newline: Some("\n"),
     screen: ProgramScreen {
         blocking: None,
         state: StateReader::Plain(agy_screen),

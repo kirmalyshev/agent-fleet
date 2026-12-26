@@ -919,5 +919,6 @@ fn count_within(data_dir: &Path, folder: &Path, now: DateTime<Utc>, limit: Durat
 }
 
 mod codex;
+pub mod report;
 #[cfg(test)]
 mod tests;
