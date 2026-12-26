@@ -2,3 +2,4 @@
 // tab is wanted. It takes React, Astryx and the page's own stores from the page: nothing is in
 // both (vite.config.ts). More can move here (#2090).
 export {GoalsTab} from './tabs/Goals.tsx';
+export {GivenGoalLine, GoalsInbox} from './tabs/InboxGoals.tsx';

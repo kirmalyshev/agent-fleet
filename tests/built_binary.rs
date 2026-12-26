@@ -1839,6 +1839,49 @@ fn run_heavy_without_a_section_runs_at_once() {
     assert!(!home.path().join("data/heavy.waiting").exists());
 }
 
+/// #2367: a heavy job and what it starts run below the person's own programs, unless the
+/// machine's fleet.toml switches that off.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_heavy_runs_below_unless_switched_off() {
+    // The priority where a clamp lowers it, the niceness elsewhere.
+    let probe = if cfg!(target_os = "macos") {
+        "ps -o pri= -p $$"
+    } else {
+        "nice"
+    };
+    let script = format!("sh -c '{probe}; true'; true");
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let said = |mut c: Command| -> i32 {
+        let out = c.args(["-c", &script]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let heavy = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(["run", "--heavy", "--", "sh"])
+            .env("HOME", home.path())
+            .env("AGENT_FLEET_HOME", home.path().join("data"))
+            .env("AGENT_FLEET_CONFIG_DIR", &config)
+            .env_remove("AGENT_FLEET_INSTANCE");
+        c
+    };
+    let lowered = said(heavy());
+    if cfg!(target_os = "macos") {
+        assert!(lowered <= 20, "priority {lowered}");
+    } else {
+        assert!(lowered >= 10, "niceness {lowered}");
+    }
+    std::fs::write(
+        config.join("fleet.toml"),
+        "brief = \"brief.md\"\n[priority]\nlower = false\n",
+    )
+    .unwrap();
+    // As the test itself runs, which may be lowered already.
+    assert_eq!(said(heavy()), said(Command::new("sh")));
+}
+
 /// `run --heavy` with `[heavy]` in the machine's fleet.toml queues on the machine-wide dir:
 /// the empty queue admits at once, the running mark names the job's pid, and its seat is
 /// taken in the lock the host reports.
@@ -2818,4 +2861,157 @@ fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert_eq!(senders(), ["agent:h/fleet/coordinator"; 3]);
+}
+
+/// #2272: std's `eprintln!` panics when the write fails, which ended a hub at its first line on a
+/// full disk or once its pane was gone. The line is lost and the hub serves.
+#[test]
+fn a_hub_whose_stderr_cannot_be_written_serves_all_the_same() {
+    let gone_pane = || {
+        let (read, write) = std::io::pipe().unwrap();
+        drop(read);
+        std::process::Stdio::from(write)
+    };
+    // /dev/full is Linux's: a full disk.
+    let full = std::fs::File::options().write(true).open("/dev/full");
+    let full = full.ok().map(|f| ("a full disk", f.into()));
+    assert_eq!(full.is_some(), std::path::Path::new("/dev/full").exists());
+    for (what, stderr) in [Some(("a gone pane", gone_pane())), full]
+        .into_iter()
+        .flatten()
+    {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let sock = HubSocket::new();
+        let addr = sock.addr.clone();
+        let db = h.join("hub.db");
+        let mut hub = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        hub.args(["--token-file", h.join("token").to_str().unwrap()])
+            .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("HERDR_ENV")
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr);
+        // `spawn` returns once the hub answers, and fails when it ends first.
+        let mut child = sock.spawn(&mut hub);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let ended = child.try_wait().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ended.is_none(), "{what}: the hub ended: {ended:?}");
+    }
+}
+
+/// #2193: a shell with a chat's thread id and a pane's mark speaks for neither, through every
+/// way a writer is found.
+#[test]
+fn a_chats_shell_with_a_panes_mark_writes_as_nobody() {
+    let home = tempfile::tempdir().unwrap();
+    let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
+        "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
+    std::fs::write(home.path().join("taken-chats.json"), chat.to_string()).unwrap();
+    std::fs::write(home.path().join("token"), "t\n").unwrap();
+    let ask = |thread: &str, named: bool, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        cmd.args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("AGENT_FLEET_HOME", home.path())
+            .env("AGENT_FLEET_HUB", "http://127.0.0.1:1")
+            .env("T3CODE_THREAD_ID", thread)
+            .env("CLAUDECODE", "1")
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w:1")
+            .env("HERDR_SOCKET_PATH", home.path().join("no.sock"))
+            .stdin(std::process::Stdio::null());
+        if named {
+            cmd.env("AGENT_FLEET_AGENT", "agent:h/s/the-panes");
+        }
+        let out = cmd.output().unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // Neither the pane nor the name the pane's shell was given.
+    for named in [false, true] {
+        let (_, err) = ask("c", named, &["read"]);
+        assert!(err.contains("so it is nobody here"), "{err}");
+    }
+    let (out, _) = ask("c", true, &["hook", "unread"]);
+    assert_eq!(out, "");
+    let (_, err) = ask("c", false, &["--as", "agent:h/s/y", "read"]);
+    assert!(!err.contains("nobody here"), "{err}");
+    // A thread no file names: the pane's shell is who it was.
+    let (_, err) = ask("another", false, &["read"]);
+    assert!(err.contains("which agent this pane holds"), "{err}");
+}
+
+/// What a shell of the taken chat "c" gets for `args`, under tmux when `marked`. The hub
+/// answers every request with an empty state and a code.
+fn in_taken_chat(home: &Path, marked: bool, args: &[&str], stdin: &str) -> Output {
+    use std::io::Write;
+    let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
+        "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
+    std::fs::write(home.join("taken-chats.json"), chat.to_string()).unwrap();
+    std::fs::write(home.join("token"), "t\n").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    cmd.args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("AGENT_FLEET_HOME", home)
+        .env(
+            "AGENT_FLEET_HUB",
+            // An empty state, and for `ui --link` a code.
+            hub_answering(
+                "200 OK",
+                r#"{"last":null,"hosts":{},"tasks":{},"blockers":{},"mail":{},"worktrees":{},"worktree_procs":{},"unknown":0,"agents":{},"asks":{},"code":"0123456789abcdef"}"#,
+            ),
+        )
+        .env("T3CODE_THREAD_ID", "c")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if marked {
+        cmd.env("TMUX_PANE", "%1");
+    }
+    let mut child = cmd.spawn().unwrap();
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_marked_chat_does_not_ask_for_a_restart_as_the_host() {
+    let home = tempfile::tempdir().unwrap();
+    let out = in_taken_chat(home.path(), true, &["restart", "--all"], "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("so it is nobody here"), "{err}");
+}
+
+#[test]
+fn no_taken_chat_gets_the_operators_sign_in_address() {
+    let home = tempfile::tempdir().unwrap();
+    for marked in [false, true] {
+        let out = in_taken_chat(home.path(), marked, &["ui", "--link"], "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("signs in as the operator"),
+            "{marked}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn the_kill_guard_holds_in_a_marked_chat() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".git")).unwrap();
+    let call = serde_json::json!({"tool_name": "Bash", "cwd": home.path(),
+        "tool_input": {"command": "git checkout x"}});
+    let out = in_taken_chat(home.path(), true, &["hook", "bash"], &call.to_string());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
 }

@@ -83,3 +83,15 @@ pub fn write_script(path: &std::path::Path, body: &str) {
         .success();
     assert!(ok, "write {}", path.display());
 }
+
+/// Copies a program from a child process, for the same reason as `write_script`.
+#[allow(dead_code)] // Not every test binary copies one.
+pub fn copy_program(from: &std::path::Path, to: &std::path::Path) {
+    let ok = std::process::Command::new("cp")
+        .arg(from)
+        .arg(to)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "copy {}", to.display());
+}

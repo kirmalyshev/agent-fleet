@@ -190,6 +190,8 @@ pub(crate) enum Cmd {
     Found {
         #[arg(long)]
         json: bool,
+        #[command(flatten)]
+        change: FoundChange,
     },
     /// What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last.
     Top,
@@ -246,7 +248,7 @@ pub(crate) enum Cmd {
     Setup {
         /// Only print the steps for the agent that sets the fleet up for a person, as this
         /// version does it. Looks at nothing and changes nothing.
-        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed"])]
+        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed", "service"])]
         guide: bool,
         /// Only look: each thing in one line. Changes nothing; exits 1 while something is to fix.
         #[arg(long, conflicts_with_all = ["remove", "repo", "checkout", "program", "port"])]
@@ -279,6 +281,11 @@ pub(crate) enum Cmd {
         /// knows it only from whoever passes this: it cannot prove that a person said it.
         #[arg(long, value_enum, conflicts_with_all = ["check", "remove"])]
         agreed: Vec<onboard::Agreed>,
+        /// Make the hub, the host and, with tmux, its server services that start with the
+        /// computer. Linux with systemd; needs `--agreed services` or a yes typed here. A fleet
+        /// that already runs is not moved yet.
+        #[arg(long, conflicts_with_all = ["check", "remove"])]
+        service: bool,
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
@@ -1033,6 +1040,37 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: Option<DevicesCmd>,
     },
+}
+
+/// Taking a found T3 Code chat into the fleet, and giving it back (#2193).
+#[derive(clap::Args, Debug)]
+pub(crate) struct FoundChange {
+    /// Take this chat in, by its id. It needs every option below, and the person's yes: a card
+    /// for them whose text holds this line, answered `Take them in`:
+    /// `take <id> started <time> as <name> repo <owner/repo> profile <profile> lead <agent>`.
+    #[arg(long, requires_all = ["started", "name", "repo", "profile", "lead", "card"])]
+    pub take: Option<String>,
+    /// When the chat started, as `found --json` says it.
+    #[arg(long, requires = "take")]
+    pub started: Option<String>,
+    /// Its agent's name, one no agent had before.
+    #[arg(long, requires = "take")]
+    pub name: Option<String>,
+    #[arg(long, requires = "take")]
+    pub repo: Option<String>,
+    #[arg(long, requires = "take")]
+    pub profile: Option<String>,
+    #[arg(long, requires = "take")]
+    pub lead: Option<String>,
+    /// The `ask.raised` id of the card the person answered.
+    #[arg(long, requires = "take")]
+    pub card: Option<String>,
+    /// The host session it is an agent of; default: its lead's, on this machine.
+    #[arg(long, requires = "take")]
+    pub session: Option<String>,
+    /// Give the taken chat of this name back. The chat itself is not touched.
+    #[arg(long, conflicts_with = "take")]
+    pub release: Option<String>,
 }
 
 #[derive(Subcommand)]

@@ -48,6 +48,15 @@ pub fn untrusted(dir: &Path, args: &[&str]) -> Command {
     command(dir, &[&OFF[..], args].concat())
 }
 
+/// The default branch of the checkout at `root`, as `origin/HEAD` names it (as last cloned or
+/// set); `None` where it names none.
+pub(crate) fn default_branch(root: &Path) -> Option<String> {
+    let head = ["symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD"];
+    let out = untrusted(root, &head).output().ok()?;
+    let name = String::from_utf8(out.stdout).ok()?;
+    name.trim().strip_prefix("origin/").map(String::from)
+}
+
 /// `command`, to be awaited.
 pub fn command_async(dir: &Path, args: &[&str]) -> tokio::process::Command {
     command(dir, args).into()

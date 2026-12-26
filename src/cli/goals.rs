@@ -117,17 +117,6 @@ pub(crate) async fn goals(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// What `goal give` to the holder says: it changes nothing.
-fn has_already(g: &Goal, lead: &str, goal: &str) -> String {
-    let asks = match g.phase() {
-        GoalPhase::Closing(_) => {
-            " and asks to close it; tell it what is missing, or the person presses Not yet"
-        }
-        _ => "",
-    };
-    format!("{lead} has {goal} already{asks}")
-}
-
 /// The proposal to close that `goal return` answers.
 fn returns(state: &State, goal: &str) -> Result<String> {
     match open_goal(state, goal)?.phase() {
@@ -225,7 +214,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             };
             let held = open_goal(&state, &goal)?;
             if held.answers().lead() == Some(given.lead.as_str()) {
-                println!("{}", has_already(held, &given.lead, &goal));
+                println!("{}", held.has_already(&goal, &given.lead));
                 return Ok(());
             }
             (goal, Known::GoalGiven(given))
@@ -446,7 +435,7 @@ mod tests {
             left: None,
         });
         says(&mut s, lead, closing, None);
-        let held = has_already(&s.goals["goal:a"], lead, "goal:a");
+        let held = s.goals["goal:a"].has_already("goal:a", lead);
         assert!(held.contains("asks to close it"), "{held}");
 
         let back = Known::GoalReturned(GoalReturned {

@@ -20,7 +20,9 @@ use crate::client::Refused;
 use crate::event::*;
 use crate::host::{Busy, Host};
 use crate::mux::herdr_call;
+use crate::service_unit::Away;
 use crate::state::{SPAWN_EXPIRED, Spawn, State};
+use std::sync::atomic::Ordering;
 
 mod grok;
 mod pane;
@@ -343,7 +345,10 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
     if !script.is_file() {
         bail!("ready script {ready:?} is not in {}", checkout.display());
     }
-    let mut cmd = tokio::process::Command::new(&script);
+    // A ready script builds: below the person's own programs, as a heavy job (#2367).
+    let lower = crate::fleet_config::lowers();
+    let mut cmd =
+        tokio::process::Command::from(crate::platform::class_command(script.as_os_str(), lower));
     cmd.args(args).arg(worktree).current_dir(worktree);
     let out = crate::kill::limited(cmd, Duration::from_secs(15 * 60))
         .await
@@ -877,6 +882,21 @@ async fn run_spawn(
             &r.name,
         )
         .await?;
+    }
+    // Best effort: a pane that refuses it costs the person's windows their lead, not the spawn.
+    if shell
+        && host.cfg.lower
+        && let Err(e) = lower(
+            &host.cfg.mux,
+            made.pane.as_deref().unwrap_or_default(),
+            &r.name,
+        )
+        .await
+    {
+        eprintln!(
+            "agent-fleet host: spawn {}: not at a lower class: {e:#}",
+            r.name
+        );
     }
     let identity = pane_identity(&host.cfg.mux, &r.agent);
     prof.env.extend(identity.clone());
@@ -1892,6 +1912,24 @@ async fn start_and_run(
         Err(e) => {
             eprintln!("agent-fleet host: spawn {id}: no view of the log: {e:#}");
             seen.remove(id);
+            return;
+        }
+    }
+    // With tmux's server a unit of its own (#1901), nothing starts until that one has it. While
+    // it is on its way the request stays as it is, with no start written and nothing tried, until
+    // the server answers or the request is too old; a unit that is down is said.
+    match host.cfg.mux.server_away().await {
+        None => host.awaits_server.store(false, Ordering::Relaxed),
+        Some((name, Away::OnItsWay)) => {
+            if !host.awaits_server.swap(true, Ordering::Relaxed) {
+                eprintln!("agent-fleet host: spawn {id}: waits for {name} to have its server");
+            }
+            seen.remove(id);
+            return;
+        }
+        Some((name, Away::Down)) => {
+            let why = crate::service_unit::words(&name, Away::Down);
+            reject(host, id, sp, &why, state).await;
             return;
         }
     }
@@ -3375,6 +3413,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act,
@@ -5371,6 +5410,42 @@ profile = "devin"
                 && r.worktree.as_deref() == Some(real.as_str())
         );
         assert_eq!(r.branch, None, "the requested branch is not named");
+    }
+
+    /// #2367: the pane's shell is lowered before any setup line, over which a new shell's
+    /// startup files would otherwise go.
+    #[tokio::test]
+    async fn a_spawn_lowers_the_panes_shell_before_its_setup() {
+        let Some(line) = crate::platform::FACTS.lower_shell else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (mut host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        Arc::get_mut(&mut host).unwrap().cfg.lower = true;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        let calls = stub.calls.lock().unwrap().clone();
+        let sent: Vec<&str> = calls
+            .iter()
+            .filter_map(|(_, p)| p["text"].as_str())
+            .collect();
+        let at = |what: &str| sent.iter().position(|t| t.contains(what));
+        let lowered = at(line).expect("the lowering line");
+        assert!(lowered < at("export ").expect("the setup"), "{sent:?}");
     }
 
     #[tokio::test]
@@ -9946,6 +10021,52 @@ profile = "devin"
                 _ => None,
             })
             .collect()
+    }
+
+    /// A host whose tmux server has a unit that says `says`, and no server.
+    fn host_without_server(dir: &std::path::Path, says: Away) -> Arc<Host> {
+        let file = dir.join("unit");
+        std::fs::write(&file, crate::service_unit::MARK).unwrap();
+        let instance = format!("t{}-{says:?}", std::process::id());
+        let tmux = crate::mux::Tmux::new(&instance, "s").unwrap();
+        let mut cfg = host_cfg(dir, dir.join("no"), true);
+        // As a host builds it: the agents' port inside the joined one.
+        let port = crate::mux::Mux::Tmux(Arc::new(tmux.under_unit(&file, says)));
+        cfg.mux = port.with_seat(dir, "s", "i");
+        host_of(dir, cfg)
+    }
+
+    /// #1901: while tmux's unit is on its way the request stays as it was, with nothing
+    /// started and nothing tried; with the unit down it is answered, in words.
+    #[tokio::test]
+    async fn a_spawn_waits_for_the_units_server_and_is_refused_when_it_is_down() {
+        for says in [Away::OnItsWay, Away::Down] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = host_without_server(dir.path(), says);
+            let id = asked(&host, &req(None));
+            let mut seen = HashSet::from([id.clone()]);
+            start_and_run(
+                &host,
+                &id,
+                &spawn_of(req(None)),
+                &State::default(),
+                RUN,
+                &mut seen,
+            )
+            .await;
+            assert!(started_recorded(&host).is_empty(), "{says:?}");
+            match says {
+                Away::OnItsWay => {
+                    assert!(result(&host).is_none());
+                    assert!(!seen.contains(&id), "the next pass takes it again");
+                }
+                Away::Down => {
+                    let error = result(&host).unwrap().error.unwrap();
+                    assert!(error.contains("is not running"), "{error}");
+                    assert!(error.contains("systemctl --user start"), "{error}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
