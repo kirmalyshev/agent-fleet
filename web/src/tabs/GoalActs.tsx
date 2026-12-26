@@ -157,12 +157,13 @@ export function Give({goal, leads, token, onClose}: WindowProps & {leads: string
 }
 
 function Move({goal, projects, token, onClose}: WindowProps & {projects: string[]}) {
-  const [project, setProject] = useState(projects[0]);
+  // Nothing is chosen for the person: a quick press would move it to whatever stands first.
+  const [project, setProject] = useState<string>();
   const press = usePress(token);
   return (
-    <Window title="Move to another project" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Move" onPress={() => void press.send({do: 'move', goal: goal.id, project}, onClose)} /></>}>
+    <Window title="Move to another project" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Move" isOff={!project} onPress={() => void press.send({do: 'move', goal: goal.id, project: project!}, onClose)} /></>}>
       <Words>{goal.words.text}</Words>
-      <Selector label="Project" value={project} onChange={setProject} options={projects.map(name => ({value: name, label: name}))} />
+      <Selector label="Project" placeholder="Choose a project" value={project} onChange={setProject} options={projects.map(name => ({value: name, label: name}))} />
       <Note>Its tasks stay under it. The words and the lead stay.</Note>
     </Window>
   );
@@ -221,12 +222,12 @@ type Choice = {id: string; text: string};
 
 /** The goal a task is under: one is chosen, and the hub moves it there. */
 function UnderGoal({task, goals, token, onSent, onClose}: {task: {id: string; title: string}; goals: Choice[]; token: string; onSent?: () => void; onClose: () => void}) {
-  const [goal, setGoal] = useState(goals[0]?.id ?? '');
+  const [goal, setGoal] = useState<string>();
   const press = usePress(token);
   return (
-    <Window title="Put under a goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Put it there" isOff={!goal} onPress={() => void (onSent?.(), press.send({do: 'task', task: task.id, goal}, onClose))} /></>}>
+    <Window title="Put under a goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Put it there" isOff={!goal} onPress={() => void (onSent?.(), press.send({do: 'task', task: task.id, goal: goal!}, onClose))} /></>}>
       <Words>{task.title}</Words>
-      <Selector label="Goal" value={goal} onChange={setGoal} options={goals.map(g => ({value: g.id, label: g.text}))} />
+      <Selector label="Goal" placeholder="Choose a goal" value={goal} onChange={setGoal} options={goals.map(g => ({value: g.id, label: g.text}))} />
     </Window>
   );
 }

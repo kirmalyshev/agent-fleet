@@ -337,6 +337,10 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       assert.deepEqual(without(sent[1]), {do: 'give', goal: CHECKOUT, lead: 'agent:studio/acme/search-lead'});
       await tab.getByRole('button', {name: 'Change'}).click();
       await tab.getByRole('menuitem', {name: 'Move to another project'}).click();
+      // Nothing is chosen at first, and nothing can be pressed until something is.
+      assert.equal(await tab.getByRole('button', {name: 'Move', exact: true}).isDisabled(), true);
+      await tab.getByRole('dialog').getByRole('combobox').click();
+      await tab.getByRole('option', {name: 'search'}).click();
       await tab.getByRole('button', {name: 'Move', exact: true}).click();
       await until(tab, () => sent.length === 3);
       assert.deepEqual(without(sent[2]), {do: 'move', goal: CHECKOUT, project: 'search'});
@@ -372,9 +376,12 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       await tab.getByText('Update the payment library').waitFor();
       await fits(tab);
       await tab.getByRole('button', {name: 'Put under a goal'}).first().click();
+      assert.equal(await tab.getByRole('button', {name: 'Put it there'}).isDisabled(), true);
+      await tab.getByRole('dialog').getByRole('combobox').click();
+      // A goal of this project comes first.
+      await tab.getByRole('option').first().click();
       await tab.getByRole('button', {name: 'Put it there'}).click();
       await until(tab, () => sent.length === 1);
-      // A goal of this project comes first.
       assert.deepEqual(without(sent[0]), {do: 'task', task: noGoal().tasks[0].id, goal: CHECKOUT});
       await tab.evaluate(to => void (location.hash = to), goal);
       await tab.getByRole('button', {name: 'Goal of “Card field: say what is wrong while it is typed”'}).click();
@@ -429,6 +436,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       board = {...board, given: {...board.given!, sent: [{id: 't1', press: 'p1', text: 'People should be able to send things back', since: new Date().toISOString(), state: 'read', goal: {id: CHECKOUT, project: 'storefront', text: WORDS, version: 1, isNew: false}}]}};
       await tab.getByRole('button', {name: 'Move', exact: true}).click();
       await fits(tab);
+      assert.equal(await tab.getByRole('dialog').getByRole('button', {name: 'Move', exact: true}).isDisabled(), true);
       await tab.getByRole('dialog').getByRole('combobox').click();
       await tab.getByRole('option', {name: 'No goal'}).click();
       answer(409, {error: 'it is under no goal', now: new Date().toISOString()});

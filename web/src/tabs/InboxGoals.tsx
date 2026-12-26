@@ -101,12 +101,12 @@ function MoveGiven({given, at, goals, token, onClose}: {given: {id: string; text
     ...goals.projects.filter(p => !at.isNew || p.name !== at.project).map(p => ({value: `new ${p.name}`, label: `New goal in ${p.name}`})),
     {value: 'none', label: 'No goal'},
   ];
-  const [to, setTo] = useState(options[0].value);
+  const [to, setTo] = useState<string>();
   const press = usePress(token);
   return (
-    <Window title="Move" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Move" onPress={() => void press.send({do: 'given', given: given.id, to: to === 'none' ? 'none' : to.startsWith('new ') ? {new: to.slice(4)} : {goal: to}}, onClose)} /></>}>
+    <Window title="Move" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Move" isOff={!to} onPress={() => void press.send({do: 'given', given: given.id, to: to! === 'none' ? 'none' : to!.startsWith('new ') ? {new: to!.slice(4)} : {goal: to!}}, onClose)} /></>}>
       <Words>{given.text}</Words>
-      <Selector label="Where it belongs" value={to} onChange={setTo} options={options} />
+      <Selector label="Where it belongs" placeholder="Choose" value={to} onChange={setTo} options={options} />
     </Window>
   );
 }
