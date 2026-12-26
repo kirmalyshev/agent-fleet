@@ -83,7 +83,7 @@ pub(super) async fn run(
     match at {
         At::GoingBack { why } => moving.back(why).await,
         At::Services if answers.no_service => {
-            moving.no_open_work().await?;
+            moving.no_open_work(at).await?;
             moving.agree(at, answers, person).await?;
             moving.enter(At::GoingBack { why: Back::Asked })?;
             moving.back(Back::Asked).await
@@ -101,7 +101,7 @@ pub(super) async fn run(
             lasting(kind)?;
             // Not asked while the hub or the host is on its way: there may be no hub to ask.
             if matches!(at, At::Panes | At::Written | At::HubMoved) {
-                moving.no_open_work().await?;
+                moving.no_open_work(at).await?;
             }
             moving.agree(at, answers, person).await?;
             let Err(failed) = moving.forward(at).await else {
@@ -169,8 +169,13 @@ impl<'a> Move<'a> {
         run::enter(&self.ctx.paths.dir, self.attempt, at)
     }
 
-    async fn no_open_work(&self) -> Result<()> {
+    async fn no_open_work(&self, at: At) -> Result<()> {
         let Some(known) = state(self.ctx).await else {
+            // A move that was broken off may have left no hub, after a restart for one: only
+            // finishing it brings one back.
+            if !needs_hub(at) {
+                return Ok(());
+            }
             return Err(Halt::failed(
                 "the hub does not answer, so whether something is on its way is not known; \
                  nothing was changed",
@@ -582,6 +587,11 @@ impl<'a> Move<'a> {
     }
 }
 
+/// Whether nothing is started from `at` without a hub to ask what is on its way.
+fn needs_hub(at: At) -> bool {
+    matches!(at, At::Panes | At::Services)
+}
+
 /// A unit's command as a pane's line takes it: without the program and the instance, which the
 /// line names itself.
 fn pane_args<'a>(command: &'a [String], instance: &str) -> Vec<&'a str> {
@@ -780,6 +790,12 @@ mod tests {
         ] {
             assert!(all.contains(said), "{said}: {all}");
         }
+    }
+
+    #[test]
+    fn a_move_on_its_way_is_finished_with_no_hub() {
+        assert!(needs_hub(At::Panes) && needs_hub(At::Services));
+        assert!(!needs_hub(At::Written) && !needs_hub(At::HubMoved));
     }
 
     #[test]
