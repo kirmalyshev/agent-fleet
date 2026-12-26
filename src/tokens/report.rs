@@ -1,0 +1,355 @@
+//! `agent-fleet stats --tokens` (#1721): `State.tokens` summed per task, per lead with its team,
+//! and per day and model. Output and input are never added together.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{Days, NaiveDate};
+use serde::Serialize;
+
+use crate::agent_id::short;
+use crate::event::{Level, TokenGap};
+use crate::state::{State, TokenCount};
+
+/// The task rows printed; `--json` has them all.
+const TASKS_SHOWN: usize = 20;
+
+/// A sum of counts. An absent count adds nothing and names why the sum is partial.
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Sum {
+    pub input: u64,
+    pub cache_write: u64,
+    pub cache_read: u64,
+    pub output: u64,
+    /// Why the sum is partial; empty when it is whole.
+    pub partial: BTreeSet<&'static str>,
+}
+
+const NO_COUNTS: &str = "a program that tells no counts did some of the work";
+const UNREAD: &str = "a session file could not be read, or was gone";
+const ABSENT: &str = "a program does not tell one of the four counts";
+
+impl Sum {
+    fn add(&mut self, c: &TokenCount) {
+        for (to, n) in [
+            (&mut self.input, c.input),
+            (&mut self.cache_write, c.cache_write),
+            (&mut self.cache_read, c.cache_read),
+            (&mut self.output, c.output),
+        ] {
+            match n {
+                Some(n) => *to = to.saturating_add(n),
+                None => {
+                    self.partial.insert(ABSENT);
+                }
+            }
+        }
+    }
+
+    fn gaps<'a>(&mut self, gaps: impl IntoIterator<Item = &'a TokenGap>) {
+        for g in gaps {
+            self.partial.insert(match g {
+                TokenGap::Program => NO_COUNTS,
+                TokenGap::Unread => UNREAD,
+            });
+        }
+    }
+
+    pub fn all_input(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_write)
+            .saturating_add(self.cache_read)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TaskRow {
+    pub task: String,
+    pub title: String,
+    #[serde(flatten)]
+    pub sum: Sum,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LeadRow {
+    pub lead: String,
+    /// The agents under it that spent, by declared role, at any depth.
+    pub agents: usize,
+    pub own_output: u64,
+    /// The lead and its team.
+    #[serde(flatten)]
+    pub sum: Sum,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DayRow {
+    pub day: NaiveDate,
+    pub model: String,
+    #[serde(flatten)]
+    pub sum: Sum,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+pub struct Report {
+    /// The first and the last day counted; absent when nothing is.
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+    pub total: Sum,
+    /// The share of agents that held no task, a lead's own work among it.
+    pub no_task: Sum,
+    /// Largest output first.
+    pub tasks: Vec<TaskRow>,
+    /// Largest team output first. A lead's row holds the rows of the leads under it.
+    pub leads: Vec<LeadRow>,
+    pub days: Vec<DayRow>,
+}
+
+/// The counts of the `days` days that end at `today`.
+pub fn report(state: &State, today: NaiveDate, days: u64) -> Report {
+    let start = today
+        .checked_sub_days(Days::new(days.saturating_sub(1)))
+        .unwrap_or(NaiveDate::MIN);
+    let mut r = Report::default();
+    let mut tasks: BTreeMap<&str, Sum> = BTreeMap::new();
+    let mut agents: BTreeMap<&str, Sum> = BTreeMap::new();
+    let mut models: BTreeMap<(NaiveDate, &str), Sum> = BTreeMap::new();
+    for (&day, entries) in state.tokens.days.range(start..) {
+        r.from.get_or_insert(day);
+        r.to = Some(day);
+        for e in entries {
+            let task = match &e.task {
+                Some(t) => tasks.entry(t).or_default(),
+                None => &mut r.no_task,
+            };
+            let agent = agents.entry(&e.agent).or_default();
+            for s in [task, agent, &mut r.total] {
+                s.gaps(&e.gaps);
+                e.models.iter().for_each(|c| s.add(c));
+            }
+            for c in &e.models {
+                let s = models.entry((day, &c.model)).or_default();
+                s.gaps(&e.gaps);
+                s.add(c);
+            }
+        }
+    }
+
+    r.tasks = tasks
+        .into_iter()
+        .map(|(id, sum)| TaskRow {
+            task: id.to_string(),
+            title: state.tasks.get(id).map_or("", |t| &t.title).to_string(),
+            sum,
+        })
+        .collect();
+    r.tasks.sort_by_key(|t| std::cmp::Reverse(t.sum.output));
+
+    // A lead is one of a lead level, or one that an agent that spent stands under.
+    let chains: BTreeMap<&str, Vec<&str>> = agents.keys().map(|&a| (a, state.chain(a))).collect();
+    let mut leads: BTreeSet<&str> = chains.values().flatten().copied().collect();
+    leads.extend(agents.keys().filter(|a| {
+        state
+            .roles
+            .get(**a)
+            .is_some_and(|r| r.level != Level::Implementer)
+    }));
+    r.leads = leads
+        .into_iter()
+        .map(|lead| {
+            let mut row = LeadRow {
+                lead: lead.to_string(),
+                agents: 0,
+                own_output: agents.get(lead).map_or(0, |s| s.output),
+                sum: Sum::default(),
+            };
+            for (&a, s) in &agents {
+                let under = chains[a].contains(&lead);
+                if under || a == lead {
+                    row.agents += usize::from(under && a != lead);
+                    row.sum.input = row.sum.input.saturating_add(s.input);
+                    row.sum.cache_write = row.sum.cache_write.saturating_add(s.cache_write);
+                    row.sum.cache_read = row.sum.cache_read.saturating_add(s.cache_read);
+                    row.sum.output = row.sum.output.saturating_add(s.output);
+                    row.sum.partial.extend(&s.partial);
+                }
+            }
+            row
+        })
+        .collect();
+    r.leads.sort_by_key(|l| std::cmp::Reverse(l.sum.output));
+
+    r.days = models
+        .into_iter()
+        .map(|((day, model), sum)| DayRow {
+            day,
+            model: model.to_string(),
+            sum,
+        })
+        .collect();
+    r
+}
+
+fn count(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..999_950 => format!("{:.1}k", n as f64 / 1e3),
+        999_950..999_950_000 => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{:.2}B", n as f64 / 1e9),
+    }
+}
+
+/// `parts` shows input as its three parts, else as one number.
+pub fn render(r: &Report, parts: bool) -> String {
+    let (Some(from), Some(to)) = (r.from, r.to) else {
+        return "no tokens counted in these days\n".into();
+    };
+    let head = if parts {
+        ["output", "new input", "cache write", "cache read"].as_slice()
+    } else {
+        ["output", "all input"].as_slice()
+    };
+    let head: String = head.iter().map(|h| format!("{h:>12}")).collect();
+    let nums = |s: &Sum| -> String {
+        let n = if parts {
+            vec![s.output, s.input, s.cache_write, s.cache_read]
+        } else {
+            vec![s.output, s.all_input()]
+        };
+        let mark = if s.partial.is_empty() { "" } else { " *" };
+        let n: String = n.iter().map(|&n| format!("{:>12}", count(n))).collect();
+        format!("{n}{mark}")
+    };
+    let mut out = format!("tokens, {from} to {to} (UTC)\n\n");
+    out += &format!("{:<34}{head}\n", "all");
+    out += &format!("{:<34}{}\n", "  total", nums(&r.total));
+    out += &format!("{:<34}{}\n", "  of it on no task", nums(&r.no_task));
+
+    out += &format!("\n{:<34}{head}\n", "per task");
+    for t in r.tasks.iter().take(TASKS_SHOWN) {
+        let name = t.task.strip_prefix("task:").unwrap_or(&t.task);
+        out += &format!("{name:<34}{}  {}\n", nums(&t.sum), t.title);
+    }
+    if r.tasks.len() > TASKS_SHOWN {
+        out += &format!("{} more tasks: --json\n", r.tasks.len() - TASKS_SHOWN);
+    }
+
+    out += &format!(
+        "\n{:<20}{:>6}{:>8}{head}\n",
+        "per lead with team", "agents", "own out"
+    );
+    for l in &r.leads {
+        out += &format!(
+            "{:<20}{:>6}{:>8}{}\n",
+            short(&l.lead),
+            l.agents,
+            count(l.own_output),
+            nums(&l.sum)
+        );
+    }
+
+    out += &format!("\n{:<34}{head}\n", "per day and model");
+    for d in &r.days {
+        let name = format!("{} {}", d.day, d.model);
+        out += &format!("{name:<34}{}\n", nums(&d.sum));
+    }
+
+    if !r.total.partial.is_empty() {
+        out += "\n* partial, the true number is higher:\n";
+        for why in &r.total.partial {
+            out += &format!("  {why}\n");
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{Role, TokenEntry};
+
+    fn entry(agent: &str, task: Option<&str>, output: u64) -> TokenEntry {
+        TokenEntry {
+            agent: agent.into(),
+            task: task.map(Into::into),
+            host: "h".into(),
+            models: vec![TokenCount {
+                model: "m".into(),
+                effort: None,
+                input: Some(1),
+                cache_write: Some(2),
+                cache_read: Some(3),
+                output: Some(output),
+            }],
+            gaps: Default::default(),
+        }
+    }
+
+    #[test]
+    fn sums_by_task_team_and_day_and_says_why_a_total_is_partial() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 3, d).unwrap();
+        let mut s = State::default();
+        for (agent, level, lead) in [
+            ("agent:h/s/root", Level::RootCoordinator, None),
+            ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
+            ("agent:h/s/w", Level::Implementer, Some("agent:h/s/lead")),
+        ] {
+            let role = Role {
+                level,
+                lead: lead.map(Into::into),
+                domain: None,
+                by: "host:h".into(),
+                since: Default::default(),
+            };
+            s.roles.insert(agent.into(), role);
+        }
+        let mut blind = entry("agent:h/s/w", Some("task:p/2"), 0);
+        blind.models[0].output = None;
+        blind.gaps.insert(TokenGap::Program);
+        s.tokens
+            .days
+            .insert(day(1), vec![entry("agent:h/s/w", Some("task:p/1"), 100)]);
+        s.tokens.days.insert(
+            day(9),
+            vec![
+                entry("agent:h/s/w", Some("task:p/1"), 10),
+                entry("agent:h/s/lead", None, 5),
+                blind,
+            ],
+        );
+
+        let all = report(&s, day(9), 30);
+        assert_eq!((all.total.output, all.total.all_input()), (115, 24));
+        assert_eq!(all.no_task.output, 5);
+        assert_eq!(all.tasks[0].task, "task:p/1");
+        assert_eq!(all.tasks[0].sum.output, 110);
+        assert!(all.tasks[0].sum.partial.is_empty());
+        assert_eq!(
+            all.tasks[1].sum.partial,
+            BTreeSet::from([ABSENT, NO_COUNTS])
+        );
+        let lead = all
+            .leads
+            .iter()
+            .find(|l| l.lead.ends_with("/lead"))
+            .unwrap();
+        assert_eq!((lead.agents, lead.own_output, lead.sum.output), (1, 5, 115));
+        let root = all
+            .leads
+            .iter()
+            .find(|l| l.lead.ends_with("/root"))
+            .unwrap();
+        assert_eq!((root.agents, root.own_output, root.sum.output), (2, 0, 115));
+        assert_eq!(all.leads.len(), 2);
+        assert_eq!(all.days.len(), 2);
+
+        // The window drops the first day.
+        assert_eq!(report(&s, day(9), 7).total.output, 15);
+        let text = render(&all, false);
+        assert!(
+            text.contains("* partial") && text.contains(NO_COUNTS),
+            "{text}"
+        );
+        assert!(render(&all, true).contains("cache read"));
+        assert_eq!(count(999_949), "999.9k");
+        assert_eq!(count(999_950), "1.0M");
+    }
+}

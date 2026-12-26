@@ -4,66 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use anyhow::Result;
 
 use crate::state::State;
 
-/// An open PR, as `gh pr list --json number,title,headRefName,isDraft,url,mergeable,
-/// statusCheckRollup` gives it.
-#[derive(Debug, Deserialize)]
-pub struct OpenPr {
-    pub number: u64,
-    pub title: String,
-    #[serde(rename = "headRefName")]
-    pub branch: String,
-    #[serde(rename = "isDraft")]
-    pub draft: bool,
-    pub url: String,
-    /// `MERGEABLE`, `CONFLICTING` or `UNKNOWN`.
-    #[serde(default)]
-    pub mergeable: String,
-    #[serde(rename = "statusCheckRollup", default)]
-    pub checks: Option<Vec<Check>>,
-    /// The head commit; only the coordinator tick asks for it.
-    #[serde(rename = "headRefOid", default)]
-    pub head: String,
-    /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED` or empty; only the tick asks for it.
-    #[serde(rename = "reviewDecision", default)]
-    pub review: String,
-    /// The branch it merges into; only the tick asks for it.
-    #[serde(rename = "baseRefName", default)]
-    pub base: String,
-}
-
-/// A check run (`status`, `conclusion`) or a commit status (`state`).
-#[derive(Debug, Default, Deserialize)]
-pub struct Check {
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    conclusion: Option<String>,
-    #[serde(default)]
-    state: Option<String>,
-    /// A check run's name; a commit status has a `context` instead.
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    context: Option<String>,
-    #[serde(rename = "startedAt", default)]
-    started: Option<String>,
-    #[serde(rename = "completedAt", default)]
-    completed: Option<String>,
-}
-
-impl Check {
-    fn failed(&self) -> bool {
-        matches!(
-            self.conclusion.as_deref(),
-            Some("FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE")
-        ) || matches!(self.state.as_deref(), Some("FAILURE" | "ERROR"))
-    }
-}
+pub use crate::forge::{Check, OpenPr};
 
 /// The first failed check, for a tell that says which one: its name, and `cancelled` or
 /// `failed`.
@@ -83,8 +28,9 @@ pub fn failing(pr: &OpenPr) -> Option<(&str, &'static str)> {
 }
 
 /// #2012: how long `pr`'s checks took: from the first one's start to the end of the last of
-/// `required` (of all when none is), and each one's run. `None` when a required one is missing
-/// or a time is not said.
+/// `required` (of all when none is), and each one's run. `None` when a required one did not run
+/// (missing, or skipped under every entry of its name: the head did not do the work the others
+/// are timed by) or a time is not said.
 pub fn times(pr: &OpenPr, required: &BTreeSet<String>) -> Option<crate::event::CiTimes> {
     let at = |t: &Option<String>| {
         let t = chrono::DateTime::parse_from_rfc3339(t.as_deref()?).ok()?;
@@ -99,10 +45,11 @@ pub fn times(pr: &OpenPr, required: &BTreeSet<String>) -> Option<crate::event::C
         let Some(name) = c.name.as_deref().or(c.context.as_deref()) else {
             continue;
         };
-        let counts = required.is_empty() || missing.remove(name) || required.contains(name);
+        let counts = required.is_empty() || required.contains(name);
         if c.conclusion.as_deref() == Some("SKIPPED") {
             continue;
         }
+        missing.remove(name);
         let (from, to) = (at(&c.started), at(&c.completed));
         if let Some(from) = from {
             start = Some(start.map_or(from, |s: i64| s.min(from)));
@@ -201,30 +148,12 @@ fn cell(pr: Option<&OpenPr>, width: usize, colour: bool) -> String {
     }
 }
 
-/// The open PRs of `slug` (only yours when `mine`): one `gh pr list`. `AGENT_FLEET_GH` names the
-/// binary.
+/// The open PRs of `slug` (only yours when `mine`), none for a repository on no forge we ask.
 pub fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
     if crate::forge::to_ask(slug) != crate::forge::Forge::GitHub {
         return Ok(Vec::new());
     }
-    let gh = crate::forge::github::bin();
-    let args = [
-        "pr", "list", "-R", slug, "--state", "open", "--limit", "200",
-    ];
-    let mut c = crate::forge::github::command(&gh, &args)?;
-    c.args([
-        "--json",
-        "number,title,headRefName,isDraft,url,mergeable,statusCheckRollup",
-    ]);
-    if mine {
-        c.args(["--author", "@me"]);
-    }
-    let out =
-        crate::kill::limited_sync(c, crate::forge::github::LIMIT).context("run gh pr list")?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(serde_json::from_slice(&out.stdout)?)
+    crate::forge::open_prs_now(slug, mine)
 }
 
 fn agent_state(s: &State, id: &str) -> String {

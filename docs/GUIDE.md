@@ -599,6 +599,16 @@ how many are open now; the questions to each lead; and the hours agents with a t
 names. A lead with none of those reasons is waiting for its team's work and has a row of its own. One that is done and whose PR is merged or closed, or that said `DONE`, waits for nobody. An hour counts once, in that order, and an agent released at `READY` holds no seat, so that wait is not in them. It counts only what the log records and says from which day.
 A question told to a lead has no id of its own, so the number says where it went, not who answered.
 
+### What the tokens went to
+
+`agent-fleet stats --tokens` prints the tokens the hosts counted (#1721): per task, per lead with
+its team, and per day and model. It takes the last 14 days, or `--since`; the state keeps the
+newest 90 days that hold something. Output and all input stand apart and are never added;
+`--parts` shows input as new input, cache write and cache read, and `--json` gives everything, all
+tasks included. A lead's row holds the rows of the leads under it. A reviewer's task has its own
+row. A `*` marks a partial total, and the lines under the tables say why. Claude Code is the one
+program counted so far.
+
 ### What the cleanups freed
 
 The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
@@ -1670,7 +1680,9 @@ process alone can be that program: it runs the chat's program, is in no terminal
 chat.
 It only reads, and asks T3 Code for no text of a chat. A machine that does not
 run its agents on T3 Code is asked for its chats too when its `fleet.toml` has the `[t3code]` table;
-without one the answer says that T3 Code was not asked.
+without one the answer says that T3 Code was not asked. A program on this machine that sits in a tmux
+pane or an Orca terminal says which one and its title: the tmux server by its socket, the pane by its
+number, an Orca terminal by its `paneKey`. No text of a window is read.
 
 ### Run on tmux
 

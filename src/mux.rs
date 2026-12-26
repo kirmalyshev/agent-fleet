@@ -20,6 +20,7 @@ mod herdr;
 mod joined;
 mod orca;
 mod t3code;
+mod taken;
 mod tmux;
 pub(crate) mod view;
 
@@ -34,6 +35,15 @@ pub(crate) use t3code::{
     Chat, Chats, FirstRun, Ledger as T3Ledger, RunFailures, Settings as T3Settings, T3Code,
 };
 pub(crate) use tmux::Tmux;
+
+/// What a thread with no screen says of a question to the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Question {
+    Clear,
+    Open,
+    /// It cannot be read, or does not say: as good as open, and somebody must hear of it.
+    Unread,
+}
 
 /// Which run of a multiplexer's server answers: equal before and after means it did not end and
 /// come back in between. Compared, never read.
@@ -90,7 +100,8 @@ impl Mux {
     /// Whether `pane` is a terminal with processes to ask after; the coordinator's chat is
     /// none, and asking it would read as a listing that failed.
     pub(crate) fn has_processes(&self, pane: &str) -> bool {
-        !(matches!(self, Mux::Joined(_)) && pane == joined::SEAT_PANE)
+        let chat = pane == joined::SEAT_PANE || pane.starts_with(taken::PANE);
+        !(matches!(self, Mux::Joined(_)) && chat)
     }
 
     pub(crate) fn is_herdr(&self) -> bool {
@@ -106,12 +117,21 @@ impl Mux {
         }
     }
 
+    /// How long a seated chat's server is silent before `coordinator_away` says it.
+    #[cfg(test)]
+    pub(crate) fn set_away_after(&self, after: std::time::Duration) {
+        if let Mux::Joined(j) = self {
+            j.set_away_after(after);
+        }
+    }
+
     /// This port with the coordinator's seat beside it, for a host of `session` that finds a
-    /// seat file in `data_dir`; with no file, this port itself.
+    /// seat file or taken chats (`mux/taken.rs`) in `data_dir`; with neither, this port itself.
+    /// A T3 Code port holds its own coordinator, so only taken chats are joined to it.
     pub(crate) fn with_seat(self, data_dir: &Path, session: &str, instance: &str) -> Mux {
-        if crate::seat::read(data_dir) == crate::seat::Read::Missing
-            || matches!(self, Mux::T3Code(_))
-        {
+        let seated = crate::seat::read(data_dir) != crate::seat::Read::Missing
+            && !matches!(self, Mux::T3Code(_));
+        if !seated && taken::read(data_dir) == taken::Read::Missing {
             return self;
         }
         Mux::Joined(Arc::new(Joined::new(
@@ -175,6 +195,17 @@ impl Mux {
     /// a readiness probe). T3 Code's is a thread: such a line would reach the agent as a prompt.
     pub fn has_shell(&self) -> bool {
         !matches!(self.agents(), Mux::T3Code(_))
+    }
+
+    /// Whether a send into `pane` could answer a question it has open. A terminal's dialog is
+    /// read from its screen instead.
+    pub(crate) async fn question(&self, pane: &str) -> Question {
+        match self {
+            Mux::T3Code(t) => t.question(pane).await,
+            // The coordinator's chat beside another multiplexer is only read (#2227): a send
+            // into it is refused, so none answers anything. The build that sends reads it here.
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::Joined(_) => Question::Clear,
+        }
     }
 
     /// What became of the run the brief started, on a multiplexer that runs the agent itself and

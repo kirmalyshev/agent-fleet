@@ -966,11 +966,22 @@ async fn main() -> Result<()> {
             flow,
             disk,
             did,
+            tokens,
+            parts,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *did {
+            if *tokens {
+                let state = client.state().await?;
+                let days = since.map_or(14, |s| s.unsigned_abs().div_ceil(86_400));
+                let v = tokens::report::report(&state, chrono::Utc::now().date_naive(), days);
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", tokens::report::render(&v, *parts));
+                }
+            } else if *did {
                 let v = client.did().await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
