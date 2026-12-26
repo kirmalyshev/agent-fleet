@@ -296,6 +296,16 @@ impl<'de> Deserialize<'de> for Task {
 }
 
 impl Task {
+    /// Whether the task is open and `agent` owns it, or was the last to: an agent that ended has
+    /// released all of its own.
+    pub(crate) fn left_open_by(&self, agent: &str) -> bool {
+        match &self.phase {
+            TaskPhase::Owned { owner, .. } => owner == agent,
+            TaskPhase::Orphaned { last_owner, .. } => last_owner == agent,
+            TaskPhase::Queued | TaskPhase::Finished { .. } => false,
+        }
+    }
+
     /// The A2A lifecycle state this ownership phase presents.
     pub fn state(&self) -> TaskState {
         match &self.phase {

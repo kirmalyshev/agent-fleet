@@ -481,7 +481,7 @@ fn moot(s: &State, a: &crate::state::Ask) -> Option<String> {
         return Some(format!("{} is {state}", task_name(id)));
     }
     let context = a.context.as_deref().unwrap_or_default();
-    if let Some((slug, n)) = crate::state::pr_of(&a.question, context)
+    if let Some((slug, n)) = s.pr_in(&a.question, context)
         && s.pr_ended(&State::verdict_key(&slug, n))
     {
         return Some(format!("{slug}#{n} is merged or closed"));
@@ -806,7 +806,7 @@ fn prs_of(s: &State, agent: &str, why: Option<&str>) -> Vec<String> {
     ]
     .into_iter()
     .flatten()
-    .filter_map(|(a, b)| crate::state::pr_of(a, b))
+    .filter_map(|(a, b)| s.pr_in(a, b))
     .map(|(slug, n)| format!("{slug}#{n}"))
     .collect()
 }
@@ -2721,6 +2721,40 @@ mod tests {
             "{d}"
         );
         assert!(!moot.contains("still needs a human"), "{d}");
+    }
+
+    #[test]
+    fn an_ask_is_moot_by_the_pr_form_and_not_by_the_issue_of_the_same_number() {
+        for (asked, apart, moot) in [
+            ("o/r#pr7", false, true),
+            ("o/r#pr7", true, true),
+            ("o/r#7", true, false),
+        ] {
+            let mut log = fixture();
+            let mut q = ask(WORKER, 5, None);
+            if let Body::Known(Known::AskRaised(a)) = &mut q.body {
+                a.question = format!("merge {asked} now?");
+            }
+            log.push(q);
+            log.push(event(
+                "md",
+                6,
+                "r",
+                Known::MergeDone(MergeDone {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: "abc".into(),
+                    commit: None,
+                    skip_review: None,
+                }),
+            ));
+            let mut s = fold(&log);
+            if apart {
+                s.numbers_apart.insert("o/r".into());
+            }
+            let d = digest(&s, at(120), &|_| SlowConfig::default());
+            assert_eq!(d.contains("Likely moot asks:"), moot, "{asked}: {d}");
+        }
     }
 
     // ---------- #567: a stall only a person can clear ----------

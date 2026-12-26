@@ -1,4 +1,5 @@
 #!/bin/sh
+# agent-fleet:accepted #2001
 # The fleet runs this in the main checkout, after clean.sh. It lists what belongs to no worktree,
 # "<bytes> <path>" a line, and deletes nothing: here, a folder left in a directory of this
 # repository's worktrees that git no longer knows as one.

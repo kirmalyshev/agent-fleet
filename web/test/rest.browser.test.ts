@@ -25,7 +25,7 @@ const TABS = [
 test('/stats and /flow are asked only by the tabs that show them, and once', () =>
   open('#token=good', {}, async tab => {
     await tab.getByRole('heading', {level: 1}).waitFor();
-    assert.deepEqual(asked.filter(path => path !== '/board'), []);
+    assert.deepEqual(asked.filter(path => path !== '/board' && !path.startsWith('/board/app/')), []);
     for (const name of [/^Doorbells\b/, /^Hosts\b/, /^Doorbells\b/]) await tab.getByRole('link', {name}).click();
     await tab.getByText('send → working, median').waitFor();
     assert.equal(asked.filter(path => path === '/stats').length, 1);
@@ -152,6 +152,15 @@ for (const [hash, width, names] of NAMES) {
 }
 
 for (const width of [390, 1440]) {
+  test(`Hosts: each machine's agent programs stand under their source at ${width} px`, () =>
+    open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {
+      assert.equal(await tab.getByRole('heading', {name: 'Agent programs'}).getAttribute('aria-level'), '2');
+      await tab.getByText('What the fleet knows how to run on each machine. Whether it is installed there is not shown.').waitFor();
+      await tab.getByText('built in: claude, codex · shipped with the fleet: opencode · added on this machine: house-reviewer').waitFor();
+      await tab.getByText('sent no list').waitFor();
+      assert.deepEqual(await overflow(tab), []);
+    }));
+
   test(`Hosts: a count opens from the keyboard and says what it is at ${width} px`, () =>
     open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {
       // A tag that is a button: a finger's height on a phone, the tag's own elsewhere.

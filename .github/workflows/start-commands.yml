@@ -1,6 +1,6 @@
 # New people's agents follow docs/START.md as it is on main, with the program Homebrew gives
 # (#2221): every command of that text must be one the released program knows. Runs on a PR that
-# changes the text, and from rust.yml after each release for the text on main then.
+# changes the text, and from homebrew.yml after each release for the text on main then.
 name: START.md and the released program
 
 on:
@@ -22,7 +22,7 @@ jobs:
     - uses: actions/checkout@v4
       timeout-minutes: 3
       with:
-        ref: ${{ github.event_name == 'push' && 'main' || '' }}
+        ref: ${{ github.event_name != 'pull_request' && 'main' || '' }}
     - name: The program the Homebrew formula names
       timeout-minutes: 3
       env:

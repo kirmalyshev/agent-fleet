@@ -518,6 +518,15 @@ impl State {
         self.spawn_entry_of(agent).map(|(_, s)| s)
     }
 
+    /// The tree an agent works in: where its spawn started it, else the directory a hand-started
+    /// agent first reported.
+    pub(crate) fn tree_path<'a>(&'a self, agent: &str) -> Option<&'a str> {
+        self.spawn_of(agent)
+            .and_then(|sp| sp.result()?.worktree.as_deref())
+            .filter(|w| !w.is_empty())
+            .or_else(|| self.first_cwd.get(agent).map(String::as_str))
+    }
+
     /// Whether `sp` still waits for its answer: its host runs it, however long that takes, or
     /// has not begun it and still may. A host answers every start it began, at the latest after
     /// a restart; one that never returns holds it until the record is pruned (`SPAWN_KEPT`).
@@ -860,6 +869,9 @@ impl State {
             && !(d.ok && retire_owns_landed(&self.retiring, &s.request, d.worktree.as_deref()))
         {
             if d.ok {
+                // The name is taken now, not at the request: a refused spawn ends no wait.
+                self.agents
+                    .apply(&s.request.agent, crate::presence::Move::Settle);
                 self.spawned.insert(s.request.agent.clone());
                 // A borrowed tree's canonical spelling too: the request may carry a
                 // symlink path written away from its host, and the answer's worktree

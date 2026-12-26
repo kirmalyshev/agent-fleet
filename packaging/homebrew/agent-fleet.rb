@@ -55,6 +55,8 @@ class AgentFleet < Formula
       Next: run `agent-fleet setup` in your repository's checkout. The start page:
         #{homepage}/blob/main/docs/START.md
       It updates only with `brew upgrade agent-fleet`. Run one release on every machine.
+      Before `brew uninstall`, run `agent-fleet setup --remove` or stop the hub, the host and
+      their services: they keep running without the program otherwise.
     EOS
   end
 

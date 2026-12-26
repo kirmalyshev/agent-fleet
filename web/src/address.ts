@@ -1,4 +1,4 @@
-export const TABS = ['inbox', 'panes', 'kanban', 'tree', 'agents', 'worktrees', 'tasks', 'resources', 'findings', 'stats', 'flow', 'doorbells', 'hosts', 'more'] as const;
+export const TABS = ['inbox', 'goals', 'panes', 'kanban', 'tree', 'agents', 'worktrees', 'tasks', 'resources', 'findings', 'stats', 'flow', 'doorbells', 'hosts', 'more'] as const;
 export type Tab = (typeof TABS)[number];
 
 const isTab = (value: string | null | undefined): value is Tab => TABS.includes(value as Tab);

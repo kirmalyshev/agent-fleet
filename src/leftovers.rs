@@ -322,11 +322,27 @@ pub async fn give_up(
         Ok(()) => crate::retire::close_idle_shells(mux, &tree).await,
         Err(why) => Err(why),
     };
-    let left = match cleared {
-        Ok(left) => left,
+    let removable = match cleared {
+        Ok(left) => still_removable(&tree, &left)
+            .await
+            .map(|proof| (left, proof)),
+        Err(why) => Err(why),
+    };
+    let (left, proof) = match removable {
+        Ok(removable) => removable,
         Err(why) => return (false, format!("{why}; nothing removed")),
     };
-    let done = crate::retire::run_path(&crate::retire::PathArgs {
+    // Cleared by the retire, past its refusals and under its locks.
+    let did = std::sync::Mutex::new(None);
+    let clear = || {
+        let (wrote, done) = match crate::sweep::deletions::clear(Path::new(&tree), &proof) {
+            Ok(wrote) => (wrote, Ok(())),
+            Err(stopped) => (stopped.did, Err(stopped.why)),
+        };
+        *did.lock().unwrap_or_else(|e| e.into_inner()) = wrote;
+        done
+    };
+    let args = crate::retire::PathArgs {
         state: s,
         wt: &tree,
         host,
@@ -336,9 +352,18 @@ pub async fn give_up(
         rule: false,
         given_up: Some(&left),
         prs: &crate::retire::gh_prs,
-    })
-    .await;
+    };
+    let done = crate::retire::run_path_after(&args, Some(&clear)).await;
     let mut text = done.text;
+    // Said whether the tree went or not.
+    if let Some(wrote) = did.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        text = format!("{text}\n{wrote}");
+    }
+    if done.ok {
+        let line = format!("removed {tree}; last commit {}", proof.tip);
+        eprintln!("agent-fleet: give-up: {line}");
+        text = format!("{text}\n{line}");
+    }
     for pid in left.iter().filter(|_| done.ok) {
         text += &format!("\nleft running: an idle shell outside every herdr pane (pid {pid})");
     }
@@ -458,22 +483,26 @@ pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
     }
 }
 
-/// Nothing is lost with the tree: no change and no commit that no remote has.
+/// Nothing is lost with the tree (`sweep::deletions`).
 fn clean_and_pushed(tree: &Path) -> Result<(), String> {
-    if crate::sweep::kept_by_name(tree) {
-        return Err(format!("{}: a `keep` holds it", tree.display()));
+    crate::sweep::deletions::prove(tree, SystemTime::now()).map(drop)
+}
+
+/// The proof again, past the idle shells' panes. A tree that is not clean may have nothing in
+/// it but the shells left running.
+async fn still_removable(
+    tree: &str,
+    left: &[u32],
+) -> Result<crate::sweep::deletions::Proof, String> {
+    let path = Path::new(tree);
+    let proof = crate::sweep::deletions::prove(path, SystemTime::now())?;
+    if !proof.clean() {
+        let probe = crate::sweep::real_probe(path).await?;
+        if probe.holders.iter().any(|pid| !left.contains(pid)) {
+            return Err(format!("{tree} has a process in it"));
+        }
     }
-    let git = |args: &[&str]| crate::worktree::git(tree, args);
-    let status = git(&["status", "--porcelain"]);
-    let ahead = git(&["rev-list", "--count", "HEAD", "--not", "--remotes"]);
-    match (status.as_deref(), ahead.as_deref().map(str::trim)) {
-        (Some(s), Some("0")) if s.trim().is_empty() => Ok(()),
-        (Some(_), Some(_)) => Err(format!(
-            "{} holds uncommitted or unpushed work",
-            tree.display()
-        )),
-        _ => Err(format!("{}: git cannot say what it holds", tree.display())),
-    }
+    Ok(proof)
 }
 
 /// The trees a card's question lists, in its order: its lines `<n>. <path> | …`.
@@ -1260,6 +1289,66 @@ mod tests {
         assert!(ok && text.ends_with("is gone"), "{text}");
     }
 
+    /// #1830, #2348: a give-up of a tree a killed gate left takes it, and says the last commit.
+    /// Work beside the deletions, or a process inside, keeps every file.
+    #[tokio::test]
+    async fn a_give_up_takes_a_killed_gates_tree_and_no_work_with_it() {
+        use crate::sweep::deletions::tests::{ago, git_at, kill_gate, put};
+        let (_d, root, tree, s) = nobodys_tree();
+        let at = Path::new(&tree);
+        let old = ago(7200);
+        std::fs::write(
+            at.join(".gitignore"),
+            "node_modules/\ntarget/\n.expo/\ngen/\n",
+        )
+        .unwrap();
+        put(at, "src/a");
+        put(at, "app/b");
+        git_at(at, old, &["add", "-A"]);
+        git_at(at, old, &["commit", "-q", "-m", "work"]);
+        git_at(at, old, &["update-ref", "refs/remotes/origin/a", "HEAD"]);
+        kill_gate(at);
+        let mut ledger = Ledger::default();
+        let given = Stage::GivenUp { at: Utc::now() };
+        ledger.trees.insert(tree.clone(), given);
+        let text = serde_json::to_string(&ledger).unwrap();
+        std::fs::write(root.join("ownerless.json"), text).unwrap();
+        let go = || give_up(&s, "h", &root, None, None, &tree, None);
+
+        // Locked by somebody: refused before anything is written.
+        let co = root.join("co");
+        git_at(&co, old, &["worktree", "lock", &tree]);
+        let (ok, text) = go().await;
+        assert!(!ok, "{text}");
+        assert!(at.join("node_modules/m/i.js").exists() && !at.join("src/a").exists());
+        git_at(&co, old, &["worktree", "unlock", &tree]);
+
+        put(at, "notes.md");
+        let (ok, text) = go().await;
+        assert!(!ok, "{text}");
+        assert!(at.join("node_modules/m/i.js").exists() && !at.join("src/a").exists());
+        std::fs::remove_file(at.join("notes.md")).unwrap();
+
+        let mut inside = tokio::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(at.join("node_modules"))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (ok, text) = go().await;
+        assert!(!ok, "{text}");
+        assert!(at.join("node_modules/m/i.js").exists());
+        inside.kill().await.unwrap();
+
+        let (ok, text) = go().await;
+        assert!(ok, "{text}");
+        assert!(!at.exists(), "{text}");
+        assert!(
+            text.contains("last commit ") && text.contains(&tree),
+            "{text}"
+        );
+    }
+
     /// Two herdr sessions of one machine are two host agents under one host name: both take a
     /// request up, the one that refuses holds its answer back, and drops it once the other's is
     /// in. A request of another host is taken by neither.
@@ -1589,6 +1678,7 @@ mod tests {
         }
         let mut s = State::default();
         let seen = crate::scan::worktrees("h", repo.to_str().unwrap(), None).await;
+        let seen = seen.map(|s| s.states);
         for (i, w) in seen.unwrap().into_iter().enumerate() {
             let body = Known::WorktreeState(w);
             s.apply(&event(&format!("t{i}"), 0, ActorKind::Host, body, None));

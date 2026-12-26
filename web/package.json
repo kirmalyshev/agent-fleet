@@ -4,15 +4,12 @@
   "license": "MIT",
   "type": "module",
   "packageManager": "bun@1.4.2",
-  "engines": {
-    "node": ">=22.18"
-  },
   "scripts": {
     "dev": "bun run --bun vite",
     "build": "bun run --bun astryx theme build src/theme/fleetTheme.ts --out src/theme/fleet.css && bun run --bun tsc && bun run --bun vite build",
-    "test": "node --test test/*.test.ts",
-    "test:shard": "node test/shards.ts",
-    "picture:disk": "node test/diskPicture.ts"
+    "test": "bun test/shards.ts all",
+    "test:shard": "bun test/shards.ts",
+    "picture:disk": "bun test/diskPicture.ts"
   },
   "dependencies": {
     "@astryxdesign/core": "0.7.36",

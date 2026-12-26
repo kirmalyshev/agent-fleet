@@ -163,7 +163,10 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
         pr("served", "MERGED", &served, 6),
     ];
     let gh = format!(
-        "#!/bin/sh\ncase \"$*\" in\n*owner/a*) echo '[{}]' ;;\n*owner/b*) echo '[{}]' ;;\n\
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *owner/a*isCrossRepository*) echo '[{{\"number\":2,\"headRefName\":\"open\",\"isCrossRepository\":false}}]' ;;\n\
+         *isCrossRepository*) echo '[]' ;;\n\
+         *owner/a*) echo '[{}]' ;;\n*owner/b*) echo '[{}]' ;;\n\
          *) echo '[]' ;;\nesac\n",
         a_prs.join(","),
         pr("closed", "CLOSED", &closed, 9)

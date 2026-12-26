@@ -3,7 +3,7 @@
 //! (`state/ci.rs`) says they got slower.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
@@ -62,9 +62,14 @@ pub struct Green<'a> {
 /// PR when the tick writes one anyway, else into one of its own. Required names that cannot be
 /// read leave the head for the next tick: a time ended at the wrong check would enter the
 /// baseline.
+///
+/// `checkouts` are this machine's, by repository. A PR into another branch than the default one,
+/// a stacked PR, has no time: the required checks are those of its base, often none, so it is
+/// timed over other work (#2012). With no `origin/HEAD` to say which is the default, it counts.
 pub async fn attach(
     gh: &str,
     dir: &Path,
+    checkouts: &BTreeMap<String, PathBuf>,
     s: &State,
     greens: &[Green<'_>],
     writes: &mut Vec<PrState>,
@@ -82,6 +87,13 @@ pub async fn attach(
             || crate::prs::checks(g.pr) != Some(PrChecks::Pass)
             || !done.insert((g.repo.to_ascii_lowercase(), head.to_string()))
         {
+            continue;
+        }
+        let checkout = checkouts
+            .iter()
+            .find(|(r, _)| r.eq_ignore_ascii_case(g.repo));
+        let main = checkout.and_then(|(_, root)| crate::git::default_branch(root));
+        if main.is_some_and(|main| main != g.pr.base) {
             continue;
         }
         let branch = (g.repo.to_ascii_lowercase(), g.pr.base.clone());
@@ -139,9 +151,7 @@ pub fn rings(s: &State, now: DateTime<Utc>, spooled: &[MsgSent]) -> Vec<MsgSent>
             if !c.to_tell() || spooled.iter().any(|m| m.reference == reference) {
                 return None;
             }
-            let job = c.job.map_or(String::new(), |(j, more)| {
-                format!("; {j} grew most (+{more} s)")
-            });
+            let job = c.why.map_or(String::new(), |why| format!("; {why}"));
             Some(MsgSent {
                 to: lead(s, repo, now)?,
                 kind: TellKind::Info.wire().into(),
@@ -191,6 +201,19 @@ mod tests {
         assert_eq!(crate::prs::times(&pr, &names(&["gone"])), None);
     }
 
+    /// A docs-only head skips required checks and is done in seconds: counted, it would sit in the
+    /// baseline beside full runs.
+    #[test]
+    fn a_head_with_a_skipped_required_check_has_no_time() {
+        let pr = pr("h", GREEN);
+        assert_eq!(crate::prs::times(&pr, &names(&["test", "never"])), None);
+        // One name in two workflows: it ran if either did.
+        let twice = GREEN.replacen(r#""name":"slow extra""#, r#""name":"never""#, 1);
+        let pr = self::pr("h", &twice);
+        let t = crate::prs::times(&pr, &names(&["test", "never"])).unwrap();
+        assert_eq!(t.secs, 1800);
+    }
+
     fn apply(s: &mut State, by: &str, k: Known) {
         let host = Actor {
             kind: ActorKind::Host,
@@ -218,13 +241,53 @@ mod tests {
                 repo: "O/r",
                 pr: &pr,
             }];
-            attach("no-gh", dir.path(), &s, &green, &mut writes).await;
+            attach(
+                "no-gh",
+                dir.path(),
+                &BTreeMap::new(),
+                &s,
+                &green,
+                &mut writes,
+            )
+            .await;
             assert_eq!(writes.len(), usize::from(turn == 0), "turn {turn}");
             for w in writes {
                 apply(&mut s, "host:b", Known::PrState(w));
             }
         }
         assert_eq!(s.ci["o/r"].recent.len(), 1, "keyed in lower case");
+    }
+
+    #[tokio::test]
+    async fn a_stacked_pr_has_no_time_and_one_into_the_default_branch_has() {
+        let dir = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+        ] {
+            assert!(
+                crate::git::command(dir.path(), args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let kept = serde_json::json!({"o/r@main": {"at": Utc::now(), "names": ["test"]}});
+        std::fs::write(dir.path().join("ci-required.json"), kept.to_string()).unwrap();
+        let into_main = pr("abc", GREEN);
+        let mut stacked = pr("def", GREEN);
+        stacked.base = "below".into();
+        let green = [&stacked, &into_main].map(|pr| Green { repo: "O/r", pr });
+        let checkouts = BTreeMap::from([("o/r".to_string(), dir.path().to_path_buf())]);
+        let mut writes = Vec::new();
+        let s = State::default();
+        attach("no-gh", dir.path(), &checkouts, &s, &green, &mut writes).await;
+        let heads: Vec<_> = writes.iter().map(|w| w.head.as_deref()).collect();
+        assert_eq!(heads, [Some("abc")]);
     }
 
     #[tokio::test]
@@ -237,7 +300,16 @@ mod tests {
         crate::write_script(&gh, &script);
         let mut writes = Vec::new();
         let gh = gh.display().to_string();
-        attach(&gh, dir.path(), &State::default(), &green, &mut writes).await;
+        let none = BTreeMap::new();
+        attach(
+            &gh,
+            dir.path(),
+            &none,
+            &State::default(),
+            &green,
+            &mut writes,
+        )
+        .await;
         assert!(writes.is_empty());
         assert_eq!(std::fs::read_to_string(asked).unwrap().lines().count(), 1);
     }

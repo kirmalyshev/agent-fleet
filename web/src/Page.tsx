@@ -7,7 +7,7 @@ import {TitleStart} from './StartNew.tsx';
 
 /**
  * A tab's header, one line of plain words with the filter on the right, and what it shows. On a
- * phone the filter has a line of its own: the title's line ends in the light or dark button.
+ * phone the filter has a line of its own: the title's line ends in the corner's buttons.
  */
 export function Page({
   title,
@@ -29,7 +29,10 @@ export function Page({
       <HStack gap={3} vAlign="start" wrap="wrap">
         <StackItem size="fill" style={{flexBasis: 0, minWidth: 180}}>
           <VStack gap={1}>
-            <Heading level={1}>{title}</Heading>
+            {/* The phone's corner buttons lie over the end of this line (`Frame.tsx`). */}
+            <div style={{paddingInlineEnd: 'var(--corner-room, 0px)'}}>
+              <Heading level={1}>{title}</Heading>
+            </div>
             <Text color="secondary">{summary}</Text>
           </VStack>
         </StackItem>

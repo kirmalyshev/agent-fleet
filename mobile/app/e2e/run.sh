@@ -20,4 +20,9 @@ node "$here/drive.mjs" "$system" "$app" "$work" || status=$?
 # Not Appium's log: it holds the pairing links the driver typed, codes and all.
 cp "$work"/hub-*.log "$work/out/" || true
 [ "$system" = ios ] || adb logcat -d -t 3000 >"$work/out/logcat.txt"
+if [ "$system" = ios ]; then
+  # What ended the app, when it ended: a simulator app's crash report is the host's.
+  cp "$HOME"/Library/Logs/DiagnosticReports/agent-fleet*.ips "$work/out/" 2>/dev/null || true
+  xcrun simctl spawn "$UDID" log show --last 30m --style compact --predicate 'process == "agent-fleet"' 2>/dev/null | tail -3000 >"$work/out/app-log.txt" || true
+fi
 exit $status

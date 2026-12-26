@@ -92,9 +92,9 @@ export const fleetTheme = {
     "--_astryx-pre-tempo-duration-slow": "700ms",
     "--_astryx-pre-tempo-duration-slow-max": "935ms",
     "--_astryx-motion-tempo": "1",
-    "--font-family-body": "Figtree, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif",
+    "--font-family-body": "Figtree, \"Figtree fallback\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif",
     "--font-family-heading": "var(--font-family-code)",
-    "--font-family-code": "\"JetBrains Mono\", \"SF Mono\", Monaco, Consolas, monospace",
+    "--font-family-code": "\"JetBrains Mono\", \"JetBrains Mono fallback\", \"Consolas fallback\", \"SF Mono\", Monaco, Consolas, monospace",
     "--color-syntax-keyword": "light-dark(#9a2bb0, #e58cf5)",
     "--color-syntax-string": "light-dark(#0a7a5c, #5fe3bd)",
     "--color-syntax-comment": "light-dark(#5d566d, #a69fb8)",
@@ -665,7 +665,8 @@ export const fleetTheme = {
     },
     "dialog": {
       "base": {
-        "border": "var(--border-width) solid light-dark(var(--color-border), var(--color-border-emphasized))"
+        "border": "var(--border-width) solid light-dark(var(--color-border), var(--color-border-emphasized))",
+        "--duration-medium-max": "150ms"
       }
     },
     "tab-indicator": {
@@ -745,6 +746,8 @@ export const fleetTheme = {
         },
         "value": {
           "tokens": {
+            "--font-family-body": "Figtree, \"Figtree fallback\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif",
+            "--font-family-code": "\"JetBrains Mono\", \"JetBrains Mono fallback\", \"Consolas fallback\", \"SF Mono\", Monaco, Consolas, monospace",
             "--font-family-heading": "var(--font-family-code)",
             "--size-element-sm": "44px",
             "--size-element-md": "44px",
@@ -762,9 +765,27 @@ export const fleetTheme = {
                 "height": "1.75rem"
               }
             },
+            "segmented-control-item": {
+              "base": {
+                "fontSize": "var(--text-label-size)",
+                "height": "44px"
+              }
+            },
             "text-area-control": {
               "base": {
                 "minHeight": "44px"
+              }
+            },
+            "dropdown-menu-item": {
+              "base": {
+                "minHeight": "44px"
+              }
+            },
+            "table-header-cell": {
+              "base": {
+                ":has(button)": {
+                  "height": "44px"
+                }
               }
             },
             "checkbox-label": {
@@ -785,6 +806,8 @@ export const fleetTheme = {
         },
         "value": {
           "tokens": {
+            "--font-family-body": "Figtree, \"Figtree fallback\", -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif",
+            "--font-family-code": "\"JetBrains Mono\", \"JetBrains Mono fallback\", \"Consolas fallback\", \"SF Mono\", Monaco, Consolas, monospace",
             "--font-family-heading": "var(--font-family-code)",
             "--size-element-sm": "44px",
             "--size-element-md": "44px",
@@ -802,9 +825,27 @@ export const fleetTheme = {
                 "height": "1.75rem"
               }
             },
+            "segmented-control-item": {
+              "base": {
+                "fontSize": "var(--text-label-size)",
+                "height": "44px"
+              }
+            },
             "text-area-control": {
               "base": {
                 "minHeight": "44px"
+              }
+            },
+            "dropdown-menu-item": {
+              "base": {
+                "minHeight": "44px"
+              }
+            },
+            "table-header-cell": {
+              "base": {
+                ":has(button)": {
+                  "height": "44px"
+                }
               }
             },
             "checkbox-label": {

@@ -49,6 +49,7 @@ export function PlusMenu({add, isDisabled}: {add: (files: File[]) => void; isDis
         renderTrigger={trigger => <IconButton {...trigger} label="Add files" size="sm" variant="ghost" isDisabled={isDisabled} icon={<Icon icon={Plus} />} />}
         items={[{label: 'Add photos & files', icon: <Paperclip size={16} />, onClick: () => input.current?.click()}]}
       />
+      {/* The picker alone: the library's file field is a visible one, and this opens from a menu. */}
       <input
         ref={input}
         type="file"
@@ -327,6 +328,7 @@ export function Composer({field, text, onSend, isSendOff, hasNoSend, sendLabel =
             {shown.length > 0 && (
               <Tiles files={shown} onRemove={file => detachFile(field, file.key)} />
             )}
+            {/* Ours, not the library's editable box: paste, drafts and keys work on a text area. */}
             <textarea value={draft} style={FIELD} {...text} />
           </VStack>
         }
