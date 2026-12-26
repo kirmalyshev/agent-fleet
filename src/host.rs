@@ -1957,8 +1957,7 @@ impl Host {
             let states = found.states.iter();
             let trees = states.map(|w| (worktree_ground(w), &w.branch)).chain(
                 found
-                    .silent
-                    .iter()
+                    .stateless()
                     .map(|(path, branch)| (tree_ground(path, &repo), branch)),
             );
             for ((path, linked), branch) in trees {
@@ -5308,13 +5307,13 @@ pub(crate) mod tests {
     async fn a_tree_whose_git_does_not_answer_counts_for_the_scan() {
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path().canonicalize().unwrap();
-        // An unborn HEAD: `git worktree list` names the tree, `git log` there fails.
+        // A broken index: `git worktree list` names the tree, `git status` there fails.
         let made = std::process::Command::new("sh")
             .args([
                 "-c",
                 "git init -q -b main r && cd r && git -c user.name=t -c user.email=t@t commit -q \
                  --allow-empty -m base && git worktree add -q ../w -b wip && cd ../w \
-                 && git checkout -q --orphan unborn",
+                 && echo broken > ../r/.git/worktrees/w/index && git init -q -b main ../empty",
             ])
             .current_dir(&at)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -5360,9 +5359,24 @@ pub(crate) mod tests {
                 )
                 .await;
             assert!(all.contains(&(tree.clone(), true)), "{all:?}");
-            assert_eq!(named[&tree].as_deref(), Some("unborn"));
+            assert_eq!(named[&tree].as_deref(), Some("wip"));
             assert_eq!(unanswered.contains(&repo), !recorded, "{recorded}");
         }
+        // No commit yet is an answer: listed, and the scan time moves.
+        let empty = at.join("empty").display().to_string();
+        let repos = BTreeSet::from([empty.clone()]);
+        let mine = |_: &&crate::state::Worktree| true;
+        let (_, all, _, unanswered, _) = host
+            .scan_worktrees(
+                repos,
+                &State::default(),
+                &BTreeMap::new(),
+                mine,
+                &mut Default::default(),
+            )
+            .await;
+        assert!(all.contains(&(empty, false)), "{all:?}");
+        assert!(unanswered.is_empty(), "{unanswered:?}");
     }
 
     /// #262: a scan where herdr could not list a pane's processes judges no hog, so a stale
