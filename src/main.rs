@@ -1160,6 +1160,18 @@ async fn main() -> Result<()> {
             let mut f = missing;
             f.extend(doctor::findings_with(&state, now, heavy));
             f.extend(doctor::behind_findings(&state, &looked));
+            f.extend(
+                starts::unrecorded(&ctx.paths.dir, &state, &ctx.host_name())
+                    .into_iter()
+                    .map(|(agent, why)| doctor::Finding {
+                        kind: "record",
+                        subject: agent,
+                        detail: format!(
+                            "no good record of how it was started ({why}): it cannot be put \
+                             right or brought back"
+                        ),
+                    }),
+            );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
