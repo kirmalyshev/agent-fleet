@@ -301,6 +301,8 @@ pub(crate) struct Chat {
     pub status: &'static str,
     pub since: Option<chrono::DateTime<chrono::Utc>>,
     pub active: Option<chrono::DateTime<chrono::Utc>>,
+    /// Its `runtimeMode`, when T3 Code says one: what it asks the person before doing.
+    pub mode: Option<String>,
 }
 
 /// What `T3Code::chats` found.
@@ -627,6 +629,7 @@ impl T3Code {
                 ),
                 since: time(&t["createdAt"]),
                 active: time(&t["updatedAt"]),
+                mode: text(&now["runtimeMode"]),
             });
         }
         Ok(Chats {

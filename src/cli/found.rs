@@ -504,6 +504,7 @@ mod tests {
             status: "idle",
             since: None,
             active: None,
+            mode: None,
         }
     }
 

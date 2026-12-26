@@ -278,6 +278,11 @@ pub(crate) enum Cmd {
         /// The hub's port on this machine, when the usual one (7710) is taken.
         #[arg(long)]
         port: Option<u16>,
+        /// On trial, may change or go away: only give the person's own chats the skill `fleet`
+        /// (Claude Code, Codex), or with `--remove` take only it away. Works on any fleet and
+        /// touches nothing else.
+        #[arg(long, conflicts_with_all = ["guide", "check", "repo", "checkout", "no_forge", "program", "session", "port", "agreed", "service"])]
+        chat_skill: bool,
         /// What the person said yes to; repeatable. Recorded with the time and version. setup
         /// knows it only from whoever passes this: it cannot prove that a person said it.
         #[arg(long, value_enum, conflicts_with_all = ["check", "remove"])]
@@ -1046,9 +1051,15 @@ pub(crate) enum Cmd {
 /// Taking a found T3 Code chat into the fleet, and giving it back (#2193).
 #[derive(clap::Args, Debug)]
 pub(crate) struct FoundChange {
-    /// Take this chat in, by its id. It needs every option below, and the person's yes: a card
-    /// for them whose text holds this line, answered `Take them in`:
-    /// `take <id> started <time> as <name> repo <owner/repo> profile <profile> lead <agent>`.
+    /// Ask the person about chats to take in: raises the card under this task, which says what
+    /// changes for them. Then `--take` each line on its yes.
+    #[arg(long, value_name = "TASK", requires = "chat", conflicts_with_all = ["take", "release"])]
+    pub propose: Option<String>,
+    /// With `--propose`, once for each chat: `<id> <started> <name> <owner/repo> <profile> <lead>`.
+    #[arg(long, value_name = "LINE", requires = "propose")]
+    pub chat: Vec<String>,
+    /// Take this chat in, by its id. It needs every option below, and the person's yes: the card
+    /// of `--propose` that names it, answered `Take them in`.
     #[arg(long, requires_all = ["started", "name", "repo", "profile", "lead", "card"])]
     pub take: Option<String>,
     /// When the chat started, as `found --json` says it.
@@ -1067,7 +1078,7 @@ pub(crate) struct FoundChange {
     #[arg(long, requires = "take")]
     pub card: Option<String>,
     /// The host session it is an agent of; default: its lead's, on this machine.
-    #[arg(long, requires = "take")]
+    #[arg(long)]
     pub session: Option<String>,
     /// Give the taken chat of this name back. The chat itself is not touched.
     #[arg(long, conflicts_with = "take")]
@@ -1749,6 +1760,36 @@ mod tests {
         accepted(start.into_iter().chain(used).collect());
     }
 
+    /// #2192: `setup --chat-skill` writes the skill and nothing else, so no other flag of setup
+    /// but `--remove` goes with it, where it would be dropped unsaid.
+    #[test]
+    fn chat_skill_takes_no_flag_of_setup_but_remove() {
+        let cli = Cli::command();
+        let setup = cli.find_subcommand("setup").expect("setup");
+        let parsed = |more: &[String]| {
+            let line = ["agent-fleet", "setup", "--chat-skill"].map(String::from);
+            Cli::try_parse_from(line.iter().chain(more))
+        };
+        assert!(parsed(&["--remove".into()]).is_ok());
+        for arg in setup.get_arguments() {
+            let Some(flag) = arg.get_long() else { continue };
+            if ["chat-skill", "remove"].contains(&flag) {
+                continue;
+            }
+            let mut more = vec![format!("--{flag}")];
+            if arg.get_action().takes_values() {
+                let values = arg.get_possible_values();
+                more.push(values.first().map_or("1", |v| v.get_name()).to_string());
+            }
+            let refused = parsed(&more).err().map(|e| e.kind());
+            assert_eq!(
+                refused,
+                Some(clap::error::ErrorKind::ArgumentConflict),
+                "--{flag}"
+            );
+        }
+    }
+
     #[test]
     fn each_command_and_flag_of_the_setup_guide_exists() {
         let guide = cli::onboard::GUIDE;
@@ -1773,7 +1814,8 @@ mod tests {
             let known = global || flags.iter().any(|f| f == flag);
             assert!(known, "{flag} is no flag of setup");
         }
-        for flag in &flags {
+        // On trial (#2192): setting up does not offer it, so the guide says nothing of it.
+        for flag in flags.iter().filter(|f| *f != "--chat-skill") {
             assert!(guide.contains(flag.as_str()), "the guide leaves out {flag}");
         }
     }

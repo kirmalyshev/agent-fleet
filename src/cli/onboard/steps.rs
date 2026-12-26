@@ -14,7 +14,7 @@ use super::made::{Made, MadePane, Proven, Role, Stands, close, read, reusable, s
 use super::run::{self, Agreed, Journal, Step};
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
-use super::{ASK_LIMIT, Found, Line, board, good, local, named, note, service, session};
+use super::{ASK_LIMIT, Found, Line, board, good, local, named, note, service, session, skill};
 use crate::cli::ctx::{Ctx, open_board, other_instances, read_token};
 use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
@@ -1431,6 +1431,13 @@ async fn refuse_with_agents(ctx: &Ctx, ours: bool) -> Result<()> {
     Ok(())
 }
 
+fn take_skill_away(ctx: &Ctx) -> Result<()> {
+    for line in skill::take_away(&ctx.paths.dir)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
 /// `agent-fleet setup --remove`.
 pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     let mut made = Made::load(&ctx.paths.dir)?;
@@ -1442,6 +1449,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         );
     };
     if made.panes.is_empty() && made.server.is_none() {
+        take_skill_away(&ctx)?;
         if run::services(&ctx.paths.dir)?.units.is_empty() {
             println!("setup made no pane or server here: nothing to take away.");
         } else {
@@ -1567,6 +1575,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     made.save(&ctx.paths.dir)?;
     units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
     board::forget(&ctx.paths.dir);
+    take_skill_away(&ctx)?;
     stays();
     Ok(())
 }

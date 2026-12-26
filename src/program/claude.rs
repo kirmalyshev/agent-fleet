@@ -7,7 +7,7 @@ use super::screen::{
     draft,
 };
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
-use super::{Commands, Compaction, Offer, OneShot, Program, SignIn, TokenLog};
+use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, SignIn, TokenLog};
 use crate::event::{AgentState, Level};
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -46,6 +46,10 @@ pub(super) const CLAUDE: Program = Program {
         strongest: &["fable", "opus", "sonnet", "haiku"],
         t3code: Some("claudeAgent"),
     },
+    skills: Some(PersonalSkills {
+        var: Some("CLAUDE_CONFIG_DIR"),
+        dot: ".claude",
+    }),
     account: Account {
         quota: Quota::StatusLine,
         gate: Gate::Spent,

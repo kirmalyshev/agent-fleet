@@ -22,6 +22,7 @@ mod board;
 mod made;
 mod run;
 mod session;
+mod skill;
 mod steps;
 mod stop;
 mod units;
@@ -430,6 +431,45 @@ fn machine(ctx: &Ctx) -> Result<(PathBuf, std::ffi::OsString, Vec<Found>)> {
         })
         .collect();
     Ok((dir, path, agents))
+}
+
+/// `agent-fleet setup --chat-skill` (#2192), on trial: the skill and its record, nothing else of
+/// the fleet or the computer, so it works on a fleet `setup` did not make.
+pub(crate) fn chat_skill(instance: &str, remove: bool) -> Result<()> {
+    FLEET.get_or_init(|| instance.to_string());
+    let data_dir = crate::client::Paths::resolve(instance)?.dir;
+    let lines = match remove {
+        true => skill::take_away(&data_dir)?,
+        false => {
+            let files = skill::places(&setup::kinds_on_path(), |v| std::env::var_os(v));
+            if files.is_empty() {
+                anyhow::bail!(
+                    "no agent program here reads a skill of yours: install Claude Code or Codex"
+                );
+            }
+            std::fs::create_dir_all(&data_dir)?;
+            println!("The skill `fleet` is on trial: it may change or go away.");
+            skill::give(&data_dir, &files)?
+        }
+    };
+    for line in &lines {
+        println!("{line}");
+    }
+    if remove {
+        if lines.is_empty() {
+            println!("no skill of setup's here: nothing to take away");
+        }
+        return Ok(());
+    }
+    println!(
+        "Each new session of your agent reads one line about it, and while a task runs the chat \
+         takes one short turn about every two hours without news."
+    );
+    println!(
+        "{}",
+        named("Take it away: `agent-fleet setup --chat-skill --remove`")
+    );
+    Ok(())
 }
 
 /// `agent-fleet setup`, and with `--remove`.
