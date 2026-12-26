@@ -254,7 +254,7 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
+    # The tests run on Bun. Node stays one line away (`ON_NODE` in web/test/shards.ts).
     - uses: actions/setup-node@v4
       if: steps.change.outputs.skip != 'true'
       timeout-minutes: 5
@@ -312,7 +312,7 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
+    # The tests run on Bun. Node stays one line away (`ON_NODE` in web/test/shards.ts).
     - uses: actions/setup-node@v4
       timeout-minutes: 5
       with:
@@ -371,7 +371,7 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
+    # The tests run on Bun. Node stays one line away (`ON_NODE` in web/test/shards.ts).
     - uses: actions/setup-node@v4
       timeout-minutes: 5
       with:

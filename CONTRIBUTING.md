@@ -298,7 +298,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
   [docs/GUIDE.md](docs/GUIDE.md#commands) from `agent-fleet --help`.
 - **The board in `web/` is built and committed.** `cargo build` embeds `src/board-next.html` and
   needs no Bun or Node. After a change in `web/`, run `bun install && bun run build && bun run test`
-  there (Bun, the version `web/package.json` names; the tests run on Node 22; the browser tests want
+  there (Bun, the version `web/package.json` names, runs the tests too, and `ON_NODE` in `web/test/shards.ts` takes them back to Node; the browser tests want
   `bun run --bun playwright install chromium` once) and commit the built files with it.
   Never merge those by hand: on a conflict take either side and build again (`agent-fleet
   merge` does this itself for an approved PR whose only conflicts are the files
