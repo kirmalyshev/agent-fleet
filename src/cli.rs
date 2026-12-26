@@ -177,6 +177,17 @@ pub(crate) enum Cmd {
         #[arg(long)]
         host: Option<String>,
     },
+    /// What the next release would be: the newest commit of `origin/main` whose checks all
+    /// passed, its number and its notes. Run in a whole clone; `gh` answers for the checks. It
+    /// changes nothing.
+    Release {
+        /// Print the plan. The only thing this command does yet.
+        #[arg(long, required = true)]
+        plan: bool,
+        /// Write the release notes to this file.
+        #[arg(long)]
+        notes: Option<std::path::PathBuf>,
+    },
     /// Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as
     /// its own, past its timers and pressure triggers (stale target caches go even with room;
     /// Docker prune and repo cleans keep their gates), and prints its report: the space freed
