@@ -322,7 +322,14 @@ async fn only_the_boards_own_page_with_the_shared_token_opens_a_lead() {
     let shown: Vec<&str> = panes.iter().map(|p| p["agent"].as_str().unwrap()).collect();
     assert_eq!(shown, [COORD, FAR, LEAD], "the coordinator, then the leads");
     assert!(panes[0]["reason"].is_null());
-    assert!(panes[1]["reason"].as_str().unwrap().contains("elsewhere"));
+    let why = panes[1]["reason"].as_str().unwrap();
+    assert!(why.contains("on host elsewhere, another computer"), "{why}");
+    let command = format!("agent-fleet peek {FAR}");
+    assert_eq!(
+        panes[1]["commands"],
+        serde_json::json!([{ "machine": "elsewhere", "command": command }])
+    );
+    assert!(panes[0].get("commands").is_none());
     assert!(panes[0].get("pane").is_none(), "no pane id leaves the hub");
 }
 
