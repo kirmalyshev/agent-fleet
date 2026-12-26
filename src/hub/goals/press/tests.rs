@@ -316,3 +316,149 @@ fn a_held_drop_that_is_refused_frees_the_goal() {
     assert!(h.goal_presses.held.is_empty());
     assert_eq!(*h.state.goals["goal:a"].phase(), GoalPhase::Proposed);
 }
+
+fn task(h: &mut Hub, id: &str) {
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Agent,
+        id: LEAD.into(),
+    };
+    let created = Known::TaskCreated(crate::event::TaskCreated {
+        title: id.into(),
+        url: None,
+    });
+    let mut e = Envelope::new(actor, "project:p", created);
+    e.ts = now();
+    e.task = Some(id.into());
+    h.append_all(vec![checked(e).unwrap()]).unwrap();
+}
+
+fn under(h: &Hub, task: &str) -> Option<String> {
+    h.state.goal_of(&h.state.tasks[task]).map(str::to_string)
+}
+
+#[test]
+fn an_older_version_is_taken_again_and_the_history_shows_each() {
+    let mut h = hub();
+    lead_says(&mut h, created(false));
+    let reword = json!({"do": "reword", "goal": "goal:a", "on": 1, "text": "B", "known": "k"});
+    press(&mut h, "p1", now(), reword).unwrap();
+    let again =
+        |version: u32| json!({"do": "again", "goal": "goal:a", "on": 2, "version": version});
+    why(press(&mut h, "p2", now(), again(2)));
+    press(&mut h, "p3", now(), again(1)).unwrap();
+    let w = &h.state.goals["goal:a"].words;
+    assert_eq!((w.text.as_str(), &w.known, w.version), ("A", &None, 3));
+    let history = serde_json::to_value(h.goal_history("goal:a").unwrap().unwrap()).unwrap();
+    let versions = history["versions"].as_array().unwrap();
+    let texts: Vec<&Value> = versions.iter().map(|v| &v["text"]).collect();
+    assert_eq!(texts, ["A", "B", "A"]);
+    assert_eq!(versions[2]["how"], "written");
+    assert!(versions[0].get("again").is_none() && versions[2].get("again").is_none());
+    assert_eq!(versions[1]["again"]["text"]["now"][0]["text"], "B");
+}
+
+#[test]
+fn a_goal_is_given_moved_and_reopened_by_a_press() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    press(&mut h, "p0", now(), accept(1)).unwrap();
+    let choose = json!({"do": "give", "goal": "goal:a"});
+    let answer = press(&mut h, "p1", now(), choose).unwrap();
+    assert_eq!(answer["said"], "coordinator");
+    let give = |lead: &str| json!({"do": "give", "goal": "goal:a", "lead": lead});
+    let refused = why(press(&mut h, "p2", now(), give("agent:h/s/worker")));
+    assert!(refused.contains("is no lead"), "{refused}");
+    press(&mut h, "p3", now(), give(LEAD)).unwrap();
+    assert!(
+        told(&h)
+            .iter()
+            .any(|(to, text)| to == LEAD && text.contains("goal confirm goal:a 1"))
+    );
+    assert!(why(press(&mut h, "p4", now(), give(LEAD))).contains("has goal:a already"));
+
+    let to = json!({"do": "move", "goal": "goal:a", "project": "project:q"});
+    press(&mut h, "p5", now(), to.clone()).unwrap();
+    assert_eq!(h.state.goals["goal:a"].project, "project:q");
+    why(press(&mut h, "p6", now(), to));
+
+    let reopen = json!({"do": "reopen", "goal": "goal:a"});
+    why(press(&mut h, "p7", now(), reopen.clone()));
+    let close = json!({"do": "close", "goal": "goal:a", "outcome": "reached"});
+    press(&mut h, "p8", now(), close).unwrap();
+    press(&mut h, "p9", now(), reopen).unwrap();
+    assert_eq!(*h.state.goals["goal:a"].phase(), GoalPhase::Open);
+}
+
+#[test]
+fn a_task_is_put_under_a_goal_and_taken_off() {
+    let mut h = hub();
+    lead_says(&mut h, created(false));
+    task(&mut h, "task:p/1");
+    let put = json!({"do": "task", "task": "task:p/1", "goal": "goal:a"});
+    press(&mut h, "p1", now(), put.clone()).unwrap();
+    assert_eq!(under(&h, "task:p/1").as_deref(), Some("goal:a"));
+    why(press(&mut h, "p2", now(), put));
+    let off = json!({"do": "task", "task": "task:p/1"});
+    press(&mut h, "p3", now(), off).unwrap();
+    assert_eq!(under(&h, "task:p/1"), None);
+}
+
+/// A Start new text with `tasks` given for it.
+fn sent(h: &mut Hub, tasks: &[&str]) {
+    let work = json!({ "text": "A", "since": now(), "agents": {
+        LEAD: { "by": ROOT, "is_new": false, "tasks": tasks } } });
+    let work = serde_json::from_value(work).unwrap();
+    h.state.given_work.insert("given".into(), work);
+}
+
+fn moved(to: Value) -> Value {
+    json!({"do": "given", "given": "given", "to": to})
+}
+
+#[test]
+fn the_work_of_a_sent_text_moves_and_the_goal_it_made_is_dropped() {
+    let mut h = hub();
+    sent(&mut h, &[]);
+    lead_says(&mut h, created(false));
+    let other = Known::GoalCreated(GoalCreated {
+        goal: "goal:b".into(),
+        project: "project:p".into(),
+        text: "B".into(),
+        known: None,
+        proposed: false,
+    });
+    lead_says(&mut h, other);
+    let to_b = moved(json!({"goal": "goal:b"}));
+    assert_eq!(
+        why(press(&mut h, "p1", now(), to_b.clone())),
+        "No task has been made of it yet"
+    );
+    h.state.goals.get_mut("goal:a").unwrap().start = Some("given".into());
+    task(&mut h, "task:p/1");
+    task(&mut h, "task:p/2");
+    sent(&mut h, &["task:p/1"]);
+    for (i, t) in ["task:p/1", "task:p/2"].iter().enumerate() {
+        let put = json!({"do": "task", "task": t, "goal": "goal:a"});
+        press(&mut h, &format!("put{i}"), now(), put).unwrap();
+    }
+    let refused = why(press(&mut h, "p2", now(), to_b.clone()));
+    assert!(refused.contains("task:p/2"), "{refused}");
+    assert_eq!(under(&h, "task:p/1").as_deref(), Some("goal:a"));
+    let off = json!({"do": "task", "task": "task:p/2"});
+    press(&mut h, "p3", now(), off).unwrap();
+    press(&mut h, "p4", now(), to_b).unwrap();
+    assert_eq!(under(&h, "task:p/1").as_deref(), Some("goal:b"));
+    assert!(matches!(
+        h.state.goals["goal:a"].phase(),
+        GoalPhase::Dropped { .. }
+    ));
+    let new = moved(json!({"new": "project:q"}));
+    let answer = press(&mut h, "p5", now(), new).unwrap();
+    assert_eq!(answer["said"], "coordinator");
+    let (goal, made) = h.state.goal_of_given("given").unwrap();
+    assert!(made);
+    assert_eq!(under(&h, "task:p/1").as_deref(), Some(goal));
+    assert_eq!(h.state.goals[goal].words.text, "A");
+    press(&mut h, "p6", now(), moved(json!("none"))).unwrap();
+    assert_eq!(under(&h, "task:p/1"), None);
+}
