@@ -286,7 +286,10 @@ and `xdg-open` elsewhere). The URL carries no token, since the opener's argv is 
 local user: the browser is signed in from an earlier `agent-fleet ui`, or the page asks for the
 token. The board page is
 served with a Content-Security-Policy that allows only its own inline script and fonts and refuses framing
-(`frame-ancestors 'none'`). The terminal code is a second file, `/board/term.js`, open like the page:
+(`frame-ancestors 'none'`). The Goals tab is a second file, `/board/late.js`, open like the page:
+the page fetches it once a board with goals is drawn, or at once on the tab's address. Its first
+line names the build; a page of another build loads again, but not over typed text or an upload.
+The terminal code is a third file, `/board/term.js`, open like the page:
 the page fetches it when a pane is first shown and runs it as an inline script. Its first line names
 the build, and a page of another build loads again. A picture is served with `default-src 'none'; sandbox`.
 
@@ -4719,7 +4722,7 @@ A handshake message is at most 512 bytes. After message 4 each direction carries
 transport messages, counted from 0 (the hub's 0 is message 4). The stream is HTTP/1.1, WebSockets
 included.
 
-**What a paired phone reaches** is a router of its own: `/`, `/board/term.js`, `GET /board`,
+**What a paired phone reaches** is a router of its own: `/`, `/board/late.js`, `/board/term.js`, `GET /board`,
 `POST /board/answer`, `/board/undo` and `/board/task`, `POST /board/goals`, `GET /board/goals/goal`, `GET /board/panes`, the WebSocket
 `/board/pane`, `POST` and `GET` of `/asks/<ask>/images`, `POST /files` and `GET /files/<file>`,
 each as under HTTP API. Every other path is `404`: no events, state, numbers (`/stats`, `/flow`,

@@ -23,6 +23,7 @@ export type Key = {
 
 const GO: [string, Tab, string][] = [
   ['i', 'inbox', 'Inbox'],
+  ['o', 'goals', 'Goals'],
   ['p', 'panes', 'Panes'],
   ['k', 'kanban', 'Kanban'],
   ['r', 'tree', 'Tree'],

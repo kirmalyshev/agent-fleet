@@ -1,0 +1,292 @@
+// What a person does to a goal (#2166): the presses, their windows, and the two cards a lead's
+// proposal shows. A press is `goalsPress.ts`; the hub decides what it does.
+import {useRef, useState, type ReactNode} from 'react';
+import {useAppShellMobile} from '@astryxdesign/core/AppShell';
+import {Banner} from '@astryxdesign/core/Banner';
+import {Button} from '@astryxdesign/core/Button';
+import {Card} from '@astryxdesign/core/Card';
+import {Dialog} from '@astryxdesign/core/Dialog';
+import {DropdownMenu} from '@astryxdesign/core/DropdownMenu';
+import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, VStack} from '@astryxdesign/core/Layout';
+import {List, ListItem} from '@astryxdesign/core/List';
+import {Heading, Text} from '@astryxdesign/core/Text';
+import {TextArea} from '@astryxdesign/core/TextArea';
+import {useToast} from '@astryxdesign/core/Toast';
+import {pressId} from '../answers.ts';
+import {ExtLink} from '../ExtLink.tsx';
+import {MAX_CHARS, type Compare, type GoalPage, type GoalPress, type Run} from '../goals.ts';
+import {answered, postPress, pressed, type PressBody, type Pressing} from '../goalsPress.ts';
+import {ago, dayTime, plural, short} from '../goalsView.ts';
+import {Dim, Shape, TALL, Words} from './goalParts.tsx';
+
+export function usePress(token: string) {
+  const toast = useToast();
+  const [state, setState] = useState<Pressing>({at: 'idle'});
+  // Read by a second click before the page is drawn again.
+  const held = useRef(state);
+  const put = (next: Pressing) => {
+    held.current = next;
+    setState(next);
+  };
+  const send = async (body: PressBody, onDone?: () => void) => {
+    const sending = pressed(held.current, body, pressId);
+    if (!sending) return;
+    put(sending);
+    const after = answered(held.current, sending.press, await postPress(token, {...body, press: sending.press} as GoalPress));
+    if (after === held.current) return;
+    put(after);
+    if (after.at !== 'done') return;
+    // Said here, as the window that asked is gone with the press.
+    if (after.said === 'coordinator') toast({body: 'The coordinator was told'});
+    onDone?.();
+  };
+  return {
+    state,
+    send,
+    retry: () => void (held.current.at === 'failed' && send(held.current.body)),
+    /** Nothing more to press: on its way, or taken and the page not yet told. */
+    isOff: state.at === 'sending' || state.at === 'done',
+    isSending: state.at === 'sending',
+  };
+}
+export type Press = ReturnType<typeof usePress>;
+
+/** A press the hub did not take. `again`: a button to repeat it, where the first one is gone or moved. */
+export function Failed({press, again = true}: {press: Press; again?: boolean}) {
+  const {isMobile} = useAppShellMobile();
+  if (press.state.at !== 'failed') return null;
+  const {error, newest} = press.state;
+  return (
+    <Banner
+      status="error"
+      title={`Not saved: ${error}`}
+      description={newest && `The words now, version ${newest.version}: “${newest.text}”`}
+      endContent={again ? <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Try again" onClick={press.retry} /> : undefined}
+    />
+  );
+}
+
+/** A window over the page, closed by itself once the hub took the press. Its middle scrolls on a
+ *  short screen; the title and `foot` stay. */
+function Window({title, onClose, children, foot}: {title: string; onClose: () => void; children: ReactNode; foot: ReactNode}) {
+  const {isMobile} = useAppShellMobile();
+  return (
+    <Dialog isOpen purpose="form" onOpenChange={open => !open && onClose()} aria-label={title} width={isMobile ? 'calc(100vw - var(--spacing-8))' : 560} maxHeight="85dvh" padding={0}>
+      <Layout
+        header={<LayoutHeader padding={5}><Heading level={3} accessibilityLevel={2}>{title}</Heading></LayoutHeader>}
+        content={<LayoutContent padding={5} style={{paddingBlock: 0}}><VStack gap={4}>{children}</VStack></LayoutContent>}
+        footer={<LayoutFooter padding={5}><VStack gap={3}>{foot}</VStack></LayoutFooter>}
+      />
+    </Dialog>
+  );
+}
+
+const Foot = ({onClose, label, press, isOff, onPress}: {onClose: () => void; label: string; press: Press; isOff?: boolean; onPress: () => void}) => (
+  <HStack gap={2} hAlign="end" wrap="wrap">
+    <Button label="Cancel" variant="ghost" onClick={onClose} />
+    <Button label={label} variant="primary" isDisabled={isOff || press.isOff} isLoading={press.isSending} onClick={onPress} />
+  </HStack>
+);
+
+const Note = ({children}: {children: string}) => <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{children}</Text>;
+
+/** Whether a lead is there to be told: not on a goal with none, or with one that is gone. */
+const hasLead = (goal: GoalPage) => !!goal.lead && !goal.lead.gone;
+
+type WindowProps = {goal: GoalPage; token: string; onClose: () => void};
+
+/** It stands on the words it was opened with: what somebody else writes meanwhile is shown here,
+ *  and only a refusal that showed the newest words moves it on to them. */
+export function Reword({goal, token, onClose}: WindowProps) {
+  const [opened] = useState(goal.words);
+  const [text, setText] = useState(opened.text);
+  const [known, setKnown] = useState(opened.known ?? '');
+  const [why, setWhy] = useState('');
+  const press = usePress(token);
+  // Who writes a proposed goal's words wants the goal: one press does both.
+  const isProposed = goal.phase === 'proposed';
+  const refused = press.state.at === 'failed' ? press.state.newest : undefined;
+  const [base, setBase] = useState<{version: number; text: string; known?: string}>(opened);
+  if (refused && refused.version > base.version) setBase(refused);
+  const newer = goal.words.version > base.version ? goal.words : undefined;
+  const isSame = text.trim() === base.text && known.trim() === (base.known ?? '');
+  const on = base.version;
+  return (
+    <Window title="Reword the goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label={isProposed ? 'Save and accept' : 'Save'} isOff={!text.trim() || (isSame && !isProposed)} onPress={() => void press.send({do: 'reword', goal: goal.id, on, text: text.trim(), known: known.trim(), why: why.trim() || undefined, accept: isProposed || undefined}, onClose)} /></>}>
+      {newer && <Banner status="warning" title={`New words came while you wrote: version ${newer.version}`} description={`“${newer.text}”${newer.known ? ` Reached when: ${newer.known}` : ''}`} />}
+      <TextArea label="What should be true in the end" value={text} onChange={setText} rows={3} maxLength={MAX_CHARS.text} />
+      <TextArea label="How we will know it" value={known} onChange={setKnown} rows={3} maxLength={MAX_CHARS.known} />
+      <TextArea label="Why (you can leave it empty)" value={why} onChange={setWhy} rows={1} maxLength={MAX_CHARS.why} />
+      <Note>{`This makes version ${on + 1}${isProposed ? ' and accepts the goal' : ''}. It counts at once${isProposed ? ', and the work goes by these words' : hasLead(goal) ? ', and the lead is told' : ''}. The old words stay in the history.`}</Note>
+    </Window>
+  );
+}
+
+function End({goal, outcome, token, onClose}: WindowProps & {outcome: 'reached' | 'dropped'}) {
+  const press = usePress(token);
+  const open = goal.counts.all - goal.counts.done;
+  return (
+    <Window title={outcome === 'reached' ? 'Close this goal as reached?' : 'Give this goal up?'} onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label={outcome === 'reached' ? 'Yes, close it' : 'Give it up'} onPress={() => void press.send({do: 'close', goal: goal.id, outcome}, onClose)} /></>}>
+      <Words>{goal.words.text}</Words>
+      {open > 0 && <Note>{`${plural(open, 'open task')} ${open === 1 ? 'stays open and becomes' : 'stay open and become'} work with no goal. Nothing is cancelled.`}</Note>}
+    </Window>
+  );
+}
+
+/** "Change" on a goal's page. An ended goal has none. */
+export function ChangeGoal({goal, token, onReword}: {goal: GoalPage; token: string; onReword: () => void}) {
+  const {isMobile} = useAppShellMobile();
+  const [open, setOpen] = useState<'reached' | 'dropped' | null>(null);
+  // A proposed goal has its own buttons, in the version line's place.
+  if (goal.phase !== 'open' && goal.phase !== 'closing') return null;
+  const props = {goal, token, onClose: () => setOpen(null)};
+  return (
+    <>
+      <DropdownMenu
+        button={{label: 'Change', variant: 'secondary', size: isMobile ? 'md' : 'sm'}}
+        alignment="end"
+        items={[
+          {label: 'Reword', onClick: onReword},
+          {label: 'Close it myself', onClick: () => setOpen('reached')},
+          {label: 'Give it up', onClick: () => setOpen('dropped')},
+        ]}
+      />
+      {open && <End {...props} outcome={open} />}
+    </>
+  );
+}
+
+export function Accept({goal, token}: {goal: GoalPage; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const press = usePress(token);
+  return (
+    <>
+      <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Accept" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'accept', goal: goal.id, version: goal.words.version})} />
+      <Failed press={press} />
+    </>
+  );
+}
+
+/** One side of a change: taken words are crossed out, new ones are bold and underlined. */
+const Side = ({label, runs}: {label: string; runs: Run[]}) => (
+  <VStack gap={0.5} style={{minWidth: 0}}>
+    <Dim>{label}</Dim>
+    <Words>
+      {runs.map((run, at) => (
+        <span key={at}>
+          {run.mark === 'gone' ? <del style={{color: 'var(--color-text-secondary)'}}>{run.text}</del> : run.mark === 'new' ? <ins style={{fontWeight: 700}}>{run.text}</ins> : run.text}{' '}
+        </span>
+      ))}
+    </Words>
+  </VStack>
+);
+
+export function CompareWords({diff, labels}: {diff: Compare; labels: [string, string]}) {
+  const {isMobile} = useAppShellMobile();
+  return (
+    <VStack gap={3}>
+      {([['The goal', diff.text], ['Reached when', diff.known]] as const).map(([name, field]) => (
+        <VStack key={name} gap={1}>
+          <Text weight="semibold">{field ? name : `${name}: not changed`}</Text>
+          {field && (
+            <div style={{display: 'grid', gridTemplateColumns: isMobile ? 'minmax(0, 1fr)' : 'repeat(2, minmax(0, 1fr))', gap: isMobile ? 'var(--spacing-3)' : 'var(--spacing-8)'}}>
+              <Side label={labels[0]} runs={field.was} />
+              <Side label={labels[1]} runs={field.now} />
+            </div>
+          )}
+        </VStack>
+      ))}
+    </VStack>
+  );
+}
+
+/** A lead's change to the person's words. Nothing changes until they say yes. */
+export function ChangeAsked({goal, change, token, now}: {goal: GoalPage; change: NonNullable<GoalPage['change']>; token: string; now: number}) {
+  const [isNo, setNo] = useState(false);
+  const [words, setWords] = useState('');
+  const press = usePress(token);
+  const answer = {goal: goal.id, proposal: change.proposal};
+  return (
+    <Card padding={5}>
+      <VStack gap={4}>
+        <VStack gap={1}>
+          <Heading level={3} accessibilityLevel={2}>Change this goal?</Heading>
+          <Dim>{`${short(change.by)} asks · ${dayTime(change.at)}, ${ago(change.at, now)}`}</Dim>
+        </VStack>
+        <Text display="block" wordBreak="break-word" style={{maxWidth: '75ch'}}><b>Why: </b>{change.why}</Text>
+        <CompareWords diff={change.diff} labels={[`Now, version ${change.on}`, `After your yes, version ${change.on + 1}`]} />
+        <Failed press={press} />
+        {isNo ? (
+          <VStack gap={2}>
+            <TextArea label="Why not?" value={words} onChange={setWords} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays as it is.' : 'The goal stays as it is.'} />
+            <HStack gap={2} wrap="wrap">
+              <Button label={hasLead(goal) ? 'Send to the lead' : 'Send'} variant="primary" isDisabled={press.isOff || !words.trim()} isLoading={press.isSending} onClick={() => void press.send({do: 'change-no', ...answer, words: words.trim()})} />
+              <Button label="Keep it without a reason" variant="secondary" isDisabled={press.isOff} onClick={() => void press.send({do: 'change-no', ...answer})} />
+              <Button label="Back" variant="ghost" onClick={() => setNo(false)} />
+            </HStack>
+          </VStack>
+        ) : (
+          <HStack gap={2} wrap="wrap">
+            <Button label="Yes, change the goal" variant="primary" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'change-yes', ...answer})} />
+            <Button label="No, keep it…" variant="secondary" isDisabled={press.isOff} onClick={() => setNo(true)} />
+          </HStack>
+        )}
+        {!isNo && <Dim>{`Until you answer, the work goes on by version ${change.on}.`}</Dim>}
+      </VStack>
+    </Card>
+  );
+}
+
+/** The lead's proposal to close a goal, to accept or to send back. */
+export function CloseAsked({goal, closing, token, now}: {goal: GoalPage; closing: NonNullable<GoalPage['closing']>; token: string; now: number}) {
+  const {isMobile} = useAppShellMobile();
+  const [isNo, setNo] = useState(false);
+  const [words, setWords] = useState('');
+  const press = usePress(token);
+  const {left} = closing;
+  return (
+    <Card padding={5}>
+      <VStack gap={4}>
+        <VStack gap={1}>
+          <Heading level={3} accessibilityLevel={2}>Is this goal reached?</Heading>
+          <Dim>{`${short(closing.by)} says yes, for version ${closing.version} · ${dayTime(closing.at)}, ${ago(closing.at, now)}`}</Dim>
+        </VStack>
+        <VStack gap={1}>
+          <Text weight="semibold">What was reached</Text>
+          <List listStyle="disc" density="compact">{closing.reached.map(r => <ListItem key={r} label={<Words>{r}</Words>} />)}</List>
+        </VStack>
+        {left.length > 0 && (
+          <VStack gap={1}>
+            <Text weight="semibold">{`Not done: ${plural(left.length, 'task')}`}</Text>
+            {left.map(t => (
+              <HStack key={t.title} gap={2} vAlign="center" wrap="wrap">
+                <HStack gap={2} vAlign="center" style={{maxWidth: '100%'}}>
+                  <Shape state="idle" label="not done" />
+                  <Text style={{minWidth: 0}} wordBreak="break-word">{t.title}</Text>
+                </HStack>
+                {t.url && t.ref && <ExtLink type="supporting" href={t.url} style={isMobile ? TALL : undefined}>{t.ref}</ExtLink>}
+              </HStack>
+            ))}
+            <Words>{`If you close the goal, ${left.length === 1 ? 'this task stays open and becomes' : 'these tasks stay open and become'} work with no goal. Nothing is cancelled.`}</Words>
+          </VStack>
+        )}
+        {closing.why && <Dim>{`The lead: “${closing.why}”`}</Dim>}
+        <Failed press={press} />
+        {isNo ? (
+          <VStack gap={2}>
+            <TextArea label="What is missing?" value={words} onChange={setWords} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays open.' : 'The goal stays open.'} />
+            <HStack gap={2} wrap="wrap">
+              <Button label={hasLead(goal) ? 'Send to the lead' : 'Send'} variant="primary" isDisabled={press.isOff || !words.trim()} isLoading={press.isSending} onClick={() => void press.send({do: 'not-yet', goal: goal.id, proposal: closing.proposal, words: words.trim()})} />
+              <Button label="Back" variant="ghost" onClick={() => setNo(false)} />
+            </HStack>
+          </VStack>
+        ) : (
+          <HStack gap={2} wrap="wrap">
+            <Button label="Yes, close the goal" variant="primary" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'close', goal: goal.id, outcome: 'reached', proposal: closing.proposal})} />
+            <Button label="Not yet…" variant="secondary" isDisabled={press.isOff} onClick={() => setNo(true)} />
+          </HStack>
+        )}
+      </VStack>
+    </Card>
+  );
+}
