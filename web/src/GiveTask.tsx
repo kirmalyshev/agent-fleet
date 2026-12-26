@@ -7,23 +7,23 @@ import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {ChatSendButton} from '@astryxdesign/core/Chat';
 import {Icon} from '@astryxdesign/core/Icon';
-import {IconButton} from '@astryxdesign/core/IconButton';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Link} from '@astryxdesign/core/Link';
+import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
-import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {pressId} from './answers.ts';
-import {Composer, FIELD, SentFiles} from './Attach.tsx';
-import {composed, isUploading, plain} from './attach.ts';
-import {age, type Board, type Given, type Started} from './board.ts';
+import {Composer, FIELD} from './Attach.tsx';
+import {composed, isUploading} from './attach.ts';
+import {type Board, type Given} from './board.ts';
 import {settling, type Item} from './inbox.ts';
-import {NEW_TASK, SETUP, answers, dismissTask, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
-import {ArrowRight, X} from 'lucide-react';
+import {NEW_TASK, SETUP, answers, dismissTask, setCard, taskArrived, useAnswers, useKept} from './inboxStore.ts';
+import {ArrowRight} from 'lucide-react';
 import {useKeptInSight, useSeen} from './seen.ts';
-import {agentSays, startedTree, taskSays, type Says} from './started.ts';
+import {taskSays} from './started.ts';
 import {sendFromField} from './tabs/Inbox.tsx';
+import {FLUSH, ofChat, ofGiven, TaskRow, UNDER_WORDS} from './TaskRow.tsx';
 
+/** How many rows of the list show before 'N more'. */
+const SHOWN = 3;
 const ASKS = 'What should the fleet do?';
 const EXAMPLES = ['Build an iOS app for my recipes', 'Fix the failing tests in my-repo', 'Review the open pull requests'];
 
@@ -47,68 +47,6 @@ const SAID: Record<Given['state'], string> = {
   dead: 'Not read: the fleet handed it back as a dead letter.',
 };
 
-const dot = ({word, hue}: Says) => <StatusDot variant="neutral" label={word} style={{backgroundColor: `var(--color-icon-${hue})`, flexShrink: 0}} />;
-
-/** One agent of a task: a mark, its name, its machine and its state. */
-function AgentRow({agent, depth}: {agent: Started; depth: number}) {
-  const says = agentSays(agent);
-  const name = agent.id.split('/').pop()!;
-  return (
-    <HStack gap={2} vAlign="center" data-started={agent.id} style={{paddingInlineStart: 16 + depth * 16}}>
-      {dot(says)}
-      <StackItem size="fill" style={{minWidth: 0}}>
-        <Text type="supporting" display="block" maxLines={1} hasTruncateTooltip={false}>
-          {/* One that is not up is not on the Tree. */}
-          {agent.state ? (
-            <Link href="#tree" type="supporting" onClick={() => setFilter(name)}>
-              {name}
-            </Link>
-          ) : (
-            name
-          )}
-        </Text>
-      </StackItem>
-      <Text type="supporting" color="secondary">
-        {[agent.host, says.word].filter(Boolean).join(' · ')}
-      </Text>
-    </HStack>
-  );
-}
-
-function Sent({state, says, text, said, more, agents = [], onClear}: {state: Given['state']; says: Says; text: string; said: string; more?: string; agents?: Started[]; onClear?: (button: HTMLElement, isKeys: boolean) => void}) {
-  // A phone's line has no room for both: what came of the task stands under its words.
-  const {isMobile} = useAppShellMobile();
-  const came = (
-    <Text type="supporting" color="secondary" textWrap="nowrap" display="block">
-      {said}
-    </Text>
-  );
-  return (
-    <VStack gap={1} data-given={state}>
-      <SentFiles text={text} />
-      <HStack gap={2} vAlign="center">
-        {dot(says)}
-        <StackItem size="fill" style={{minWidth: 0}}>
-          <Text display="block" maxLines={1} hasTruncateTooltip={false}>
-            {plain(text)}
-          </Text>
-          {isMobile && came}
-        </StackItem>
-        {/* One line: the task's text is what gives way, with its ellipsis. */}
-        {!isMobile && came}
-        {onClear && <IconButton label={`Clear from the list: ${plain(text)}`} tooltip="Clear from the list; the work goes on" size="sm" variant="ghost" icon={<Icon icon={X} />} data-clear="" onClick={event => onClear(event.currentTarget, event.detail === 0)} />}
-      </HStack>
-      {more && (
-        <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
-          {more}
-        </Text>
-      )}
-      {startedTree(agents).map(({agent, depth}) => (
-        <AgentRow key={agent.id} agent={agent} depth={depth} />
-      ))}
-    </VStack>
-  );
-}
 
 /**
  * Whether the prompt has the focus. It lets go only after the click that took it: a prompt that
@@ -167,6 +105,7 @@ export function GiveTask({
   given,
   skew,
   isPrompt,
+  hasHosts = false,
   isDialog,
   isAboveSteps,
   onSent,
@@ -175,6 +114,8 @@ export function GiveTask({
   given: NonNullable<Board['given']>;
   skew: number;
   isPrompt: boolean;
+  /** The fleet has more than one machine. */
+  hasHosts?: boolean;
   isDialog?: boolean;
   /** The First steps stand below (#1899): they say how, so no command of the prompt's own. */
   isAboveSteps?: boolean;
@@ -187,7 +128,13 @@ export function GiveTask({
   const mine = useAnswers()[NEW_TASK];
   // Cleared here: the line goes at the press. A reason: the hub did not take it, and it is back.
   const [cleared, setCleared] = useState<Readonly<Record<string, string | null>>>({});
-  const listed = given.sent.filter(g => cleared[g.id] !== null);
+  // One list, however the work came in, newest first.
+  const listed = [...given.sent.map(ofGiven), ...(given.older ?? []).map(ofGiven), ...(given.chats?.tasks ?? []).map(ofChat)]
+    .filter(line => cleared[line.id] !== null)
+    .sort((a, b) => Date.parse(b.since!) - Date.parse(a.since!));
+  const [isAll, setAll] = useState(false);
+  const hidden = listed.slice(SHOWN);
+  const failed = hidden.filter(line => line.says.word === 'Failed').length;
   const clearedAt = useRef(0);
   const clear = (id: string, button: HTMLElement, isKeys: boolean) => {
     // The next line comes up under the pointer: the second click of a double one must not clear it.
@@ -334,19 +281,21 @@ export function GiveTask({
         <VStack gap={2} aria-live="polite">
           {/* Without the field above, the lines say what they are. */}
           {!hasField && <Heading level={5} accessibilityLevel={2} color="secondary">Sent to the coordinator</Heading>}
-          {onItsWay && <Sent state="sent" says={taskSays({state: 'sent'})} text={mine!.answer} said={onItsWay} />}
-          {listed.map(g => (
-            <Sent
-              key={g.id}
-              state={g.state}
-              says={taskSays(g)}
-              text={g.text}
-              said={`${taskSays(g).word} · ${age(Date.now() + skew - Date.parse(g.since))} ago`}
-              agents={g.agents}
-              more={cleared[g.id] ? `Not cleared: ${cleared[g.id]}` : g.answer ? g.answer : g.state === 'late' || g.state === 'dead' ? SAID[g.state] : undefined}
-              onClear={(button, isKeys) => clear(g.id, button, isKeys)}
+          {onItsWay && <TaskRow line={{id: NEW_TASK, state: 'sent', says: taskSays({state: 'sent'}), text: mine!.answer, from: [], said: onItsWay, agents: []}} skew={skew} hasHosts={hasHosts} />}
+          {listed.slice(0, isAll ? undefined : SHOWN).map(line => (
+            <TaskRow
+              key={line.id}
+              line={{...line, note: cleared[line.id] ? `Not cleared: ${cleared[line.id]}` : !line.report && (line.state === 'late' || line.state === 'dead') ? SAID[line.state] : undefined}}
+              skew={skew}
+              hasHosts={hasHosts}
+              onClear={(button, isKeys) => clear(line.id, button, isKeys)}
             />
           ))}
+          {hidden.length > 0 && (
+            <HStack style={{paddingInlineStart: UNDER_WORDS}}>
+              <Button label={isAll ? 'Show fewer' : `${hidden.length} more${failed ? `, ${failed} failed` : ''}`} size="sm" variant="ghost" style={FLUSH} onClick={() => setAll(!isAll)} />
+            </HStack>
+          )}
         </VStack>
       )}
     </VStack>

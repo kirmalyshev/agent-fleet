@@ -14,7 +14,7 @@ use crate::state::{Ask, AskState, GivenPhase, GivenWork, Outcome, Withdrawn, cha
 
 /// How the context line starts on a card raised again; the old card's id follows.
 const AGAIN: &str =
-    "- raised again because the person took back the answer from the chat to the card ";
+    "- asked again: you said the answer from the chat was not yours; the old card is ";
 
 #[derive(Deserialize)]
 pub(super) struct RetakeBody {
@@ -111,9 +111,7 @@ impl Hub {
 
     /// By the writer's id, not by the task, which the state may have let go.
     fn is_chat_answer(&self, w: &Withdrawn) -> bool {
-        w.answer.is_some()
-            && w.by.split('/').nth(1) == Some("chat")
-            && !self.state.agents.contains_key(&w.by)
+        w.answer.is_some() && self.state.writes_as_chat(&w.by)
     }
 
     fn is_raised_again(&self, id: &str) -> bool {
@@ -181,7 +179,7 @@ impl Hub {
         let mut events = vec![checked(raised)?];
         for to in hear {
             let text = format!(
-                "the person says the answer \"{answer}\" from a chat to the question \"{}\" was not theirs: it does not hold. The question is open again as {new}. If work has gone on from that answer, stop what rests on it and ask your lead.",
+                "the person says the answer \"{answer}\" from a chat to the question \"{}\" was not theirs: it does not hold, stop acting on it. The question is open again as {new}. If work has gone on from that answer, stop what rests on it and ask your lead.",
                 ask.question
             );
             let tell = board_event(&ask, now, answer_tell(&to, &new, "CHANGES", text));

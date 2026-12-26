@@ -615,6 +615,8 @@ struct CardWithdrawn {
     by: String,
     /// What the operator answered in chat, when that is why.
     chat_answer: Option<String>,
+    /// The chat that was handed the work wrote it (#2192), not an agent that reports it.
+    from_chat: bool,
 }
 
 impl Card {
@@ -673,6 +675,7 @@ impl Card {
                 reason: visible(&w.reason),
                 by: visible(&w.by),
                 chat_answer: shown(&w.answer),
+                from_chat: s.writes_as_chat(&w.by),
             }),
         })
     }
@@ -728,7 +731,10 @@ impl Card {
         if let Some(w) = &self.withdrawn {
             part(&format!("withdrawn, by {}", w.by), &w.reason);
             if let Some(a) = &w.chat_answer {
-                part("the operator's answer in chat", a);
+                match w.from_chat {
+                    true => part(&format!("answered from the chat {}", w.by), a),
+                    false => part("the operator's answer in chat", a),
+                }
             }
         }
         out

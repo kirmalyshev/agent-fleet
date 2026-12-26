@@ -580,6 +580,25 @@ impl State {
         writer == ask.by || self.chain(&ask.by).contains(&writer) || root
     }
 
+    /// What became of an ask that is no longer open, and in which words, for a chat to tell the
+    /// person (#2192); `None` while it is open.
+    pub fn closed_how(&self, id: &str) -> Option<String> {
+        Some(match self.asks.get(id)? {
+            AskState::Answered(a) => format!("is already answered on the board: {}", a.answer),
+            AskState::Pending(p) => format!("is being answered on the board: {}", p.answer),
+            AskState::Withdrawn(w) => match &w.answer {
+                Some(answer) => format!("is already answered in chat by {}: {answer}", w.by),
+                None => format!("is already withdrawn: {}", w.reason),
+            },
+            AskState::Open(_) | AskState::Passed(_) => return None,
+        })
+    }
+
+    /// Whether `writer` writes as a chat does (#2192): its id says so and no agent of it is up.
+    pub fn writes_as_chat(&self, writer: &str) -> bool {
+        writer.split('/').nth(1) == Some("chat") && !self.agents.contains_key(writer)
+    }
+
     /// Whether `writer` is a chat that handed a task in (#2192), and no agent that is up.
     pub fn is_chat(&self, writer: &str) -> bool {
         !self.agents.contains_key(writer)

@@ -1,5 +1,5 @@
 import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
-import {ChatAnswered, FromChats} from '../FromChats.tsx';
+import {ChatAnswered} from '../FromChats.tsx';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -25,7 +25,7 @@ import {AnswerCard} from '../AnswerCard.tsx';
 import {Composer, SentFiles} from '../Attach.tsx';
 import {isUploading, plain} from '../attach.ts';
 import {folded, pressId, type Answer} from '../answers.ts';
-import {age, type Board} from '../board.ts';
+import {age, hasHosts, type Board} from '../board.ts';
 import {formatted} from '../command.ts';
 import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
@@ -34,7 +34,7 @@ import {
   currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, takesTick, tickOf, urlsIn, webUrl, whyYou,
   type Ask, type Item,
 } from '../inbox.ts';
-import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept, dismissTask, retakeAsk} from '../inboxStore.ts';
+import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept, retakeAsk} from '../inboxStore.ts';
 import {codeParts} from '../findings.ts';
 import {named} from '../keys.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
@@ -806,7 +806,6 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
     );
 
   const chats = board.given?.chats;
-  const fromChats = <FromChats tasks={chats?.tasks ?? []} skew={skew} onClear={id => void dismissTask(id)} />;
   const chatAnswers = chats?.answered ?? [];
   const answered = (items: Item[]) =>
     items.length + chatAnswers.length > 0 && (
@@ -837,32 +836,25 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       {/* One element, empty or not, so a question that arrives takes nothing from under the person typing. */}
       {board.given && (
         <div style={{width: '100%', maxWidth: isEmpty ? 680 : 'none', marginInline: 'auto', marginTop: isEmpty ? '16vh' : 0}}>
-          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
+          <GiveTask given={board.given} hasHosts={hasHosts(board)} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
         </div>
       )}
       <FirstSteps board={board} hasField={isEmpty} />
       {isEmpty && hasNone ? (
-        <>
-          <Text type="supporting" color="secondary" display="block" justify="center">
-            No questions for you right now.
-          </Text>
-          {fromChats}
-        </>
+        <Text type="supporting" color="secondary" display="block" justify="center">
+          No questions for you right now.
+        </Text>
       ) : hasNone ? (
-        <>
-          {kept.filter.trim() ? (
-            <EmptyState headingLevel={2} title="Nothing matches the filter" />
-          ) : (
-            <EmptyState headingLevel={2} title="Nothing is waiting for you" description="Questions from agents and the root coordinator (agent-fleet ask) show up here." />
-          )}
-          {fromChats}
-        </>
+        kept.filter.trim() ? (
+          <EmptyState headingLevel={2} title="Nothing matches the filter" />
+        ) : (
+          <EmptyState headingLevel={2} title="Nothing is waiting for you" description="Questions from agents and the root coordinator (agent-fleet ask) show up here." />
+        )
       ) : (
         <VStack gap={4}>
           {live.length > 0 && waiting === 0 && <Text color="secondary">Nothing else is waiting for you.</Text>}
           {cards(take(now))}
           {section('Not urgent', take(later))}
-          {fromChats}
           {answered(take(sent))}
           {section('The agent that asked is gone', take(gone))}
         </VStack>

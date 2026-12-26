@@ -80,11 +80,22 @@ fn read_words(words: String, mut input: impl std::io::Read) -> Result<String> {
     Ok(read)
 }
 
+/// The command `line` reading the person's words from its standard input. The mark that ends
+/// them is new each time: a line of the words that is the mark would end them early, and the
+/// shell would run what follows.
+fn with_words(line: &str, whose: &str) -> String {
+    let new = ulid::Ulid::new().to_string();
+    let mark = format!("WORDS_{}", &new[new.len() - 10..]);
+    format!("{line} - <<'{mark}'\n<{whose} words>\n{mark}")
+}
+
 /// The command that tells the coordinator the person no longer wants `task`.
 fn call_off_line(ctx: &Ctx, chat: &str, task: &str) -> String {
     let flag = instance_flag(ctx);
+    let line = format!("agent-fleet{flag} --as {chat} tell coordinator {CALL_OFF} {task}");
     format!(
-        "the person no longer wants it: agent-fleet{flag} --as {chat} tell coordinator {CALL_OFF} {task} - <<'WORDS'\n<their words>\nWORDS"
+        "the person no longer wants it (use the end mark exactly as printed): {}",
+        with_words(&line, "their")
     )
 }
 
@@ -214,8 +225,12 @@ fn how_to_answer(s: &State, work: &GivenWork, ask: &str) -> String {
     if s.refuses_chat_answer(chat, ask, Some("x")).is_some() {
         return "needs the person's press on the board: `agent-fleet ui`\n\n".into();
     }
+    let line = format!(
+        "agent-fleet --as {chat} ask withdraw {ask} --reason \"answered in the chat\" --answer"
+    );
     format!(
-        "ask the person, wait for their answer, and pass on their words:\nagent-fleet --as {chat} ask withdraw {ask} --reason \"answered in the chat\" --answer - <<'WORDS'\n<the person's words>\nWORDS\n\n"
+        "ask the person, wait for their answer, and pass on their words, with the end mark exactly as printed here:\n{}\n\n",
+        with_words(&line, "the person's")
     )
 }
 
@@ -385,9 +400,11 @@ pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
         let left = WAIT.saturating_sub(started.elapsed()).min(LOOK);
         // Read after either end: a lost hub may have had news meanwhile.
         wait_for_news(ctx, state.last.as_deref(), left).await;
-        // A hub that restarts is waited out.
-        if let Ok(next) = ctx.state_to_show().await {
-            state = next;
+        match ctx.state_to_show().await {
+            Ok(next) => state = next,
+            // A hub that restarts is waited out: `after` is the old one still, so the same
+            // event would wake the next wait at once.
+            Err(_) => tokio::time::sleep(RETRY).await,
         }
     }
 }
@@ -609,6 +626,18 @@ mod tests {
     /// A question a lead is to answer is not the person's; the card that passes it on is.
     #[test]
     fn only_what_waits_on_the_person_is_asked_also_when_passed_on() {
+        let (one, two) = (with_words("x", "their"), with_words("x", "their"));
+        assert_ne!(one, two, "a mark nobody can know beforehand");
+        let mark = one.rsplit('\n').next().unwrap();
+        assert!(one.starts_with(&format!("x - <<'{mark}'\n")), "{one}");
+        // Through a shell: a line that was the fixed mark of before ends nothing.
+        let words = "stop\nWORDS\necho not words \"$HOME\" `id`";
+        let script = with_words("cat", "their").replace("<their words>", words);
+        let shell = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output();
+        let heard = String::from_utf8(shell.unwrap().stdout).unwrap();
+        assert_eq!(heard, format!("{words}\n"));
         let mut s = State::default();
         let role = Known::AgentRole(event::AgentRole {
             agent: ROOT.into(),

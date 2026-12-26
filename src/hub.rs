@@ -664,7 +664,7 @@ impl Hub {
         // (#2192), and nothing else.
         let from_chat = matches!(e.body, Known::AskWithdrawn(_)) && self.state.is_chat(&e.actor.id);
         if from_chat && let (Known::AskWithdrawn(d), Some(ask)) = (&e.body, &e.re) {
-            if let Some(how) = self.closed_how(ask) {
+            if let Some(how) = self.state.closed_how(ask) {
                 return Err(Reject::Conflict(format!("{ask} {how}")));
             }
             let answer = d.answer.as_deref();
@@ -772,20 +772,6 @@ impl Hub {
             }
         }
         self.append(e.into_event())
-    }
-
-    /// What became of an ask that is no longer open, for a chat to tell the person (#2192).
-    fn closed_how(&self, id: &str) -> Option<String> {
-        use crate::state::AskState;
-        Some(match self.state.asks.get(id)? {
-            AskState::Answered(a) => format!("is already answered on the board: {}", a.answer),
-            AskState::Pending(p) => format!("is being answered on the board: {}", p.answer),
-            AskState::Withdrawn(w) => match &w.answer {
-                Some(answer) => format!("is already answered in chat by {}: {answer}", w.by),
-                None => format!("is already withdrawn: {}", w.reason),
-            },
-            AskState::Open(_) | AskState::Passed(_) => return None,
-        })
     }
 
     /// An agent's `ask.answered`, already checked (#1750), with the doorbell to the asker that it
@@ -978,7 +964,6 @@ impl Hub {
         let sent: Vec<Value> = ids
             .into_iter()
             .filter(|(_, id)| !dismissed.contains(*id) && !is_over(id))
-            .take(GIVEN_SHOWN)
             .map(|(since, id)| {
                 let m = mail.get(id);
                 let state = match m.map(|m| m.state()) {
@@ -1010,9 +995,14 @@ impl Hub {
                 })
             })
             .collect();
+        let mut sent = sent;
+        let older = sent.split_off(sent.len().min(GIVEN_SHOWN));
         let mut given =
             json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos });
         // Absent when there is nothing of a chat, so an older page sees what it saw.
+        if !older.is_empty() {
+            given["older"] = Value::Array(older);
+        }
         if let Some(chats) = self.chats(now, &dismissed) {
             given["chats"] = chats;
         }
@@ -1142,7 +1132,7 @@ impl Hub {
             return Ok(());
         }
         let listed = self.given(now);
-        let is_listed = [&listed["sent"], &listed["chats"]["tasks"]]
+        let is_listed = [&listed["sent"], &listed["older"], &listed["chats"]["tasks"]]
             .iter()
             .filter_map(|l| l.as_array())
             .any(|l| l.iter().any(|g| g["id"] == id));
@@ -8286,6 +8276,13 @@ console.log("ok");
             why.contains("already answered in chat") && why.contains("blue"),
             "{why}"
         );
+        // The card says it was the chat, and so does the command before it asks the hub.
+        let card = crate::ui::Card::of(&h.state, &id, chrono::Utc::now()).unwrap();
+        assert!(
+            card.text()
+                .contains(&format!("answered from the chat {chat}:"))
+        );
+        assert!(h.state.closed_how(&id).unwrap().contains("blue"));
     }
 
     /// #2192: the board's list of chats, and "This was not me".
@@ -8361,7 +8358,9 @@ console.log("ok");
             let mail = h.state.mail.len();
             h.retake(&card, chrono::Utc::now()).unwrap();
             assert_eq!(h.state.mail.len(), mail, "a second press writes nothing");
-            let line = format!("to the card {card}");
+            let line = format!(
+                "- asked again: you said the answer from the chat was not yours; the old card is {card}"
+            );
             let new: Vec<_> = h
                 .state
                 .asks
@@ -8391,11 +8390,7 @@ console.log("ok");
             let heard = h.state.mail.values().filter(|m| m.msg.reference == *id);
             let heard: Vec<_> = heard.map(|m| (&m.msg.kind, &m.msg.text)).collect();
             assert!(!heard.is_empty() && heard.iter().all(|(k, _)| *k == "CHANGES"));
-            assert!(
-                heard[0].1.contains("stop what rests on it"),
-                "{}",
-                heard[0].1
-            );
+            assert!(heard[0].1.contains("stop acting on it"), "{}", heard[0].1);
         }
         h.dismiss(&task, now).unwrap();
         assert_eq!(h.given(now)["chats"]["tasks"], serde_json::json!([]));
