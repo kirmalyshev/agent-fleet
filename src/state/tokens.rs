@@ -4,7 +4,7 @@
 //! report sent again counts nothing twice.
 
 use super::*;
-use crate::event::{ModelTokens, TokenGap};
+use crate::event::{ModelTokens, TokenBilling, TokenGap, TokensAbove, TokensOffList};
 use chrono::NaiveDate;
 
 /// How many days that hold something the state keeps. The log keeps every report.
@@ -46,6 +46,90 @@ pub struct TokenCount {
     pub cache_read: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<Billing>,
+}
+
+/// `TokenBilling` as the state keeps it: it takes fields it does not know.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Billing {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub above: Vec<Above>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off_list: Vec<OffList>,
+}
+
+/// `TokensAbove` as the state keeps it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Above {
+    pub prompt_over: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+}
+
+/// `TokensOffList` as the state keeps it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OffList {
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+}
+
+impl From<&TokensOffList> for OffList {
+    fn from(o: &TokensOffList) -> Self {
+        Self {
+            why: o.why.clone(),
+            input: o.input,
+            cache_write: o.cache_write,
+            cache_read: o.cache_read,
+            output: o.output,
+        }
+    }
+}
+
+impl From<&TokenBilling> for Billing {
+    fn from(b: &TokenBilling) -> Self {
+        Self {
+            cache_write_long: b.cache_write_long,
+            above: b.above.iter().map(Above::from).collect(),
+            off_list: b.off_list.iter().map(OffList::from).collect(),
+        }
+    }
+}
+
+impl From<&TokensAbove> for Above {
+    fn from(a: &TokensAbove) -> Self {
+        Self {
+            prompt_over: a.prompt_over,
+            input: a.input,
+            cache_write: a.cache_write,
+            cache_write_long: a.cache_write_long,
+            cache_read: a.cache_read,
+            output: a.output,
+        }
+    }
+}
+
+impl TokenCount {
+    fn counts(&self) -> [Option<u64>; 4] {
+        [self.input, self.cache_write, self.cache_read, self.output]
+    }
 }
 
 impl From<&ModelTokens> for TokenCount {
@@ -57,17 +141,28 @@ impl From<&ModelTokens> for TokenCount {
             cache_write: m.cache_write,
             cache_read: m.cache_read,
             output: m.output,
+            billing: m.billing.as_ref().map(Billing::from),
         }
     }
 }
 
 impl TokenEntry {
-    /// Takes `new`'s counts: the larger of each, a known one over an unknown one.
+    /// Takes `new`'s counts: the larger of each, a known one over an unknown one. `billing`
+    /// says something of the counts beside it, so it is the one of the report that holds them
+    /// all, the newer of two equal ones, and none when neither does.
     fn keep_larger(&mut self, new: impl IntoIterator<Item = TokenCount>) {
         for n in new {
             let same = |c: &&mut TokenCount| c.model == n.model && c.effort == n.effort;
             match self.models.iter_mut().find(same) {
                 Some(c) => {
+                    let holds = |a: &TokenCount, b: &TokenCount| {
+                        a.counts().into_iter().zip(b.counts()).all(|(a, b)| a >= b)
+                    };
+                    if holds(&n, c) {
+                        c.billing = n.billing.clone();
+                    } else if !holds(c, &n) {
+                        c.billing = None;
+                    }
                     c.input = c.input.max(n.input);
                     c.cache_write = c.cache_write.max(n.cache_write);
                     c.cache_read = c.cache_read.max(n.cache_read);
@@ -178,6 +273,7 @@ mod tests {
                     cache_write: None,
                     cache_read: None,
                     output,
+                    billing: None,
                 }],
                 gaps: gaps.to_vec(),
             }),
@@ -299,6 +395,71 @@ mod tests {
         s.tokens.rename("task:p/old", "task:p/new");
         s.tokens.rename("agent:h/s/a", "agent:h/s/b");
         assert_eq!(counts(&s, D), [row("b", Some("task:p/new"), None, 9)]);
+    }
+
+    fn billed(output: u64, billing: serde_json::Value) -> Event {
+        let mut e = used(None, D, Some(output));
+        let mut v = serde_json::to_value(&e.body).unwrap();
+        v["data"]["models"][0]["billing"] = billing;
+        e.body = serde_json::from_value(v).unwrap();
+        e
+    }
+
+    fn billing(s: &State) -> Option<Billing> {
+        s.tokens.days[&D.parse().unwrap()][0].models[0]
+            .billing
+            .clone()
+    }
+
+    #[test]
+    fn what_a_price_needs_stays_with_the_counts_it_speaks_of() {
+        let full = serde_json::json!({
+            "cache_write_long": 4,
+            "above": [{ "prompt_over": 100000, "output": 0 }],
+            "off_list": [{ "why": "fast", "output": 3 }, { "why": "a-later-word", "input": 1 }],
+        });
+        let mut s = State::default();
+        s.apply(&billed(10, full));
+        let kept = billing(&s).unwrap();
+        assert_eq!(kept.cache_write_long, Some(4));
+        assert_eq!(kept.above[0].prompt_over, 100_000);
+        assert_eq!(kept.above[0].output, Some(0));
+        let off: Vec<_> = kept
+            .off_list
+            .iter()
+            .map(|o| (o.why.as_str(), o.input, o.output))
+            .collect();
+        assert_eq!(
+            off,
+            [("fast", None, Some(3)), ("a-later-word", Some(1), None)]
+        );
+        // A stale resend with a smaller total and nothing about the price.
+        s.apply(&used(None, D, Some(5)));
+        assert_eq!(billing(&s), Some(kept));
+        // A larger total from a host that says nothing about the price, as one rolled back.
+        s.apply(&used(None, D, Some(20)));
+        assert_eq!(billing(&s), None);
+        s.apply(&billed(
+            30,
+            serde_json::json!({ "off_list": [{ "why": "batch" }] }),
+        ));
+        assert_eq!(billing(&s).unwrap().off_list[0].why, "batch");
+    }
+
+    /// The event refuses a field it does not know; the state, which a newer binary may have
+    /// written, takes it.
+    #[test]
+    fn a_later_field_is_refused_in_the_event_and_passed_over_in_the_state() {
+        let later = serde_json::json!({
+            "later": 1,
+            "above": [{ "prompt_over": 1, "later": 1 }],
+            "off_list": [{ "why": "w", "later": 1 }],
+        });
+        assert!(serde_json::from_value::<TokenBilling>(later.clone()).is_err());
+        assert!(serde_json::from_value::<Billing>(later).is_ok());
+        let old = serde_json::json!({ "model": "m", "output": 1 });
+        let count: TokenCount = serde_json::from_value(old).unwrap();
+        assert_eq!(count.billing, None);
     }
 
     /// The wire rule: an unknown field in the event is refused, also inside its counts.
