@@ -39,6 +39,7 @@ pub(super) const CLAUDE: Program = Program {
         resume: Some(resume),
         resume_word: "--resume",
         coordinator: Coordinator::PromptFile,
+        strongest: &["fable", "opus", "sonnet", "haiku"],
         t3code: Some("claudeAgent"),
     },
     account: Account {
