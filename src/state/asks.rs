@@ -580,6 +580,37 @@ impl State {
         writer == ask.by || self.chain(&ask.by).contains(&writer) || root
     }
 
+    /// Whether the ask `id` waits for a press on the board (#2173): `writer` may not close it
+    /// with a chat answer. Its own ask and a question that waits on an agent never do. Else it
+    /// does when the card (for a question passed on, the card that carries it) has a command to
+    /// run, comes from a host, or names no rule of `CHAT_RULES`.
+    pub fn needs_press(&self, writer: &str, id: &str) -> bool {
+        let open = |id: &str| match self.asks.get(id)? {
+            AskState::Open(a)
+            | AskState::Passed(Passed { ask: a, .. })
+            | AskState::Pending(Pending { ask: a, .. }) => Some(a),
+            _ => None,
+        };
+        // By who each is now: a renamed agent's own card stays its own.
+        let Some(ask) = open(id).filter(|a| self.current(&a.by) != self.current(writer)) else {
+            return false;
+        };
+        let card = match self.asks.get(id) {
+            Some(AskState::Passed(p)) => open(&p.card).unwrap_or(ask),
+            _ if self.answerer(ask).is_some() => return false,
+            _ => ask,
+        };
+        let command = card
+            .context
+            .iter()
+            .flat_map(|c| c.lines())
+            .any(|l| parse_command_line(l).is_some());
+        let rule = card.rule.as_deref().map(str::trim).unwrap_or_default();
+        command
+            || card.by.starts_with("host:")
+            || !CHAT_RULES.iter().any(|r| r.eq_ignore_ascii_case(rule))
+    }
+
     /// Whether `writer` leads the work of the PR that `ask` calls too wide to converge. A host
     /// from before #1326 raises such an ask; a newer one tells the lead.
     fn leads_review(&self, writer: &str, ask: &Ask) -> bool {
@@ -1078,6 +1109,16 @@ impl State {
         }
     }
 }
+
+/// The rules under which a chat answer somebody else writes down may close a card (#2173): an
+/// allow list, so a rule of merge approval, deploy, money, deleting, sending outside or access,
+/// an unknown one and none all wait for a press. The names are `ask`'s (`cli/tasks.rs`).
+const CHAT_RULES: [&str; 4] = [
+    "my lead cannot decide this",
+    "personal or customer data",
+    "product choice",
+    "fleet settings or guards",
+];
 
 /// A command the operator is to run travels as a line of the ask's `context` (#1641), so it
 /// needs no event field: `$ <machine>: <command>`, or `$ <command>` written by hand. The board
