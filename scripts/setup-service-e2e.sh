@@ -207,6 +207,15 @@ for _ in $(seq 60); do user 'systemctl --user is-active -q agent-fleet-host' && 
 active
 answers
 
+echo "== setup at once after the restart starts the coordinator that the list still names"
+user 'cd repo && agent-fleet setup </dev/null' >"$out" || { cat "$out"; fail "setup after the restart failed"; }
+cat "$out"
+grep -q "which no longer runs\|the coordinator is up" "$out" || fail "setup said nothing of the coordinator"
+windows=$(user 'tmux -L agent-fleet-default list-windows -a -F "#{window_name}"')
+[ "$(echo "$windows" | grep -cx coordinator)" = 1 ] || fail "not one coordinator: $windows"
+for _ in $(seq 30); do root pgrep -u u -f 'claude .*--name coordinator' >/dev/null && break; sleep 2; done
+root pgrep -u u -f 'claude .*--name coordinator' >/dev/null || fail "no coordinator runs"
+
 echo "== a hub that cannot start gives up and is named"
 user 'systemctl --user stop agent-fleet-hub'
 user 'setsid -f python3 -m http.server 7710 --bind 127.0.0.1 >/dev/null 2>&1'
