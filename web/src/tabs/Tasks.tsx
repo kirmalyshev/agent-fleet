@@ -13,7 +13,7 @@ import {ExtLink} from '../ExtLink.tsx';
 import {shortId} from '../findings.ts';
 import {webUrl} from '../inbox.ts';
 import {Page} from '../Page.tsx';
-import {count, partialWords, type Sum} from '../tokens.ts';
+import {count, offWords, partialWords, priceNote, type Sum} from '../tokens.ts';
 import {gateRows, taskChoices, taskRows, type GateRow, type TaskRow} from '../tables.ts';
 import {FACETS, NO_OWNER, NO_VIEW, readView, viewAddress, type Facet, type SortKey, type TaskView} from '../taskView.ts';
 import {useGrowing} from '../useGrowing.ts';
@@ -28,11 +28,12 @@ const used = (sum: Sum, isOneLine = false) => {
   const out = `${count(sum.output)} out${sum.partial?.length ? ' *' : ''}`;
   const all = `${count(sum.input)} in`;
   return isOneLine ? (
-    <Text type="supporting" color="secondary">{`${out} · ${all}`}</Text>
+    <Text type="supporting" color="secondary">{[out, all, sum.price].filter(Boolean).join(' · ')}</Text>
   ) : (
     <VStack gap={0} hAlign="end">
       <Text>{out}</Text>
       <Text type="supporting" color="secondary">{all}</Text>
+      {sum.price && <Text type="supporting">{sum.price}</Text>}
     </VStack>
   );
 };
@@ -50,9 +51,12 @@ function withTokens(columns: TableColumn<Row>[], tasks: Record<string, Sum> | un
   if (!tasks) return columns;
   // The title gives it the room, so the last column stays in view at 1440 px.
   const narrower = columns.map(c => (c.key === 'title' ? {...c, width: proportional(2.5, {minWidth: 300})} : c));
-  if (!isPhone) return [...narrower.slice(0, -1), tokenColumn(tasks), ...narrower.slice(-1)];
+  // What is off the list price is said in the task's details, not in its cell.
+  const off = (t: Row) => tasks[t.id]?.off && offWords(tasks[t.id]!.off!);
+  const said = (cs: TableColumn<Row>[]) => cs.map(c => (c.key === 'owner' ? {...c, renderCell: (t: Row) => owner(t, off(t))} : c));
+  if (!isPhone) return said([...narrower.slice(0, -1), tokenColumn(tasks), ...narrower.slice(-1)]);
   const [first, ...rest] = columns;
-  return [{...first!, renderCell: (t: Row) => (<VStack>{first!.renderCell!(t)}{tasks[t.id] && used(tasks[t.id]!, true)}</VStack>)}, ...rest];
+  return said([{...first!, renderCell: (t: Row) => (<VStack>{first!.renderCell!(t)}{tasks[t.id] && used(tasks[t.id]!, true)}</VStack>)}, ...rest]);
 }
 
 const code = (t: Row) => t.id.replace(/^task:/, '');
@@ -69,16 +73,18 @@ const titleOf = (t: Row) =>
     <Cell>{t.title}</Cell>
   );
 
+const owner = (t: Row, more?: string) => (
+  <VStack gap={0.5}>
+    <Cell isCode>{shortId(t.head) || '–'}</Cell>
+    <Members id={t.id} names={t.owner && t.owner !== t.head ? [shortId(t.owner)] : []} more={more} />
+  </VStack>
+);
+
 const COLUMNS: TableColumn<Row>[] = [
   {key: 'id', header: 'Task', sortable: true, width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{code(t)}</Cell>},
   {key: 'title', header: 'Title', sortable: true, width: proportional(3, {minWidth: 360}), renderCell: titleOf},
   {key: 'state', header: 'State', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => <State state={t.state} />},
-  {key: 'owner', header: 'Owner', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => (
-    <VStack gap={0.5}>
-      <Cell isCode>{shortId(t.head) || '–'}</Cell>
-      <Members id={t.id} names={t.owner && t.owner !== t.head ? [shortId(t.owner)] : []} />
-    </VStack>
-  )},
+  {key: 'owner', header: 'Owner', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => owner(t)},
   {
     key: 'blockers',
     header: 'Blockers',
@@ -246,6 +252,7 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
           {gates.length > 0 && <Heading level={2}>Tasks</Heading>}
           <Table density="compact" hasHover idKey="id" plugins={{sortable}} data={drawn} columns={columns} verticalAlign="top" />
           {why && <Text type="supporting" color="secondary">{why}</Text>}
+          {sums && board.tokens?.priced && <Text type="supporting" color="secondary">{priceNote(board.tokens.priced)}</Text>}
         </VStack>
       ) : total === 0 ? (
         <EmptyState headingLevel={2} title="No tasks yet" description="Agents record theirs with agent-fleet task add when they start an issue." />

@@ -21,6 +21,7 @@ pub(crate) use keep::{Class, Keep};
 mod copies;
 pub(crate) mod deletions;
 mod keep;
+pub(crate) mod leftover;
 mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;
@@ -1186,23 +1187,7 @@ async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> 
     if crate::forge::for_proof(&slug, tree) != crate::forge::Forge::GitHub {
         return Ok(false);
     }
-    let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
-    let path = format!("repos/{slug}/commits/{sha}/pulls");
-    let args = ["api", &path, "--jq", &jq];
-    let c = tokio::process::Command::from(
-        crate::forge::github::command(gh, &args).map_err(|e| format!("{e:#}"))?,
-    );
-    let out = crate::kill::limited(c, GH_LIMIT)
-        .await
-        .map_err(|e| format!("gh: {e:#}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("gh: {}", err.lines().next().unwrap_or("failed")));
-    }
-    let count = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| "gh: no count")?;
+    let count = crate::forge::closed_prs_headed(gh, &slug, sha, GH_LIMIT).await?;
     if count > 0 {
         return Ok(true);
     }
@@ -5240,6 +5225,31 @@ mod tests {
             pr_head_with(&gh("one2", "echo 1"), &bare, sha).await,
             Err("no GitHub slug".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_repository_not_on_github_gives_no_proof_and_is_not_asked_about() {
+        let root = tmp("elsewhere");
+        let (repo, tree) = repo_with_tree(&root, "t", false);
+        sh(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://git.example.org/team/app",
+            ],
+        );
+        let asked = root.join("asked");
+        let gh = root.join("gh");
+        let body = format!("#!/bin/sh\ntouch '{}'\necho 1\n", asked.display());
+        crate::write_script(&gh, &body);
+        // `false` keeps the tree: only `true` lets one go.
+        assert_eq!(
+            pr_head_with(gh.to_str().unwrap(), &tree, "abc").await,
+            Ok(false)
+        );
+        assert!(!asked.exists());
     }
 
     /// A tree on `feat` whose tip is pushed, then a commit added on GitHub's side on top of it

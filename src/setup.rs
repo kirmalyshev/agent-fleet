@@ -94,7 +94,7 @@ fn missing_within(
     match on(path, gh) {
         None => say("gh", absent("gh", "https://cli.github.com")),
         Some(gh) => {
-            if let Some(line) = gh_sign_in(&gh, limit) {
+            if let Some(line) = crate::forge::sign_in(&gh, limit) {
                 say("gh", line);
             }
         }
@@ -108,32 +108,6 @@ fn missing_within(
         say("lsof", absent("lsof", "https://github.com/lsof-org/lsof"));
     }
     out
-}
-
-/// What to say of `gh`'s sign-in; `None` when it is signed in. `gh auth status` fails alike for a
-/// refused token and for no network, so "not signed in" is said only on proof: no account at
-/// all, or GitHub's own refusal. Nothing `gh` printed is repeated: it names accounts.
-fn gh_sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
-    let unchecked = "could not check that `gh` is signed in: run `gh auth status`";
-    let Ok(c) = crate::forge::github::command(&gh.to_string_lossy(), &["auth", "status"]) else {
-        return Some(unchecked.into());
-    };
-    let Ok(out) = crate::kill::limited_sync(c, limit) else {
-        return Some(unchecked.into());
-    };
-    if out.status.success() {
-        return None;
-    }
-    let said = [out.stdout, out.stderr].concat();
-    let said = String::from_utf8_lossy(&said);
-    // Another account that works leaves open which of them `gh` uses.
-    let refused = said.contains("not logged into any")
-        || (said.contains("Bad credentials") && !said.contains("Logged in to"));
-    Some(if refused {
-        "`gh` is not signed in: run `gh auth login`".into()
-    } else {
-        unchecked.into()
-    })
 }
 
 /// Why `path`'s `cursor-agent` cannot be started as Cursor's CLI: it is proven to be Grok.

@@ -2010,13 +2010,18 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
     }
 }
 
-/// The lead a spawn gives its agent: the one the request names, else the agent that asked.
+/// The lead a spawn gives its agent: the one the request names, else the agent that asked. The
+/// root coordinator has none but a named one.
 fn spawned_lead(sp: &Spawn) -> Option<String> {
+    let asked_by = || {
+        let root = sp.request.level == Some(Level::RootCoordinator);
+        (!root && is_agent_id(&sp.by)).then(|| sp.by.clone())
+    };
     sp.request
         .lead
         .clone()
         .filter(|l| is_agent_id(l))
-        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
+        .or_else(asked_by)
 }
 
 /// The domain a handoff's replacement keeps: the replaced lead's (#1223).
@@ -5587,7 +5592,8 @@ profile = "devin"
         assert_eq!(r.worktree.as_deref(), Some(real.as_str()));
         assert_eq!(stub.calls()[0], "worktree.create");
         let cwd = &stub.calls.lock().unwrap()[0].1;
-        assert!(cwd.to_string().contains(co.to_str().unwrap()), "{cwd}");
+        let real_co = crate::scan::real(co.to_str().unwrap());
+        assert!(cwd.to_string().contains(&real_co), "{cwd}");
     }
 
     #[tokio::test]
@@ -12773,10 +12779,9 @@ env = { API_KEY = "sk-made-up-env" }"#,
         host.agent_down("w:1", "pane closed").await;
         for _ in 0..50 {
             if let [b] = &blockers(&host)[..] {
-                assert!(
-                    b.contains("dirty tree") && b.contains(wt.to_str().unwrap()),
-                    "{b}"
-                );
+                // The blocker names the tree resolved.
+                let real = crate::scan::real(wt.to_str().unwrap());
+                assert!(b.contains("dirty tree") && b.contains(&real), "{b}");
                 assert!(wt.is_dir(), "a refusal removes nothing");
                 return;
             }

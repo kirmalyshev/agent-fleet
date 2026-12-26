@@ -81,12 +81,14 @@ mod repo_scripts;
 mod restart;
 mod retire;
 mod retire_state;
+mod returns;
 mod review;
 mod right;
 mod room;
 mod rotate;
 mod run_mode;
 mod scan;
+mod scan_held;
 mod scorecard;
 mod scratch_host;
 mod seat;
@@ -141,8 +143,8 @@ use cli::coordinator::machine_config;
 use cli::ctx::{Ctx, host_name, short};
 use cli::tells::{read_ack, read_acks};
 use cli::{
-    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, GoalCmd, HookCmd, RepoCmd, ResourceCmd,
-    TaskCmd, WorktreeCmd,
+    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, GoalCmd, HookCmd, PrCmd, RepoCmd,
+    ResourceCmd, TaskCmd, WorktreeCmd,
 };
 use client::{Client, Paths, Sent};
 use event::*;
@@ -209,6 +211,8 @@ fn main() -> Result<()> {
     unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    cli.project_given =
+        matches.value_source("project") == Some(clap::parser::ValueSource::CommandLine);
     // An agent in a chat has no pane to name its session: the chat's file does, for every
     // command that asks the environment.
     if let Ok(paths) = Paths::resolve(&cli.instance) {
@@ -853,8 +857,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     let Some(repo) = here else {
                         bail!("not in a git checkout");
                     };
-                    // No GitHub origin: there is no pull request to show beside an agent.
-                    let prs = match crate::fleet_config::slug_of(&repo) {
+                    // A repository GitHub does not name is known by its `[repos]` entry; with
+                    // neither there is no pull request to show beside an agent.
+                    let name = crate::fleet_config::slug_of(&repo)
+                        .or_else(|| worktree::name_of(&registered, &repo));
+                    let prs = match name {
                         Some(slug) => prs::open_prs(&slug, false).await.unwrap_or_else(|e| {
                             eprintln!("agent-fleet: PRs unknown: {e:#}");
                             Vec::new()
@@ -1296,7 +1303,32 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         ),
                     }),
             );
+            // Only a program that runs the fleet's line before its commands is moved by it.
+            let moved: Vec<&str> = state
+                .agents
+                .iter()
+                .filter(|(_, a)| {
+                    let program = a.kind.as_deref().and_then(program::Program::of);
+                    program.is_some_and(|p| p.start.command_env.is_some())
+                })
+                .map(|(id, _)| id.as_str())
+                .collect();
+            f.extend(
+                limits::never_held(&ctx.paths.dir, &moved)
+                    .into_iter()
+                    .map(|agent| doctor::Finding {
+                        kind: "limit",
+                        subject: agent.to_string(),
+                        detail: format!(
+                            "no command of {agent} has been in its group yet; if it has run \
+                             commands since the limits went on, start it again or /clear"
+                        ),
+                    }),
+            );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
+            let host = ctx.host_name();
+            let scanned = state.hosts.get(&host).and_then(|h| h.scanned_at);
+            f.extend(scan_held::findings(&ctx.paths.dir, &host, scanned, now));
             let kept = ctx.paths.dir.join(retire::KEPT_DIR);
             f.extend(doctor::bundle_findings(&ctx.host_name(), &kept));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
@@ -1365,7 +1397,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if let Some(base) = tmpdir::base()
                 && time.allows("temp dirs")
             {
-                f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
+                let mut found = doctor::tmp_findings(&state, &ctx.host_name(), &base);
+                doctor::say_what_keeps(&mut found, &sweep::leftover::listed(&ctx.paths.dir));
+                f.extend(found);
             }
             if time.allows("temp folders") {
                 let temp_min = crate::fleet_config::machine_dir(&ctx.cli.instance)
@@ -1603,6 +1637,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
         Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
+        Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
         Cmd::Hook { .. } | Cmd::Worktree { .. } => unreachable!("handled before the context"),
@@ -1995,6 +2030,70 @@ fn write_script(path: &std::path::Path, body: &str) {
         .unwrap()
         .success();
     assert!(ok, "write {}", path.display());
+}
+
+/// Whether a process has ended: no such pid, or a zombie its parent has yet to reap. Asked of
+/// `kill` and `ps`, which answer on every system the tests run on.
+#[cfg(test)]
+fn gone(pid: u32) -> bool {
+    // SAFETY: signal 0 only probes.
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    let state = ps(pid, "stat=");
+    // Nothing: it was reaped since the probe.
+    state.is_empty() || state.starts_with('Z')
+}
+
+#[cfg(test)]
+fn ps(pid: u32, columns: &str) -> String {
+    let out = std::process::Command::new("ps")
+        .args(["-o", columns, "-p", &pid.to_string()])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Waits until a killed process is [`gone`]. A loaded machine can take seconds to give it the
+/// processor it needs to end (#2432).
+#[cfg(test)]
+#[track_caller]
+fn wait_gone(pid: u32) {
+    if let Err(still) = gone_within(pid, std::time::Duration::from_secs(60)) {
+        panic!("{still}");
+    }
+}
+
+#[cfg(test)]
+fn gone_within(pid: u32, bound: std::time::Duration) -> Result<(), String> {
+    let since = std::time::Instant::now();
+    while !gone(pid) {
+        if since.elapsed() > bound {
+            return Err(format!(
+                "{pid} still runs after {:?} (pid, parent, state, nice, waits in, command): {}",
+                since.elapsed(),
+                ps(pid, "pid=,ppid=,stat=,ni=,wchan=,args=")
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_live_process_is_not_gone_and_a_killed_one_is_before_it_is_reaped() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let still = gone_within(pid, std::time::Duration::from_millis(200)).unwrap_err();
+    assert!(still.contains("sleep 30"), "{still}");
+    child.kill().unwrap();
+    wait_gone(pid);
+    child.wait().unwrap();
+    assert!(gone(pid));
 }
 
 #[cfg(test)]

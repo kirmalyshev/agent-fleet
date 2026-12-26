@@ -63,6 +63,8 @@ pub struct Hub {
     files: Option<PathBuf>,
     /// `[hub] pane_message_field`, told to the board's page.
     pane_message_field: bool,
+    /// The list prices the board shows tokens with (#1721).
+    prices: crate::prices::Table,
     /// The phones this hub listens for (#1853); `None`: none.
     phones: Option<phones::Door>,
     /// The hosts that said they bring those files to their agents, and when.
@@ -360,6 +362,7 @@ impl Hub {
             outcomes: BTreeMap::new(),
             images: None,
             files: None,
+            prices: crate::prices::Table::load(None)?,
             phones: None,
             fetchers: Default::default(),
             goal_presses: Default::default(),
@@ -654,7 +657,7 @@ impl Hub {
             && !self.logged(to, None, seen)?
         {
             return Err(Reject::BadRequest(format!(
-                "no agent {to}: it never came up or was asked for here"
+                "no agent {to:?}: it never came up or was asked for here"
             )));
         }
         // A `CARD` tell is the fleet's word that a card waits (#2173): no agent or person
@@ -2324,6 +2327,15 @@ pub async fn serve(
         .with_files(db.with_file_name("files"));
     hub.local.host = host;
     hub.pane_message_field = switches.pane_message_field;
+    // A broken fleet.toml never keeps the hub down: the repository's own prices then.
+    let own_prices = crate::fleet_config::machine_dir(&instance)
+        .map(|d| crate::fleet_config::prices_override(&d))
+        .transpose()
+        .and_then(|own| crate::prices::Table::load(own.flatten()));
+    match own_prices {
+        Ok(table) => hub.prices = table,
+        Err(e) => eprintln!("agent-fleet hub: [prices]: {e:#}; going by the repository's"),
+    }
     hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
     hub.send_due(chrono::Utc::now());
@@ -2349,8 +2361,7 @@ pub async fn serve(
     // A supervisor's short PATH has no gh, and every verdict is then refused (#634): say so at start.
     let gh = crate::forge::program();
     if !crate::forge::no_connected_repo_on_github()
-        && let Err(e) =
-            crate::forge::github::command(&gh, &["--version"]).and_then(|mut c| Ok(c.output()?))
+        && let Err(e) = crate::forge::runs(&gh)
     {
         eprintln!(
             "agent-fleet hub: cannot run {gh}: {e}; verdicts will be refused. Set PATH in the hub's service file"
@@ -3012,7 +3023,7 @@ fn board_json(
         }),
     )?;
     let today = now.date_naive();
-    if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks) {
+    if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks, &hub.prices) {
         put(&mut body, b",\"tokens\":", &tokens)?;
     }
     put(&mut body, b",\"state\":", &projected)?;
@@ -3577,7 +3588,10 @@ struct OfDays {
 async fn get_tokens(AxState(hub): AxState<Shared>, Query(q): Query<OfDays>) -> Response {
     let days = q.days.unwrap_or(crate::state::TOKEN_DAYS as u64);
     let today = chrono::Utc::now().date_naive();
-    let card = crate::tokens::report::card(&hub.lock().unwrap().state, today, days);
+    let card = {
+        let hub = hub.lock().unwrap();
+        crate::tokens::report::card(&hub.state, today, days, &hub.prices)
+    };
     Json(card).into_response()
 }
 
@@ -4628,7 +4642,7 @@ mod tests {
         };
         let got = h.submit(&serde_json::to_value(tell("agent:h/s/b")).unwrap());
         assert!(
-            matches!(&got, Err(Reject::BadRequest(why)) if why.contains("no agent agent:h/s/b")),
+            matches!(&got, Err(Reject::BadRequest(why)) if why.contains(r#"no agent "agent:h/s/b""#)),
             "{got:?}"
         );
         // An agent the fold pruned but the log still holds: its tell dead-letters as before.

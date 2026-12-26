@@ -329,11 +329,17 @@ fn replace(file: &Path, text: &str) -> Result<()> {
 }
 
 /// Write the file of [`COMMAND_ENV`] and say where it is. One for every agent of this host,
-/// replaced whole, so there is nothing to remove later.
+/// replaced whole, so there is nothing to remove later. A program may read it once and paste
+/// its text before each command (Claude Code does, at the first one), so it holds only what
+/// never changes: the score, and a line that reads [`COMMAND_LIMITS`] anew each time, in a
+/// subshell so that no state of that file can fail the command.
 pub(crate) fn command_env_file(data_dir: &Path, score: &str) -> Result<PathBuf> {
     let file = data_dir.join(COMMAND_ENV);
-    let limits = std::fs::read_to_string(data_dir.join(COMMAND_LIMITS)).unwrap_or_default();
-    let text = format!("{{ echo {COMMAND_SCORE} >| \"{score}\"; }} 2>/dev/null || :\n{limits}");
+    let limits = crate::cmdline::sh_quote(&data_dir.join(COMMAND_LIMITS).to_string_lossy());
+    let text = format!(
+        "{{ echo {COMMAND_SCORE} >| \"{score}\"; }} 2>/dev/null || :\n\
+         [ -r {limits} ] && ( . {limits} ) >/dev/null 2>&1 || :\n"
+    );
     replace(&file, &text)?;
     Ok(file)
 }
@@ -343,12 +349,12 @@ fn write_line(data_dir: &Path, score: &str, script: Option<String>) -> Result<()
     let limits = data_dir.join(COMMAND_LIMITS);
     match script {
         Some(s) => replace(&limits, &s)?,
-        // Nothing limited and nothing to take back: the file is as it was.
-        None if !limits.exists() => return Ok(()),
-        None => {
+        None if limits.exists() => {
             std::fs::remove_file(&limits).with_context(|| format!("remove {}", limits.display()))?
         }
+        None => {}
     }
+    // With limits off too: a shell that reads its text now obeys them once they are on.
     command_env_file(data_dir, score).map(drop)
 }
 
@@ -511,6 +517,27 @@ fn failures(host: &Host, agents: &[Agent], say: &mut Vec<(String, String)>) {
             ));
         }
     }
+}
+
+/// Of `agents`, those this host's line limits whose group has held no command: either none ran
+/// since, or their shells hold a text from before and are never moved.
+pub(crate) fn never_held<'a>(data_dir: &Path, agents: &[&'a str]) -> Vec<&'a str> {
+    let line = std::fs::read_to_string(data_dir.join(COMMAND_LIMITS)).unwrap_or_default();
+    empty_of(&line, agents, groups::peak)
+}
+
+/// [`never_held`] of this line, `peak` saying the most a group has held.
+fn empty_of<'a>(
+    line: &str,
+    agents: &[&'a str],
+    peak: impl Fn(&str) -> Option<u64>,
+) -> Vec<&'a str> {
+    let unused = |agent: &&str| {
+        let slice = agent_slice(false, agent);
+        line.contains(&format!("af_a={} ", crate::cmdline::sh_quote(&slice)))
+            && peak(&slice) == Some(0)
+    };
+    agents.iter().copied().filter(unused).collect()
 }
 
 /// The one line `setup` and `doctor` say when a command of an agent here gets no limit.
