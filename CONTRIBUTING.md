@@ -349,7 +349,9 @@ halves in one.
 
    A file a machine or a repository writes (`fleet.toml`) is not in the schema: read the PRs.
 3. For each entry, look in the code for what writes it (`git grep 'Known::<Event>'`, or the field
-   set to more than `None`). A "no writer" comment may be out of date.
+   set to more than `None`). The words "no writer" alone mislead: such comments stay after the
+   writer is in. The search does not cover a new value of an old string field, or what the board
+   and the hub say to each other over HTTP.
 4. Post the new list on #2003. A writer on `main` whose reader is not in the last release holds the
    press. A PR's `By hand:` lines head the notes.
 
