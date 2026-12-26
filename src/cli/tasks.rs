@@ -320,7 +320,7 @@ async fn migrate_tasks(
         // removed it and it is not up again — a kept retire outlives a same-id respawn.
         let owner_gone = match t.owner_or_last_owner() {
             Some(owner) => {
-                !state.agents.remembers(owner)
+                !state.agents.may_be_remembered(owner, chrono::Utc::now())
                     || (!state.agents.contains_key(owner) && state.retire_removed(owner))
             }
             None => t.state() != TaskState::Submitted,

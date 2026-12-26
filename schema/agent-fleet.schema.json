@@ -15245,6 +15245,14 @@
           "description": "Capacity rules by `<host>:<name>`.",
           "type": "object"
         },
+        "lost": {
+          "description": "Of `gone`, those no close was proved of (`agent.down` \"gone from herdr\"), until something\nends the wait for them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "mail": {
           "additionalProperties": {
             "$ref": "#/$defs/Mail"
