@@ -1096,6 +1096,15 @@ on another host or in a checkout that names none, of any repository. Of such a P
 keeps what was last said of it being unowned: a listed one stays, an unlisted one is not added,
 and neither is a change to wake on (#2097).
 
+Which forge a repository is on is `forge` of the machine's fleet.toml (#2141),
+`[forge."owner/repo"]` with `kind = "none"` (no forge, only git) or `"github"`; any other kind reads
+as not GitHub. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
+proves work safe before a delete asks only when the tree's own `origin` is a github.com address,
+and every other call follows the checkout's `origin`, or asks as before where the machine has no
+checkout. No event and no `State` field carries it. Rollout: an older binary refuses a fleet.toml
+with this key, so add it only once the hub and every host run one that knows it, and remove it
+before rolling a machine back; no command writes it yet.
+
 Which open PRs are watched is `[watch_prs]` of the machine's fleet.toml (#1360), `"owner/repo" =
 "ours"` (the default, also for a repository it does not name) or `"all"`, slugs compared without
 case; another value fails both parsers of the file with an error naming the key. Under `ours` a PR
@@ -1519,10 +1528,19 @@ no doorbell.
 `agent-fleet stats --flow` (`GET /flow`, the board's Flow tab, the tui's `8 Flow`) is the flow
 per project (`src/flow.rs`, pure over the log and the folded PR lifecycles): the lead time from a
 PR's first READY tell to its `merge.done` (p50, p90 and fix rounds, i.e. later READYs at another
-sha, over merges of the last 7 days); the PRs waiting for a review now, oldest first, each
-`Ready` (no reviewer; the reason when the lifecycle is `Gone`) or `InReview`; and the seconds
+sha, over merges of the last 7 days); two lists of PRs, oldest first; and the seconds
 agents spawned for the project spent `done` or `idle` while up, since UTC midnight. The tui
 reads `/flow` only while its Flow tab is shown, at most every 5 minutes, and so does the board. The hub reads only the last 7 days of the log (an id range) and serves one fold for 60 s to every caller, so a PR whose first READY, or an agent whose spawn, is older than 7 days has no lead time or project. No split by release mode yet: no such mode exists in the config.
+
+The two lists are of open PRs that have a READY, judged at its newest sha (#2126). `waiting`
+(for a review): no kept verdict and no posted review there; each `Ready` (no reviewer; the reason
+when the lifecycle is `Gone`) or `InReview`. `to_merge`: the kept verdict there is `READY`, the
+one `merge` reads, or GitHub's decision is `approved` (`merge` itself still wants the verdict).
+A standing `CHANGES` and a draft are in neither. GitHub's draft mark and decision come from
+`pr.state` and count only when its head is the READY sha; `changes_requested` puts a PR in
+neither list unless a new READY answered a `CHANGES` of the log. Each row carries the title of the
+PR's task when the log has one, the author agent, and who reviews or approved. A PR whose only
+READY is a lead's or the root's binds no implementer and is in neither list.
 
 `agent-fleet stats [--since 14d] [--by profile|kind] [--json]` is the scorecard: one row per
 routing profile (or agent program, from `agent.up`), read off the log by `src/scorecard.rs`. Spawns
@@ -2972,7 +2990,7 @@ agent-named linked worktree of it under `/tmp`, the temp dir or the cache root.
 when its agent is down.
 
 A project's fleet.toml `[review] max_waiting = N` (#565; absent: no limit) holds implementer spawns
-for the repository while N of its PRs wait for a review (`flow::waiting`: `Ready` or `InReview`,
+for the repository while N of its PRs wait for a review (`flow::waiting`, the Flow list `waiting`,
 counted from the fold, the repository name in any case): `agent-fleet spawn` queues it like a load refusal (`spawn.queued`, reason
 `review backlog N/N: #a #b`), and the host's retry starts it once a review or a merge drops the
 count. Reviewer spawns (the host's, at READY) and leads are not held. `doctor` reports

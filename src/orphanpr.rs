@@ -456,6 +456,9 @@ pub async fn scan(
     let (live, unknown) = live_branches(s);
     let (mut found, mut errs) = (Vec::new(), Vec::new());
     for repo in cfg.repos() {
+        if crate::forge::to_ask(repo) != crate::forge::Forge::GitHub {
+            continue;
+        }
         match fetch(bin, repo, cfg.watch.of(repo)).await {
             Ok(snap) => found.extend(classify(&snap, &live, cfg, now)),
             Err(e) => errs.push((repo.clone(), format!("{e:#}"))),
@@ -629,6 +632,11 @@ async fn retire_note_inner(bin: &str, repo: &str, branch: &str) -> Result<Option
     }
     let slug =
         slug_of(&String::from_utf8_lossy(&url.stdout)).context("origin is not owner/repo")?;
+    // `slug` is the last two parts of any address: asked of a repository that is elsewhere, it
+    // would be another one's.
+    if crate::forge::for_proof(&slug, std::path::Path::new(repo)) != crate::forge::Forge::GitHub {
+        return Ok(None);
+    }
     let v = gh(
         bin,
         &[
@@ -891,7 +899,7 @@ mod tests {
             && std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
-                .args(["remote", "add", "origin", "https://host.example/o/r"])
+                .args(["remote", "add", "origin", "https://github.com/o/r"])
                 .status()
                 .unwrap()
                 .success();
@@ -1052,7 +1060,7 @@ mod tests {
             )
         };
         git(&["init", "-q"]);
-        git(&["remote", "add", "origin", "git@host.example:o/r.git"]);
+        git(&["remote", "add", "origin", "git@github.com:o/r.git"]);
         let bin = dir.path().join("gh");
         crate::write_script(
             &bin,

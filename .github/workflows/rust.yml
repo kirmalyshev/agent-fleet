@@ -72,6 +72,8 @@ jobs:
     - uses: actions/checkout@v4
       timeout-minutes: 3
     - uses: ./.github/actions/rust-cache
+      with:
+        config: .github/cargo-test.toml
       timeout-minutes: 5
       continue-on-error: true
     - name: Install tmux

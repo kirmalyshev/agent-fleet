@@ -432,20 +432,26 @@ fn only_a_push_to_main_saves_the_rust_cache() {
     let main = "github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.of == ''";
     let other = "github.event_name != 'push' || github.ref != 'refs/heads/main' || inputs.of != ''";
     let all: Vec<&str> = action.split("\n  - ").skip(1).collect();
-    assert_eq!(all.len(), 5);
-    // The toolchain downloads beside the restore, and is waited for even when that failed.
+    assert_eq!(all.len(), 6);
+    // The job's own cargo settings come first.
     assert!(
-        all[0].contains("rustup toolchain install || true; touch \"$RUNNER_TEMP/rustup.done\""),
+        all[0].starts_with("if: inputs.config != ''\n"),
         "{}",
         all[0]
     );
+    // The toolchain downloads beside the restore, and is waited for even when that failed.
     assert!(
-        all[4].starts_with("if: always()\n")
-            && all[4].contains("while [ ! -e \"$RUNNER_TEMP/rustup.done\" ]"),
+        all[1].contains("rustup toolchain install || true; touch \"$RUNNER_TEMP/rustup.done\""),
         "{}",
-        all[4]
+        all[1]
     );
-    let steps = &all[1..3];
+    assert!(
+        all[5].starts_with("if: always()\n")
+            && all[5].contains("while [ ! -e \"$RUNNER_TEMP/rustup.done\" ]"),
+        "{}",
+        all[5]
+    );
+    let steps = &all[2..4];
     for (step, (condition, uses)) in steps.iter().zip([
         (main, "uses: actions/cache@"),
         (other, "uses: actions/cache/restore@"),
@@ -465,7 +471,9 @@ fn only_a_push_to_main_saves_the_rust_cache() {
         let (_, keys) = step.split_once("restore-keys: |\n").expect("restore-keys");
         keys.lines()
             .take_while(|l| l.starts_with("        rust2-"))
-            .map(|l| l.contains("hashFiles('Cargo.toml', 'Cargo.lock')"))
+            .map(|l| {
+                l.contains("hashFiles('Cargo.toml', 'Cargo.lock', inputs.config || 'Cargo.lock')")
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(fallbacks(steps[0]), [true]);
@@ -479,7 +487,7 @@ fn a_rust_cache_over_its_limit_is_named_and_main_does_not_save_it_again() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/actions/rust-cache/action.yml"),
     )
     .unwrap();
-    let step = action.split("\n  - ").nth(4).unwrap();
+    let step = action.split("\n  - ").nth(5).unwrap();
     assert!(step.contains("LIMIT_MB: \""), "{step}");
     let (_, run) = step.split_once("run: |\n").expect("run");
     let script: String = run
@@ -1124,4 +1132,19 @@ fn a_skipping_shard_runs_no_later_step_and_checks_out_what_the_script_calls_read
     for file in read.split('|').map(str::trim) {
         assert!(before.contains(&format!("          /{file}\n")), "{file}");
     }
+}
+
+/// #1563: the dependencies are optimised for the `test` job alone, by a config its cache is keyed on.
+#[test]
+fn only_the_test_job_optimises_the_dependencies() {
+    let text = workflow();
+    assert!(job(&text, "test").contains(
+        "uses: ./.github/actions/rust-cache\n      with:\n        config: .github/cargo-test.toml\n"
+    ));
+    assert_eq!(text.matches("config: .github/").count(), 1);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = std::fs::read_to_string(root.join(".github/cargo-test.toml")).unwrap();
+    assert!(config.contains("[profile.dev.package.\"*\"]\nopt-level = 2\n"));
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(!manifest.contains("opt-level"), "not for every build");
 }
