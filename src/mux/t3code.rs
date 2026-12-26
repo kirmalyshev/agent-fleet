@@ -207,6 +207,14 @@ impl Ledger {
             .cloned()
     }
 
+    /// The fleet name of the agent in `thread`, empty for one not named yet; `None` when the
+    /// fleet runs no such thread.
+    pub(crate) fn agent_in(&self, thread: &str) -> Option<String> {
+        let all = self.entries.lock().unwrap();
+        let entry = all.iter().find(|e| e.life.thread() == Some(thread));
+        entry.map(|e| e.name.clone().unwrap_or_default())
+    }
+
     /// Changes the fields of `key`'s entry other than its life.
     fn edit(&self, key: &str, f: impl FnOnce(&mut Entry)) -> Result<()> {
         let mut all = self.entries.lock().unwrap();
@@ -641,6 +649,16 @@ impl T3Code {
             Err(e) if crate::mux::mux_gone(&e, &["pane_not_found"]) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The MCP session the server holds for us: a restarted one knows none, and gives another.
+    pub(super) async fn server(&self) -> Result<String> {
+        self.session().await
+    }
+
+    /// Whether `pane`'s thread is still open on the server.
+    pub(super) async fn lists(&self, pane: &str) -> Result<bool> {
+        Ok(self.poll().await?.contains_key(pane))
     }
 
     async fn poll(&self) -> Result<Panes> {
