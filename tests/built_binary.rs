@@ -1571,10 +1571,15 @@ esac
     let config = "[merge.repos.\"o/r\"]\ngate = \"gate.sh\"\n";
     std::fs::create_dir_all(h.join("cfg")).unwrap();
     std::fs::write(h.join("cfg/fleet.toml"), config).unwrap();
-    let data = h.join("data/agent-fleet");
-    std::fs::create_dir_all(&data).unwrap();
+    // Both places the data folder can be, XDG's and a Mac's; only the platform's own is read.
     let flags = serde_json::json!({ "o/r": h.join("repo") });
-    std::fs::write(data.join("served-repos.json"), flags.to_string()).unwrap();
+    for data in [
+        h.join("data/agent-fleet"),
+        h.join("Library/Application Support/agent-fleet"),
+    ] {
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("served-repos.json"), flags.to_string()).unwrap();
+    }
     let tick = |args: &[&str]| {
         let out = fleet
             .cli()

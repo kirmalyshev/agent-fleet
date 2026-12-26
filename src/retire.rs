@@ -11850,4 +11850,35 @@ pub(crate) mod dev_service_tests {
         );
         assert!(!s.up());
     }
+
+    /// #2193: an adopted agent's retire closes its pane. A taken chat's refuses, so the retire
+    /// fails and the chat stays as it was.
+    #[tokio::test]
+    async fn retiring_a_taken_chat_closes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = crate::mux::serve(|_, _| {
+            Some(serde_json::json!({"thread": {"status": "completed", "archived": false}}))
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let chats = serde_json::json!({"version": 1, "chats": [{"name": "mine", "session": "s",
+            "program": "claude", "url": url, "token_file": dir.path().join("tok"),
+            "thread": "mcp:mine"}]});
+        std::fs::write(dir.path().join("taken-chats.json"), chats.to_string()).unwrap();
+        let port = Mux::herdr(dir.path().join("none")).with_seat(dir.path(), "s", "i");
+        // The list is read first, as a host does before it knows the pane.
+        let get = serde_json::json!({ "target": "t3chat-mine" });
+        crate::mux::herdr_call(&port, "agent.get", get)
+            .await
+            .unwrap();
+
+        let closed = close_leftover("agent:h/s/mine", "t3chat-mine", &port, false).await;
+        assert!(closed.is_err(), "{closed:?}");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(tool, _)| tool == "t3_thread_read")
+        );
+    }
 }

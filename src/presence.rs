@@ -1,7 +1,7 @@
 //! An agent's presence as one value: up in a session, or away; absent is never seen or
 //! forgotten. `next` is the transition table and `Agents::apply` its only writer (#502).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
@@ -15,7 +15,12 @@ use crate::state::{Agent, State, Usage};
 const DOWN_FOR: chrono::Duration = crate::tree::DEAD_AFTER;
 
 /// How long an away agent is remembered.
-pub(crate) const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
+pub(crate) use crate::tree::AWAY_KEPT;
+
+/// How long the record of a lost agent is kept (#2215): `AWAY_KEPT` for its return, then as
+/// long again, in which the rules may take what it left (the disk floor its scratch folder,
+/// which nothing takes once the agent is forgotten).
+pub(crate) const LOST_KEPT: chrono::Duration = chrono::Duration::hours(2 * AWAY_KEPT.num_hours());
 
 /// Where an agent's latest incarnation is in its life, judged against its latest spawn:
 /// derived here and only here; callers match on it instead of re-deriving (#502, #534).
@@ -83,9 +88,7 @@ pub enum Presence {
     Up(Agent),
     Away {
         since: DateTime<Utc>,
-        /// When it left its pane, if it did and may return: its spawn record is kept. The fold
-        /// writes `since` here; an older hub's `/state` may hold a later time.
-        left: Option<DateTime<Utc>>,
+        went: Went,
         /// The session that ended: an older `agent.up` is refused. Empty when unknown.
         last_session: String,
     },
@@ -94,6 +97,19 @@ pub enum Presence {
     LeftUnseen {
         at: DateTime<Utc>,
     },
+}
+
+/// How an agent that is not up went.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Went {
+    /// Closed, or ended in any way not named below.
+    Closed,
+    /// It left its pane, which stayed, and may return: its spawn record is kept. The fold writes
+    /// `since` here; an older hub's `/state` may hold a later time.
+    Left(DateTime<Utc>),
+    /// No close was proved (`gone from herdr`): its multiplexer went, or a listing missed it.
+    /// What a return needs is kept for `AWAY_KEPT`.
+    Lost,
 }
 
 #[derive(Debug)]
@@ -121,9 +137,12 @@ pub enum Move<'a> {
     },
     Down {
         session: Option<&'a str>,
-        left: bool,
+        went: Went,
         at: DateTime<Utc>,
     },
+    /// Something ends the wait for a lost agent: a retire that removed it, a successful spawn
+    /// under its name, a handoff that replaced it. (Up again is `Up`.)
+    Settle,
     Expire {
         now: DateTime<Utc>,
     },
@@ -230,16 +249,38 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
             usage: Some(usage.clone()),
             ..a.clone()
         })),
-        (Some(Up(a)), Move::Down { session, left, at }) if same(a, *session) => Some(Away {
+        (Some(Up(a)), Move::Down { session, went, at }) if same(a, *session) => Some(Away {
             since: *at,
-            left: left.then_some(*at),
+            went: *went,
             last_session: a.session.clone(),
         }),
-        (Some(Away { since: at, .. } | Presence::LeftUnseen { at }), Move::Expire { now })
-            if *now - *at > AWAY_KEPT =>
-        {
-            None
-        }
+        (
+            Some(Away {
+                since,
+                went: Went::Lost,
+                last_session,
+            }),
+            Move::Settle,
+        ) => Some(Away {
+            since: *since,
+            went: Went::Closed,
+            last_session: last_session.clone(),
+        }),
+        (
+            Some(Away {
+                since,
+                went: Went::Lost,
+                ..
+            }),
+            Move::Expire { now },
+        ) if *now - *since > LOST_KEPT => None,
+        (
+            Some(Away {
+                since: at, went, ..
+            }),
+            Move::Expire { now },
+        ) if *went != Went::Lost && *now - *at > AWAY_KEPT => None,
+        (Some(Presence::LeftUnseen { at }), Move::Expire { now }) if *now - *at > AWAY_KEPT => None,
         _ => return None,
     })
 }
@@ -262,6 +303,10 @@ pub struct Wire {
     /// pane"): it is about to come back, so its spawn record outlives the usual 24 h meanwhile.
     #[serde(default)]
     left_pane: BTreeMap<String, DateTime<Utc>>,
+    /// Of `gone`, those no close was proved of (`agent.down` "gone from herdr"), until something
+    /// ends the wait for them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    lost: BTreeSet<String>,
 }
 
 impl From<Wire> for Agents {
@@ -270,7 +315,11 @@ impl From<Wire> for Agents {
         for (id, since) in w.gone {
             let away = Presence::Away {
                 since,
-                left: w.left_pane.get(&id).copied(),
+                went: match w.left_pane.get(&id) {
+                    _ if w.lost.contains(&id) => Went::Lost,
+                    Some(at) => Went::Left(*at),
+                    None => Went::Closed,
+                },
                 // An older `/state` names no ended session: nothing is refused against it.
                 last_session: String::new(),
             };
@@ -292,9 +341,15 @@ impl From<Agents> for Wire {
                 Presence::Up(a) => {
                     w.agents.insert(id, a);
                 }
-                Presence::Away { since, left, .. } => {
-                    if let Some(at) = left {
-                        w.left_pane.insert(id.clone(), at);
+                Presence::Away { since, went, .. } => {
+                    match went {
+                        Went::Left(at) => {
+                            w.left_pane.insert(id.clone(), at);
+                        }
+                        Went::Lost => {
+                            w.lost.insert(id.clone());
+                        }
+                        Went::Closed => {}
                     }
                     w.gone.insert(id, since);
                 }
@@ -414,8 +469,50 @@ impl Agents {
     pub fn returning(&self, id: &str) -> bool {
         matches!(
             self.0.get(id),
-            Some(Presence::Away { left: Some(_), .. } | Presence::LeftUnseen { .. })
+            Some(
+                Presence::Away {
+                    went: Went::Left(_),
+                    ..
+                } | Presence::LeftUnseen { .. }
+            )
         )
+    }
+
+    /// Whether the record of a lost agent is still kept at `now`: its spawn record stays too.
+    pub(crate) fn lost_kept(&self, id: &str, now: DateTime<Utc>) -> bool {
+        matches!(
+            self.0.get(id),
+            Some(Presence::Away {
+                since,
+                went: Went::Lost,
+                ..
+            }) if now - *since <= LOST_KEPT
+        )
+    }
+
+    /// `remembers`, for a reader that takes the memory to mean the agent may return: a lost
+    /// one past `AWAY_KEPT` will not, though its record is kept for the sweeps.
+    pub(crate) fn may_be_remembered(&self, id: &str, now: DateTime<Utc>) -> bool {
+        match self.0.get(id) {
+            Some(Presence::Away {
+                since,
+                went: Went::Lost,
+                ..
+            }) => now - *since <= AWAY_KEPT,
+            other => other.is_some(),
+        }
+    }
+
+    /// Until when what a lost agent needs for its return is kept, if it is lost at `now`.
+    pub fn lost_until(&self, id: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match self.0.get(id) {
+            Some(Presence::Away {
+                since,
+                went: Went::Lost,
+                ..
+            }) => Some(*since + AWAY_KEPT).filter(|until| now < *until),
+            _ => None,
+        }
     }
 }
 
@@ -479,7 +576,18 @@ impl Agents {
             id,
             Presence::Away {
                 since,
-                left: None,
+                went: Went::Closed,
+                last_session: String::new(),
+            },
+        );
+    }
+
+    pub(crate) fn insert_lost(&mut self, id: String, since: DateTime<Utc>) {
+        self.0.insert(
+            id,
+            Presence::Away {
+                since,
+                went: Went::Lost,
                 last_session: String::new(),
             },
         );
@@ -715,7 +823,7 @@ mod tests {
             is_up.as_ref(),
             Move::Down {
                 session: None,
-                left: false,
+                went: Went::Closed,
                 at: t(1),
             },
         );
@@ -723,12 +831,20 @@ mod tests {
             is_up.as_ref(),
             Move::Down {
                 session: None,
-                left: true,
+                went: Went::Left(t(1)),
+                at: t(1),
+            },
+        );
+        let lost = after(
+            is_up.as_ref(),
+            Move::Down {
+                session: None,
+                went: Went::Lost,
                 at: t(1),
             },
         );
         let unseen = Some(Presence::LeftUnseen { at: t(1) });
-        let states = [None, is_up, away, left, unseen];
+        let states = [None, is_up, away, left, unseen, lost];
         let usage = Usage {
             rss_kb: None,
             cpu_pct: None,
@@ -756,7 +872,7 @@ mod tests {
                     format!("down {name}"),
                     Move::Down {
                         session,
-                        left: true,
+                        went: Went::Left(t(2)),
                         at: t(2),
                     },
                 ));
@@ -770,6 +886,8 @@ mod tests {
             ));
             all.push(("expire early".into(), Move::Expire { now: t(3) }));
             all.push(("expire late".into(), Move::Expire { now: t(90_000) }));
+            all.push(("expire two days".into(), Move::Expire { now: t(180_000) }));
+            all.push(("settle".into(), Move::Settle));
             all
         };
         let legal: &[&[&str]] = &[
@@ -784,9 +902,10 @@ mod tests {
                 "down B",
                 "usage",
             ],
-            &["up A", "up B", "up C", "expire late"],
-            &["up A", "up B", "up C", "expire late"],
-            &["up A", "up B", "up C", "expire late"],
+            &["up A", "up B", "up C", "expire late", "expire two days"],
+            &["up A", "up B", "up C", "expire late", "expire two days"],
+            &["up A", "up B", "up C", "expire late", "expire two days"],
+            &["up A", "up B", "up C", "expire two days", "settle"],
         ];
         assert_eq!(states.len(), legal.len());
         for (state, want) in states.iter().zip(legal) {
@@ -797,6 +916,33 @@ mod tests {
                 .collect();
             assert_eq!(&got, want, "from {state:?}");
         }
+    }
+
+    #[test]
+    fn a_rename_onto_a_lost_name_ends_its_wait() {
+        let mut a = Agents::default();
+        a.insert_lost("agent:h/s/a".into(), t(1));
+        a.insert_away("agent:h/s/b".into(), t(1));
+        assert!(a.lost_until("agent:h/s/a", t(2)).is_some());
+        a.rename("agent:h/s/b", "agent:h/s/a");
+        assert_eq!(a.lost_until("agent:h/s/a", t(2)), None);
+    }
+
+    #[test]
+    fn a_lost_agent_is_read_back_from_state_and_an_older_state_has_none() {
+        let older: Agents = serde_json::from_value(serde_json::json!({
+            "agents": {}, "gone": { "agent:h/s/a": t(2) }
+        }))
+        .unwrap();
+        assert_eq!(older.lost_until("agent:h/s/a", t(3)), None);
+        let newer: Agents = serde_json::from_value(serde_json::json!({
+            "agents": {}, "gone": { "agent:h/s/a": t(2) }, "lost": ["agent:h/s/a"]
+        }))
+        .unwrap();
+        let back: Agents = serde_json::from_value(serde_json::to_value(&newer).unwrap()).unwrap();
+        assert_eq!(back, newer);
+        assert_eq!(back.lost_until("agent:h/s/a", t(3)), Some(t(2) + AWAY_KEPT));
+        assert_eq!(back.lost_until("agent:h/s/a", t(2) + AWAY_KEPT), None);
     }
 
     #[test]
@@ -811,7 +957,7 @@ mod tests {
             is_up.as_ref(),
             Move::Down {
                 session: None,
-                left: false,
+                went: Went::Closed,
                 at: t(1),
             },
         );

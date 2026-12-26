@@ -1671,7 +1671,9 @@ process alone can be that program: it runs the chat's program, is in no terminal
 chat.
 It only reads, and asks T3 Code for no text of a chat. A machine that does not
 run its agents on T3 Code is asked for its chats too when its `fleet.toml` has the `[t3code]` table;
-without one the answer says that T3 Code was not asked.
+without one the answer says that T3 Code was not asked. A program on this machine that sits in a tmux
+pane or an Orca terminal says which one and its title: the tmux server by its socket, the pane by its
+number, an Orca terminal by its `paneKey`. No text of a window is read.
 
 ### Run on tmux
 
