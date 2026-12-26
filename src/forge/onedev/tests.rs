@@ -207,9 +207,11 @@ fn pulls(at: &str) -> (u16, &'static str) {
         // Run again: the newer of one job's builds is the check.
         (
             200,
-            r#"[{"number":3,"jobName":"check","status":"SUCCESSFUL"},
-                {"number":1,"jobName":"check","status":"FAILED"}]"#,
+            r#"[{"id":13,"number":3,"jobName":"check","status":"SUCCESSFUL"},
+                {"id":11,"number":1,"jobName":"check","status":"FAILED"}]"#,
         )
+    } else if at == "/~api/builds/13/params" || at == "/~api/builds/11/params" {
+        (200, r#"[{"name":"kind","value":"red"}]"#)
     } else if at.starts_with("/~api/builds?") {
         (
             200,
@@ -265,4 +267,37 @@ fn a_build_still_to_end_or_of_an_unknown_status_is_not_passed() {
         assert_eq!(c.conclusion, None, "{status}");
         assert_eq!(c.status.as_deref(), Some("IN_PROGRESS"), "{status}");
     }
+}
+
+/// One job run with two parameter sets: the red one is the older build.
+fn matrix(at: &str) -> (u16, &'static str) {
+    if at.starts_with("/~api/pulls?") {
+        (
+            200,
+            r#"[{"id":5,"number":1,"title":"t","sourceBranch":"feat"}]"#,
+        )
+    } else if at == "/~api/pulls/5/merge-preview" {
+        (200, r#"{"headCommitHash":"a1","mergeCommitHash":"m1"}"#)
+    } else if at.starts_with("/~api/builds?") {
+        (
+            200,
+            r#"[{"id":4,"number":4,"jobName":"check","status":"SUCCESSFUL"},
+                {"id":2,"number":1,"jobName":"check","status":"FAILED"}]"#,
+        )
+    } else if at == "/~api/builds/4/params" {
+        (200, r#"[{"name":"kind","value":"green"}]"#)
+    } else if at == "/~api/builds/2/params" {
+        (200, r#"[{"name":"kind","value":"red"}]"#)
+    } else {
+        (404, "HTTP 404 Not Found")
+    }
+}
+
+#[tokio::test]
+async fn a_red_parameter_set_is_not_hidden_by_a_newer_passed_one() {
+    let (url, _) = serve(matrix).await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(&format!("{url}/team/app"), dir.path(), "t");
+    let prs = s.open_prs(false).await.unwrap();
+    assert_eq!(crate::prs::health(&prs[0]), crate::prs::Health::Failing);
 }

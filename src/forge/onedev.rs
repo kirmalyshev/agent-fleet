@@ -223,7 +223,8 @@ impl Server {
         })
     }
 
-    /// The builds of the commit `sha`, the newest of each job, as checks.
+    /// The builds of the commit `sha` as checks: the newest of each job and, where the job ran
+    /// with several parameter sets, of each set.
     async fn builds(&self, sha: &str) -> Result<Vec<Check>> {
         let query = format!("\"Commit\" is \"{}:{sha}\"", self.project);
         let count = PAGE.to_string();
@@ -240,15 +241,47 @@ impl Server {
         if found.len() >= PAGE {
             bail!("{}: more builds of {sha} than one page holds", self.base);
         }
-        let mut newest: BTreeMap<&str, &Value> = BTreeMap::new();
+        let mut jobs: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
         for build in found {
             let job = build["jobName"].as_str().unwrap_or_default();
-            let kept = newest.entry(job).or_insert(build);
-            if build["number"].as_u64() > kept["number"].as_u64() {
-                *kept = build;
-            }
+            jobs.entry(job).or_default().push(build);
         }
-        Ok(newest.into_iter().map(|(job, b)| check(job, b)).collect())
+        let mut checks = Vec::new();
+        for (job, builds) in jobs {
+            // A build alone needs no question: there is nothing it could hide.
+            let several = builds.len() > 1;
+            let mut newest: BTreeMap<Vec<(String, String)>, &Value> = BTreeMap::new();
+            for build in builds {
+                let params = match several {
+                    true => self.params(build).await?,
+                    false => Vec::new(),
+                };
+                let kept = newest.entry(params).or_insert(build);
+                if build["number"].as_u64() > kept["number"].as_u64() {
+                    *kept = build;
+                }
+            }
+            checks.extend(newest.into_values().map(|b| check(job, b)));
+        }
+        Ok(checks)
+    }
+
+    /// What `build` ran with, in one order.
+    async fn params(&self, build: &Value) -> Result<Vec<(String, String)>> {
+        let id = build["id"]
+            .as_u64()
+            .with_context(|| format!("{} listed a build with no id", self.base))?;
+        let found = self.json(&format!("builds/{id}/params"), &[]).await?;
+        let found = found
+            .as_array()
+            .with_context(|| format!("{}: no parameters of build {id}", self.base))?;
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        let mut params: Vec<_> = found
+            .iter()
+            .map(|p| (text(&p["name"]), text(&p["value"])))
+            .collect();
+        params.sort();
+        Ok(params)
     }
 
     /// Signs in, finds the project and reads its default branch.
