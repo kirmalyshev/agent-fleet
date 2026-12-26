@@ -19,4 +19,3 @@ sweep 2
 tick 1
 tui 1
 watch 1
-worktree 6

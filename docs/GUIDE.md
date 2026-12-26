@@ -620,8 +620,8 @@ its team, and per day and model. It takes the last 14 days, or `--since`; the st
 newest 90 days that hold something. Output and all input stand apart and are never added;
 `--parts` shows input as new input, cache write and cache read, and `--json` gives everything, all
 tasks included. A lead's row holds the rows of the leads under it. A reviewer's task has its own
-row. A `*` marks a partial total, and the lines under the tables say why. Claude Code is the one
-program counted so far.
+row. A `*` marks a partial total, and the lines under the tables say why. Claude Code and Codex are the
+programs counted so far.
 
 ### What the cleanups freed
 
@@ -877,7 +877,7 @@ inherits it. A Claude Code agent's commands get 800 (through `CLAUDE_ENV_FILE`, 
 that yourself), so its program outlives a command of its own that runs away. It needs no root and
 no service manager.
 
-This limits nothing: it only says who goes first. It does not cover:
+This limits nothing: it only says who goes first; the limits below do. It does not cover:
 
 - an agent that was already running, until it is spawned again;
 - a session the fleet did not spawn: one you started yourself, or the coordinator;
@@ -886,6 +886,45 @@ This limits nothing: it only says who goes first. It does not cover:
   number;
 - containers an agent starts, which the container daemon runs;
 - macOS, which has no such number.
+
+### Limits
+
+Switched off by default. The machine's `fleet.toml` switches them on and sets them:
+
+```toml
+[limits]
+on = ["s-12", "gate"]          # agents by name or profile, and the merge gate; true: all
+command_memory_gb = 16         # not set: 16, at most 60% of the machine's memory
+command_tasks = 6000           # processes and threads
+agent_memory_gb = 24           # not set: 24, at most 75%
+agent_swap_gb = 2
+agent_tasks = 8192
+all_agents_memory_percent = 85
+```
+
+With the switch on for an agent, the file Claude Code sources before each command moves the
+command's shell into a scope of its own, inside a slice of that agent, inside one slice of all
+agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A
+command past its tasks starts no new ones. The agent's program is not moved: it lives on, and so
+does it when the service manager restarts, which ends the commands then running. A change takes
+effect within about two seconds, for agents that already run too; no agent is restarted. The merge
+gate, named `gate`, gets the limits of one agent; a gate the kernel ended for memory answers
+`did not finish: memory limit`, which is not a failed gate, and the merge may be run again.
+
+Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
+the command runs, with no limit; after two failures in a row an agent's commands do not try for a
+minute, and the host logs why. With no user service manager (a container), and on macOS, there is
+no limit, and `setup` and `doctor` say so.
+
+What is not covered:
+
+- commands of programs other than Claude Code, and the agent's program itself;
+- a multiplexer, hub or host that an agent's command starts itself: it is in that command's scope,
+  under its cap, and ends with it (a later change moves these out);
+- containers an agent starts, which the container daemon runs;
+- what a command leaves running (`setsid`, `&`) stays in its scope and ends when the service
+  manager restarts;
+- CPU: a command that only spins is not limited.
 
 ## Cursor agents
 
@@ -2017,6 +2056,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |
 | `tui` | The fleet on one screen, live: agents, hosts, worktrees, tasks, findings, resources, asks; `:` runs any command from it. `--all`: every instance on this machine |
 | `task` | Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases, `rename` changes the slug or title |
+| `goal` | Goals: what should be true in the end. A name is `x` or `goal:x` (a-z, 0-9, -) |
+| `goals` | The goals that are not closed: words, version, lead, state, what they wait for |
 | `dep` | Dependencies between tasks: <task> is blocked by <on> |
 | `block` | Raise a blocker on a task. Prints the blocker id |
 | `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. A refusal kills nothing and is logged |
