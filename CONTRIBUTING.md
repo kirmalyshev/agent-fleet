@@ -476,8 +476,9 @@ the Mac target on Linux (`scripts/clippy-mac.sh`: it finds what a Mac would not 
 not what it would do differently) and, on a PR, `scripts/lint-agents.sh`.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes (beside a PR that no red workflow's `paths` can reach) only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
-macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a
-time, the running one is not cancelled, and GitHub replaces a waiting one with a newer push's. The web tests
+macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs two at a
+time (a push takes the second slot when its run's number is odd), a running one is not cancelled,
+and GitHub replaces a waiting one of the same slot with a newer push's. The web tests
 run on three machines (`web-shard`, the files of each in `web/test/shards.ts`: a new file goes to
 the first), the one that needs the built hub runs in `host-install`, and `web` passes only when all
 did, and `setup-e2e`, which runs `agent-fleet setup` on a clean machine beside them. One of the three builds the page from `web/` and fails if the committed file differs.
