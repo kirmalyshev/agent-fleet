@@ -4083,7 +4083,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    (with `prs` on) reads the same of the default branch of each connected repository whose
    effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
    the last green, the first and newest failed commit and the jobs waited for, again only for a new episode or once the tell has left
-   the mail.
+   the mail. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
+   last green run, scheduled or by hand (`workflow_dispatch`), rings the same agents once; so do three finished runs in a
+   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
    GitHub refuses a conflicting merge itself), or the conflict is only in built files and is
    rebuilt (#1459). A repository opts in with `.agent-fleet/rebuild.sh` on its base branch:

@@ -1091,6 +1091,7 @@ never called red) is told to the root and its leads at once, and `agent-fleet me
 whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
 match none of its files: the merge says which.
+A scheduled run that fails there is told to the same agents and holds nothing.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
