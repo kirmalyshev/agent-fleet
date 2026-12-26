@@ -26,8 +26,12 @@ jobs:
   guard:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      mac_tested: ${{ steps.mac.outputs.tested }}
     steps:
     - name: A candidate branch, at a commit of main
       id: version
@@ -49,6 +53,21 @@ jobs:
             ;;
         esac
         echo "version=$version" >>"$GITHUB_OUTPUT"
+    # Once is enough: a commit whose `build-macos` passed on `main` is not tested again.
+    - name: Did main pass the Mac tests of this commit
+      id: mac
+      timeout-minutes: 1
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        tested=false
+        runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rust.yml/runs?head_sha=$GITHUB_SHA&event=push&branch=main" --jq '.workflow_runs[].id')
+        for run in $runs; do
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "build-macos" and .conclusion == "success") | .name')
+          if [ -n "$passed" ]; then tested=true; fi
+        done
+        echo "tested=$tested" >>"$GITHUB_OUTPUT"
 
   linux:
     needs: [guard]
@@ -192,12 +211,51 @@ jobs:
         echo "::error::$said"
         exit 1
 
+  # Where `main` did not pass them: before anything is published, so a red Mac leaves no trace.
+  mac-test:
+    needs: [guard]
+    if: needs.guard.outputs.mac_tested != 'true'
+    uses: ./.github/workflows/mac-test.yml
+
+  # The one retry, when no machine took the first.
+  mac-test-again:
+    needs: [guard, mac-test]
+    if: >-
+      !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.mac_tested != 'true' &&
+      needs.mac-test.outputs.started != 'true'
+    uses: ./.github/workflows/mac-test.yml
+
+  mac-tested:
+    needs: [guard, mac-test, mac-test-again]
+    if: ${{ !cancelled() && needs.guard.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+    - name: The Mac tests of this commit passed
+      timeout-minutes: 1
+      env:
+        ON_MAIN: ${{ needs.guard.outputs.mac_tested }}
+        FIRST_STARTED: ${{ needs.mac-test.outputs.started }}
+        FIRST: ${{ needs.mac-test.result }}
+        AGAIN_STARTED: ${{ needs.mac-test-again.outputs.started }}
+        AGAIN: ${{ needs.mac-test-again.result }}
+      run: |
+        if [ "$ON_MAIN" = true ] || [ "$FIRST" = success ] || [ "$AGAIN" = success ]; then exit 0; fi
+        if [ "$FIRST_STARTED$AGAIN_STARTED" = "" ]; then
+          said="No Mac runner came for the tests: nothing was released, and pressing again is safe."
+        else
+          said="The Mac tests did not pass: nothing was released."
+        fi
+        echo "$said" >>"$GITHUB_STEP_SUMMARY"
+        echo "::error::$said"
+        exit 1
+
   # The one job that writes the release. It runs no code of the crate or its dependencies.
   publish:
-    needs: [guard, linux, mac-started]
+    needs: [guard, linux, mac-started, mac-tested]
     if: >-
       !cancelled() && needs.guard.result == 'success' && needs.linux.result == 'success' &&
-      needs.mac-started.result == 'success'
+      needs.mac-started.result == 'success' && needs.mac-tested.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -296,7 +354,7 @@ jobs:
       run: gh workflow run tmux-mac.yml --ref "$VERSION"
 
   cleanup:
-    needs: [guard, linux, mac, mac-start, mac-start-again, mac-started, publish, after]
+    needs: [guard, linux, mac, mac-start, mac-start-again, mac-started, mac-test, mac-test-again, mac-tested, publish, after]
     if: ${{ always() && startsWith(github.ref, 'refs/heads/release-candidate/') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

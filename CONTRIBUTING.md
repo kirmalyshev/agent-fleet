@@ -364,13 +364,17 @@ halves in one.
 
 ### The press
 
-1. `pick` takes the newest commit of `main` after the last release whose push runs passed and whose
-   workflow files equal `main`'s. `agent-fleet release --plan` in a whole clone shows the same.
+1. `pick` takes the newest commit of `main` after the last release whose Linux jobs all passed, of
+   which no Mac job failed, and whose workflow files equal `main`'s. A Mac job that was thrown out,
+   waits or runs says nothing, so merges need not pause for a press. `agent-fleet release --plan`
+   in a whole clone shows the same.
    With nothing binary-affecting since the last release, the run ends green and says so.
 2. `start` makes the branch `release-candidate/<version>` at that commit and starts
    `release-build.yml` on it, so that the attestation names the commit. That run deletes the branch.
 3. `Release build` builds both programs and starts each (the Mac one on Apple Silicon; with no
-   runner, nothing is released and pressing again is safe), then publishes `SHA256SUMS`, the
+   runner, nothing is released and pressing again is safe). Where `build-macos` of the commit did
+   not pass on `main`, it runs those tests itself (`mac-test.yml`): a press may then end red on a
+   Mac test, with nothing released. Then it publishes `SHA256SUMS`, the
    programs and their attestation, which creates the tag. A failure before that leaves no tag.
 4. It starts `homebrew.yml` and `desktop.yml` on the tag. `homebrew` fills the formula from the
    sums, pushes it to the tap (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and

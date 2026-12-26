@@ -350,7 +350,7 @@ fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
 /// A moved tag of an action must not reach a program the machines run.
 #[test]
 fn every_action_of_the_release_is_githubs_own_at_a_full_commit() {
-    for file in ["release", "release-build", "homebrew"] {
+    for file in ["release", "release-build", "mac-test", "homebrew"] {
         for uses in workflow(file)
             .lines()
             .filter_map(|l| l.split_once("uses: "))
@@ -384,4 +384,30 @@ fn a_release_reads_start_md_of_main_against_its_program() {
         workflow("start-commands")
             .contains("ref: ${{ github.event_name != 'pull_request' && 'main' || '' }}")
     );
+}
+
+/// A commit that `main`'s Mac job never reached is tested by the release, as that job tests.
+#[test]
+fn a_release_publishes_only_after_the_mac_tests_of_its_commit() {
+    let (rust, mac) = (workflow("rust"), workflow("mac-test"));
+    let (main, ours) = (job(&rust, "build-macos"), job(&mac, "test"));
+    for name in ["Run tests", "Host install refuses off Linux"] {
+        let of = |text: &str| {
+            let (_, step) = text.split_once(&format!("- name: {name}\n")).expect(name);
+            let step = step.split("\n    #").next().unwrap();
+            step.split("\n    - ")
+                .next()
+                .unwrap()
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(of(main), of(ours), "{name}");
+    }
+    for same in ["runs-on: macos-26-intel\n", "timeout-minutes: 44\n"] {
+        assert!(main.contains(same) && ours.contains(same), "{same}");
+    }
+    let build = workflow("release-build");
+    let publish = job(&build, "publish");
+    assert!(publish.contains("needs.mac-tested.result == 'success'"));
+    assert!(job(&build, "mac-test-again").contains("mac-test.outputs.started != 'true'"));
 }
