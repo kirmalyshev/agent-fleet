@@ -29,6 +29,10 @@ use crate::program::Program;
 use crate::state::{HostUpdate, State};
 use crate::{fleet_config::host_runs, kill, platform, service_unit};
 
+/// How long after it was asked an unanswered spawn may still be on its way. A host that ended
+/// in the middle of one may never answer it, and that must not hold a move for good.
+const SPAWN_IN_FLIGHT: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
+
 /// How long a service is watched before it counts as up.
 const PROOF: Duration = Duration::from_secs(60);
 /// How long a program has to end after it was interrupted.
@@ -673,8 +677,10 @@ fn environment(pid: u32) -> Vec<(String, String)> {
 /// move and the way back start only with none.
 fn open_work(state: &State, host: &str) -> Vec<String> {
     let mut open = Vec::new();
+    let now = Utc::now();
     for spawn in state.spawns.values() {
-        if spawn.request.host == host && spawn.answered().is_none() {
+        let pending = state.spawn_pending(spawn, now) && now - spawn.since <= SPAWN_IN_FLIGHT;
+        if spawn.request.host == host && pending {
             open.push(format!("a spawn of {}", spawn.request.agent));
         }
     }

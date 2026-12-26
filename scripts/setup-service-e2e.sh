@@ -293,4 +293,54 @@ for unit in $units; do
 done
 ! user 'tmux -L agent-fleet-default list-sessions' >/dev/null 2>&1 || fail "a tmux server is left"
 user 'tmux -L person kill-server'
+
+echo "== a fleet in panes moves into services with its agents at work"
+# A log of its own: what earlier steps left unanswered in the old one is no part of this.
+user 'mv .local/share/agent-fleet old-data && rm -f spawned &&
+  cd repo && agent-fleet setup --program claude </dev/null' >"$out" ||
+  { cat "$out"; fail "setup in panes failed"; }
+windows() { user 'tmux -L agent-fleet-default list-windows -a -F "#{window_name}"'; }
+# The panes that are no hub's and no host's, with the process in each, and the programs in them.
+agents() {
+  user 'tmux -L agent-fleet-default list-panes -a -F "#{window_name}|#{pane_id} #{pane_pid}"' |
+    grep -v '^fleet ' | sort
+  root ps -u u -o pid=,args= | grep '[/]home/u/.local/bin/claude .*--name' | awk '{print $1}' | sort
+}
+for _ in $(seq 60); do [ "$(agents | grep -c '|')" -ge 2 ] && break; sleep 2; done
+# A pane is there before its spawn is answered, and a move waits for the answer.
+sleep 20
+working=$(agents)
+[ "$(echo "$working" | grep -c '|')" -ge 2 ] || fail "no coordinator and agent: $working"
+one_of_each() {
+  for role in "hub --listen" "host --session"; do
+    n=$(root ps -u u -o args= | grep -c "agent-fleet $role") || true
+    [ "$n" = 1 ] || { root ps -u u -o pid,args; fail "$1: $n times 'agent-fleet $role'"; }
+  done
+  [ "$(agents)" = "$working" ] || fail "$1: the agents changed: $(agents)"
+}
+one_of_each "in panes"
+user 'cd repo && agent-fleet setup --service --agreed services </dev/null' >"$out" 2>&1 ||
+  { cat "$out"; fail "the move failed"; }
+cat "$out"
+for unit in agent-fleet-hub agent-fleet-host; do
+  user "systemctl --user is-active -q $unit" || fail "$unit is not active after the move"
+done
+answers
+one_of_each "after the move"
+! windows | grep -q '^fleet ' || fail "a pane of the hub or the host is left: $(windows)"
+user 'agent-fleet setup --check </dev/null' >"$out" 2>&1 || true
+! grep -q "stopped on the way" "$out" || { cat "$out"; fail "--check says the move is not done"; }
+
+echo "== and back into panes"
+user 'cd repo && agent-fleet setup --no-service --agreed services </dev/null' >"$out" 2>&1 ||
+  { cat "$out"; fail "the way back failed"; }
+cat "$out"
+for unit in $units; do
+  user "test ! -e .config/systemd/user/$unit.service" || fail "$unit is still there"
+done
+answers
+one_of_each "after the way back"
+for role in hub host; do
+  [ "$(windows | grep -c "^fleet $role\$")" = 1 ] || fail "not one pane of the $role: $(windows)"
+done
 echo "setup-service-e2e: ok"
