@@ -210,9 +210,9 @@ fn another_session_than_fleet_toml_names_is_refused_before_anything_starts() {
     assert!(!said.contains("started"), "{said}");
 }
 
-/// claude's trust question has no window to show in on tmux, so `setup` says what to do.
+/// claude's trust question is the person's to answer, so `setup` stops before it starts anything.
 #[test]
-fn an_untrusted_folder_stops_setup_on_tmux_before_the_coordinator() {
+fn an_untrusted_folder_stops_setup_before_anything_starts() {
     let Some(home) = tmux_machine() else { return };
     // A claude that has run here and was never told to trust the checkout.
     std::fs::write(home.at("h/.claude.json"), "{}").unwrap();
@@ -222,9 +222,9 @@ fn an_untrusted_folder_stops_setup_on_tmux_before_the_coordinator() {
     assert!(!out.status.success(), "{said}");
     let folder = home.at("repo").canonicalize().unwrap();
     for part in [
-        "has not been told to trust",
+        "nothing is started yet",
         &folder.display().to_string(),
-        "&& claude` once",
+        "&& claude\n",
     ] {
         assert!(said.contains(part), "no {part:?} in:\n{said}");
     }

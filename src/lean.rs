@@ -24,7 +24,6 @@ pub(crate) fn root_would_ask_trust(dir: &Path) -> bool {
     root_config().is_ok_and(|config| claude_trusts_tree(&config, dir, dir) == Some(false))
 }
 
-/// The config file the root coordinator's claude reads, started from here.
 fn root_home() -> Result<PathBuf> {
     // A test never reads the operator's own configs.
     if cfg!(test) {
@@ -35,6 +34,13 @@ fn root_home() -> Result<PathBuf> {
     .ok_or_else(|| anyhow::anyhow!("lean start: no home directory"))
 }
 
+/// `root_would_ask_trust`, and also where claude has not written its config yet: a claude
+/// that never ran here asks.
+pub(crate) fn root_has_not_trusted(dir: &Path) -> bool {
+    root_config().is_ok_and(|c| !c.exists()) || root_would_ask_trust(dir)
+}
+
+/// The config file the root coordinator's claude reads, started from here.
 fn root_config() -> Result<PathBuf> {
     let home = root_home()?;
     agent_config("claude", &[], &Default::default(), &home, |v| {

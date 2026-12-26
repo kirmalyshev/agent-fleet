@@ -28,6 +28,7 @@ use crate::mux::{self, Mux, herdr_call};
 use crate::platform::UserServices;
 use crate::program::Program;
 use crate::program::start::Coordinator;
+use crate::program::start::claude_setup;
 use crate::state::State;
 use crate::{agent_id, forge, kill, lean, orphanpr, rotate, setup};
 
@@ -804,6 +805,70 @@ struct Choice {
     no_forge: bool,
 }
 
+/// What only the person can do before the coordinator can run, asked for before anything starts
+/// and all at once (#2151): its program's sign-in and, for claude, the trust in the folders. The
+/// fleet writes neither. `gh` is named with them; alone it stops nothing.
+fn first_visit(
+    dir: &Path,
+    choice: &Choice,
+    agents: &[Found],
+    gh: Option<&str>,
+    person: bool,
+) -> Result<()> {
+    let mut commands = Vec::new();
+    let program = Program::of(choice.program);
+    if agents
+        .iter()
+        .any(|a| a.kind == choice.program && a.signed_in == Some(false))
+        && let Some(sign_in) = program.and_then(|p| p.sign_in.as_ref())
+    {
+        commands.push(sign_in.login.to_string());
+    }
+    let repo = match &choice.repo {
+        Some((_, checkout)) => Some(checkout.clone()),
+        None => fleet_config::registered(dir)
+            .unwrap_or_default()
+            .into_values()
+            .next(),
+    };
+    let mut asks_trust = false;
+    if claude_setup(choice.program)
+        && let Some(repo) = repo
+    {
+        let repo = setup::toplevel(&repo).unwrap_or(repo);
+        // A coordinator.cwd that cannot be used is refused where it is used.
+        let own = rotate::coordinator_folder(dir).ok().flatten();
+        let mut folders: Vec<PathBuf> = own.into_iter().chain([repo]).collect();
+        folders.dedup();
+        for folder in folders.iter().filter(|f| lean::root_has_not_trusted(f)) {
+            commands.push(lean::root_trust_command(folder));
+            asks_trust = true;
+        }
+    }
+    if commands.is_empty() {
+        return Ok(());
+    }
+    let mut next = vec![match person {
+        true => "Open a terminal and type:".to_string(),
+        false => "Only the person can answer: give them these lines. In a terminal, type:".into(),
+    }];
+    next.extend(commands.iter().map(|c| format!("  {c}")));
+    if asks_trust {
+        next.push(
+            "Claude asks whether you trust the folder. If it is yours, choose \"Yes, I trust \
+             this folder\", then type /exit. A new claude first asks for a colour theme and a \
+             sign-in: answer those too."
+                .into(),
+        );
+    }
+    next.extend(gh.map(str::to_string));
+    next.push("Then run `agent-fleet setup` again.".into());
+    Err(Halt::person(
+        "only you can do this, and nothing is started yet",
+        next.join("\n"),
+    ))
+}
+
 fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Result<Choice> {
     let usable: Vec<&'static str> = agents
         .iter()
@@ -1364,10 +1429,16 @@ async fn coordinator(
             record_coordinator(ctx, panes, program, &id).await?;
         }
         None => {
-            let look = format!(
+            let mut look = format!(
                 "look at its pane (`{open}`, {place} `coordinator`). A sign-in or a question \
                  about the folder is yours to answer"
             );
+            if !person {
+                look.push_str(&format!(
+                    "\nIf you run this for somebody, tell them to run `{open}`, open the {place} \
+                     `coordinator` and answer what it asks"
+                ));
+            }
             if let Some(reason) = queued_coordinator(ctx, slug).await {
                 return Err(Halt::failed(
                     format!("the coordinator is not started yet: {reason}"),
@@ -1500,6 +1571,7 @@ async fn steps(
         .and_then(|s| agent_id::agent_place(s.coordinator()?))
         .filter(|(host, _)| *host == ctx.host_name())
         .map(|(_, session)| session);
+    let coordinated = running.is_some();
     let session = session_of(dir, &answers, &before, running, kind, &ctx.cli.instance);
     check_named(dir, answers.session.as_deref())?;
     check_session(ctx, kind, &session, &before).await?;
@@ -1510,6 +1582,17 @@ async fn steps(
     journal.agreed(&answers.agreed)?;
     // A step that needs a yes has asked for it above.
     journal.reached(Step::Agreed)?;
+    // A coordinator that runs has had its answers.
+    if !coordinated {
+        let gh = rest.iter().find(|(program, _)| *program == "gh");
+        first_visit(
+            dir,
+            &choice,
+            &agents,
+            gh.map(|(_, line)| line.as_str()),
+            person,
+        )?;
+    }
     journal.doing = Step::HubUp;
     let written = setup::init(dir, &found)?;
     let new: Vec<PathBuf> = written
