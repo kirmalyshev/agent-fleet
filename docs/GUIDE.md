@@ -999,7 +999,9 @@ unset, the program starts where the shell stands. With `--pane` and in a rotatio
 is moved there first, and the program starts only when the OS says the shell stands there. A folder
 that is missing or no folder, one claude does not trust (run `claude` there once and accept) and a
 pane whose shell cannot be read are refused before anything starts; a rotation refuses before the
-old session is told to exit. If the `cd` still fails after the old session left, the rotation
+old session is told to exit. A coordinator resumed by hand (`claude --resume`) keeps neither the
+folder nor the lean start: `doctor`, on its host, shows a `coordinator` finding, and restarts
+nothing. If the `cd` still fails after the old session left, the rotation
 starts the new one in the old folder, says so in its prompt and sends one `BLOCKED`.
 
 In a folder above the checkouts the coordinator loads no repository's `CLAUDE.md`, settings or

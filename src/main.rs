@@ -1171,6 +1171,13 @@ async fn main() -> Result<()> {
                     now,
                 ));
             }
+            if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance)
+                && let Some(sock) = cli::coordinator::herdr_socket().ok().map(mux::Mux::herdr)
+            {
+                let host = ctx.host_name();
+                let instance = &ctx.cli.instance;
+                f.extend(cli::coordinator::start_finding(&state, &host, instance, &d, &sock).await);
+            }
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
