@@ -715,3 +715,111 @@ fn a_rollout_says_its_tier_and_the_size_of_each_request() {
         ]
     );
 }
+
+/// A rollout file under the ledger's own folder, and a pass over it.
+struct RolloutFile {
+    dir: tempfile::TempDir,
+    ledger: Ledger,
+    total: u64,
+}
+
+impl RolloutFile {
+    const NAME: &str = "rollout-t-00000000-0000-0000-0000-000000000000.jsonl";
+
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        ledger.rollouts = vec![dir.path().to_path_buf()];
+        Self {
+            dir,
+            ledger,
+            total: 0,
+        }
+    }
+
+    fn line(&mut self, line: Value) {
+        use std::io::Write;
+        let path = self.dir.path().join(Self::NAME);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    /// A settings record, naming `tier` or none.
+    fn settings(&mut self, tier: Option<&str>) {
+        let mut settings = serde_json::json!({});
+        if let Some(tier) = tier {
+            settings["service_tier"] = tier.into();
+        }
+        self.line(serde_json::json!({ "type": "event_msg",
+            "payload": { "type": "thread_settings_applied", "thread_settings": settings } }));
+    }
+
+    /// One request of `input` tokens, read in a pass of its own.
+    fn request(&mut self, input: u64) {
+        self.total += input;
+        let total = self.total;
+        self.line(
+            serde_json::json!({ "type": "event_msg", "timestamp": "2026-12-24T10:00:00Z",
+            "payload": { "type": "token_count", "info": {
+                "total_token_usage": { "input_tokens": total, "output_tokens": 1 },
+                "last_token_usage": { "input_tokens": input, "output_tokens": 1 } } } }),
+        );
+        self.ledger.read(&[], at("11:00:00"), u64::MAX).unwrap();
+    }
+
+    /// `(off, prompt, billed)` of each answer.
+    fn answers(&self) -> Vec<(Option<String>, i64, bool)> {
+        let q = "SELECT off, prompt, billed IS NOT NULL FROM answers ORDER BY prompt";
+        let mut q = self.ledger.db.prepare(q).unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_tier_that_goes_away_does_not_come_back_in_the_next_pass() {
+    let mut f = RolloutFile::new();
+    f.settings(Some("priority"));
+    f.request(100);
+    f.settings(None);
+    f.request(200);
+    f.request(300);
+    let fast = Some("fast".to_string());
+    assert_eq!(
+        f.answers(),
+        [(fast, 100, true), (None, 200, true), (None, 300, true)]
+    );
+}
+
+#[test]
+fn a_rollout_begun_by_an_older_binary_has_no_price_until_it_says_its_tier() {
+    let mut f = RolloutFile::new();
+    f.request(100);
+    // As an older binary left it, at the update or after a rollback: read on, no tier kept.
+    f.request(200);
+    f.ledger
+        .db
+        .execute("UPDATE rollout_tiers SET upto = upto - 1", [])
+        .unwrap();
+    f.request(300);
+    f.request(400);
+    f.settings(Some("priority"));
+    f.request(500);
+    let billed: Vec<_> = f.answers().into_iter().map(|a| (a.1, a.2)).collect();
+    assert_eq!(
+        billed,
+        [
+            (100, true),
+            (200, true),
+            (300, false),
+            (400, false),
+            (500, true)
+        ]
+    );
+}

@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS renames (event TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS rollouts (
     path TEXT PRIMARY KEY, started INTEGER, forked INTEGER NOT NULL, model TEXT, effort TEXT,
     input INTEGER NOT NULL, cached INTEGER NOT NULL, written INTEGER NOT NULL, output INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS rollout_tiers (path TEXT PRIMARY KEY, tier TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rollout_tiers (path TEXT PRIMARY KEY, tier TEXT, upto INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS folders (session TEXT PRIMARY KEY, folder TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kinds (agent TEXT PRIMARY KEY, kind TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS dirty (agent TEXT, task TEXT, day TEXT, PRIMARY KEY (agent, task, day));
@@ -457,7 +457,8 @@ impl Ledger {
             }
         }
         if let Some(r) = &rollout {
-            self.save_rollout(&t.path, r).map_err(Unread::Ledger)?;
+            self.save_rollout(&t.path, r, at + read)
+                .map_err(Unread::Ledger)?;
         }
         self.db.execute(
             "INSERT OR REPLACE INTO files VALUES (?1, ?2)",
