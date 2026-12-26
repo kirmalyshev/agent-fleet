@@ -615,7 +615,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     }
     // #456: an ASK or BLOCKED tell to the root or a lead also raises the ask or blocker on
     // its task, before the tell goes out: a failed raise sends nothing, so a retry is safe,
-    // and the ask's id goes in the tell for whoever answers it to withdraw.
+    // and the ask's id goes in the tell for its addressee to answer or pass on.
     let tell_kind = TellKind::parse(&kind.trim().to_ascii_uppercase());
     let mut text = text;
     if matches!(tell_kind, TellKind::Ask | TellKind::Blocked) {

@@ -1137,7 +1137,7 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) 
         let carded = root_idle && s.coordinator_work_ids(now).is_subset(&s.carded_for);
         let resets_soon = key.starts_with("quota:") && card.until.is_some_and(|u| u - now <= min);
         let wait = if root_idle {
-            Duration::minutes(ROOT_IDLE_MIN)
+            min.max(Duration::minutes(ROOT_IDLE_MIN))
         } else {
             min
         };
@@ -3132,6 +3132,16 @@ mod tests {
             assert_eq!(cause, "root-idle@h");
             assert!(question.contains("coordinator is idle"), "{question}");
         }
+        let longer = SlowConfig {
+            escalate_min: 90,
+            ..SlowConfig::default()
+        };
+        let s = fold(&root_idle_log(Some(AgentState::Idle)));
+        assert!(
+            escalations(&s, "h", at(61), &longer).is_empty(),
+            "escalate_min > 60 waits for escalate_min"
+        );
+        assert_eq!(escalations(&s, "h", at(91), &longer).len(), 1);
     }
 
     /// #1852: the card is for a coordinator that took no turn on a delivered `WAKE`.
