@@ -27,7 +27,7 @@ export type Board = {
   findings: Finding[];
   inbox?: Item[];
   /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
-  given?: {coordinator: string | null; sent: Given[]; repos?: Served[]};
+  given?: {coordinator: string | null; sent: Given[]; repos?: Served[]; chats?: Chats};
   images?: Record<string, string[]>;
   worktree_of?: Record<string, string>;
   /** The coordinator or domain lead each other agent stands under (#1718). */
@@ -49,6 +49,13 @@ export type Given = {
   answer?: string | null;
   agents?: Started[];
 };
+
+/** Work handed in from a chat (#2192); absent from an older hub. `tasks`: open ones first. */
+export type Chats = {tasks: ChatTask[]; more: number; answered: ChatAnswer[]};
+/** `words`: the first line of the person's. `report`: what the coordinator said of the end. */
+export type ChatTask = {id: string; words: string; repo: string; since: string; outcome: 'unlinked' | 'working' | 'done' | 'failed' | 'answered'; report: string | null; agents: Started[]};
+/** A question a chat closed with the person's words, listed for a day. */
+export type ChatAnswer = {ask: string; question: string; answer: string; chat: string; at: string; again: boolean};
 
 /** A repository a host serves (#1902): the agent on its scripts, else the press of the task that waits for one. */
 export type Served = {repo: string; hosts: string[]; agent: string | null; waits: string | null; has?: boolean};

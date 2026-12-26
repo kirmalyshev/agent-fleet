@@ -15,6 +15,7 @@ import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {pressId} from './answers.ts';
 import {Composer, FIELD, SentFiles} from './Attach.tsx';
+import {FromChats} from './FromChats.tsx';
 import {composed, isUploading, plain} from './attach.ts';
 import {age, type Board, type Given, type Started} from './board.ts';
 import {settling, type Item} from './inbox.ts';
@@ -232,7 +233,8 @@ export function GiveTask({
   const isFailed = mine?.phase === 'failed' && mine.answer === text;
   // The window lists nothing: only the prompt, and a send that failed.
   const isListed = !isDialog && (onItsWay !== null || listed.length > 0);
-  if (!hasField && !isFailed && !isListed) return null;
+  const hasChats = !isDialog && !!given.chats && given.chats.tasks.length + given.chats.answered.length > 0;
+  if (!hasField && !isFailed && !isListed && !hasChats) return null;
 
   const write = (value: string) => setCard(NEW_TASK, {draft: value});
   // The example, ready to be changed: the cursor at its end, nothing sent.
@@ -349,6 +351,7 @@ export function GiveTask({
           ))}
         </VStack>
       )}
+      {hasChats && <FromChats chats={given.chats!} skew={skew} onClear={id => void dismissTask(id)} />}
     </VStack>
   );
 }
