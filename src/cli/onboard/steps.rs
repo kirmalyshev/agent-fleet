@@ -805,24 +805,11 @@ struct Choice {
     no_forge: bool,
 }
 
-/// What only the person can do before the coordinator can run, asked for before anything starts
-/// and all at once (#2151): its program's sign-in and, for claude, the trust in the folders. The
-/// fleet writes neither. `gh` is named with them; alone it stops nothing.
-fn first_visit(
-    dir: &Path,
-    choice: &Choice,
-    agents: &[Found],
-    gh: Option<&str>,
-    person: bool,
-) -> Result<()> {
-    let mut commands = Vec::new();
-    let program = Program::of(choice.program);
-    if agents
-        .iter()
-        .any(|a| a.kind == choice.program && a.signed_in == Some(false))
-        && let Some(sign_in) = program.and_then(|p| p.sign_in.as_ref())
-    {
-        commands.push(sign_in.login.to_string());
+/// Claude's trust in the folders, which only the person can give (#2151): asked for before
+/// anything starts, all folders at once. The fleet writes none.
+fn trust_first(dir: &Path, choice: &Choice, person: bool) -> Result<()> {
+    if !claude_setup(choice.program) {
+        return Ok(());
     }
     let repo = match &choice.repo {
         Some((_, checkout)) => Some(checkout.clone()),
@@ -831,40 +818,37 @@ fn first_visit(
             .into_values()
             .next(),
     };
-    let mut asks_trust = false;
-    if claude_setup(choice.program)
-        && let Some(repo) = repo
-    {
-        let repo = setup::toplevel(&repo).unwrap_or(repo);
-        // A coordinator.cwd that cannot be used is refused where it is used.
-        let own = rotate::coordinator_folder(dir).ok().flatten();
-        let mut folders: Vec<PathBuf> = own.into_iter().chain([repo]).collect();
-        folders.dedup();
-        for folder in folders.iter().filter(|f| lean::root_has_not_trusted(f)) {
-            commands.push(lean::root_trust_command(folder));
-            asks_trust = true;
-        }
-    }
-    if commands.is_empty() {
+    // With no repository, `connect` says what is missing.
+    let Some(repo) = repo else { return Ok(()) };
+    let repo = setup::toplevel(&repo).unwrap_or(repo);
+    // A coordinator.cwd that cannot be used is refused where it is used.
+    let own = rotate::coordinator_folder(dir).ok().flatten();
+    let mut folders: Vec<PathBuf> = own.into_iter().chain([repo]).collect();
+    folders.dedup();
+    folders.retain(|f| lean::root_has_not_trusted(f));
+    if folders.is_empty() {
         return Ok(());
     }
-    let mut next = vec![match person {
-        true => "Open a terminal and type:".to_string(),
-        false => "Only the person can answer: give them these lines. In a terminal, type:".into(),
-    }];
-    next.extend(commands.iter().map(|c| format!("  {c}")));
-    if asks_trust {
-        next.push(
-            "Claude asks whether you trust the folder. If it is yours, choose \"Yes, I trust \
-             this folder\", then type /exit. A new claude first asks for a colour theme and a \
-             sign-in: answer those too."
-                .into(),
-        );
+    let mut next = Vec::new();
+    if !person {
+        next.push("Ask the person to do this. Never answer for them.".to_string());
     }
-    next.extend(gh.map(str::to_string));
-    next.push("Then run `agent-fleet setup` again.".into());
+    next.push("Once, in a terminal: tell Claude that you trust your project's folder.".into());
+    next.extend(
+        folders
+            .iter()
+            .map(|f| format!("  Type:    {}", lean::root_trust_command(f))),
+    );
+    next.extend(
+        [
+            "  Claude may ask about colours and show a notice: answer them.",
+            "  Choose:  Yes, I trust this folder",
+            "  Leave:   /exit",
+        ]
+        .map(String::from),
+    );
     Err(Halt::person(
-        "only you can do this, and nothing is started yet",
+        "setup has started nothing yet",
         next.join("\n"),
     ))
 }
@@ -1584,14 +1568,7 @@ async fn steps(
     journal.reached(Step::Agreed)?;
     // A coordinator that runs has had its answers.
     if !coordinated {
-        let gh = rest.iter().find(|(program, _)| *program == "gh");
-        first_visit(
-            dir,
-            &choice,
-            &agents,
-            gh.map(|(_, line)| line.as_str()),
-            person,
-        )?;
+        trust_first(dir, &choice, person)?;
     }
     journal.doing = Step::HubUp;
     let written = setup::init(dir, &found)?;

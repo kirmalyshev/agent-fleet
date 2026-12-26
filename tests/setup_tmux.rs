@@ -171,6 +171,11 @@ fn tmux_machine() -> Option<Home> {
     common::write_script(&home.at("bin/claude"), &claude);
     common::write_script(&home.at("bin/gh"), "#!/bin/sh\necho '[]'\n");
     let repo = home.at("repo");
+    // Its claude was told to trust the checkout, or `setup` would stop for the person.
+    let trusted = serde_json::json!({ "projects": {
+        repo.canonicalize().unwrap().to_string_lossy(): { "hasTrustDialogAccepted": true }
+    }});
+    std::fs::write(home.at("h/.claude.json"), trusted.to_string()).unwrap();
     git(&repo, &["init", "-q"]);
     git(
         &repo,
@@ -214,15 +219,15 @@ fn another_session_than_fleet_toml_names_is_refused_before_anything_starts() {
 #[test]
 fn an_untrusted_folder_stops_setup_before_anything_starts() {
     let Some(home) = tmux_machine() else { return };
-    // A claude that has run here and was never told to trust the checkout.
-    std::fs::write(home.at("h/.claude.json"), "{}").unwrap();
+    // A claude that never ran here: it has no config, and asks.
+    std::fs::remove_file(home.at("h/.claude.json")).unwrap();
 
     let out = home.setup(&[]);
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(!out.status.success(), "{said}");
     let folder = home.at("repo").canonicalize().unwrap();
     for part in [
-        "nothing is started yet",
+        "setup has started nothing yet",
         &folder.display().to_string(),
         "&& claude\n",
     ] {
