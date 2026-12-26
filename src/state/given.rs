@@ -508,7 +508,6 @@ mod tests {
         .into_event()
     }
 
-    /// A fleet with a root coordinator, and the id of a task given on the board.
     const CHAT: &str = "agent:h/chat/1a2b";
 
     fn chat_given() -> (State, String) {
@@ -599,6 +598,7 @@ mod tests {
         assert!(s.given_work.is_empty());
     }
 
+    /// A fleet with a root coordinator, and the id of a task given on the board.
     fn given() -> (State, String) {
         let mut s = State::fold(&[role(ROOT, Level::RootCoordinator)]);
         let task = tell(BOARD_ACTOR, "coordinator", BOARD_TASK, "press:1");

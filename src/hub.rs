@@ -945,8 +945,7 @@ impl Hub {
             .filter(|(_, id)| !dismissed.contains(*id) && !is_over(id))
             .take(GIVEN_SHOWN)
             .map(|(since, id)| {
-                // Also a chat's task, which `board_tasks` does not list.
-                let m = self.state.mail.get(id);
+                let m = mail.get(id);
                 let state = match m.map(|m| m.state()) {
                     Some(S::Sent) if now - since >= crate::doctor::UNDELIVERED => "late",
                     Some(S::Sent) => "sent",
@@ -988,7 +987,7 @@ impl Hub {
             .collect()
     }
 
-    /// Every board task, kept or followed, newest first.
+    /// Every board task, kept or followed, newest first; none from a chat (#2192).
     fn task_ids<'a>(
         &'a self,
         mail: &BTreeMap<&'a String, &crate::tell::Mail>,
@@ -999,7 +998,7 @@ impl Hub {
             self.state
                 .given_work
                 .iter()
-                .filter(|(id, _)| !mail.contains_key(id))
+                .filter(|(id, w)| w.chat.is_none() && !mail.contains_key(id))
                 .map(|(id, w)| (w.since, id)),
         );
         ids.sort_by(|a, b| b.cmp(a));
@@ -8056,6 +8055,42 @@ console.log("ok");
         let (status, late) = post("tok", "fix the login", "p1").await;
         assert_eq!((status, &late["duplicate"]), (200, &json!(true)));
         assert_eq!(events(), before);
+    }
+
+    /// #2192: tasks from chats take none of the board's three lines.
+    #[test]
+    fn a_chat_s_tasks_are_not_in_the_board_s_list() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let now = chrono::Utc::now();
+        for i in 1..=3 {
+            h.give("mine", &format!("p{i}"), now).unwrap();
+        }
+        for i in 1..=3 {
+            let chat = format!("agent:h/chat/{i}");
+            let task = Known::MsgSent(event::MsgSent {
+                to: event::COORDINATOR.into(),
+                kind: BOARD_TASK.into(),
+                reference: format!("chat:{i}"),
+                text: "theirs".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            let task = Envelope::new(agent(&chat), "p", task);
+            h.submit(&serde_json::to_value(task).unwrap()).unwrap();
+        }
+        assert_eq!(h.state.given_work.len(), 6);
+        let given = h.given(chrono::Utc::now());
+        let texts: Vec<&Value> = given["sent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| &t["text"])
+            .collect();
+        assert_eq!(texts, ["mine", "mine", "mine"]);
     }
 
     /// #1902: the board's offer for a repository follows the press, then the agent `repo sample`

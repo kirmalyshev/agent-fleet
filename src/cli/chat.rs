@@ -9,7 +9,8 @@ use std::time::Duration;
 
 /// How long `follow` waits for news before it ends: within the 2 hours a chat lets it run.
 const WAIT: Duration = Duration::from_secs(110 * 60);
-const LOOK: Duration = Duration::from_secs(15);
+/// The state is megabytes on a busy fleet, and the chat is told nothing in between.
+const LOOK: Duration = Duration::from_secs(60);
 
 /// The fleet to hand `repo` in to when `--instance` does not say: the one that has it.
 /// None: the default stands.
@@ -24,7 +25,7 @@ pub(crate) fn instance_for(repo: &str) -> Result<Option<String>> {
         .filter(|name| {
             crate::fleet_config::machine_dir(name)
                 .and_then(|d| crate::fleet_config::registered(&d).ok())
-                .is_some_and(|repos| repos.contains_key(repo))
+                .is_some_and(|repos| repos.keys().any(|r| r.eq_ignore_ascii_case(repo)))
         })
         .collect();
     match has.as_slice() {
@@ -84,7 +85,7 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         );
     }
     let state = ctx.state_to_show().await?;
-    let served = |h: &state::Host| h.repos.iter().any(|r| r == repo);
+    let served = |h: &state::Host| h.repos.iter().any(|r| r.eq_ignore_ascii_case(repo));
     if !state.hosts.values().any(served) {
         bail!("nothing handed in: no host of this fleet has {repo} (`agent-fleet repo ls`)");
     }
@@ -245,10 +246,7 @@ pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
     };
     let started = std::time::Instant::now();
     let mut state = ctx.state_to_show().await?;
-    let logged = match state.given_work.contains_key(task) {
-        true => None,
-        false => logged_report(ctx, task).await?,
-    };
+    let mut logged = None;
     let again = |seen: &[String]| {
         let seen = match seen.is_empty() {
             true => String::new(),
@@ -257,6 +255,10 @@ pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
         format!("agent-fleet follow {task}{seen}{}", instance_flag(ctx))
     };
     loop {
+        // Also when the task leaves the state while this waits.
+        if logged.is_none() && !state.given_work.contains_key(task) {
+            logged = logged_report(ctx, task).await?;
+        }
         let found = news(&state, task, seen, logged.as_deref(), Utc::now())?;
         if *at_once || found.over || !found.asked.is_empty() {
             if *at_once && let Some(line) = standing(&state, task) {
@@ -392,6 +394,8 @@ mod tests {
         )
         .unwrap();
         assert!(later.over);
+        let gone = news(&State::default(), &one, &[], Some("Done."), now).unwrap();
+        assert!(gone.over && gone.text.contains("Done."));
         assert!(later.text.contains(&"x".repeat(1500)) && !later.text.contains('\u{1b}'));
         assert!(later.text.contains("Still open:") && later.text.contains("red or blue?"));
     }
