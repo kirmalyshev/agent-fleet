@@ -124,6 +124,7 @@ installers goes there.
 | `src/state/pr.rs` | The reducer's pull requests: `pr.state` observations, the fold of each PR's lifecycle (`apply_pr_lifecycle`), the implementer, reviewer and verdict checks, the PR and sha a tell names (`pr_of`, `sha_of`), and what a reviewer spawn's `why` carries (`made`, `made_parts`, `task_of`). |
 | `src/state/proofs.rs` | The reducer's process proofs: the queries and writers of orphan proofs, keeps and service claims over `proof.rs`'s machine, and the keep that covers a process. |
 | `src/state/retire.rs` | The reducer's worktrees: who works in a tree (`workers`), who holds it (`held_by_another`, `TreeHolder`), and which tree a closed pane retires (`retire_target`, `retire_block`). |
+| `src/prices.rs`, `src/prices.toml` | What token counts cost at list price (#1721): the dated table, a machine's own rows over it, and why a figure is not the whole. Money is worked out where it is shown, never kept. |
 | `src/state/tokens.rs` | The reducer's token counts (#1721): `State.tokens`, one entry per day, agent, task and host, the larger count kept, the newest 90 days. |
 | `src/state/restarts.rs` | The reducer's restarts: each `restart.requested`, who may ask it, and its one result. |
 | `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns, an agent started by hand and adopted. |
@@ -181,6 +182,7 @@ installers goes there.
 | `src/comeback.rs` | #2215: who comes back after the multiplexer's server ended, how and in what order: one table over what is known of each agent; no I/O. |
 | `src/right.rs` | #2215: where one bare program's recovery is (its stages and table) and the arguments it is started with again; no I/O. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
+| `src/daemon_log.rs` | The hub's and the host's own log file: fd 1 and 2 on it, the thread that shows new lines on the old output, the one that keeps it at its limit, and the hand-back before an exec. |
 | `src/said.rs` | The program's own `eprintln!`: one that loses a line it cannot write, where std's panics. |
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
 | `src/scan/leftbehind.rs` | What a gone agent left running: its origin from the environment, scratch or a remembered worktree, and whether the fleet may stop it. |

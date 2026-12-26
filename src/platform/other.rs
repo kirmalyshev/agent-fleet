@@ -10,6 +10,11 @@ use chrono::{DateTime, Utc};
 use super::tools::{lsof_cwd, ps_argv, ps_argvs};
 use super::{BootStart, Facts, Glance, Memory, Proc, Services};
 
+/// Not told here.
+pub(crate) fn peer_user(_: std::net::SocketAddr, _: std::net::SocketAddr) -> Option<u32> {
+    None
+}
+
 pub(super) const FACTS: Facts = Facts {
     expr: "/usr/bin/expr",
     opener: "xdg-open",
