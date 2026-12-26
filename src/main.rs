@@ -52,6 +52,7 @@ mod merge;
 mod mux;
 mod orphanpr;
 mod pane;
+mod pane_shell;
 mod platform;
 mod pr_lifecycle;
 mod presence;
