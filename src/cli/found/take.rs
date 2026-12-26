@@ -72,7 +72,7 @@ fn way(name: &str, mode: Option<&str>) -> String {
         Some(other) => format!("not known (T3 Code says {other:?})"),
         None => "not known".into(),
     };
-    format!("chat {name}: {way}")
+    format!("its name in the fleet: {name}, {way}")
 }
 
 /// How long `--take` waits for the host, which reads its panes every 30 s.
@@ -118,13 +118,15 @@ fn parse(chat: &str) -> Result<Line<'_>> {
     })
 }
 
-/// The card that asks the person about `chats`: for each which it is, its line and its way, then
-/// `says`.
+/// The card that asks the person about `chats`: what they read first (for each which it is and
+/// its way, then `says`), and last the lines `--take` looks for.
 fn card(chats: &[(Line, String, String)], says: &[String]) -> AskRaised {
     let context: Vec<String> = chats
         .iter()
-        .flat_map(|(line, called, way)| [called.clone(), line.text(), way.clone()])
+        .flat_map(|(_, called, way)| [called.clone(), way.clone()])
         .chain(says.iter().cloned())
+        .chain(["For the program, nothing to read:".into()])
+        .chain(chats.iter().map(|(line, ..)| line.text()))
         .map(|l| format!("- {l}"))
         .collect();
     AskRaised {

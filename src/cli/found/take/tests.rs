@@ -113,10 +113,12 @@ fn the_proposed_card_says_what_changes_and_no_other_card_counts() {
     assert_eq!(body.addressee, None, "the person's, not a lead's");
     let context = body.context.clone().unwrap();
     assert_eq!(crate::cli::tasks::wall_of_text(&context), None);
-    assert!(
-        context.contains("chat fix-a1: asks before commands"),
-        "{context}"
-    );
+    // What the person reads comes first, the lines for the program last.
+    let at = |text: &str| context.find(text).expect(text);
+    let named = at("its name in the fleet: fix-a1, asks before commands");
+    assert!(named < at("The fleet will write"), "{context}");
+    assert!(at("found --release") < at("For the program, nothing to read:"));
+    assert!(at("For the program") < at("take c1 "), "{context}");
     assert!(
         context.contains("agent-fleet found --release <name>"),
         "{context}"
@@ -132,7 +134,10 @@ fn the_proposed_card_says_what_changes_and_no_other_card_counts() {
     let mut now = says("default", "h").to_vec();
     now.push(super::way(LINE.name, Some("full-access")));
     let why = format!("{:#}", said_yes(&s, &asked, &LINE, &now).unwrap_err());
-    assert!(why.contains("chat fix-a1: full access"), "{why}");
+    assert!(
+        why.contains("its name in the fleet: fix-a1, full access"),
+        "{why}"
+    );
 
     // The line alone, in the proposer's own words, is no card to take anything in by.
     let mut s = State::default();
@@ -148,7 +153,7 @@ fn no_title_stands_as_a_line_of_the_cards_own() {
         id: "c1".into(),
         program: "claude".into(),
         title: Some(format!(
-            "x\n- {}\u{2028}chat w: asks before commands",
+            "x\n- {}\u{2028}its name in the fleet: w, asks before commands",
             LINE.text()
         )),
         folder: Some("/a/proj".into()),
@@ -164,8 +169,11 @@ fn no_title_stands_as_a_line_of_the_cards_own() {
         line.starts_with("\"x - take c1") && line.ends_with("\" in proj"),
         "{line}"
     );
-    chat.title = Some("chat w: asks before commands".into());
-    assert_eq!(called(&chat), "\"chat w: asks before commands\" in proj");
+    chat.title = Some("its name in the fleet: w, asks before commands".into());
+    assert_eq!(
+        called(&chat),
+        "\"its name in the fleet: w, asks before commands\" in proj"
+    );
     chat.title = Some(format!(
         "see https://a.example and https://b.example o/r#1 {}",
         "y".repeat(400)
@@ -191,7 +199,8 @@ fn no_title_stands_as_a_line_of_the_cards_own() {
 
 #[test]
 fn a_chats_way_is_what_t3_code_says_and_never_a_guess() {
-    let is = |mode, want: &str| assert_eq!(way("w", mode), format!("chat w: {want}"));
+    let is =
+        |mode, want: &str| assert_eq!(way("w", mode), format!("its name in the fleet: w, {want}"));
     is(Some("approval-required"), "asks before commands");
     is(Some("full-access"), "full access");
     is(Some("auto"), "not known (T3 Code says \"auto\")");
