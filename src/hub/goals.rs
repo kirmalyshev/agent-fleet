@@ -35,6 +35,9 @@ pub(super) struct GoalsBoard {
     waiting: Vec<InboxWait>,
     fresh: Vec<Fresh>,
     noted: Vec<decisions::NotedLine>,
+    /// Why the decisions cannot be read; absent else, also while they are being read.
+    #[serde(rename = "decisionsFailed", skip_serializing_if = "Option::is_none")]
+    decisions_failed: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -422,6 +425,7 @@ pub(super) fn board(
     }
     fresh.sort_by_key(|f| std::cmp::Reverse(f.at));
     Some(GoalsBoard {
+        decisions_failed: None,
         by_lead: by_lead(state, &rows, now),
         leads: leads(state, now),
         inbox: state.waits_for_operator(),
@@ -592,6 +596,9 @@ pub(super) struct GoalPage {
     decisions: Option<Vec<decisions::Decision>>,
     #[serde(rename = "decisionsAll", skip_serializing_if = "Option::is_none")]
     decisions_all: Option<usize>,
+    /// As [`GoalsBoard::decisions_failed`].
+    #[serde(rename = "decisionsFailed", skip_serializing_if = "Option::is_none")]
+    decisions_failed: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -964,6 +971,7 @@ pub(super) fn page(
         not_looked,
     });
     Some(GoalPage {
+        decisions_failed: None,
         id: id.into(),
         project: g.project.clone(),
         phase,
@@ -1069,11 +1077,27 @@ pub(super) async fn get_goal(
     let now = Utc::now();
     let page = {
         let hub = hub.lock().unwrap();
-        page(&hub.state, &q.id, hub.book.get(), now)
+        hub.goal_page(&q.id, now)
     };
     match page {
         Some(page) => axum::Json(page).into_response(),
         None => error(StatusCode::NOT_FOUND, &format!("no goal {}", q.id)),
+    }
+}
+
+impl Hub {
+    /// `board.goals`, without what the person cleared from the list.
+    pub(super) fn goals_board(&self, now: DateTime<Utc>) -> Option<GoalsBoard> {
+        let mut goals = board(&self.state, &self.goal_presses.held, self.book.get(), now)?;
+        goals.without_noted(&self.cleared_notes());
+        goals.decisions_failed = self.book.failure();
+        Some(goals)
+    }
+
+    pub(super) fn goal_page(&self, id: &str, now: DateTime<Utc>) -> Option<GoalPage> {
+        let mut page = page(&self.state, id, self.book.get(), now)?;
+        page.decisions_failed = self.book.failure();
+        Some(page)
     }
 }
 

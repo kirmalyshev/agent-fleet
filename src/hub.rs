@@ -3083,8 +3083,7 @@ fn board_json(
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
-    if let Some(mut goals) = goals::board(s, &hub.goal_presses.held, hub.book.get(), now) {
-        goals.without_noted(&hub.cleared_notes());
+    if let Some(goals) = hub.goals_board(now) {
         put(&mut body, b",\"goals\":", &goals)?;
     }
     if hub.pane_message_field {

@@ -63,6 +63,14 @@ impl ReadingBook {
         }
     }
 
+    /// Why there will be no book, for a view that would else leave the decisions out silently.
+    pub(super) fn failure(&self) -> Option<String> {
+        match &self.0 {
+            Stage::Failed(_) => self.read().err(),
+            _ => None,
+        }
+    }
+
     /// The book, or what to answer without it.
     pub(super) fn read(&self) -> Result<&Book, String> {
         match &self.0 {
@@ -90,7 +98,7 @@ pub(super) fn start(hub: &Shared, db: &Path) {
             let mut hub = hub
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            hub.book.step(Step::Failed(format!("{e:#}")));
+            hub.book_failed(format!("{e:#}"));
         }
     });
 }
@@ -104,6 +112,13 @@ fn read(hub: &Shared, db: &Path) -> Result<()> {
 }
 
 impl Hub {
+    pub(super) fn book_failed(&mut self, why: String) {
+        self.book.step(Step::Failed(why));
+        // The board built before says nothing of it.
+        self.board_cache = [None, None];
+        self.waiters.changed();
+    }
+
     /// Takes the book read up to `last`, with the `state` at that place, and reads into it what
     /// came in since.
     pub(super) fn take_book(

@@ -47,6 +47,11 @@ async fn decide(
                 .clone()
         }
     };
+    // A note of no goal went to a project the writer may not have typed: a refusal says which.
+    let whole = goal.is_none().then(|| {
+        let from = taken_from(&state, &me.id, &project, ctx.cli.project_given);
+        format!("not written down for the project `{project}` (from {from})")
+    });
     let body = DecisionNoted {
         words: crate::cli::chat::words_or_stdin(answer)?,
         question,
@@ -56,7 +61,12 @@ async fn decide(
         changes,
     };
     let e = Envelope::new(me, &project, Known::DecisionNoted(body));
-    match client.write_exclusive_id(&e).await? {
+    let written = client.write_exclusive_id(&e).await;
+    let written = match whole {
+        Some(whole) => written.context(whole),
+        None => written,
+    };
+    match written? {
         (true, id) => println!("written down already: {id}"),
         (false, id) => println!("decision.noted {id}"),
     }
@@ -213,11 +223,7 @@ fn new_project(state: &State, me: &str, folder: Option<&str>, connected: bool) -
             ),
         };
     }
-    let mine: BTreeSet<&str> = (state.tasks.iter())
-        .filter(|(_, t)| t.owner() == Some(me) && !t.state().is_terminal())
-        .filter_map(|(id, _)| Some(id.strip_prefix("task:")?.split_once('/')?.0))
-        .filter(|p| *p != "default")
-        .collect();
+    let mine = open_work(state, me);
     match (mine.len(), folder) {
         (1, _) => Ok(mine.into_iter().collect()),
         (0, Some(folder)) => Ok(folder.into()),
@@ -229,6 +235,27 @@ fn new_project(state: &State, me: &str, folder: Option<&str>, connected: bool) -
             "which project? Your open work is in several ({}): name it with --project",
             Vec::from_iter(mine).join(", ")
         ),
+    }
+}
+
+/// The projects of `me`'s open tasks.
+fn open_work<'a>(state: &'a State, me: &str) -> BTreeSet<&'a str> {
+    (state.tasks.iter())
+        .filter(|(_, t)| t.owner() == Some(me) && !t.state().is_terminal())
+        .filter_map(|(id, _)| Some(id.strip_prefix("task:")?.split_once('/')?.0))
+        .filter(|p| *p != "default")
+        .collect()
+}
+
+/// Where [`writers_project`] took `project` from, to say with a refusal of it.
+fn taken_from(state: &State, me: &str, project: &str, typed: bool) -> &'static str {
+    let work = open_work(state, me);
+    if typed {
+        "--project"
+    } else if !state.is_root(me) && work.len() == 1 && work.contains(project) {
+        "your open work"
+    } else {
+        "this folder"
     }
 }
 
@@ -636,6 +663,27 @@ mod tests {
             proposed: false,
         });
         says(state, lead, created, None);
+    }
+
+    #[test]
+    fn a_refused_note_of_no_goal_says_where_its_project_came_from() {
+        let mut s = State::default();
+        let lead = "agent:h/s/lead";
+        leads(&mut s, lead);
+        assert_eq!(taken_from(&s, lead, "shop", false), "this folder");
+        own(&mut s, lead, "task:web/1");
+        assert_eq!(taken_from(&s, lead, "web", false), "your open work");
+        assert_eq!(taken_from(&s, lead, "web", true), "--project");
+    }
+
+    #[test]
+    fn ask_mark_with_no_flag_names_both() {
+        let why = crate::cli::Cli::try_parse_from(["agent-fleet", "ask", "mark", "a"]);
+        let why = why.err().unwrap().to_string();
+        assert!(
+            why.contains("--comment") && why.contains("--decision"),
+            "{why}"
+        );
     }
 
     #[test]

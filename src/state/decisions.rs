@@ -472,7 +472,11 @@ impl Book {
             None => (s.goals.values()).any(|g| g.project == project && answers(g)),
         };
         if !(own || s.is_root(&actor.id)) {
-            return Err("only the coordinator, or a lead for its own goals and projects".into());
+            return Err(
+                "only the coordinator writes it down, or a lead for its own goals and the \
+                 projects of them"
+                    .into(),
+            );
         }
         let writer = |entry: &Entry| s.current(&entry.by) == actor.id;
         let question = asked(&d.question);

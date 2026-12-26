@@ -785,3 +785,18 @@ fn a_refusal_names_the_note_in_the_way_and_a_goals_lead_hears_of_a_chat_answer()
     assert!(book.in_the_way(&first, true).unwrap().contains(&third));
     assert_eq!(book.in_the_way(&third, true), None);
 }
+
+#[test]
+fn a_book_that_failed_says_so_where_the_decisions_would_stand() {
+    let mut h = hub();
+    lead_says(&mut h, created(false));
+    let shown = |h: &Hub| {
+        let board = serde_json::to_value(h.goals_board(now()).unwrap()).unwrap();
+        let page = serde_json::to_value(h.goal_page("goal:a", now()).unwrap()).unwrap();
+        [board, page].map(|v| v.get("decisionsFailed").cloned())
+    };
+    assert_eq!(shown(&h), [None, None]);
+    h.book_failed("no file".into());
+    let said = Some(json!("the decisions cannot be read: no file"));
+    assert_eq!(shown(&h), [said.clone(), said]);
+}
