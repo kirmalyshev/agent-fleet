@@ -232,6 +232,7 @@ jobs:
           /scripts/playwright-install.sh
           /scripts/web-shard-skip.sh
           /src/board-next.html
+          /src/board-late.js
           /src/board-term.js
           /src/board-next.licenses.md
           /src/board-csp.txt

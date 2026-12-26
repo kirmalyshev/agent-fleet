@@ -149,7 +149,8 @@ async function latePart() {
     return {code, licenses};
   };
   // The first build finds which names of which modules; the second reads each at its place.
-  const found = (await output()).code.moduleIds.filter(id => id.startsWith(FROM_PAGE)).map(id => Number(id.slice(FROM_PAGE.length))).sort((a, b) => a - b);
+  // Places go by module id: `asked` is in the order modules happened to resolve, another each run.
+  const found = (await output()).code.moduleIds.filter(id => id.startsWith(FROM_PAGE)).map(id => Number(id.slice(FROM_PAGE.length))).sort((a, b) => (asked[a] < asked[b] ? -1 : 1));
   const bound = new Map<number, Set<string>>();
   for (const [key, index] of imports) for (const name of written.get(key) ?? []) (bound.get(index) ?? bound.set(index, new Set()).get(index)!).add(name);
   const whole: string[] = [];

@@ -936,6 +936,7 @@ fn the_web_shards_skip_only_a_change_of_files_they_are_known_not_to_read() {
         "web/src/a.ts",
         "web/new",
         "src/board-next.html",
+        "src/board-late.js",
         "src/board-term.js",
         "src/board-next.licenses.md",
         "src/board-csp.txt",
