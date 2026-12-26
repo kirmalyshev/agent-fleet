@@ -50,3 +50,31 @@ export const card = {
 };
 
 export const answers = (served: unknown, tokens?: unknown): Record<string, unknown> => ({'/board': served, '/did': didOfDays(), '/disk': diskOf(), ...(tokens ? {'/tokens': tokens} : {})});
+
+/** The same counts once a price can be said of them: one at list price, one with a part off it, one unknown. */
+const OFF = {tokens: 2_100_000, why: ['fast']};
+const PRICED = {on: '2026-12-26', own: false};
+const at = <T>(sum: T, price: string, off?: typeof OFF) => ({...sum, price, ...(off && {off})});
+const PRICES: Record<string, [string, (typeof OFF)?]> = {
+  '41': ['$241'], '57': ['at least $98.00', OFF], '38': ['at least $63.00'], '60': ['price unknown'], '44': ['price unknown'],
+};
+const priceOf = (id: string) => PRICES[id.slice(id.lastIndexOf('/') + 1)]!;
+
+export const pricedBoard = {
+  ...counted,
+  tokens: {
+    ...counted.tokens,
+    tasks: Object.fromEntries(Object.entries(counted.tokens.tasks).map(([id, used]) => [id, at(used, ...priceOf(id))])),
+    teams: {[A('app-lead')]: at(counted.tokens.teams[A('app-lead')]!, 'at least $540', OFF)},
+    priced: PRICED,
+  },
+};
+
+export const pricedCard = {
+  ...card,
+  total: at(card.total, 'at least $1,120', OFF),
+  priced: PRICED,
+  models: card.models.map((m, i) => ({...m, price: ['$830', '$290', 'price unknown'][i]!})),
+  leads: card.leads.map((l, i) => at(l, ['at least $1,120', 'at least $540', '$410', '$170', 'price unknown'][i]!)),
+  tasks: card.tasks.map(t => at(t, priceOf(t.id)[0])),
+};

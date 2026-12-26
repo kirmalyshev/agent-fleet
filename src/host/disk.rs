@@ -1026,6 +1026,14 @@ impl Host {
             data_dir: &self.cfg.data_dir,
             history: &history,
             probe,
+            clock: std::time::SystemTime::now,
+            // Two sweeps apart at most, and no less than a day.
+            gap: cfg
+                .as_ref()
+                .ok()
+                .and_then(|c| c.every().ok())
+                .map_or(Duration::ZERO, |every| every * 2)
+                .max(Duration::from_secs(24 * 3600)),
         };
         let state = || self.view().ok().map(|v| v.state.clone());
         let remove = cfg.as_ref().is_ok_and(|c| c.remove_leftover_scratch);

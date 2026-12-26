@@ -62,6 +62,8 @@ pub struct Hub {
     files: Option<PathBuf>,
     /// `[hub] pane_message_field`, told to the board's page.
     pane_message_field: bool,
+    /// The list prices the board shows tokens with (#1721).
+    prices: crate::prices::Table,
     /// The phones this hub listens for (#1853); `None`: none.
     phones: Option<phones::Door>,
     /// The hosts that said they bring those files to their agents, and when.
@@ -359,6 +361,7 @@ impl Hub {
             outcomes: BTreeMap::new(),
             images: None,
             files: None,
+            prices: crate::prices::Table::load(None)?,
             phones: None,
             fetchers: Default::default(),
             goal_presses: Default::default(),
@@ -2323,6 +2326,15 @@ pub async fn serve(
         .with_files(db.with_file_name("files"));
     hub.local.host = host;
     hub.pane_message_field = switches.pane_message_field;
+    // A broken fleet.toml never keeps the hub down: the repository's own prices then.
+    let own_prices = crate::fleet_config::machine_dir(&instance)
+        .map(|d| crate::fleet_config::prices_override(&d))
+        .transpose()
+        .and_then(|own| crate::prices::Table::load(own.flatten()));
+    match own_prices {
+        Ok(table) => hub.prices = table,
+        Err(e) => eprintln!("agent-fleet hub: [prices]: {e:#}; going by the repository's"),
+    }
     hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
     hub.send_due(chrono::Utc::now());
@@ -3014,7 +3026,7 @@ fn board_json(
         }),
     )?;
     let today = now.date_naive();
-    if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks) {
+    if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks, &hub.prices) {
         put(&mut body, b",\"tokens\":", &tokens)?;
     }
     put(&mut body, b",\"state\":", &projected)?;
@@ -3579,7 +3591,10 @@ struct OfDays {
 async fn get_tokens(AxState(hub): AxState<Shared>, Query(q): Query<OfDays>) -> Response {
     let days = q.days.unwrap_or(crate::state::TOKEN_DAYS as u64);
     let today = chrono::Utc::now().date_naive();
-    let card = crate::tokens::report::card(&hub.lock().unwrap().state, today, days);
+    let card = {
+        let hub = hub.lock().unwrap();
+        crate::tokens::report::card(&hub.state, today, days, &hub.prices)
+    };
     Json(card).into_response()
 }
 

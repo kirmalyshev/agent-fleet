@@ -98,6 +98,18 @@ pub(crate) struct Session {
 
 const SESSIONS: &str = "sessions.json";
 
+/// What `save_sessions` wrote, for a reader that must change nothing: a file that cannot be
+/// read is said and stays where it is.
+pub(super) fn read_sessions(dir: &Path) -> Result<BTreeMap<String, Session>, String> {
+    let file = dir.join(SESSIONS);
+    let said = |e: &dyn std::fmt::Display| format!("{} cannot be read: {e}", file.display());
+    match std::fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(said(&e)),
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| said(&e)),
+    }
+}
+
 /// What `save_sessions` wrote; none (or unreadable: logged) is an empty map.
 pub(super) fn load_sessions(dir: &Path) -> BTreeMap<String, Session> {
     let file = dir.join(SESSIONS);
