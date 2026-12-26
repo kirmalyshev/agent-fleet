@@ -2623,7 +2623,7 @@ work, no new `/exit` is typed for 30 minutes.
 The host keeps in `<data dir>/mux-up.json` which run of the multiplexer's server listed who is up.
 When another one answers, its log says in one block who of them would come back, in which order
 (coordinator, leads, those with open work, the rest), how (runs already, same pane, new pane) or
-why not; nothing is started. A shell in a pane of another server is a lost agent (`gone from
+why not, each with its open tasks and blockers; nothing is started. A shell in a pane of another server is a lost agent (`gone from
 herdr`), not one that left its pane. `doctor` names the agents up that could not come back.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and

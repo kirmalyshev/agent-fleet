@@ -109,15 +109,32 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
     })
 }
 
+/// One agent of the answer.
+pub(crate) struct Line {
+    pub(crate) rank: Rank,
+    pub(crate) agent: String,
+    pub(crate) verdict: Verdict,
+    /// Its open tasks, and what blocks them.
+    pub(crate) tasks: Vec<String>,
+    pub(crate) blockers: Vec<String>,
+}
+
 /// The whole answer as one block of the log: those to come back first, in their order.
-pub(crate) fn block(mut all: Vec<(Rank, String, Verdict)>) -> String {
+pub(crate) fn block(mut all: Vec<Line>) -> String {
     all.sort_by(|a, b| {
-        let out = |v: &Verdict| !matches!(v, Verdict::Back(_));
-        (out(&a.2), a.0, &a.1).cmp(&(out(&b.2), b.0, &b.1))
+        let out = |l: &Line| !matches!(l.verdict, Verdict::Back(_));
+        (out(a), a.rank, &a.agent).cmp(&(out(b), b.rank, &b.agent))
     });
     let mut place = 0;
-    let lines = all.iter().map(|(rank, agent, verdict)| {
-        let rank = match rank {
+    let lines = all.iter().map(|line| {
+        let Line { agent, verdict, .. } = line;
+        let mut with = String::new();
+        for (name, list) in [("tasks", &line.tasks), ("blocked by", &line.blockers)] {
+            if !list.is_empty() {
+                with.push_str(&format!("; {name}: {}", list.join(", ")));
+            }
+        }
+        let rank = match line.rank {
             Rank::Coordinator => "coordinator",
             Rank::Lead => "lead",
             Rank::Working => "open work",
@@ -131,12 +148,12 @@ pub(crate) fn block(mut all: Vec<(Rank, String, Verdict)>) -> String {
                     Way::NewPane => "new pane",
                     Way::Runs => "runs already",
                 };
-                return format!("  {place:>3}. {agent} ({rank}): {way}");
+                return format!("  {place:>3}. {agent} ({rank}): {way}{with}");
             }
             Verdict::Stays(why) => format!("stays away: {why}"),
             Verdict::Cannot(why) => format!("NOT: {why}"),
         };
-        format!("    -. {agent} ({rank}): {what}")
+        format!("    -. {agent} ({rank}): {what}{with}")
     });
     lines.collect::<Vec<_>>().join("\n")
 }
@@ -250,18 +267,28 @@ mod tests {
 
     #[test]
     fn the_block_has_those_to_come_back_first_and_in_order() {
-        let got = block(vec![
-            (Rank::Other, "d".into(), Verdict::Back(Way::Runs)),
-            (Rank::Lead, "x".into(), Verdict::Cannot("why".into())),
-            (Rank::Working, "c".into(), Verdict::Back(Way::NewPane)),
-            (Rank::Coordinator, "z".into(), Verdict::Back(Way::SamePane)),
-            (Rank::Lead, "b".into(), Verdict::Back(Way::SamePane)),
-            (Rank::Other, "a".into(), Verdict::Stays("retired".into())),
-        ]);
+        let line = |rank, agent: &str, verdict| Line {
+            rank,
+            agent: agent.into(),
+            verdict,
+            tasks: Vec::new(),
+            blockers: Vec::new(),
+        };
+        let mut all = vec![
+            line(Rank::Other, "d", Verdict::Back(Way::Runs)),
+            line(Rank::Lead, "x", Verdict::Cannot("why".into())),
+            line(Rank::Working, "c", Verdict::Back(Way::NewPane)),
+            line(Rank::Coordinator, "z", Verdict::Back(Way::SamePane)),
+            line(Rank::Lead, "b", Verdict::Back(Way::SamePane)),
+            line(Rank::Other, "a", Verdict::Stays("retired".into())),
+        ];
+        all[2].tasks = vec!["task:p/1".into(), "task:p/2".into()];
+        all[2].blockers = vec!["a review".into()];
+        let got = block(all);
         assert_eq!(
             got,
             "    1. z (coordinator): same pane\n    2. b (lead): same pane\n    \
-             3. c (open work): new pane\n    4. d (no open work): runs already\n    \
+             3. c (open work): new pane; tasks: task:p/1, task:p/2; blocked by: a review\n    4. d (no open work): runs already\n    \
              -. x (lead): NOT: why\n    -. a (no open work): stays away: retired"
         );
     }

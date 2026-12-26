@@ -5,7 +5,7 @@
 //! The state alone does not do: a down drops the pane, and an agent lost to a listing gap of the
 //! same server reads like one lost with it.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use chrono::Utc;
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use super::Host;
-use crate::comeback::{Facts, Rank, Spot, Verdict, block, decide};
+use crate::comeback::{Facts, Line, Rank, Spot, Verdict, block, decide};
 use crate::event::Level;
 use crate::mux::ServerId;
 use crate::seat::{MayStart, may_start_coordinator};
@@ -97,19 +97,38 @@ impl Host {
                 running.insert(s.to_string());
             }
         }
-        let all = up.agents.iter().map(|(agent, pane)| {
-            let shell = listed
+        let mut all = Vec::new();
+        for (agent, pane) in &up.agents {
+            // A pane at its shell is on herdr's list of panes and not on its list of agents.
+            let program = listed
                 .iter()
-                .any(|a| a["pane_id"] == pane.as_str() && a["agent"].is_null());
-            let spot = if shell { Spot::Shell } else { Spot::Taken };
+                .any(|a| a["pane_id"] == pane.as_str() && !a["agent"].is_null());
+            let there = matches!(self.cfg.mux.lists(pane).await, Ok(true));
+            let spot = if there && !program {
+                Spot::Shell
+            } else {
+                Spot::Taken
+            };
             let verdict = self.would_come_back(state, agent, &running, spot);
-            (rank(state, agent), agent.clone(), verdict)
-        });
+            let tasks = open_tasks(state, agent);
+            // Gone from the state already where the agent's down is written.
+            let blockers = state.blockers.values().filter(|b| {
+                let task = b.task.as_deref();
+                task.is_some_and(|t| tasks.iter().any(|own| own == t))
+            });
+            all.push(Line {
+                rank: rank(state, agent),
+                agent: agent.clone(),
+                verdict,
+                blockers: blockers.map(|b| b.what.clone()).collect(),
+                tasks,
+            });
+        }
         Some(format!(
             "another multiplexer server answers. Who of the {} agents up under the last one would \
              come back (nothing is started):\n{}",
             up.agents.len(),
-            block(all.collect())
+            block(all)
         ))
     }
 
@@ -191,19 +210,21 @@ impl Host {
     }
 }
 
-/// Where `agent` stands in the order. Its tasks may be released by the time it is asked.
-fn rank(state: &State, agent: &str) -> Rank {
-    let level = state.roles.get(agent).map(|r| r.level);
-    let open: BTreeSet<&str> = state
+/// The open tasks that are `agent`'s. They may be released by the time it is asked.
+fn open_tasks(state: &State, agent: &str) -> Vec<String> {
+    let own = state
         .tasks
-        .values()
-        .filter(|t| !t.state().is_terminal())
-        .filter_map(|t| t.owner_or_last_owner())
-        .collect();
-    match level {
+        .iter()
+        .filter(|(_, t)| !t.state().is_terminal() && t.owner_or_last_owner() == Some(agent));
+    own.map(|(id, _)| id.clone()).collect()
+}
+
+/// Where `agent` stands in the order.
+fn rank(state: &State, agent: &str) -> Rank {
+    match state.roles.get(agent).map(|r| r.level) {
         Some(Level::RootCoordinator) => Rank::Coordinator,
         Some(Level::DomainLead) => Rank::Lead,
-        _ if open.contains(agent) => Rank::Working,
+        _ if !open_tasks(state, agent).is_empty() => Rank::Working,
         _ => Rank::Other,
     }
 }
