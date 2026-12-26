@@ -787,6 +787,8 @@ mod tests {
     struct Fake {
         /// A seat file is there when the host starts: the coordinator sits in a chat.
         seated: bool,
+        /// The chat `mine` was taken in when the host starts.
+        chat: bool,
         /// The arguments of the program in a pane other than `w:1`.
         other_args: Vec<String>,
         running: bool,
@@ -1006,6 +1008,7 @@ mod tests {
         let sock = dir.path().join("herdr.sock");
         let mut fake = Fake {
             seated: false,
+            chat: false,
             other_args: Vec::new(),
             running: true,
             kind: "claude".into(),
@@ -1044,6 +1047,13 @@ mod tests {
                 "program": "claude", "url": "http://127.0.0.1:1", "token_file": "/none",
                 "thread": "mcp:chat"});
             std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        }
+        if fake.chat {
+            let chats = json!({"version": 1, "chats": [{"name": "mine", "session": "s",
+                "program": "claude", "url": "http://127.0.0.1:1", "token_file": "/none",
+                "thread": "mcp:mine"}]});
+            let file = dir.path().join("taken-chats.json");
+            std::fs::write(file, chats.to_string()).unwrap();
         }
         let info = fake.agent();
         let fake = Arc::new(Mutex::new(fake));
@@ -1224,6 +1234,33 @@ mod tests {
         f.host.keep_starts(&mut Default::default()).await;
         f.host.record_restart(OLD, "t3seat").await;
         assert_eq!(std::fs::read(&record).unwrap(), before, "byte for byte");
+    }
+
+    /// #2193: an update or a person asking to restart a taken chat gets a no, and no key of it
+    /// reaches any pane.
+    #[tokio::test]
+    async fn a_taken_chat_is_not_restarted() {
+        let f = fx(|f| f.chat = true).await;
+        let row = json!({ "name": "mine", "pane_id": "t3chat-mine", "agent": "claude",
+            "agent_status": "idle", "agent_session": { "value": "mcp:mine" } });
+        f.host.agent_up("t3chat-mine", &row).await;
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let body = Known::RestartRequested(RestartRequested {
+            agent: "agent:h/s/mine".into(),
+            host: "h".into(),
+            mcp: Vec::new(),
+        });
+        let e = Envelope::new(by, "p", body).into_event();
+        let id = e.id.clone();
+        f.append(e);
+        f.host.restarts_serve().await;
+        let outcome = f.answer(&id).await.outcome;
+        assert_eq!(outcome, crate::event::RestartOutcome::Refused);
+        let fake = f.fake.lock().unwrap();
+        assert!(fake.prompts.is_empty() && fake.keys.is_empty() && fake.starts.is_empty());
     }
 
     async fn kept_record(f: &Fx) -> crate::starts::Read {
