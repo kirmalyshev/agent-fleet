@@ -43,6 +43,31 @@ pub(super) fn sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
     })
 }
 
+/// `gh api repos/<repo>/commits/<sha>/pulls`, counting the closed PRs headed at `sha`.
+pub(super) async fn closed_prs_headed(
+    gh: &str,
+    repo: &str,
+    sha: &str,
+    limit: Duration,
+) -> Result<u32, String> {
+    let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
+    let path = format!("repos/{repo}/commits/{sha}/pulls");
+    let args = ["api", &path, "--jq", &jq];
+    let c = tokio::process::Command::from(command(gh, &args).map_err(|e| format!("{e:#}"))?);
+    let out = crate::kill::limited(c, limit)
+        .await
+        .map_err(|e| format!("gh: {e:#}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("gh: {}", err.lines().next().unwrap_or("failed")));
+    }
+    let count = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "gh: no count")?;
+    Ok(count)
+}
+
 /// `bin args`, the only way a `gh` command is made (`tests/forge_gate.rs`): refused when the
 /// arguments name a repository that is not on GitHub. This gate is not a proof; what proves
 /// work safe to delete asks `forge::for_proof` first.
