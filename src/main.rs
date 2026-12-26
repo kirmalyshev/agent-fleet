@@ -204,7 +204,13 @@ fn main() -> Result<()> {
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // The coordinator in its chat has no pane to name its session: the seat does, for every
     // command that asks the environment.
-    if let Ok(paths) = Paths::resolve(&cli.instance)
+    let paths = Paths::resolve(&cli.instance).ok();
+    if let Some(paths) = &paths
+        && matches!(cli.cmd, Cmd::Hook { .. })
+    {
+        seat::hooked(&paths.dir, seat::var);
+    }
+    if let Some(paths) = paths
         && let Some(place) = seat::coordinator_chat(&paths.dir, seat::var)
     {
         // SAFETY: as above.

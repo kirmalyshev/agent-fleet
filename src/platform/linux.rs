@@ -432,3 +432,31 @@ pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io
     let mode = std::fs::Permissions::from_mode(s.st_mode & 0o7777 | 0o700);
     std::fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode)
 }
+
+/// The process of this user that listens on the TCP `port` of this machine.
+pub fn listener(port: u16) -> Option<u32> {
+    let tables = ["/proc/net/tcp", "/proc/net/tcp6"];
+    let sockets: std::collections::HashSet<String> = tables
+        .iter()
+        .filter_map(|t| std::fs::read_to_string(t).ok())
+        .flat_map(|table| {
+            table
+                .lines()
+                .filter_map(|l| {
+                    // `sl local rem st tx:rx tr:tm retrnsmt uid timeout inode`; `0A` listens.
+                    let f: Vec<&str> = l.split_whitespace().collect();
+                    let at = f.get(1)?.rsplit_once(':')?.1;
+                    (u16::from_str_radix(at, 16) == Ok(port) && f.get(3) == Some(&"0A"))
+                        .then(|| format!("socket:[{}]", f.get(9).copied().unwrap_or_default()))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    std::fs::read_dir("/proc").ok()?.flatten().find_map(|p| {
+        let pid: u32 = p.file_name().to_str()?.parse().ok()?;
+        let held = std::fs::read_dir(p.path().join("fd")).ok()?.flatten();
+        held.filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .any(|to| to.to_str().is_some_and(|to| sockets.contains(to)))
+            .then_some(pid)
+    })
+}

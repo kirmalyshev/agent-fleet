@@ -165,6 +165,7 @@ pub(crate) fn read(data_dir: &Path) -> Read {
 
 const LOCK: &str = "coordinator-seat.lock";
 const CLAIM: &str = "coordinator-claim.json";
+const HOOKED: &str = "coordinator-hook.json";
 
 /// Taken by whoever writes the first state of a move, and by whoever starts a coordinator after
 /// a crash (#2215): each reads what the other wrote before it writes its own.
@@ -196,6 +197,7 @@ pub(crate) fn write(data_dir: &Path, seat: &Seat) -> Result<()> {
 /// The end of a move that ends at home.
 pub(crate) fn remove(data_dir: &Path) -> Result<()> {
     gone(&data_dir.join(CLAIM))?;
+    gone(&data_dir.join(HOOKED))?;
     gone(&path(data_dir))
 }
 
@@ -206,6 +208,36 @@ pub(crate) struct Claim {
     pub thread: String,
 }
 
+/// The chat of this shell, when it is one and no terminal program's pane.
+fn chat_shell(var: &impl Fn(&str) -> Option<String>) -> Result<String> {
+    if PANE_MARKS
+        .iter()
+        .any(|k| var(k).is_some_and(|v| !v.is_empty()))
+    {
+        bail!(STARTED_IN_A_PANE);
+    }
+    var(THREAD_VAR)
+        .filter(|v| !v.is_empty())
+        .with_context(|| format!("this is no T3 Code chat: {THREAD_VAR} is not set"))
+}
+
+/// A hook ran in a chat while a move waits for one to claim the role: kept, as proof that the
+/// folder's hooks reach that chat. Its first turn begins with one.
+pub(crate) fn hooked(data_dir: &Path, var: impl Fn(&str) -> Option<String>) {
+    let Ok(thread) = chat_shell(&var) else {
+        return;
+    };
+    if let Read::Seat(Seat {
+        attempt,
+        at: At::Starting { .. },
+        ..
+    }) = read(data_dir)
+        && let Err(e) = replace(data_dir, HOOKED, &Claim { attempt, thread })
+    {
+        eprintln!("agent-fleet: {e:#}");
+    }
+}
+
 /// Takes `word` for the chat this process runs in. Refused for a chat of an earlier move, and
 /// for every shell that has a pane's mark.
 pub(crate) fn claim(
@@ -214,21 +246,20 @@ pub(crate) fn claim(
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<()> {
     let _held = lock(data_dir)?;
-    if PANE_MARKS
-        .iter()
-        .any(|k| var(k).is_some_and(|v| !v.is_empty()))
-    {
-        bail!(STARTED_IN_A_PANE);
-    }
-    let Some(thread) = var(THREAD_VAR).filter(|v| !v.is_empty()) else {
-        bail!("this is no T3 Code chat: {THREAD_VAR} is not set");
-    };
+    let thread = chat_shell(&var)?;
     match read(data_dir) {
         Read::Seat(Seat {
             attempt,
             at: At::Starting { word: want, .. },
             ..
-        }) if want == word => replace(data_dir, CLAIM, &Claim { attempt, thread }),
+        }) if want == word => {
+            let claim = Claim { attempt, thread };
+            let hook = std::fs::read(data_dir.join(HOOKED)).unwrap_or_default();
+            if serde_json::from_slice::<Claim>(&hook).ok().as_ref() != Some(&claim) {
+                bail!("no hook of the fleet's ran in this chat: its folder does not reach it");
+            }
+            replace(data_dir, CLAIM, &claim)
+        }
         _ => bail!("no move waits for this word"),
     }
 }
@@ -251,25 +282,45 @@ pub(crate) const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PA
 pub(crate) const STARTED_IN_A_PANE: &str = "T3 Code was started from a terminal pane, and its chats carry \
      that pane's mark: quit it, and start it outside a terminal pane or from its own app";
 
-/// Where the T3 Code app's server answers, for a chat that can be the coordinator. A server
-/// started from a terminal pane hands that pane's mark to every chat's shell (0.1.17), so one
-/// whose environment cannot be read proves nothing and is refused too.
-pub(crate) fn server_url() -> Result<String> {
+/// The T3 Code server a chat that can be the coordinator comes from.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Server {
+    pub url: String,
+    /// The process that listens there, and when it started: noted, so that one started anew
+    /// shows.
+    pub pid: u32,
+    pub started: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Where the T3 Code app's server answers. A server started from a terminal pane hands that
+/// pane's mark to every chat's shell (0.1.17), so the process that listens on the port is
+/// read: a mark in its environment, or an environment that cannot be read, refuses.
+pub(crate) fn server() -> Result<Server> {
     let file = crate::tmpdir::home()
         .context("no home directory")?
         .join(".t3/userdata/server-runtime.json");
     let text = std::fs::read_to_string(&file)
         .context("T3 Code is not running: open it, then run this again")?;
-    url_of(&text, crate::platform::environ)
+    server_of(&text, crate::platform::listener, crate::platform::environ)
 }
 
-fn url_of(runtime: &str, environ: impl Fn(u32) -> Option<Vec<u8>>) -> Result<String> {
+fn server_of(
+    runtime: &str,
+    listener: impl Fn(u16) -> Option<u32>,
+    environ: impl Fn(u32) -> Option<Vec<u8>>,
+) -> Result<Server> {
     let runtime: serde_json::Value = serde_json::from_str(runtime)?;
-    let env = runtime["pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .and_then(environ)
-        .context("cannot read how T3 Code's server was started: open the app anew")?;
+    let url = runtime["origin"]
+        .as_str()
+        .context("T3 Code names no server address")?;
+    let port = url
+        .rsplit_once(':')
+        .and_then(|(_, p)| p.trim_end_matches('/').parse().ok())
+        .context("T3 Code's server address has no port")?;
+    let pid = listener(port)
+        .context("T3 Code is not running, or its server's process cannot be found")?;
+    let env =
+        environ(pid).context("cannot read how T3 Code's server was started: open the app anew")?;
     let marked = env.split(|b| *b == 0).any(|entry| {
         PANE_MARKS.iter().any(|mark| {
             entry
@@ -280,10 +331,11 @@ fn url_of(runtime: &str, environ: impl Fn(u32) -> Option<Vec<u8>>) -> Result<Str
     if marked {
         bail!(STARTED_IN_A_PANE);
     }
-    runtime["origin"]
-        .as_str()
-        .map(String::from)
-        .context("T3 Code names no server address")
+    Ok(Server {
+        url: url.into(),
+        pid,
+        started: crate::platform::started(pid),
+    })
 }
 
 /// The id T3 Code gives every shell of a chat.
@@ -382,22 +434,34 @@ mod claim_tests {
 
     #[test]
     fn a_server_started_in_a_pane_or_unreadable_is_refused() {
-        let runtime = r#"{"pid": 7, "origin": "http://127.0.0.1:1"}"#;
-        let with = |env: &'static [u8]| url_of(runtime, move |_| Some(env.to_vec()));
-        assert_eq!(
-            with(b"HOME=/x\0TMUX_PANE=\0").unwrap(),
-            "http://127.0.0.1:1"
-        );
+        let runtime = r#"{"origin": "http://127.0.0.1:41"}"#;
+        let with = |env: &'static [u8]| {
+            server_of(
+                runtime,
+                |port| (port == 41).then_some(7),
+                move |_| Some(env.to_vec()),
+            )
+        };
+        assert_eq!(with(b"HOME=/x\0TMUX_PANE=\0").unwrap().pid, 7);
         for marked in [
             &b"HOME=/x\0HERDR_PANE_ID=w:1\0"[..],
             b"TMUX_PANE=%1",
             b"ORCA_PANE_KEY=k",
         ] {
-            let said = url_of(runtime, |_| Some(marked.to_vec())).unwrap_err();
+            let said = server_of(runtime, |_| Some(7), |_| Some(marked.to_vec())).unwrap_err();
             assert_eq!(said.to_string(), STARTED_IN_A_PANE);
         }
-        assert!(url_of(runtime, |_| None).is_err());
-        assert!(url_of(r#"{"origin": "u"}"#, |_| Some(Vec::new())).is_err());
+        assert!(server_of(runtime, |_| Some(7), |_| None).is_err());
+        assert!(server_of(runtime, |_| None, |_| Some(Vec::new())).is_err());
+        // Started anew meanwhile, from a pane: the next look reads the new process.
+        let env = |pid| {
+            Some(match pid {
+                7 => Vec::new(),
+                _ => b"TMUX_PANE=%1".to_vec(),
+            })
+        };
+        assert!(server_of(runtime, |_| Some(7), env).is_ok());
+        assert!(server_of(runtime, |_| Some(8), env).is_err());
     }
 
     #[test]
@@ -431,6 +495,11 @@ mod claim_tests {
         assert!(claim(data, "w", in_pane).is_err());
         assert!(claim(data, "w", |_| None).is_err());
         assert_eq!(claimed(data, &starting.attempt), None);
+        let unhooked = claim(data, "w", chat).unwrap_err();
+        assert!(unhooked.to_string().contains("no hook"), "{unhooked}");
+        hooked(data, |k| (k == THREAD_VAR).then(|| "another".to_string()));
+        assert!(claim(data, "w", chat).is_err());
+        hooked(data, chat);
         claim(data, "w", chat).unwrap();
         assert_eq!(claimed(data, &starting.attempt).as_deref(), Some("th"));
         assert_eq!(claimed(data, "another"), None);

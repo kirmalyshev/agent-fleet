@@ -2513,7 +2513,10 @@ the `|| true` keeps an old binary from blocking the program it hooks.
 command at a terminal: it checks, asks for a `yes` that names full access, and writes the seat
 `agreed`. It is refused unless the hub (the `x-agent-fleet-build` header of `/state`) and every
 live host run the command's build, the agents are in herdr, no rotation or crash return is under
-way, and the T3 Code app runs, started outside a terminal pane. The running host does the rest and
+way, and the T3 Code app runs, started outside a terminal pane: the process that listens on its
+port is read (`/proc` on Linux, `sysctl` and `lsof` on a Mac), at the yes and again by the host
+before the old coordinator is ended. The chat's claim counts only from a shell with no pane mark,
+without `--as`, after a hook of the chat's folder ran in it. The running host does the rest and
 is the only writer of the seat from then on:
 
 | Seat | The host does | Next |

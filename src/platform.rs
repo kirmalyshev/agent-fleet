@@ -165,6 +165,8 @@ pub(crate) use os::terminal_of;
 
 /// `pid`'s environment, NUL-separated.
 pub(crate) use os::environ;
+/// Who listens on a TCP port of this machine.
+pub(crate) use os::listener;
 
 /// `pid`'s program file and whether the kernel says it is deleted; `None` when it cannot be
 /// read, and on macOS, which reports neither.

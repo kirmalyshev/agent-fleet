@@ -20,6 +20,9 @@ pub(crate) struct Notes {
     pub pane: Option<String>,
     /// The chat's model: T3 Code starts no chat without one.
     pub model: String,
+    /// T3 Code's server as it was checked at the yes: process id and start.
+    #[serde(default)]
+    pub server: Option<(u32, Option<chrono::DateTime<chrono::Utc>>)>,
 }
 
 const NOTES: &str = "coordinator-move.json";

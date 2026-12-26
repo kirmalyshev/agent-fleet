@@ -155,7 +155,15 @@ impl super::Host {
                 // the old coordinator came to rest.
                 let ready = async {
                     j.ready(place).await?;
-                    seat::server_url().map(drop)
+                    let now = seat::server()?;
+                    let noted = notes.and_then(|n| n.server);
+                    if noted.is_some_and(|was| was != (now.pid, now.started)) {
+                        say(
+                            data,
+                            "T3 Code was started anew since the yes; checked again",
+                        );
+                    }
+                    anyhow::Ok(())
                 };
                 ready.await.map_err(|e| format!("{e:#}"))
             }

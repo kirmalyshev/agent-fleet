@@ -66,7 +66,7 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     let t3 = crate::mux::find_t3().context(
         "no `t3` program: open the T3 Code app once on this computer, it puts `t3` in ~/.local/bin",
     )?;
-    let url = seat::server_url()?;
+    let server = seat::server()?;
     if ctx.cli.instance == client::DEFAULT_INSTANCE
         && client::Paths::instances()?
             .iter()
@@ -104,7 +104,7 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     let place = Place {
         session,
         program: kind,
-        url,
+        url: server.url,
         token_file,
     };
     let before = seat_move::said(&data).len();
@@ -127,6 +127,7 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
                 attempt: seat.attempt.clone(),
                 pane: Some(pane),
                 model,
+                server: Some((server.pid, server.started)),
             },
         )?;
         seat::write(&data, &seat)?;
@@ -169,6 +170,7 @@ pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
 
 /// What the new chat runs, first of all.
 pub(crate) async fn claim(ctx: &Ctx, word: &str) -> Result<()> {
+    not_as(ctx.cli.me.as_deref())?;
     let data = &ctx.paths.dir;
     seat::claim(data, word, seat::var).context("refused: stop here and do nothing")?;
     for _ in 0..60 {
@@ -189,6 +191,14 @@ pub(crate) async fn claim(ctx: &Ctx, word: &str) -> Result<()> {
         }
     }
     bail!("the host did not seat this chat: stop here and do nothing")
+}
+
+/// The claim proves who the chat's shell is, so one that says who it is proves nothing.
+fn not_as(me: Option<&str>) -> Result<()> {
+    if me.is_some() {
+        bail!("refused: claim without --as and AGENT_FLEET_AGENT");
+    }
+    Ok(())
 }
 
 /// Prints what the host says until the move ends.
@@ -328,4 +338,15 @@ fn crash_return_under_way(data: &Path, root: &str) -> bool {
             stages.get(root),
             Some(Stage::Due { .. } | Stage::Running { .. })
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_that_says_who_it_is_does_not_count() {
+        assert!(not_as(Some("agent:box/s/coordinator")).is_err());
+        assert!(not_as(None).is_ok());
+    }
 }
