@@ -85,6 +85,16 @@ pub(crate) struct Memory {
     pub swap_total: u64,
 }
 
+/// What a slice of agents' commands says of its memory, each file's text as it is.
+pub(crate) struct SliceMemory {
+    /// `memory.events` and `memory.events.local`.
+    pub events: String,
+    pub local: String,
+    /// Its `memory.max`, and that of the group of all agents.
+    pub max: String,
+    pub all_max: String,
+}
+
 /// What one group of processes may hold (`groups`, #2216). `None`: not limited.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct GroupLimits {
@@ -126,6 +136,13 @@ pub(crate) struct Facts {
     pub oom_score: Option<&'static str>,
     /// The bytes in one unit of `getrusage`'s peak memory.
     pub maxrss_unit: u64,
+    /// The line that puts a pane's shell, and all it then starts, in the class of
+    /// [`lower_command`] (#2367). `None`: no such thing here.
+    pub lower_shell: Option<&'static str>,
+    /// Whether that line replaces the shell with a new one, which must be awaited.
+    pub lower_replaces_shell: bool,
+    /// What a shell runs to say `low` when it is in that class.
+    pub lower_check: &'static str,
 }
 
 pub(crate) const FACTS: Facts = os::FACTS;
@@ -205,6 +222,26 @@ pub(crate) use os::user_services;
 
 pub(crate) use os::memory;
 
+/// A command for `program` that runs, with all it starts, in a class below the person's own
+/// programs: the agents' work must not freeze their windows (#2367). Lower, never stopped.
+pub(crate) use os::lower_command;
+
+/// [`lower_command`] where `lower`, else `program` as it is.
+pub(crate) fn class_command(program: &std::ffi::OsStr, lower: bool) -> std::process::Command {
+    match lower {
+        true => lower_command(program),
+        false => std::process::Command::new(program),
+    }
+}
+
+/// A shell cannot clamp itself, so macOS replaces it by itself under `taskpolicy`, by the same
+/// pid. The same shell is run under it first: an `exec` that fails can end the shell and its
+/// pane. The exported environment stays; the rc files run again.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const REPLACE_SHELL: &str = "s=$(ps -o comm= -p $$) && s=${s#-} && \
+    /usr/sbin/taskpolicy -c utility \"$s\" -c : >/dev/null 2>&1 && \
+    exec /usr/sbin/taskpolicy -c utility \"$s\" -i";
+
 /// Gives `owner`'s rights on the folder `name` in the open folder `parent` back to it, also when
 /// it has none. Never through a link, and only on a folder `owner` owns.
 pub(crate) use os::open_to_owner;
@@ -225,6 +262,107 @@ pub(crate) use os::frees_its_blocks;
 pub(crate) use os::data_dir;
 
 pub(crate) type Services = HashMap<u32, String>;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod lower_tests {
+    use std::process::{Command, Stdio};
+
+    /// What a shell and its grandchild say their class is: the priority on macOS, where a clamp
+    /// lowers it, the niceness elsewhere.
+    fn class() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "ps -o pri= -p $$"
+        } else {
+            "nice"
+        }
+    }
+
+    #[track_caller]
+    fn assert_lower(said: &str) {
+        let got: Vec<i32> = said.lines().filter_map(|l| l.trim().parse().ok()).collect();
+        assert_eq!(got.len(), 2, "{said:?}");
+        for n in got {
+            if cfg!(target_os = "macos") {
+                assert!(
+                    n <= 20,
+                    "priority {n} of {said:?}: an unclamped shell has 31"
+                );
+            } else {
+                assert!(n >= 10, "niceness {n} of {said:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lowered_command_and_its_grandchild_run_below() {
+        let probe = class();
+        let grandchild = format!("{probe}; true");
+        let script = format!("{probe}; sh -c '{grandchild}'");
+        let out = super::lower_command("sh".as_ref())
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_lower(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    /// The pane's line in a real shell, which reads the rest of its input as the new shell does.
+    #[test]
+    fn the_panes_line_lowers_the_shell_and_what_it_starts() {
+        let line = super::FACTS.lower_shell.unwrap();
+        let probe = class();
+        let script = format!("{line}\n{probe}\nsh -c '{probe}; true'\n");
+        let home = tempfile::tempdir().unwrap();
+        let mut sh = Command::new("sh")
+            .env("HOME", home.path())
+            .env_remove("ENV")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::io::Write::write_all(&mut sh.stdin.take().unwrap(), script.as_bytes()).unwrap();
+        let out = sh.wait_with_output().unwrap();
+        assert_lower(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    /// The Mac's line with a stand-in for `taskpolicy`: with none, or one that may not run,
+    /// the shell lives and reads on; with a working one it is replaced and reads on.
+    #[test]
+    fn the_replacing_line_never_ends_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("taskpolicy");
+        let ran = |text: Option<&str>| {
+            if let Some(text) = text {
+                crate::write_script(&tool, text);
+            }
+            let line =
+                super::REPLACE_SHELL.replace("/usr/sbin/taskpolicy", &tool.to_string_lossy());
+            let script = format!("{line}\necho \"alive ${{CLAMPED:-no}}\"\n");
+            // bash, as a pane's: dash reads a piped script whole, and its successor gets none.
+            let mut sh = Command::new("bash")
+                .env("HOME", dir.path())
+                .env_remove("ENV")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(&mut sh.stdin.take().unwrap(), script.as_bytes()).unwrap();
+            String::from_utf8_lossy(&sh.wait_with_output().unwrap().stdout).into_owned()
+        };
+        assert_eq!(ran(None), "alive no\n", "no tool");
+        let refuses = "#!/bin/sh\nexit 1\n";
+        assert_eq!(ran(Some(refuses)), "alive no\n", "a tool that may not run");
+        let works = "#!/bin/sh\nshift 2\nCLAMPED=yes exec \"$@\"\n";
+        assert_eq!(ran(Some(works)), "alive yes\n");
+    }
+
+    #[test]
+    fn a_lowered_program_that_is_not_there_fails_as_before() {
+        let missing = super::lower_command("agent-fleet-no-such-program".as_ref()).status();
+        assert_eq!(missing.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    }
+}
 
 /// A pseudo-terminal for tests of `terminal_input`, here and in the sweep's.
 #[cfg(test)]

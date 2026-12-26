@@ -219,7 +219,7 @@ fn chat_shell(var: &impl Fn(&str) -> Option<String>) -> Result<String> {
         .iter()
         .any(|k| var(k).is_some_and(|v| !v.is_empty()))
     {
-        bail!(STARTED_IN_A_PANE);
+        bail!(MARKED_CHAT);
     }
     var(THREAD_VAR)
         .filter(|v| !v.is_empty())
@@ -300,9 +300,26 @@ pub(crate) const COORDINATOR: &str = "coordinator";
 /// thread id on to every pane it opens, so who has one of these is in no chat.
 pub(crate) const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PANE_KEY"];
 
-/// Why a chat with a pane's mark is nobody, and what to do.
-pub(crate) const STARTED_IN_A_PANE: &str = "T3 Code was started from a terminal pane, and its chats carry \
-     that pane's mark: quit it, and start it outside a terminal pane or from its own app";
+static MARKED: OnceLock<()> = OnceLock::new();
+
+/// What a shell that is nobody is told (`note_marked`).
+pub(crate) const MARKED_SHELL: &str = "this shell is a T3 Code chat of the fleet and carries a \
+    terminal pane's mark as well, so it is nobody here: start T3 Code from its own app icon, or \
+    outside tmux and herdr";
+
+/// Why a chat whose program carries a pane's mark is not taken in.
+pub(crate) const MARKED_CHAT: &str = "T3 Code was started from a terminal pane and this chat \
+    carries its mark: start T3 Code from its own app icon, or outside tmux and herdr";
+
+/// Keeps that `main` found this process in a shell with both a chat's thread id and a pane's
+/// mark: either may be the inherited one, so it speaks for neither.
+pub(crate) fn note_marked() {
+    let _ = MARKED.set(());
+}
+
+pub(crate) fn marked() -> bool {
+    MARKED.get().is_some()
+}
 
 /// The T3 Code server a chat that can be the coordinator comes from.
 #[derive(Debug, PartialEq, Eq)]
@@ -353,7 +370,7 @@ fn server_of(
         })
     });
     if marked {
-        bail!(STARTED_IN_A_PANE);
+        bail!(MARKED_CHAT);
     }
     Ok(Server {
         url: url.into(),
@@ -473,7 +490,7 @@ mod claim_tests {
             b"ORCA_PANE_KEY=k",
         ] {
             let said = server_of(runtime, |_| Some(7), |_| Some(marked.to_vec())).unwrap_err();
-            assert_eq!(said.to_string(), STARTED_IN_A_PANE);
+            assert_eq!(said.to_string(), MARKED_CHAT);
         }
         assert!(server_of(runtime, |_| Some(7), |_| None).is_err());
         assert!(server_of(runtime, |_| None, |_| Some(b"A=b".to_vec())).is_err());

@@ -590,6 +590,12 @@ then that agent's lead to look inside, and lists what neither answered for on on
 give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody.
 
+A tree a killed gate left, with tracked files deleted and its build output showing as untracked,
+can be given up like a clean one ([what that takes](PROTOCOL.md)). A gate script's temporary
+checkout `merge-gate.XXXXXX` that nothing used for an hour is removed by the next
+`agent-fleet merge` of that repository; `git worktree lock` keeps one,
+`AGENT_FLEET_KEEP_GATE_TREES=1` in the merging host's environment keeps all.
+
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or
 branch names exactly that one agent. The fleet marker is written only when the tree provably
@@ -628,6 +634,12 @@ newest 90 days that hold something. Output and all input stand apart and are nev
 tasks included. A lead's row holds the rows of the leads under it. A reviewer's task has its own
 row. A `*` marks a partial total, and the lines under the tables say why. Claude Code and Codex are the
 programs counted so far.
+
+The board shows the same counts, once there are any: on each task, its output and all input over
+the 90 days kept; under a lead's row on the Agents tab, the lead and its team over the last 7
+days; and on the Stats tab the card **Tokens**, over the period picked there (all time is the 90
+days kept). A paired phone and an older hub have no card. `unknown` stands where nothing could be
+counted, never 0.
 
 ### What the cleanups freed
 
@@ -887,6 +899,44 @@ The hub warns at start when it cannot run `gh`.
 while :; do agent-fleet host --herdr-socket <socket> --session <name>; [ $? = 75 ] || break; done
 ```
 
+## Your windows come first
+
+Agents' builds and tests run below your own programs, so that a busy fleet does not freeze the
+machine you sit at. It covers the agent programs the host starts (and so everything they run),
+`agent-fleet run --heavy`, the merge gate and a new tree's `ready` script. Your terminal, the multiplexer, the hub and the host
+stay as they are. Nothing is limited or stopped: a job that has the machine to itself is hardly
+slower.
+
+- macOS: the QoS clamp `utility` (`taskpolicy -c utility`). The host replaces the pane's shell by
+  itself under it before the setup lines, so the shell reads its startup files twice. A shell
+  that may not run under it stays as it is.
+- Linux: niceness 10, and the last best-effort disk priority (`ionice -c 2 -n 7`).
+
+The host asks a pane's shell which class it is in. One that does not say it is lowered is named in
+the host's log, and its agent starts all the same.
+
+**On Linux this orders only what shares a control group.** The kernel divides the CPU between
+groups first, whatever their niceness: of two busy loops held on one CPU for 10 s, in one group
+the one 10 steps lower got 1 s and the other 9; in two groups each got 5 s. Agent programs are in
+the group their multiplexer server was started in (with `[limits]` on, their commands move to
+`af.slice`). Where your own programs are in another group, as a second login session or a user
+service is, the lower niceness does not put them ahead.
+
+A hub, host or multiplexer server that an agent's command starts is in the lower class for good,
+since a program cannot raise its own priority back. Start such a server from your own shell, or as
+a service.
+
+It is on by default. To switch it off, put this in the machine's `fleet.toml` and restart the
+host (remove it before a rollback: an older binary refuses the file):
+
+```toml
+[priority]
+lower = false
+```
+
+It does not cover an agent that was already running, until it is spawned or restarted; a session
+the fleet did not start; T3 Code, whose panes have no shell; or a container an agent starts.
+
 ## When memory runs out
 
 On Linux, a spawned agent is the first the kernel ends when the machine runs out of memory, so
@@ -936,6 +986,11 @@ minute, and the host logs why. With no user service manager (a container), with 
 of control groups (v1 or hybrid), and on macOS, there is no limit, and `setup` and `doctor` say
 so. A manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the
 kernel itself to end it whole (`memory.oom.group`).
+
+A command ended for memory shows only `Killed` and exit 137, so `hook unread` tells the agent at
+its next tool call: a limit ended it, run it smaller or in parts. It names the agent's own limit
+when the kernel says that one ran out. A background command gets no hook of its own when it ends:
+its word comes with the next tool call. The tasks limit ends no command: a fork in it fails.
 
 What is not covered:
 
@@ -1022,6 +1077,7 @@ file) or to `~/.claude/settings.json`:
       "command": "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash" } ] } ],
     "PostToolUse":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook mail || true" } ] },
                           { "hooks": [ { "type": "command", "command": "agent-fleet hook unread || true" } ] } ],
+    "PostToolUseFailure": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook unread || true" } ] } ],
     "Stop":             [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "StopFailure":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "Notification":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],

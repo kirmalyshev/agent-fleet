@@ -1,10 +1,12 @@
 //! Linux: `/proc`, systemd and the XDG folders.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use chrono::{DateTime, Utc};
 
@@ -26,7 +28,40 @@ pub(super) const FACTS: Facts = Facts {
     published_only: false,
     maxrss_unit: 1024,
     oom_score: Some("/proc/$$/oom_score_adj"),
+    lower_shell: Some("{ renice -n 10 -p $$; ionice -c 2 -n 7 -p $$; } >/dev/null 2>&1; true"),
+    lower_replaces_shell: false,
+    lower_check: "[ \"$(nice)\" -ge 10 ] && echo low",
 };
+
+/// Nice 10 and the last best-effort disk priority (not idle, which a busy disk starves), both
+/// inherited. A process already further down stays there.
+pub fn lower_command(program: &OsStr) -> Command {
+    const NICE: libc::c_int = 10;
+    const WHO_PROCESS: libc::c_long = 1;
+    const CLASS_SHIFT: libc::c_long = 13;
+    const BEST_EFFORT: libc::c_long = 2;
+    const IDLE: libc::c_long = 3;
+    let mut c = Command::new(program);
+    // SAFETY: these calls only change the child's own priority, and are safe after a fork.
+    unsafe {
+        c.pre_exec(|| {
+            if libc::getpriority(libc::PRIO_PROCESS, 0) < NICE {
+                libc::setpriority(libc::PRIO_PROCESS, 0, NICE);
+            }
+            let io = libc::syscall(libc::SYS_ioprio_get, WHO_PROCESS, 0 as libc::c_long);
+            if io < 0 || io >> CLASS_SHIFT != IDLE {
+                libc::syscall(
+                    libc::SYS_ioprio_set,
+                    WHO_PROCESS,
+                    0 as libc::c_long,
+                    (BEST_EFFORT << CLASS_SHIFT) | 7,
+                );
+            }
+            Ok(())
+        });
+    }
+    c
+}
 
 fn text(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
@@ -269,7 +304,7 @@ pub(crate) mod groups {
 
     use anyhow::{Context, Result, bail};
 
-    use crate::platform::GroupLimits;
+    use crate::platform::{GroupLimits, SliceMemory};
 
     /// The most one call of `systemctl` may take.
     const CALL: Duration = Duration::from_secs(10);
@@ -410,6 +445,24 @@ pub(crate) mod groups {
     /// For a shell's own lines: where the groups are, and the file that names its group.
     pub(crate) fn shell_view() -> (&'static str, &'static str) {
         ("/sys/fs/cgroup", "/proc/$$/cgroup")
+    }
+
+    /// The memory files of a slice of this user's manager, read where the manager keeps it
+    /// (`a-b.slice` is in `a.slice`): no call of the manager.
+    pub(crate) fn slice_memory(slice: &str) -> Option<SliceMemory> {
+        // SAFETY: getuid has no precondition and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let top = format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{}.slice",
+            slice.split_once('-')?.0
+        );
+        let text = |file: String| std::fs::read_to_string(file).ok();
+        Some(SliceMemory {
+            events: text(format!("{top}/{slice}/memory.events"))?,
+            local: text(format!("{top}/{slice}/memory.events.local"))?,
+            max: text(format!("{top}/{slice}/memory.max"))?,
+            all_max: text(format!("{top}/memory.max"))?,
+        })
     }
 
     /// Why no group can be limited here.

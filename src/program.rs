@@ -33,6 +33,9 @@ pub(crate) struct Program {
     /// Whether it takes a prompt typed mid-turn and reads it at the next turn boundary. Any
     /// other program is never typed into while busy.
     pub queues_input: bool,
+    /// Whether a T3 Code chat of it may be taken in (#2193): the fleet's line was tried into
+    /// one. Any other is listed only.
+    pub takes_in: bool,
     /// The hook signal that proves a compaction of its context.
     pub compaction: Compaction,
     /// Its own directory in the user's cache dir, which no agent owns, whatever its name.
