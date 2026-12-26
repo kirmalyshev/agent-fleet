@@ -20,6 +20,7 @@ mod herdr;
 mod joined;
 mod orca;
 mod t3code;
+mod taken;
 mod tmux;
 pub(crate) mod view;
 
@@ -90,7 +91,8 @@ impl Mux {
     /// Whether `pane` is a terminal with processes to ask after; the coordinator's chat is
     /// none, and asking it would read as a listing that failed.
     pub(crate) fn has_processes(&self, pane: &str) -> bool {
-        !(matches!(self, Mux::Joined(_)) && pane == joined::SEAT_PANE)
+        let chat = pane == joined::SEAT_PANE || pane.starts_with(taken::PANE);
+        !(matches!(self, Mux::Joined(_)) && chat)
     }
 
     pub(crate) fn is_herdr(&self) -> bool {
@@ -107,11 +109,12 @@ impl Mux {
     }
 
     /// This port with the coordinator's seat beside it, for a host of `session` that finds a
-    /// seat file in `data_dir`; with no file, this port itself.
+    /// seat file or taken chats (`mux/taken.rs`) in `data_dir`; with neither, this port itself.
+    /// A T3 Code port holds its own coordinator, so only taken chats are joined to it.
     pub(crate) fn with_seat(self, data_dir: &Path, session: &str, instance: &str) -> Mux {
-        if crate::seat::read(data_dir) == crate::seat::Read::Missing
-            || matches!(self, Mux::T3Code(_))
-        {
+        let seated = crate::seat::read(data_dir) != crate::seat::Read::Missing
+            && !matches!(self, Mux::T3Code(_));
+        if !seated && taken::read(data_dir) == taken::Read::Missing {
             return self;
         }
         Mux::Joined(Arc::new(Joined::new(
