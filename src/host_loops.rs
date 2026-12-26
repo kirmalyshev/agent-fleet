@@ -22,6 +22,7 @@ async fn loops(host: Arc<Host>, hub_db: PathBuf, tick: Vec<String>) -> Result<()
     tokio::select! {
         r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
         r = tokio::spawn(requests_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
+        r = tokio::spawn(crate::load_watch::watch_loop(host.clone())) => bail!("the load watch stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
         r = tokio::spawn(crate::tick::pr_end_loop(host.clone())) => bail!("PR watching stopped: {r:?}"),
         r = tokio::spawn(crate::tick::scheduled::loop_on(host.clone(), hub_db, tick)) => bail!("the coordinator tick stopped: {r:?}"),
@@ -53,7 +54,6 @@ async fn requests_loop(host: Arc<Host>) {
     let mut advice_seen = crate::lead_watch::Seen::default();
     let mut unblocked_told = HashSet::new();
     let mut profiles_told = HashSet::new();
-    let mut load_watch = crate::load_watch::Watch::default();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         // A self-update restart is waiting for the work in flight: start none.
@@ -77,7 +77,6 @@ async fn requests_loop(host: Arc<Host>) {
         host.successions(state, &mut successions_failed).await;
         host.renamed(state, &mut rename_failed).await;
         crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
-        crate::load_watch::serve(&host, state, &mut load_watch).await;
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
         crate::stuck::devin_logs(&host, state, &mut devin_logs).await;
         host.run_failures(state).await;

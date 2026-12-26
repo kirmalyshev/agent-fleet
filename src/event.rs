@@ -891,7 +891,7 @@ pub enum TellKind {
     Checks,
     /// #2173: a card that waits on the operator, brought to the coordinator's conversation.
     Card,
-    /// #2367: a machine that stays overloaded and deep in swap while a heavy job runs.
+    /// #2367: a machine that stays overloaded while a heavy job runs (`load_watch`).
     HighLoad,
     Other,
 }

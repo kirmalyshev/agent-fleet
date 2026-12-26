@@ -2,7 +2,8 @@
 //! minute, with memory short or far overloaded, is told to the job's owner and the root
 //! coordinator, once per job, with the job's processes. Nothing is stopped.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -10,7 +11,6 @@ use chrono::{DateTime, Duration, Utc};
 use crate::heavy::{Job, Measure, Rule};
 use crate::host::Host;
 use crate::scan::Procs;
-use crate::state::State;
 
 /// The 1-minute load per core over which the machine is overloaded, when memory is short too.
 const LOAD_PER_CORE: f64 = 3.0;
@@ -20,6 +20,8 @@ const LOAD_ALONE_PER_CORE: f64 = 8.0;
 const HELD: Duration = Duration::seconds(60);
 /// The most processes of a job's tree a warning names.
 const NAMED: usize = 20;
+/// The time between two looks. A look that takes long delays only the next.
+const LOOK: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Which way the machine is over.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -51,44 +53,80 @@ pub(crate) fn over(m: &Measure, rule: &Rule) -> Option<Way> {
     (m.load_per_core > LOAD_ALONE_PER_CORE).then_some(Way::LoadAlone)
 }
 
-/// Since when the machine has been over, and who was told of which job.
+/// Since when the machine has been over, and what was told of each job.
 #[derive(Debug, Default)]
 pub(crate) struct Watch {
     since: Option<DateTime<Utc>>,
-    told: HashSet<(u32, i64, String)>,
+    jobs: HashMap<(u32, i64), Told>,
+}
+
+/// What became of a job's warning; a job that is not there was not told of yet.
+#[derive(Debug)]
+enum Told {
+    /// A tell failed: `had` got theirs, the others are tried again from `again` on. What fails
+    /// is mostly a refusal (an unreachable hub spools), which does not get better in seconds.
+    Partly {
+        had: HashSet<String>,
+        again: DateTime<Utc>,
+    },
+    All,
+}
+
+fn key(job: &Job) -> (u32, i64) {
+    (job.pid, job.admitted)
 }
 
 impl Watch {
-    /// One look at `now`: the jobs a warning is due for. Who has had it is [`Watch::untold`].
+    /// One look at `now`: the jobs somebody is to be told of. Who is [`Watch::untold`].
     pub(crate) fn look<'a>(
         &mut self,
         over: bool,
         jobs: &'a [Job],
         now: DateTime<Utc>,
-    ) -> &'a [Job] {
-        self.told.retain(|(pid, admitted, _)| {
-            jobs.iter()
-                .any(|j| (j.pid, j.admitted) == (*pid, *admitted))
-        });
+    ) -> Vec<&'a Job> {
+        self.jobs.retain(|k, _| jobs.iter().any(|j| key(j) == *k));
         if !over || jobs.is_empty() {
             self.since = None;
-            return &[];
+            return Vec::new();
         }
-        match now - *self.since.get_or_insert(now) < HELD {
-            true => &[],
-            false => jobs,
+        if now - *self.since.get_or_insert(now) < HELD {
+            return Vec::new();
         }
-    }
-
-    /// Of `to`, those not yet told of `job`: one whose tell failed is tried again, alone.
-    pub(crate) fn untold(&self, job: &Job, to: Vec<String>) -> Vec<String> {
-        to.into_iter()
-            .filter(|to| !self.told.contains(&(job.pid, job.admitted, to.clone())))
+        jobs.iter()
+            .filter(|j| match self.jobs.get(&key(j)) {
+                None => true,
+                Some(Told::Partly { again, .. }) => now >= *again,
+                Some(Told::All) => false,
+            })
             .collect()
     }
 
-    pub(crate) fn told(&mut self, job: &Job, to: String) {
-        self.told.insert((job.pid, job.admitted, to));
+    /// Of `to`, those not yet told of `job`.
+    pub(crate) fn untold(&self, job: &Job, to: Vec<String>) -> Vec<String> {
+        match self.jobs.get(&key(job)) {
+            None => to,
+            Some(Told::Partly { had, .. }) => to.into_iter().filter(|t| !had.contains(t)).collect(),
+            Some(Told::All) => Vec::new(),
+        }
+    }
+
+    /// The tells of one look at `job`: who `got` it, and whether any `failed`.
+    pub(crate) fn settle(&mut self, job: &Job, got: Vec<String>, failed: bool, now: DateTime<Utc>) {
+        let mut had = match self.jobs.remove(&key(job)) {
+            None => HashSet::new(),
+            Some(Told::Partly { had, .. }) => had,
+            // Told stays told.
+            Some(Told::All) => return drop(self.jobs.insert(key(job), Told::All)),
+        };
+        had.extend(got);
+        let told = match failed {
+            true => Told::Partly {
+                had,
+                again: now + HELD,
+            },
+            false => Told::All,
+        };
+        self.jobs.insert(key(job), told);
     }
 }
 
@@ -125,10 +163,24 @@ fn tree(procs: &Procs, root: u32) -> String {
     out.join("; ")
 }
 
-pub(crate) async fn serve(host: &Arc<Host>, state: &State, watch: &mut Watch) {
-    let Some(root) = host.cfg.heavy_root.as_deref() else {
-        return;
+/// The host's loop of this watch, its own: a look runs when the machine is overloaded, and must
+/// hold neither the spawns and merges nor the watchdog.
+pub(crate) async fn watch_loop(host: Arc<Host>) {
+    let Some(root) = host.cfg.heavy_root.clone() else {
+        return std::future::pending().await;
     };
+    let mut watch = Watch::default();
+    let mut every = tokio::time::interval(LOOK);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        every.tick().await;
+        serve(&host, &root, &mut watch).await;
+    }
+}
+
+/// The running jobs, and the machine when it is over: read from files, processes and, on macOS,
+/// another program. Blocks.
+fn measure(root: &Path) -> (Vec<Job>, Option<(Way, Measure)>) {
     let jobs = crate::heavy::jobs(root);
     // The machine is measured only while a heavy job runs, and by the queue's own rule.
     let measured = (!jobs.is_empty())
@@ -139,32 +191,46 @@ pub(crate) async fn serve(host: &Arc<Host>, state: &State, watch: &mut Watch) {
             over(&m, &rule).map(|way| (way, m))
         })
         .flatten();
-    let due = watch.look(measured.is_some(), &jobs, Utc::now());
+    (jobs, measured)
+}
+
+async fn serve(host: &Arc<Host>, root: &Path, watch: &mut Watch) {
+    let at = root.to_path_buf();
+    let Ok((jobs, measured)) = tokio::task::spawn_blocking(move || measure(&at)).await else {
+        return;
+    };
+    let now = Utc::now();
+    let due = watch.look(measured.is_some(), &jobs, now);
     let Some((way, m)) = measured.filter(|_| !due.is_empty()) else {
         return;
     };
-    let homes: Vec<(String, String)> = state
-        .assigned_worktrees(&host.cfg.host)
-        .into_iter()
-        .filter_map(|(a, t)| Some((a, crate::scan::real(&t?))))
-        .collect();
-    let mut procs = None;
+    let Ok(view) = host.view() else {
+        return;
+    };
+    // Only now that somebody is to be told: whose tree is whose, and every process.
+    let host_name = host.cfg.host.clone();
+    let seen = view.clone();
+    let looked = tokio::task::spawn_blocking(move || {
+        let homes: Vec<(String, String)> = seen
+            .state
+            .assigned_worktrees(&host_name)
+            .into_iter()
+            .filter_map(|(a, t)| Some((a, crate::scan::real(&t?))))
+            .collect();
+        (homes, Procs::read())
+    });
+    let Ok((homes, procs)) = looked.await else {
+        return;
+    };
     for job in due {
         let owner = job.cwd.as_deref().and_then(|c| {
             let real = crate::scan::real(c);
             owner(&real, &homes).map(str::to_string)
         });
         let mut to = vec![crate::event::COORDINATOR.to_string()];
-        to.extend(
-            owner
-                .clone()
-                .filter(|a| state.coordinator() != Some(a.as_str())),
-        );
+        let root_agent = view.state.coordinator();
+        to.extend(owner.clone().filter(|a| root_agent != Some(a.as_str())));
         let to = watch.untold(job, to);
-        if to.is_empty() {
-            continue;
-        }
-        let procs = procs.get_or_insert_with(Procs::read);
         let text = format!(
             "HIGH LOAD on {}: for a minute while this heavy job runs, {}. Measured: load {:.1} a \
              core, {} memory available, swap {}. The job: `{}` (pid {}, in {}, of {}). Its \
@@ -181,18 +247,21 @@ pub(crate) async fn serve(host: &Arc<Host>, state: &State, watch: &mut Watch) {
             job.pid,
             job.cwd.as_deref().unwrap_or("?"),
             owner.as_deref().unwrap_or("no agent the fleet knows"),
-            tree(procs, job.pid),
+            tree(&procs, job.pid),
         );
         let reference = format!("heavy:{}", job.pid);
+        let (mut got, mut failed) = (Vec::new(), false);
         for to in to {
             let kind = crate::event::TellKind::HighLoad.wire();
-            if host
+            match host
                 .tell_ref(to.clone(), kind, &reference, text.clone())
                 .await
             {
-                watch.told(job, to);
+                true => got.push(to),
+                false => failed = true,
             }
         }
+        watch.settle(job, got, failed, now);
     }
 }
 
@@ -264,21 +333,38 @@ mod tests {
         let to = || vec!["coordinator".to_string(), "owner".to_string()];
         assert!(w.look(true, &jobs, at(0)).is_empty());
         assert!(w.look(true, &jobs, at(59)).is_empty());
-        assert_eq!(w.look(true, &jobs, at(60)), jobs);
+        assert_eq!(w.look(true, &jobs, at(60)), [&jobs[0]]);
         assert_eq!(w.untold(&jobs[0], to()), to());
-        // The owner's tell failed: it alone is tried again.
-        w.told(&jobs[0], "coordinator".into());
-        assert_eq!(w.untold(&jobs[0], to()), ["owner"]);
-        w.told(&jobs[0], "owner".into());
+        w.settle(&jobs[0], to(), false, at(60));
         // A calm look between does not make the same job news again.
         w.look(false, &jobs, at(70));
         w.look(true, &jobs, at(75));
-        assert_eq!(w.look(true, &jobs, at(200)), jobs);
-        assert!(w.untold(&jobs[0], to()).is_empty());
+        assert!(w.look(true, &jobs, at(200)).is_empty());
         // The next job is its own.
         let next = [job(8)];
-        assert_eq!(w.look(true, &next, at(205)), next);
+        assert_eq!(w.look(true, &next, at(205)), [&next[0]]);
         assert_eq!(w.untold(&next[0], to()), to());
+    }
+
+    #[test]
+    fn a_failed_tell_waits_a_minute_and_goes_to_that_one_alone() {
+        let jobs = [job(7)];
+        let mut w = Watch::default();
+        let to = || vec!["coordinator".to_string(), "owner".to_string()];
+        w.look(true, &jobs, at(0));
+        assert_eq!(w.look(true, &jobs, at(60)), [&jobs[0]]);
+        w.settle(&jobs[0], vec!["coordinator".into()], true, at(60));
+        assert!(w.look(true, &jobs, at(65)).is_empty());
+        assert!(w.look(true, &jobs, at(119)).is_empty());
+        assert_eq!(w.look(true, &jobs, at(120)), [&jobs[0]]);
+        assert_eq!(w.untold(&jobs[0], to()), ["owner"]);
+        // Refused again: another minute.
+        w.settle(&jobs[0], Vec::new(), true, at(120));
+        assert!(w.look(true, &jobs, at(179)).is_empty());
+        assert_eq!(w.untold(&jobs[0], to()), ["owner"]);
+        w.settle(&jobs[0], vec!["owner".into()], false, at(180));
+        assert!(w.look(true, &jobs, at(400)).is_empty());
+        assert!(w.untold(&jobs[0], to()).is_empty());
     }
 
     #[test]
