@@ -26,6 +26,9 @@ const LIST_LIMIT: Duration = Duration::from_secs(60);
 /// How long one call may take, and all of a repository's look together.
 pub const LIMIT: Duration = Duration::from_secs(10);
 
+/// How long a write may take: one given up on may still be done by the server afterwards.
+const WRITE_LIMIT: Duration = Duration::from_secs(60);
+
 /// A project of one server, as an entry of `[forge]` names it.
 #[derive(Debug, Clone)]
 pub struct Server {
@@ -114,7 +117,10 @@ impl Server {
     ) -> Result<(StatusCode, String)> {
         let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(LIMIT);
+            .timeout(match body {
+                Some(_) => WRITE_LIMIT,
+                None => LIMIT,
+            });
         // A proxy would be sent the token of a plain http:// call.
         if loopback(&self.base) {
             client = client.no_proxy();
@@ -132,13 +138,6 @@ impl Server {
             .await
             .with_context(|| format!("{} does not answer", self.base))?;
         let status = answer.status();
-        if status == StatusCode::UNAUTHORIZED {
-            bail!(
-                "{} refuses the token in {}: make a new access token there and put it in the file",
-                self.base,
-                self.token_file.display()
-            );
-        }
         let text = answer
             .text()
             .await
@@ -146,9 +145,20 @@ impl Server {
         Ok((status, text))
     }
 
+    fn token_refused(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "{} refuses the token in {}: make a new access token there and put it in the file",
+            self.base,
+            self.token_file.display()
+        )
+    }
+
     /// The body of a `GET` of `~api/<path>`; empty for an answer with none.
     async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<String> {
         let (status, text) = self.call(path, query, None).await?;
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(self.token_refused());
+        }
         if !status.is_success() {
             bail!(
                 "{} answered {status} to ~api/{path}{}",

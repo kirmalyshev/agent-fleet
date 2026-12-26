@@ -32,19 +32,30 @@ impl Server {
             .iter()
             .filter_map(|key| body[*key].as_str())
             .collect();
-        let (status, text) = self
-            .call(path, &[], Some(body))
-            .await
-            .map_err(Failed::Lost)?;
+        // Before anything is sent: a token that cannot be read is no lost answer.
+        self.token().map_err(Failed::Refused)?;
+        let (status, text) = self.call(path, &[], Some(body)).await.map_err(|e| {
+            let unsent = e
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(reqwest::Error::is_connect);
+            match unsent {
+                true => Failed::Refused(e),
+                false => Failed::Lost(e),
+            }
+        })?;
         if status.is_success() {
             return Ok(());
+        }
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(Failed::Refused(self.token_refused()));
         }
         let said = anyhow::anyhow!(
             "{} answered {status} to ~api/{path}{}",
             self.base,
             words(&text, &sent)
         );
-        match status.is_client_error() {
+        // A 408 is a wait given up on, not a no.
+        match status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT {
             true => Err(Failed::Refused(said)),
             false => Err(Failed::Lost(said)),
         }
@@ -80,7 +91,12 @@ impl Server {
 
     /// The open pull request whose source is `branch` of this project.
     async fn open_of(&self, project: u64, branch: &str) -> Result<Option<Opened>> {
-        let query = format!("\"Target Project\" is \"{}\" and open", self.project);
+        // Asked by the branch: the whole list is cut at a length this one could stand past.
+        let query = format!(
+            "\"Target Project\" is \"{}\" and \"Source Branch\" is \"{}\" and open",
+            self.project,
+            quoted(branch)
+        );
         let pulls = self.pulls(&query).await?;
         let found = pulls.iter().find(|p| {
             p["sourceProjectId"].as_u64() == Some(project) && p["sourceBranch"] == branch
@@ -159,7 +175,7 @@ impl Server {
                 ..open
             }),
             (Ok(None), Some(e)) => Err(e.context(format!(
-                "the answer was lost and no open pull request of {branch} is there: run it again"
+                "the answer was lost and no open pull request of {branch} is there yet, though the server may still be making it: `pr open` again in a few minutes gives that one back, or makes it"
             ))),
             (Ok(None), None) => bail!(
                 "{} took the pull request of {branch} and lists none open: look there before running it again",
@@ -212,7 +228,7 @@ impl Server {
             Err(Failed::Lost(e)) => match self.said(id, user, text).await {
                 Ok(now) if now > before => Ok(url),
                 Ok(_) => Err(e.context(format!(
-                    "the answer was lost and the comment is not on {url}: run it again"
+                    "the answer was lost and the comment is not on {url} yet, though it may still arrive: look there in a few minutes before running it again"
                 ))),
                 Err(_) => Err(e.context(format!(
                     "cannot tell whether the comment arrived: look at {url} before running it again"
