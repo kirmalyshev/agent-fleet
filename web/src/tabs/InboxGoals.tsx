@@ -26,7 +26,7 @@ function Why({wait, now}: {wait: InboxWait; now: number}) {
   return <Dim><Bold>{wait.pr ? `PR #${wait.pr.number} waits for you:` : 'Waits for you:'}</Bold>{` ${wait.what}, for ${brief(wait.since, now)}`}</Dim>;
 }
 
-const Title = ({children}: {children: string}) => <Heading level={4} accessibilityLevel={2} color="secondary">{children}</Heading>;
+const Title = ({children}: {children: string}) => <Heading level={5} accessibilityLevel={2} color="secondary">{children}</Heading>;
 
 function Fresh({goal, token, now}: {goal: GoalsBoard['fresh'][number]; token: string; now: number}) {
   const {isMobile} = useAppShellMobile();
@@ -98,7 +98,7 @@ export function GivenGoalLine({goal, token}: {goal: GivenGoal; token: string}) {
   const [isReword, setReword] = useState(false);
   const wording: Wording = {id: goal.id, phase: 'open', words: {version: goal.version, text: goal.text, known: goal.known}};
   return (
-    <HStack gap={2} vAlign="center" wrap="wrap">
+    <HStack gap={2} vAlign="center" wrap="wrap" style={{paddingInlineStart: 'var(--spacing-4)'}}>
       <Icon icon={Target} size="sm" color="secondary" />
       <StackItem size="fill" style={{minWidth: 0, flexBasis: isMobile ? '80%' : 0}}>
         <Text display="block" wordBreak="break-word">
