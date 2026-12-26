@@ -7748,6 +7748,12 @@ profile = "p"
         let two = kept::keep(&f.wt, data, "agent:h/s/t-1").unwrap().unwrap();
         assert_ne!(one, two, "the first is never replaced");
         assert_eq!(repos_pushed(&f.wt, false), Ok(()));
+        // Cut short, its head still lists the commit: the noted size says it is not that file.
+        let bytes = std::fs::read(&one).unwrap();
+        std::fs::write(&one, &bytes[..bytes.len() - 30]).unwrap();
+        assert!(repos_pushed(&f.wt, false).is_err(), "cut");
+        std::fs::write(&one, &bytes).unwrap();
+        assert_eq!(repos_pushed(&f.wt, false), Ok(()));
         std::fs::remove_file(&one).unwrap();
         let why = repos_pushed(&f.wt, false).unwrap_err().to_string();
         assert!(why.contains(&first[..7]), "{why}");

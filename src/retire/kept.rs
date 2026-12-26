@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 /// The bundles' folder in the host's data dir.
 pub(crate) const DIR: &str = "bundles";
-/// In the tree's own gitdir, which goes with it: the bundles written for it, one path a line.
+/// In the tree's own gitdir, which goes with it: the bundles written for it, one a line, the
+/// file's size and its path.
 const NOTE: &str = "agent-fleet-kept";
 
 fn note(tree: &Path) -> Option<PathBuf> {
@@ -25,13 +26,25 @@ fn listed(tree: &Path, bundle: &Path) -> Vec<String> {
     shas.map(str::to_string).collect()
 }
 
-/// The commits the bundles written for `tree` list, as far as those files are still there.
+/// Reads the whole pack of `file` into `repo`: `bundle verify` and `list-heads` read its head
+/// alone, and pass a file cut short.
+fn whole(repo: &Path, file: &Path) -> Result<(), String> {
+    let path = file.to_string_lossy();
+    git(repo, &["bundle", "unbundle", &path])
+        .map(drop)
+        .ok_or_else(|| format!("{path} cannot be unpacked whole"))
+}
+
+/// The commits the bundles written for `tree` list, as far as each file is still there, of the
+/// size it was written with.
 pub(super) fn held(tree: &Path) -> Vec<String> {
     let text = note(tree).and_then(|n| std::fs::read_to_string(n).ok());
     let bundles = text.unwrap_or_default();
     bundles
         .lines()
-        .flat_map(|b| listed(tree, Path::new(b)))
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(size, b)| std::fs::metadata(b).is_ok_and(|m| m.len().to_string() == *size))
+        .flat_map(|(_, b)| listed(tree, Path::new(b)))
         .collect()
 }
 
@@ -126,19 +139,26 @@ pub(super) fn keep(tree: &Path, data_dir: &Path, agent: &str) -> Result<Option<P
     }
     in_hold(&create)?;
     in_hold(&["bundle", "verify", "-q", &path])?;
+    whole(&hold, &file)?;
     let in_it = listed(tree, &file);
     if let Some(sha) = tips.iter().find(|t| !in_it.contains(t)) {
         return Err(format!("the bundle does not list {sha}"));
     }
     std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600))
         .map_err(io)?;
+    // On disk, the file and its name, before the tree may go.
+    let sync = |p: &Path| std::fs::File::open(p).and_then(|f| f.sync_all());
+    sync(&file).map_err(io)?;
+    let size = std::fs::metadata(&file).map_err(io)?.len();
     let kept = place(&file, &dir, agent).map_err(io)?;
+    sync(&dir).map_err(io)?;
+    sync(data_dir).map_err(io)?;
     let note = note(tree).ok_or("git could not name its gitdir")?;
     std::fs::File::options()
         .create(true)
         .append(true)
         .open(&note)
-        .and_then(|mut f| writeln!(f, "{}", kept.display()))
+        .and_then(|mut f| writeln!(f, "{size} {}", kept.display()))
         .map_err(|e| format!("{}: {e}", note.display()))?;
     Ok(Some(kept))
 }
@@ -168,5 +188,33 @@ fn place(file: &Path, dir: &Path, agent: &str) -> std::io::Result<PathBuf> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `bundle verify` passes a cut file: only unpacking it whole says so.
+    #[test]
+    fn a_cut_bundle_is_not_whole() {
+        let d = tempfile::tempdir().unwrap();
+        let (from, to) = (d.path().join("from"), d.path().join("to"));
+        for repo in [&from, &to] {
+            std::fs::create_dir(repo).unwrap();
+            git(repo, &["init", "-q", "-b", "main"]).unwrap();
+        }
+        std::fs::write(from.join("a"), "a\n".repeat(500)).unwrap();
+        git(&from, &["add", "a"]).unwrap();
+        let who = ["-c", "user.name=t", "-c", "user.email=t@t"];
+        git(&from, &[&who[..], &["commit", "-qm", "a"]].concat()).unwrap();
+        let file = d.path().join("f.bundle");
+        let path = file.to_str().unwrap();
+        git(&from, &["bundle", "create", "-q", path, "main"]).unwrap();
+        assert_eq!(whole(&to, &file), Ok(()));
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &bytes[..bytes.len() - 30]).unwrap();
+        assert!(git(&to, &["bundle", "verify", "-q", path]).is_some());
+        assert!(whole(&to, &file).is_err());
     }
 }
