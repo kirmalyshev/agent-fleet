@@ -720,9 +720,9 @@ pub struct HeavyConfig {
     /// machine that wants jobs to overlap names a positive ceiling.
     #[serde(default = "default_heavy_load_per_core")]
     pub max_load_per_core: f64,
-    /// Commands a repository counts as heavy, which `hook bash` refuses outside the queue
-    /// (`kill::queue` holds the pattern syntax; read by `repo_heavy_commands`). A binary from
-    /// before this key refuses the whole file.
+    /// Commands counted as heavy, which `hook bash` refuses outside the queue: the machine's
+    /// (`heavy_commands`) and the repository's (`repo_heavy_commands`), both (`kill::queue` holds
+    /// the pattern syntax). A binary from before this key refuses the whole file.
     #[serde(default)]
     pub commands: Vec<String>,
 }
@@ -759,6 +759,12 @@ pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
             })
         })
         .transpose()
+}
+
+/// The machine's `[heavy] commands`: none without the section or with a file that does not load.
+pub fn heavy_commands(dir: &Path) -> Vec<String> {
+    let heavy = machine(dir).ok().flatten().and_then(|m| m.heavy);
+    heavy.map(|h| h.commands).unwrap_or_default()
 }
 
 /// `[heavy] commands` of the repository `cwd` is in: the nearest `.agent-fleet/fleet.toml` at or

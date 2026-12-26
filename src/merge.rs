@@ -1502,7 +1502,10 @@ pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync
         tick: Duration::from_secs(1),
         gh_limit: crate::forge::github::LIMIT,
     };
-    let say = |l| println!("{l}");
+    // Not `println!`: a job goes on when its log cannot be written (#2272).
+    let say = |l| {
+        let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{l}\n"));
+    };
     run_gate(&ask, &s.gate, &s.base, &s.head, None, &say, on)
         .await
         .map(drop)

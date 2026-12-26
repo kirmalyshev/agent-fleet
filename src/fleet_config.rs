@@ -122,7 +122,7 @@ pub struct FleetConfig {
     #[allow(dead_code)]
     pub doctor: DoctorConfig,
     /// `[heavy]`: in the machine's fleet.toml, the heavy-job queue (`fleet_config::heavy_config`);
-    /// in a checkout's, the repository's heavy `commands` (`fleet_config::repo_heavy_commands`).
+    /// in either file, heavy `commands` (`fleet_config::heavy_commands`, `repo_heavy_commands`).
     /// Both read the file themselves, so nothing reads this field.
     #[serde(default)]
     #[allow(dead_code)]
