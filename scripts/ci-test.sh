@@ -1,16 +1,29 @@
 #!/bin/sh
 # The whole `cargo test`, for CI's Linux job (#1563): every binary is built once, then the tests of
 # tests/ run beside those of the crate's binary, whose tests mostly wait. Every test binary runs,
-# and any failure fails the script.
+# and any failure fails the script, as does a test that runs for over 60 s.
 set -eu
 cargo test --no-run
 log=$(mktemp)
-trap 'rm -f "$log"' EXIT
+binlog=$(mktemp)
+trap 'rm -f "$log" "$binlog"' EXIT
 cargo test --no-fail-fast --test '*' >"$log" 2>&1 &
 others=$!
 failed=0
-cargo test --no-fail-fast --bins || failed=1
+# Through `tee`, so that a run cut by its time limit has shown what it ran. A pipe hides the
+# status: the word in the log says it.
+{ cargo test --no-fail-fast --bins 2>&1 || echo "ci-test: the crate's tests failed"; } | tee "$binlog"
+! grep -qx "ci-test: the crate's tests failed" "$binlog" || failed=1
 wait "$others" || failed=1
 echo "--- the tests of tests/ ---"
 cat "$log"
+# The job ends with its slowest test, on every pull request: one that waits out a limit goes in
+# green and costs each of them a minute (#1563).
+slow=$(sed -n 's/^test \(.*\) has been running for over 60 seconds$/\1/p' "$binlog" "$log")
+if [ -n "$slow" ]; then
+    for t in $slow; do
+        echo "::error::$t ran for over 60 s. Find what it waits for: the test job of every PR ends with its slowest test."
+    done
+    failed=1
+fi
 exit "$failed"
