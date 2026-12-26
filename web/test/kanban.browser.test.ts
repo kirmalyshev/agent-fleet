@@ -23,6 +23,8 @@ async function open(run: (page: Page, hub: Awaited<ReturnType<typeof fakeHub>>) 
     await page.clock.install();
     await page.goto(`${hub.url}#tab=kanban&token=good`);
     await page.getByRole('heading', {level: 1, name: 'Kanban'}).waitFor();
+    // The heading is there while the tab's file still comes (#2090): a column's title is not.
+    await page.getByRole('button', {name: /^Working/}).first().waitFor();
     await run(page, hub);
     assert.deepEqual(problems, []);
   } finally {

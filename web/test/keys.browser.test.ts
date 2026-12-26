@@ -33,7 +33,11 @@ async function open(run: (page: Page, hub: Awaited<ReturnType<typeof fakeHub>>) 
   }
 }
 
-const heading = (page: Page, name: string) => page.getByRole('heading', {level: 1, name}).waitFor();
+/** The tab, not only its heading: that is there while the tab's file still comes (#2090). */
+const heading = async (page: Page, name: string) => {
+  await page.getByRole('heading', {level: 1, name}).waitFor();
+  await page.getByText(`Loading ${name}…`).waitFor({state: 'detached'});
+};
 const menu = (page: Page) => page.getByRole('combobox', {name: 'Search the board'});
 const list = (page: Page) => page.getByRole('dialog', {name: /Keyboard shortcuts/});
 const filter = (page: Page) => page.getByRole('textbox', {name: 'Filter'});

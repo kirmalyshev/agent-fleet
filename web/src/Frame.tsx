@@ -36,7 +36,7 @@ import {
 } from 'lucide-react';
 import {TABS, type Address, type Tab} from './address.ts';
 import {Loading} from './Late.tsx';
-import {useLate, type State as LateState} from './loadLate.ts';
+import {useLate, type Late, type State as LateState} from './loadLate.ts';
 import {Alerts} from './Alerts.tsx';
 import {BoardKeys} from './BoardKeys.tsx';
 import {Hinted} from './KeyHint.tsx';
@@ -44,27 +44,15 @@ import {keyFor} from './keys.ts';
 import {age, tabCounts} from './board.ts';
 import {useTaskTruth} from './GiveTask.tsx';
 import {HasStart, StartButton, StartNew} from './StartNew.tsx';
-import {DoorbellsTab} from './tabs/Doorbells.tsx';
-import {FlowTab} from './tabs/Flow.tsx';
-import {HostsTab} from './tabs/Hosts.tsx';
-import {ResourcesTab} from './tabs/Resources.tsx';
-import {StatsTab} from './tabs/Stats.tsx';
-import {TreeTab} from './tabs/Tree.tsx';
-import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
 import {isEmptyInbox} from './inbox.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
 import {More, TabBar, useGoalsBar, type GoalsBar} from './Phone.tsx';
 import {QuestionScreen} from './PhoneInbox.tsx';
 import {useTabScroll} from './scroll.ts';
-import {Agents} from './tabs/Agents.tsx';
-import {Findings} from './tabs/Findings.tsx';
 import {InboxTab} from './tabs/Inbox.tsx';
-import {KanbanTab} from './tabs/Kanban.tsx';
-import {PanesTab} from './tabs/Panes.tsx';
 import type {TabProps} from './tabs/tab.ts';
 import {tabAddress} from './taskView.ts';
-import {Tasks} from './tabs/Tasks.tsx';
 import {useBoard, type Live} from './useBoard.ts';
 import {VersionInMenu, VersionLine, VersionSaid, useNewVersion, useOnceCalm, type NewVersion} from './newVersion.tsx';
 
@@ -88,17 +76,17 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
 };
 
 /** Each tab but Inbox, Goals, Panes, Kanban and More, which take other props, with the width of its column. */
-const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
-  tree: {View: TreeTab},
-  agents: {View: Agents},
-  worktrees: {View: WorktreesTab},
-  tasks: {View: Tasks},
-  findings: {View: Findings, width: 1000},
-  resources: {View: ResourcesTab},
-  stats: {View: StatsTab},
-  flow: {View: FlowTab},
-  doorbells: {View: DoorbellsTab},
-  hosts: {View: HostsTab},
+const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'more'>, {View: Exclude<keyof Late, 'PanesTab' | 'KanbanTab' | 'GoalsTab' | 'GoalsInbox' | 'GivenGoalLine'>; width?: number}> = {
+  tree: {View: 'TreeTab'},
+  agents: {View: 'Agents'},
+  worktrees: {View: 'WorktreesTab'},
+  tasks: {View: 'Tasks'},
+  findings: {View: 'Findings', width: 1000},
+  resources: {View: 'ResourcesTab'},
+  stats: {View: 'StatsTab'},
+  flow: {View: 'FlowTab'},
+  doorbells: {View: 'DoorbellsTab'},
+  hosts: {View: 'HostsTab'},
 };
 
 /** Puts an orange dot on the tab's icon, and gives back what takes it off. */
@@ -191,9 +179,10 @@ function View({
     if (!late) return <Loading what="Goals" error={lateError} />;
     return <late.GoalsTab title="Goals" token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} skew={skew} askedAt={askedAt} />;
   }
-  if (tab === 'panes') return <PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
-  if (tab === 'kanban') return <KanbanTab board={data} token={token} skew={skew} askedAt={askedAt} />;
-  const {View: TabView} = TAB_VIEWS[tab];
+  if (!late) return <Loading what={VIEWS[tab].label} error={lateError} />;
+  if (tab === 'panes') return <late.PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
+  if (tab === 'kanban') return <late.KanbanTab board={data} token={token} skew={skew} askedAt={askedAt} />;
+  const TabView: ComponentType<TabProps> = late[TAB_VIEWS[tab].View];
   return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} skew={skew} askedAt={askedAt} />;
 }
 
@@ -329,10 +318,11 @@ export function Frame({
   const [isAllAsked, setAllAsked] = useState(false);
   const path = isAllAsked ? '/board?all=1' : '/board';
   const live = useBoard(token, path, onRefused);
-  // The Goals tab's file: asked for once a hub that sends goals has drawn, so that the tab pressed
-  // later is there; at once on its own address.
-  const part = useLate(tab === 'goals' || !!live.data?.goals);
-  const isComing = tab === 'goals' && !part.late;
+  // The other tabs' file: asked for once the board is drawn, so that a tab pressed later is there;
+  // at once on such a tab's own address.
+  const isLateTab = tab !== 'inbox' && tab !== 'more';
+  const part = useLate(isLateTab || !!live.data);
+  const isComing = isLateTab && !part.late;
   const version = useNewVersion(live.page);
   const calm = useOnceCalm(version.state !== null) ? version : null;
   const all = {isAsked: isAllAsked, isShown: live.path === '/board?all=1', toggle: () => setAllAsked(was => !was)};
