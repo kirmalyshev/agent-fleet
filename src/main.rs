@@ -1271,6 +1271,28 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         ),
                     }),
             );
+            // Only a program that runs the fleet's line before its commands is moved by it.
+            let moved: Vec<&str> = state
+                .agents
+                .iter()
+                .filter(|(_, a)| {
+                    let program = a.kind.as_deref().and_then(program::Program::of);
+                    program.is_some_and(|p| p.start.command_env.is_some())
+                })
+                .map(|(id, _)| id.as_str())
+                .collect();
+            f.extend(
+                limits::never_held(&ctx.paths.dir, &moved)
+                    .into_iter()
+                    .map(|agent| doctor::Finding {
+                        kind: "limit",
+                        subject: agent.to_string(),
+                        detail: format!(
+                            "no command of {agent} has been in its group yet; if it has run \
+                             commands since the limits went on, start it again or /clear"
+                        ),
+                    }),
+            );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
             let kept = ctx.paths.dir.join(retire::KEPT_DIR);
             f.extend(doctor::bundle_findings(&ctx.host_name(), &kept));
