@@ -756,6 +756,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                         eprintln!("agent-fleet: tick: CI of {slug} {branch}: {note}");
                     }
                     rings.extend(red_main::rings(&state, slug, &branch, &ci.red, &spooled));
+                    let night = red_main::night::rings;
+                    rings.extend(night(&state, slug, &branch, &ci.nights, &spooled));
                     let dropped = &ci.dropped;
                     rings.extend(red_main::dropped_rings(
                         &state, slug, &branch, dropped, &spooled,
