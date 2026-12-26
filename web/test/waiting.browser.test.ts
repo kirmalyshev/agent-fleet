@@ -21,9 +21,11 @@ const flowNow = (): Flow => ({
 });
 let flow = flowNow();
 const data = rest();
-const {open} = fakeHub(path => ({'/board': data, '/flow': flow, '/did': didOfDays()})[path]);
+let board: object = data;
+const {open} = fakeHub(path => ({'/board': board, '/flow': flow, '/did': didOfDays()})[path]);
 beforeEach(() => {
   flow = flowNow();
+  board = data;
 });
 
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true};
@@ -178,6 +180,26 @@ for (const options of [PHONE, DESK]) {
       await tab.evaluate(project => (location.hash = `#flow/review/${project}`), SHOP);
       await tab.getByRole('heading', {level: 1, name: 'PRs waiting for review'}).waitFor();
       assert.equal(await scrolled(), 0);
+    });
+  });
+}
+
+for (const [what, given] of [['the light or dark button', undefined], ['the start button too', {coordinator: null, sent: []}]] as const) {
+  test(`at 390 px a long title wraps before the corner: ${what}`, () => {
+    board = {...data, given};
+    return open('#tab=flow&token=good', PHONE, async tab => {
+      await number(tab, 'review').click();
+      const title = tab.getByRole('heading', {level: 1, name: 'PRs waiting for review'});
+      await title.waitFor();
+      await tab.evaluate(() => document.fonts.ready);
+      const buttons = [tab.getByRole('button', {name: /^Switch to /}), ...(given ? [tab.getByRole('button', {name: 'Start new'})] : [])];
+      const mine = (await title.boundingBox())!;
+      for (const button of buttons) {
+        const box = (await button.boundingBox())!;
+        assert.ok(mine.x + mine.width <= box.x || mine.y >= box.y + box.height, `title ${JSON.stringify(mine)} meets ${JSON.stringify(box)}`);
+      }
+      // And no word of it sticks out of its own box.
+      assert.equal(await title.evaluate(h => h.scrollWidth <= h.clientWidth + 1), true);
     });
   });
 }
