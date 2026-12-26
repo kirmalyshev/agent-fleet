@@ -461,6 +461,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         reference,
         text,
         force,
+        goal,
     } = &ctx.cli.cmd
     else {
         unreachable!()
@@ -471,6 +472,9 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .to_string();
     if TellKind::parse(kind).is_report() {
         ack_shown(ctx, &ctx.me().await?).await?;
+    }
+    if goal.is_some() && TellKind::parse(kind) != TellKind::Go {
+        bail!("--goal goes with GO");
     }
     // `-`: from the standard input, for words that must not pass through a shell (#2192).
     let text = crate::cli::chat::words_or_stdin(text.join(" "))?;
@@ -547,12 +551,29 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .is_some_and(|a| a.state == AgentState::Working && state::queues_input(a.kind.as_deref()));
     let waiting = state.pending_for(&to).0 + 1;
     let me = ctx.me().await?;
+    // Before the tell: a GO whose goal is refused is not sent.
+    if let Some(g) = goal {
+        let named = ctx.task_id(reference);
+        let task = if state.tasks.contains_key(&named) {
+            named
+        } else {
+            let to = state.recipient(&to).unwrap_or(&to);
+            let mut own = (state.tasks.iter())
+                .filter(|(_, t)| t.owner() == Some(to) && !t.state().is_terminal());
+            match (own.next(), own.next()) {
+                (Some((id, _)), None) => id.clone(),
+                _ => bail!("--goal: {reference} names no task, and {to} has not exactly one"),
+            }
+        };
+        super::goals::hang(ctx, &me, &task, &super::goals::goal_id(g)).await?;
+    }
     // #1586: said once the tell is out. A replica may lag, so nothing is said from one.
     let mut note = None;
     // #1215: a READY opens a PR lifecycle, so it must name a PR (#1268), and not an issue.
     if TellKind::parse(&kind.trim().to_ascii_uppercase()) == TellKind::Ready {
         let repo = state::find_spawn(&state, &me.id).map(|sp| sp.request.repo.as_str());
-        let named = state::pr_of(reference, &said)
+        let named = state
+            .pr_in(reference, &said)
             .filter(|(slug, _)| !repo.is_some_and(|own| state::names_a_task(slug, own)));
         // With no forge there is no pull request to name: say what to tell instead.
         if let Some(of) = named.as_ref().map(|(slug, _)| slug.as_str()).or(repo) {
@@ -721,9 +742,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_ready_of_the_pr_form_is_refused_as_naming_no_pull_request() {
-        let why = ready_unmatched("team/app#pr2", Some("team/app"));
-        assert!(why.contains("<owner/repo>#<pr>"), "{why}");
+    fn a_ready_of_the_pr_form_names_its_pull_request() {
+        let mut s = State::default();
+        let named = Some(("team/app".to_string(), 2));
+        assert_eq!(s.pr_in("team/app#pr2", ""), named);
+        assert_eq!(s.pr_in("team/app#2", ""), named);
+        s.numbers_apart.insert("team/app".into());
+        assert_eq!(s.pr_in("Team/App#pr2", ""), Some(("Team/App".into(), 2)));
+        // There `#2` is the issue: a READY that names it starts no review.
+        assert_eq!(s.pr_in("team/app#2", "READY team/app#2"), None);
     }
 
     /// #1268: a READY whose reference lacks the owner started no review and nobody was told. Its

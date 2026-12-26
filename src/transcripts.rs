@@ -325,7 +325,7 @@ pub fn for_agent(
 
 /// The operator's home dir and the real scratch root in a live run; the per-test scratch in
 /// tests so nothing real is touched.
-fn live_dirs() -> (Option<PathBuf>, PathBuf) {
+pub(crate) fn live_dirs() -> (Option<PathBuf>, PathBuf) {
     if cfg!(test) {
         let t = crate::tmpdir::base();
         return (t.clone(), t.unwrap_or_else(|| PathBuf::from("/tmp")));

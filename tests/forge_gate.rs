@@ -101,3 +101,23 @@ fn no_module_asks_github_itself_more_often() {
          new, and it gets its answer in src/forge/github.rs. Now:\n{want}"
     );
 }
+
+/// A command dispatched before the forge sources are set would ask `gh` as if fleet.toml had no
+/// `[forge]`: `setup`, `repo add` and `coordinator` did (#2141). So `main` sets them first, for
+/// every command there is and every one still to come.
+#[test]
+fn no_command_is_dispatched_before_the_forge_entries_can_be_read() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+    let main = &src[src.find("fn main()").expect("main")..];
+    let before = &main[..main
+        .find("forge::read_from(")
+        .expect("main sets the sources")];
+    // `hand-in` picks which fleet's sources those are: it dispatches nothing and asks no forge.
+    let before = before.replacen("if let Cmd::HandIn { repo, .. } = &cli.cmd", "", 1);
+    for dispatch in ["Cmd::", "return", ".await"] {
+        assert!(
+            !before.contains(dispatch),
+            "`{dispatch}` before forge::read_from: a command would not read [forge]"
+        );
+    }
+}
