@@ -68,7 +68,7 @@ export function Failed({press, again = true}: {press: Press; again?: boolean}) {
 
 /** A window over the page, closed by itself once the hub took the press. Its middle scrolls on a
  *  short screen; the title and `foot` stay. */
-function Window({title, onClose, children, foot}: {title: string; onClose: () => void; children: ReactNode; foot: ReactNode}) {
+export function Window({title, onClose, children, foot}: {title: string; onClose: () => void; children: ReactNode; foot: ReactNode}) {
   const {isMobile} = useAppShellMobile();
   return (
     <Dialog isOpen purpose="form" onOpenChange={open => !open && onClose()} aria-label={title} width={isMobile ? 'calc(100vw - var(--spacing-8))' : 560} maxHeight="85dvh" padding={0}>
@@ -81,17 +81,17 @@ function Window({title, onClose, children, foot}: {title: string; onClose: () =>
   );
 }
 
-const Foot = ({onClose, label, press, isOff, onPress}: {onClose: () => void; label: string; press: Press; isOff?: boolean; onPress: () => void}) => (
+export const Foot = ({onClose, label, press, isOff, onPress}: {onClose: () => void; label: string; press: Press; isOff?: boolean; onPress: () => void}) => (
   <HStack gap={2} hAlign="end" wrap="wrap">
     <Button label="Cancel" variant="ghost" onClick={onClose} />
     <Button label={label} variant="primary" isDisabled={isOff || press.isOff} isLoading={press.isSending} onClick={onPress} />
   </HStack>
 );
 
-const Note = ({children}: {children: string}) => <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{children}</Text>;
+export const Note = ({children}: {children: string}) => <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{children}</Text>;
 
 /** Whether a lead is there to be told: not on a goal with none, or with one that is gone. */
-const hasLead = (goal: GoalPage) => !!goal.lead && !goal.lead.gone;
+export const hasLead = (goal: GoalPage) => !!goal.lead && !goal.lead.gone;
 
 type WindowProps = {goal: GoalPage; token: string; onClose: () => void};
 

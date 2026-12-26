@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Page, Route} from 'playwright';
 import type {Board} from '../src/board.ts';
-import {change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, proposedPage, WORDS, withGoals} from './goalsFixture.ts';
+import {change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, history, proposedPage, WORDS, withGoals} from './goalsFixture.ts';
 import {fakeHub, overflow} from './harness.ts';
 
 let board: Board = withGoals();
@@ -12,6 +12,7 @@ let page = goalPage();
 let gift = proposedPage();
 const {open} = fakeHub((path, query) => {
   if (path === '/board') return board;
+  if (path === '/board/goals/history') return history();
   if (path === '/board/goals/goal') return query?.get('id') === GIFT_ID ? gift : page;
 });
 beforeEach(() => {
@@ -275,3 +276,21 @@ test('a goal whose lead is gone promises the lead nothing, and says the coordina
     await tab.getByText('The coordinator was told').first().waitFor();
   });
 });
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`the history of a goal, and an older version taken again, on ${name}`, () =>
+    at(goal, size, async (tab, sent) => {
+      await tab.getByRole('link', {name: 'History', exact: true}).click();
+      await tab.getByRole('heading', {name: 'History'}).waitFor();
+      await tab.getByText('Changed by checkout-lead, you said yes', {exact: false}).waitFor();
+      // Not on the current version, nor on one with the same words.
+      assert.equal(await tab.getByRole('button', {name: 'Take this one again'}).count(), 1);
+      await fits(tab);
+      await tab.getByRole('button', {name: 'Take this one again'}).click();
+      await tab.getByText('It becomes version 4. Versions 1 to 3 stay in the history. The lead is told.').waitFor();
+      await tab.getByRole('button', {name: 'Make it version 4'}).click();
+      await until(tab, () => sent.length === 1);
+      assert.deepEqual(without(sent[0]), {do: 'again', goal: CHECKOUT, on: 3, version: 2});
+      await tab.getByRole('dialog').waitFor({state: 'hidden'});
+    }));
+}

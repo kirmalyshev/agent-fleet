@@ -27,6 +27,7 @@ import {markOf} from '../StateMark.tsx';
 import {isSettled, useAsked} from '../useAsked.ts';
 import {useGrowing} from '../useGrowing.ts';
 import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Reword} from './GoalActs.tsx';
+import {OneHistory} from './History.tsx';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
 import {notGoal, sayNotAGoal} from '../goalNo.ts';
 import type {Item} from '../inbox.ts';
@@ -603,6 +604,7 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
                 {`, ${words.version > 1 ? 'changed' : 'written'} by ${short(words.by)} ${ago(words.at, now)}${words.accepted ? ', you said yes' : words.canAccept ? ', not accepted by you yet' : ''}`}
               </Text>
               {words.canAccept && <Accept key={words.version} goal={goal} token={token} />}
+              {goal.versions > 1 && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="History" href={`${goalAddress(id)}/history`} />}
             </HStack>
           )}
         </VStack>
@@ -637,6 +639,7 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
       </VStack>
     );
   }
+  if (to.page === 'history') return <OneHistory key={to.id} id={to.id} token={token} />;
   if (to.page === 'goal') return <OneGoal key={to.id} id={to.id} board={board} token={token} now={now} skew={skew} />;
   return <Lists board={board} goals={goals} token={token} filter={filter} onFilter={onFilter} isByLead={to.page === 'leads'} now={now} skew={skew} />;
 }

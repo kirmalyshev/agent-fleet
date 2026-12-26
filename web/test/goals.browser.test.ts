@@ -71,7 +71,7 @@ for (const options of WIDTHS) {
         await tab.getByText(words).first().waitFor();
       }
       // Nothing that has no source yet: the hub sends both, and neither is drawn.
-      for (const later of ['History', 'Decisions', 'Waits for others', 'Give to another']) assert.equal(await tab.getByText(later, {exact: true}).count(), 0, later);
+      for (const later of ['Decisions', 'Waits for others', 'Give to another']) assert.equal(await tab.getByText(later, {exact: true}).count(), 0, later);
       // The numbers and the groups say the same; the done ones are folded.
       for (const group of ['Blocked 1', 'In work 3', 'Not started 1']) await tab.getByRole('heading', {name: group}).waitFor();
       await tab.getByText('Done 9').click();
