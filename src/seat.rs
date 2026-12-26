@@ -16,8 +16,7 @@
 //! | `seated` | yes | nothing |
 //! | `returning` | no | a coordinator in the multiplexer, then `home` |
 //!
-//! A host builds the port with the chat only when the file is there **at its start**, so the
-//! move must bring a running host to it (a restart, or a port that reads the file again).
+//! The port reads the file at each listing, so a running host follows the move with no restart.
 
 use std::path::{Path, PathBuf};
 
