@@ -324,11 +324,30 @@ pub(crate) mod groups {
         systemctl(&args).map(|_| ())
     }
 
+    /// Whether `group` has a limit on memory now.
+    pub(crate) fn limited(group: &str) -> bool {
+        systemctl(&["show", group, "-p", "MemoryMax", "--value"])
+            .is_ok_and(|v| v.trim().parse::<u64>().is_ok())
+    }
+
     /// Where the kernel keeps `group`; `None`: it holds no group of this name.
     fn folder(group: &str) -> Result<Option<String>> {
         let path = systemctl(&["show", group, "-p", "ControlGroup", "--value"])?;
         let path = path.trim();
         Ok((!path.is_empty()).then(|| format!("/sys/fs/cgroup{path}")))
+    }
+
+    /// How many processes of `group` the kernel has ended for memory since it was made.
+    pub(crate) fn ended_for_memory(group: &str) -> u64 {
+        let Ok(Some(dir)) = folder(group) else {
+            return 0;
+        };
+        std::fs::read_to_string(format!("{dir}/memory.events")).map_or(0, |t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("oom_kill "))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        })
     }
 
     /// The slices whose name starts with `prefix`.

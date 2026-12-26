@@ -27,6 +27,7 @@ fn the_switch_turns_on_one_agent_by_name_or_profile() {
     let text = script(&l, false, Path::new("/d"), &agents).unwrap();
     assert!(!text.contains("s_s_1"), "{text}");
     assert!(text.contains("s_s_2") && text.contains("s_s_3"), "{text}");
+    assert!(!l.covers(&[GATE_NAME]));
 }
 
 #[test]

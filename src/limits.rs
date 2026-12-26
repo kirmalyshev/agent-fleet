@@ -1,5 +1,5 @@
-//! A limit on memory and tasks for each command of an agent, for each agent's commands together
-//! and for all of them (#2216), so that one runaway cannot take the fleet
+//! A limit on memory and tasks for each command of an agent, for each agent's commands together,
+//! for all of them and for the merge gate (#2216), so that one runaway cannot take the fleet
 //! down. Switched off unless the machine's fleet.toml says `[limits] on`.
 //!
 //! The command moves itself: the file a program's shell sources before each command
@@ -38,11 +38,18 @@ const COMMAND_LIMITS: &str = "command-limits.sh";
 const IN_USE: &str = "limits-in-use";
 /// Before the name of a slice: how many moves into it failed in a row, when, and why.
 const FAILED: &str = "nolimit-";
+/// What a gate the kernel ended for memory says: not a red one, and it may run again.
+pub(crate) const UNFINISHED: &str = "did not finish: memory limit";
+/// The slice of the merge gate, set by the host and read by whoever runs a gate.
+const GATE_SLICE: &str = "af-gate.slice";
+/// In `[limits] on`, the merge gate.
+const GATE_NAME: &str = "gate";
+
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum On {
     All(bool),
-    /// Agents' names or profiles.
+    /// Agents' names or profiles, and `gate`.
     Only(Vec<String>),
 }
 
@@ -329,7 +336,9 @@ fn pass(
                 .is_some_and(|text| text.contains(&format!("af_a={}", crate::cmdline::sh_quote(s))))
         })
         .collect();
-    if !limited.is_empty() {
+    // A scratch host leaves the gate alone: whoever runs a gate reads the live fleet's slice.
+    let gate = why.is_none() && l.covers(&[GATE_NAME]) && !host.scratch;
+    if !limited.is_empty() || gate {
         replace(&in_use, "")?;
         groups::limit(&format!("{}.slice", top(host.scratch)), &l.all)?;
         for slice in &limited {
@@ -337,6 +346,9 @@ fn pass(
         }
     }
     write_line(host.data_dir, score, script)?;
+    if gate {
+        groups::limit(GATE_SLICE, &l.agent)?;
+    }
     if !in_use.exists() {
         return Ok(());
     }
@@ -344,7 +356,11 @@ fn pass(
     // Slices of this host's session alone: another host of this machine has its own.
     let own = format!("{}-{}_", top(host.scratch), part(host.session));
     let kept: BTreeSet<String> = kept.iter().map(|a| agent_slice(host.scratch, a)).collect();
-    let mut left = !limited.is_empty();
+    let mut left = !limited.is_empty() || gate;
+    // Switched off since: the gate's slice goes, unless a gate runs in it.
+    if !gate && !host.scratch && groups::limited(GATE_SLICE) {
+        left |= groups::drop_if_empty(GATE_SLICE)?.is_none();
+    }
     for slice in groups::list(&own)? {
         match (!kept.contains(&slice)).then(|| groups::drop_if_empty(&slice)) {
             Some(Ok(Some(peak))) => say.push((
@@ -416,6 +432,35 @@ pub(crate) fn off_line(config_dir: Option<&Path>) -> Option<String> {
     Some(format!(
         "agents here have no memory or process limit: {why}"
     ))
+}
+
+/// The slice a merge gate runs in, and how the kernel says it ended something there.
+pub(crate) struct Gate {
+    /// The command that puts what follows it in the slice.
+    pub wrap: Vec<String>,
+    /// How many processes of the slice the kernel has ended for memory.
+    pub ended: Box<dyn Fn() -> u64 + Send + Sync>,
+}
+
+/// The limit a merge gate runs under; `None`: the host set none.
+pub(crate) fn gate() -> Option<Gate> {
+    if cfg!(test) || !groups::limited(GATE_SLICE) {
+        return None;
+    }
+    let slice = format!("--slice={GATE_SLICE}");
+    let wrap = [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        &slice,
+        "--",
+    ];
+    Some(Gate {
+        wrap: wrap.map(String::from).to_vec(),
+        ended: Box::new(|| groups::ended_for_memory(GATE_SLICE)),
+    })
 }
 
 #[cfg(test)]

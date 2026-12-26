@@ -1258,8 +1258,16 @@ async fn gate_output(
     pr: u64,
     say: &(dyn Fn(String) + Sync),
     note: &Path,
+    limit: Option<&crate::limits::Gate>,
 ) -> Result<std::process::Output> {
-    let mut cmd = tokio::process::Command::new(script);
+    let mut cmd = match limit.and_then(|l| l.wrap.split_first()) {
+        Some((first, rest)) => {
+            let mut c = tokio::process::Command::new(first);
+            c.args(rest).arg(script);
+            c
+        }
+        None => tokio::process::Command::new(script),
+    };
     cmd.arg(head)
         .current_dir(cwd)
         .env("AGENT_FLEET_MERGE_PR", merge_pr)
@@ -1272,7 +1280,16 @@ async fn gate_output(
         None => cmd.env_remove("AGENT_FLEET_MERGE_STACK"),
     };
     scrub_git_env(&mut cmd);
-    grouped(cmd, &format!("the merge gate {gate}"), pr, say, Some(note)).await
+    let before = limit.map(|l| (l.ended)());
+    let out = grouped(cmd, &format!("the merge gate {gate}"), pr, say, Some(note)).await?;
+    // A gate the kernel ended part of for memory has said nothing about the PR.
+    if !out.status.success() && limit.map(|l| (l.ended)()) > before {
+        bail!(
+            "#{pr}: merge gate {gate} {}: the kernel ended a process of it; run the merge again",
+            crate::limits::UNFINISHED
+        );
+    }
+    Ok(out)
 }
 
 /// `cmd` in a process group of its own, which is killed after `GATE_MAX`. Its end is the answer:
@@ -1570,6 +1587,7 @@ async fn run_gate(
                 a.pr,
                 say,
                 &note,
+                crate::limits::gate().as_ref(),
             )
             .await
         }
@@ -2487,6 +2505,60 @@ pub fn checkout(repo: &str, machine: Option<&Path>, here: Option<PathBuf>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2216: a gate the kernel ended for memory is no red gate. Its refusal carries none of
+    /// the words that make one, so it rings nobody to change the PR and drops none from a batch.
+    #[tokio::test]
+    async fn a_gate_ended_for_memory_did_not_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = async |body: &str| {
+            let script = dir.path().join("gate.sh");
+            let _ = std::fs::remove_file(&script);
+            crate::write_script(&script, &format!("#!/bin/sh\n{body}\n"));
+            let count = dir.path().join("ended");
+            std::fs::write(&count, "0").unwrap();
+            let limit = crate::limits::Gate {
+                wrap: vec!["env".into()],
+                ended: Box::new(move || {
+                    std::fs::read_to_string(&count)
+                        .unwrap()
+                        .trim()
+                        .parse()
+                        .unwrap()
+                }),
+            };
+            let note = dir.path().join("note");
+            gate_output(
+                &script,
+                dir.path(),
+                "gate.sh",
+                "head",
+                "base",
+                "1",
+                None,
+                None,
+                1,
+                &|_| {},
+                &note,
+                Some(&limit),
+            )
+            .await
+        };
+        let red = ran("exit 1").await.unwrap();
+        assert!(!red.status.success());
+        let e = format!("{:#}", ran("echo 1 >ended; exit 1").await.unwrap_err());
+        assert!(e.contains(crate::limits::UNFINISHED), "{e}");
+        for word in [
+            "MERGE GATE FAILED",
+            "REQUIRED CHECK FAILED",
+            "CONFLICTS",
+            "on the merge result",
+        ] {
+            assert!(!e.contains(word), "{e}");
+        }
+        // A gate that passed although one process of it was ended has its own say.
+        assert!(ran("echo 1 >ended; exit 0").await.unwrap().status.success());
+    }
 
     /// #1607: a gate behind another names it, and only while the holder that noted it lives.
     #[tokio::test]

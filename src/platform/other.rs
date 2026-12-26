@@ -123,6 +123,14 @@ pub(crate) mod groups {
         bail!(NONE)
     }
 
+    pub(crate) fn limited(_group: &str) -> bool {
+        false
+    }
+
+    pub(crate) fn ended_for_memory(_group: &str) -> u64 {
+        0
+    }
+
     pub(crate) fn list(_prefix: &str) -> Result<Vec<String>> {
         Ok(Vec::new())
     }

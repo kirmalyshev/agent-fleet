@@ -869,7 +869,7 @@ Switched off by default. The machine's `fleet.toml` switches them on and sets th
 
 ```toml
 [limits]
-on = ["s-12"]                  # agents by name or profile; true: all
+on = ["s-12", "gate"]          # agents by name or profile, and the merge gate; true: all
 command_memory_gb = 16         # not set: 16, at most 60% of the machine's memory
 command_tasks = 6000           # processes and threads
 agent_memory_gb = 24           # not set: 24, at most 75%
@@ -883,7 +883,9 @@ command's shell into a scope of its own, inside a slice of that agent, inside on
 agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A
 command past its tasks starts no new ones. The agent's program is not moved: it lives on, and so
 does it when the service manager restarts, which ends the commands then running. A change takes
-effect within about two seconds, for agents that already run too; no agent is restarted.
+effect within about two seconds, for agents that already run too; no agent is restarted. The merge
+gate, named `gate`, gets the limits of one agent; a gate the kernel ended for memory answers
+`did not finish: memory limit`, which is not a failed gate, and the merge may be run again.
 
 Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
 the command runs, with no limit; after two failures in a row an agent's commands do not try for a
