@@ -106,6 +106,14 @@ impl Mux {
         }
     }
 
+    /// How long a seated chat's server is silent before `coordinator_away` says it.
+    #[cfg(test)]
+    pub(crate) fn set_away_after(&self, after: std::time::Duration) {
+        if let Mux::Joined(j) = self {
+            j.set_away_after(after);
+        }
+    }
+
     /// This port with the coordinator's seat beside it, for a host of `session` that finds a
     /// seat file in `data_dir`; with no file, this port itself.
     pub(crate) fn with_seat(self, data_dir: &Path, session: &str, instance: &str) -> Mux {

@@ -29,7 +29,7 @@ const COORDINATOR: &str = "coordinator";
 const LIMIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2_000 });
 /// How long the chat's server may give no answer before the host says T3 Code is not open: a
 /// restart or an update of the app is over well inside it.
-const AWAY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 600_000 });
+const AWAY_AFTER: Duration = Duration::from_secs(600);
 
 /// Why the coordinator's chat could not be read: a person helps each in another way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +69,8 @@ struct SeatSide {
     last: Mutex<Option<(Place, String)>>,
     /// Since when the chat could not be read, and why at the last try.
     unread: Mutex<Option<(Instant, Away)>>,
+    /// `AWAY_AFTER`; a test sets its own, so that no load decides which side of it a report falls.
+    away_after: Mutex<Duration>,
     feed: OnceLock<watch::Sender<Shot>>,
     /// What is wrong now with the file, the server, or a second coordinator: each is read every
     /// two seconds and said when it begins or changes, not each time.
@@ -107,6 +109,7 @@ impl Joined {
                 server: Mutex::new(None),
                 last: Mutex::new(None),
                 unread: Mutex::new(None),
+                away_after: Mutex::new(AWAY_AFTER),
                 feed: OnceLock::new(),
                 file_wrong: Said::default(),
                 server_wrong: Said::default(),
@@ -152,8 +155,13 @@ impl Joined {
     pub(super) fn away(&self) -> Option<Away> {
         let unread = *self.seat.unread.lock().unwrap();
         unread
-            .filter(|(since, _)| since.elapsed() >= AWAY_AFTER)
+            .filter(|(since, _)| since.elapsed() >= *self.seat.away_after.lock().unwrap())
             .map(|(_, why)| why)
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_away_after(&self, after: Duration) {
+        *self.seat.away_after.lock().unwrap() = after;
     }
 
     pub(super) async fn subscribe(&self, subs: &Value) -> Result<super::herdr::Sub> {

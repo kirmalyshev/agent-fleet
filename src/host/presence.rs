@@ -1623,24 +1623,29 @@ mod tests {
             }
             said
         };
-        let long = || tokio::time::sleep(Duration::from_millis(600));
+        // The limit instead of a wait: silent for less than it, then for longer.
+        let not_long = || host.cfg.mux.set_away_after(Duration::MAX);
+        let long = || host.cfg.mux.set_away_after(Duration::ZERO);
+        not_long();
         assert_eq!(report().await, None, "a restart of the app is not said");
-        long().await;
+        long();
         assert_eq!(report().await.as_deref(), Some(crate::state::AWAY));
         seated_at(&url);
         assert_eq!(report().await, None);
 
         refuses.store(true, Ordering::Relaxed);
+        not_long();
         assert_eq!(report().await, None);
-        long().await;
+        long();
         assert_eq!(report().await.as_deref(), Some(crate::state::AWAY_REFUSED));
         refuses.store(false, Ordering::Relaxed);
         assert_eq!(report().await, None);
 
         // T3 Code is open, and the fleet has no token to ask it with.
         std::fs::remove_file(dir.path().join("tok")).unwrap();
+        not_long();
         assert_eq!(report().await, None);
-        long().await;
+        long();
         assert_eq!(report().await.as_deref(), Some(crate::state::AWAY_REFUSED));
     }
 
