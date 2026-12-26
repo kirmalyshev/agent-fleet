@@ -14,11 +14,12 @@ pub(super) struct Due {
     pub key: Key,
 }
 
-/// The line for `due`: a single tell's own doorbell; more are named, not shown.
-fn line(due: &[Due]) -> String {
+/// The line for `due`: a single tell's own doorbell; more are named, not shown. `program` is
+/// how the chat is to call the fleet.
+fn line(due: &[Due], program: &str) -> String {
     if let [one] = due {
         let m = &one.msg;
-        return doorbell(
+        let bell = doorbell(
             &m.from,
             &m.to,
             &m.kind,
@@ -27,10 +28,15 @@ fn line(due: &[Due]) -> String {
             &one.id,
             one.cycle.is_some(),
         );
+        // Only the fleet's own end of the line, not the tell's words.
+        return match bell.strip_suffix("; run agent-fleet read)") {
+            Some(start) => format!("{start}; run {program} read)"),
+            None => bell,
+        };
     }
     let ids: Vec<&str> = due.iter().map(|d| d.id.as_str()).collect();
     format!(
-        "[fleet host→{}] {} tells wait for you: run `agent-fleet read`, never cut its output (ack {})",
+        "[fleet host→{}] {} tells wait for you: run `{program} read`, never cut its output (ack {})",
         crate::host::short(&due[0].key.to),
         due.len(),
         ids.join(" ")
@@ -84,7 +90,7 @@ impl Host {
             return;
         };
         let to = first.key.to.clone();
-        let text = line(&left);
+        let text = line(&left, &self.cfg.mux.chat_command());
         // A restart would cut the send and its record apart.
         let Some(_busy) = self.ring_guard(format!("doorbell {}", first.id)) else {
             return;
@@ -241,6 +247,11 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].starts_with("[fleet "), "{lines:?}");
         assert!(lines[0].contains("2 tells wait"), "{lines:?}");
+        // The host's fleet has a name, and the line says it.
+        assert!(
+            lines[0].contains("`agent-fleet --instance i read`"),
+            "{lines:?}"
+        );
         looping.abort();
     }
 
@@ -319,7 +330,7 @@ mod tests {
         let (host, says) = seated(dir.path(), open, "").await;
         host.inventory().await.unwrap();
         assert_eq!(host.cfg.mux.coordinator_away(), None);
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        host.cfg.mux.set_away_after(Duration::ZERO);
         host.inventory().await.unwrap();
         assert_eq!(
             host.cfg.mux.coordinator_away(),

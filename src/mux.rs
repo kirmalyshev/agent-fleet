@@ -20,6 +20,7 @@ mod herdr;
 mod joined;
 mod orca;
 mod t3code;
+mod taken;
 mod tmux;
 pub(crate) mod view;
 
@@ -99,11 +100,20 @@ impl Mux {
     /// Whether `pane` is a terminal with processes to ask after; the coordinator's chat is
     /// none, and asking it would read as a listing that failed.
     pub(crate) fn has_processes(&self, pane: &str) -> bool {
-        !(matches!(self, Mux::Joined(_)) && pane == joined::SEAT_PANE)
+        let chat = pane == joined::SEAT_PANE || pane.starts_with(taken::PANE);
+        !(matches!(self, Mux::Joined(_)) && chat)
     }
 
     pub(crate) fn is_herdr(&self) -> bool {
         matches!(self.agents(), Mux::Herdr(_))
+    }
+
+    /// `agent-fleet` as a line into a chat names it.
+    pub(crate) fn chat_command(&self) -> String {
+        match self {
+            Mux::Joined(j) => j.command(),
+            _ => "agent-fleet".into(),
+        }
     }
 
     /// The `t3` program the coordinator's chat is written to with, by its full path.
@@ -123,12 +133,21 @@ impl Mux {
         }
     }
 
+    /// How long a seated chat's server is silent before `coordinator_away` says it.
+    #[cfg(test)]
+    pub(crate) fn set_away_after(&self, after: std::time::Duration) {
+        if let Mux::Joined(j) = self {
+            j.set_away_after(after);
+        }
+    }
+
     /// This port with the coordinator's seat beside it, for a host of `session` that finds a
-    /// seat file in `data_dir`; with no file, this port itself.
+    /// seat file or taken chats (`mux/taken.rs`) in `data_dir`; with neither, this port itself.
+    /// A T3 Code port holds its own coordinator, so only taken chats are joined to it.
     pub(crate) fn with_seat(self, data_dir: &Path, session: &str, instance: &str) -> Mux {
-        if crate::seat::read(data_dir) == crate::seat::Read::Missing
-            || matches!(self, Mux::T3Code(_))
-        {
+        let seated = crate::seat::read(data_dir) != crate::seat::Read::Missing
+            && !matches!(self, Mux::T3Code(_));
+        if !seated && taken::read(data_dir) == taken::Read::Missing {
             return self;
         }
         Mux::Joined(Arc::new(Joined::new(
@@ -200,7 +219,8 @@ impl Mux {
         match self {
             Mux::T3Code(t) => t.question(pane).await,
             Mux::Joined(j) if pane == joined::SEAT_PANE => j.question().await,
-            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::Joined(_) => Question::Clear,
+            Mux::Joined(j) => Box::pin(j.agents.question(pane)).await,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Question::Clear,
         }
     }
 
