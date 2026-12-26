@@ -800,7 +800,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/events/stream?after=<id>` | SSE: the backlog after the cursor, then live events; `410` for an unknown cursor |
 | `GET` | `/state` | the folded state; gzip-encoded when the client accepts it. The CLI and the host ask for that unless the hub runs on their machine: its URL is written as loopback (`localhost`, `127.*`, `::1`) and the instance's own `hub.db` or its write-ahead log was written in the last 10 minutes. The near end of a tunnel has the address but no such log |
 | `GET` | `/schema` | the same document as `agent-fleet api schema` |
-| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `given` (the up `coordinator` or null, and the newest three `TASK`s sent from the board, each `{id, press, text, since, state, outcome, agents}`; `state` is `sent`, `late` after 10 minutes unrung, `delivered`, `read` or `dead`; `agents` are those started for it, each `{id, by, host, state, tasks: [{id, title, state}]}` with `state` null for one that is not up; `outcome` is `unlinked` with none, `working`, `done` or `failed`, and null for a task the fold did not follow; `repos` in it is one `{repo, hosts, agent, waits}` for each repository a host serves: `agent` is the one on its scripts, from the function `repo sample` asks, or null; `waits` is the press of the newest `TASK` asking for them (`Set up cleanup for <owner/repo> on <host>…`), whose work has not ended and that no such agent was started since, or null), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag is of the body without its `now`, so an event that changes nothing on the board leaves it; time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it. `?wait=<seconds>` (at most 20) with the board's `ETag` is kept until the board is another one (`200`) or the time is over (`304`); a kept request builds the board at most once a second, for all of them together. An answer says `Board-Wait: 20` when the hub keeps requests; it says nothing on a `wait` refused at once: 32 are kept already, or the hub is about to replace itself. Every `200` and `304` has `Board-Page`, the name of the page `GET /` serves now (#1963): a hash of the built page, so only a changed page changes it |
+| `GET` | `/board` | the board projection of the state, `doctor`'s findings, the worktree each agent is in, `tokens` (absent while none are counted: `tasks`, the sums of each task sent, over the 90 days kept; `teams`, of each lead with its team over `team_days`; a sum is `output`, `input` (all three kinds), each `null` when unknown, and `partial`, why the true number is higher), the Inbox (each item's `pending`: `{answer, approve, held, until, by, at}` or null), `given` (the up `coordinator` or null, and the newest three `TASK`s sent from the board, each `{id, press, text, since, state, outcome, agents}`; `state` is `sent`, `late` after 10 minutes unrung, `delivered`, `read` or `dead`; `agents` are those started for it, each `{id, by, host, state, tasks: [{id, title, state}]}` with `state` null for one that is not up; `outcome` is `unlinked` with none, `working`, `done` or `failed`, and null for a task the fold did not follow; `repos` in it is one `{repo, hosts, agent, waits}` for each repository a host serves: `agent` is the one on its scripts, from the function `repo sample` asks, or null; `waits` is the press of the newest `TASK` asking for them (`Set up cleanup for <owner/repo> on <host>…`), whose work has not ended and that no such agent was started since, or null), `now` (the hub's clock at this answer, for the seconds left of a pending one), `task_window`, and `images` (an open Inbox ask's picture names, by ask id): what the board page reads. `?all=1` includes all tasks; an `ETag`/`If-None-Match` answer is `304` when nothing changed. The tag is of the body without its `now`, so an event that changes nothing on the board leaves it; time-only findings refresh at most a minute apart; the body is gzip-encoded when the client accepts it. `?wait=<seconds>` (at most 20) with the board's `ETag` is kept until the board is another one (`200`) or the time is over (`304`); a kept request builds the board at most once a second, for all of them together. An answer says `Board-Wait: 20` when the hub keeps requests; it says nothing on a `wait` refused at once: 32 are kept already, or the hub is about to replace itself. Every `200` and `304` has `Board-Page`, the name of the page `GET /` serves now (#1963): a hash of the built page, so only a changed page changes it |
 | `POST` | `/board/answer` | `{ask, answer, approve?, replaces?}`: the operator answers an Inbox ask; shared token only. Sent at once: `200 {id, duplicate, now}`. With `hold: true` and `press` (the page's own id of the press, 1 to 64 characters) it is saved and sent at `until`: `200 {held, until, duplicate, now}`; the same `press` again, also after the send, gets the same `held` and `until`. `held` and `until` are null when the answer in force already says the same. `409 {error, now, pending}` while another press is pending. Every refusal carries `now` |
 | `POST` | `/board/undo` | `{ask, held}`: takes back a pending answer; shared token only. `200 {undone: true, now}`, or `409 {error, now, answer, at}` with the answer that stands (null when there is none) once it was sent or when `held` is not the pending one |
 | `POST` | `/board/task` | `{text, press}`: the operator gives the fleet work (#1496); shared token only. The hub writes `msg.sent` from `human:board` to `coordinator`, kind `TASK`, `ref` `press:<press>` (1 to 64 characters), `project` the coordinator's session: `200 {id, duplicate, now}`. The same `press` again writes nothing (`duplicate: true`; `id` is empty once the fold has dropped the tell). `400` for an empty text or an event over 64 KiB, `409` when no coordinator is up, and for a "Set up cleanup" text whose repository is asked for already: a task not yet acted on, or an agent at the scripts (#1902) |
@@ -816,6 +816,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/files?host=<host>` | a host says it brings attached files; its own token or the shared one |
 | `GET` | `/files/<file>` | one attached file, for any fleet token, as a picture or `text/plain` with `nosniff`; `404` for a name the hub does not have |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given. Gzip-encoded when the client accepts it, with a strong `ETag` from its content (one per encoding) and `Cache-Control: no-cache`: a browser asks each time and gets `304` while the page is the same. The page sends its first `/board` request before its script has loaded. The hub writes the page's own name into it; when `Board-Page` names another, the open board says that a new version is ready and offers Refresh, which fetches `/` past the browser's copy before it reloads. It asks once: if the page it then gets is still the old one, it says so and offers no button |
+| `GET` | `/tokens?days=<n>` | the Stats card's token sums over the last `n` days (all 90 kept when absent): `from`, `to`, `total`, `models`, `days`, `leads`, `tasks`; `null` when nothing is counted |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
 | `POST` | `/ui/code` | `{code}`: a new one-time sign-in code (see The board); shared token only |
 | `POST` | `/ui/sign-in` | `{code}`: `200 {token}` with `Cache-Control: no-store`, the shared token for the code. No `Authorization` header. `403` without an `Origin` naming the request's own `Host` (the code stays good), `410` for a code used, ended or unknown |
@@ -1799,7 +1800,17 @@ was there to ask is asked about once somebody is. A tree in use goes on no card:
 running in it, or whose `worktree.state` changed in the last hour. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up`,
 on the tree's host: `ownerless.json` stands in for the proof that the fleet made the tree. It
 takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
-still have no owner, be clean and pushed, and run nothing but idle shells untouched for a day, or never typed into since they started. The answer on the card counts from the moment it is given. The caller is the agent of the pane the command runs in; `--as` is not read.
+still have no owner, have nothing to lose, and run nothing but idle shells untouched for a day, or never typed into since they started.
+Nothing to lose (#2348) is: every commit on a remote, no `keep`, rebase or bisect, and a status
+that is empty, or names only tracked files deleted from the work tree and untracked directories
+that the `.gitignore` files of `HEAD` ignore (the build output; a name such as `build` or
+`target` proves nothing). A tree that is not clean needs more: its last commit at least an hour old, no
+stash made on that commit, and no process in it besides the shells left running. Its deleted files
+are then put back from the index and those directories removed, by the retire itself, past its
+refusals and under its locks, unless the tree is locked or a repository inside holds unpushed
+work. Each write is logged before it is made and named in the answer, and the retire goes on as
+over a clean tree. The answer and the host's log
+name the tree and its last commit. The answer on the card counts from the moment it is given. The caller is the agent of the pane the command runs in; `--as` is not read.
 It closes the panes of those in panes. One outside every pane (a tab of another terminal app) is
 left running and named in the output; a repository's own `retire` script may still refuse for it.
 
@@ -2566,7 +2577,8 @@ none, outside herdr or on any error it prints nothing and exits 0.
 queued tell reaches a busy `claude` only at its turn boundary, and a turn can last minutes: at
 each tool call the hook reads the hub's `/state` once (1 s cap), and if the pane's agent (found as
 `hook signal` finds it) is a `claude` with unread tells, it prints them as
-`hookSpecificOutput.additionalContext` (`hookEventName: PostToolUse`), the oldest first and at
+`hookSpecificOutput.additionalContext` (`hookEventName`: the hook's own, `PostToolUse`, or
+`PostToolUseFailure` after a failed call, where it is wired too), the oldest first and at
 most 8000 bytes, since Claude Code keeps only a 2 KB preview of a hook's output over about 10 KB.
 Printed is not read (#1270): the harness also drops the text of a call it moved to the background.
 The hook keeps what it printed in `unread.handed.<agent>` in the data dir, with the length of the
@@ -2589,6 +2601,13 @@ busy `claude`, which reads it at the turn boundary: it points at tells mostly re
 indistinguishable from it and would take the tells. Codex and Antigravity (`agy`) expose no
 tool-call hook that adds context for the agent, so their tells keep arriving by the mailbox and
 `agent-fleet read`.
+
+On an agent with limits (#2216) the same hook reads the `memory.events` and `memory.events.local`
+of the agent's slice, with no call of the service manager: when `oom_group_kill` rose since the
+look before (kept as `ended-<slice>` in the data dir, removed with the agent), it adds that a
+command was ended for memory and which limit can hold it, with the numbers in force. It needs no hub, and marks the count
+as told only once the text is in its answer: two copies of the hook may both say it. In a tmux
+or Orca pane (`AGENT_FLEET_AGENT`) this is all the hook does.
 
 ```json
 { "hooks": { "PostToolUse": [ { "hooks": [ { "type": "command",
@@ -4227,7 +4246,13 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    commit on a freshly fetched `origin/<base>` with the script unmodified. On any other branch
    (or detached), the gate runs in a fresh detached worktree of `origin/<base>` instead, removed
    after the run; a `merge-gate.base.*` worktree still registered there once the lock is held is
-   a crashed gate's and is removed first. Either way a PR's own branch never judges itself. One
+   a crashed gate's and is removed first. So is a gate script's own temporary checkout (#2348):
+   a worktree of this repository beside the checkout named `merge-gate.` and six letters or
+   digits (`mktemp`'s `XXXXXX`; never `merge-gate.result` or `.replay`), with nothing to lose (as
+   for a give-up above), nothing written in it for an hour, its last commit at least an hour old
+   and no process in it. The host's log names it and its last commit; a kept one is logged with
+   the reason. `git worktree lock` keeps one, and `AGENT_FLEET_KEEP_GATE_TREES` set in the
+   merging host's environment keeps all. Either way a PR's own branch never judges itself. One
    gate runs at a time per repository on a machine (a lock in its git common dir, taken before the
    checkout is read); a
    gate must leave the checkout where it found it. `<base tree>/<gate> <head sha>` runs there with
@@ -4778,7 +4803,7 @@ included.
 `POST /board/answer`, `/board/undo`, `/board/task`, `/board/dismiss` and `/board/retake`, `POST /board/goals`, `GET /board/goals/goal`, `GET /board/panes`, the WebSocket
 `/board/pane`, `POST` and `GET` of `/asks/<ask>/images`, `POST /files` and `GET /files/<file>`,
 each as under HTTP API. Every other path is `404`: no events, state, numbers (`/stats`, `/flow`,
-`/disk`, `/kept`) or anything about pairing, so what the board draws from those is absent on a
+`/disk`, `/tokens`, `/kept`) or anything about pairing, so what the board draws from those is absent on a
 phone. The hub gives each request the operator's right itself: no token is asked, one sent is not
 read, and the shared token never leaves the machine. The board's page keeps a token and sends it,
 so an app opens it with any placeholder (`/#token=phone`). The `Origin` checks of `/board/pane`

@@ -269,7 +269,7 @@ pub(crate) mod groups {
 
     use anyhow::{Context, Result, bail};
 
-    use crate::platform::GroupLimits;
+    use crate::platform::{GroupLimits, SliceMemory};
 
     /// The most one call of `systemctl` may take.
     const CALL: Duration = Duration::from_secs(10);
@@ -410,6 +410,24 @@ pub(crate) mod groups {
     /// For a shell's own lines: where the groups are, and the file that names its group.
     pub(crate) fn shell_view() -> (&'static str, &'static str) {
         ("/sys/fs/cgroup", "/proc/$$/cgroup")
+    }
+
+    /// The memory files of a slice of this user's manager, read where the manager keeps it
+    /// (`a-b.slice` is in `a.slice`): no call of the manager.
+    pub(crate) fn slice_memory(slice: &str) -> Option<SliceMemory> {
+        // SAFETY: getuid has no precondition and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let top = format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{}.slice",
+            slice.split_once('-')?.0
+        );
+        let text = |file: String| std::fs::read_to_string(file).ok();
+        Some(SliceMemory {
+            events: text(format!("{top}/{slice}/memory.events"))?,
+            local: text(format!("{top}/{slice}/memory.events.local"))?,
+            max: text(format!("{top}/{slice}/memory.max"))?,
+            all_max: text(format!("{top}/memory.max"))?,
+        })
     }
 
     /// Why no group can be limited here.
