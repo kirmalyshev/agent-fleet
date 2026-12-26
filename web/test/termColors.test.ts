@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {LIGHT_BG, LIGHT_FG, LightColours, contrast, type Rgb} from '../src/termColors.ts';
+import {DARK_ANSI, DARK_BG} from '../src/theme/terminal.ts';
 
 /** The colours of the last cell `sgr` would draw. */
 function drawn(sgr: string): {fg: Rgb; bg: Rgb} {
@@ -50,4 +51,13 @@ test('the pen holds over parts, a cut sequence, a reset and a saved cursor', () 
   assert.equal(colours.write('\x1bc\x1b[1m'), '\x1bc\x1b[0;1m');
   const bytes = new TextEncoder().encode('…');
   assert.equal(colours.write(bytes.slice(0, 1)) + colours.write(bytes.slice(1)), '…');
+});
+
+test('the dark red, blue and magenta read on the dark ground, and white reads on them', () => {
+  const rgb = (hex: string) => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16)) as Rgb;
+  for (const [name, colour] of Object.entries(DARK_ANSI)) {
+    assert.ok(contrast(rgb(colour), rgb(DARK_BG)) >= 4.5, name);
+    // The default foreground and bright white.
+    for (const white of ['#ffffff', '#eeeeec']) assert.ok(contrast(rgb(white), rgb(colour)) >= 3, `${white} on ${name}`);
+  }
 });

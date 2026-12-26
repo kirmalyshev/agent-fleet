@@ -73,6 +73,8 @@ const FINGER = {
   components: {
     // A tag is read, not tapped: its own small height, not the controls' 44 px less 8.
     token: {'size:sm': {height: '1.25rem'}, 'size:md': {height: '1.5rem'}, 'size:lg': {height: '1.75rem'}},
+    // A choice in a row of them is as large as the button beside it.
+    'segmented-control-item': {'size:sm': {fontSize: 'var(--text-label-size)', height: '44px'}},
     // A one-line field is a finger high too; the controls' size tokens do not reach a text area.
     'text-area-control': {base: {minHeight: '44px'}},
     // A column sorted by its title is pressed there: the header of it is a finger high (#2090).
