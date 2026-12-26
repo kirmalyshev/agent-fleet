@@ -17,6 +17,11 @@ const DOWN_FOR: chrono::Duration = crate::tree::DEAD_AFTER;
 /// How long an away agent is remembered.
 pub(crate) const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
+/// How long the record of a lost agent is kept (#2215): `AWAY_KEPT` for its return, then as
+/// long again, in which the rules may take what it left (the disk floor its scratch folder,
+/// which nothing takes once the agent is forgotten).
+pub(crate) const LOST_KEPT: chrono::Duration = chrono::Duration::hours(2 * AWAY_KEPT.num_hours());
+
 /// Where an agent's latest incarnation is in its life, judged against its latest spawn:
 /// derived here and only here; callers match on it instead of re-deriving (#502, #534).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -261,11 +266,21 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
             went: Went::Closed,
             last_session: last_session.clone(),
         }),
-        (Some(Away { since: at, .. } | Presence::LeftUnseen { at }), Move::Expire { now })
-            if *now - *at > AWAY_KEPT =>
-        {
-            None
-        }
+        (
+            Some(Away {
+                since,
+                went: Went::Lost,
+                ..
+            }),
+            Move::Expire { now },
+        ) if *now - *since > LOST_KEPT => None,
+        (
+            Some(Away {
+                since: at, went, ..
+            }),
+            Move::Expire { now },
+        ) if *went != Went::Lost && *now - *at > AWAY_KEPT => None,
+        (Some(Presence::LeftUnseen { at }), Move::Expire { now }) if *now - *at > AWAY_KEPT => None,
         _ => return None,
     })
 }
@@ -463,6 +478,31 @@ impl Agents {
         )
     }
 
+    /// Whether the record of a lost agent is still kept at `now`: its spawn record stays too.
+    pub(crate) fn lost_kept(&self, id: &str, now: DateTime<Utc>) -> bool {
+        matches!(
+            self.0.get(id),
+            Some(Presence::Away {
+                since,
+                went: Went::Lost,
+                ..
+            }) if now - *since <= LOST_KEPT
+        )
+    }
+
+    /// `remembers`, for a reader that takes the memory to mean the agent may return: a lost
+    /// one past `AWAY_KEPT` will not, though its record is kept for the sweeps.
+    pub(crate) fn may_be_remembered(&self, id: &str, now: DateTime<Utc>) -> bool {
+        match self.0.get(id) {
+            Some(Presence::Away {
+                since,
+                went: Went::Lost,
+                ..
+            }) => now - *since <= AWAY_KEPT,
+            other => other.is_some(),
+        }
+    }
+
     /// Until when what a lost agent needs for its return is kept, if it is lost at `now`.
     pub fn lost_until(&self, id: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
         match self.0.get(id) {
@@ -537,6 +577,17 @@ impl Agents {
             Presence::Away {
                 since,
                 went: Went::Closed,
+                last_session: String::new(),
+            },
+        );
+    }
+
+    pub(crate) fn insert_lost(&mut self, id: String, since: DateTime<Utc>) {
+        self.0.insert(
+            id,
+            Presence::Away {
+                since,
+                went: Went::Lost,
                 last_session: String::new(),
             },
         );
@@ -835,6 +886,7 @@ mod tests {
             ));
             all.push(("expire early".into(), Move::Expire { now: t(3) }));
             all.push(("expire late".into(), Move::Expire { now: t(90_000) }));
+            all.push(("expire two days".into(), Move::Expire { now: t(180_000) }));
             all.push(("settle".into(), Move::Settle));
             all
         };
@@ -850,10 +902,10 @@ mod tests {
                 "down B",
                 "usage",
             ],
-            &["up A", "up B", "up C", "expire late"],
-            &["up A", "up B", "up C", "expire late"],
-            &["up A", "up B", "up C", "expire late"],
-            &["up A", "up B", "up C", "expire late", "settle"],
+            &["up A", "up B", "up C", "expire late", "expire two days"],
+            &["up A", "up B", "up C", "expire late", "expire two days"],
+            &["up A", "up B", "up C", "expire late", "expire two days"],
+            &["up A", "up B", "up C", "expire two days", "settle"],
         ];
         assert_eq!(states.len(), legal.len());
         for (state, want) in states.iter().zip(legal) {

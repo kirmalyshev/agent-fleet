@@ -3315,7 +3315,7 @@ impl State {
             s.answered().unwrap_or(s.since) >= cut
                 || agents.contains_key(&s.request.agent)
                 || agents.returning(&s.request.agent)
-                || agents.lost_until(&s.request.agent, e.ts).is_some()
+                || agents.lost_kept(&s.request.agent, e.ts)
         });
         // A successor whose spawn is answered may not be up yet: its record counts too.
         // ponytail: runs on every event and scans the spawns for a successor that is not up.
@@ -4247,9 +4247,24 @@ mod tests {
         let s = fold(&[other(53), at(53, host(up(A)))]);
         assert_eq!(record(&s), kept, "up again: repository and tree known");
         assert!(!waits(&s, 53));
+        // Down at 30 h: waited for until 54 h, kept until 78 h.
+        let s = fold(&[other(53)]);
+        assert!(waits(&s, 53));
         let s = fold(&[other(55)]);
-        assert_eq!(record(&s), None, "a day later it is dropped as before");
+        assert_eq!(record(&s), kept, "for the sweeps");
         assert!(!waits(&s, 55));
+        assert!(s.agents.away_since(A).is_some());
+        assert!(
+            !s.agents
+                .may_be_remembered(A, t0 + chrono::Duration::hours(55))
+        );
+        assert_eq!(record(&fold(&[other(77)])), kept);
+        let s = fold(&[other(79)]);
+        assert_eq!(record(&s), None);
+        assert_eq!(s.agents.away_since(A), None);
+        let closed = [at(30, host(up(A))), at(31, host(down("pane closed")))];
+        let s = State::fold(lost.iter().take(3).chain(&closed).chain([&other(56)]));
+        assert_eq!(s.agents.away_since(A), None, "closed: a day, as before");
 
         let closed = fold(&[at(30, host(up(A))), at(31, host(down("pane closed")))]);
         assert!(!waits(&closed, 31), "came back and closed: not lost");

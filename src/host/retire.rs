@@ -1556,7 +1556,17 @@ impl Host {
             })
             .collect();
         let mut seen = HashSet::new();
-        for (tree, repo) in made {
+        // Under the floor a lost agent's trees go last, after every other candidate.
+        let mut made = made.to_vec();
+        made.sort_by_key(|(tree, _)| {
+            owned
+                .get(&scan::real(&tree.to_string_lossy()))
+                .is_some_and(|os| {
+                    os.1.iter()
+                        .any(|o| state.agents.lost_until(o, now).is_some())
+                })
+        });
+        for (tree, repo) in &made {
             let t = scan::real(&tree.to_string_lossy());
             if !seen.insert(t.clone()) || !tree.exists() {
                 continue;
@@ -1735,6 +1745,15 @@ impl Host {
             // it stops and is reported with its work written out — while an owned one still
             // stashes and goes. An owner the log forgot entirely is nobody's too.
             let ownerless = os.is_empty() || os.iter().all(|o| !state.knows_agent(o, now));
+            // A lost agent's tree waits the day out (#2215), but under the floor, where it goes
+            // only clean and pushed: nothing of it is stashed.
+            let wait = crate::tree::dead_after(&state, &os, now);
+            let lost = wait > crate::tree::DEAD_AFTER;
+            let after = if lost {
+                after.max(wait.to_std().unwrap_or(after))
+            } else {
+                after
+            };
             let claim = Candidacy {
                 os,
                 marked,
@@ -1747,7 +1766,7 @@ impl Host {
                 born,
                 siblings: !ownerless,
                 stash_kept: ownerless,
-                decide: (!ownerless).then_some(crate::retire::Decide::Stash),
+                decide: (!ownerless && !lost).then_some(crate::retire::Decide::Stash),
                 floor,
             };
             // Its lines are its owner's lead's (#456): the first owner a spawn record names.
