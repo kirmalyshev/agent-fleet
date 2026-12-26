@@ -14,6 +14,8 @@ import {moved, type Attached, type Move} from './attach.ts';
 import {keyFor, spoken} from './keys.ts';
 import {loadTerm, loaded, type TermCode} from './loadTerm.ts';
 import {PHONE_KEYS, fontFor, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
+import {TERM_FONT} from './fonts.ts';
+import {followFont} from './termFont.ts';
 import {answerMs, described, paneSocket, type Outcome, type Typed} from './paneSocket.ts';
 import {PaneComposer} from './PaneComposer.tsx';
 import {PaneField, emptied} from './PaneField.tsx';
@@ -44,10 +46,9 @@ const WRAPPED_FONT = 13;
 const PROMPT_KEYS: [name: string, input: Input][] = [['1', typed('1')], ['2', typed('2')], ['3', typed('3')], ['Enter', typed('\r')]];
 const FITS = 'Fitting also changes the pane’s size on the machine.';
 const HELD = 'The pane has this size on the machine too, until you release it.';
-const FONT = "'JetBrains Mono Variable', monospace";
 /** The terminal follows the board's theme: the light one has its own colours, the dark one shows them as sent. */
 // `allowProposedApi`: xterm's width tables are behind it.
-const BOTH = {fontFamily: FONT, allowProposedApi: true};
+const BOTH = {fontFamily: TERM_FONT, allowProposedApi: true};
 const LOOKS = {dark: {...BOTH, theme: {background: DARK_BG, ...DARK_ANSI}}, light: {...BOTH, theme: LIGHT_THEME}};
 type Mode = keyof typeof LOOKS;
 
@@ -211,6 +212,9 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
     const colours = mode === 'light' ? new LightColours() : null;
     prepare(term, code);
     term.open(host.current!);
+    // Once there is a box to fit into: the first frame may be drawn before the font comes.
+    let isFramed = false;
+    const unfollow = followFont(term, () => isFramed && fit());
     answerNothing(term);
     // A keyboard of its own still types here; the on-screen one stays down.
     if (isAndroid) term.textarea!.readOnly = true;
@@ -290,6 +294,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
             // reset is queued like a write, so it follows what is still unwritten; the frame redraws.
             term.write('\x1bc');
             colours?.reset();
+            isFramed = true;
             fit();
           }
           term.write(colours ? colours.write(message.bytes) : message.bytes, moved);
@@ -395,6 +400,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
       element.removeEventListener('touchmove', drag, true);
       clearTimeout(turn);
       socket.close();
+      unfollow();
       term.dispose();
     };
   }, [code, agent, token, mode, isAndroid]);

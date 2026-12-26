@@ -25,6 +25,28 @@
   unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
 }
 
+/* The Panes terminal's (#2311, `TERM_FONT` in fonts.ts): the two files above with a shorter line. */
+@font-face {
+  font-family: 'JetBrains Mono Terminal';
+  font-weight: 100 800;
+  font-display: swap;
+  src: url('@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+  ascent-override: 93%;
+  descent-override: 24%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'JetBrains Mono Terminal';
+  font-weight: 100 800;
+  font-display: swap;
+  src: url('@fontsource-variable/jetbrains-mono/files/jetbrains-mono-cyrillic-wght-normal.woff2') format('woff2');
+  ascent-override: 93%;
+  descent-override: 24%;
+  line-gap-override: 0%;
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
 /*
  * What stands in while a font comes, or for good when none does: a font of the system, stretched to
  * the same measures, so that the text does not move. Figtree's are 95% above the line and 25% below,

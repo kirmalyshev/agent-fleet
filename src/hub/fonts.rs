@@ -65,7 +65,7 @@ mod tests {
             );
             assert_eq!(got.bytes().await.unwrap(), *bytes);
         }
-        assert_eq!(page.matches("/board/font/").count(), 5);
+        assert_eq!(page.matches("/board/font/").count(), 7);
         assert!(!page.contains("data:font"), "a font is still in the page");
         let other = format!("{base}/board/font/mono-0000000000000000.woff2");
         assert_eq!(reqwest::get(other).await.unwrap().status(), 404);
