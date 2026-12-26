@@ -240,7 +240,9 @@ no terminal of the person's own it asks nothing.
 - `agent-fleet setup --check` only looks, and changes nothing. If its last line is
   `Nothing to fix.`, the fleet is ready, also with `!` lines above it.
 
-After a restart of the machine, run `agent-fleet setup` again: it brings the fleet back. A Mac, or
+After a restart of the machine, run `agent-fleet setup` again: it brings the fleet back. With
+herdr, wait ten seconds and run it once more: the first run can say that the coordinator is up when
+none runs. With tmux once is enough, and it can take about 80 s. A Mac, or
 a fleet that runs already, where the person wants that by itself: ask, then follow
 [Run the hub and host as services](GUIDE.md#run-the-hub-and-host-as-services). What `setup` started,
 `agent-fleet setup --remove` takes away.
@@ -544,6 +546,7 @@ says who it is, once per shell. `--profile` is a profile's name in `fleet.toml`:
 
 ```sh
 export AGENT_FLEET_AGENT=agent:<hostname>/default/me
+export HERDR_SESSION=default   # the fleet's herdr session, as `herdr session list` names it
 agent-fleet spawn OWNER/NAME#123 --profile sonnet
 agent-fleet ps
 agent-fleet tell <agent> FYI OWNER/NAME#123 "keep the old API"
