@@ -255,7 +255,8 @@ mod line {
                     let dir = tempfile::tempdir().unwrap();
                     let file = dir.path().join(format!("{FAILED}af-s_s_1.slice"));
                     std::fs::write(file, bytes).unwrap();
-                    let ran = run_after(shell, dir.path(), Some("exit 0"), 1, flags);
+                    // One that refuses: after one that agrees the line waits for the move.
+                    let ran = run_after(shell, dir.path(), Some("exit 1"), 1, flags);
                     let what = format!("{shell:?} {flags}{bytes:?}");
                     assert_eq!(
                         (ran.out.as_str(), ran.err.as_str()),
@@ -263,6 +264,7 @@ mod line {
                         "{what}"
                     );
                     assert_eq!(ran.calls.len(), 1, "{what}");
+                    assert!(note(dir.path()).starts_with("1 "), "{what}");
                 }
             }
         }
