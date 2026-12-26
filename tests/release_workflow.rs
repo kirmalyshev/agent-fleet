@@ -169,6 +169,32 @@ fn a_start_makes_the_branch_and_two_builds_never_meet() {
     );
 }
 
+/// `scripts/ci-downloads.sh` where the first `fail` fetches fail. Returns the exit code and how
+/// often it fetched.
+fn downloads(fail: u32) -> (i32, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("calls");
+    let stand_ins = r#"rustup() { :; }
+    cargo() { echo . >>"$CALLS"; [ "$(wc -l <"$CALLS")" -gt "$FAIL" ]; }"#;
+    let script = read("scripts/ci-downloads.sh");
+    let out = Command::new("sh")
+        .args(["-c", &format!("{stand_ins}\n{script}"), "sh", "a-target"])
+        .env("CALLS", &calls)
+        .env("FAIL", fail.to_string())
+        .env("WAIT", "0")
+        .output()
+        .unwrap();
+    let fetched = std::fs::read_to_string(calls).unwrap().lines().count();
+    (out.status.code().unwrap(), fetched)
+}
+
+#[test]
+fn a_release_builds_downloads_are_tried_three_times() {
+    assert_eq!(downloads(0), (0, 1));
+    assert_eq!(downloads(2), (0, 3));
+    assert_eq!(downloads(3), (1, 3));
+}
+
 #[test]
 fn only_what_started_on_both_systems_is_published_under_the_commit_it_names() {
     let text = workflow("release-build");

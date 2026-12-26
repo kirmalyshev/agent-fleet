@@ -502,10 +502,12 @@ jobs:
       timeout-minutes: 3
       with:
         persist-credentials: false
+    - name: Downloads, tried three times
+      timeout-minutes: 10
+      run: scripts/ci-downloads.sh "$TARGET"
     - name: Build
       timeout-minutes: 25
       run: |
-        rustup target add "$TARGET"
         cargo install --locked --path . --root out --target "$TARGET"
     # It cannot run here: the host that installs it asks its `--version` (update.rs).
     - name: It is this commit for this target
