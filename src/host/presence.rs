@@ -2970,8 +2970,9 @@ mod lost_server_tests {
         };
         let dir = scratch("a");
         fleet.tmux(&["kill-server"]);
-        // At once, so that one poll may see the old server's `%0` and then the new one's.
-        let again = fleet.tmux(&[
+        // At once, so that one poll may see the old server's `%0` and then the new one's. The
+        // old server may still be on its way out: then there is no pane yet.
+        let start = [
             "new-session",
             "-d",
             "-s",
@@ -2980,7 +2981,15 @@ mod lost_server_tests {
             "-F",
             "#{pane_id}",
             "sleep 600",
-        ]);
+        ];
+        let mut again = fleet.tmux(&start);
+        for _ in 0..500 {
+            if !again.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            again = fleet.tmux(&start);
+        }
         assert_eq!(again, panes[0], "a new server counts from the start again");
         fleet.until(|h| !up(h, "a")).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
