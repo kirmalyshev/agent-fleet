@@ -403,3 +403,61 @@ fn a_hub_with_no_name_of_its_own_goes_by_the_hosts_short_one() {
     assert_eq!(default_name(&"n".repeat(40)), "n".repeat(MAX_HUB_NAME));
     assert_eq!(default_name("…"), "");
 }
+
+/// The paths the board page asks with `useAsked` or `isSettled`, as the page's sources write them.
+fn paths_the_page_asks() -> std::collections::BTreeSet<String> {
+    fn read_all(dir: &Path, out: &mut String) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                read_all(&path, out);
+            } else if matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "tsx")) {
+                out.push_str(&std::fs::read_to_string(&path).unwrap());
+                out.push('\n');
+            }
+        }
+    }
+    let mut src = String::new();
+    read_all(&Path::new(env!("CARGO_MANIFEST_DIR")).join("web/src"), &mut src);
+    src.lines()
+        .filter(|l| l.contains("useAsked<") || l.contains("isSettled('"))
+        .filter_map(|l| {
+            // The call's first quoted path: `useAsked<Stats>('/stats?since=86400', …)`.
+            let at = l.find("('/")? + 2;
+            Some(l[at..].split(['?', '\'']).next().unwrap().to_string())
+        })
+        .collect()
+}
+
+/// A paired phone is answered every path the page asks, and a removed one is refused all of them.
+#[tokio::test]
+async fn the_page_asks_a_phone_has_and_a_removed_phone_has_not() {
+    let asked = paths_the_page_asks();
+    for path in ["/stats", "/flow", "/did", "/disk", "/kept", "/board/panes"] {
+        assert!(asked.contains(path), "the scan missed {path}: {asked:?}");
+    }
+    let shared: crate::hub::Shared = Arc::new(std::sync::Mutex::new(
+        crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let (peer, phones) = test_peer(dir.path());
+    let operator = crate::hub::Scope::Shared(Default::default());
+    let app = phone_router(shared, operator)
+        .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    for path in &asked {
+        let url = format!("http://{addr}{path}");
+        let code = client.get(url).send().await.unwrap().status().as_u16();
+        assert_eq!(code, 200, "{path} is not answered to a paired phone");
+    }
+    assert!(phones.remove("pocket").unwrap());
+    for path in &asked {
+        let url = format!("http://{addr}{path}");
+        let code = client.get(url).send().await.unwrap().status().as_u16();
+        assert_eq!(code, 401, "{path} answers a removed phone");
+    }
+}
