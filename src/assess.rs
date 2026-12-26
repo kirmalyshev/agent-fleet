@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{Body, Event, Known, TaskState, Times};
+use crate::event::{ActorKind, Body, Event, Known, TaskAssessed, TaskState, Times};
 
 /// How long after a task's end a tell may still name its pull request.
 const LINK_GRACE_MIN: i64 = 60;
@@ -17,6 +17,16 @@ const LINK_GRACE_MIN: i64 = 60;
 const COMMON: [&str; 24] = [
     "the", "and", "for", "its", "from", "with", "into", "when", "are", "that", "one", "can", "has",
     "per", "then", "does", "this", "out", "under", "before", "after", "not", "only", "every",
+];
+
+/// The kinds a task may be given.
+pub const KINDS: [&str; 6] = [
+    "fix",
+    "feature",
+    "text-look",
+    "research",
+    "data",
+    "operation",
 ];
 
 /// The event types a record is made of.
@@ -121,6 +131,12 @@ pub struct Record {
     /// The kind last given for it (`task.assessed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// Who gave that kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind_by: Option<ActorKind>,
+    /// The advice as it was first given for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<TaskAssessed>,
 }
 
 impl Record {
@@ -147,6 +163,8 @@ pub fn records(events: &[Event]) -> Vec<Record> {
         done: Option<DateTime<Utc>>,
         expect_s: Option<u64>,
         kind: Option<String>,
+        kind_by: Option<ActorKind>,
+        kept: Option<TaskAssessed>,
     }
     let mut tasks: BTreeMap<&str, Seen> = BTreeMap::new();
     let mut spawns = Spawns::new();
@@ -163,8 +181,15 @@ pub fn records(events: &[Event]) -> Vec<Record> {
                 }
             }
             // It may be written before the task is: a spawn advises first.
-            (Known::TaskAssessed(d), Some(t)) if d.kind.is_some() => {
-                tasks.entry(t).or_default().kind = d.kind.clone();
+            (Known::TaskAssessed(d), Some(t)) => {
+                let s = tasks.entry(t).or_default();
+                if d.kind.is_some() {
+                    s.kind = d.kind.clone();
+                    s.kind_by = Some(e.actor.kind);
+                }
+                if s.kept.is_none() && (d.repo_times.is_some() || d.rule_kind.is_some()) {
+                    s.kept = Some(d.clone());
+                }
             }
             (Known::TaskAssigned(d), Some(t)) => {
                 if let Some(s) = tasks.get_mut(t).filter(|s| s.start.is_none()) {
@@ -229,6 +254,8 @@ pub fn records(events: &[Event]) -> Vec<Record> {
                 end: merged.unwrap_or(done),
                 expect_s: s.expect_s,
                 kind: s.kind,
+                kind_by: s.kind_by,
+                kept: s.kept,
                 issue: spawn.and_then(|x| x.2),
                 prs: prs.into_iter().map(|(_, pr)| pr).collect(),
             })
@@ -265,6 +292,22 @@ pub struct Advice {
     pub kind_times: Option<Times>,
     /// What the title names that wants a second look: a rule, not a guess.
     pub second_look: Vec<String>,
+    /// The name of the kind rule the title matched, sure enough to say or not.
+    pub rule_kind: Option<String>,
+}
+
+impl Advice {
+    /// What the log keeps of it, with the kind its writer gave.
+    pub fn kept(&self, kind: Option<String>) -> TaskAssessed {
+        TaskAssessed {
+            kind,
+            rule_kind: self.rule_kind.clone(),
+            repo_times: self.repo_times,
+            alike_times: self.alike_times,
+            kind_times: self.kind_times,
+            alike: self.alike.clone(),
+        }
+    }
 }
 
 /// The finished tasks of `past` that are alike `title`, the most alike first.
@@ -328,6 +371,7 @@ pub fn advise(
         others.iter().filter(same).map(|r| r.took_s()).collect()
     });
     Advice {
+        rule_kind: rules.kind(title).map(|k| k.name.clone()),
         kind: said.and_then(|k| k.says.clone()),
         kind_times: of_kind.and_then(|took| times(took, rules.alike.min)),
         second_look: rules.second_look(title),
@@ -392,6 +436,42 @@ pub fn render(a: &Advice) -> String {
             o,
             "needs a second look: the title names {}",
             a.second_look.join(" and ")
+        );
+    }
+    o
+}
+
+/// The two lines a spawn prints: the usual time and, where no `--expect` was given, that time
+/// as a proposal. It changes nothing.
+pub fn render_spawn(a: &Advice, expect_given: bool) -> String {
+    let mut o = match a.repo_times {
+        Some(t) => format!(
+            "assess: a task in {} usually takes {}, three in four within {}",
+            a.repo,
+            span(t.usual_s),
+            span(t.slow_s)
+        ),
+        None => format!("assess: no history for {}", a.repo),
+    };
+    if let Some(t) = a.alike_times {
+        let _ = write!(o, "; tasks alike this one {}", span(t.usual_s));
+    }
+    if let Some(says) = &a.kind {
+        let _ = write!(o, "; kind: {says}");
+    }
+    if !a.second_look.is_empty() {
+        let _ = write!(
+            o,
+            "; needs a second look: the title names {}",
+            a.second_look.join(" and ")
+        );
+    }
+    o.push('\n');
+    if let Some(t) = a.repo_times.filter(|_| !expect_given) {
+        let _ = writeln!(
+            o,
+            "assess: no --expect given; proposed: --expect {}m",
+            ((t.usual_s + 30) / 60).max(1)
         );
     }
     o
@@ -477,6 +557,11 @@ pub struct Score {
     pub with_kind: KindTimes,
     /// Each kind the rules say, over the sorted tasks of the whole record.
     pub sorted: BTreeMap<String, Sorted>,
+    /// The same against the kinds agents gave, and those people gave.
+    pub by_agents: BTreeMap<String, Sorted>,
+    pub by_people: BTreeMap<String, Sorted>,
+    /// Judged tasks whose advice was kept, so that it is scored as it was given.
+    pub kept: usize,
 }
 
 /// Judge each of the newest `newest` of `records` by what had ended before it began, and set
@@ -488,6 +573,7 @@ pub fn score(
     sorted: &BTreeMap<String, String>,
 ) -> Score {
     let (mut kind_guess, mut repo_guess) = (vec![], vec![]);
+    let mut kept = 0;
     let from = records.len().saturating_sub(newest);
     // (repo, all, alike, expect) as (guess, took): every task, those with alike, with expect.
     let mut sets: [[Vec<(u64, u64)>; 4]; 3] = Default::default();
@@ -498,22 +584,36 @@ pub fn score(
             .copied()
             .filter(|p| p.scope == r.scope)
             .collect();
-        let Some(repo) = times(
-            of_repo.iter().map(|p| p.took_s()).collect(),
-            rules.alike.min,
-        ) else {
+        let k = r.kept.as_ref();
+        let worked_out = || {
+            times(
+                of_repo.iter().map(|p| p.took_s()).collect(),
+                rules.alike.min,
+            )
+        };
+        let Some(repo) = k.and_then(|k| k.repo_times).or_else(worked_out) else {
             continue;
         };
+        kept += usize::from(k.is_some());
         let all = median(past.iter().map(|p| p.took_s()).collect()).unwrap_or(repo.usual_s);
-        let near = alike(rules, &r.title, &of_repo);
-        let near = times(near.iter().map(|p| p.took_s()).collect(), rules.alike.min);
-        if let Some(k) = rules.kind(&r.title).filter(|k| k.times) {
-            let same = |p: &&&Record| rules.kind(&p.title).is_some_and(|x| x.name == k.name);
-            let took = of_repo.iter().filter(same).map(|p| p.took_s()).collect();
-            if let Some(kind) = times(took, rules.alike.min) {
-                kind_guess.push((kind.usual_s, r.took_s()));
-                repo_guess.push((repo.usual_s, r.took_s()));
+        let near = match k {
+            Some(k) => k.alike_times,
+            None => {
+                let near = alike(rules, &r.title, &of_repo);
+                times(near.iter().map(|p| p.took_s()).collect(), rules.alike.min)
             }
+        };
+        let of_kind = match k {
+            Some(k) => k.kind_times,
+            None => rules.kind(&r.title).filter(|k| k.times).and_then(|k| {
+                let same = |p: &&&Record| rules.kind(&p.title).is_some_and(|x| x.name == k.name);
+                let took = of_repo.iter().filter(same).map(|p| p.took_s()).collect();
+                times(took, rules.alike.min)
+            }),
+        };
+        if let Some(kind) = of_kind {
+            kind_guess.push((kind.usual_s, r.took_s()));
+            repo_guess.push((repo.usual_s, r.took_s()));
         }
         let of = [true, near.is_some(), r.expect_s.is_some()];
         for (set, _) in sets.iter_mut().zip(of).filter(|(_, of)| *of) {
@@ -540,7 +640,19 @@ pub fn score(
             repo: off(&repo_guess),
         },
         sorted: against(rules, records, sorted),
+        by_agents: against(rules, records, &given(records, ActorKind::Agent)),
+        by_people: against(rules, records, &given(records, ActorKind::Human)),
+        kept,
     }
+}
+
+/// The kinds `by` gave, by task id.
+fn given(records: &[Record], by: ActorKind) -> BTreeMap<String, String> {
+    records
+        .iter()
+        .filter(|r| r.kind_by == Some(by))
+        .filter_map(|r| Some((r.task.clone(), r.kind.clone()?)))
+        .collect()
 }
 
 /// The kinds the rules say against the kinds `sorted` gives the tasks, by task id.
@@ -559,7 +671,11 @@ fn against(
         let Some(truth) = sorted.get(&r.task) else {
             continue;
         };
-        let said = rules.kind(&r.title).map(|k| &k.name);
+        // As it was said then, where that was kept.
+        let said = match &r.kept {
+            Some(k) => k.rule_kind.as_ref(),
+            None => rules.kind(&r.title).map(|k| &k.name),
+        };
         if let Some(s) = out.get_mut(truth) {
             s.there += 1;
             s.found += usize::from(said == Some(truth));
@@ -613,15 +729,25 @@ pub fn render_score(s: &Score) -> String {
          repository's {:.1}, {} min (n={})",
         k.kind.factor, k.kind.minutes, k.repo.factor, k.repo.minutes, k.kind.n
     );
-    if s.sorted.is_empty() {
-        o.push_str("kind: no sorted sample given (--truth)\n");
+    let _ = writeln!(o, "scored as the advice was given: {} of them", s.kept);
+    if [&s.sorted, &s.by_agents, &s.by_people]
+        .iter()
+        .all(|t| t.is_empty())
+    {
+        o.push_str("kind: no sorted sample given (--truth), and no task was given a kind\n");
     }
-    for (kind, x) in &s.sorted {
-        let _ = writeln!(
-            o,
-            "kind {kind}: found {} of {}, right {} of {} times said",
-            x.found, x.there, x.right, x.said
-        );
+    for (of, table) in [
+        ("", &s.sorted),
+        (" (given by agents)", &s.by_agents),
+        (" (given by people)", &s.by_people),
+    ] {
+        for (kind, x) in table {
+            let _ = writeln!(
+                o,
+                "kind {kind}{of}: found {} of {}, right {} of {} times said",
+                x.found, x.there, x.right, x.said
+            );
+        }
     }
     o
 }
