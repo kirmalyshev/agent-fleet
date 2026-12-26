@@ -352,6 +352,11 @@ impl Host {
         let Some(was) = load(&self.cfg.data_dir) else {
             return;
         };
+        // Another server's list the look has not taken, as when its read failed: not to be
+        // written over. The next re-read's look takes it.
+        if was.server.as_ref().is_some_and(|s| *s != server) && !was.agents.is_empty() {
+            return;
+        }
         let now = Up {
             server: Some(server),
             agents,
@@ -459,6 +464,29 @@ mod tests {
         .into();
         in_panes(&mux, &mut agents);
         assert_eq!(agents.keys().collect::<Vec<_>>(), ["pane"]);
+    }
+
+    #[tokio::test]
+    async fn another_servers_list_is_not_written_over_before_it_was_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        let of = |a: &str| BTreeMap::from([(a.to_string(), "w:1".to_string())]);
+        let last = Up {
+            server: Some(ServerId::other()),
+            agents: of(AGENT),
+            ..Default::default()
+        };
+        save(&data, &last);
+        host.comeback_listed(server.clone(), of("agent:h/s/b"));
+        assert_eq!(load(&data), Some(last));
+        let state = host.view().unwrap().state.clone();
+        host.comeback_look(&state, &server);
+        host.comeback_listed(server.clone(), of("agent:h/s/b"));
+        let now = load(&data).unwrap();
+        assert_eq!((now.server, now.agents), (Some(server), of("agent:h/s/b")));
+        assert!(now.before.is_some_and(|b| b.agents.contains_key(AGENT)));
     }
 
     #[test]
