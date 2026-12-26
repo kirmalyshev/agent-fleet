@@ -144,7 +144,7 @@ pub async fn loop_on(host: Arc<crate::host::Host>, hub_db: std::path::PathBuf, a
             continue;
         }
         let run = match crate::cmdline::this_exe() {
-            Ok(exe) => one(&exe, &dir, &args, &mut tried).await,
+            Ok(exe) => one(&exe, &host.cfg.data_dir, &dir, &args, &mut tried).await,
             Err(e) => Err(e),
         };
         if let Err(e) = run {
@@ -163,6 +163,7 @@ pub async fn loop_on(host: Arc<crate::host::Host>, hub_db: std::path::PathBuf, a
 /// Runs `exe args` when a tick is due.
 async fn one(
     exe: &Path,
+    data_dir: &Path,
     dir: &Path,
     args: &[String],
     tried: &mut Option<DateTime<Utc>>,
@@ -170,7 +171,8 @@ async fn one(
     if !crate::fleet_config::host_tick(dir)? {
         return Ok(());
     }
-    let repos = crate::fleet_config::registered(dir)?.len();
+    // Those CI is read of count too: the reads of each are what the interval keeps in hand.
+    let repos = crate::fleet_config::served(data_dir, Some(dir))?.len();
     let completed = read_completed(&completed_path(dir))?;
     let now = Utc::now();
     if !due(completed, *tried, now, every(repos)) {
