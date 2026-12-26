@@ -11,7 +11,7 @@ use serde_json::json;
 use super::{Profile, blocking_screen, expand_tilde, input_box_shows, input_box_wait};
 use crate::event::*;
 use crate::host::Host;
-use crate::mux::{Mux, herdr_call};
+use crate::mux::{FirstRun, Mux, herdr_call};
 use crate::program::start::{BeforeBrief, before_brief};
 
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
@@ -395,7 +395,7 @@ pub(super) async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &
 }
 
 /// #649's `Brief`: the delivery state of the spawn brief, the one value that says where
-/// in the send it sits. Terminal states are `Taken`, `Blocked`, `NeverTook` — `Waiting`,
+/// in the send it sits. Terminal states are `Taken`, `Blocked`, `NeverTook`, `RunFailed` — `Waiting`,
 /// `Prompted`, `Nudged` only pass through. The table:
 ///   Waiting  → the agent rests at its prompt → Prompted{1}
 ///   Prompted → prompt answered working|blocked|done → Taken ; stalled → Nudged ;
@@ -418,6 +418,8 @@ pub(super) enum Brief {
     Blocked { cause: &'static str },
     /// Two sends and a nudge, or the composer vanished: the brief never took.
     NeverTook,
+    /// The brief was sent and the run it started failed: the multiplexer's own reason.
+    RunFailed { why: String },
 }
 
 /// The brief, as the scripts learned to send it: wait for the agent at its prompt (`idle`, or
@@ -460,9 +462,14 @@ pub(super) async fn brief_send(
         wait(&["idle", "done"], 120_000)
             .await
             .context("the agent never went idle or done")?;
-        return Ok(match prompt(30_000).await {
-            Ok(_) => Brief::Taken { n: 1 },
-            Err(_) => Brief::NeverTook,
+        let send = json!({ "target": r.name, "text": brief });
+        if herdr_call(sock, "agent.prompt", send).await.is_err() {
+            return Ok(Brief::NeverTook);
+        }
+        return Ok(match sock.first_run(&r.name).await? {
+            FirstRun::Started => Brief::Taken { n: 1 },
+            FirstRun::Never => Brief::NeverTook,
+            FirstRun::Failed(why) => Brief::RunFailed { why },
         });
     }
     let mut state = Brief::Waiting;
@@ -536,7 +543,10 @@ pub(super) async fn brief_send(
                     state = Brief::Prompted { n: n + 1 };
                 }
             }
-            Brief::Taken { .. } | Brief::Blocked { .. } | Brief::NeverTook => {
+            Brief::Taken { .. }
+            | Brief::Blocked { .. }
+            | Brief::NeverTook
+            | Brief::RunFailed { .. } => {
                 return Ok(state);
             }
         }

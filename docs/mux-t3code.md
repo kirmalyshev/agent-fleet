@@ -296,7 +296,12 @@ what follows is observed on 0.1.17.
 
 - **Status map.** `idle` is `idle`; `preparing`, `queued`, `starting`, `running` are `working`;
   `waiting`, `waitingForInput` true or a pending request are `blocked`; a finished run
-  (`completed`, `interrupted`, `failed`, `cancelled`, `rolled_back`) is `done`.
+  (`completed`, `interrupted`, `cancelled`, `rolled_back`) is `done`; a `failed` one is `idle`
+  (#2157).
+- **A failed run** (observed on 0.1.17 with Claude signed out). The send is accepted as `starting`
+  and the run is `failed` about a second later, after an assistant message `Not logged in · Please
+  run /login`. The reason is an item of `type: "error"` with the run's `runId`, listed only by
+  `t3_thread_read` with `view: "activity"`; `t3 thread show` prints it as `error`.
 - **Reader.** `t3_thread_list` is asked for the fleet's project only (`projectId`), so the
   operator's other threads are not read every two seconds. An answer with no `threads` array or
   a cursor that is not a number is an error, never a shorter list. A ledger thread the list

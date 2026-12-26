@@ -53,7 +53,14 @@ box '✻ Working…'
 cat >/dev/null
 sleep 3600
 CLAUDE
-chmod +x "$t/bin/gh" "$t/bin/claude"
+# Stands in for the browser: notes what it was given, and fails while `$t/no-browser` is there.
+cat >"$t/bin/browser" <<BROWSER
+#!/bin/sh
+[ ! -e "$t/no-browser" ] || exit 1
+printf '%s\n' "\$1" >>"$t/opened"
+BROWSER
+chmod +x "$t/bin/gh" "$t/bin/claude" "$t/bin/browser"
+: >"$t/opened"
 
 # Where the program itself puts them in that HOME: a Mac has one folder for both.
 case $(uname) in
@@ -62,7 +69,10 @@ Darwin) config="$t/home/Library/Application Support/agent-fleet" data=$config ;;
 esac
 
 # Nothing of the caller's: not its fleet, not its herdr.
-run() { env -i HOME="$t/home" PATH="$t/bin:/usr/bin:/bin" SHELL=/bin/sh TERM=xterm "$@"; }
+run() {
+  env -i HOME="$t/home" PATH="$t/bin:/usr/bin:/bin" SHELL=/bin/sh TERM=xterm \
+    BROWSER="$t/bin/browser" "$@"
+}
 end() {
   status=$?
   if [ $status -ne 0 ]; then
@@ -71,6 +81,7 @@ end() {
     done
   fi
   run herdr server stop >/dev/null 2>&1 || true
+  run herdr --session tea server stop >/dev/null 2>&1 || true
   rm -rf "$t"
   exit $status
 }
@@ -111,17 +122,27 @@ echo 'mux = ' >"$config/fleet.toml"
 show --port "$port"
 exits 1
 said "fleet.toml cannot be read"
+for part in "What failed:" "On this computer now:" "What to do next:"; do said "$part"; done
 if grep -qF "✓ started" "$t/out"; then echo "setup-e2e: started on an unread file" >&2; exit 1; fi
 rm "$config/fleet.toml"
 
+opens() { [ "$(wc -l <"$t/opened")" -eq "$1" ] || { echo "setup-e2e: the browser did not run $1 times" >&2; exit 1; }; }
+
 start=$(date +%s)
-show --port "$port"
+# A browser that fails: the run is good, gives the command and claims nothing.
+: >"$t/no-browser"
+show --port "$port" --agreed work-without-asking
+rm "$t/no-browser"
 exits 0
+grep -q '"work-without-asking"' "$data/setup-record.json"
+grep -q '"coordinator_up"' "$data/setup-record.json"
 echo "setup-e2e: first run took $(($(date +%s) - start)) s"
 for line in "started the herdr server" "started the hub" "started the host" "connected o/r" \
-  "the host serves o/r" "the coordinator is up" "The board: http://127.0.0.1:$port/"; do
+  "the host serves o/r" "the coordinator is up" "run \`agent-fleet ui\` in your own terminal"; do
   said "$line"
 done
+opens 0
+if grep -qF "I opened the board" "$t/out"; then echo "setup-e2e: claimed an open" >&2; exit 1; fi
 token=$(cat "$data/token")
 if grep -qF "$token" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
 
@@ -139,12 +160,24 @@ echo "setup-e2e: every first step ticked $(($(date +%s) - start)) s after setup 
 
 panes() { run herdr pane list | grep -o '"pane_id"' | wc -l; }
 before=$(panes)
+# Over ssh the browser here is not the person's: it does not run.
+(cd "$t/repo" && run env SSH_CONNECTION="198.51.100.4 5000 203.0.113.7 22" agent-fleet setup </dev/null) >"$t/out" 2>&1
+said "in your own terminal"
+opens 0
 show
 exits 0
 said "kept the settings"
 said "the hub answers"
 said "the coordinator is up"
 if grep -qF "✓ started" "$t/out"; then echo "setup-e2e: a second run started something" >&2; exit 1; fi
+# The browser works now: the board opens, signed in, and only this once.
+said "I opened the board in your browser"
+opens 1
+grep -qE "http://127.0.0.1:$port/#(token|code)=" "$t/opened"
+if grep -qF "$(cat "$data/token")" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
+show
+exits 0
+opens 1
 [ "$(panes)" -eq "$before" ]
 
 show --check
@@ -243,4 +276,16 @@ show --remove
 exits 0
 said "stopped the herdr server"
 [ ! -e "$data/setup.json" ]
+
+# A second fleet, by name, in a session of its own (#2180): its board opens too, and every command
+# it is told names it.
+port2=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+show --instance tea --session tea --port "$port2"
+exits 0
+said "I opened the board in your browser"
+said "agent-fleet --instance tea setup --remove"
+if grep -qE '`agent-fleet (ui|setup)' "$t/out"; then echo "setup-e2e: a command without the fleet" >&2; exit 1; fi
+opens 2
+grep -qE "http://127.0.0.1:$port2/#(token|code)=" "$t/opened"
+if grep -qF "$(cat "$data/instances/tea/token")" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
 echo "setup-e2e: ok"

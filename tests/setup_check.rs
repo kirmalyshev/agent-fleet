@@ -54,6 +54,42 @@ fn a_new_machine_is_told_what_to_fix_and_nothing_is_written() {
     assert!(!config.exists() && !data.exists(), "{said}");
 }
 
+#[test]
+fn the_guide_is_printed_with_no_settings_hub_or_terminal() {
+    let t = tempfile::tempdir().unwrap();
+    let setup = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+            .arg("setup")
+            .args(args)
+            .env_clear()
+            .env("HOME", t.path())
+            .output()
+            .unwrap()
+    };
+    let out = setup(&["--guide"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        include_str!("../docs/SETUP-GUIDE.md")
+    );
+    assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 0);
+    for other in [
+        &["--check"][..],
+        &["--remove"],
+        &["--repo", "o/r"],
+        &["--checkout", "."],
+        &["--program", "p"],
+        &["--session", "s"],
+        &["--port", "1"],
+        &["--agreed", "work-without-asking"],
+    ] {
+        let out = setup(&[&["--guide"], other].concat());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{other:?}: {err}");
+        assert!(err.contains("cannot be used with"), "{other:?}: {err}");
+    }
+}
+
 /// `await_gone` of scripts/setup-e2e.sh, run alone against `port` and the processes `pids`, with
 /// one second to wait. Whether it returned success, and what it said.
 fn await_gone(port: u16, pids: &[u32]) -> (bool, String) {
