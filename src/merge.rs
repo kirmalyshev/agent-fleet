@@ -2991,7 +2991,7 @@ esac
 
     impl Left {
         fn runs(&self) -> bool {
-            crate::platform::glance(self.0 as u32).is_some_and(|p| !p.zombie)
+            !crate::gone(self.0 as u32)
         }
     }
 
