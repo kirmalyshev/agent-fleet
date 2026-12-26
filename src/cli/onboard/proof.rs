@@ -167,28 +167,34 @@ async fn clean_up(ctx: &Ctx, slug: &str, checkout: &Path, task: &str, agent: &st
     let state = state(ctx).await;
     let spawn = state.as_ref().and_then(|s| find_spawn(s, agent));
     let tree = spawn.and_then(|s| s.result()?.worktree.clone());
-    let tree = tree.as_deref().map(Path::new).filter(|t| t.is_dir());
-    // The branch, and the commit it was made at.
-    let mut branch = None;
-    if let Some(tree) = tree {
-        let name = git(tree, &["symbolic-ref", "-q", "--short", "HEAD"]);
-        let tip = git(tree, &["rev-parse", "HEAD"]);
-        let start = name.as_deref().and_then(|b| {
-            let log = git(tree, &["log", "-g", "--format=%H", b])?;
-            log.lines().last().map(str::to_string)
-        });
-        let clean = git(tree, &["status", "--porcelain"]).is_some_and(|s| s.is_empty());
-        if !clean || start.is_none() || start != tip {
+    let Some(tree) = tree.as_deref().map(Path::new).filter(|t| t.is_dir()) else {
+        // Nothing to look at, so nothing is taken away. One already gone needs no word.
+        if state.as_ref().is_none_or(|s| s.agents.contains_key(agent)) {
             say(noted(format!(
-                "the test's agent changed something in {}: nothing of it was deleted; look there, \
-                 then `agent-fleet retire {agent}`",
-                tree.display()
+                "the test's agent {agent} stays: its worktree is not here to look at; \
+                 `agent-fleet retire {agent}`"
             )));
-            return;
         }
-        branch = name.zip(tip);
+        return;
+    };
+    // The branch, and the commit it was made at.
+    let name = git(tree, &["symbolic-ref", "-q", "--short", "HEAD"]);
+    let tip = git(tree, &["rev-parse", "HEAD"]);
+    let start = name.as_deref().and_then(|b| {
+        let log = git(tree, &["log", "-g", "--format=%H", b])?;
+        log.lines().last().map(str::to_string)
+    });
+    let clean = git(tree, &["status", "--porcelain"]).is_some_and(|s| s.is_empty());
+    if !clean || start.is_none() || start != tip {
+        say(noted(format!(
+            "the test's agent changed something in {}: nothing of it was deleted; look there, \
+             then `agent-fleet retire {agent}`",
+            tree.display()
+        )));
+        return;
     }
-    // The coordinator's name for the chat that handed in: the retire is asked in that name.
+    let branch = name.zip(tip);
+    // The retire is asked in the name of the chat that handed the test in.
     let by = state
         .as_ref()
         .and_then(|s| s.given_work.get(task)?.chat.clone());
