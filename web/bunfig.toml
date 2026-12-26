@@ -1,0 +1,13 @@
+[test]
+# Bun ignores `suite(..., {concurrency})` of `node:test` (#1989): the tests of these files run
+# concurrently instead. `test/shards.test.ts` fails when a file is missing or listed for nothing.
+concurrentTestGlob = [
+  "**/test/addresses.browser.test.ts",
+  "**/test/inbox.browser.test.ts",
+  "**/test/kanban.browser.test.ts",
+  "**/test/newVersion.browser.test.ts",
+  "**/test/oldAddresses.browser.test.ts",
+  "**/test/oldAddressesMore.browser.test.ts",
+  "**/test/options.browser.test.ts",
+  "**/test/phoneInbox.browser.test.ts",
+]

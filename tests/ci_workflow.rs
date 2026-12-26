@@ -95,7 +95,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             "a hung macOS {name} step is bounded instead of holding a scarce runner"
         );
     }
-    // #2003: the Mac compiles for Clippy only for a version; `clippy-mac` covers every merge.
+    // #2003: the Mac compiles for Clippy only for a version; the `clippy` job covers every merge.
     assert!(
         step(macos, "Clippy")
             .lines()
@@ -270,14 +270,36 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 6, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 5, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
     let bounded = jobs
         .lines()
         .filter(|l| l.starts_with("    timeout-minutes: "));
-    assert_eq!(names.count(), bounded.count(), "a job without a timeout");
+    // A job that calls another workflow takes no timeout: its bounds are in that file.
+    let called: Vec<&str> = jobs
+        .lines()
+        .filter_map(|l| l.strip_prefix("    uses: ./"))
+        .collect();
+    assert_eq!(
+        names.count(),
+        bounded.count() + called.len(),
+        "a job without a timeout"
+    );
+    for file in called {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        let jobs = text.split_once("\njobs:\n").expect("jobs").1;
+        let steps = jobs.split("\n    - ").count() - 1;
+        assert!(steps > 0, "{file}");
+        assert_eq!(
+            jobs.matches("\n      timeout-minutes: ").count(),
+            steps,
+            "{file}"
+        );
+        assert!(jobs.contains("\n    timeout-minutes: "), "{file}");
+    }
 }
 
 #[test]
@@ -311,8 +333,16 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
 fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     let text = workflow();
     let macos = macos_job(&text);
+    // `!cancelled()`: without it a cancelled run's Mac job ran on and held the next run back.
     assert!(macos.contains(
-        "\n    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')\n"
+        "\n    if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) }}\n"
+    ));
+    let desktop = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/desktop.yml"),
+    )
+    .unwrap();
+    assert!(desktop.contains(
+        "\n    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || contains(github.event.pull_request.labels.*.name, 'mac')) }}\n"
     ));
     assert!(!macos.contains("\n    needs:"));
     assert!(text.contains(
@@ -320,16 +350,36 @@ fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     ));
 }
 
-/// #1751: a PR takes no Mac, so what a Mac compiles is checked on Linux, beside the other jobs.
+/// #1751: a PR takes no Mac, so what a Mac compiles is checked on Linux, in the required job.
+/// #1563: one job holds every check that only reads the code, and a failure of one does not hide
+/// what the others say.
 #[test]
-fn a_pr_checks_the_mac_target_on_linux() {
+fn the_clippy_job_runs_every_code_check_whatever_failed_before() {
     let text = workflow();
-    let job = job(&text, "clippy-mac");
-    // No condition: a PR runs it, and main does to save the cache it restores.
+    let job = job(&text, "clippy");
+    // No condition on the job: a PR runs it, and main does to save the cache it restores.
     assert!(!job.contains("\n    if:") && !job.contains("needs:"));
     assert!(job.contains("\n    runs-on: ubuntu-latest\n"));
     assert!(job.contains("uses: ./.github/actions/rust-cache\n"));
-    assert!(job.contains("run: scripts/clippy-mac.sh\n"));
+    for (name, run) in [
+        ("Clippy", "cargo clippy --all-targets -- -D warnings"),
+        ("Clippy for the Mac target", "scripts/clippy-mac.sh"),
+        ("Lint the AGENTS.md rules", "scripts/lint-agents.sh"),
+    ] {
+        let step = step(job, name);
+        assert!(
+            step.contains("      if: ${{ !cancelled()"),
+            "{name}: {step}"
+        );
+        assert!(
+            step.contains(&format!("      run: {run}")),
+            "{name}: {step}"
+        );
+        assert!(!step.contains("continue-on-error"), "{name}");
+    }
+    // The lint compares with the PR's base, which needs the history.
+    assert!(job.contains("fetch-depth: 0\n"));
+    assert!(job.contains("AGENTS_LINT_BASE: origin/${{ github.base_ref }}\n"));
     let script = include_str!("../scripts/clippy-mac.sh");
     assert!(script.contains("cargo clippy --all-targets --target \"$target\" -- -D warnings\n"));
 }
@@ -412,20 +462,26 @@ fn only_a_push_to_main_saves_the_rust_cache() {
     let main = "github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.of == ''";
     let other = "github.event_name != 'push' || github.ref != 'refs/heads/main' || inputs.of != ''";
     let all: Vec<&str> = action.split("\n  - ").skip(1).collect();
-    assert_eq!(all.len(), 5);
-    // The toolchain downloads beside the restore, and is waited for even when that failed.
+    assert_eq!(all.len(), 6);
+    // The job's own cargo settings come first.
     assert!(
-        all[0].contains("rustup toolchain install || true; touch \"$RUNNER_TEMP/rustup.done\""),
+        all[0].starts_with("if: inputs.config != ''\n"),
         "{}",
         all[0]
     );
+    // The toolchain downloads beside the restore, and is waited for even when that failed.
     assert!(
-        all[4].starts_with("if: always()\n")
-            && all[4].contains("while [ ! -e \"$RUNNER_TEMP/rustup.done\" ]"),
+        all[1].contains("rustup toolchain install || true; touch \"$RUNNER_TEMP/rustup.done\""),
         "{}",
-        all[4]
+        all[1]
     );
-    let steps = &all[1..3];
+    assert!(
+        all[5].starts_with("if: always()\n")
+            && all[5].contains("while [ ! -e \"$RUNNER_TEMP/rustup.done\" ]"),
+        "{}",
+        all[5]
+    );
+    let steps = &all[2..4];
     for (step, (condition, uses)) in steps.iter().zip([
         (main, "uses: actions/cache@"),
         (other, "uses: actions/cache/restore@"),
@@ -445,7 +501,9 @@ fn only_a_push_to_main_saves_the_rust_cache() {
         let (_, keys) = step.split_once("restore-keys: |\n").expect("restore-keys");
         keys.lines()
             .take_while(|l| l.starts_with("        rust2-"))
-            .map(|l| l.contains("hashFiles('Cargo.toml', 'Cargo.lock')"))
+            .map(|l| {
+                l.contains("hashFiles('Cargo.toml', 'Cargo.lock', inputs.config || 'Cargo.lock')")
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(fallbacks(steps[0]), [true]);
@@ -459,7 +517,7 @@ fn a_rust_cache_over_its_limit_is_named_and_main_does_not_save_it_again() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/actions/rust-cache/action.yml"),
     )
     .unwrap();
-    let step = action.split("\n  - ").nth(4).unwrap();
+    let step = action.split("\n  - ").nth(5).unwrap();
     assert!(step.contains("LIMIT_MB: \""), "{step}");
     let (_, run) = step.split_once("run: |\n").expect("run");
     let script: String = run
@@ -1104,4 +1162,19 @@ fn a_skipping_shard_runs_no_later_step_and_checks_out_what_the_script_calls_read
     for file in read.split('|').map(str::trim) {
         assert!(before.contains(&format!("          /{file}\n")), "{file}");
     }
+}
+
+/// #1563: the dependencies are optimised for the `test` job alone, by a config its cache is keyed on.
+#[test]
+fn only_the_test_job_optimises_the_dependencies() {
+    let text = workflow();
+    assert!(job(&text, "test").contains(
+        "uses: ./.github/actions/rust-cache\n      with:\n        config: .github/cargo-test.toml\n"
+    ));
+    assert_eq!(text.matches("config: .github/").count(), 1);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = std::fs::read_to_string(root.join(".github/cargo-test.toml")).unwrap();
+    assert!(config.contains("[profile.dev.package.\"*\"]\nopt-level = 2\n"));
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(!manifest.contains("opt-level"), "not for every build");
 }

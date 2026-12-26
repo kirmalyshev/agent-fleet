@@ -1427,7 +1427,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
-                programs: None,
+                programs: Vec::new(),
             },
         );
         let out = ps(&s, now, &Default::default());

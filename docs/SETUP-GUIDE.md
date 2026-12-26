@@ -146,7 +146,12 @@ agent-fleet setup --check
 agent-fleet ui
 ```
 
-`--check` should end with `Nothing to fix.`; if not, say what is left.
+If the last line of `--check` is `Nothing to fix.`, the fleet is ready, also with `!` lines above it:
+a `!` is a note, not a failure. Tell the person a note only when it needs something from them, in
+plain words. Else say what is left.
+
+If setup said that it opened the board in their browser, it is open: do not run `agent-fleet ui`
+again, which would open a second tab.
 
 The second command opens the board in the person's browser, already signed in, and answers
 `opened … in the browser`. It prints no secret. A fleet that has a name of its own needs
@@ -169,7 +174,8 @@ Then tell the person:
    not part of the fleet, and the fleet cannot write into it.
 3. Questions for them wait on the board, in **Inbox**, and they answer them there.
 4. What still waits for them, if anything, such as a sign-in or the question about the folder.
-5. What you installed and started. Settings are in the folder that setup named; `fleet.toml` there
+5. What you installed and started, and in which herdr workspaces: `fleet hub`, `fleet host` and
+   `coordinator`. Settings are in the folder that setup named; `fleet.toml` there
    says which agents run without asking.
 6. After the computer restarts, the fleet does not come back by itself. Ask your agent to run
    `agent-fleet setup` again.

@@ -204,12 +204,15 @@ fn cell(pr: Option<&OpenPr>, width: usize, colour: bool) -> String {
 /// The open PRs of `slug` (only yours when `mine`): one `gh pr list`. `AGENT_FLEET_GH` names the
 /// binary.
 pub fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    if crate::forge::to_ask(slug) != crate::forge::Forge::GitHub {
+        return Ok(Vec::new());
+    }
     let gh = crate::gh::bin();
-    let mut c = std::process::Command::new(&gh);
-    c.args([
+    let args = [
         "pr", "list", "-R", slug, "--state", "open", "--limit", "200",
-    ])
-    .args([
+    ];
+    let mut c = crate::gh::command(&gh, &args)?;
+    c.args([
         "--json",
         "number,title,headRefName,isDraft,url,mergeable,statusCheckRollup",
     ]);

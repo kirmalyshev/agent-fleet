@@ -3087,7 +3087,7 @@ pub(crate) mod tests {
             homebrew: false,
             ts: Utc::now(),
             started: None,
-            programs: None,
+            programs: Vec::new(),
         }
     }
 
