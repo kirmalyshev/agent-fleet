@@ -485,6 +485,12 @@ pub const NO_START: &str = "no agent can start here: ";
 /// The kind of the `HostStats.recent` entry that says the coordinator is away, and its words.
 pub const AWAY_KIND: &str = "away";
 pub const AWAY: &str = "T3 Code is not open: nobody hands out work; open T3 Code";
+/// The words where its server answers and refuses, or the fleet has no token to ask with. The
+/// command is what issues one; no path goes into a report.
+pub const AWAY_REFUSED: &str = "T3 Code does not let the fleet read the coordinator's chat: \
+     nobody hands out work; on that machine, write a new token from `t3 auth session issue \
+     --subject mcp-client --token-only` to the token file coordinator-seat.json names (the host's \
+     log says what was refused)";
 
 /// `Host.away` of one report: its entry of that kind.
 fn away(d: &crate::event::HostHealth) -> Option<String> {

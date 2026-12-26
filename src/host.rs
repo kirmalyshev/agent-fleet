@@ -948,12 +948,16 @@ impl Host {
         let mut recent = self.n.recent.lock().unwrap().clone();
         // Made for each report, not kept: it is no failure of a call, and ten others must not
         // push it out.
-        if self.cfg.mux.coordinator_away() {
+        if let Some(why) = self.cfg.mux.coordinator_away() {
+            let text = match why {
+                crate::mux::Away::Silent => crate::state::AWAY,
+                crate::mux::Away::Refused => crate::state::AWAY_REFUSED,
+            };
             recent.push(crate::event::HostError {
                 at: Utc::now(),
                 kind: crate::state::AWAY_KIND.into(),
                 subject: "coordinator".into(),
-                text: crate::state::AWAY.into(),
+                text: text.into(),
                 recovered_at: None,
             });
         }

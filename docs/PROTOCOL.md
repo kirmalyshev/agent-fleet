@@ -1264,7 +1264,8 @@ is otherwise up: its agents, tasks, leads and locks are judged as before. `ps` a
 the sentence, and `doctor` lists it as a `host` finding; nothing is told and no card is raised.
 
 A host whose coordinator sits in a T3 Code chat (#2227) adds `{kind: "away", subject:
-"coordinator"}` to a report while T3 Code has not answered for ten minutes. The hub folds it into
+"coordinator"}` to a report while it has not read the chat for ten minutes. Its text says which of
+two: no answer (open T3 Code), or an answer that refuses, or no token to ask with (renew it). The hub folds it into
 the host's `away`; a report without it clears it. `ps` shows the sentence in the host's row,
 `doctor` and the board as an `away` finding. It changes nothing else: cards reach the board and
 no spawn is refused.

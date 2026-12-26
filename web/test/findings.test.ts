@@ -19,7 +19,7 @@ test('the coordinator’s seat and a profile’s seat are explained apart', () =
   assert.match(file.next, /where the coordinator sits/);
   assert.equal(file.you, true);
   assert.notEqual(file.next, findingPlain('seat').next);
-  assert.match(findingPlain('away').next, /Open T3 Code/);
+  assert.match(findingPlain('away').next, /the detail says/);
 });
 
 test('the words’ backticks mark code', () => {

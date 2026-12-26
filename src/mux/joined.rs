@@ -17,6 +17,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use super::t3code::Unanswered;
 use super::{Mux, NotTaken, Pane, Panes, Shot, T3Code, T3Settings};
 use crate::seat::{At, Place, Read};
 
@@ -29,6 +30,27 @@ const LIMIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2_000
 /// How long the chat's server may give no answer before the host says T3 Code is not open: a
 /// restart or an update of the app is over well inside it.
 const AWAY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 600_000 });
+
+/// Why the coordinator's chat could not be read: a person helps each in another way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Away {
+    /// No connection to its server, or no answer in time.
+    Silent,
+    /// The server answered and refused, or there is no token to ask it with.
+    Refused,
+}
+
+/// The server took no connection or gave nothing back in time.
+#[derive(Debug)]
+struct NoAnswer;
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no answer within {LIMIT:?}")
+    }
+}
+
+impl std::error::Error for NoAnswer {}
 
 #[derive(Debug)]
 pub struct Joined {
@@ -45,8 +67,8 @@ struct SeatSide {
     server: Mutex<Option<(Place, Arc<T3Code>)>>,
     /// The last answer of a readable file: an unreadable one changes nothing.
     last: Mutex<Option<(Place, String)>>,
-    /// Since when the chat's server has given no answer about the chat.
-    silent: Mutex<Option<Instant>>,
+    /// Since when the chat could not be read, and why at the last try.
+    unread: Mutex<Option<(Instant, Away)>>,
     feed: OnceLock<watch::Sender<Shot>>,
     /// What is wrong now with the file, the server, or a second coordinator: each is read every
     /// two seconds and said when it begins or changes, not each time.
@@ -84,7 +106,7 @@ impl Joined {
                 instance: instance.into(),
                 server: Mutex::new(None),
                 last: Mutex::new(None),
-                silent: Mutex::new(None),
+                unread: Mutex::new(None),
                 feed: OnceLock::new(),
                 file_wrong: Said::default(),
                 server_wrong: Said::default(),
@@ -127,9 +149,11 @@ impl Joined {
         Box::pin(self.agents.lists(pane)).await
     }
 
-    pub(super) fn away(&self) -> bool {
-        let silent = self.seat.silent.lock().unwrap();
-        silent.is_some_and(|since| since.elapsed() >= AWAY_AFTER)
+    pub(super) fn away(&self) -> Option<Away> {
+        let unread = *self.seat.unread.lock().unwrap();
+        unread
+            .filter(|(since, _)| since.elapsed() >= AWAY_AFTER)
+            .map(|(_, why)| why)
     }
 
     pub(super) async fn subscribe(&self, subs: &Value) -> Result<super::herdr::Sub> {
@@ -198,7 +222,7 @@ impl SeatSide {
     /// with its state unknown.
     async fn panes(&self) -> Panes {
         let Some((place, thread)) = self.chat() else {
-            *self.silent.lock().unwrap() = None;
+            *self.unread.lock().unwrap() = None;
             return Panes::new();
         };
         let status = match self.server(&place) {
@@ -208,11 +232,15 @@ impl SeatSide {
         self.server_wrong
             .say(status.as_ref().err().map(|e| format!("T3 Code: {e:#}")));
         {
-            let mut silent = self.silent.lock().unwrap();
-            match &status {
-                Ok(_) => *silent = None,
-                Err(_) => _ = silent.get_or_insert_with(Instant::now),
-            }
+            let mut unread = self.unread.lock().unwrap();
+            *unread = status.as_ref().err().map(|e| {
+                let why = if e.is::<NoAnswer>() || e.is::<Unanswered>() {
+                    Away::Silent
+                } else {
+                    Away::Refused
+                };
+                (unread.map_or_else(Instant::now, |(since, _)| since), why)
+            });
         }
         let status = match status {
             Ok(Some(status)) => status,
@@ -279,7 +307,7 @@ impl SeatSide {
 async fn within_limit<T>(asked: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(LIMIT, asked)
         .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {LIMIT:?}")))
+        .unwrap_or_else(|_| Err(NoAnswer.into()))
 }
 
 #[cfg(test)]

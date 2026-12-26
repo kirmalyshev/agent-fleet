@@ -1590,17 +1590,22 @@ mod tests {
     #[tokio::test]
     async fn a_t3code_silent_for_long_is_said_and_taken_back_when_it_answers() {
         let dir = tempfile::tempdir().unwrap();
-        let shut = Arc::new(AtomicBool::new(true));
-        let now = shut.clone();
+        let refuses = Arc::new(AtomicBool::new(false));
+        let now = refuses.clone();
+        // No answer to the stub is an error reply: T3 Code is up and refuses.
         let (url, _) = crate::mux::serve(move |_, _| {
             (!now.load(Ordering::Relaxed)).then(|| json!({"thread": {"status": "idle"}}))
         })
         .await;
         std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
-        let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
-            "program": "claude", "url": url, "token_file": dir.path().join("tok"),
-            "thread": "mcp:chat"});
-        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        let seated_at = |url: &str| {
+            let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+                "program": "claude", "url": url, "token_file": dir.path().join("tok"),
+                "thread": "mcp:chat"});
+            std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        };
+        // Nothing listens there: T3 Code is closed.
+        seated_at("http://127.0.0.1:1");
         let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
         let report = || async {
             host.inventory().await.unwrap();
@@ -1611,18 +1616,32 @@ mod tests {
             let state = host.view().unwrap().state.clone();
             let now = Utc::now();
             let found = crate::doctor::findings(&state, now);
-            let said = found.iter().any(|f| f.kind == "away");
-            assert_eq!(
-                crate::ui::hosts(&state, now).contains(crate::state::AWAY),
-                said
-            );
+            let said = found.into_iter().find(|f| f.kind == "away");
+            let said = said.map(|f| f.detail);
+            if let Some(words) = &said {
+                assert!(crate::ui::hosts(&state, now).contains(words.as_str()));
+            }
             said
         };
-        assert!(!report().await, "a restart of the app is not said");
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert!(report().await);
-        shut.store(false, Ordering::Relaxed);
-        assert!(!report().await);
+        let long = || tokio::time::sleep(Duration::from_millis(600));
+        assert_eq!(report().await, None, "a restart of the app is not said");
+        long().await;
+        assert_eq!(report().await.as_deref(), Some(crate::state::AWAY));
+        seated_at(&url);
+        assert_eq!(report().await, None);
+
+        refuses.store(true, Ordering::Relaxed);
+        assert_eq!(report().await, None);
+        long().await;
+        assert_eq!(report().await.as_deref(), Some(crate::state::AWAY_REFUSED));
+        refuses.store(false, Ordering::Relaxed);
+        assert_eq!(report().await, None);
+
+        // T3 Code is open, and the fleet has no token to ask it with.
+        std::fs::remove_file(dir.path().join("tok")).unwrap();
+        assert_eq!(report().await, None);
+        long().await;
+        assert_eq!(report().await.as_deref(), Some(crate::state::AWAY_REFUSED));
     }
 
     /// #548: an `agent.up` that could not be written after a session change is written later.
