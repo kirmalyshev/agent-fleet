@@ -33,8 +33,7 @@ import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
 import {notGoal, sayNotAGoal} from '../goalNo.ts';
 import type {Item} from '../inbox.ts';
 import {Banner} from '@astryxdesign/core/Banner';
-import {useAnswers, useKept} from '../inboxStore.ts';
-import {AskCard, useActions, useBoardTruth, useCardGuards} from './Inbox.tsx';
+import {Asks, decisionsAddress, DecisionsPage, GoalDecisions} from './Decisions.tsx';
 import {agentsOf, Crumb, Dim, Section, Shape, Tagged, TaskRow, Title, Words, Yellow, type Paneof} from './goalParts.tsx';
 import {Sheet, type Column} from './Sheet.tsx';
 import type {Mark} from '../StateMark.tsx';
@@ -175,7 +174,13 @@ function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token
         const isWhole = rows.some(r => r.id === opened);
         return (
           <VStack key={name} gap={2}>
-            <Title>{name}</Title>
+            <HStack gap={3} hAlign="between" vAlign="center" wrap="wrap">
+              <Title>{name}</Title>
+              {/* No number of the made ones while the hub still reads its book. */}
+              {(project.decisions.open > 0 || project.decisions.made !== 0) && (
+                <Button size={isMobile ? 'md' : 'sm'} variant="secondary" href={decisionsAddress(name)} label={`Decisions: ${project.decisions.open} open${project.decisions.made === undefined ? '' : `, ${project.decisions.made} made`}`} />
+              )}
+            </HStack>
             {isMobile || !rows.length ? (
               <Card padding={0}>
                 <Grow items={rows} isWhole={isWhole} row={r => <PhoneGoal key={r.id} row={r} lead={r.lead ?? leadOf.get(r.id)} now={now} skew={skew} />} />
@@ -346,19 +351,6 @@ function Lists({board, goals, token, filter, onFilter, isByLead, now, skew}: {bo
 }
 
 // ---- One goal ----
-
-/** A goal's open questions, each with the Inbox's own card, on a computer. */
-function Asks({ids, board, token, skew, askedAt, paneOf}: {ids: string[]; board: Board; token: string; skew: number; askedAt: number; paneOf: Paneof}) {
-  const mine = useAnswers();
-  const kept = useKept();
-  const actions = useActions();
-  useBoardTruth(board, askedAt);
-  useCardGuards();
-  return ids.map(id => {
-    const item = board.inbox!.find(i => i.id === id)!;
-    return <AskCard key={id} item={item} board={board} token={token} skew={skew} kept={kept.cards[id] ?? {}} mine={mine[id]} isMarked={false} actions={actions} pane={paneOf(item.lead?.agent ?? item.ask.by)} />;
-  });
-}
 
 function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf}: {goal: GoalPage; board: Board; token: string; now: number; skew: number; askedAt: number; paneOf: Paneof}) {
   const {isMobile} = useAppShellMobile();
@@ -679,8 +671,15 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
       <WaitsForOthers others={goal.others} />
       {isReword && <Reword goal={goal} token={token} onClose={() => setReword(false)} />}
       <Tasks tasks={goal.tasks} lead={goal.lead} board={board} paneOf={paneOf} now={now} goal={isEnded ? undefined : goal.id} token={token} />
+      <GoalDecisions project={goal.project} decisions={goal.decisions} all={goal.decisionsAll} token={token} />
     </VStack>
   );
+}
+
+/** The decisions page, with the panes its cards link to. */
+function DecisionsFor(props: {project: string; board: Board; token: string; skew: number; askedAt: number}) {
+  const paneOf = usePanes(props.token, true);
+  return <DecisionsPage {...props} paneOf={paneOf} />;
 }
 
 export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: TabProps) {
@@ -704,6 +703,7 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
       </VStack>
     );
   }
+  if (to.page === 'decisions') return <DecisionsFor key={to.project} project={to.project} board={board} token={token} skew={skew} askedAt={askedAt ?? 0} />;
   if (to.page === 'none') return <WorkWithNoGoal key={to.project} project={to.project} token={token} now={now} />;
   if (to.page === 'history') return <OneHistory key={to.id} id={to.id} token={token} />;
   if (to.page === 'goal') return <OneGoal key={to.id} id={to.id} board={board} token={token} now={now} skew={skew} askedAt={askedAt ?? 0} />;

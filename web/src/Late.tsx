@@ -21,7 +21,7 @@ export function Loading({what, error}: {what: string; error: State['error']}) {
 export function useInboxGoals(board: Board, token: string, skew: number) {
   const {late, error} = useLate(!!board.goals);
   const {goals} = board;
-  const count = (goals?.waiting.length ?? 0) + (goals?.fresh.length ?? 0);
+  const count = (goals?.waiting.length ?? 0) + (goals?.fresh.length ?? 0) + (goals?.noted.length ?? 0);
   return {
     count,
     /** Things on goals that wait for the person. */
