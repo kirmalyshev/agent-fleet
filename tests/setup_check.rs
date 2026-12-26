@@ -6,6 +6,9 @@ mod common;
 
 use std::process::Command;
 
+/// An address nothing is given: a port bound and let go could go to another test's hub.
+const NO_HUB: &str = "http://127.0.0.1:1";
+
 #[test]
 fn a_new_machine_is_told_what_to_fix_and_nothing_is_written() {
     let t = tempfile::tempdir().unwrap();
@@ -22,11 +25,6 @@ fn a_new_machine_is_told_what_to_fix_and_nothing_is_written() {
         &bin.join("claude"),
         "#!/bin/sh\necho '{\"loggedIn\": false, \"email\": \"a@example.com\"}'\nexit 1\n",
     );
-    // Freed at once: nothing listens there.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
     let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
         .args(["setup", "--check"])
         .env_clear()
@@ -34,7 +32,7 @@ fn a_new_machine_is_told_what_to_fix_and_nothing_is_written() {
         .env("HOME", t.path())
         .env("AGENT_FLEET_CONFIG_DIR", &config)
         .env("AGENT_FLEET_HOME", &data)
-        .env("AGENT_FLEET_HUB", format!("http://127.0.0.1:{port}"))
+        .env("AGENT_FLEET_HUB", NO_HUB)
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
@@ -109,10 +107,6 @@ fn services_with_no_user_manager_are_refused_with_the_way_out_and_nothing_change
         common::write_script(&bin.join(name), "#!/bin/sh\nexit 0\n");
     }
     common::write_script(&bin.join("systemctl"), "#!/bin/sh\nexit 1\n");
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
     let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
         .args(["setup", "--service", "--agreed", "services"])
         .env_clear()
@@ -121,7 +115,7 @@ fn services_with_no_user_manager_are_refused_with_the_way_out_and_nothing_change
         .env("USER", "u")
         .env("AGENT_FLEET_CONFIG_DIR", &config)
         .env("AGENT_FLEET_HOME", &data)
-        .env("AGENT_FLEET_HUB", format!("http://127.0.0.1:{port}"))
+        .env("AGENT_FLEET_HUB", NO_HUB)
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
@@ -157,10 +151,6 @@ fn services_for_a_fleet_that_already_runs_are_refused_and_nothing_changes() {
     let units = t.path().join(".config/systemd/user");
     std::fs::create_dir_all(&units).unwrap();
     std::fs::write(units.join("agent-fleet-hub.service"), "by hand\n").unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap()
-        .port();
     let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
         .args(["setup", "--service", "--agreed", "services"])
         .env_clear()
@@ -168,7 +158,7 @@ fn services_for_a_fleet_that_already_runs_are_refused_and_nothing_changes() {
         .env("HOME", t.path())
         .env("AGENT_FLEET_CONFIG_DIR", &config)
         .env("AGENT_FLEET_HOME", &data)
-        .env("AGENT_FLEET_HUB", format!("http://127.0.0.1:{port}"))
+        .env("AGENT_FLEET_HUB", NO_HUB)
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&out.stdout);
