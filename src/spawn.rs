@@ -1165,6 +1165,7 @@ async fn run_spawn(
     let started = Utc::now();
     let sent = loop {
         agent_start(host, &r.name, &prof, pane).await?;
+        host.program_started(&r.agent);
         // #2237: a command the shell dropped, or a program that ended at once.
         // A role declared since is the agent's own word that it runs: never a second start then.
         if shell

@@ -505,6 +505,7 @@ impl Host {
         self.restart_start(agent, pane, &plan).await?;
         self.restart_move(id, Move::Started);
         self.restart_prove(agent, pane, &plan).await?;
+        self.program_started(agent);
         self.record_restart(agent, pane).await;
         Ok(())
     }
@@ -1260,6 +1261,174 @@ mod tests {
             crate::starts::read(&f.host.cfg.data_dir, AGENT),
             crate::starts::Read::Missing
         );
+    }
+
+    #[tokio::test]
+    async fn a_lead_is_told_once_of_a_bare_agent_with_no_record_over_a_host_restart() {
+        let f = fx(|_| {}).await;
+        spawned_into(&f, "w:1");
+        let told = || f.told("BLOCKED").len();
+        f.host.keep_starts(&mut Default::default()).await;
+        let first = told();
+        assert!(first > 0, "nobody was told");
+        // A host that started again knows from its file.
+        f.host.keep_starts(&mut Default::default()).await;
+        assert_eq!(told(), first);
+        let data = &f.host.cfg.data_dir;
+        let why = crate::starts::unrecorded(data, &f.host.view().unwrap().state, "h");
+        assert_eq!(why.len(), 1, "doctor names it: {why:?}");
+    }
+
+    #[tokio::test]
+    async fn a_record_of_an_unknown_source_is_completed_once_the_spawn_is_known() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".agent-fleet")).unwrap();
+        std::fs::write(repo.path().join(".agent-fleet/b.md"), "go").unwrap();
+        std::fs::write(
+            repo.path().join(".agent-fleet/fleet.toml"),
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\nargs = [\"--model\", \"sonnet\"]\n\
+             [[rules]]\nprofile = \"p\"\n",
+        )
+        .unwrap();
+        let checkouts = [("o/r".to_string(), repo.path().to_path_buf())].into();
+        let f = fx_in(|_| {}, checkouts).await;
+        let data = f.host.cfg.data_dir.clone();
+        let unknown = crate::starts::Record {
+            agent: AGENT.into(),
+            kind: "claude".into(),
+            lost: vec!["--model".into(), "--odd".into()],
+            origin: crate::starts::Origin::Fleet,
+            ..Default::default()
+        };
+        crate::starts::save(&data, &unknown);
+        let source = || match crate::starts::read(&data, AGENT) {
+            crate::starts::Read::Found(r) => *r,
+            other => panic!("{other:?}"),
+        };
+        f.host.keep_starts(&mut Default::default()).await;
+        assert_eq!(
+            source().source,
+            crate::starts::Source::Unknown,
+            "no spawn yet"
+        );
+
+        spawned_into(&f, "w:1");
+        f.host.keep_starts(&mut Default::default()).await;
+        let r = source();
+        assert_eq!(
+            r.source,
+            crate::starts::Source::Profile {
+                profile: "p".into(),
+                repo: "o/r".into()
+            }
+        );
+        assert_eq!(r.model.as_deref(), Some("sonnet"));
+        assert_eq!(r.lost, ["--odd"]);
+        assert!(r.env.contains_key("AGENT_FLEET_PROJECT"), "{:?}", r.env);
+    }
+
+    /// `agent` owns a task; `finished`: and has completed it.
+    fn owns_a_task(f: &Fx, agent: &str, task: &str, finished: bool) {
+        let by = || Actor {
+            kind: ActorKind::Agent,
+            id: agent.into(),
+        };
+        let mut events = vec![
+            ("task.created", json!({ "title": "t" })),
+            ("task.assigned", json!({ "agent": agent })),
+        ];
+        if finished {
+            events.push(("task.state", json!({ "state": "completed" })));
+        }
+        for (kind, data) in events {
+            let raw = json!({ "id": ulid::Ulid::new().to_string(), "v": 1, "ts": Utc::now(),
+                "actor": by(), "project": "p", "task": task, "type": kind, "data": data });
+            f.append(serde_json::from_value(raw).unwrap());
+        }
+    }
+
+    /// The log says this host spawned `agent` an hour ago and it never came up.
+    fn never_came_up(f: &Fx, agent: &str) {
+        let by = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let request: SpawnRequested = serde_json::from_value(json!({
+            "name": short(agent), "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let mut asked = Envelope::new(by(), "p", Known::SpawnRequested(Box::new(request)));
+        asked.ts = Utc::now() - chrono::Duration::hours(1);
+        let id = asked.id.clone();
+        let ts = asked.ts;
+        f.append(asked.into_event());
+        let answer = crate::event::SpawnResult {
+            agent: agent.into(),
+            ok: true,
+            pane: Some("w:9".into()),
+            worktree: None,
+            error: None,
+            branch: None,
+        };
+        let mut answered = Envelope::new(by(), "p", Known::SpawnResult(answer));
+        answered.re = Some(id);
+        answered.ts = ts;
+        f.append(answered.into_event());
+    }
+
+    #[tokio::test]
+    async fn an_agent_down_with_an_open_task_is_told_once_and_one_with_a_finished_task_not() {
+        let f = fx(|_| {}).await;
+        let (open, done) = ("agent:h/s/never", "agent:h/s/done");
+        never_came_up(&f, open);
+        never_came_up(&f, done);
+        owns_a_task(&f, open, "task:p/1", false);
+        owns_a_task(&f, done, "task:p/2", true);
+        let state = f.host.view().unwrap().state.clone();
+        assert!(!state.agents.remembers(open), "it never came up");
+        let mut looked = Default::default();
+        f.host.keep_starts(&mut looked).await;
+        let first = f.told("BLOCKED");
+        assert!(!first.is_empty(), "nobody was told");
+        assert!(first.iter().all(|m| m.text.starts_with(open)), "{first:?}");
+        // The next pass, and a host that started again.
+        f.host.keep_starts(&mut looked).await;
+        f.host.keep_starts(&mut Default::default()).await;
+        assert_eq!(f.told("BLOCKED").len(), first.len());
+    }
+
+    #[tokio::test]
+    async fn a_lead_is_told_once_where_the_list_of_the_told_cannot_be_written() {
+        let f = fx(|_| {}).await;
+        spawned_into(&f, "w:1");
+        // A folder stands where the file goes.
+        let list = f.host.cfg.data_dir.join("starts-told.json");
+        std::fs::create_dir_all(list.join("x")).unwrap();
+        let mut looked = Default::default();
+        f.host.keep_starts(&mut looked).await;
+        let first = f.told("BLOCKED").len();
+        assert!(first > 0, "nobody was told");
+        f.host.keep_starts(&mut looked).await;
+        assert_eq!(f.told("BLOCKED").len(), first);
+    }
+
+    #[tokio::test]
+    async fn a_healthy_agent_or_one_a_person_started_brings_no_message() {
+        // With the fleet's settings it gets its record; with no spawn it is a person's.
+        for spawned in [true, false] {
+            let f = fx(|f| {
+                if spawned {
+                    f.args = settings_args();
+                }
+            })
+            .await;
+            if spawned {
+                spawned_into(&f, "w:1");
+            }
+            f.host.keep_starts(&mut Default::default()).await;
+            assert!(f.told("BLOCKED").is_empty(), "spawned {spawned}");
+        }
     }
 
     #[tokio::test]
