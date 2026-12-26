@@ -1,15 +1,15 @@
 // The composer of one pane (#1465): a message written beside the terminal and sent whole, as one
 // paste and then Enter. The draft stays until the hub says it was typed.
-import {useEffect, useRef} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
-import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
 import {Composer, FIELD} from './Attach.tsx';
 import {isUploading} from './attach.ts';
 import {recalled, remembered, sends} from './composing.ts';
 import {UNCONFIRMED, cardOf, detachFile, paneField, setCard, useKept} from './inboxStore.ts';
 import type {Outcome} from './paneSocket.ts';
-import {typed, type Input} from './panes.ts';
+import {pasted, typed, type Input} from './panes.ts';
 
 /** The keys of a prompt's menu. */
 const MENU_KEYS: [name: string, input: Input][] = [
@@ -119,5 +119,53 @@ export function PaneComposer({agent, isPhone, isTouch, isLive, isBlocked, stateA
         }}
       />
     </VStack>
+  );
+}
+
+/**
+ * What was left unsent in a field this page no longer shows (#2093): pasted into the terminal, with
+ * no Enter, or thrown away. Each part goes once the hub says it was typed.
+ */
+export function KeptMessage({agent, isLive, send}: Pick<Props, 'agent' | 'isLive' | 'send'>) {
+  const field = paneField(agent);
+  const {draft = '', files = []} = useKept().cards[field] ?? {};
+  const [refused, setRefused] = useState<string | null>(null);
+  const [isSending, setSending] = useState(false);
+  const text = draft.trim();
+  const done = files.filter(file => file.phase === 'done' && file.file);
+  if (!text && !done.length) return null;
+
+  const discard = () => {
+    setCard(field, {draft: '', send: undefined});
+    files.forEach(file => detachFile(field, file.key));
+  };
+  const paste = () => {
+    setRefused(null);
+    const parts: [Input, () => void][] = [
+      ...(text ? [[pasted(text), () => setCard(field, {draft: '', send: undefined})] as [Input, () => void]] : []),
+      ...done.map((file): [Input, () => void] => [{type: 'file', file: file.file!}, () => detachFile(field, file.key)]),
+    ];
+    for (const [input, gone] of parts) {
+      const isOnItsWay = send(input, outcome => {
+        setSending(false);
+        if (outcome.how === 'typed') return gone();
+        setRefused(outcome.how === 'refused' ? outcome.why : UNCONFIRMED);
+      });
+      if (!isOnItsWay) return;
+      setSending(true);
+    }
+  };
+  const said = [text && `“${text}”`, done.length && `${done.length} ${done.length > 1 ? 'files' : 'file'}`].filter(Boolean).join(' and ');
+
+  return (
+    <HStack gap={2} vAlign="center" data-kept="" role="status">
+      <StackItem size="fill" style={{minWidth: 0}}>
+        <Text type="supporting" maxLines={1} hasTruncateTooltip="below">
+          {refused ? `Not pasted: ${refused}.` : `Not sent from the message field: ${said}`}
+        </Text>
+      </StackItem>
+      <Button size="sm" label="Paste" isDisabled={!isLive || isSending} style={{flexShrink: 0}} onClick={paste} />
+      <Button size="sm" variant="ghost" label="Discard" isDisabled={isSending} style={{flexShrink: 0}} onClick={discard} />
+    </HStack>
   );
 }

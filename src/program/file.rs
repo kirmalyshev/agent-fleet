@@ -76,6 +76,7 @@ const CAREFUL: Program = Program {
     cache_dir: None,
     ends_turn_with: None,
     turn_prompt: None,
+    newline: None,
     screen: ProgramScreen {
         blocking: None,
         state: StateReader::Unread,
@@ -121,6 +122,8 @@ struct File {
     /// Shipped files only: `init` writes a profile from `docs/fleet.example.toml`, which holds
     /// none for a program of this machine alone.
     offered: Option<Offered>,
+    /// What Shift+Enter types for it.
+    newline: Option<String>,
     coordinator: Option<Coordinate>,
     #[serde(default)]
     screen: ScreenFile,
@@ -274,6 +277,7 @@ fn parse(kind: &str, text: &str, shipped: bool) -> Result<Program> {
             ..CAREFUL.start
         },
         screen,
+        newline: file.newline.as_deref().map(leak),
         ..CAREFUL
     })
 }
@@ -407,6 +411,7 @@ mod tests {
             cache_dir,
             ends_turn_with,
             turn_prompt,
+            newline,
             screen,
             start,
             account,
@@ -417,6 +422,7 @@ mod tests {
         assert_eq!((k, process), ("omp", "omp"));
         assert!(offered == Offer::Alone && !queues_input);
         assert!(turn_prompt.is_none());
+        assert_eq!(newline, Some("\n"));
         assert!(compaction == Compaction::Before);
         assert!(cache_dir.is_none() && ends_turn_with.is_none() && sign_in.is_none());
         assert!(version_of.is_none());

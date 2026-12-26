@@ -52,6 +52,10 @@ pub struct HubConfig {
     /// Open the board's Inbox in this machine's browser when an ask lands there (#761).
     #[serde(default)]
     pub open_asks: bool,
+    /// The message field under a terminal of the board's Panes tab on a computer (#2093). A phone,
+    /// and a touch screen without a mouse, have it either way.
+    #[serde(default)]
+    pub pane_message_field: bool,
 }
 
 fn file(dir: &Path) -> PathBuf {
