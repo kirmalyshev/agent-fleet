@@ -1,4 +1,4 @@
-// The lines under a project's goals (#2166): what is folded away.
+// The lines under a project's goals (#2166): its work with no goal, and what is folded away.
 import {useState} from 'react';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack} from '@astryxdesign/core/Layout';
@@ -6,9 +6,9 @@ import {Divider} from '@astryxdesign/core/Divider';
 import {Link} from '@astryxdesign/core/Link';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Token} from '@astryxdesign/core/Token';
-import {ChevronDown, ChevronUp} from 'lucide-react';
+import {ChevronDown, ChevronRight, ChevronUp} from 'lucide-react';
 import {GOAL_PATHS, type GoalProject, type Reached} from '../goals.ts';
-import {ago, goalAddress, plural, short} from '../goalsView.ts';
+import {ago, goalAddress, noGoalAddress, plural, short} from '../goalsView.ts';
 import {isSettled, useAsked} from '../useAsked.ts';
 import {Dim, Words} from './goalParts.tsx';
 
@@ -16,17 +16,25 @@ export function ProjectFoot({project, token, now}: {project: GoalProject; token:
   const [isOpen, setOpen] = useState(false);
   const path = GOAL_PATHS.reached(project.name);
   const reached = useAsked<Reached>(path, token, 3000, isOpen);
-  if (!project.reached) return null;
+  const {open, working} = project.noGoal;
+  if (!project.reached && !open) return null;
   return (
     <>
       <Divider />
       <List hasDividers density="balanced">
-        <ListItem
+        {open > 0 && (
+          <ListItem
+            href={noGoalAddress(project.name)}
+            label={<Dim>{`Work with no goal: ${plural(open, 'open task')}${working ? `, ${working} in work` : ''}`}</Dim>}
+            endContent={<Icon icon={ChevronRight} />}
+          />
+        )}
+        {project.reached > 0 && <ListItem
           label={<Dim>{`${plural(project.reached, 'goal')} reached`}</Dim>}
           aria-expanded={isOpen}
           onClick={() => setOpen(!isOpen)}
           endContent={<Icon icon={isOpen ? ChevronUp : ChevronDown} />}
-        />
+        />}
         {isOpen && !reached && <ListItem label={<Dim>{isSettled(path, token) ? 'The hub did not give them. Asking again.' : 'Asking the hub…'}</Dim>} />}
         {isOpen && reached?.goals.map(g => (
           <ListItem

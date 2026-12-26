@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Page, Route} from 'playwright';
 import type {Board} from '../src/board.ts';
-import {change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, history, proposedPage, reached, WORDS, withGoals} from './goalsFixture.ts';
+import {change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, history, noGoal, proposedPage, reached, WORDS, withGoals} from './goalsFixture.ts';
 import {fakeHub, overflow} from './harness.ts';
 
 let board: Board = withGoals();
@@ -14,6 +14,7 @@ const {open} = fakeHub((path, query) => {
   if (path === '/board') return board;
   if (path === '/board/goals/history') return history();
   if (path === '/board/goals/reached') return reached();
+  if (path === '/board/goals/none') return noGoal();
   if (path === '/board/goals/goal') return query?.get('id') === GIFT_ID ? gift : page;
 });
 beforeEach(() => {
@@ -342,3 +343,23 @@ test('a history whose goal the hub does not give says so', () =>
     await tab.evaluate(to => void (location.hash = to), `${goal}/history`);
     await tab.getByRole('heading', {name: 'No history to show'}).waitFor();
   }, /404/));
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`work with no goal put under one, and a task taken off its goal, on ${name}`, () =>
+    at('goals', size, async (tab, sent) => {
+      await tab.getByRole('link', {name: /Work with no goal: 5 open tasks, 2 in work/}).click();
+      await tab.getByRole('heading', {name: 'Work with no goal'}).waitFor();
+      await tab.getByText('Update the payment library').waitFor();
+      await fits(tab);
+      await tab.getByRole('button', {name: 'Put under a goal'}).first().click();
+      await tab.getByRole('button', {name: 'Put it there'}).click();
+      await until(tab, () => sent.length === 1);
+      // A goal of this project comes first.
+      assert.deepEqual(without(sent[0]), {do: 'task', task: noGoal().tasks[0].id, goal: CHECKOUT});
+      await tab.evaluate(to => void (location.hash = to), goal);
+      await tab.getByRole('button', {name: 'Goal of “Card field: say what is wrong while it is typed”'}).click();
+      await tab.getByRole('menuitem', {name: 'Take it off this goal'}).click();
+      await until(tab, () => sent.length === 2);
+      assert.deepEqual(without(sent[1]), {do: 'task', task: goalPage().tasks.find(t => t.title.startsWith('Card field'))!.id});
+    }));
+}

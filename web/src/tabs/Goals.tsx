@@ -26,8 +26,9 @@ import {openStartNew, TitleStart} from '../StartNew.tsx';
 import {markOf} from '../StateMark.tsx';
 import {isSettled, useAsked} from '../useAsked.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Give, Reopen, Reword} from './GoalActs.tsx';
+import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Give, Reopen, Reword, TaskGoal} from './GoalActs.tsx';
 import {ProjectFoot} from './ProjectFoot.tsx';
+import {WorkWithNoGoal} from './NoGoal.tsx';
 import {OneHistory} from './History.tsx';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
 import {notGoal, sayNotAGoal} from '../goalNo.ts';
@@ -159,7 +160,7 @@ function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token
   const leadOf = new Map(goals.byLead.flatMap(g => g.goals.map(id => [id, g.lead] as const)));
   const shown = goals.rows.filter(r => matches(filter, r.text, r.project, r.lead && short(r.lead.agent)));
   // A project whose goals all ended still has its foot to show.
-  const hasFoot = (p: GoalProject) => !filter.trim() && p.reached > 0;
+  const hasFoot = (p: GoalProject) => !filter.trim() && (p.reached > 0 || p.noGoal.open > 0);
   // Every goal ended: leads with none still stand in "By lead".
   if (!goals.rows.length && !goals.projects.some(hasFoot)) return <EmptyState headingLevel={2} isCompact title="No open goal" description="Say in your own words what should be true in the end." />;
   if (!shown.length && !goals.projects.some(hasFoot)) return <EmptyState headingLevel={2} isCompact title="Nothing matches the filter" description="Clear the filter to see everything." />;
@@ -522,10 +523,12 @@ const KINDS = [['blocked', 'Blocked', 'stuck'], ['working', 'In work', 'working'
 /** How many of a group show before "n more". */
 const CAP = 5;
 
-function Tasks({tasks, lead, board, paneOf, now}: {tasks: GoalTask[]; lead?: Lead; board: Board; paneOf: Paneof; now: number}) {
+/** `goal`: the one they are under, where it has not ended. */
+function Tasks({tasks, lead, board, paneOf, now, goal, token}: {tasks: GoalTask[]; lead?: Lead; board: Board; paneOf: Paneof; now: number; goal?: string; token: string}) {
   const {isMobile} = useAppShellMobile();
   const [hasAgents, setAgents] = useState(false);
   const [open, setOpen] = useState<Partial<Record<GoalTask['kind'], boolean>>>({});
+  const others = board.goals!.rows.filter(r => r.id !== goal);
   const agents = new Set(tasks.flatMap(t => t.agents?.map(a => a.agent) ?? [])).size;
   return (
     <Section
@@ -547,7 +550,7 @@ function Tasks({tasks, lead, board, paneOf, now}: {tasks: GoalTask[]; lead?: Lea
                   <Heading level={5} accessibilityLevel={3} color="secondary">{`${title} ${of.length}`}</Heading>
                 </div>
               )}
-              {shown.length > 0 && <Grow items={shown} row={t => <TaskRow key={t.id} t={t} mark={mark} says={title} agents={hasAgents ? board : undefined} paneOf={paneOf} now={now} />} />}
+              {shown.length > 0 && <Grow items={shown} row={t => <TaskRow key={t.id} t={t} mark={mark} says={title} agents={hasAgents ? board : undefined} paneOf={paneOf} now={now} act={goal && t.kind !== 'done' ? <TaskGoal task={t} goals={others} token={token} /> : undefined} />} />}
               {of.length > shown.length && (
                 <List density="spacious">
                   <ListItem label={<Text color="secondary">{kind === 'done' ? `Done ${of.length}` : `${of.length - shown.length} more`}</Text>} endContent={<Icon icon={ChevronDown} color="secondary" size="sm" />} onClick={() => setOpen({...open, [kind]: true})} />
@@ -653,7 +656,7 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
       <Facts goal={goal} now={now} />
       <WaitsForOthers others={goal.others} />
       {isReword && <Reword goal={goal} token={token} onClose={() => setReword(false)} />}
-      <Tasks tasks={goal.tasks} lead={goal.lead} board={board} paneOf={paneOf} now={now} />
+      <Tasks tasks={goal.tasks} lead={goal.lead} board={board} paneOf={paneOf} now={now} goal={isEnded ? undefined : goal.id} token={token} />
     </VStack>
   );
 }
@@ -679,6 +682,7 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
       </VStack>
     );
   }
+  if (to.page === 'none') return <WorkWithNoGoal key={to.project} project={to.project} token={token} now={now} />;
   if (to.page === 'history') return <OneHistory key={to.id} id={to.id} token={token} />;
   if (to.page === 'goal') return <OneGoal key={to.id} id={to.id} board={board} token={token} now={now} skew={skew} />;
   return <Lists board={board} goals={goals} token={token} filter={filter} onFilter={onFilter} isByLead={to.page === 'leads'} now={now} skew={skew} />;

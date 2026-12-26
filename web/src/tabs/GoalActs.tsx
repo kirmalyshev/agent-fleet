@@ -7,12 +7,14 @@ import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {Dialog} from '@astryxdesign/core/Dialog';
 import {DropdownMenu} from '@astryxdesign/core/DropdownMenu';
+import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {useToast} from '@astryxdesign/core/Toast';
+import {Ellipsis} from 'lucide-react';
 import {pressId} from '../answers.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {MAX_CHARS, type Compare, type GoalPage, type GoalPress, type Run} from '../goals.ts';
@@ -209,6 +211,55 @@ export function Reopen({goal, token}: {goal: GoalPage; token: string}) {
     <>
       <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Reopen" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'reopen', goal: goal.id})} />
       <Failed press={press} />
+    </>
+  );
+}
+
+type Choice = {id: string; text: string};
+
+/** The goal a task is under: one is chosen, and the hub moves it there. */
+function UnderGoal({task, goals, token, onClose}: {task: {id: string; title: string}; goals: Choice[]; token: string; onClose: () => void}) {
+  const [goal, setGoal] = useState(goals[0]?.id ?? '');
+  const press = usePress(token);
+  return (
+    <Window title="Put under a goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Put it there" isOff={!goal} onPress={() => void press.send({do: 'task', task: task.id, goal}, onClose)} /></>}>
+      <Words>{task.title}</Words>
+      <Selector label="Goal" value={goal} onChange={setGoal} options={goals.map(g => ({value: g.id, label: g.text}))} />
+    </Window>
+  );
+}
+
+/** On a task with no goal. */
+export function PutUnder({task, goals, token}: {task: {id: string; title: string}; goals: Choice[]; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const [isOpen, setOpen] = useState(false);
+  if (!goals.length) return null;
+  return (
+    <>
+      <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Put under a goal" onClick={() => setOpen(true)} />
+      {isOpen && <UnderGoal task={task} goals={goals} token={token} onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
+/** On a goal's task: to another goal, or off this one. `goals`: the others. */
+export function TaskGoal({task, goals, token}: {task: {id: string; title: string}; goals: Choice[]; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const [isOpen, setOpen] = useState(false);
+  const press = usePress(token);
+  return (
+    <>
+      <DropdownMenu
+        button={{label: `Goal of “${task.title}”`, isIconOnly: true, icon: <Icon icon={Ellipsis} />, variant: 'ghost', size: isMobile ? 'md' : 'sm'}}
+        hasChevron={false}
+        alignment="end"
+        items={[
+          ...(goals.length ? [{label: 'Put under another goal', onClick: () => setOpen(true)}] : []),
+          {label: 'Take it off this goal', onClick: () => void press.send({do: 'task', task: task.id})},
+        ]}
+      />
+      <Failed press={press} />
+      {isOpen && <UnderGoal task={task} goals={goals} token={token} onClose={() => setOpen(false)} />}
     </>
   );
 }
