@@ -1,0 +1,1014 @@
+//! Goals (#2130): what should be true in the end, and which lead answers for it.
+//!
+//! Three tables, each one value with its own `next`: the phase (`GoalPhase`), who answers
+//! (`Answers`) and a change somebody asked for (`Asked`). The state holds the current version of
+//! the words alone; the older ones are in the log. Who may change the words is `words_rule`, and
+//! the events of other contexts come in through `State::goals_hear`.
+
+use super::*;
+use crate::event::{
+    Actor, BOARD_ACTOR, GoalChangeProposed, GoalChanged, GoalClosed, GoalCreated, GoalOutcome,
+    LookOutcome, PrPhase, PrState, TaskLooked, is_goal_id, over_goal_limit,
+};
+
+mod marks;
+#[allow(unused_imports)] // for the commands and the board (#2130)
+pub use marks::*;
+
+/// A goal. Once ended it keeps only what reopening it and the list of goals need: its project,
+/// words, phase and dates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Goal {
+    pub project: String,
+    // Ended goals keep their words: 1000 of them add 839 KB to a 3.4 MB snapshot, at 280
+    // characters a text (measured, #2150). The way out: read the words of old ones from the log.
+    pub words: GoalWords,
+    pub made: DateTime<Utc>,
+    /// When it last moved: work on it, a question, or its own start and reopening.
+    pub moved: DateTime<Utc>,
+    phase: GoalPhase,
+    #[serde(default, skip_serializing_if = "Answers::is_nobody")]
+    answers: Answers,
+    #[serde(default, skip_serializing_if = "Asked::is_none")]
+    asked: Asked,
+    /// The lead's own sentences on where it stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<Said>,
+    /// The open waits, by the id of their `goal.wait_added`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub waits: BTreeMap<String, GoalWait>,
+}
+
+/// The current version of a goal's words.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalWords {
+    /// The fold counts: 1 at the start.
+    pub version: u32,
+    pub text: String,
+    /// How we will know it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
+    pub by: String,
+    pub at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// They are the person's: written, given at Start new, or accepted by them. Nothing makes
+    /// them the lead's again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persons: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Said {
+    pub text: String,
+    pub by: String,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GoalWait {
+    pub what: String,
+    /// `operator`, or a name in words.
+    pub on: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<String>,
+    pub since: DateTime<Utc>,
+}
+
+/// What a task's `task.goal` and `task.looked` left on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskGoal {
+    pub goal: String,
+    /// The version of the day it was put under the goal: it counts as looked at for that one.
+    pub since: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looked: Option<Looked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Looked {
+    pub version: u32,
+    pub by: String,
+}
+
+/// How an actor stands to one goal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct By {
+    /// The operator, on the board.
+    pub person: bool,
+    pub root: bool,
+    /// It answers for this goal.
+    pub lead: bool,
+    /// It holds a lead's role.
+    pub any_lead: bool,
+}
+
+/// What an actor may do with the words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MayChange {
+    AtOnce,
+    /// Proposes, and the person decides.
+    Asks,
+    No,
+}
+
+/// The one rule of who may change the words. The coordinator asks the lead for the lead's own
+/// words in a tell, so there is no event for that.
+pub fn words_rule(persons: bool, by: By) -> MayChange {
+    if by.person {
+        MayChange::AtOnce
+    } else if persons && (by.lead || by.root) {
+        MayChange::Asks
+    } else if !persons && by.lead {
+        MayChange::AtOnce
+    } else {
+        MayChange::No
+    }
+}
+
+/// A lead's proposal to close, as the goal holds it while it waits for the person.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Closing {
+    /// The `goal.close_proposed`.
+    pub id: String,
+    pub version: u32,
+    pub by: String,
+    pub at: DateTime<Utc>,
+    pub reached: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<String>,
+}
+
+/// Table 1. `Reached` and `Dropped` are left only by a reopening that names their close.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum GoalPhase {
+    /// Written by the coordinator for work that was already open.
+    Proposed,
+    Open,
+    Closing(Closing),
+    Reached {
+        /// The `goal.closed`.
+        closed: String,
+        at: DateTime<Utc>,
+    },
+    Dropped {
+        closed: String,
+        at: DateTime<Utc>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PhaseEvent<'a> {
+    /// `goal.accepted`.
+    Accept,
+    /// A new version of the words; who may write one is `words_rule`'s.
+    NewWords,
+    /// `goal.given` to another lead.
+    Given,
+    /// `goal.close_proposed`, by a lead that has confirmed the current version.
+    Propose(Closing),
+    Return {
+        re: &'a str,
+        actor: &'a str,
+    },
+    Close {
+        re: Option<&'a str>,
+        outcome: GoalOutcome,
+        id: &'a str,
+        at: DateTime<Utc>,
+    },
+    Reopen {
+        re: &'a str,
+    },
+}
+
+impl GoalPhase {
+    pub fn ended(&self) -> bool {
+        matches!(self, Self::Reached { .. } | Self::Dropped { .. })
+    }
+
+    /// The transition table. `None`: refused. A move that may happen and leaves the phase as it
+    /// is returns it.
+    pub fn next(&self, e: &PhaseEvent, by: By) -> Option<GoalPhase> {
+        use PhaseEvent as E;
+        let ends = |outcome: GoalOutcome, id: &str, at| {
+            let closed = id.to_string();
+            match outcome {
+                GoalOutcome::Reached => Self::Reached { closed, at },
+                GoalOutcome::Dropped => Self::Dropped { closed, at },
+            }
+        };
+        Some(match (self, e) {
+            (Self::Proposed, E::Accept) if by.person => Self::Open,
+            (Self::Open | Self::Closing(_), E::Accept) if by.person => self.clone(),
+            (Self::Proposed | Self::Open, E::NewWords) => self.clone(),
+            // The proposal to close was about the old words.
+            (Self::Closing(_), E::NewWords) => Self::Open,
+            (Self::Proposed | Self::Open, E::Given) if by.person || by.root => self.clone(),
+            // The new lead has not said it.
+            (Self::Closing(_), E::Given) if by.person || by.root => Self::Open,
+            (Self::Open, E::Propose(c)) if by.lead => Self::Closing(c.clone()),
+            (Self::Closing(c), E::Return { re, actor })
+                if *re == c.id && (by.person || *actor == c.by) =>
+            {
+                Self::Open
+            }
+            (
+                Self::Closing(c),
+                E::Close {
+                    re: Some(re),
+                    outcome,
+                    id,
+                    at,
+                },
+            ) if *re == c.id && by.person => ends(*outcome, id, *at),
+            (
+                Self::Open | Self::Closing(_),
+                E::Close {
+                    re: None,
+                    outcome,
+                    id,
+                    at,
+                },
+            ) if by.person => ends(*outcome, id, *at),
+            (
+                Self::Proposed,
+                E::Close {
+                    re: None,
+                    outcome: GoalOutcome::Dropped,
+                    id,
+                    at,
+                },
+            ) if by.person || by.root => ends(GoalOutcome::Dropped, id, *at),
+            (Self::Reached { closed, .. } | Self::Dropped { closed, .. }, E::Reopen { re })
+                if re == closed && by.person =>
+            {
+                Self::Open
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// Table 2: who answers, and what this lead has confirmed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Answers {
+    #[default]
+    Nobody,
+    Unconfirmed {
+        lead: String,
+    },
+    Confirmed {
+        lead: String,
+        version: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AnswersEvent<'a> {
+    Given {
+        lead: &'a str,
+    },
+    /// `goal.confirmed` of `version` by `actor`, while `current` is the newest.
+    Confirm {
+        actor: &'a str,
+        version: u32,
+        current: u32,
+    },
+    /// `actor` wrote `version` of its own words, at once: it has read what it wrote.
+    Wrote {
+        actor: &'a str,
+        version: u32,
+    },
+    /// A new session under `agent`: it has read nothing yet.
+    NewSession {
+        agent: &'a str,
+    },
+    Ended,
+}
+
+impl Answers {
+    fn is_nobody(&self) -> bool {
+        *self == Self::Nobody
+    }
+
+    pub fn lead(&self) -> Option<&str> {
+        match self {
+            Self::Nobody => None,
+            Self::Unconfirmed { lead } | Self::Confirmed { lead, .. } => Some(lead),
+        }
+    }
+
+    /// The transition table. `None`: refused, or nothing to change. Who may give a goal is the
+    /// phase table's.
+    pub fn next(&self, e: AnswersEvent) -> Option<Answers> {
+        use AnswersEvent as E;
+        Some(match (self, e) {
+            (_, E::Given { lead }) if self.lead() != Some(lead) => {
+                Self::Unconfirmed { lead: lead.into() }
+            }
+            (
+                Self::Unconfirmed { lead } | Self::Confirmed { lead, .. },
+                E::Confirm {
+                    actor,
+                    version,
+                    current,
+                },
+            ) if actor == lead && version == current => Self::Confirmed {
+                lead: lead.clone(),
+                version,
+            },
+            (
+                Self::Unconfirmed { lead } | Self::Confirmed { lead, .. },
+                E::Wrote { actor, version },
+            ) if actor == lead => Self::Confirmed {
+                lead: lead.clone(),
+                version,
+            },
+            (Self::Confirmed { lead, .. }, E::NewSession { agent }) if agent == lead => {
+                Self::Unconfirmed { lead: lead.clone() }
+            }
+            (Self::Unconfirmed { .. } | Self::Confirmed { .. }, E::Ended) => Self::Nobody,
+            _ => return None,
+        })
+    }
+}
+
+/// A change of the person's words that waits for their yes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Proposal {
+    /// The `goal.change_proposed`.
+    pub id: String,
+    /// The version it stands on.
+    pub on: u32,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
+    pub why: String,
+    pub by: String,
+}
+
+/// Table 3: a change somebody asked for. A goal has at most one.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Asked {
+    #[default]
+    None,
+    Waiting(Proposal),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum AskedEvent<'a> {
+    /// Who may ask, on which version and in which phase is checked before it gets here.
+    Propose(Proposal),
+    Accept {
+        re: &'a str,
+    },
+    Refuse {
+        re: &'a str,
+        actor: &'a str,
+    },
+    /// New words, another lead or the goal's end: what was asked is about something else now.
+    Fall,
+}
+
+impl Asked {
+    fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+
+    /// The transition table. `None`: refused.
+    pub fn next(&self, e: &AskedEvent, by: By) -> Option<Asked> {
+        use AskedEvent as E;
+        Some(match (self, e) {
+            (Self::None, E::Propose(p)) => Self::Waiting(p.clone()),
+            (Self::Waiting(p), E::Accept { re }) if *re == p.id && by.person => Self::None,
+            (Self::Waiting(p), E::Refuse { re, actor })
+                if *re == p.id && (by.person || *actor == p.by) =>
+            {
+                Self::None
+            }
+            (Self::Waiting(_), E::Fall) => Self::None,
+            _ => return None,
+        })
+    }
+}
+
+/// The words after a change of `now`: a missing `text` or `known` stays, an empty `known` takes
+/// it away. `None`: an empty text, or the same words as now.
+fn new_words(
+    now: &GoalWords,
+    text: Option<&str>,
+    known: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let text = match text {
+        Some(t) if t.trim().is_empty() => return None,
+        Some(t) => t.to_string(),
+        None => now.text.clone(),
+    };
+    let known = match known {
+        Some(k) => Some(k.to_string()).filter(|k| !k.trim().is_empty()),
+        None => now.known.clone(),
+    };
+    (text != now.text || known != now.known).then_some((text, known))
+}
+
+/// `again` names an older version and the hub copied its words into the event.
+fn again_stands(again: Option<u32>, text: Option<&str>, current: u32) -> bool {
+    again.is_none_or(|n| n >= 1 && n < current && text.is_some())
+}
+
+impl Goal {
+    // The three below are for the commands and the board (#2130).
+    #[allow(dead_code)]
+    pub fn phase(&self) -> &GoalPhase {
+        &self.phase
+    }
+
+    #[allow(dead_code)]
+    pub fn answers(&self) -> &Answers {
+        &self.answers
+    }
+
+    #[allow(dead_code)]
+    pub fn asked(&self) -> &Asked {
+        &self.asked
+    }
+
+    fn set_words(&mut self, text: String, known: Option<String>, words: GoalWords) {
+        self.words = GoalWords {
+            version: self.words.version + 1,
+            text,
+            known,
+            ..words
+        };
+    }
+
+    /// The proposal that waits falls.
+    fn fall(&mut self) {
+        if let Some(next) = self.asked.next(&AskedEvent::Fall, By::default()) {
+            self.asked = next;
+        }
+    }
+
+    /// Drops what an ended goal does not need.
+    fn end(&mut self) {
+        if let Some(next) = self.answers.next(AnswersEvent::Ended) {
+            self.answers = next;
+        }
+        self.fall();
+        self.said = None;
+        self.waits.clear();
+        self.words.why = None;
+    }
+
+    fn change(&mut self, e: &Event, d: &GoalChanged, by: By) {
+        let now = &self.words;
+        if d.on != now.version
+            || words_rule(now.persons, by) != MayChange::AtOnce
+            || !again_stands(d.again, d.text.as_deref(), now.version)
+        {
+            return;
+        }
+        let Some((text, known)) = new_words(now, d.text.as_deref(), d.known.as_deref()) else {
+            return;
+        };
+        let Some(phase) = self.phase.next(&PhaseEvent::NewWords, by) else {
+            return;
+        };
+        let words = GoalWords {
+            by: e.actor.id.clone(),
+            at: e.ts,
+            why: d.why.clone(),
+            persons: now.persons || by.person,
+            ..now.clone()
+        };
+        let own = !self.words.persons && by.lead;
+        self.set_words(text, known, words);
+        self.phase = phase;
+        self.fall();
+        let wrote = AnswersEvent::Wrote {
+            actor: &e.actor.id,
+            version: self.words.version,
+        };
+        if let Some(next) = self.answers.next(wrote).filter(|_| own) {
+            self.answers = next;
+        }
+    }
+
+    fn propose(&mut self, e: &Event, d: &GoalChangeProposed, by: By) {
+        let now = &self.words;
+        // A goal that is Closing takes no proposal: the person sees one question at a time.
+        if self.phase != GoalPhase::Open
+            || d.on != now.version
+            || words_rule(now.persons, by) != MayChange::Asks
+            || !again_stands(d.again, d.text.as_deref(), now.version)
+        {
+            return;
+        }
+        let Some((text, known)) = new_words(now, d.text.as_deref(), d.known.as_deref()) else {
+            return;
+        };
+        let proposal = Proposal {
+            id: e.id.clone(),
+            on: d.on,
+            text,
+            known,
+            why: d.why.clone(),
+            by: e.actor.id.clone(),
+        };
+        if let Some(next) = self.asked.next(&AskedEvent::Propose(proposal), by) {
+            self.asked = next;
+        }
+    }
+
+    fn accept_change(&mut self, e: &Event, re: &str, by: By) {
+        let Asked::Waiting(p) = self.asked.clone() else {
+            return;
+        };
+        let (Some(asked), Some(phase)) = (
+            self.asked.next(&AskedEvent::Accept { re }, by),
+            self.phase.next(&PhaseEvent::NewWords, by),
+        ) else {
+            return;
+        };
+        let words = GoalWords {
+            by: p.by,
+            at: e.ts,
+            why: Some(p.why),
+            persons: true,
+            ..self.words.clone()
+        };
+        self.set_words(p.text, p.known, words);
+        self.asked = asked;
+        self.phase = phase;
+    }
+
+    fn give(&mut self, lead: &str, by: By) {
+        let (Some(answers), Some(phase)) = (
+            self.answers.next(AnswersEvent::Given { lead }),
+            self.phase.next(&PhaseEvent::Given, by),
+        ) else {
+            return;
+        };
+        self.answers = answers;
+        self.phase = phase;
+        self.fall();
+    }
+
+    fn propose_close(&mut self, closing: Closing, by: By) {
+        let confirmed = Answers::Confirmed {
+            lead: closing.by.clone(),
+            version: self.words.version,
+        };
+        if closing.version != self.words.version
+            || self.answers != confirmed
+            || !self.asked.is_none()
+        {
+            return;
+        }
+        if let Some(next) = self.phase.next(&PhaseEvent::Propose(closing), by) {
+            self.phase = next;
+        }
+    }
+
+    fn close(&mut self, e: &Event, d: &GoalClosed, by: By) {
+        let close = PhaseEvent::Close {
+            re: e.re.as_deref(),
+            outcome: d.outcome,
+            id: &e.id,
+            at: e.ts,
+        };
+        if let Some(next) = self.phase.next(&close, by) {
+            self.phase = next;
+            self.end();
+        }
+    }
+}
+
+/// What other contexts tell goals. Goals keeps no copy of who is up: it asks `State`.
+pub(crate) enum Heard<'a> {
+    /// A new session under this name (`agent.up` of a new life, or a successor taking it).
+    NewSession(&'a str),
+    /// An `agent.renamed` that moves names by hand (`rename` and `succeed` swap the whole state).
+    Renamed { from: &'a str, to: &'a str },
+    /// A `pr.state`, before it is folded.
+    Pr(&'a PrState, DateTime<Utc>),
+    /// An event that may be a move of a goal, after it is folded.
+    Event(&'a Event, &'a Known),
+}
+
+impl State {
+    /// The one way another context's event reaches goals.
+    pub(crate) fn goals_hear(&mut self, heard: Heard) {
+        match heard {
+            // Most logs and most events have no goal to tell; a rename also moves `created_by`.
+            Heard::Pr(..) | Heard::Event(..) if self.goals.is_empty() => {}
+            Heard::NewSession(agent) => {
+                for g in self.goals.values_mut() {
+                    if let Some(next) = g.answers.next(AnswersEvent::NewSession { agent }) {
+                        g.answers = next;
+                    }
+                }
+            }
+            Heard::Renamed { from, to } => self.goals_renamed(from, to),
+            Heard::Pr(d, at) => self.goals_pr(d, at),
+            Heard::Event(e, k) => {
+                // Only what the fold took: a refused event moves nothing.
+                let task = match k {
+                    Known::TaskAssigned(_) => e.task.clone().filter(|id| {
+                        (self.tasks.get(id)).is_some_and(|t| t.attempt() == Some(e.id.as_str()))
+                    }),
+                    Known::TaskState(_) => e.task.clone().filter(|id| {
+                        (self.tasks.get(id)).is_some_and(|t| t.terminal() == Some(e.id.as_str()))
+                    }),
+                    Known::BlockerRaised(_) | Known::DepAdded(_) | Known::AskRaised(_) => {
+                        e.task.clone()
+                    }
+                    Known::AskAnswered(_) => (e.re.as_ref())
+                        .and_then(|re| self.asks.get(re))
+                        .filter(|a| a.ask().task.is_some() && a.open().is_none())
+                        .and_then(|a| a.ask().task.clone()),
+                    _ => None,
+                };
+                if let Some(task) = task {
+                    self.goal_moved(&task, e.ts);
+                }
+            }
+        }
+    }
+
+    fn goal_moved(&mut self, task: &str, at: DateTime<Utc>) {
+        let goal = self.tasks.get(task).and_then(|t| t.goal.as_ref());
+        if let Some(g) = goal.and_then(|tg| self.goals.get_mut(&tg.goal))
+            && !g.phase.ended()
+        {
+            g.moved = g.moved.max(at);
+        }
+    }
+
+    fn goals_renamed(&mut self, from: &str, to: &str) {
+        let swap = |id: &mut String| {
+            if id == from {
+                *id = to.to_string();
+            }
+        };
+        for g in self.goals.values_mut() {
+            swap(&mut g.words.by);
+            match &mut g.answers {
+                Answers::Nobody => {}
+                Answers::Unconfirmed { lead } | Answers::Confirmed { lead, .. } => swap(lead),
+            }
+            if let Asked::Waiting(p) = &mut g.asked {
+                swap(&mut p.by);
+            }
+            if let GoalPhase::Closing(c) = &mut g.phase {
+                swap(&mut c.by);
+            }
+            if let Some(s) = &mut g.said {
+                swap(&mut s.by);
+            }
+        }
+        for t in self.tasks.values_mut() {
+            if let Some(by) = &mut t.created_by {
+                swap(by);
+            }
+            if let Some(looked) = t.goal.as_mut().and_then(|g| g.looked.as_mut()) {
+                swap(&mut looked.by);
+            }
+        }
+    }
+
+    /// A PR opened, merged or closed moves the goals of the tasks its implementer, or the lead
+    /// that wrote it, owns or last owned: a PR names no task. Finished ones too, as a task is often
+    /// done before its merge.
+    fn goals_pr(&mut self, d: &PrState, at: DateTime<Utc>) {
+        let key = Self::verdict_key(&d.repo, d.pr);
+        let was = self.pr_states.get(&key);
+        let moved = was.is_none_or(|o| {
+            let draft = |p| matches!(p, PrPhase::Open | PrPhase::Draft);
+            o.at <= at
+                && o.state.state != d.state
+                && o.state.state.may_become(d.state)
+                && !(draft(o.state.state) && draft(d.state))
+        });
+        let Some(open) = self.open_pr(&d.repo, d.pr).filter(|_| moved) else {
+            return;
+        };
+        let authors: Vec<String> = match &open.implementer {
+            Some(i) => vec![i.clone()],
+            None => open.lead_authors.clone(),
+        };
+        let tasks: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|(_, t)| {
+                t.goal.is_some()
+                    && (t.owner_or_last_owner()).is_some_and(|o| authors.iter().any(|a| a == o))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for task in tasks {
+            self.goal_moved(&task, at);
+        }
+    }
+
+    /// How `actor` stands to `goal` (none: a goal that is not made yet).
+    fn goal_by(&self, actor: &Actor, goal: Option<&Goal>) -> By {
+        let agent = actor.kind == ActorKind::Agent;
+        let id = actor.id.as_str();
+        By {
+            person: actor.kind == ActorKind::Human && id == BOARD_ACTOR,
+            root: agent && self.is_root(id),
+            lead: agent && goal.is_some_and(|g| g.answers.lead() == Some(id)),
+            any_lead: agent && self.roles.get(id).is_some_and(|r| is_lead_level(r.level)),
+        }
+    }
+
+    /// Who may say which goal a task hangs on: its owner, the agent that made it, the leads above
+    /// either, the coordinator and the person.
+    fn may_set_goal(&self, actor: &Actor, task: &Task) -> bool {
+        let by = self.goal_by(actor, None);
+        by.person
+            || by.root
+            || actor.kind == ActorKind::Agent
+                && [task.owner(), task.created_by.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|who| who == actor.id || self.chain(who).contains(&actor.id.as_str()))
+    }
+
+    fn create_goal(&mut self, e: &Event, d: &GoalCreated) {
+        // One name in the whole fleet: a second goal under it changes nothing.
+        if !is_goal_id(&d.goal) || self.goals.contains_key(&d.goal) || d.text.trim().is_empty() {
+            return;
+        }
+        let by = self.goal_by(&e.actor, None);
+        let may = if d.proposed {
+            by.root
+        } else {
+            by.person || by.root || by.any_lead
+        };
+        if !may {
+            return;
+        }
+        let answers = if by.any_lead && !by.root && !d.proposed {
+            Answers::Confirmed {
+                lead: e.actor.id.clone(),
+                version: 1,
+            }
+        } else {
+            Answers::Nobody
+        };
+        self.goals.insert(
+            d.goal.clone(),
+            Goal {
+                project: d.project.clone(),
+                words: GoalWords {
+                    version: 1,
+                    text: d.text.clone(),
+                    known: d.known.clone().filter(|k| !k.trim().is_empty()),
+                    by: e.actor.id.clone(),
+                    at: e.ts,
+                    why: None,
+                    // A text from Start new is the person's, whoever writes it down.
+                    persons: !d.proposed && (by.person || e.re.is_some()),
+                },
+                made: e.ts,
+                moved: e.ts,
+                phase: if d.proposed {
+                    GoalPhase::Proposed
+                } else {
+                    GoalPhase::Open
+                },
+                answers,
+                asked: Asked::None,
+                said: None,
+                waits: BTreeMap::new(),
+            },
+        );
+    }
+
+    /// The goal `id` and how the writer of `e` stands to it.
+    fn goal_for(&mut self, id: &str, e: &Event) -> Option<(&mut Goal, By)> {
+        let by = self.goal_by(&e.actor, self.goals.get(id));
+        Some((self.goals.get_mut(id)?, by))
+    }
+
+    pub(super) fn fold_goals(&mut self, e: &Event, k: &Known) {
+        if over_goal_limit(k).is_some() {
+            return;
+        }
+        let re = e.re.as_deref();
+        match k {
+            Known::GoalCreated(d) => self.create_goal(e, d),
+            Known::GoalChanged(d) => {
+                if let Some((g, by)) = self.goal_for(&d.goal, e) {
+                    g.change(e, d, by);
+                }
+            }
+            Known::GoalChangeProposed(d) => {
+                if let Some((g, by)) = self.goal_for(&d.goal, e) {
+                    g.propose(e, d, by);
+                }
+            }
+            Known::GoalChangeAccepted(d) => {
+                if let Some(((g, by), re)) = self.goal_for(&d.goal, e).zip(re) {
+                    g.accept_change(e, re, by);
+                }
+            }
+            Known::GoalChangeRefused(d) => {
+                if let Some(((g, by), re)) = self.goal_for(&d.goal, e).zip(re)
+                    && let Some(next) = g.asked.next(
+                        &AskedEvent::Refuse {
+                            re,
+                            actor: &e.actor.id,
+                        },
+                        by,
+                    )
+                {
+                    g.asked = next;
+                }
+            }
+            Known::GoalAccepted(d) => {
+                if let Some((g, by)) = self.goal_for(&d.goal, e)
+                    && d.version == g.words.version
+                    && let Some(next) = g.phase.next(&PhaseEvent::Accept, by)
+                {
+                    g.phase = next;
+                    g.words.persons = true;
+                }
+            }
+            Known::GoalGiven(d) => {
+                if let Some((g, by)) = self.goal_for(&d.goal, e) {
+                    g.give(&d.lead, by);
+                }
+            }
+            Known::GoalConfirmed(d) => {
+                if let Some((g, by)) = self.goal_for(&d.goal, e)
+                    && by.lead
+                    && let Some(next) = g.answers.next(AnswersEvent::Confirm {
+                        actor: &e.actor.id,
+                        version: d.version,
+                        current: g.words.version,
+                    })
+                {
+                    g.answers = next;
+                }
+            }
+            Known::GoalMoved(d) => {
+                if let Some((g, by)) = self.goal_for(&d.goal, e)
+                    && (by.person || by.root || by.lead)
+                    && !g.phase.ended()
+                {
+                    g.project = d.project.clone();
+                }
+            }
+            Known::GoalSaid(d) => {
+                if let Some((g, by)) = self.goal_for(&d.goal, e)
+                    && by.lead
+                    && !g.phase.ended()
+                    && !d.text.trim().is_empty()
+                {
+                    g.said = Some(Said {
+                        text: d.text.clone(),
+                        by: e.actor.id.clone(),
+                        at: e.ts,
+                    });
+                }
+            }
+            Known::GoalWaitAdded(d) => {
+                if let Some((g, by)) = self.goal_for(&d.goal, e)
+                    && (by.person || by.root || by.lead)
+                    && !g.phase.ended()
+                {
+                    g.waits.insert(
+                        e.id.clone(),
+                        GoalWait {
+                            what: d.what.clone(),
+                            on: d.on.clone(),
+                            pr: d.pr.clone(),
+                            since: d.since.unwrap_or(e.ts),
+                        },
+                    );
+                }
+            }
+            Known::GoalWaitEnded(_) => {
+                let Some(re) = re else { return };
+                let Some(id) = (self.goals.iter())
+                    .find(|(_, g)| g.waits.contains_key(re))
+                    .map(|(id, _)| id.clone())
+                else {
+                    return;
+                };
+                // The hub ends a wait when its PR is merged or closed.
+                let hub = e.actor.kind == ActorKind::Hub;
+                if let Some((g, by)) = self.goal_for(&id, e)
+                    && (hub || by.person || by.root || by.lead)
+                {
+                    g.waits.remove(re);
+                }
+            }
+            Known::GoalCloseProposed(d) => {
+                let closing = Closing {
+                    id: e.id.clone(),
+                    version: d.version,
+                    by: e.actor.id.clone(),
+                    at: e.ts,
+                    reached: d.reached.clone(),
+                    left: d.left.clone(),
+                };
+                if let Some((g, by)) = self.goal_for(&d.goal, e) {
+                    g.propose_close(closing, by);
+                }
+            }
+            Known::GoalReturned(d) => {
+                if let Some(((g, by), re)) = self.goal_for(&d.goal, e).zip(re)
+                    && let Some(next) = g.phase.next(
+                        &PhaseEvent::Return {
+                            re,
+                            actor: &e.actor.id,
+                        },
+                        by,
+                    )
+                {
+                    g.phase = next;
+                }
+            }
+            Known::GoalClosed(d) => {
+                if let Some((g, by)) = self.goal_for(&d.goal, e) {
+                    g.close(e, d, by);
+                }
+            }
+            Known::GoalReopened(d) => {
+                if let Some(((g, by), re)) = self.goal_for(&d.goal, e).zip(re)
+                    && let Some(next) = g.phase.next(&PhaseEvent::Reopen { re }, by)
+                {
+                    g.phase = next;
+                    g.moved = e.ts;
+                }
+            }
+            Known::TaskGoalSet(d) => self.set_task_goal(e, d.goal.as_deref()),
+            Known::TaskLooked(d) => self.task_looked(e, d),
+            _ => {}
+        }
+    }
+
+    fn set_task_goal(&mut self, e: &Event, goal: Option<&str>) {
+        let Some(id) = e.task.as_deref() else { return };
+        if !(self.tasks.get(id)).is_some_and(|t| self.may_set_goal(&e.actor, t)) {
+            return;
+        }
+        let new = match goal {
+            None => None,
+            Some(goal) => match self.goals.get(goal).filter(|g| !g.phase.ended()) {
+                Some(g) => Some(TaskGoal {
+                    goal: goal.into(),
+                    since: g.words.version,
+                    looked: None,
+                }),
+                None => return,
+            },
+        };
+        let Some(task) = self.tasks.get_mut(id) else {
+            return;
+        };
+        // The same goal again changes nothing: what the lead said of it stands.
+        if task.goal.as_ref().map(|g| &g.goal) != new.as_ref().map(|g| &g.goal) {
+            task.goal = new;
+            self.goal_moved(id, e.ts);
+        }
+    }
+
+    fn task_looked(&mut self, e: &Event, d: &TaskLooked) {
+        let by = self.goal_by(&e.actor, self.goals.get(&d.goal));
+        let current = self.goals.get(&d.goal).map(|g| g.words.version);
+        if !by.lead || current != Some(d.version) {
+            return;
+        }
+        let Some(task) = e.task.as_ref().and_then(|id| self.tasks.get_mut(id)) else {
+            return;
+        };
+        let Some(on) = task.goal.as_mut().filter(|g| g.goal == d.goal) else {
+            return;
+        };
+        if d.outcome == LookOutcome::Dropped {
+            task.goal = None;
+        } else {
+            on.looked = Some(Looked {
+                version: d.version,
+                by: e.actor.id.clone(),
+            });
+        }
+    }
+}
+
+/// The roles that answer for goals below the coordinator.
+pub(crate) fn is_lead_level(level: Level) -> bool {
+    matches!(level, Level::DomainLead | Level::ImplementationLead)
+}
+
+#[cfg(test)]
+mod tests;

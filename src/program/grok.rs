@@ -21,6 +21,7 @@ pub(super) const PROGRAM: Program = Program {
     compaction: Compaction::Before,
     cache_dir: Some("grok"),
     ends_turn_with: Some(StuckCause::Quota),
+    turn_prompt: None,
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
         state: StateReader::LimitOnly(limit),
@@ -38,6 +39,7 @@ pub(super) const PROGRAM: Program = Program {
         resume: None,
         resume_word: "--resume",
         coordinator: Coordinator::No,
+        strongest: &[],
         t3code: None,
     },
     account: Account {

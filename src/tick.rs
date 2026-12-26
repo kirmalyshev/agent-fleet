@@ -144,6 +144,33 @@ impl Snapshot {
         );
     }
 
+    /// A repository's open PRs. `unsure`: an agent whose branch is unknown may hold one of
+    /// them, so a PR on no live branch keeps what was last said of it being unowned, listed
+    /// or not: neither is news (#2097).
+    pub fn add_listed(
+        &mut self,
+        slug: &str,
+        prs: &[crate::prs::OpenPr],
+        before: &Snapshot,
+        live: &std::collections::BTreeSet<String>,
+        unsure: bool,
+    ) {
+        for pr in prs {
+            let held = live.contains(&pr.branch);
+            self.add_pr_of(slug, pr, Some(before), held || unsure);
+            let key = format!("pr.{slug}#{}", pr.number);
+            if unsure
+                && !held
+                && !pr.draft
+                && !self.entries.contains_key(&key)
+                && let Some(old) = before.entries.get(&key)
+                && old.contains(" health=unowned ")
+            {
+                self.entries.insert(key, old.clone());
+            }
+        }
+    }
+
     /// PR collection failed. Keep what was last known and add one stable marker, so the outage
     /// wakes once instead of silently freezing every PR in its old state.
     pub fn prs_unavailable(&mut self, slug: &str, before: &Snapshot) {
@@ -535,8 +562,8 @@ const OPEN_PRS_LIMIT_ARG: &str = "200";
 const OPEN_PRS_LIMIT: usize = 200;
 
 /// The fields of one open PR the tick reads.
-const PR_FIELDS: &str =
-    "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup,reviewDecision";
+const PR_FIELDS: &str = "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup,reviewDecision,\
+     baseRefName";
 
 /// Under `Watch::Ours` every open PR is also listed with three cheap fields, up to this many.
 const ALL_PRS_LIMIT: usize = 1000;
@@ -544,8 +571,8 @@ const ALL_PRS_LIMIT: usize = 1000;
 /// One `gh pr` call with the tick's timeout discipline. `gh` is a network call; an unbounded one
 /// would make the cheap script the hang it exists to prevent.
 async fn gh_pr<T: serde::de::DeserializeOwned>(gh: &str, args: &[&str]) -> Result<T> {
-    let mut cmd = tokio::process::Command::new(gh);
-    cmd.arg("pr").args(args);
+    let args: Vec<&str> = ["pr"].iter().chain(args).copied().collect();
+    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args)?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
     if !out.status.success() {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -642,7 +669,11 @@ pub async fn list_watched(
     watch: &Result<crate::fleet_config::WatchPrs>,
 ) -> Listed {
     use crate::fleet_config::Watch;
-    let answers = futures_util::future::join_all(slugs.into_iter().map(|slug| async move {
+    // A repository that is not on GitHub has no list to read, and nothing to say each pass.
+    let slugs = slugs
+        .into_iter()
+        .filter(|s| crate::forge::to_ask(s) == crate::forge::Forge::GitHub);
+    let answers = futures_util::future::join_all(slugs.map(|slug| async move {
         let answer = match watch {
             Err(e) => Err(anyhow::anyhow!("{e:#}")),
             Ok(w) if w.of(&slug) == Watch::All => {
@@ -740,7 +771,14 @@ pub fn pr_state_changes(
     let changed = prs
         .iter()
         .map(|pr| observe(slug, pr, last(pr.number)))
-        .filter(|o| last(o.pr) != Some(o))
+        // Without `ci`: a host that reads no times must not write in turns with one that does.
+        .filter(|o| {
+            let was = last(o.pr).map(|l| crate::event::PrState {
+                ci: None,
+                ..l.clone()
+            });
+            was.as_ref() != Some(o)
+        })
         .collect();
     let gone = s
         .pr_states
@@ -1029,7 +1067,7 @@ pub fn spooled_tells(path: &Path) -> Vec<crate::event::MsgSent> {
 
 /// How each PR that left the open list ended, asked all at once; a PR GitHub still lists open,
 /// or one it cannot answer for, writes nothing.
-pub async fn ended_observations(gh: &str, ended: &[(String, u64)]) -> Vec<crate::event::PrState> {
+pub async fn ended_observations(gh: &str, ended: &[(String, u64)]) -> Vec<Ended> {
     let answers = futures_util::future::join_all(
         ended
             .iter()
@@ -1068,8 +1106,9 @@ pub enum NotAPr {
 
 /// Whether GitHub says `<slug>#<n>` is not a pull request, and why. No answer is not a yes.
 pub async fn not_a_pr(gh: &str, slug: &str, n: u64) -> Option<NotAPr> {
-    let mut cmd = tokio::process::Command::new(gh);
-    cmd.args(["pr", "view", &n.to_string(), "-R", slug, "--json", "state"]);
+    let n = n.to_string();
+    let args = ["pr", "view", &n, "-R", slug, "--json", "state"];
+    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args).ok()?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15))
         .await
         .ok()
@@ -1082,13 +1121,20 @@ pub async fn not_a_pr(gh: &str, slug: &str, n: u64) -> Option<NotAPr> {
     }
 }
 
+/// How a PR ended, and its checks as they then stood: a merge before a tick saw it green.
+pub struct Ended {
+    pub state: crate::event::PrState,
+    pub pr: crate::prs::OpenPr,
+}
+
 /// How a PR that left the open list ended: `None` while GitHub still lists it open. A number
 /// that is no pull request reads as closed, which ends a lifecycle opened under an issue number.
-pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<crate::event::PrState>> {
+pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<Ended>> {
     use crate::event::PrPhase;
-    let mut cmd = tokio::process::Command::new(gh);
     let n = pr.to_string();
-    cmd.args(["pr", "view", &n, "-R", slug, "--json", "state,headRefOid"]);
+    let fields = "state,headRefOid,baseRefName,statusCheckRollup";
+    let args = ["pr", "view", &n, "-R", slug, "--json", fields];
+    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args)?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
     let v: serde_json::Value = if out.status.success() {
         serde_json::from_slice(&out.stdout)?
@@ -1102,15 +1148,31 @@ pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<crate::eve
         Some("CLOSED") => PrPhase::Closed,
         _ => return Ok(None),
     };
-    Ok(Some(crate::event::PrState {
-        repo: slug.to_string(),
-        pr,
-        state,
-        head: v["headRefOid"].as_str().map(str::to_string),
-        checks: None,
-        review: None,
-        mergeable: None,
-        ci: None,
+    let head = v["headRefOid"].as_str().map(str::to_string);
+    let seen = crate::prs::OpenPr {
+        number: pr,
+        title: String::new(),
+        branch: String::new(),
+        draft: false,
+        url: String::new(),
+        mergeable: String::new(),
+        checks: serde_json::from_value(v["statusCheckRollup"].clone()).unwrap_or_default(),
+        head: head.clone().unwrap_or_default(),
+        review: String::new(),
+        base: v["baseRefName"].as_str().unwrap_or_default().to_string(),
+    };
+    Ok(Some(Ended {
+        state: crate::event::PrState {
+            repo: slug.to_string(),
+            pr,
+            state,
+            head,
+            checks: None,
+            review: None,
+            mergeable: None,
+            ci: None,
+        },
+        pr: seen,
     }))
 }
 
@@ -1147,7 +1209,9 @@ async fn pr_end_pass(
     state: &crate::state::State,
 ) -> Result<Vec<crate::event::PrState>> {
     let open = open_lifecycles(state, cfg.checkouts_now()?.keys());
-    Ok(ended_observations(gh, &open).await)
+    let ended = ended_observations(gh, &open).await;
+    // Without their check times: the coordinator tick reads those.
+    Ok(ended.into_iter().map(|e| e.state).collect())
 }
 
 /// A host's watch for PRs merged or closed outside the queue: the coordinator tick's `pr.state`
@@ -1876,7 +1940,7 @@ mod tests {
                 homebrew: false,
                 ts: at(),
                 started: None,
-                programs: None,
+                programs: Vec::new(),
             },
         );
         s
@@ -2452,7 +2516,7 @@ esac
         let gh = gh.display().to_string();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let issue = rt.block_on(ended_pr(&gh, "o/r", 8)).unwrap().unwrap();
-        assert_eq!(issue.state, crate::event::PrPhase::Closed);
+        assert_eq!(issue.state.state, crate::event::PrPhase::Closed);
         for (n, want) in [
             (5, None),
             (6, None),
@@ -2468,7 +2532,7 @@ esac
         );
         let merged = rt.block_on(ended_pr(&gh, "o/r", 5)).unwrap().unwrap();
         assert_eq!(
-            (merged.state, merged.head.as_deref()),
+            (merged.state.state, merged.state.head.as_deref()),
             (crate::event::PrPhase::Merged, Some("abc"))
         );
         assert!(rt.block_on(ended_pr(&gh, "o/r", 6)).unwrap().is_none());
@@ -2476,7 +2540,7 @@ esac
         let ended = [5, 6, 7].map(|n| ("o/r".to_string(), n));
         let written = rt.block_on(ended_observations(&gh, &ended));
         assert_eq!(
-            written.iter().map(|o| o.pr).collect::<Vec<_>>(),
+            written.iter().map(|o| o.state.pr).collect::<Vec<_>>(),
             [5],
             "still open and unanswerable write nothing"
         );
@@ -2963,5 +3027,56 @@ printf '%s' '[{\"number\":2,\"title\":\"t\",\"headRefName\":\"b\",\"headRefOid\"
         // So does a failed lookup of one of our PRs.
         std::fs::remove_file(dir.path().join("view")).unwrap();
         assert!(list("").results[0].1.is_err());
+    }
+}
+
+#[cfg(test)]
+mod unsure_tests {
+    use super::*;
+
+    fn open(number: u64, branch: &str) -> crate::prs::OpenPr {
+        serde_json::from_value(serde_json::json!({
+            "number": number, "title": "t", "headRefName": branch, "headRefOid": "abc",
+            "isDraft": false, "mergeable": "MERGEABLE", "url": "u",
+        }))
+        .unwrap()
+    }
+
+    /// One tick as `coordinator tick` runs it: what it would say, then the new baseline.
+    fn tick(
+        before: &mut Snapshot,
+        memory: &mut Continuity,
+        now: u64,
+        prs: &[crate::prs::OpenPr],
+        live: &[&str],
+        unsure: bool,
+    ) -> usize {
+        let live = live.iter().map(|b| b.to_string()).collect();
+        let mut snap = Snapshot::default();
+        snap.add_listed("o/r", prs, before, &live, unsure);
+        damp(&mut snap, before, memory, now);
+        let said = snap.diff(before).len();
+        if said > 0 {
+            *before = snap;
+        }
+        said
+    }
+
+    #[test]
+    fn an_unknown_branch_neither_drops_nor_repeats_the_unowned_list() {
+        let (mut before, mut memory) = (Snapshot::default(), Continuity::default());
+        let prs = [open(1, "a"), open(2, "b")];
+        let mut at = |now, prs: &[_], live: &[&str], unsure| {
+            tick(&mut before, &mut memory, now, prs, live, unsure)
+        };
+        assert_eq!(at(0, &prs, &[], false), 0, "not yet past the dwell");
+        assert_eq!(at(1800, &prs, &[], false), 2);
+        assert_eq!(at(2100, &prs, &[], true), 0);
+        assert_eq!(at(9000, &prs, &[], true), 0, "an unsure spell says nothing");
+        assert_eq!(at(9300, &prs, &[], false), 0);
+        assert_eq!(at(20000, &prs, &[], false), 0, "nothing is said again");
+        // Still unsure, one PR gets an agent and the other is closed: both leave.
+        assert_eq!(at(21000, &prs[..1], &["a"], true), 0);
+        assert_eq!(at(22800, &prs[..1], &["a"], true), 2);
     }
 }

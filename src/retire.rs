@@ -13,7 +13,7 @@
 //! `retire/serve.rs`.
 
 use crate::cleared::Cleared;
-use crate::freed::UNSHARED;
+use crate::freed::{MEASURED, UNSHARED};
 use crate::mux::Mux;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeSet;
@@ -522,6 +522,9 @@ fn merged_heads(tree: &Path, age: std::time::Duration) -> Result<Vec<String>, St
     let slug = git(tree, &["remote", "get-url", "origin"])
         .and_then(|url| crate::fleet_config::slug_from_url(&url))
         .ok_or("its origin names no GitHub repository")?;
+    if crate::forge::for_proof(&slug, tree) != crate::forge::Forge::GitHub {
+        return Err("fleet.toml says it is not on GitHub".into());
+    }
     static ANSWERS: std::sync::Mutex<Answers> = std::sync::Mutex::new(Answers::new());
     let mut answers = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
     asked_within(&mut answers, &slug, age, &|slug| {
@@ -1366,7 +1369,8 @@ pub async fn sweep(
     for x in &found.take {
         match take_extra(&plan, x, None).await {
             Ok((size, repo, _)) => {
-                clean.extra_freed += size.freed;
+                clean.extra_freed += size.disk;
+                clean.extra_measured += size.measured();
                 clean.cleared.tree_freed(repo.as_deref(), &size);
                 clean.extra_taken.push(x.display().to_string());
             }
@@ -2139,6 +2143,11 @@ pub struct Clean {
     pub stopped: String,
     /// Bytes removing the tree freed: measured before, reported only once it is gone.
     pub freed: Option<u64>,
+    /// Of `freed`, `cache_freed`, `extra_freed` and `transcripts_freed`, what was measured.
+    pub measured: u64,
+    pub cache_measured: u64,
+    pub extra_measured: u64,
+    pub transcripts_measured: u64,
     /// The tree that is still there after its removal answered success, and what it holds.
     pub left: Option<(String, Option<u64>)>,
     /// Bytes in agent-named cache dirs removed with the tree.
@@ -2158,6 +2167,12 @@ pub struct Clean {
     pub cleared: Cleared,
 }
 
+/// One size of a retire's answer, as `freed` reads it back.
+fn freed_said(bytes: u64, measured: u64) -> String {
+    let size = crate::scan::bytes(bytes);
+    format!("freed {size} {UNSHARED} {MEASURED}{measured}")
+}
+
 impl Clean {
     /// The one-line account, e.g. "stopped 12 TERM; freed 3.6 GB"; empty when it did neither.
     pub fn text(&self) -> String {
@@ -2166,7 +2181,7 @@ impl Clean {
             if !out.is_empty() {
                 out += "; ";
             }
-            out += &format!("freed {} {UNSHARED}", crate::scan::bytes(b));
+            out += &freed_said(b, self.measured);
         }
         if let Some((path, held)) = &self.left {
             if !out.is_empty() {
@@ -2187,10 +2202,8 @@ impl Clean {
             if !out.is_empty() {
                 out += "; ";
             }
-            out += &format!(
-                "cache freed {} {UNSHARED}",
-                crate::scan::bytes(self.cache_freed)
-            );
+            out += "cache ";
+            out += &freed_said(self.cache_freed, self.cache_measured);
         }
         if !self.cache_notes.is_empty() {
             if !out.is_empty() {
@@ -2203,9 +2216,9 @@ impl Clean {
                 out += "; ";
             }
             out += &format!(
-                "worktrees taken: {} (freed {} {UNSHARED})",
+                "worktrees taken: {} ({})",
                 self.extra_taken.join(", "),
-                crate::scan::bytes(self.extra_freed)
+                freed_said(self.extra_freed, self.extra_measured)
             );
         }
         if !self.extra_left.is_empty() {
@@ -2218,10 +2231,8 @@ impl Clean {
             if !out.is_empty() {
                 out += "; ";
             }
-            out += &format!(
-                "transcripts freed {} {UNSHARED}",
-                crate::scan::bytes(self.transcripts_freed)
-            );
+            out += "transcripts ";
+            out += &freed_said(self.transcripts_freed, self.transcripts_measured);
         }
         out
     }
@@ -2445,6 +2456,7 @@ async fn finish_leaving(
     match tree.try_exists() {
         Ok(false) => {
             clean.freed = before.map(|s| s.disk);
+            clean.measured = before.map_or(0, |s| s.measured());
             // A script's tree: what it left running is stopped once the tree is gone.
             let after = own_services(plan.protect.as_deref(), &real);
             stop_services(&real, &after, &mut clean).await;
@@ -2455,9 +2467,7 @@ async fn finish_leaving(
                 Err(e) => clean.slot = Some(format!("dev slot not freed yet: {e:#}")),
             }
             if let Some(s) = before {
-                clean
-                    .cleared
-                    .tree(repo.as_deref(), s.disk, s.built.disk, s.packages.disk);
+                clean.cleared.tree_freed(repo.as_deref(), &s);
             }
         }
         _ => clean.left = Some((wt.to_string(), before.map(|s| s.disk))),
@@ -2471,7 +2481,8 @@ async fn finish_leaving(
     for x in plan.extra {
         match take_extra(plan, x, decide).await {
             Ok((size, repo, stashed)) => {
-                clean.extra_freed += size.freed;
+                clean.extra_freed += size.disk;
+                clean.extra_measured += size.measured();
                 clean.cleared.tree_freed(repo.as_deref(), &size);
                 clean.extra_taken.push(match stashed {
                     Some(f) => format!("{} (changes stashed in {})", x.display(), f.display()),
@@ -2491,6 +2502,7 @@ async fn finish_leaving(
         match crate::cache::remove_unused(dir).await {
             Ok(Some(f)) => {
                 clean.cache_freed += f.bytes;
+                clean.cache_measured += f.measured;
                 clean
                     .cleared
                     .add(None, crate::sweep::cache_kind(dir), f.bytes);
@@ -2505,7 +2517,8 @@ async fn finish_leaving(
     // also encodes a live path stays (`remove_dead` proves the negative itself).
     for dir in plan.transcripts {
         if let Some(b) = crate::transcripts::remove_dead(dir) {
-            clean.transcripts_freed += b;
+            clean.transcripts_freed += b.disk;
+            clean.transcripts_measured += b.measured();
         }
     }
     Ok((stashed.map_or(Outcome::Retired, Outcome::Stashed), clean))
@@ -2762,7 +2775,20 @@ fn leaks_in(
 /// (`gh pr list`), or behind the head of one of its branch's (`worktree::in_merged_pr`); false
 /// when gh cannot answer.
 pub fn merged_head(tree: &Path, repo: &str, sha: &str) -> bool {
-    crate::worktree::prs(repo).is_ok_and(|prs| {
+    merged_head_by(tree, repo, sha, crate::worktree::prs)
+}
+
+/// `merged_head` with the PR list to ask. It is not asked of a tree that is not on GitHub.
+fn merged_head_by(
+    tree: &Path,
+    repo: &str,
+    sha: &str,
+    ask: impl Fn(&str) -> Result<Vec<crate::worktree::Pr>>,
+) -> bool {
+    if crate::forge::for_proof(repo, tree) != crate::forge::Forge::GitHub {
+        return false;
+    }
+    ask(repo).is_ok_and(|prs| {
         prs.iter().any(|p| p.state == "MERGED" && p.tip == sha)
             || crate::worktree::in_merged_pr(tree, &branch_of(tree), sha, &prs) == Ok(true)
     })
@@ -4290,6 +4316,11 @@ pub(crate) fn attributed(
                 && crate::scan::real(&w.state.repo) != wt
                 && !given
                 && crate::fleet_config::slug_of(Path::new(&w.state.repo)).is_some_and(|slug| {
+                    if crate::forge::for_proof(&slug, Path::new(&w.state.repo))
+                        != crate::forge::Forge::GitHub
+                    {
+                        return false;
+                    }
                     let prefix = format!("{}#", slug.to_ascii_lowercase());
                     // `gh` must name the very PR the log ended on this head — its number,
                     // branch and tip. A tree with none, a detached HEAD's missing branch,
@@ -8103,8 +8134,9 @@ profile = "p"
         assert_eq!(
             clean.text(),
             format!(
-                "freed {} unshared",
-                crate::scan::bytes(clean.freed.unwrap())
+                "freed {} unshared measured={}",
+                crate::scan::bytes(clean.freed.unwrap()),
+                clean.measured
             )
         );
     }
@@ -10350,6 +10382,44 @@ profile = "p"
         }
     }
 
+    /// #2141: a GitHub repository of the same name (a mirror) says the commit is merged; the
+    /// tree's origin is elsewhere, so it is not asked and the tree stays.
+    #[test]
+    fn a_mirror_of_the_same_name_proves_nothing_of_a_tree_with_no_forge() {
+        let f = fx();
+        let bare = f.co.parent().unwrap().join("bare");
+        std::fs::create_dir(&bare).unwrap();
+        sh(&bare, &["init", "-q", "--bare"]);
+        sh(&f.co, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        sh(&f.co, &["push", "-q", "origin", "main"]);
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "unpushed"]);
+        let head = rev(&f.wt, "HEAD");
+        let gh = f.co.parent().unwrap().join("gh");
+        crate::write_script(
+            &gh,
+            &format!(
+                "#!/bin/sh\necho '[{{\"headRefName\":\"feat\",\"state\":\"MERGED\",\"headRefOid\":\"{head}\",\"number\":7}}]'\n"
+            ),
+        );
+        let ask = |slug: &str| {
+            crate::worktree::prs_with(gh.to_str().unwrap(), slug, Duration::from_secs(20))
+        };
+        assert!(
+            ask("o/r").unwrap().iter().any(|p| p.tip == head),
+            "the mirror does say merged"
+        );
+        let merged = |t: &Path, sha: &str| merged_head_by(t, "o/r", sha, ask);
+        let why = live_work(&f.wt, &merged).unwrap();
+        assert!(why.contains(crate::sweep::Phrase::NoRemote.text()), "{why}");
+
+        // The same answer counts once the tree's own origin is that GitHub repository.
+        sh(
+            &f.co,
+            &["remote", "set-url", "origin", "https://github.com/o/r"],
+        );
+        assert!(merged(&f.wt, &head));
+    }
+
     /// #1530: also with the merge gate's ref on it, and a head this clone never had.
     #[test]
     fn a_merged_prs_head_and_its_ancestors_are_no_unique_work() {
@@ -11095,6 +11165,7 @@ profile = "p"
             std::fs::create_dir_all(d).unwrap();
             std::fs::write(d.join("s.jsonl"), "x".repeat(64)).unwrap();
         }
+        let held: u64 = folders.iter().map(|d| crate::tmpdir::sizes(d).disk).sum();
         let plan = Plan {
             transcripts: &folders,
             devin: &[],
@@ -11105,7 +11176,7 @@ profile = "p"
         for d in &folders {
             assert!(!d.exists(), "{} still there", d.display());
         }
-        assert_eq!(clean.transcripts_freed, 128);
+        assert_eq!(clean.transcripts_freed, held);
         let t = clean.text();
         assert!(t.contains("transcripts freed"), "{t}");
     }

@@ -26,7 +26,9 @@ pub(crate) use herdr::{
     HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
 };
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
-pub(crate) use t3code::{Settings as T3Settings, T3Code};
+#[cfg(test)]
+pub(crate) use t3code::tests::{SIGNED_OUT, signed_out};
+pub(crate) use t3code::{FirstRun, RunFailures, Settings as T3Settings, T3Code};
 pub(crate) use tmux::Tmux;
 
 /// Which multiplexer a host runs its agents in: machine fleet.toml
@@ -83,6 +85,24 @@ impl Mux {
         !matches!(self, Mux::T3Code(_))
     }
 
+    /// What became of the run the brief started, on a multiplexer that runs the agent itself and
+    /// so can fail it with no screen to show it; a terminal's screen is read instead.
+    pub(crate) async fn first_run(&self, target: &str) -> Result<FirstRun> {
+        match self {
+            Mux::T3Code(t) => t.first_run(target).await,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Ok(FirstRun::Started),
+        }
+    }
+
+    /// Which of `panes` (the pane, whether its failure is on record) hold a failed run, where
+    /// the multiplexer says so (T3 Code); nothing on every terminal.
+    pub(crate) async fn run_failures(&self, panes: &[(String, bool)]) -> RunFailures {
+        match self {
+            Mux::T3Code(t) => t.run_failures(panes).await,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => (Vec::new(), None),
+        }
+    }
+
     /// Whether a `kind` agent's state here is nothing but the words of a file: tmux knows no
     /// states and reads them off the screen.
     pub(crate) fn state_from_a_file(&self, kind: Option<&str>) -> bool {
@@ -107,6 +127,16 @@ impl Mux {
         let mut o = Orca::new(bin.into());
         o.instance = instance.to_string();
         Mux::Orca(Arc::new(o))
+    }
+
+    /// Which multiplexer it is, as `[mux]` spells it.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Mux::Herdr(_) => "herdr",
+            Mux::Orca(_) => "orca",
+            Mux::Tmux(_) => "tmux",
+            Mux::T3Code(_) => "t3code",
+        }
     }
 
     /// For the host's start line: `herdr=<socket>`, as it always read, `orca=<cli>`, or

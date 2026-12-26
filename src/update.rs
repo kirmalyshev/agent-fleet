@@ -362,17 +362,18 @@ pub fn sweep(dir: &Path, older_than: Duration) {
 /// What is compiled in from outside `src/`, a folder with its `/`. A test finds each
 /// `include_str!` and `include_bytes!` that leaves `src/` and fails on one that is not here.
 /// `programs/` holds the programs that are a file (#2018).
-const COMPILED_IN: [&str; 5] = [
+const COMPILED_IN: [&str; 6] = [
     "agents/coordinator.md",
     "docs/brief.example.md",
     "docs/fleet.example.toml",
+    "docs/SETUP-GUIDE.md",
     "docs/shipped/",
     "programs/",
 ];
 
 /// Whether this path changes what `cargo install` builds, the pinned toolchain included. `Cargo.*`
 /// is the root glob: this is one crate, and a manifest in a subdirectory is not its own.
-fn affects_binary(path: &str) -> bool {
+pub(crate) fn affects_binary(path: &str) -> bool {
     path == "build.rs"
         || path == "rust-toolchain.toml"
         || path == "src"
@@ -4021,7 +4022,7 @@ chmod +x "$root/bin/agent-fleet"
                     homebrew: false,
                     ts,
                     started: None,
-                    programs: None,
+                    programs: Vec::new(),
                 },
             );
         }

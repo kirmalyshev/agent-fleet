@@ -1,0 +1,217 @@
+//! Which forge a repository is on (#2141), and so whether `gh` may be asked about it. The
+//! machine's fleet.toml says it in `[forge."owner/repo"]` (`kind = "none"`: no forge, only git);
+//! with no entry the checkout's `origin` does. Every `gh` command is made by `gh::command`,
+//! which asks here.
+//!
+//! Two questions, not one: [`for_proof`] before anything is deleted, [`to_ask`] for every other
+//! call. Asked by name alone, a GitHub repository of the same name (a mirror) would answer for a
+//! repository that is elsewhere.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use anyhow::{Result, bail};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forge {
+    GitHub,
+    /// fleet.toml says `none`: the repository has no pull requests and no issues.
+    None,
+    /// Not GitHub, as far as this machine can tell: `gh` is not asked, and nothing is known.
+    Elsewhere,
+}
+
+/// Where this process reads the entries and the checkouts.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Sources {
+    /// The machine's config dir: `fleet.toml`.
+    pub config_dir: Option<PathBuf>,
+    /// The data dir, where the host noted its `--repo` flags.
+    pub data_dir: Option<PathBuf>,
+}
+
+static SOURCES: OnceLock<Sources> = OnceLock::new();
+
+/// Said once, when the process knows its instance.
+pub(crate) fn read_from(config_dir: Option<PathBuf>, data_dir: PathBuf) {
+    let _ = SOURCES.set(Sources {
+        config_dir,
+        data_dir: Some(data_dir),
+    });
+}
+
+fn sources() -> Sources {
+    SOURCES.get().cloned().unwrap_or_default()
+}
+
+/// **Never a proof.** For a call that deletes nothing: the entry, else the `origin` of this
+/// machine's checkout, else (no checkout here to read) GitHub, as before there were entries.
+pub fn to_ask(repo: &str) -> Forge {
+    sources().to_ask(repo)
+}
+
+/// For what proves work safe to delete: GitHub only when `tree`'s own `origin` is a github.com
+/// address. An entry that names no GitHub overrides it.
+pub fn for_proof(repo: &str, tree: &Path) -> Forge {
+    sources().for_proof(repo, tree)
+}
+
+/// Refuses what needs a pull request or an issue of a repository that is not on GitHub.
+pub fn require_github(repo: &str) -> Result<()> {
+    match to_ask(repo) {
+        Forge::GitHub => Ok(()),
+        Forge::None => bail!(
+            "{repo} has no forge: it has no issues and no pull requests. Start work with `--title`; a worker reports `tell <lead> DONE <ref> \"... branch <branch>, sha <pushed head>\"`, and the lead merges exactly that sha with git"
+        ),
+        Forge::Elsewhere => bail!(
+            "{repo} is not on GitHub as far as this machine can tell (its checkout's origin, or [forge.\"{repo}\"] in fleet.toml), so `gh` is not asked about it"
+        ),
+    }
+}
+
+/// Whether a repository connected on this machine is on GitHub: only then is `gh` needed.
+pub fn any_connected_on_github() -> bool {
+    let s = sources();
+    s.connected().keys().any(|r| s.to_ask(r) == Forge::GitHub)
+}
+
+/// Whether repositories are connected here and `gh` is of no use to any of them.
+pub fn no_connected_repo_on_github() -> bool {
+    !sources().connected().is_empty() && !any_connected_on_github()
+}
+
+/// What the entry says; `None` when there is none.
+type Entry = Option<Forge>;
+
+impl Sources {
+    fn entry(&self, repo: &str) -> Entry {
+        let dir = self.config_dir.as_deref()?;
+        match crate::fleet_config::forge_kinds(dir) {
+            Ok(kinds) => kinds
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(repo))
+                .map(|(_, kind)| match kind.as_str() {
+                    "github" => Forge::GitHub,
+                    "none" => Forge::None,
+                    _ => Forge::Elsewhere,
+                }),
+            // An entry that cannot be read is not no entry.
+            Err(_) => Some(Forge::Elsewhere),
+        }
+    }
+
+    fn connected(&self) -> BTreeMap<String, PathBuf> {
+        let dir = self.config_dir.as_deref();
+        let all = match &self.data_dir {
+            Some(data) => crate::fleet_config::served(data, dir),
+            None => dir.map_or_else(|| Ok(Default::default()), crate::fleet_config::registered),
+        };
+        all.unwrap_or_default()
+    }
+
+    fn checkout(&self, repo: &str) -> Option<PathBuf> {
+        self.connected()
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(repo))
+            .map(|(_, path)| path)
+    }
+
+    pub(crate) fn to_ask(&self, repo: &str) -> Forge {
+        if let Some(said) = self.entry(repo) {
+            return said;
+        }
+        match self.checkout(repo).and_then(|dir| origin(&dir)) {
+            Some(url) => by_url(&url),
+            None => Forge::GitHub,
+        }
+    }
+
+    pub(crate) fn for_proof(&self, repo: &str, tree: &Path) -> Forge {
+        match self.entry(repo) {
+            Some(Forge::GitHub) | None => origin(tree).map_or(Forge::Elsewhere, |url| by_url(&url)),
+            Some(other) => other,
+        }
+    }
+}
+
+fn by_url(url: &str) -> Forge {
+    match crate::fleet_config::slug_from_url(url) {
+        Some(_) => Forge::GitHub,
+        None => Forge::Elsewhere,
+    }
+}
+
+/// The address git would use for `origin`, any `insteadOf` of the machine applied.
+fn origin(dir: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn checkout(dir: &Path, url: &str) {
+        for args in [&["init", "-q"][..], &["remote", "add", "origin", url][..]] {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(ok.success());
+        }
+    }
+
+    #[test]
+    fn the_entry_overrides_the_origin_and_no_checkout_is_not_a_proof() {
+        let t = tempfile::tempdir().unwrap();
+        let (cfg, gh, bare) = (
+            t.path().join("cfg"),
+            t.path().join("gh"),
+            t.path().join("b"),
+        );
+        for d in [&cfg, &gh, &bare] {
+            std::fs::create_dir(d).unwrap();
+        }
+        checkout(&gh, "git@github.com:o/r.git");
+        checkout(&bare, "/srv/git/o/r.git");
+        std::fs::write(
+            cfg.join("fleet.toml"),
+            format!(
+                "[repos]\n\"o/bare\" = {bare:?}\n\"o/gh\" = {gh:?}\n\n[forge.\"o/none\"]\nkind = \"none\"\n\n[forge.\"o/later\"]\nkind = \"onedev\"\nurl = \"x\"\n"
+            ),
+        )
+        .unwrap();
+        let s = Sources {
+            config_dir: Some(cfg.clone()),
+            data_dir: None,
+        };
+        assert_eq!(s.to_ask("o/gh"), Forge::GitHub);
+        assert_eq!(s.to_ask("o/bare"), Forge::Elsewhere);
+        assert_eq!(s.to_ask("O/None"), Forge::None);
+        assert_eq!(s.to_ask("o/later"), Forge::Elsewhere);
+        assert_eq!(s.to_ask("o/unconnected"), Forge::GitHub);
+
+        assert_eq!(s.for_proof("o/gh", &gh), Forge::GitHub);
+        assert_eq!(s.for_proof("o/none", &gh), Forge::None);
+        // A machine with no entry and no checkout in `[repos]` cannot prove by a mirror.
+        assert_eq!(s.for_proof("o/unconnected", &bare), Forge::Elsewhere);
+        assert_eq!(
+            s.for_proof("o/unconnected", &t.path().join("no")),
+            Forge::Elsewhere
+        );
+
+        std::fs::write(cfg.join("fleet.toml"), "forge = 3\n").unwrap();
+        assert_eq!(s.to_ask("o/gh"), Forge::Elsewhere);
+        assert_eq!(s.for_proof("o/gh", &gh), Forge::Elsewhere);
+    }
+}

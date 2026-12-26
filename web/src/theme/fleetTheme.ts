@@ -6,9 +6,7 @@
  * lilac paper in the light one), squares the corners, sets headings in the code face and gives
  * the board's name and page titles a coloured edge.
  *
- * A phone (below the width where the app shell goes mobile) takes another look (#1504), after
- * Orca's phone app (MIT, no code copied): neutral greys, the system font, rounder controls,
- * 44 px to tap, no coloured edge. All of it is `PHONE` below.
+ * A phone and a computer look alike; a finger gets 44 px to tap.
  *
  * `bun run build` makes fleet.css, fleet.js and their types from this file.
  */
@@ -68,98 +66,19 @@ const fringe = (em: number) =>
 const MONO = 'var(--font-family-code)';
 const WORDMARK = {fontFamily: MONO, letterSpacing: '-0.04em', textShadow: fringe(0.035)};
 
-const SYSTEM = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
-
-const PHONE_PAGE: Pair = ['#f5f5f5', '#0a0a0a'];
-const PHONE_GROUP: Pair = ['#ffffff', '#1c1c1c'];
-const PHONE_TEXT: Pair = ['#0a0a0a', '#fafafa'];
-const PHONE_QUIET: Pair = ['#5c5c5c', '#a1a1a1'];
-const PHONE_FAINT: Pair = ['#b0b0b0', '#525252'];
-/** Each state's hue as [wash, edge, ink]: needs you, working, stuck, idle. */
-const PHONE_STATES: Record<string, {light: [string, string, string]; dark: [string, string, string]}> = {
-  orange: {light: ['#ffedd5', '#fdba74', '#c2410c'], dark: ['#3d2010', '#7c3a14', '#ff8a3d']},
-  yellow: {light: ['#fef3c7', '#fcd34d', '#8a5a00'], dark: ['#3a2c05', '#6b5208', '#eab308']},
-  red: {light: ['#fee2e2', '#fca5a5', '#c40012'], dark: ['#3f1416', '#7f2528', '#ff6467']},
-  gray: {light: ['#e8e8e8', '#d4d4d4', '#5c5c5c'], dark: ['#2a2a2a', '#404040', '#a1a1a1']},
-};
-
-/** A status on a phone: a solid with its text, and the hue's wash with its ink. */
-function phoneStatus(name: string, hue: string, solid: Pair, onSolid: Pair): Record<string, Pair> {
-  const {light, dark} = PHONE_STATES[hue];
-  return {
-    [`--color-${name}`]: solid,
-    [`--color-on-${name}`]: onSolid,
-    [`--color-${name}-muted`]: [light[0], dark[0]],
-    [`--color-on-${name}-muted`]: [light[2], dark[2]],
-    [`--color-text-${name}`]: [light[2], dark[2]],
-  };
-}
-
-const PHONE_FAMILIES: Record<string, Pair> = {};
-for (const [hue, {light, dark}] of Object.entries(PHONE_STATES)) {
-  PHONE_FAMILIES[`--color-background-${hue}`] = [light[0], dark[0]];
-  PHONE_FAMILIES[`--color-border-${hue}`] = [light[1], dark[1]];
-  PHONE_FAMILIES[`--color-icon-${hue}`] = [light[2], dark[2]];
-  PHONE_FAMILIES[`--color-text-${hue}`] = [light[2], dark[2]];
-}
-
-const PHONE = {
-  tokens: {
-    '--color-background-body': PHONE_PAGE,
-    '--color-background-surface': PHONE_PAGE,
-    '--color-background-card': PHONE_GROUP,
-    '--color-background-popover': PHONE_GROUP,
-    '--color-background-muted': ['#e8e8e8', '#2a2a2a'] as Pair,
-    '--color-background-inverted': PHONE_TEXT,
-    '--color-text-primary': PHONE_TEXT,
-    '--color-text-secondary': PHONE_QUIET,
-    '--color-text-disabled': PHONE_FAINT,
-    '--color-text-accent': PHONE_TEXT,
-    '--color-icon-primary': PHONE_TEXT,
-    '--color-icon-secondary': PHONE_QUIET,
-    '--color-icon-disabled': PHONE_FAINT,
-    '--color-icon-accent': PHONE_TEXT,
-    '--color-accent': ['#171717', '#fafafa'] as Pair,
-    '--color-accent-muted': ['#0a0a0a14', '#fafafa24'] as Pair,
-    '--color-on-accent': ['#ffffff', '#0a0a0a'] as Pair,
-    '--color-neutral': ['#0a0a0a0f', '#fafafa1a'] as Pair,
-    '--color-overlay-hover': ['#0a0a0a0d', '#fafafa0f'] as Pair,
-    '--color-overlay-pressed': ['#0a0a0a1a', '#fafafa1f'] as Pair,
-    '--color-border': ['#e5e5e5', '#ffffff1a'] as Pair,
-    '--color-border-emphasized': ['#737373', '#737373'] as Pair,
-    '--color-skeleton': ['#e0e0e0', '#333333'] as Pair,
-    ...phoneStatus('warning', 'orange', ['#c2410c', '#ff8a3d'], ['#ffffff', '#0a0a0a']),
-    ...phoneStatus('error', 'red', ['#c40012', '#ff6467'], ['#ffffff', '#0a0a0a']),
-    ...PHONE_FAMILIES,
-    '--color-syntax-background': ['#ebebeb', '#141414'] as Pair,
-    '--font-family-body': SYSTEM,
-    '--font-family-heading': SYSTEM,
-    '--size-element-sm': '44px',
-    '--size-element-md': '44px',
-    '--size-element-lg': '44px',
-    '--radius-inner': '0.5rem',
-    '--radius-element': '0.75rem',
-    '--radius-container': '1rem',
-    '--radius-page': '1rem',
-  },
+/** A finger needs 44 px: on a touch screen, and below the width of a phone whatever points. */
+const FINGER = {
+  // Stone rescales its type for phones, which names its own heading face again.
+  tokens: {'--font-family-heading': MONO, '--size-element-sm': '44px', '--size-element-md': '44px', '--size-element-lg': '44px'},
   components: {
-    heading: {base: {letterSpacing: '-0.01em'}, 'level:1': {textShadow: 'none'}},
-    text: {'type:wordmark': {fontFamily: SYSTEM, textShadow: 'none'}},
-    // A button that is not the chosen one is a grey fill, with no line round it.
-    button: {'variant:secondary': {borderColor: 'transparent', backgroundColor: 'var(--color-neutral)'}},
-    // A group of rows stands on the page by its colour, not by a line.
-    card: {base: {borderColor: 'transparent'}},
-    // A count of what waits, and what blocks work, stand out.
-    badge: {'variant:error': {backgroundColor: 'var(--color-error)', color: 'var(--color-on-error)'}},
     // A tag is read, not tapped: its own small height, not the controls' 44 px less 8.
     token: {'size:sm': {height: '1.25rem'}, 'size:md': {height: '1.5rem'}, 'size:lg': {height: '1.75rem'}},
     // A one-line field is a finger high too; the controls' size tokens do not reach a text area.
     'text-area-control': {base: {minHeight: '44px'}},
+    // A column sorted by its title is pressed there: the header of it is a finger high (#2090).
+    'table-header-cell': {base: {':has(button)': {height: '44px'}}},
     // The tick's words are a finger high to press (#1964).
     'checkbox-label': {base: {display: 'flex', alignItems: 'center', minHeight: 'var(--size-element-md)'}},
-    // The bar at the bottom: a tab's word under its icon, and no line under the chosen one.
-    tab: {base: {flexDirection: 'column', justifyContent: 'center', gap: '0.125rem', height: '3.5rem', fontSize: '0.6875rem'}},
-    'tab-indicator': {base: {display: 'none'}},
   },
 };
 
@@ -217,26 +136,50 @@ export const fleetTheme = defineTheme({
     '--color-syntax-added-marker': [FAMILIES.green.light[2], FAMILIES.green.dark[2]],
     '--color-syntax-removed-marker': [FAMILIES.red.light[2], FAMILIES.red.dark[2]],
     '--font-family-heading': MONO,
-    '--radius-inner': '0.0625rem',
-    '--radius-element': '0.125rem',
-    '--radius-container': '0.1875rem',
-    '--radius-page': '0.375rem',
+    '--radius-chat': 'var(--radius-container)',
   },
-  // Stone rescales its type for phones, which names its own heading face again.
+  // Square corners, by the library's own setting: what is round by meaning (dots, spinner, count
+  // badges) takes `--radius-full`, which this leaves.
+  radius: {base: 4, multiplier: 0},
   adaptations: {
     rules: [
-      {when: {pointer: 'coarse', width: {below: 'lg'}}, value: {tokens: {'--font-family-heading': MONO}}},
-      // `md` is the app shell's own mobile width. Last, so it wins over the rule above.
-      {when: {width: {below: 'md'}}, value: PHONE},
+      {when: {pointer: 'coarse'}, value: FINGER},
+      // `md` is the app shell's own mobile width. A phone takes the same colours, faces and corners
+      // as a computer (#2090): a palette of its own would be tokens in this rule and nowhere else.
+      {
+        when: {width: {below: 'md'}},
+        value: {
+          tokens: FINGER.tokens,
+          components: {
+            ...FINGER.components,
+            // The bar at the bottom: a tab's word under its icon, and no line under the chosen one.
+            tab: {base: {flexDirection: 'column', justifyContent: 'center', gap: '0.125rem', height: '3.5rem', fontSize: '0.6875rem'}},
+            'tab-indicator': {base: {display: 'none'}},
+          },
+        },
+      },
     ],
   },
   components: {
-    // Stone's buttons are pills; this theme's are square.
+    // Stone's buttons are pills, and so is the send button: they take the corner setting instead.
     button: {
       base: {borderRadius: 'var(--radius-element)'},
+      // A key cap inside takes the button's ink, else it cannot be read.
+      'variant:primary': {'--color-text-primary': 'var(--color-on-accent)'},
     },
-    // Round as the panel it sits in, not square as the board's rows.
-    'command-palette-item': {base: {borderRadius: '6px'}},
+    // Somebody waits for the operator: the Inbox's count, strong where the theme's own tags are
+    // faint. The one place the board asks for the error badge.
+    badge: {'variant:error': {backgroundColor: 'var(--color-error)', color: 'var(--color-on-error)'}},
+    'chat-send-button': {base: {borderRadius: 'var(--radius-element)'}},
+    // The message field has an edge before anything is typed: inside its own box, as a phone's
+    // screen clips what stands outside it.
+    'chat-composer': {base: {borderRadius: 'var(--radius-chat)', border: 'var(--border-width) solid var(--color-border)'}},
+    // A window has an edge against the dimmed page, in the dark too.
+    // A window comes in over 150 ms: the library's own entrance, which also holds a finger's taps
+    // until it ends.
+    dialog: {base: {border: 'var(--border-width) solid light-dark(var(--color-border), var(--color-border-emphasized))', '--duration-medium-max': '150ms'}},
+    'tab-indicator': {base: {borderRadius: 'var(--radius-element)'}},
+    'resize-handle-pill': {base: {borderRadius: 'var(--radius-element)'}},
     // SideNavHeading takes its label as a string, so the face goes on the root
     // and the label inherits it.
     'side-nav-heading': {base: WORDMARK},

@@ -24,6 +24,7 @@ pub(super) const CODEX: Program = Program {
     compaction: Compaction::Before,
     cache_dir: Some("codex"),
     ends_turn_with: Some(StuckCause::Quota),
+    turn_prompt: None,
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
         state: StateReader::Notice(codex_screen),
@@ -41,6 +42,7 @@ pub(super) const CODEX: Program = Program {
         resume: Some(resume),
         resume_word: "resume",
         coordinator: Coordinator::No,
+        strongest: &[],
         t3code: Some("codex"),
     },
     account: Account {

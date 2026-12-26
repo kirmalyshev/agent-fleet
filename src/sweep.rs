@@ -689,6 +689,9 @@ impl Schedule {
 #[derive(Default, Debug, Clone)]
 pub struct Report {
     pub freed: u64,
+    /// Of `freed`, what was counted as blocks that come free (#2102): not Docker's own number,
+    /// nor the disk's difference around a repo's `clean`.
+    pub measured: u64,
     pub removed: Vec<String>,
     /// `(path, bytes, why)` of what a proof refused.
     pub kept: Vec<(String, u64, Keep)>,
@@ -725,6 +728,7 @@ impl Report {
     /// Fold another sweep part into this report, for the full record kept on disk.
     pub fn absorb(&mut self, other: Report) {
         self.freed += other.freed;
+        self.measured += other.measured;
         self.cleared.absorb(&other.cleared);
         self.removed.extend(other.removed);
         self.kept.extend(other.kept);
@@ -739,9 +743,11 @@ impl Report {
     /// `sweep-last.json` and sweep answers; the notice never grows a line per item.
     pub fn notice(&self, why: &str) -> String {
         let mut t = format!(
-            "disk sweep ({why}): freed {:.1} GB {}",
+            "disk sweep ({why}): freed {:.1} GB {} {}{}",
             self.freed as f64 / 1e9,
-            crate::freed::UNSHARED
+            crate::freed::UNSHARED,
+            crate::freed::MEASURED,
+            self.measured
         );
         if !self.kept.is_empty() {
             t.push_str("; top items: ");
@@ -759,9 +765,11 @@ impl Report {
 
     pub fn text(&self, why: &str) -> String {
         let mut t = format!(
-            "disk sweep ({why}): freed {:.1} GB {}",
+            "disk sweep ({why}): freed {:.1} GB {} {}{}",
             self.freed as f64 / 1e9,
-            crate::freed::UNSHARED
+            crate::freed::UNSHARED,
+            crate::freed::MEASURED,
+            self.measured
         );
         for r in &self.removed {
             t.push_str(&format!("\nremoved {r}"));
@@ -908,6 +916,7 @@ pub fn select_told(rep: &Report, told: &HashSet<String>) -> Told {
     let mut out = Told {
         info: Report {
             freed: rep.freed,
+            measured: rep.measured,
             removed: rep.removed.clone(),
             ran: rep.ran.clone(),
             transcripts: rep.transcripts.clone(),
@@ -1164,15 +1173,21 @@ pub fn real_pr_head<'a>(
 /// `real_pr_head` with the `gh` to run. No GitHub slug, a `gh` that fails, hangs past
 /// `GH_LIMIT` or prints no answer, and a PR head that cannot be fetched are `Err`.
 async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> {
-    let slug = crate::fleet_config::slug_of(tree).ok_or("no GitHub slug")?;
+    let Some(slug) = crate::fleet_config::slug_of(tree) else {
+        // An origin that is no GitHub address has no pull request to hold the commit.
+        return match crate::worktree::git(tree, &["remote", "get-url", "origin"]) {
+            Some(_) => Ok(false),
+            None => Err("no GitHub slug".into()),
+        };
+    };
+    if crate::forge::for_proof(&slug, tree) != crate::forge::Forge::GitHub {
+        return Ok(false);
+    }
     let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
-    let mut c = tokio::process::Command::new(gh);
-    c.args([
-        "api",
-        &format!("repos/{slug}/commits/{sha}/pulls"),
-        "--jq",
-        &jq,
-    ]);
+    let path = format!("repos/{slug}/commits/{sha}/pulls");
+    let args = ["api", &path, "--jq", &jq];
+    let c =
+        tokio::process::Command::from(crate::gh::command(gh, &args).map_err(|e| format!("{e:#}"))?);
     let out = crate::kill::limited(c, GH_LIMIT)
         .await
         .map_err(|e| format!("gh: {e:#}"))?;
@@ -1225,9 +1240,10 @@ async fn reap_tree(
     };
     match verdict {
         Ok(()) => {
-            let bytes = size.freed;
+            let bytes = size.disk;
             eprintln!("agent-fleet host: removed {path} ({bytes} bytes)");
             rep.freed += bytes;
+            rep.measured += size.measured();
             rep.cleared.tree_freed(repo.as_deref(), &size);
             rep.removed
                 .push(format!("{path} ({:.1} GB)", bytes as f64 / 1e9));
@@ -1276,6 +1292,7 @@ async fn reap_target(
         Ok(Some(f)) => {
             eprintln!("agent-fleet host: removed {path} ({} bytes)", f.bytes);
             rep.freed += f.bytes;
+            rep.measured += f.measured;
             rep.cleared.add(None, kind, f.bytes);
             rep.removed
                 .push(format!("{path} ({:.1} GB)", f.bytes as f64 / 1e9));
@@ -1863,7 +1880,7 @@ pub async fn sweep_chrome_scoped(cache: &Path, probe: Prober, rep: &mut Report) 
         .map(|e| e.path())
         .collect();
     dirs.sort();
-    let (mut n, mut freed) = (0usize, 0u64);
+    let (mut n, mut freed, mut measured) = (0usize, 0u64, 0u64);
     for d in dirs.into_iter().take(CHROME_SCOPED_PER_RUN) {
         let fresh = SystemTime::now() - CHROME_SCOPED_IDLE;
         let walk = d.clone();
@@ -1877,6 +1894,7 @@ pub async fn sweep_chrome_scoped(cache: &Path, probe: Prober, rep: &mut Report) 
         if let Ok(Some(f)) = crate::cache::remove_unused_with(&d, probe).await {
             n += 1;
             freed += f.bytes;
+            measured += f.measured;
         }
     }
     if n > 0 {
@@ -1885,6 +1903,7 @@ pub async fn sweep_chrome_scoped(cache: &Path, probe: Prober, rep: &mut Report) 
             root.display()
         );
         rep.freed += freed;
+        rep.measured += measured;
         rep.cleared.add(None, crate::cleared::TEMPORARY, freed);
         rep.removed.push(format!(
             "{n} {CHROME_SCOPED_PREFIX}* in {} ({:.1} GB)",
@@ -3277,6 +3296,7 @@ pub async fn relieve(
                     f.bytes
                 );
                 rep.freed += f.bytes;
+                rep.measured += f.measured;
                 let kind = match c.class {
                     Regen::Build => crate::cleared::BUILD_OUTPUT,
                     Regen::Retired => crate::cleared::TEMPORARY,
@@ -5216,6 +5236,20 @@ mod tests {
         }
     }
 
+    /// #2141: no pull request of a GitHub repository holds the commit of a tree whose origin is
+    /// elsewhere, however its path reads: `gh` is not asked, and the commit reads as unpushed.
+    #[tokio::test]
+    async fn a_tree_with_a_bare_origin_is_not_asked_of_gh() {
+        let root = tmp("no-forge");
+        let (tree, tip, _) = merged_behind(&root);
+        let gh = root.join("gh");
+        crate::write_script(&gh, "#!/bin/sh\necho 1\n");
+        assert_eq!(
+            pr_head_with(gh.to_str().unwrap(), &tree, &tip).await,
+            Ok(false)
+        );
+    }
+
     /// #1896: a tip behind the head of a merged PR of its branch is in that PR; nothing else is.
     #[test]
     fn a_tip_behind_a_merged_prs_head_is_in_it() {
@@ -5561,6 +5595,7 @@ mod tests {
         let mut c = cfg28();
         c.target_cache_free_gb = 1e12; // always short
         let mut rep = Report::default();
+        let held = crate::tmpdir::sizes(&stale).disk;
         sweep_target_caches(&cache, &c, idle_probe(), &mut rep).await;
         assert!(!stale.exists(), "{rep:?}");
         assert!(other.join("debug/f").exists(), "uv is not a target cache");
@@ -5572,7 +5607,7 @@ mod tests {
             rep.removed.iter().any(|r| r.contains("proj-target")),
             "{rep:?}"
         );
-        assert_eq!(rep.freed, 100);
+        assert_eq!(rep.freed, held);
     }
 
     #[tokio::test]
@@ -5633,10 +5668,11 @@ mod tests {
         let mut rep = Report::default();
         sweep_chrome_scoped(&cache, busy_probe(), &mut rep).await;
         assert!(stale.exists() && rep.empty(), "{rep:?}");
+        let held = crate::tmpdir::sizes(&stale).disk;
         sweep_chrome_scoped(&cache, idle_probe(), &mut rep).await;
         assert!(!stale.exists(), "{rep:?}");
         assert!(fresh.exists() && other.exists());
-        assert_eq!(rep.freed, 10);
+        assert_eq!(rep.freed, held);
     }
 
     #[test]
@@ -6023,6 +6059,7 @@ mod tests {
         sweep_scratch_targets_with(&root, &c, busy_probe(), &mut rep, short).await;
         assert!(idle.exists() && deep.exists(), "busy: {rep:?}");
         let mut rep = Report::default();
+        let held = crate::tmpdir::sizes(&idle).disk + crate::tmpdir::sizes(&deep).disk;
         sweep_scratch_targets_with(&root, &c, idle_probe(), &mut rep, short).await;
         assert!(!idle.exists() && !deep.exists(), "{rep:?}");
         assert!(fresh.exists(), "touched within the hour");
@@ -6034,11 +6071,7 @@ mod tests {
             "a scratchpad itself is no target"
         );
         assert_eq!(rep.removed.len(), 2, "{rep:?}");
-        assert_eq!(
-            rep.freed,
-            2 * (100 + tag.len() as u64 + 2),
-            "the files and the tags"
-        );
+        assert_eq!(rep.freed, held);
         // It stops once there is room: short for the gate, the fresh s/3 and s/6 only.
         let a = mk("s/6/scratchpad/target", Some(tag), true);
         let b = mk("s/7/scratchpad/target", Some(tag), true);

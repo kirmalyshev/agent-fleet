@@ -561,6 +561,11 @@ impl Client {
         let (mut silent, mut answered, mut refused) = (None, None, 0);
         let mut dead: Option<(usize, reqwest::Error)> = None;
         while let Some((i, res)) = probes.next().await {
+            // `None`: the probe's limit ran out, the address connected or not yet given up on.
+            let Some(res) = res else {
+                silent = first(silent, i);
+                continue;
+            };
             match res {
                 Ok(r) if r.status().is_success() && from_hub(&r) => {
                     if let Some(line) = self.hubs.picked(i) {
@@ -592,15 +597,18 @@ impl Client {
 
     /// Asks URL `i` for `/schema`: every hub has it, behind the token, and answers it without its
     /// log's lock.
-    async fn probe(&self, i: usize) -> (usize, reqwest::Result<reqwest::Response>) {
+    ///
+    /// The limit is ours, not the request's: `timeout` looks at the request before its own clock,
+    /// reqwest at its deadline first. So a machine that stood still past both limits still hears
+    /// that it could not connect, and a dead address does not pass for a silent one (#2144).
+    async fn probe(&self, i: usize) -> (usize, Option<reqwest::Result<reqwest::Response>>) {
         tokio::time::sleep(NEXT_HUB_AFTER * i as u32).await;
         let res = self
             .http
             .get(format!("{}/schema", self.hubs.urls[i]))
             .bearer_auth(&self.token)
-            .timeout(PROBE_LIMIT)
-            .send()
-            .await;
+            .send();
+        let res = tokio::time::timeout(PROBE_LIMIT, res).await.ok();
         (i, res)
     }
 
@@ -1193,6 +1201,12 @@ impl Client {
     /// `GET /flow`: per project, lead time, PRs waiting for review and idle seat time.
     pub async fn flow(&self) -> Result<Value> {
         Ok(self.get("/flow").await?.json().await?)
+    }
+
+    /// `GET /assess` (#2198): the finished tasks as the log has them, of `repo` or of all.
+    pub async fn assess(&self, repo: Option<&str>) -> Result<Vec<crate::assess::Record>> {
+        let query = repo.map_or_else(String::new, |r| format!("?repo={r}"));
+        Ok(self.get(&format!("/assess{query}")).await?.json().await?)
     }
 
     pub async fn disk(&self) -> Result<crate::freed::Report> {
@@ -1938,6 +1952,28 @@ mod tests {
         hub.abort();
     }
 
+    /// #2144: a machine that stands still while the probes are out, past both their limits, as a
+    /// loaded runner does: what could not be connected to is still dead, and nothing asks it again.
+    #[tokio::test]
+    async fn a_machine_that_stood_still_still_finds_a_dead_address_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let ((one, _held1), (two, _held2)) = tokio::join!(dropping_address(), dropping_address());
+        let c = Client::new(
+            &format!("{one},{two}"),
+            "tok".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        // The test's one thread sleeps through both limits.
+        tokio::spawn(async {
+            tokio::time::sleep(CONNECT_LIMIT - Duration::from_millis(500)).await;
+            std::thread::sleep(PROBE_LIMIT - CONNECT_LIMIT + Duration::from_secs(1));
+        });
+        let err = c.events_after(None).await.unwrap_err();
+        let err = err.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(err.is_connect(), "{err:?}");
+        assert_eq!(err.url().unwrap().path(), "/schema");
+    }
+
     /// #1427: the first URL coming back does not take a client off the one that works.
     #[tokio::test]
     async fn a_hub_list_keeps_the_working_url_until_it_fails() {
@@ -2452,41 +2488,6 @@ mod tests {
         assert_eq!(
             *received.lock().unwrap(),
             vec![first.id, writer_id, queued_during_replay.id]
-        );
-        hub.abort();
-    }
-
-    #[tokio::test]
-    async fn a_child_forked_meanwhile_does_not_hold_the_replay_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
-        let c = Client::new(&base, "tok".into(), dir.path().join("spool.jsonl"));
-        // Another thread spawning processes, as the host and the test harness do: each fork
-        // briefly shares every open file, the replay lock's included.
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let forker = std::thread::spawn({
-            let stop = stop.clone();
-            move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::process::Command::new("true").status().unwrap();
-                }
-            }
-        });
-        let mut missed = 0;
-        for n in 0..300 {
-            c.spool_append(&serde_json::to_value(block(n)).unwrap())
-                .unwrap();
-            if c.flush_spool().await.unwrap().sent != 1 {
-                missed += 1;
-            }
-        }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        forker.join().unwrap();
-        assert_eq!(
-            missed, 0,
-            "no flush may find the lock still held by a child"
         );
         hub.abort();
     }

@@ -16,7 +16,7 @@ use super::Peer;
 use super::store::{Moment, Offered, Phones};
 use crate::hub::{
     MAX_IMAGE_BYTES, Scope, Shared, board_page, board_term, error, files, get_board, get_image,
-    operator_only, panes, post_answer, post_image, post_task, post_undo, reject,
+    goals, operator_only, panes, post_answer, post_image, post_task, post_undo, reject,
 };
 
 /// The routes a paired phone has: the board's, and no other. The hub gives them the operator's
@@ -29,6 +29,7 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
+        .route("/board/goals/goal", get(goals::get_goal))
         .route("/board/panes", get(panes::get_panes))
         .route("/board/pane", get(panes::open_for_phone))
         .route(

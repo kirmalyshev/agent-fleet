@@ -5,6 +5,7 @@
 //! with no screen and no `SSH_CONNECTION` (herdr run as a service).
 
 use super::ctx::{Ctx, open_board, read_token};
+use crate::client::DEFAULT_INSTANCE;
 use anyhow::Result;
 use std::net::IpAddr;
 
@@ -21,7 +22,7 @@ pub(crate) const STEPS: &str = "\
 pub(crate) fn ssh_connection() -> Option<String> {
     let tmux = std::env::var_os("TMUX").and_then(|_| {
         let out = std::process::Command::new("tmux")
-            .args(["show-environment", "SSH_CONNECTION"])
+            .args(["-u", "show-environment", "SSH_CONNECTION"])
             .output()
             .ok()?;
         out.status
@@ -75,11 +76,38 @@ fn reachable(client: &str, server: &str) -> Option<String> {
     (!local_only(server) && !behind_nat).then(|| server.to_string())
 }
 
+/// Whether a page opened here reaches the person: not over ssh, and this machine has a screen.
+pub(crate) fn screen_here() -> bool {
+    screen(ssh_connection().as_deref())
+}
+
+fn screen(connection: Option<&str>) -> bool {
+    let var = |name: &str| std::env::var(name).ok();
+    connection.is_none() && !(cfg!(target_os = "linux") && headless(var))
+}
+
+/// `text` with every command in it naming the fleet `instance`: typed as printed, one without the
+/// name acts on another fleet (#2180). The default fleet's commands stay as they are.
+pub(crate) fn in_fleet(text: &str, instance: &str) -> String {
+    if instance == DEFAULT_INSTANCE {
+        return text.to_string();
+    }
+    // What stands before a command in the texts; prose says "the agent-fleet repository".
+    ["`", ": ", "; ", "TMUX "]
+        .iter()
+        .fold(text.to_string(), |out, before| {
+            out.replace(
+                &format!("{before}agent-fleet "),
+                &format!("{before}agent-fleet --instance {instance} "),
+            )
+        })
+}
+
 /// `ui` without `--url` or `--text`.
 pub(crate) fn show(ctx: &Ctx, hub: &str) -> Result<()> {
     let connection = ssh_connection();
     let var = |name: &str| std::env::var(name).ok();
-    if connection.is_none() && !(cfg!(target_os = "linux") && headless(var)) {
+    if screen(connection.as_deref()) {
         return open_board(hub, &read_token(ctx)?);
     }
     // Only an ssh session gets here with `$BROWSER` set.
@@ -97,15 +125,13 @@ pub(crate) fn show(ctx: &Ctx, hub: &str) -> Result<()> {
     };
     let user = std::env::var("USER").or_else(|_| std::env::var("LOGNAME"));
     let user = user.ok();
-    print!(
-        "{}",
-        instructions(
-            connection.as_deref(),
-            user.as_deref(),
-            hub,
-            token.as_deref()
-        )
+    let text = instructions(
+        connection.as_deref(),
+        user.as_deref(),
+        hub,
+        token.as_deref(),
     );
+    print!("{}", in_fleet(&text, &ctx.cli.instance));
     Ok(())
 }
 
@@ -271,6 +297,28 @@ mod tests {
             Some("c 2 d 22".into())
         );
         assert_eq!(current(Some(String::new()), None), None);
+    }
+
+    #[test]
+    fn a_named_fleets_commands_carry_its_name() {
+        let said =
+            "run `agent-fleet setup --remove`, or `agent-fleet ui`; kill: agent-fleet kill 1";
+        assert_eq!(in_fleet(said, "default"), said);
+        assert_eq!(
+            in_fleet(said, "tea"),
+            "run `agent-fleet --instance tea setup --remove`, or `agent-fleet --instance tea ui`; \
+             kill: agent-fleet --instance tea kill 1"
+        );
+        let ssh = instructions(Some("a 1 b 22"), None, HUB, None);
+        let named = in_fleet(&ssh, "tea");
+        assert_eq!(named.matches("agent-fleet ").count(), 2, "{named}");
+        assert_eq!(
+            named.matches("agent-fleet --instance tea ui").count(),
+            2,
+            "{named}"
+        );
+        let prose = "the agent-fleet repository";
+        assert_eq!(in_fleet(prose, "tea"), prose);
     }
 
     #[test]

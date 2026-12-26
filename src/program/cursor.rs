@@ -20,6 +20,7 @@ pub(super) const PROGRAM: Program = Program {
     compaction: Compaction::Before,
     cache_dir: Some("cursor"),
     ends_turn_with: None,
+    turn_prompt: None,
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
         state: StateReader::Unread,
@@ -38,6 +39,7 @@ pub(super) const PROGRAM: Program = Program {
         resume_word: "--resume",
         // It has no flag for a system prompt: the rules open its first message.
         coordinator: Coordinator::Args(&["{prompt}\n\n{opening}"]),
+        strongest: &[],
         t3code: None,
     },
     account: Account {

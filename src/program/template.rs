@@ -25,6 +25,9 @@ pub(super) const PROGRAM: Program = Program {
     cache_dir: None,
     // The limit after which its turn is over: the work moves at once, without the stall grace.
     ends_turn_with: None,
+    // Its own reader when its `Stop` means a turn that ran to its end and its transcript tells
+    // a typed prompt from a queued one.
+    turn_prompt: None,
     screen: ProgramScreen {
         // A login, a trust question: name it, and who must act, and the brief is not typed on it.
         blocking: None,
@@ -56,6 +59,7 @@ pub(super) const PROGRAM: Program = Program {
         resume_word: "--resume",
         // `Args` lets `agent-fleet coordinator <kind>` start it.
         coordinator: Coordinator::No,
+        strongest: &[],
         t3code: None,
     },
     account: Account {
@@ -104,6 +108,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         compaction,
         cache_dir,
         ends_turn_with,
+        turn_prompt,
         screen,
         start,
         account,
@@ -114,6 +119,7 @@ fn the_template_answers_as_an_unknown_program_does() {
     assert!(Program::of(kind).is_none(), "the template is no program");
     assert!(offered == Offer::No && !queues_input);
     assert!(compaction == Compaction::of(none));
+    assert!(turn_prompt.is_none());
     assert!(cache_dir.is_none() && ends_turn_with.is_none() && version_of.is_none());
 
     let ProgramScreen {
@@ -162,6 +168,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         resume,
         resume_word,
         coordinator,
+        strongest,
         t3code,
     } = start;
     assert!(setup == setup_of(none) && before == before_brief(none));
@@ -169,6 +176,7 @@ fn the_template_answers_as_an_unknown_program_does() {
     assert!(resume.is_none() && resume_args(none, "s", &[]).is_none());
     assert_eq!(resume_command(none, "s"), format!("{none} {resume_word} s"));
     assert!(matches!(coordinator, Coordinator::No));
+    assert!(strongest.is_empty());
 
     let Account {
         quota,

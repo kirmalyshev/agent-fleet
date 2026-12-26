@@ -1,7 +1,7 @@
 // The prompt for a new task (#1496), in Start new's dialog and in an empty Inbox (#1535), and the
 // tasks sent from it. A press is one of the Inbox's presses (`answers.ts`): its id, the retry and
 // the kept text are theirs.
-import {useEffect, useRef, useState, type CSSProperties, type FocusEvent, type ReactNode} from 'react';
+import {useEffect, useRef, useState, type FocusEvent, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -14,7 +14,7 @@ import {List, ListItem} from '@astryxdesign/core/List';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {pressId} from './answers.ts';
-import {Composer, FIELD, ROUND_SEND, SentFiles} from './Attach.tsx';
+import {Composer, FIELD, SentFiles} from './Attach.tsx';
 import {composed, isUploading, plain} from './attach.ts';
 import {age, type Board, type Given, type Started} from './board.ts';
 import {settling, type Item} from './inbox.ts';
@@ -32,11 +32,6 @@ const PROMPT_FIELD = {...FIELD, minHeight: '3lh'};
 
 /** In the window the text is larger. */
 const WINDOW_FIELD = {...PROMPT_FIELD, fontSize: 18};
-
-/** The heading in the body's face, large and tight. */
-const HEADING: CSSProperties = {fontFamily: 'var(--font-family-body)', fontSize: 28, fontWeight: 600, letterSpacing: '-0.02em', lineHeight: 1.2};
-
-const CHIP: CSSProperties = {borderRadius: 'var(--radius-page)', borderColor: 'var(--color-border)', color: 'var(--color-text-secondary)', fontWeight: 400};
 
 /** Comes in over 150 ms, rising a little; at once with reduced motion. */
 function appear(node: HTMLElement | null) {
@@ -286,7 +281,7 @@ export function GiveTask({
       ) : (
         <HStack gap={2} wrap="wrap" hAlign={isDialog ? 'start' : 'center'}>
           {EXAMPLES.map(example => (
-            <Button key={example} label={example} variant="secondary" size="sm" style={CHIP} onClick={() => take(example)} />
+            <Button key={example} label={example} variant="secondary" size="sm" onClick={() => take(example)} />
           ))}
         </HStack>
       )}
@@ -312,7 +307,7 @@ export function GiveTask({
   if (isDialog) {
     return (
       <VStack gap={0} data-give-task="" width="100%" onKeyDown={sendFromField(send)} style={isMobile ? {minHeight: 0} : undefined}>
-        {titleRow?.(isMobile ? <ChatSendButton isDisabled={!canSend} onSend={send} style={{...ROUND_SEND, minWidth: 44, minHeight: 44}} /> : null)}
+        {titleRow?.(isMobile ? <ChatSendButton isDisabled={!canSend} onSend={send} style={{minWidth: 44, minHeight: 44}} /> : null)}
         <VStack ref={scrolls} gap={3} style={{padding: '8px 20px 16px', ...(isMobile && {minHeight: 0, overflowY: 'auto'})}}>
           {composer}
           {examples}
@@ -326,7 +321,7 @@ export function GiveTask({
     <VStack gap={4} data-give-task="" width="100%">
       {hasField && (
         <VStack gap={4} onFocus={onFocus} onBlur={onBlur} onKeyDown={sendFromField(send)}>
-          <Heading level={2} justify="center" style={HEADING}>
+          <Heading level={2} justify="center">
             {ASKS}
           </Heading>
           {composer}
