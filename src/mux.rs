@@ -34,7 +34,7 @@ pub(crate) use t3code::tests::{SIGNED_OUT, serve, signed_out};
 pub(crate) use t3code::{
     Chat, Chats, FirstRun, Ledger as T3Ledger, RunFailures, Settings as T3Settings, T3Code,
 };
-pub(crate) use tmux::Tmux;
+pub(crate) use tmux::{Tmux, server_gone as tmux_server_gone};
 
 /// What a thread with no screen says of a question to the person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,15 +125,11 @@ impl Mux {
         }
     }
 
-    /// This port with the coordinator's seat beside it, for a host of `session` that finds a
-    /// seat file or taken chats (`mux/taken.rs`) in `data_dir`; with neither, this port itself.
-    /// A T3 Code port holds its own coordinator, so only taken chats are joined to it.
+    /// This port with the chats beside it, as a host of `session` has it: the coordinator's seat
+    /// (`crate::seat`) and the taken chats (`mux/taken.rs`). Always built, and both files are
+    /// read at each listing, so a chat needs no restart of the host. Without the files every
+    /// answer is this port's own.
     pub(crate) fn with_seat(self, data_dir: &Path, session: &str, instance: &str) -> Mux {
-        let seated = crate::seat::read(data_dir) != crate::seat::Read::Missing
-            && !matches!(self, Mux::T3Code(_));
-        if !seated && taken::read(data_dir) == taken::Read::Missing {
-            return self;
-        }
         Mux::Joined(Arc::new(Joined::new(
             self,
             data_dir.to_path_buf(),
@@ -202,9 +198,8 @@ impl Mux {
     pub(crate) async fn question(&self, pane: &str) -> Question {
         match self {
             Mux::T3Code(t) => t.question(pane).await,
-            // The coordinator's chat beside another multiplexer is only read (#2227): a send
-            // into it is refused, so none answers anything. The build that sends reads it here.
-            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::Joined(_) => Question::Clear,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Question::Clear,
+            Mux::Joined(j) => j.question(pane).await,
         }
     }
 
@@ -273,7 +268,7 @@ impl Mux {
             Mux::Orca(o) => format!("orca={}", o.bin.display()),
             Mux::Tmux(t) => format!("tmux={}", t.describe()),
             Mux::T3Code(t) => format!("t3code={}", t.describe()),
-            Mux::Joined(j) => format!("{} and a coordinator's seat", j.agents.describe()),
+            Mux::Joined(j) => j.describe(),
         }
     }
 
@@ -737,16 +732,20 @@ pub(crate) mod tests {
 mod seat_tests {
     use super::*;
 
-    /// #2227: without the seat file the port is the multiplexer itself, so nothing changes.
+    /// #2227, #2193: the start line names what is joined, and without a file it is the
+    /// multiplexer's own.
     #[test]
-    fn a_host_without_a_seat_file_has_the_port_it_always_had() {
+    fn the_start_line_names_the_chats_that_are_there() {
         let dir = tempfile::tempdir().unwrap();
-        let herdr = Mux::herdr("/s");
-        let port = herdr.clone().with_seat(dir.path(), "s", "i");
-        assert_eq!(port, herdr);
+        let port = Mux::herdr("/s").with_seat(dir.path(), "s", "i");
+        assert!(port.is_herdr() && port.kind() == "herdr");
         assert_eq!(port.describe(), "herdr=/s");
         std::fs::write(crate::seat::path(dir.path()), "{").unwrap();
-        let port = herdr.with_seat(dir.path(), "s", "i");
-        assert!(matches!(port, Mux::Joined(_)) && port.is_herdr());
+        assert_eq!(port.describe(), "herdr=/s and a coordinator's seat");
+        std::fs::write(taken::path(dir.path()), "{").unwrap();
+        assert_eq!(
+            port.describe(),
+            "herdr=/s and a coordinator's seat and taken chats"
+        );
     }
 }

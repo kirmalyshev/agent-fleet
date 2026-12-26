@@ -1,5 +1,5 @@
 //! The host's part of the token counts (#1721): reads what is new in this machine's claude
-//! transcripts and reports the totals that changed (`tokens.used`).
+//! transcripts and Codex rollout files and reports the totals that changed (`tokens.used`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,6 +57,7 @@ impl Host {
         let (ledger, due, caught_up) = tokio::task::spawn_blocking(move || -> Result<_> {
             let cfg = &host.cfg;
             let mut ledger = Ledger::open(&cfg.data_dir)?;
+            ledger.rollouts = crate::tokens::rollout_dirs();
             let now = Utc::now();
             ledger.follow(&Store::open_readonly(&cfg.replica)?, &cfg.host)?;
             caught_up |= ledger.read(&projects, now, BYTES)?;

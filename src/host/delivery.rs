@@ -204,7 +204,7 @@ impl Host {
             // The cards that wait on the person go into the coordinator's conversation when
             // that is a T3 Code chat (#2173). With a terminal the person has the board.
             let root = view.state.coordinator().filter(|c| self.mine(c));
-            if matches!(self.cfg.mux, crate::mux::Mux::T3Code(_))
+            if matches!(self.cfg.mux.agents(), crate::mux::Mux::T3Code(_))
                 && let Some(life) = root.and_then(|c| view.state.agents.get(c))
                 && let Some(plain) = view.state.card_tell(now, "")
                 && let Some(tell) = view

@@ -618,8 +618,8 @@ its team, and per day and model. It takes the last 14 days, or `--since`; the st
 newest 90 days that hold something. Output and all input stand apart and are never added;
 `--parts` shows input as new input, cache write and cache read, and `--json` gives everything, all
 tasks included. A lead's row holds the rows of the leads under it. A reviewer's task has its own
-row. A `*` marks a partial total, and the lines under the tables say why. Claude Code is the one
-program counted so far.
+row. A `*` marks a partial total, and the lines under the tables say why. Claude Code and Codex are the
+programs counted so far.
 
 ### What the cleanups freed
 
@@ -1450,6 +1450,10 @@ key refuses a `[hub]` that has it, so remove the line before you roll a machine 
 off, a message left unsent in it is offered once above its terminal, to paste or to drop.
 Shift+Enter in the terminal makes a new line in a program whose input box takes one (`newline` in
 [EXTENDING](EXTENDING.md#an-agent-program)).
+Enter pressed in the terminal while a file uploads waits for the file's path, with what is typed
+after it behind it. Escape, Ctrl+C or removing the file takes that Enter back (such an Escape or
+Ctrl+C does that alone: the program does not get it), and an upload that
+fails sends none.
 
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
 asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
