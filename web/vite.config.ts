@@ -78,7 +78,8 @@ function page(name: string): Plugin {
         const chunks = Object.values(bundle).filter(out => out.type === 'chunk');
         const names = chunks.map(chunk => chunk.fileName.replace('board-app/', '')).sort();
         if (names.join() !== [...CHUNKS].sort().join()) throw new Error(`the build gives ${names.join(', ')}; the hub embeds ${CHUNKS.join(', ')}`);
-        replace(/<script type="module"[^>]*src="[^"]*"[^>]*><\/script>/, '<script type="module" src="/board/app/__BOARD_APP__/main.js"></script>');
+        // The bundler's helper is imported by `main.js`: named here, it is not asked for a round trip later.
+        replace(/<script type="module"[^>]*src="[^"]*"[^>]*><\/script>/, '<link rel="modulepreload" href="/board/app/__BOARD_APP__/rolldown-runtime.js">\n    <script type="module" src="/board/app/__BOARD_APP__/main.js"></script>');
         const script = chunks.map(chunk => chunk.code).join('\n');
         for (const [file, out] of Object.entries(bundle)) {
           if (out === index || out.type === 'chunk') continue;
