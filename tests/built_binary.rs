@@ -2848,6 +2848,7 @@ fn a_hub_whose_stderr_cannot_be_written_serves_all_the_same() {
             .env("HOME", h)
             .env("XDG_DATA_HOME", h.join("data"))
             .env("XDG_CONFIG_HOME", h.join("config"))
+            .env("AGENT_FLEET_GH", "false")
             .env_remove("AGENT_FLEET_INSTANCE")
             .env_remove("AGENT_FLEET_HOME")
             .env_remove("HERDR_ENV")
@@ -2876,6 +2877,8 @@ fn logging_hub(exe: &Path, home: &Path, stderr: std::process::Stdio) -> std::pro
         .env("XDG_DATA_HOME", home.join("data"))
         .env("AGENT_FLEET_HOME", home.join("fleet"))
         .env("AGENT_FLEET_CONFIG_DIR", home)
+        // No real `gh`: one that outlives the hub writes into its HOME after it is removed.
+        .env("AGENT_FLEET_GH", "false")
         .env_remove("AGENT_FLEET_INSTANCE")
         .env_remove("HERDR_ENV")
         .stdout(std::process::Stdio::null())
