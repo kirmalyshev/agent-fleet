@@ -545,7 +545,10 @@ fn write(data_dir: &Path, rows: &[Row], at: SystemTime) -> std::io::Result<()> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default();
     writeln!(f, "{PASSED}{}", secs.as_secs())?;
-    writeln!(f, "# {}", summary(rows))?;
+    // No folder, no line: `doctor` would show it for ever.
+    if !rows.is_empty() {
+        writeln!(f, "# {}", summary(rows))?;
+    }
     let with: Vec<_> = rows.iter().filter(|r| r.repos > 0).collect();
     writeln!(
         f,
@@ -1046,6 +1049,17 @@ mod tests {
         for name in ["note", "deeper", "longer", "inner"] {
             assert!(!f.base.join("s").join(name).exists(), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_found_no_folder_has_no_sums_for_doctor() {
+        let mut f = Fixture::new();
+        f.run(idle(), false).await;
+        assert!(f.data.join(LIST).exists());
+        assert_eq!(summed(&f.data), None);
+        f.closed("free");
+        f.run(idle(), false).await;
+        assert!(summed(&f.data).is_some());
     }
 
     #[tokio::test]
