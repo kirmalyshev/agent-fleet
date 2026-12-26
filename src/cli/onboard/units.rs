@@ -211,7 +211,7 @@ fn windows(active: &str, unit: &str) -> Windows {
     let env = lines("Environment=").flat_map(|l| words(l, false));
     if let Some(dir) = env
         .filter_map(|v| v.strip_prefix("TMUX_TMPDIR=").map(str::to_string))
-        .last()
+        .next_back()
     {
         c.env("TMUX_TMPDIR", dir);
     }

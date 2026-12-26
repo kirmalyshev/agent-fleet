@@ -9,7 +9,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const LIMIT: Duration = Duration::from_secs(90);
 
 struct Ends(Vec<Child>);
 
@@ -61,23 +63,19 @@ fn a_host_with_no_herdr_waits_quietly_and_takes_it_up() {
         .unwrap();
     ends.0.push(host);
 
-    let lines = || {
-        std::fs::read_to_string(at("host.log"))
-            .unwrap()
-            .lines()
-            .count()
-    };
-    std::thread::sleep(Duration::from_secs(10));
-    let early = lines();
-    std::thread::sleep(Duration::from_secs(20));
-    let later = lines();
-    let said = std::fs::read_to_string(at("host.log")).unwrap();
+    let read = || std::fs::read_to_string(at("host.log")).unwrap();
+    let started = Instant::now();
+    while !read().contains("connect herdr at") {
+        assert!(started.elapsed() < LIMIT, "no word of herdr:\n{}", read());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let early = read().lines().count();
+    // A host that does not pause would write thousands of lines in this time.
+    std::thread::sleep(Duration::from_secs(5));
+    let said = read();
+    let more = said.lines().count() - early;
     assert!(ends.0[1].try_wait().unwrap().is_none(), "ended:\n{said}");
-    assert!(
-        later - early <= 10,
-        "{} lines in 20 s:\n{said}",
-        later - early
-    );
+    assert!(more <= 3, "{more} lines in 5 s:\n{said}");
 
     let listener = UnixListener::bind(&herdr).unwrap();
     let (tx, rx) = mpsc::channel();
@@ -91,6 +89,6 @@ fn a_host_with_no_herdr_waits_quietly_and_takes_it_up() {
             }
         }
     });
-    let asked = rx.recv_timeout(Duration::from_secs(90));
+    let asked = rx.recv_timeout(LIMIT);
     assert!(asked.is_ok(), "the host never asked herdr:\n{said}");
 }
