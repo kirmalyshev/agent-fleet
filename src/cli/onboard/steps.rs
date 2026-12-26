@@ -805,9 +805,25 @@ struct Choice {
     no_forge: bool,
 }
 
+/// This call, to be run again from anywhere, with every choice it was given.
+fn same_command(instance: &str) -> String {
+    let mut args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    if instance != DEFAULT_INSTANCE && !args.iter().any(|a| a.starts_with("--instance")) {
+        args.splice(1..1, ["--instance".into(), instance.to_string()]);
+    }
+    let words: Vec<String> = args.iter().map(|a| sh_quote(a)).collect();
+    let call = words.join(" ");
+    match std::env::current_dir() {
+        Ok(cwd) => format!("cd {} && {call}", sh_quote(&cwd.to_string_lossy())),
+        Err(_) => call,
+    }
+}
+
 /// Claude's trust in the folders, which only the person can give (#2151): asked for before
 /// anything starts, all folders at once. The fleet writes none.
-fn trust_first(dir: &Path, choice: &Choice, person: bool) -> Result<()> {
+fn trust_first(dir: &Path, choice: &Choice, instance: &str, person: bool) -> Result<()> {
     if !claude_setup(choice.program) {
         return Ok(());
     }
@@ -823,9 +839,13 @@ fn trust_first(dir: &Path, choice: &Choice, person: bool) -> Result<()> {
     let repo = setup::toplevel(&repo).unwrap_or(repo);
     // A coordinator.cwd that cannot be used is refused where it is used.
     let own = rotate::coordinator_folder(dir).ok().flatten();
-    let mut folders: Vec<PathBuf> = own.into_iter().chain([repo]).collect();
-    folders.dedup();
-    folders.retain(|f| lean::root_has_not_trusted(f));
+    let own = own.filter(|own| std::fs::canonicalize(&repo).ok().as_ref() != Some(own));
+    let folders: Vec<(&Path, &str)> = own
+        .iter()
+        .map(|f| (f.as_path(), "the folder the coordinator works in"))
+        .chain([(repo.as_path(), "your project's folder")])
+        .filter(|(f, _)| lean::root_has_not_trusted(f))
+        .collect();
     if folders.is_empty() {
         return Ok(());
     }
@@ -833,23 +853,26 @@ fn trust_first(dir: &Path, choice: &Choice, person: bool) -> Result<()> {
     if !person {
         next.push("Ask the person to do this. Never answer for them.".to_string());
     }
-    next.push("Once, in a terminal: tell Claude that you trust your project's folder.".into());
-    next.extend(
-        folders
-            .iter()
-            .map(|f| format!("  Type:    {}", lean::root_trust_command(f))),
-    );
-    next.extend(
-        [
-            "  Claude may ask about colours and show a notice: answer them.",
-            "  Choose:  Yes, I trust this folder",
-            "  Leave:   /exit",
-        ]
-        .map(String::from),
-    );
-    Err(Halt::person(
+    let named: Vec<&str> = folders.iter().rev().map(|(_, name)| *name).collect();
+    next.push(format!(
+        "Once, in a terminal: tell Claude that you trust {}.",
+        named.join(" and ")
+    ));
+    if folders.len() > 1 {
+        next.push("Do all three lines for one folder, then for the other.".into());
+    }
+    for (n, (folder, _)) in folders.iter().enumerate() {
+        next.push(format!("  Type:    {}", lean::root_trust_command(folder)));
+        if n == 0 {
+            next.push("  Claude may ask about colours and show a notice: answer them.".into());
+        }
+        next.push("  Choose:  Yes, I trust this folder".into());
+        next.push("  Leave:   /exit".into());
+    }
+    Err(Halt::before_anything(
         "setup has started nothing yet",
         next.join("\n"),
+        same_command(instance),
     ))
 }
 
@@ -1614,7 +1637,7 @@ async fn steps(
         .and_then(|p| p.program)
         .is_some_and(|p| p.alive());
     if !coordinated && !in_pane {
-        trust_first(dir, &choice, person)?;
+        trust_first(dir, &choice, &ctx.cli.instance, person)?;
     }
     journal.doing = Step::HubUp;
     let written = setup::init(dir, &found)?;

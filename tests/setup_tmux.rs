@@ -222,7 +222,7 @@ fn an_untrusted_folder_stops_setup_before_anything_starts() {
     // A claude that never ran here: it has no config, and asks.
     std::fs::remove_file(home.at("h/.claude.json")).unwrap();
 
-    let out = home.setup(&[]);
+    let out = home.setup(&["--session", "kept"]);
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(!out.status.success(), "{said}");
     let folder = home.at("repo").canonicalize().unwrap();
@@ -240,6 +240,34 @@ fn an_untrusted_folder_stops_setup_before_anything_starts() {
         .unwrap();
     let windows = String::from_utf8_lossy(&windows.stdout);
     assert!(!windows.lines().any(|w| w == "coordinator"), "{windows}");
+
+    // The person answers, and the printed command is run as it stands, from elsewhere.
+    let (_, again) = said
+        .split_once("Then run the same command again:\n")
+        .unwrap_or_else(|| panic!("{said}"));
+    let trusted = serde_json::json!({ "projects": {
+        folder.to_string_lossy(): { "hasTrustDialogAccepted": true }
+    }});
+    std::fs::write(home.at("h/.claude.json"), trusted.to_string()).unwrap();
+    let run = home
+        .command("sh")
+        .args(["-c", again.trim()])
+        .current_dir(home.at("h"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    home.watch.process(run.id());
+    let out = run.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("the coordinator is up"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let written = std::fs::read_to_string(home.at("cfg/fleet.toml")).unwrap();
+    assert!(written.starts_with("session = \"kept\"\n"), "{written}");
+    home.remove_in_a_terminal();
 }
 
 /// Waits until `look` gives something.
