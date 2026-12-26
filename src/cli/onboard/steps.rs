@@ -976,16 +976,21 @@ async fn pending_spawn(ctx: &Ctx, id: &str) -> Option<String> {
     open.map(|(request, _)| request.clone())
 }
 
-/// The request that started the coordinator `id`, or is about to: of those a host answered ok the
-/// latest, else the latest it has not answered. One rule, so that no path takes for this fleet's
+/// The request that started the coordinator `id`, or is about to: one a host is running now, else
+/// of those it answered ok the latest, else the latest it has not answered. One rule, so that no path takes for this fleet's
 /// own what another asked for.
 fn start_of<'a>(state: &'a State, id: &str) -> Option<(&'a String, &'a Spawn)> {
     let of = state.spawns.iter().filter(|(_, s)| s.request.agent == id);
+    // A start under way may already be up with its role: an older ok says nothing about it.
+    let running = of.clone().filter(|(_, s)| s.start().is_some());
     let ran = of.clone().filter(|(_, s)| s.result().is_some_and(|r| r.ok));
-    ran.max_by_key(|(_, s)| s.answered()).or_else(|| {
-        of.filter(|(_, s)| s.result().is_none())
-            .max_by_key(|(_, s)| s.since)
-    })
+    running
+        .max_by_key(|(_, s)| s.since)
+        .or_else(|| ran.max_by_key(|(_, s)| s.answered()))
+        .or_else(|| {
+            of.filter(|(_, s)| s.result().is_none())
+                .max_by_key(|(_, s)| s.since)
+        })
 }
 
 /// Whether `me` asked for the coordinator `id`.
@@ -1985,7 +1990,9 @@ mod tests {
 
     #[test]
     fn a_coordinator_another_asked_for_is_waited_for_and_never_taken_for_ours() {
-        use crate::event::{Actor, ActorKind, Envelope, Known, SpawnRequested, SpawnResult};
+        use crate::event::{
+            Actor, ActorKind, Envelope, Known, SpawnRequested, SpawnResult, SpawnStarted,
+        };
         let (id, me) = ("agent:h/s/coordinator", "agent:h/s/me");
         let now = Utc::now();
         let ago = |secs| now - chrono::Duration::seconds(secs);
@@ -2037,6 +2044,21 @@ mod tests {
         }
         // A later request of ours that nobody answered does not make theirs ours.
         assert!(!asked_by(&fold(&[&theirs, &answer, &mine]), id, me));
+        // A host runs one now: an older ok answer of the other requester says nothing about it.
+        for (old, running) in [(me, "agent:h/s/somebody"), ("agent:h/s/somebody", me)] {
+            let old = request(old, ago(600));
+            let mut ok = answer.clone().re(&old.id);
+            ok.ts = ago(590);
+            let run = request(running, ago(20));
+            let started = Known::SpawnStarted(SpawnStarted {
+                agent: id.into(),
+                run: "r".into(),
+            });
+            let mut started = event("host:h", ago(15), started).re(&run.id);
+            started.actor.kind = ActorKind::Host;
+            let state = fold(&[&old, &ok, &run, &started]);
+            assert!(asked_by(&state, id, running), "{running}");
+        }
         // Long after its answer and still not reported: nothing is on its way.
         let late = now + crate::state::HOST_DOWN_AFTER;
         assert_eq!(starting(&fold(&[&theirs, &answer]), id, late), None);
