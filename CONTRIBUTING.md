@@ -88,7 +88,7 @@ installers goes there.
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
 | `src/cli/peek.rs` | `peek`: the visible screen of an agent of this machine, read through the multiplexer and printed with no control characters. Nothing on the wire (#1884). |
 | `src/cli/found.rs` | `found` (#2193): the agents the fleet does not know, from T3 Code's chats and the hosts' scan, reading only. `found/windows.rs` says which tmux pane or Orca terminal a process of this machine sits in, by proof. |
-| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `scripts/setup-e2e.sh` runs it all on a clean HOME. |
+| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `scripts/setup-e2e.sh` runs it all on a clean HOME. `onboard/units.rs` makes and takes away the systemd user services of `setup --service`. |
 | `src/cli/phones.rs` | `pair` (the QR code and link, only for a person's terminal) and `devices` (#1853). |
 | `src/cli/remote_board.rs` | `ui` over ssh: who is at the other end (`SSH_CONNECTION`, tmux's current one), whether a person reads the output, the `ssh -N -L` line, and the steps `init`, README and GUIDE share. |
 | `src/cli/kill.rs` | `agent-fleet kill`: TERM, then KILL after `--grace`, only to your own processes, orphans `doctor` proved and processes the watch reported hung; a refusal kills nothing and is written as `kill.refused` (spooled when the hub is unreachable); when that write fails for any reason (for example, no writer identity, no token, or the hub refuses it), `kill` prints `refusal not logged` and why. |
@@ -135,6 +135,7 @@ installers goes there.
 | `src/store.rs` | The append-only SQLite log. |
 | `src/checkpoint.rs` | The hub's folded state saved beside its log, so a start folds only the events after it (#1374). |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
+| `src/service_unit.rs` | The systemd user units of `setup --service`: their names and folder, and whether tmux's unit is on its way or down while its server does not answer. |
 | `src/seat.rs` | The coordinator's seat (#2227): the data-dir file that says it sits in a T3 Code chat, the states of the move and their one table, and whether the fleet may start a coordinator itself. |
 | `src/shipped.rs`, `docs/shipped/` | Tells when a machine's `brief.md` or `coordinator.md` is behind (#1469). Change either text and a test asks for its line in the history. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
@@ -175,6 +176,7 @@ installers goes there.
 | `src/restart.rs` | A restart's parts with no I/O: its phases and transition table, the arguments a session is resumed with. |
 | `src/right.rs` | #2215: where one bare program's recovery is (its stages and table) and the arguments it is started with again; no I/O. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
+| `src/said.rs` | The program's own `eprintln!`: one that loses a line it cannot write, where std's panics. |
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
 | `src/scan/leftbehind.rs` | What a gone agent left running: its origin from the environment, scratch or a remembered worktree, and whether the fleet may stop it. |
 | `src/scan/worktrees.rs` | The git worktrees on this machine: discovery, the spawn mark, each tree's state. |
