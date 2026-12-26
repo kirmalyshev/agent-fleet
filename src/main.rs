@@ -51,6 +51,7 @@ mod merge;
 mod mux;
 mod orphanpr;
 mod pane;
+mod pane_setup;
 mod pane_shell;
 mod platform;
 mod pr_lifecycle;
@@ -72,6 +73,7 @@ mod restart;
 mod retire;
 mod retire_state;
 mod review;
+mod right;
 mod room;
 mod rotate;
 mod run_mode;
@@ -193,10 +195,24 @@ fn every_instance(matches: &clap::ArgMatches, base: &std::path::Path) -> Result<
         .collect()
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // SAFETY: no thread has started yet, here and at the `set_var` below.
+    unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
-    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    // The coordinator in its chat has no pane to name its session: the seat does, for every
+    // command that asks the environment.
+    if let Ok(paths) = Paths::resolve(&cli.instance)
+        && let Some(session) = seat::coordinator_chat(&paths.dir, seat::var)
+    {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("HERDR_SESSION", session) };
+    }
+    run(matches, cli)
+}
+
+#[tokio::main]
+async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     if matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
         && let Some(session) = agent_id::session_here(|k| std::env::var(k).ok())
         && let Ok(base) = Paths::base()
@@ -539,14 +555,14 @@ async fn main() -> Result<()> {
             }
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
             // A broken fleet.toml never keeps the hub down: the switch is off then.
-            let open_asks = match crate::fleet_config::machine_dir(&ctx.cli.instance)
+            let switches = match crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| crate::fleet_config::hub_config(&d))
                 .transpose()
             {
-                Ok(c) => c.is_some_and(|c| c.open_asks),
+                Ok(c) => c.unwrap_or_default(),
                 Err(e) => {
-                    eprintln!("agent-fleet hub: [hub]: {e:#}; not opening asks in the browser");
-                    false
+                    eprintln!("agent-fleet hub: [hub]: {e:#}; going by its defaults");
+                    Default::default()
                 }
             };
             let phones = match crate::fleet_config::machine_dir(&ctx.cli.instance)
@@ -567,7 +583,7 @@ async fn main() -> Result<()> {
                 &db,
                 hub_file.as_deref(),
                 tokens,
-                open_asks,
+                switches,
                 host,
                 ctx.cli.instance.clone(),
                 phones,
@@ -969,11 +985,22 @@ async fn main() -> Result<()> {
             flow,
             disk,
             did,
+            tokens,
+            parts,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *did {
+            if *tokens {
+                let state = client.state().await?;
+                let days = since.map_or(14, |s| s.unsigned_abs().div_ceil(86_400));
+                let v = tokens::report::report(&state, chrono::Utc::now().date_naive(), days);
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", tokens::report::render(&v, *parts));
+                }
+            } else if *did {
                 let v = client.did().await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -1176,6 +1203,8 @@ async fn main() -> Result<()> {
                     }),
             );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
+            let kept = ctx.paths.dir.join(retire::KEPT_DIR);
+            f.extend(doctor::bundle_findings(&ctx.host_name(), &kept));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 for checkout in crate::fleet_config::registered(&d)?.into_values() {
@@ -1533,6 +1562,7 @@ async fn main() -> Result<()> {
                 // Foreground: `exec` the command after admission — inherited stdio, the
                 // command's own exit code. The job's mark is this process's pid.
                 let mut c = std::process::Command::new(prog);
+                seat::hand_on(&mut c);
                 if let Some(rule) = &heavy_rule {
                     let scope = crate::heavy::scope(cmd);
                     let cwd = std::env::current_dir()?;
@@ -1563,6 +1593,7 @@ async fn main() -> Result<()> {
             let out = std::fs::File::create(&tmp)?;
             let err = out.try_clone()?;
             let mut c = std::process::Command::new(prog);
+            seat::hand_on(&mut c);
             // Its own session, so its own process group too (pid == pgid == sid): the session
             // is the job's subtree alone, never the caller's terminal or pane (#470). No
             // stdin, output to the log. The job mark is `AGENT_FLEET_JOB` —

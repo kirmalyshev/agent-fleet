@@ -934,6 +934,13 @@ pub(crate) enum Cmd {
         /// READY to merged, and the questions to the operator and to each lead.
         #[arg(long, conflicts_with_all = ["log", "flow", "disk", "wakes", "since"])]
         did: bool,
+        /// Tokens spent: per task, per lead with its team, and per day and model, output and
+        /// input apart. The last `--since` days, `14d` by default; 90 days are kept.
+        #[arg(long, conflicts_with_all = ["log", "flow", "disk", "did", "wakes"])]
+        tokens: bool,
+        /// With `--tokens`: input as new input, cache write and cache read.
+        #[arg(long, requires = "tokens")]
+        parts: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.

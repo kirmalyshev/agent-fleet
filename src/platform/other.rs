@@ -1,6 +1,8 @@
 //! Any other Unix: what `ps` and `lsof` say, and nothing else. To support one, copy this file.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -114,4 +116,8 @@ pub fn in_memory(_: &Path) -> bool {
 
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
+}
+
+pub fn open_to_owner(_: BorrowedFd<'_>, _: &CStr, _: u32) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::PermissionDenied.into())
 }

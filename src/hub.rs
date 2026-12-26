@@ -58,6 +58,8 @@ pub struct Hub {
     images: Option<PathBuf>,
     /// Where the board's uploaded files are kept (#1713); `None`: nowhere.
     files: Option<PathBuf>,
+    /// `[hub] pane_message_field`, told to the board's page.
+    pane_message_field: bool,
     /// The phones this hub listens for (#1853); `None`: none.
     phones: Option<phones::Door>,
     /// The hosts that said they bring those files to their agents, and when.
@@ -368,6 +370,7 @@ impl Hub {
             stats_folds: 0,
             local: panes::Local::default(),
             instance: None,
+            pane_message_field: false,
         })
     }
 
@@ -611,6 +614,17 @@ impl Hub {
                 "no agent {}: it never came up or was asked for here",
                 m.to
             )));
+        }
+        // A `CARD` tell is the fleet's word that a card waits (#2173): no agent or person
+        // writes it.
+        if let Known::MsgSent(m) = &e.body
+            && m.kind
+                .eq_ignore_ascii_case(crate::event::TellKind::Card.wire())
+            && e.actor.kind != ActorKind::Host
+        {
+            return Err(Reject::Forbidden(
+                "a CARD tell is written by the fleet's hosts alone".into(),
+            ));
         }
         // An answer to a board task: refused here with the reason, not merely passed over (#1902).
         if let Some(why) = self.state.refuses_board_answer(&e.clone().into_event()) {
@@ -2030,7 +2044,7 @@ pub async fn serve(
     db: &Path,
     hub_file: Option<&Path>,
     tokens: Tokens,
-    open_asks: bool,
+    switches: crate::fleet_config::HubConfig,
     host: String,
     instance: String,
     phones: Option<crate::fleet_config::PhonesConfig>,
@@ -2077,6 +2091,7 @@ pub async fn serve(
         .with_images(images)
         .with_files(db.with_file_name("files"));
     hub.local.host = host;
+    hub.pane_message_field = switches.pane_message_field;
     hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
     hub.send_due(chrono::Utc::now());
@@ -2116,7 +2131,7 @@ pub async fn serve(
     let local = format!("http://{}", hub_file_addr(&bound)?);
     // No token in the URL: it would sit in the opener's argv, which every local user can read.
     // The browser has it from `agent-fleet ui`; without it the page asks for it.
-    let opener = open_asks.then(|| format!("{local}/#tab=inbox"));
+    let opener = switches.open_asks.then(|| format!("{local}/#tab=inbox"));
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
@@ -2732,6 +2747,9 @@ fn board_json(
     put(&mut body, b",\"given\":", &hub.given(now))?;
     if let Some(goals) = goals::board(s, now) {
         put(&mut body, b",\"goals\":", &goals)?;
+    }
+    if hub.pane_message_field {
+        put(&mut body, b",\"pane_message_field\":", &true)?;
     }
     put(
         &mut body,
@@ -5744,6 +5762,19 @@ mod tests {
         (base, reqwest::Client::new())
     }
 
+    /// #2093: the page reads the setting off `/board`, and an unset one is not sent.
+    #[tokio::test]
+    async fn the_board_says_when_the_fleet_sets_the_pane_message_field() {
+        for set in [false, true] {
+            let mut h = hub();
+            h.pane_message_field = set;
+            let (base, http) = board_server(h).await;
+            let board = http.get(format!("{base}/board")).bearer_auth("tok");
+            let body: Value = board.send().await.unwrap().json().await.unwrap();
+            assert_eq!(body.get("pane_message_field"), set.then_some(&json!(true)));
+        }
+    }
+
     #[tokio::test]
     async fn the_board_ships_only_the_views_state_and_all_tasks_on_demand() {
         let mut h = hub();
@@ -7069,6 +7100,25 @@ console.log("ok");
         let stale = raise(&mut h, "stale?");
         close(&mut h, root, &stale, None);
         assert!(told(&h, &stale).is_empty());
+    }
+
+    /// #2173: only a host says that a card waits.
+    #[test]
+    fn a_card_tell_from_an_agent_is_refused() {
+        let mut h = hub();
+        for kind in ["CARD", "card"] {
+            let body = Known::MsgSent(event::MsgSent {
+                to: COORDINATOR.into(),
+                kind: kind.into(),
+                reference: "x".into(),
+                text: "press it".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            let e = Envelope::new(agent("agent:h/s/a"), "p", body);
+            let got = h.submit(&serde_json::to_value(e).unwrap());
+            assert!(matches!(got, Err(Reject::Forbidden(_))), "{kind}");
+        }
     }
 
     /// #2173: a chat answer the coordinator writes down closes no card that needs a press.
@@ -8614,7 +8664,7 @@ console.log("ok");
                 &db,
                 Some(&hf),
                 Tokens::new("t".into()),
-                false,
+                Default::default(),
                 "h".into(),
                 "i".into(),
                 None,
@@ -8723,6 +8773,19 @@ console.log("ok");
     /// Whether a hub with this `hub_file` and `[phones]` opened the phones' port, which makes
     /// its key before anything else is served.
     async fn phones_opened(own_db: bool, listen_for_phones: bool) -> bool {
+        // A free port is let go here and bound by the hub later: another test can take it in
+        // between (#2333), so a hub that ends early is said and started again on another.
+        for attempt in 1..=5 {
+            match phones_opened_once(own_db, listen_for_phones).await {
+                Ok(opened) => return opened,
+                Err(e) => eprintln!("hub ended early, attempt {attempt}: {e}"),
+            }
+        }
+        panic!("the hub ended early 5 times");
+    }
+
+    /// `Err`: what `serve` returned before it answered.
+    async fn phones_opened_once(own_db: bool, listen_for_phones: bool) -> Result<bool, String> {
         let dir = tempfile::tempdir().unwrap();
         let free = || {
             std::net::TcpListener::bind("127.0.0.1:0")
@@ -8737,30 +8800,38 @@ console.log("ok");
             name: None,
         });
         let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        // This hub's own, so that no other test's hub on the port is taken for it.
+        let token = dir.path().display().to_string();
+        let tokens = Tokens::new(token.clone());
         let task = tokio::spawn(async move {
             serve(
                 &[board],
                 &db,
                 own_db.then_some(hub_file.as_path()),
-                Tokens::new("t".into()),
-                false,
+                tokens,
+                Default::default(),
                 "h".into(),
                 "i".into(),
                 phones,
             )
             .await
         });
-        let page = format!("http://{board}/");
+        let state = reqwest::Client::new()
+            .get(format!("http://{board}/state"))
+            .bearer_auth(token);
         for _ in 0..500 {
-            if reqwest::get(&page).await.is_ok() {
-                break;
+            if task.is_finished() {
+                return Err(format!("{:?}", task.await));
+            }
+            let ours = state.try_clone().unwrap().send().await;
+            if ours.is_ok_and(|r| r.status().is_success()) {
+                let opened = dir.path().join("phone-key").exists();
+                task.abort();
+                return Ok(opened);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(reqwest::get(&page).await.is_ok(), "the hub serves");
-        let opened = dir.path().join("phone-key").exists();
-        task.abort();
-        opened
+        panic!("the hub runs and does not answer");
     }
 
     #[tokio::test]
@@ -8784,7 +8855,7 @@ console.log("ok");
                 &dir.path().join("h.db"),
                 Some(&dir.path().join("hub")),
                 Tokens::new("t".into()),
-                false,
+                Default::default(),
                 "h".into(),
                 "i".into(),
                 None,

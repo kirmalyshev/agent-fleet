@@ -195,9 +195,6 @@ fn branch_of(dir: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The variables a terminal program gives what runs in its panes.
-const PANE_MARKS: [&str; 3] = ["TMUX_PANE", "HERDR_PANE_ID", "ORCA_PANE_KEY"];
-
 /// For each chat of `chats` (id, program), the one process of this machine that is its own.
 /// The chat's id in an environment is inherited, by every window of a terminal program started
 /// from the chat too, so it proves nothing alone: the process must be in no such pane, run the
@@ -213,7 +210,10 @@ fn own_of<'a>(
         .filter(|p| p.host == here)
         .filter_map(|p| {
             let pid = p.process.as_ref()?.pid;
-            if PANE_MARKS.iter().any(|m| env(pid, m).is_some()) {
+            if crate::seat::PANE_MARKS
+                .iter()
+                .any(|m| env(pid, m).is_some())
+            {
                 return None;
             }
             Some((env(pid, "T3CODE_THREAD_ID")?, p))

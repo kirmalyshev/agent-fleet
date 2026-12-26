@@ -353,10 +353,14 @@ mod interrupt_tests {
         }
     }
 
-    /// How often `what` stands on the terminal as a whole line.
+    /// How often `what` stands on the terminal as a whole line. The prompt may stand before it:
+    /// a line typed before the shell printed its prompt is echoed first, so the prompt lands on
+    /// the output's line.
     fn lines_of(said: &Mutex<Vec<u8>>, what: &str) -> usize {
         let said = String::from_utf8_lossy(&said.lock().unwrap()).into_owned();
-        said.split(['\r', '\n']).filter(|l| *l == what).count()
+        said.split(['\r', '\n'])
+            .filter(|l| l.trim_start_matches("$ ") == what)
+            .count()
     }
 
     #[tokio::test]

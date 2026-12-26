@@ -1247,6 +1247,13 @@ mod tests {
         std::fs::write(dir.path().join("fleet.toml"), src).unwrap();
         assert!(hub_config(dir.path()).unwrap().open_asks);
         toml::from_str::<crate::fleet_config::FleetConfig>(src).unwrap();
+        assert!(!hub_config(dir.path()).unwrap().pane_message_field);
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[hub]\npane_message_field = true\n",
+        )
+        .unwrap();
+        assert!(hub_config(dir.path()).unwrap().pane_message_field);
         std::fs::write(dir.path().join("fleet.toml"), "[hub]\nopen = true\n").unwrap();
         assert!(hub_config(dir.path()).is_err(), "an unknown key is refused");
     }

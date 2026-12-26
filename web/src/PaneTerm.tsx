@@ -8,14 +8,16 @@ import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Text} from '@astryxdesign/core/Text';
+import {useToast} from '@astryxdesign/core/Toast';
 import {useTheme} from '@astryxdesign/core/theme';
 import {PlusMenu, Tiles, useDropTarget, useFailedFiles} from './Attach.tsx';
 import {moved, type Attached, type Move} from './attach.ts';
+import {arrived, letGo, typedInto, type Held} from './holding.ts';
 import {keyFor, spoken} from './keys.ts';
 import {loadTerm, loaded, type TermCode} from './loadTerm.ts';
-import {PHONE_KEYS, fontFor, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
+import {PHONE_KEYS, fontFor, onlyReports, paneUrl, pasted, protocols, sizeFor, shortName, typed, type Input, type Link} from './panes.ts';
 import {answerMs, described, paneSocket, type Outcome, type Typed} from './paneSocket.ts';
-import {PaneComposer} from './PaneComposer.tsx';
+import {KeptMessage, PaneComposer} from './PaneComposer.tsx';
 import {PaneField, emptied} from './PaneField.tsx';
 import {History, ReadBar, type Find} from './ReadBack.tsx';
 import {LIGHT_THEME, LightColours} from './termColors.ts';
@@ -32,8 +34,20 @@ const SCROLL_PX = 60;
 /** A wheel quiet this long ends its gesture, and one that starts this soon after a key is no scroll. */
 const GESTURE_MS = 300;
 const TYPING_MS = 1000;
-/** The keys a terminal leaves to the browser: its paste, and copying a selection. */
-const browsers = (term: {hasSelection: () => boolean}) => (event: KeyboardEvent) => {
+/**
+ * The keys xterm does not get. The browser's: its paste, and copying a selection. And Shift+Enter
+ * where the program takes a new line (#2093): xterm says a plain Enter for it, which sends.
+ */
+const notXterms = (term: {hasSelection: () => boolean}, newline: () => string | null, type: (text: string) => void) => (event: KeyboardEvent) => {
+  if (event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && !event.isComposing) {
+    const text = newline();
+    if (text) {
+      // Else the browser puts its own Enter into xterm's text area.
+      event.preventDefault();
+      if (event.type === 'keydown') type(text);
+      return false;
+    }
+  }
   const key = event.key.toLowerCase();
   if (event.ctrlKey && key === 'v') return false;
   return !(event.ctrlKey && key === 'c' && term.hasSelection());
@@ -114,6 +128,8 @@ type Props = {
   below?: ReactNode;
   /** The phone's layout: Read and Screen, and Enter in the composer is a new line. */
   isPhone?: boolean;
+  /** The message field: a phone's and a touch screen's always, a computer's by the fleet's setting. */
+  hasField: boolean;
   isBlocked?: boolean;
   /** When that was asked for. */
   stateAt?: number;
@@ -121,7 +137,7 @@ type Props = {
   composerSlot?: HTMLElement | null;
 };
 
-export function PaneTerm({agent, token, split, about, below, isPhone = false, isBlocked = false, stateAt = 0, composerSlot}: Props) {
+export function PaneTerm({agent, token, split, about, below, isPhone = false, hasField, isBlocked = false, stateAt = 0, composerSlot}: Props) {
   const host = useRef<HTMLDivElement>(null);
   const send = useRef<(input: Input, name?: string, settle?: (outcome: Outcome) => void) => boolean>(() => false);
   // Typed here and not confirmed by the hub: it may not have reached the pane.
@@ -165,6 +181,10 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
   const jump = useRef<() => void>(() => {});
   const cancel = useRef<() => void>(() => {});
   const into = useRef<(input: Input) => void>(() => {});
+  /** What the hub says Shift+Enter types for this pane's program. */
+  const newline = useRef<string | null>(null);
+  // The same function for the pane's life: what is read back is drawn anew when it changes.
+  const [keys] = useState(() => (term: {hasSelection: () => boolean}) => notXterms(term, () => newline.current, text => into.current(typed(text))));
 
   const show = (next: Attached[]) => {
     waiting.current = next;
@@ -174,14 +194,72 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
     forgetFile(file.key);
     show(waiting.current.filter(f => f.key !== file.key));
   };
+  // An Enter that waits for a file (#2093). In a ref, as the socket and the uploads read it.
+  const held = useRef<Held>(null);
+  const [isHeld, setHeld] = useState(false);
+  const linkNow = useRef<Link['state']>('connecting');
+  const toast = useToast();
+  const keep = (next: Held) => {
+    held.current = next;
+    if (isDrawn.current) setHeld(!!next);
+  };
+  const uploading = () => waiting.current.filter(f => f.phase === 'uploading').map(f => f.key);
+  /** What is typed into the terminal. `false`: nothing was sent. */
+  const typeIn = (input: Input) => {
+    const next = typedInto(held.current, input, uploading());
+    // Over a socket that is not there, nothing waits: it is said as unsent, as ever.
+    if (next.held && linkNow.current !== 'live') return send.current(input);
+    keep(next.held);
+    return next.send.map(one => send.current(one)).every(Boolean);
+  };
+  const release = () => {
+    const rest = letGo(held.current);
+    keep(null);
+    rest.forEach(input => send.current(input));
+  };
+  const notEntered = (why: string) => {
+    release();
+    toast({body: `Enter was not sent: ${why}.`, type: 'error', isAutoHide: false});
+  };
+  /** Nothing held is sent later. */
+  const lose = () => {
+    const lost = held.current?.queue;
+    if (!lost) return;
+    keep(null);
+    setUnsent(before => [...before, ...lost.map(input => ({input}))]);
+  };
+  const discard = (file: Attached) => {
+    if (held.current?.waits.includes(file.key)) release();
+    remove(file);
+  };
+  /** A file that is uploaded has its path typed: `false` with no socket to type it into. */
+  const enter = ({key, file, label}: Attached) => {
+    const input: Input = {type: 'file', file: file!};
+    if (!held.current) return send.current(input, label);
+    // Added since the Enter: it waits behind it like what is typed.
+    if (!held.current.waits.includes(key)) return typeIn(input);
+    // The Enter goes once the hub says the path is in.
+    return send.current(input, label, outcome => {
+      if (!isDrawn.current) return;
+      if (outcome.how === 'refused') return notEntered(`${label} was not typed: ${outcome.why}`);
+      if (outcome.how === 'unconfirmed') {
+        setUnsent(before => [...before, {input, name: label}]);
+        return lose();
+      }
+      const next = arrived(held.current, key, uploading());
+      keep(next.held);
+      next.send.forEach(one => send.current(one));
+    });
+  };
   // Uploaded, its path is pasted and its chip goes; a removed one, or one of a pane left, is not.
   const move = (key: string) => (change: Move) => {
     const file = waiting.current.find(f => f.key === key);
     if (!file || !isDrawn.current) return;
     const next = moved(file, change);
-    if (next.phase === 'done' && send.current({type: 'file', file: next.file!}, next.label)) return remove(next);
+    if (next.phase === 'done' && enter(next)) return remove(next);
     const failed = next.phase === 'done' ? moved(file, {do: 'fail', error: 'the terminal is not connected'}) : next;
     show(waiting.current.map(f => (f.key === key ? failed : f)));
+    if (failed.phase === 'failed' && held.current?.waits.includes(key)) notEntered(`${failed.label} was not uploaded`);
   };
   const add = (some: File[]) => {
     for (const file of some) {
@@ -199,6 +277,10 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
     isDrawn.current = true;
     return () => {
       isDrawn.current = false;
+      const left = held.current?.queue;
+      held.current = null;
+      // The pane is gone, so it is said over whatever is shown instead.
+      if (left) setTimeout(() => toast({body: `Not sent to ${shortName(agent)}, left while a file was uploading: ${described(left.map(input => ({input})))}`, type: 'error', isAutoHide: false}));
       waiting.current.forEach(file => forgetFile(file.key));
     };
   }, []);
@@ -272,7 +354,11 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
       isHidden: () => document.visibilityState === 'hidden',
       onLink: next => {
         setLink(next);
+        linkNow.current = next.state;
         if (next.state === 'live') return;
+        lose();
+        // The next hub says for itself.
+        if (next.state === 'connecting') newline.current = null;
         isNew = true;
         if (next.state === 'connecting') saidComposes = false;
         // The hub releases a held size with its socket.
@@ -296,6 +382,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
           if (reading.current.isRead) refresh.current();
           else if (reading.current.isBack) setNew(true);
         } else if (message.type === 'reads') setOnlyReads(true);
+        else if (message.type === 'newline') newline.current = message.text;
         else if (message.type === 'composes') {
           saidComposes = true;
           setComposes(true);
@@ -332,10 +419,10 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
     into.current = input => {
       typedAt = Date.now();
       if (reading.current.isBack) jump.current();
-      send.current(input);
+      typeIn(input);
     };
     term.onData(data => into.current(typed(data)));
-    term.attachCustomKeyEventHandler(browsers(term));
+    term.attachCustomKeyEventHandler(keys(term));
     const paste = (event: ClipboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
@@ -440,7 +527,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
   };
   // Narrow, what is read back wraps to the screen; else it keeps the pane's columns.
   const wrapped = isNarrow && box.current ? {cols: Math.max(20, Math.floor((box.current.clientWidth - 8) / (WRAPPED_FONT * 0.61))), fontSize: WRAPPED_FONT} : size;
-  const composer = composes && isMine && (
+  const composer = composes && isMine && hasField && (
     <PaneComposer agent={agent} isPhone={isPhone} isTouch={isTouch} isLive={link.state === 'live'} isBlocked={isBlocked} stateAt={stateAt} send={(input, settle) => send.current(input, undefined, settle)} />
   );
   return (
@@ -470,7 +557,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
             onClick={fit}
           />
         )}
-        {!onlyReads && <PlusMenu add={add} isDisabled={link.state !== 'live'} />}
+        <PlusMenu add={add} isDisabled={link.state !== 'live'} />
         {about}
         {/* A phone and a split have no room for the hint; the socket's state still shows. */}
         {((!isNarrow && !split) || note) && (
@@ -497,6 +584,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
           <Button size="sm" variant="ghost" label="Dismiss" style={{flexShrink: 0}} onClick={() => setUnsent([])} />
         </HStack>
       )}
+      {!hasField && <KeptMessage agent={agent} isLive={link.state === 'live'} send={(input, settle) => send.current(input, undefined, settle)} />}
       {isBack && (
         <ReadBar
           find={find}
@@ -508,7 +596,12 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
           onLive={() => jump.current()}
         />
       )}
-      {files.some(f => f.phase !== 'failed') && <Tiles files={files.filter(f => f.phase !== 'failed')} onRemove={remove} />}
+      {files.some(f => f.phase !== 'failed') && <Tiles files={files.filter(f => f.phase !== 'failed')} onRemove={discard} />}
+      {isHeld && (
+        <Text type="supporting" color="secondary" role="status" data-held-enter="">
+          Enter goes once the file is in. Esc or Ctrl+C takes it back.
+        </Text>
+      )}
       <div
         ref={box}
         onFocus={() => setFocused(true)}
@@ -517,7 +610,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
         {/* Out of sight and not gone while the output is read: it keeps the focus, so a key typed
             then is the pane's and never one of the board's. */}
         <div ref={host} data-pane={agent} style={isShowingHistory ? {height: 0, overflow: 'hidden'} : undefined} />
-        {code && history !== null && <History code={code} text={history} {...wrapped} look={LOOKS[mode]} isLight={mode === 'light'} prepare={prepare} find={find} onType={input => into.current(input)} keys={browsers} quiet={answerNothing} />}
+        {code && history !== null && <History code={code} text={history} {...wrapped} look={LOOKS[mode]} isLight={mode === 'light'} prepare={prepare} find={find} onType={input => into.current(input)} keys={keys} quiet={answerNothing} />}
       </div>
       {hasNew && isShowingHistory && (
         <HStack hAlign="center">
@@ -536,7 +629,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
       )}
       {below}
       {composer && (composerSlot ? createPortal(composer, composerSlot) : composer)}
-      {isAndroid && !isRead && history === null && <PaneField ref={field} send={input => send.current(input)} />}
+      {isAndroid && !isRead && history === null && <PaneField ref={field} send={typeIn} />}
       {isTouch && !isBack && (
         // No press takes the focus from the terminal, so the on-screen keyboard stays open.
         <HStack gap={1} wrap="wrap" onMouseDown={event => event.preventDefault()}>
@@ -552,7 +645,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
                 isDisabled={link.state !== 'live'}
                 style={{height: 44, minWidth: 44, paddingInline: 6}}
                 onClick={() => {
-                  if (send.current(input) && field.current) emptied(field.current);
+                  if (typeIn(input) && field.current) emptied(field.current);
                 }}
               />
             );

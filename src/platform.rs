@@ -190,6 +190,10 @@ pub(crate) use os::user_services;
 
 pub(crate) use os::memory;
 
+/// Gives `owner`'s rights on the folder `name` in the open folder `parent` back to it, also when
+/// it has none. Never through a link, and only on a folder `owner` owns.
+pub(crate) use os::open_to_owner;
+
 /// Every mount point on this machine but `/`, from the table the kernel keeps, without asking a
 /// filesystem anything; empty if it cannot be read.
 pub(crate) use os::mounts;
