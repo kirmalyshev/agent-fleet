@@ -1540,6 +1540,47 @@ mod tests {
         assert!(herdr_call(&host.cfg.mux, "agent.get", get).await.is_err());
     }
 
+    /// #2193: a taken chat is an agent with no processes, so `kill` and disk relief find
+    /// nothing of it, and nothing but reads reaches its server.
+    #[tokio::test]
+    async fn a_taken_chat_is_an_agent_with_no_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = crate::mux::serve(|_, _| {
+            Some(json!({"thread": {"status": "completed", "archived": false}}))
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let chats = json!({"version": 1, "chats": [{"name": "mine", "session": "s",
+            "program": "claude", "url": url, "token_file": dir.path().join("tok"),
+            "thread": "mcp:mine"}]});
+        std::fs::write(dir.path().join("taken-chats.json"), chats.to_string()).unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let mut row = agent_info("a", "idle", "1");
+        row["pane_id"] = json!("w:1");
+        *fake.list.lock().unwrap() = vec![row];
+
+        host.inventory().await.unwrap();
+        assert!(
+            host.view()
+                .unwrap()
+                .state
+                .agents
+                .contains_key("agent:h/s/mine")
+        );
+        assert!(!host.cfg.mux.has_processes("t3chat-mine"));
+        let shells = host.pane_shells().await.unwrap();
+        assert!(
+            shells.iter().all(|(a, _)| a != "agent:h/s/mine"),
+            "{shells:?}"
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(tool, _)| tool == "t3_thread_read")
+        );
+    }
+
     /// #2225, #2227: of the chat, only T3 Code's own word proves a close, and another server
     /// of the agents' multiplexer says nothing about it.
     #[tokio::test]
@@ -1623,24 +1664,29 @@ mod tests {
             }
             said
         };
-        let long = || tokio::time::sleep(Duration::from_millis(600));
+        // The limit instead of a wait: silent for less than it, then for longer.
+        let not_long = || host.cfg.mux.set_away_after(Duration::MAX);
+        let long = || host.cfg.mux.set_away_after(Duration::ZERO);
+        not_long();
         assert_eq!(report().await, None, "a restart of the app is not said");
-        long().await;
+        long();
         assert_eq!(report().await.as_deref(), Some(crate::state::AWAY));
         seated_at(&url);
         assert_eq!(report().await, None);
 
         refuses.store(true, Ordering::Relaxed);
+        not_long();
         assert_eq!(report().await, None);
-        long().await;
+        long();
         assert_eq!(report().await.as_deref(), Some(crate::state::AWAY_REFUSED));
         refuses.store(false, Ordering::Relaxed);
         assert_eq!(report().await, None);
 
         // T3 Code is open, and the fleet has no token to ask it with.
         std::fs::remove_file(dir.path().join("tok")).unwrap();
+        not_long();
         assert_eq!(report().await, None);
-        long().await;
+        long();
         assert_eq!(report().await.as_deref(), Some(crate::state::AWAY_REFUSED));
     }
 

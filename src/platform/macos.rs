@@ -1,6 +1,8 @@
 //! macOS: `ps`, `lsof`, `launchctl` and the kernel's own calls.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -117,11 +119,13 @@ pub fn cwd(pid: u32) -> Option<String> {
 /// read it is. A shell that starts a read again without input looks typed into, which keeps
 /// what a caller would delete.
 pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
-    let tty = lsof_stdin(pid)?;
-    if !tty.starts_with("/dev/tty") {
-        return None;
-    }
-    std::fs::metadata(tty).ok()?.accessed().ok()
+    std::fs::metadata(terminal_of(pid)?).ok()?.accessed().ok()
+}
+
+/// The terminal on the stdin of `pid`, `None` when it has none or that cannot be told.
+pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
+    let tty = std::path::PathBuf::from(lsof_stdin(pid)?);
+    tty.to_str()?.starts_with("/dev/tty").then_some(tty)
 }
 
 /// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
@@ -298,6 +302,23 @@ pub(crate) mod groups {
     pub(crate) fn drop_if_empty(_group: &str) -> Result<Option<u64>> {
         Ok(None)
     }
+}
+
+/// macOS opens no folder without the right to read it, so the change is by name inside the open
+/// parent, which follows no link.
+pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode};
+    let s = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if s.st_uid != owner || !FileType::from_raw_mode(s.st_mode).is_dir() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mode = Mode::from_raw_mode(s.st_mode & 0o7777 | 0o700);
+    Ok(rustix::fs::chmodat(
+        parent,
+        name,
+        mode,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?)
 }
 
 #[cfg(test)]

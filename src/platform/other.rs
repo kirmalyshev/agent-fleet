@@ -1,6 +1,8 @@
 //! Any other Unix: what `ps` and `lsof` say, and nothing else. To support one, copy this file.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -65,6 +67,10 @@ pub fn cwd(pid: u32) -> Option<String> {
 /// When the terminal of `pid` was last read from, which is when something was last typed into
 /// it; `None` when it has no terminal or that cannot be told.
 pub fn terminal_input(_: u32) -> Option<std::time::SystemTime> {
+    None
+}
+
+pub fn terminal_of(_: u32) -> Option<PathBuf> {
     None
 }
 
@@ -142,4 +148,8 @@ pub(crate) mod groups {
     pub(crate) fn drop_if_empty(_group: &str) -> Result<Option<u64>> {
         Ok(None)
     }
+}
+
+pub fn open_to_owner(_: BorrowedFd<'_>, _: &CStr, _: u32) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::PermissionDenied.into())
 }
