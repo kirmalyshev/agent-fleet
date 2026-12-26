@@ -1055,6 +1055,9 @@ pub(crate) struct FoundChange {
     #[arg(long, value_name = "TASK", requires = "chat", conflicts_with_all = ["take", "release"])]
     pub propose: Option<String>,
     /// With `--propose`, once for each chat: `<id> <started> <name> <owner/repo> <profile> <lead>`.
+    /// `<id>` and `<started>` are `id` and `since` of `--json`; `<name>` a short new agent name
+    /// from the title; `<profile>` one of the repository's fleet.toml; `<lead>` a lead that is up,
+    /// or the coordinator. The task is one of yours (`task add` makes one).
     #[arg(long, value_name = "LINE", requires = "propose")]
     pub chat: Vec<String>,
     /// Take this chat in, by its id. It needs every option below, and the person's yes: the card

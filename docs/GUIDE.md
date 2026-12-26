@@ -657,6 +657,26 @@ tasks included. A lead's row holds the rows of the leads under it. A reviewer's 
 row. A `*` marks a partial total, and the lines under the tables say why. Claude Code and Codex are the
 programs counted so far.
 
+Beside the counts stands an estimate in dollars at list price, once a host says what a price needs;
+until then there is no price column. It is not a bill: a subscription does not pay by token. The
+rates, with the page and the day each was read, are in
+[`src/prices.toml`](../src/prices.toml); nothing is fetched. `at least $X` says that some tokens
+have no price (a model with no row, counted before prices were, not at list price), and the lines
+under the tables say which; `price unknown` stands where none has one. A machine replaces a row in
+its own fleet.toml, in USD per million tokens:
+
+```toml
+[prices."claude-opus-5-6"]
+input = 4.0
+cache_write = 5.0        # the shorter cache lifetime
+cache_write_long = 8.0
+cache_read = 0.2
+output = 20.0
+```
+
+A binary from before this table refuses a fleet.toml that has it: remove it before you roll a
+machine back.
+
 The board shows the same counts, once there are any: on each task, its output and all input over
 the 90 days kept; under a lead's row on the Agents tab, the lead and its team over the last 7
 days; and on the Stats tab the card **Tokens**, over the period picked there (all time is the 90
@@ -920,6 +940,33 @@ The hub warns at start when it cannot run `gh`.
 ```sh
 while :; do agent-fleet host --herdr-socket <socket> --session <name>; [ $? = 75 ] || break; done
 ```
+
+### The hub's and the host's own log file
+
+Off by default. With this in the machine's `fleet.toml`, each daemon writes what it prints to
+`log/hub.log` or `log/host.log` in its data directory (readable by you alone), and still shows it
+where it did before, without the time the file puts in front of a line:
+
+```toml
+[log]
+file = true
+max_mb = 10    # a part is renamed to `.1` at this size; one old part is kept
+keep_days = 7  # neither part is kept longer
+```
+
+Restart the daemon after a change. Add `[log]` only after every machine runs a binary that knows
+it, and remove it before you roll a machine back: an older binary refuses a `fleet.toml` with a
+table it does not know.
+
+- A terminal that stops reading holds up only the copy to it. It catches up from the file, and
+  says how much it missed when the file has moved on twice.
+- While the disk is full the lines reach neither the file nor the terminal. The terminal says so,
+  and the file says how many lines were lost once it takes them again. A panic's lines and a
+  child's are not counted.
+- The size is looked at every 100 ms, so a writer without pause can take a part past `max_mb`
+  before it is renamed: 583 MB was measured with one writing about 2.5 GB a second.
+- A removed or emptied log file is noticed: the daemon opens it anew, or reads it from the
+  start.
 
 ## Your windows come first
 
