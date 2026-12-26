@@ -499,6 +499,12 @@ fn is_of(
         && now - seen.read_at <= crate::state::SNAPSHOT_FRESH
 }
 
+/// The session an `agent.get` answer's agent reports.
+fn session_of(agent: &Value) -> Option<String> {
+    let session = agent["agent_session"]["value"].as_str();
+    session.filter(|s| !s.is_empty()).map(str::to_string)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,10 +534,4 @@ mod tests {
             "no start to set it against"
         );
     }
-}
-
-/// The session an `agent.get` answer's agent reports.
-fn session_of(agent: &Value) -> Option<String> {
-    let session = agent["agent_session"]["value"].as_str();
-    session.filter(|s| !s.is_empty()).map(str::to_string)
 }
