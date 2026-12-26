@@ -2723,6 +2723,32 @@ mod tests {
         assert!(!moot.contains("still needs a human"), "{d}");
     }
 
+    #[test]
+    fn an_ask_about_the_pr_form_of_a_forge_that_numbers_apart_is_not_moot() {
+        let mut log = fixture();
+        let mut q = ask(WORKER, 5, None);
+        if let Body::Known(Known::AskRaised(a)) = &mut q.body {
+            a.question = "merge o/r#pr7 now?".into();
+        }
+        log.push(q);
+        log.push(event(
+            "md",
+            6,
+            "r",
+            Known::MergeDone(MergeDone {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: "abc".into(),
+                commit: None,
+                skip_review: None,
+            }),
+        ));
+        let s = fold(&log);
+        let d = digest(&s, at(120), &|_| SlowConfig::default());
+        assert!(d.contains("o/r#pr7 now?"), "{d}");
+        assert!(!d.contains("Likely moot asks:"), "{d}");
+    }
+
     // ---------- #567: a stall only a person can clear ----------
 
     const RV: &str = "agent:h/s/rv7";

@@ -137,6 +137,8 @@ struct Made {
     branch: String,
     /// The worktree was created for this spawn (vs. `worktree` set on the request).
     fresh: bool,
+    /// How the agent was started is recorded (`starts`).
+    recorded: bool,
 }
 
 /// A spawn's yield: the pane and the directory the agent works in.
@@ -532,6 +534,9 @@ async fn run_spawn(
     if let Some(why) = crate::program::unknown(&prof.kind) {
         bail!("profile {:?} on host {}: {why}", r.profile, host.cfg.host);
     }
+    // What the profile gave: everything added to `args` after this is the fleet's.
+    let profile_args = prof.args.len();
+    let profile_project = prof.env.contains_key("AGENT_FLEET_PROJECT");
     log_arg(host, &r.name, &mut prof)?;
     check_wire_fields(&checkout, r).await?;
     let mut grok_program = None;
@@ -986,6 +991,7 @@ async fn run_spawn(
     // (`Host::agent_down`) or a failed spawn removes it.
     // Best effort: a pane that refuses the line costs the isolation, not the spawn.
     crate::tmpdir::release(&r.agent);
+    let scratch = crate::tmpdir::dir(&r.agent).filter(|_| shell);
     match crate::tmpdir::dir(&r.agent) {
         _ if !shell => {}
         Some(d) => {
@@ -1044,8 +1050,25 @@ async fn run_spawn(
             r.name
         );
     }
+    // Best effort as TMPDIR: a pane that refuses it costs the protection, not the spawn.
+    if shell
+        && let Err(e) = goes_first(
+            &host.cfg.mux,
+            made.pane.as_deref().unwrap_or_default(),
+            &r.name,
+            Program::of(&prof.kind),
+            &host.cfg.data_dir,
+        )
+        .await
+    {
+        eprintln!(
+            "agent-fleet host: spawn {}: not first to go when memory runs out: {e:#}",
+            r.name
+        );
+    }
     if shell {
-        pane_ctrl_c_retried(&host.cfg.mux, made.pane.as_deref().unwrap_or_default())
+        let pane = made.pane.as_deref().unwrap_or_default();
+        pane_interrupt(&host.cfg.mux, pane, &r.name)
             .await
             .context("ctrl-c before agent.start")?;
     }
@@ -1106,23 +1129,82 @@ async fn run_spawn(
         );
         shellless_brief(&brief, &vars)
     };
+    // Before the start: a host that dies during it still knows what it started.
+    let mut fleet_env = identity.clone();
+    if !profile_project && let Some(p) = prof.env.get("AGENT_FLEET_PROJECT") {
+        fleet_env.insert("AGENT_FLEET_PROJECT".into(), p.clone());
+    }
+    if let Some(d) = &scratch {
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            fleet_env.insert(name.into(), d.to_string_lossy().into_owned());
+        }
+    }
+    crate::starts::save(
+        &host.cfg.data_dir,
+        &crate::starts::Record {
+            agent: r.agent.clone(),
+            kind: prof.kind.clone(),
+            args: Some(prof.args[profile_args..].to_vec()),
+            model: crate::starts::model_of(&prof.args),
+            lost: Vec::new(),
+            folder: answer_wt.clone(),
+            scratch,
+            mux: host.cfg.mux.kind().into(),
+            source: crate::starts::Source::Profile {
+                profile: r.profile.clone(),
+                repo: r.repo.clone(),
+            },
+            env: fleet_env,
+            origin: crate::starts::Origin::Fleet,
+            fleet_session: None,
+            at: Some(Utc::now()),
+        },
+    );
+    made.recorded = true;
     let mut tries = 0;
+    let started = Utc::now();
     let sent = loop {
         agent_start(host, &r.name, &prof, pane).await?;
+        host.program_started(&r.agent);
+        // #2237: a command the shell dropped, or a program that ended at once.
+        // A role declared since is the agent's own word that it runs: never a second start then.
+        if shell
+            && program_missing(&host.cfg.mux, pane).await
+            && !declared_role(host, &r.agent, started).await
+        {
+            if tries > 0 {
+                bail!(not_started(&host.cfg.mux, pane).await);
+            }
+            tries += 1;
+            pane_interrupt(&host.cfg.mux, pane, &r.name)
+                .await
+                .context("ctrl-c before the agent.start retry")?;
+            continue;
+        }
         let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
-        // #799: a start whose typed command got a stray `~` is cleared and made once more.
+        // #799: a start whose typed command got a stray `~` is cleared and made once more. Only
+        // where the processes show the shell alone: what is typed into a program that runs
+        // reaches it as messages. Where that cannot be told there is no retry.
         if shell
             && !matches!(sent, Ok(Brief::Taken { .. }))
             && tries == 0
+            && !declared_role(host, &r.agent, started).await
             && mangled_start(&prof.kind, &screen_tail(&host.cfg.mux, pane).await)
+            && shell_alone(&host.cfg.mux, pane).await == Some(true)
         {
             tries += 1;
-            pane_ctrl_c_retried(&host.cfg.mux, pane)
+            pane_interrupt(&host.cfg.mux, pane, &r.name)
                 .await
                 .context("ctrl-c before the agent.start retry")?;
             continue;
         }
         break sent;
+    };
+    // The screen is a guess at what the agent did; a role it declared since is its own word.
+    let sent = match sent {
+        Ok(Brief::Taken { .. } | Brief::Blocked { .. }) => sent,
+        _ if declared_role(host, &r.agent, started).await => Ok(Brief::Taken { n: 1 }),
+        _ => sent,
     };
     // Read after the brief either way: an agent the brief reached may still sit on a startup
     // screen that never lets it run.
@@ -1153,6 +1235,17 @@ async fn run_spawn(
         pane: made.pane.clone().unwrap_or_default(),
         worktree: answer_wt,
         branch: other_branch,
+    })
+}
+
+/// Whether `agent` has declared a role of its own since `since`: the host writes one only after
+/// a spawn's success.
+async fn declared_role(host: &Host, agent: &str, since: DateTime<Utc>) -> bool {
+    host.client.state().await.is_ok_and(|state| {
+        state
+            .roles
+            .get(agent)
+            .is_some_and(|role| role.by == agent && role.since >= since)
     })
 }
 
@@ -1216,6 +1309,13 @@ async fn undo_cutoff(
         // The dead run did start the agent: it is adoption's or the operator's, and undo
         // never closes anything of a live agent's.
         return None;
+    }
+    // Only the dead run's own record, not one an earlier agent of the name left.
+    if let crate::starts::Read::Found(rec) = crate::starts::read(&host.cfg.data_dir, &r.agent)
+        && rec.at >= since
+        && since.is_some()
+    {
+        crate::starts::remove(&host.cfg.data_dir, &r.agent);
     }
     // The pane the attempt named and left at its shell.
     if let Ok(g) = &got {
@@ -1315,6 +1415,9 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
     let sock = &host.cfg.mux;
     if let Some(p) = &made.pane {
         let _ = herdr_call(sock, "pane.close", json!({ "pane_id": p })).await;
+    }
+    if made.recorded {
+        crate::starts::remove(&host.cfg.data_dir, &r.agent);
     }
     if made.fresh {
         // The failed agent never ran, so nothing uses its scratch dir.
@@ -2693,7 +2796,7 @@ async fn grok_prepare(
     } else {
         std::env::var_os("PATH")
     };
-    if matches!(host.cfg.mux, crate::mux::Mux::Herdr(_)) {
+    if host.cfg.mux.is_herdr() {
         let herdr = crate::setup::on(&path.unwrap_or_default(), "herdr")
             .context("herdr is not on the host's PATH")?;
         grok::integration(&herdr, Path::new(&env["GROK_HOME"])).await?;
@@ -3077,6 +3180,7 @@ pub(crate) mod tests {
             disk: None,
             repos: vec!["o/r".into()],
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4997,7 +5101,16 @@ profile = "devin"
                     vec![
                         json!({"result": {}}),
                         json!({"result": {}}),
+                        json!({"result": {}}),
+                        // The tmpdir line, then each proof of its retry's ctrl-c; the pane takes
+                        // what comes after.
                         err("agent_pane_busy"),
+                        err("agent_pane_busy"),
+                        err("agent_pane_busy"),
+                        err("agent_pane_busy"),
+                        err("agent_pane_busy"),
+                        err("agent_pane_busy"),
+                        json!({"result": {}}),
                     ],
                 ),
             ],
@@ -5275,6 +5388,20 @@ profile = "devin"
         assert!(!got.ok && got.error.as_deref() == Some("a retire owns the tree"));
     }
 
+    /// The pane calls of a spawn: `calls` names them without the out-of-memory line (#2216),
+    /// which a system with such a number types last, before the ctrl-c and the start.
+    fn ordered(calls: &[&str]) -> Vec<String> {
+        let mut calls: Vec<String> = calls.iter().map(|c| c.to_string()).collect();
+        if crate::platform::FACTS.oom_score.is_some() {
+            let start = calls.iter().position(|c| c == "agent.start").unwrap();
+            let ctrl_c = calls[..start].iter().rposition(|c| c == "pane.send_keys");
+            let at = ctrl_c.expect("a ctrl-c before the start");
+            let pair = ["pane.send_input", "pane.wait_for_output"].map(String::from);
+            calls.splice(at..at, pair);
+        }
+        calls
+    }
+
     #[tokio::test]
     async fn new_worktree_happy_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -5296,7 +5423,7 @@ profile = "devin"
         .await;
         assert_eq!(
             stub.calls(),
-            [
+            ordered(&[
                 "worktree.create",
                 "pane.send_input",
                 "pane.wait_for_output",
@@ -5305,12 +5432,17 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "agent.start",
+                "pane.process_info",
                 "agent.wait",
                 "agent.prompt",
                 "pane.read"
-            ]
+            ])
         );
         let r = result(&host).unwrap();
         let real = crate::scan::real(wt.to_str().unwrap());
@@ -5490,7 +5622,7 @@ profile = "devin"
         .await;
         assert_eq!(
             stub.calls(),
-            [
+            ordered(&[
                 "worktree.create",
                 "pane.send_input",
                 "pane.wait_for_output",
@@ -5501,12 +5633,17 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "agent.start",
+                "pane.process_info",
                 "agent.wait",
                 "agent.prompt",
                 "pane.read"
-            ]
+            ])
         );
         assert!(result(&host).unwrap().ok);
     }
@@ -5550,7 +5687,12 @@ profile = "devin"
                 ("worktree.create", vec![created(wt.to_str().unwrap())]),
                 (
                     "pane.wait_for_output",
-                    vec![json!({"result": {}}), err("timeout"), json!({"result": {}})],
+                    vec![
+                        json!({"result": {}}),
+                        json!({"result": {}}),
+                        err("timeout"),
+                        json!({"result": {}}),
+                    ],
                 ),
             ],
         )
@@ -5574,28 +5716,35 @@ profile = "devin"
         assert_eq!(scrubs, 2, "{got:?}");
         assert_eq!(
             stub.calls(),
-            [
+            ordered(&[
                 "worktree.create",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "pane.send_keys",
                 "pane.send_input",
                 "pane.wait_for_output",
-                "pane.send_keys",
-                "pane.send_input",
-                "pane.wait_for_output",
-                "pane.send_input",
-                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "agent.start",
+                "pane.process_info",
                 "agent.wait",
                 // A claude screen is read before the brief too (#487).
                 "pane.read",
                 "agent.prompt",
                 "pane.read"
-            ]
+            ])
         );
         assert!(result(&host).unwrap().ok);
     }
@@ -5632,6 +5781,138 @@ profile = "devin"
         assert!(result(&host).unwrap().ok);
     }
 
+    /// #2237: by the pane's processes the shell is alone, so the program is not there.
+    #[tokio::test]
+    async fn a_program_that_is_not_there_is_started_once_more_and_then_refused() {
+        let alone = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        let there = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 7 } } });
+        // Gone for both starts; gone for the first alone.
+        for (looks, ok) in [
+            (vec![alone.clone()], false),
+            (
+                vec![alone.clone(), alone.clone(), alone.clone(), there],
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let wt = co.join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let (host, stub) = run(
+                dir.path(),
+                &[
+                    ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                    ("pane.process_info", looks),
+                ],
+            )
+            .await;
+            execute(
+                &host,
+                "req1",
+                &spawn_of(req(None)),
+                &State::default(),
+                busy(&host),
+            )
+            .await;
+            let calls = stub.calls();
+            let starts = calls.iter().filter(|m| *m == "agent.start").count();
+            assert_eq!(starts, 2, "never a third: {calls:?}");
+            let got = result(&host).unwrap();
+            assert_eq!(got.ok, ok, "{:?}", got.error);
+            if !ok {
+                let error = got.error.unwrap();
+                assert!(error.contains("did not start or ended at once"), "{error}");
+                assert!(!calls.contains(&"agent.prompt".to_string()), "{calls:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_declared_its_role_is_never_started_a_second_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let alone = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        let (host, stub) = run_hubbed(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("pane.process_info", vec![alone]),
+            ],
+        )
+        .await;
+        let r = req(None);
+        let role = Known::AgentRole(AgentRole {
+            agent: r.agent.clone(),
+            level: Some(Level::Implementer),
+            lead: None,
+            domain: None,
+        });
+        let own = Actor {
+            id: r.agent.clone(),
+            ..actor()
+        };
+        // Stamped after the attempt began, which is all the host compares.
+        let mut said = Envelope::new(own, "p", role);
+        said.ts = Utc::now() + chrono::Duration::minutes(1);
+        host.client.write(&said).await.unwrap();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let calls = stub.calls();
+        let starts = calls.iter().filter(|m| *m == "agent.start").count();
+        assert_eq!(starts, 1, "{calls:?}");
+        let done = result(&host).unwrap();
+        assert!(done.ok, "{:?}", done.error);
+    }
+
+    /// The screen shows the stray `~` of #799; the processes decide whether to type at all.
+    #[tokio::test]
+    async fn a_stray_tilde_is_retried_only_where_the_shell_is_known_to_be_alone() {
+        let front = |pid: u32| {
+            json!({ "result": { "process_info": {
+                "shell_pid": 1, "foreground_process_group_id": pid } } })
+        };
+        let screen = json!({ "result": { "type": "pane_read", "read": {
+            "text": format!("claude --flag~\n{READY_BOX}") } } });
+        // A program in front, processes that cannot be told, and a shell alone by then.
+        for (looks, starts) in [
+            (vec![front(7)], 1),
+            (vec![json!({ "result": {} })], 1),
+            (vec![front(7), front(1)], 2),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let wt = co.join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let (host, stub) = run(
+                dir.path(),
+                &[
+                    ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                    ("pane.process_info", looks),
+                    ("pane.read", vec![screen.clone()]),
+                    ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                    ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                ],
+            )
+            .await;
+            // A claude profile: the line the screen shows names that program.
+            let mut r = req(None);
+            r.profile = "sonnet".into();
+            r.name = "s-7".into();
+            r.agent = "agent:h/s/s-7".into();
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            let calls = stub.calls();
+            let first = calls.iter().position(|m| m == "agent.start").unwrap();
+            let typed = calls[first..].iter().filter(|m| *m == "pane.send_input");
+            let got = calls.iter().filter(|m| *m == "agent.start").count();
+            assert_eq!(got, starts, "{calls:?}");
+            assert_eq!(typed.count(), starts - 1, "{calls:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_stalled_prompt_gets_one_enter_and_no_resend() {
         let dir = tempfile::tempdir().unwrap();
@@ -5656,7 +5937,7 @@ profile = "devin"
         .await;
         assert_eq!(
             stub.calls(),
-            [
+            ordered(&[
                 "worktree.create",
                 "pane.send_input",
                 "pane.wait_for_output",
@@ -5665,8 +5946,13 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "agent.start",
+                "pane.process_info",
                 "agent.wait",
                 "agent.prompt",
                 // the screen is read before the Enter (#489)
@@ -5674,7 +5960,7 @@ profile = "devin"
                 "agent.send_keys",
                 "agent.wait",
                 "pane.read"
-            ]
+            ])
         );
         let keys = stub
             .calls
@@ -6334,6 +6620,46 @@ profile = "devin"
         )
         .await;
         result(&host).unwrap().error.unwrap()
+    }
+
+    /// The screen showed no sign of the brief, and the agent has already said what it is.
+    #[tokio::test]
+    async fn a_role_the_agent_declared_counts_as_the_brief_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run_hubbed(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                (
+                    "pane.read",
+                    vec![json!({"result": {"read": {"text": "?"}}})],
+                ),
+            ],
+        )
+        .await;
+        let r = req(None);
+        let role = Known::AgentRole(AgentRole {
+            agent: r.agent.clone(),
+            level: Some(Level::Implementer),
+            lead: None,
+            domain: None,
+        });
+        let own = Actor {
+            id: r.agent.clone(),
+            ..actor()
+        };
+        // Stamped after the attempt began, which is all the host compares.
+        let mut said = Envelope::new(own, "p", role);
+        said.ts = Utc::now() + chrono::Duration::minutes(1);
+        host.client.write(&said).await.unwrap();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let done = result(&host).unwrap();
+        assert!(done.ok, "{:?}", done.error);
     }
 
     #[tokio::test]
@@ -10340,7 +10666,7 @@ profile = "devin"
         execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         assert_eq!(
             stub.calls(),
-            [
+            ordered(&[
                 "worktree.create",
                 "pane.send_input",
                 "pane.wait_for_output",
@@ -10351,14 +10677,19 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "agent.start",
+                "pane.process_info",
                 "agent.wait",
                 // A claude screen is read before the brief too (#487).
                 "pane.read",
                 "agent.prompt",
                 "pane.read"
-            ]
+            ])
         );
         let got = stub.calls.lock().unwrap().clone();
         let texts: Vec<String> = got
@@ -10545,7 +10876,145 @@ profile = "devin"
                 && pos("export AGENT_FLEET_PROJECT=") < pos("mkdir -p "),
             "{lines:?}"
         );
+        // #2216: the pane is put ahead of the fleet before the program starts, and a claude is
+        // told what to run before each command.
+        if let Some(score) = crate::platform::FACTS.oom_score {
+            let calls = stub.calls.lock().unwrap().clone();
+            let at = calls
+                .iter()
+                .position(|(_, p)| p["text"].as_str().is_some_and(|t| t.contains(score)))
+                .expect("the out-of-memory line");
+            let line = calls[at].1["text"].as_str().unwrap();
+            assert!(line.contains("export CLAUDE_ENV_FILE="), "{line}");
+            let start = calls.iter().position(|(m, _)| m == "agent.start");
+            assert!(Some(at) < start, "{calls:?}");
+        }
         assert!(result(&host).unwrap().ok);
+    }
+
+    /// Every file below `dir` but the checkout, which is where the made-up keys were written.
+    fn files_below(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() && e.file_name() != "co" => files_below(&e.path(), out),
+                Ok(t) if t.is_file() => out.push(e.path()),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spawn_records_the_fleets_part_and_no_key_of_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let fleet = HOST_CFG.replace(
+            r#"args = ["--model", "sonnet"]"#,
+            r#"args = ["--model", "sonnet", "--settings", '{"env":{"K":"sk-made-up-args"}}']
+env = { API_KEY = "sk-made-up-env" }"#,
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), fleet).unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "sonnet".into();
+        r.name = "s-8".into();
+        r.agent = "agent:h/s/s-8".into();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r.clone()),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+
+        let crate::starts::Read::Found(got) = crate::starts::read(dir.path(), &r.agent) else {
+            panic!("no record");
+        };
+        let scratch = crate::tmpdir::dir(&r.agent).unwrap();
+        assert_eq!(got.kind, "claude");
+        assert_eq!(got.model.as_deref(), Some("sonnet"));
+        assert_eq!(got.folder, crate::scan::real(wt.to_str().unwrap()));
+        assert_eq!(got.scratch.as_deref(), Some(scratch.as_path()));
+        assert_eq!(got.mux, "herdr");
+        assert_eq!(got.origin, crate::starts::Origin::Fleet);
+        assert_eq!(
+            got.source,
+            crate::starts::Source::Profile {
+                profile: "sonnet".into(),
+                repo: "o/r".into()
+            }
+        );
+        let args = got.args.unwrap();
+        // What was started is the profile's arguments and then the recorded ones.
+        let launched: Vec<String> = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "agent.start")
+            .map(|(_, p)| serde_json::from_value(p["args"].clone()).unwrap())
+            .unwrap();
+        assert!(!args.is_empty());
+        assert_eq!(launched[4..], args);
+        // Read back from the running arguments, as for an agent already up.
+        let own = crate::starts::Own {
+            dirs: vec![scratch.clone()],
+            data: dir.path().to_path_buf(),
+        };
+        let (again, _, lost) =
+            crate::starts::from_running("claude", &launched, &launched[..4], &own);
+        assert_eq!((again, lost), (args, Vec::new()));
+        assert_eq!(got.env["TMPDIR"], scratch.to_string_lossy());
+        assert_eq!(got.env["AGENT_FLEET_PROJECT"], "r");
+        assert!(!got.env.contains_key("API_KEY"));
+
+        let mut files = Vec::new();
+        files_below(dir.path(), &mut files);
+        files_below(&crate::tmpdir::base().unwrap(), &mut files);
+        assert!(!files.is_empty());
+        for f in files {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("sk-made-up"), "{}", f.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_spawn_leaves_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("agent.start", vec![err("agent_broken")]),
+            ],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "sonnet".into();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r.clone()),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(stub.calls().contains(&"agent.start".to_string()));
+        assert!(!result(&host).unwrap().ok);
+        assert_eq!(
+            crate::starts::read(dir.path(), &r.agent),
+            crate::starts::Read::Missing
+        );
     }
 
     #[tokio::test]
@@ -10565,7 +11034,19 @@ profile = "devin"
                 ("worktree.create", vec![created(wt.to_str().unwrap())]),
                 (
                     "pane.wait_for_output",
-                    vec![json!({"result": {}}), json!({"result": {}}), err("timeout")],
+                    // The probe, its proof and the scrub; then each export times out and the
+                    // proof before its retry comes.
+                    [
+                        true, true, true, false, true, false, true, false, true, false, true, false,
+                    ]
+                    .map(|ok| {
+                        if ok {
+                            json!({"result": {}})
+                        } else {
+                            err("timeout")
+                        }
+                    })
+                    .to_vec(),
                 ),
             ],
         )

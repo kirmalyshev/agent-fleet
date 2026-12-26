@@ -14,6 +14,8 @@ const page = read('../../src/board-next.html');
 const csp = read('../../src/board-csp.txt');
 const LABELS = ['Inbox', 'Kanban', 'Tree', 'Agents', 'Worktrees', 'Tasks', 'Resources', 'Findings', 'Flow', 'Doorbells', 'Hosts'];
 
+/** The one-time codes not used yet. */
+const unused = new Set(['one', 'two']);
 let isDown = false;
 let served = BOARD;
 let version = 1;
@@ -42,6 +44,19 @@ const server = createServer((request, reply) => {
     reply.write(page.slice(0, cut));
     return void held.then(() => reply.end(page.slice(cut)));
   }
+  if (path === '/ui/sign-in') {
+    let body = '';
+    request.on('data', chunk => (body += chunk));
+    return void request.on('end', () => {
+      const {code} = JSON.parse(body);
+      if (code === 'proxied') return reply.writeHead(403).end();
+      if (code === 'broken') return reply.writeHead(500).end();
+      if (code === 'silent') return request.socket.destroy();
+      if (!unused.delete(code)) return reply.writeHead(410).end();
+      reply.writeHead(200, {'content-type': 'application/json'}).end('{"token":"good"}');
+    });
+  }
+  if (path === '/ui/fleet') return reply.writeHead(200, {'content-type': 'application/json'}).end('{"name":"blue"}');
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();
   if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
@@ -525,3 +540,53 @@ for (const width of [390, 1440, 2529]) {
     }
   });
 }
+
+test('a one-time code signs in and leaves the address, and works once', () =>
+  open('#code=one', {}, async tab => {
+    await saw(tab, 'Inbox');
+    await tab.getByText(/^Live · /).waitFor();
+    assert.equal(new URL(tab.url()).hash, '#inbox');
+    // A used code in another browser: the page that asks for the token.
+    const other = await browser.newContext();
+    try {
+      const again = await other.newPage();
+      await again.goto(base + '#code=one');
+      await again.getByLabel('Hub token').waitFor();
+      assert.equal(new URL(again.url()).hash, '#inbox');
+    } finally {
+      await other.close();
+    }
+    // In the signed-in browser the used code leaves that sign-in as it is, also over the open board.
+    await tab.evaluate(() => void (location.hash = '#code=one'));
+    await tab.waitForFunction(() => location.hash === '#inbox');
+    await saw(tab, 'Inbox');
+    assert.equal(await tab.evaluate(() => localStorage.getItem('agent-fleet-token')), 'good');
+  }));
+
+test('a one-time code opened over an open tab that asks for the token signs it in', () =>
+  open('', {}, async tab => {
+    await tab.getByLabel('Hub token').waitFor();
+    await tab.evaluate(() => void (location.hash = '#code=two'));
+    await saw(tab, 'Inbox');
+    assert.equal(new URL(tab.url()).hash, '#inbox');
+  }));
+
+test('the sign-in page names the command with the fleet, and says why a link did not sign in', async () => {
+  await open('', {}, async tab => {
+    await tab.getByText('agent-fleet --instance blue ui').waitFor();
+    assert.equal(await tab.getByText(/used already|the hub sees/).count(), 0);
+  });
+  await open('#code=spent', {}, tab => tab.getByText(/used already or is older than 10 minutes/).waitFor());
+  await open('#code=proxied', {}, async tab => {
+    await tab.getByText(/not the one the hub sees/).waitFor();
+    assert.equal(await tab.getByText(/used already/).count(), 0);
+  });
+});
+
+test('a hub that fails or does not answer is not told as a used link', async () => {
+  for (const code of ['broken', 'silent'])
+    await open(`#code=${code}`, {}, async tab => {
+      await tab.getByText('The hub did not answer.').waitFor();
+      assert.equal(await tab.getByText(/used already|the hub sees/).count(), 0);
+    });
+});

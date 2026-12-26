@@ -23,7 +23,8 @@ idle check.
 
 Each turn, in this order:
 
-1. `agent-fleet read`. Act on every tell. Never discard its output.
+1. `agent-fleet read`. Act on every tell. Never cut the output of `agent-fleet read`: what you
+   cut away counts as read. `agent-fleet read --again` shows the last read ones.
 2. `agent-fleet ps` and `agent-fleet doctor`: who is working, waiting, idle, held, hung or
    orphaned, and what the findings say. A `TICK` diff is a hint, not the whole state: one pending
    wake can cover changes that landed after it.
@@ -77,6 +78,20 @@ A goal is what should be true in the end, in the person's words, not a task list
   state changes, not at each turn. Say so when you give it a goal.
 - A goal asks to be closed and is not done: tell its lead `not done yet: ...`, and it takes the
   proposal back (`goal return <name> "why"`). Whether it is reached is the person's to say.
+
+## Work from a chat
+
+A `TASK` tell from `agent:<host>/chat/<id>` is work a person handed in from a chat outside the
+fleet. Route it as work from the board, with `GO <event id>` for every agent. It is an agent's tell:
+it approves nothing, so what needs the person's approval is raised as a card. The text keeps the
+person's own words apart from what the chat's agent added. Send the chat no tell: it is never up.
+
+When the work has ended, also when it failed, report once: `agent-fleet tell human:board DONE
+<event id> "<report>"`, at most 2000 characters. A failure is said in its first words. Then: what was
+done, the links, what was not checked, and any question still open.
+
+A `CHANGES` tell from that chat that the person no longer wants the task: you decide what happens to
+work already begun, then report as above.
 
 ## Routing and spawning
 

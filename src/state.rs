@@ -20,12 +20,12 @@ use crate::event::{
     TYPE_VERSION, TaskState, TreesRequested, TreesResult, Unqueued, UpdateResult, WorktreeProcs,
     WorktreeState,
 };
-use crate::presence::{Agents, Move};
+use crate::presence::{Agents, Move, Went};
 pub use crate::retire_state::Retire;
 pub use gates::GateRun;
 #[cfg(test)]
 pub use given::MAX_ANSWER;
-pub use given::{BOARD_TASK, GivenPhase, GivenWork, Outcome};
+pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
 pub use giveups::Giveup;
 pub(crate) use goals::*;
 pub use jobs::Job;
@@ -423,6 +423,10 @@ pub struct Host {
     /// (#1644). Only where a spawn goes reads it; the host is otherwise up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mux_down: Option<String>,
+    /// The coordinator there sits in a chat whose app is not open, as its last report said it
+    /// (#2227): a sentence for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away: Option<String>,
     /// Of those, the ones Claude Code would ask to trust there (#487); absent from an older host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
@@ -477,6 +481,23 @@ pub struct KnownProgram {
 pub const MUX_SUBJECT: &str = "presence";
 /// How a host's sentence about that begins.
 pub const NO_START: &str = "no agent can start here: ";
+
+/// The kind of the `HostStats.recent` entry that says the coordinator is away, and its words.
+pub const AWAY_KIND: &str = "away";
+pub const AWAY: &str = "T3 Code is not open: nobody hands out work; open T3 Code";
+/// The words where its server answers and refuses, or the fleet has no token to ask with. The
+/// command is what issues one; no path goes into a report.
+pub const AWAY_REFUSED: &str = "T3 Code does not let the fleet read the coordinator's chat: \
+     nobody hands out work; on that machine, write a new token from `t3 auth session issue \
+     --subject mcp-client --token-only` to the token file coordinator-seat.json names (the host's \
+     log says what was refused)";
+
+/// `Host.away` of one report: its entry of that kind.
+fn away(d: &crate::event::HostHealth) -> Option<String> {
+    let recent = &d.stats.as_ref()?.recent;
+    let e = recent.iter().find(|e| e.kind == AWAY_KIND)?;
+    Some(e.text.clone())
+}
 
 /// `Host.mux_down` of one report: an entry of that kind and subject that has not recovered. Its
 /// words are only shown; a host of another version words them otherwise, and gets a sentence
@@ -2215,7 +2236,11 @@ impl State {
             Known::AgentDown(d) => 'down: {
                 let down = Move::Down {
                     session: d.session.as_deref(),
-                    left: d.reason.as_deref() == Some("agent left the pane"),
+                    went: match d.reason.as_deref() {
+                        Some("agent left the pane") => Went::Left(ts),
+                        Some("gone from herdr") => Went::Lost,
+                        _ => Went::Closed,
+                    },
                     at: ts,
                 };
                 // A refused down costs nothing: `workers` walks the fleet, under the hub lock.
@@ -2348,6 +2373,7 @@ impl State {
                 };
                 let starting = !known && d.disk.is_none() && d.stats.is_none();
                 let mux_down = mux_down(d, &e.project);
+                let away = away(d);
                 let agents = match before {
                     Some(h) if starting => h.agents,
                     _ => d.agents,
@@ -2372,6 +2398,7 @@ impl State {
                         disk,
                         repos,
                         mux_down,
+                        away,
                         claude_untrusted,
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
@@ -2842,6 +2869,8 @@ impl State {
             Known::SweepKept(_) => self.fold_sweeps(e, k),
             // The state keeps nothing of it: `freed::Tally` reads it off the log.
             Known::DiskFreed(_) => {}
+            // Likewise: `assess::records` reads it off the log.
+            Known::TaskAssessed(_) => {}
             Known::TokensUsed(_) => self.fold_tokens(e, k),
             Known::ProcessService(_) | Known::ProcessUnkept(_) | Known::ProcessKept(_) => {
                 self.fold_proofs(e, k)
@@ -3032,6 +3061,7 @@ impl State {
                             r.answer(&e.actor.id, d, respawned) && r.removed()
                         });
                 if release {
+                    self.agents.apply(&d.agent, Move::Settle);
                     self.release_tasks_of(&d.agent, ts, true);
                     let keys: Vec<String> = self
                         .proofs
@@ -3303,6 +3333,7 @@ impl State {
             s.answered().unwrap_or(s.since) >= cut
                 || agents.contains_key(&s.request.agent)
                 || agents.returning(&s.request.agent)
+                || agents.lost_kept(&s.request.agent, e.ts)
         });
         // A successor whose spawn is answered may not be up yet: its record counts too.
         // ponytail: runs on every event and scans the spawns for a successor that is not up.
@@ -4160,6 +4191,137 @@ mod tests {
         s.apply(&later);
         assert_eq!(s.agents.away_since("agent:h/s/a"), None);
         assert!(!s.agents.returning("agent:h/s/a"));
+    }
+
+    /// #2215: an agent whose multiplexer went keeps its spawn record for the day it may return.
+    #[test]
+    fn a_lost_agent_keeps_its_spawn_record_until_something_ends_the_wait() {
+        use crate::event::{RetireOutcome, RetireRequested, RetireResult};
+        const A: &str = "agent:h/s/w";
+        let t0 = Utc::now();
+        let at = |hours: i64, mut e: Event| {
+            e.ts = t0 + chrono::Duration::hours(hours);
+            e
+        };
+        let up = |agent: &str| {
+            Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: Some(format!("p:{agent}")),
+            })
+        };
+        let down = |reason: &str| {
+            Known::AgentDown(AgentDown {
+                agent: A.into(),
+                reason: Some(reason.into()),
+                session: None,
+            })
+        };
+        let host = |body: Known| ev(ActorKind::Host, body).into_event();
+        let asked = spawn_req_ev(A, None);
+        let lost = [
+            at(0, asked.clone()),
+            at(
+                0,
+                spawn_answer(
+                    "h",
+                    &asked.id,
+                    SpawnResult {
+                        branch: None,
+                        agent: A.into(),
+                        ok: true,
+                        pane: None,
+                        worktree: Some("/w".into()),
+                        error: None,
+                    },
+                ),
+            ),
+            at(0, host(up(A))),
+            at(30, host(down("gone from herdr"))),
+        ];
+        // Any later event prunes.
+        let other = |hours| at(hours, host(up("agent:h/s/other")));
+        let fold = |more: &[Event]| State::fold(lost.iter().chain(more));
+        let record = |s: &State| {
+            find_spawn(s, A).map(|sp| {
+                (
+                    sp.request.repo.clone(),
+                    sp.result().and_then(|r| r.worktree.clone()),
+                )
+            })
+        };
+        let kept = Some(("o/r".to_string(), Some("/w".to_string())));
+        let waits = |s: &State, hours| {
+            s.agents
+                .lost_until(A, t0 + chrono::Duration::hours(hours))
+                .is_some()
+        };
+
+        let s = fold(&[other(31)]);
+        assert_eq!(record(&s), kept);
+        assert!(waits(&s, 31));
+        let s = fold(&[other(53), at(53, host(up(A)))]);
+        assert_eq!(record(&s), kept, "up again: repository and tree known");
+        assert!(!waits(&s, 53));
+        // Down at 30 h: waited for until 54 h, kept until 78 h.
+        let s = fold(&[other(53)]);
+        assert!(waits(&s, 53));
+        let s = fold(&[other(55)]);
+        assert_eq!(record(&s), kept, "for the sweeps");
+        assert!(!waits(&s, 55));
+        assert!(s.agents.away_since(A).is_some());
+        assert!(
+            !s.agents
+                .may_be_remembered(A, t0 + chrono::Duration::hours(55))
+        );
+        assert_eq!(record(&fold(&[other(77)])), kept);
+        let s = fold(&[other(79)]);
+        assert_eq!(record(&s), None);
+        assert_eq!(s.agents.away_since(A), None);
+        let closed = [at(30, host(up(A))), at(31, host(down("pane closed")))];
+        let s = State::fold(lost.iter().take(3).chain(&closed).chain([&other(56)]));
+        assert_eq!(s.agents.away_since(A), None, "closed: a day, as before");
+
+        let closed = fold(&[at(30, host(up(A))), at(31, host(down("pane closed")))]);
+        assert!(!waits(&closed, 31), "came back and closed: not lost");
+        let again = at(31, spawn_req_ev(A, None));
+        let answer = |ok| {
+            let result = SpawnResult {
+                branch: None,
+                agent: A.into(),
+                ok,
+                pane: None,
+                worktree: None,
+                error: (!ok).then(|| "no seat".into()),
+            };
+            fold(&[again.clone(), at(31, spawn_answer("h", &again.id, result))])
+        };
+        assert!(waits(&fold(std::slice::from_ref(&again)), 31), "only asked");
+        assert!(waits(&answer(false), 31), "a refused spawn ends nothing");
+        assert!(!waits(&answer(true), 31), "a new spawn took the name");
+
+        let asked = at(
+            31,
+            host(Known::RetireRequested(RetireRequested {
+                agent: A.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            })),
+        );
+        let mut done = host(Known::RetireResult(RetireResult {
+            agent: A.into(),
+            ok: true,
+            outcome: Some(RetireOutcome::Retired),
+            text: String::new(),
+        }));
+        done.re = Some(asked.id.clone());
+        let s = fold(&[asked, at(31, done)]);
+        assert!(!waits(&s, 31), "a retire removed it");
+        assert!(s.agents.away_since(A).is_some(), "still remembered as away");
     }
 
     #[test]
@@ -7336,6 +7498,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,

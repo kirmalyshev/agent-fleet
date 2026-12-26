@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub mod scheduled;
+
 /// The `ref` and kind of the tell a tick injects. The exact ref is the pending-wake dedupe, so
 /// the scheduler never queues a second copy of the same inspection prompt.
 pub const TICK_REF: &str = "coordinator.tick";
@@ -572,7 +574,7 @@ const ALL_PRS_LIMIT: usize = 1000;
 /// would make the cheap script the hang it exists to prevent.
 async fn gh_pr<T: serde::de::DeserializeOwned>(gh: &str, args: &[&str]) -> Result<T> {
     let args: Vec<&str> = ["pr"].iter().chain(args).copied().collect();
-    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args)?);
+    let cmd = tokio::process::Command::from(crate::forge::github::command(gh, &args)?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
     if !out.status.success() {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -711,6 +713,18 @@ pub async fn list_watched(
 }
 
 impl Listed {
+    /// Takes out the repositories `other` names.
+    pub fn split_off(&mut self, other: impl Fn(&str) -> bool) -> Listed {
+        let (theirs, mine) = std::mem::take(&mut self.results)
+            .into_iter()
+            .partition(|(slug, _)| other(slug));
+        self.results = mine;
+        Listed {
+            results: theirs,
+            unwatched: self.unwatched.clone(),
+        }
+    }
+
     /// `pr_observations`, without an end lookup for a PR that only is not watched: it has not
     /// left the open list.
     pub fn observations(&self, s: &crate::state::State) -> Observed {
@@ -1086,41 +1100,6 @@ pub async fn ended_observations(gh: &str, ended: &[(String, u64)]) -> Vec<Ended>
         .collect()
 }
 
-/// Whether `gh`'s error says the number is no pull request: an issue, or nothing.
-fn no_such_pr(stderr: &str) -> bool {
-    stderr.contains("Could not resolve to a PullRequest")
-}
-
-/// Whether `gh`'s error says there is no such repository, or none this account may see.
-pub(crate) fn no_such_repo(stderr: &str) -> bool {
-    stderr.contains("Could not resolve to a Repository")
-}
-
-/// What of `<slug>#<n>` GitHub does not know.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum NotAPr {
-    /// The number is no pull request.
-    Number,
-    Repository,
-}
-
-/// Whether GitHub says `<slug>#<n>` is not a pull request, and why. No answer is not a yes.
-pub async fn not_a_pr(gh: &str, slug: &str, n: u64) -> Option<NotAPr> {
-    let n = n.to_string();
-    let args = ["pr", "view", &n, "-R", slug, "--json", "state"];
-    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args).ok()?);
-    let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15))
-        .await
-        .ok()
-        .filter(|out| !out.status.success())?;
-    let said = String::from_utf8_lossy(&out.stderr);
-    if no_such_pr(&said) {
-        Some(NotAPr::Number)
-    } else {
-        no_such_repo(&said).then_some(NotAPr::Repository)
-    }
-}
-
 /// How a PR ended, and its checks as they then stood: a merge before a tick saw it green.
 pub struct Ended {
     pub state: crate::event::PrState,
@@ -1134,11 +1113,11 @@ pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<Ended>> {
     let n = pr.to_string();
     let fields = "state,headRefOid,baseRefName,statusCheckRollup";
     let args = ["pr", "view", &n, "-R", slug, "--json", fields];
-    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args)?);
+    let cmd = tokio::process::Command::from(crate::forge::github::command(gh, &args)?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
     let v: serde_json::Value = if out.status.success() {
         serde_json::from_slice(&out.stdout)?
-    } else if no_such_pr(&String::from_utf8_lossy(&out.stderr)) {
+    } else if crate::forge::github::no_such_pr(&String::from_utf8_lossy(&out.stderr)) {
         serde_json::json!({ "state": "CLOSED" })
     } else {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -1222,7 +1201,7 @@ pub async fn pr_end_loop(host: std::sync::Arc<crate::host::Host>) {
     loop {
         tokio::time::sleep(wait).await;
         let Ok(view) = host.view() else { continue };
-        let gh = crate::gh::bin();
+        let gh = crate::forge::github::bin();
         let Ok(ended) = pr_end_pass(&gh, &host.cfg, &view.state).await else {
             continue;
         };
@@ -1257,6 +1236,7 @@ pub async fn run_probe(command: &str) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use crate::event::{AgentState, Level, QuotaWindow, TellKind};
+    use crate::forge::{NotAPr, not_a_pr};
     use crate::state::{Agent, Host, Msg, Quota};
     use chrono::{DateTime, Utc};
     use std::collections::BTreeMap;
@@ -1930,6 +1910,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,

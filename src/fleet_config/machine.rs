@@ -460,6 +460,9 @@ struct Machine {
     /// Raw for the same reason (`phones_config`).
     #[serde(default)]
     phones: Option<toml::Value>,
+    /// Raw for the same reason (`host_tick`).
+    #[serde(default)]
+    vars: Option<toml::Value>,
 }
 
 impl Machine {
@@ -650,6 +653,21 @@ pub fn idle_repos(dir: &Path) -> Result<IdleRepos> {
     }
 }
 
+/// Whether this machine's host runs `coordinator tick` (#2233): yes, unless `[vars] host_tick` is
+/// `"off"`. In `[vars]` because every other table refuses a key an older binary does not know.
+pub fn host_tick(dir: &Path) -> Result<bool> {
+    let vars = machine(dir)?.and_then(|m| m.vars);
+    match vars.as_ref().and_then(|v| v.get("host_tick")) {
+        None => Ok(true),
+        Some(v) if v.as_str() == Some("on") => Ok(true),
+        Some(v) if v.as_str() == Some("off") => Ok(false),
+        Some(v) => bail!(
+            "{}: [vars] host_tick is {v}: it takes \"on\" or \"off\"",
+            file(dir).display()
+        ),
+    }
+}
+
 /// The machine's coordinator tell digest window, or its default when there is no fleet.toml.
 pub fn tell_digest_sec(dir: &Path) -> Result<u64> {
     let c = machine(dir)?.map(|m| m.tells).unwrap_or_default();
@@ -787,6 +805,16 @@ pub(crate) fn served(
         Err(e) => return Err(e).with_context(bad),
     }
     Ok(all)
+}
+
+/// The repositories `coordinator tick` reads CI of: `served`, or `[repos]` alone when the note
+/// of the host's flags cannot be read, which is said. A damaged note must not stop the tick, the
+/// fleet's alarm path (#2012).
+pub(crate) fn ci_repos(data_dir: &Path, config_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    served(data_dir, Some(config_dir)).or_else(|e| {
+        eprintln!("agent-fleet: tick: the host's repositories unknown: {e:#}");
+        registered(config_dir)
+    })
 }
 
 /// The multiplexer this machine's host runs its agents in: its fleet.toml's `mux`.
