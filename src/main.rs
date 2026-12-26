@@ -442,7 +442,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     }
     if let Cmd::Release { notes, .. } = &cli.cmd {
         let here = std::env::current_dir()?;
-        match release::plan(&here, &forge::github::bin()).await? {
+        match release::plan(&here, &forge::program()).await? {
             Ok(r) => {
                 if let Some(path) = notes {
                     std::fs::write(path, &r.notes)?;
@@ -1490,7 +1490,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     Ok(c) => (c.unwrap_or_default(), None),
                     Err(e) => (Default::default(), Some(format!("{e:#}"))),
                 };
-            let gh = crate::forge::github::bin();
+            let gh = crate::forge::program();
             let (orphans, errs) = orphanpr::scan(&gh, &state, &cfg, now).await;
             for o in &orphans {
                 let key = format!("{}#{}", o.repo, o.number);

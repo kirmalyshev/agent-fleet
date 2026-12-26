@@ -708,7 +708,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     // #2233: for a first baseline, every PR on no live branch, sure or not.
     let mut unheld = tick::Snapshot::default();
     if cfg.prs {
-        let gh = crate::forge::github::bin();
+        let gh = crate::forge::program();
         // CI is also read of what this machine's host serves by its `--repo` flag (#2012): the
         // coordinator hears of its red main and slow checks. Its PRs are nothing to wake for.
         let mine = crate::fleet_config::registered(&dir)?;
@@ -968,7 +968,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     let mut observed = observed;
     let ended = tick::ended_observations(&gh, &ended).await;
     let greens: Vec<_> = ended

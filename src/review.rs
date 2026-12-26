@@ -1455,7 +1455,7 @@ pub async fn serve(
     warned: &mut HashSet<String>,
     open_checks: &mut Checks,
 ) {
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     serve_with(host, state, warned, open_checks, (&gh, Utc::now())).await;
 }
 
