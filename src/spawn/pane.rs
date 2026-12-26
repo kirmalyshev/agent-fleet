@@ -270,10 +270,10 @@ mod tests {
 
     #[test]
     fn the_readiness_probe_never_echoes_its_own_marker() {
-        let (marker, line) = readiness_probe("dv-7", 0);
+        let (marker, line) = readiness_probe("dv-7", "ready", 0);
         assert!(!line.contains(&marker), "{line}");
         assert!(line.contains("printf"), "{line}");
-        assert_ne!(readiness_probe("dv-7", 1).0, marker);
+        assert_ne!(readiness_probe("dv-7", "ready", 1).0, marker);
 
         let out = std::process::Command::new("sh")
             .arg("-c")

@@ -125,6 +125,7 @@ pub struct FleetConfig {
     /// Only the machine's fleet.toml sets it; a checkout's is accepted and never read.
     #[serde(default)]
     #[allow(dead_code)]
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
     pub priority: Option<toml::Value>,
     /// `[heavy]`: in the machine's fleet.toml, the heavy-job queue (`fleet_config::heavy_config`);
     /// in a checkout's, the repository's heavy `commands` (`fleet_config::repo_heavy_commands`).

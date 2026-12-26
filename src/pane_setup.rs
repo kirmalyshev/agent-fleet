@@ -208,8 +208,8 @@ pub(crate) fn env_file_guard(env_file: &BTreeMap<String, String>, home: &Path) -
 
 pub(crate) const READY_PROBES: u32 = 30;
 pub(crate) const READY_WAIT: Duration = Duration::from_secs(60);
-pub(crate) fn readiness_probe(agent: &str, attempt: u32) -> (String, String) {
-    arithmetic_confirmation(agent, "ready", attempt, "")
+pub(crate) fn readiness_probe(agent: &str, use_: &str, attempt: u32) -> (String, String) {
+    arithmetic_confirmation(agent, use_, attempt, "")
 }
 
 pub(crate) fn confirmed_line(
@@ -244,7 +244,7 @@ async fn shell_answers(sock: &Mux, pane: &str, agent: &str, use_: &str) -> Resul
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        let (marker, probe) = arithmetic_confirmation(agent, use_, attempt, "");
+        let (marker, probe) = readiness_probe(agent, use_, attempt);
         match pane_input(sock, pane, &probe).await {
             Err(e) if permanent_pane_error(&e) => {
                 return Err(e.context("readiness probe rejected permanently"));
