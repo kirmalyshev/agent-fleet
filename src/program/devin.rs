@@ -40,6 +40,7 @@ pub(super) const DEVIN: Program = Program {
         resume: None,
         resume_word: "--resume",
         coordinator: Coordinator::No,
+        strongest: &[],
         t3code: None,
     },
     account: Account {

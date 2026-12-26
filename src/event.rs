@@ -261,6 +261,8 @@ pub enum Known {
     KillRefused(KillRefused),
     #[serde(rename = "pane.refused")]
     PaneRefused(PaneRefused),
+    #[serde(rename = "task.assessed")]
+    TaskAssessed(TaskAssessed),
     #[serde(rename = "watch.reported")]
     WatchReported(WatchReported),
     #[serde(rename = "lead.declared")]
@@ -1598,6 +1600,42 @@ pub struct KillRefused {
     pub pid: u32,
     pub name: String,
     pub reason: String,
+}
+
+/// The usual time of some finished tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Times {
+    pub n: usize,
+    /// The median, in seconds.
+    pub usual_s: u64,
+    /// Three in four took no longer than this.
+    pub slow_s: u64,
+}
+
+/// What `assess` said of the task when it was given out, and the kind a person or an agent gave
+/// it (#2198). The log alone keeps it: the fold holds nothing of it. No title and no text.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAssessed {
+    /// The kind its writer gave: they know the work. The last one given counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// The kind the rules read off the title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_kind: Option<String>,
+    /// The repository's usual time, as said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_times: Option<Times>,
+    /// That of the tasks alike it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alike_times: Option<Times>,
+    /// That of the tasks of its kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind_times: Option<Times>,
+    /// The tasks alike it: their issue or pull request, else their id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alike: Vec<String>,
 }
 
 /// `agent-fleet hook bash` refused `command` (the herdr argv it found, joined): it types into
@@ -3131,6 +3169,7 @@ impl Known {
             Self::ResourceLimit(_) => "resource.limit",
             Self::KillRefused(_) => "kill.refused",
             Self::PaneRefused(_) => "pane.refused",
+            Self::TaskAssessed(_) => "task.assessed",
             Self::WatchReported(_) => "watch.reported",
             Self::LeadDeclared(_) => "lead.declared",
             Self::LeadStopped(_) => "lead.stopped",
@@ -3307,6 +3346,7 @@ impl Known {
             Self::DecisionNoted(_) => &[Agent],
             Self::DecisionStruck(_) | Self::DecisionRestored(_) => &[Human],
             Self::AnswerMarked(_) => &[Agent, Human],
+            Self::TaskAssessed(_) => &[Agent, Human],
             _ => &[Agent, Host],
         }
     }
@@ -3340,6 +3380,7 @@ impl Known {
         matches!(
             self,
             Self::TaskCreated(_)
+                | Self::TaskAssessed(_)
                 | Self::TaskRenamed(_)
                 | Self::TaskAssigned(_)
                 | Self::TaskUnassigned(_)

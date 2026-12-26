@@ -178,6 +178,17 @@ pub(crate) enum Cmd {
         #[arg(long)]
         host: Option<String>,
     },
+    /// What the next release would be: the newest commit of `origin/main` whose checks all
+    /// passed, its number and its notes. Run in a whole clone; `gh` answers for the checks. It
+    /// changes nothing.
+    Release {
+        /// Print the plan. The only thing this command does yet.
+        #[arg(long, required = true)]
+        plan: bool,
+        /// Write the release notes to this file.
+        #[arg(long)]
+        notes: Option<std::path::PathBuf>,
+    },
     /// Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as
     /// its own, past its timers and pressure triggers (stale target caches go even with room;
     /// Docker prune and repo cleans keep their gates), and prints its report: the space freed
@@ -827,8 +838,14 @@ pub(crate) enum Cmd {
     },
     /// Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered
     /// or not, oldest first with its original sender and time; each is then acked (`msg.read`),
-    /// so it stops being rung again. Run it at every turn start.
-    Read,
+    /// so it stops being rung again. Run it at every turn start, and never cut its output: what
+    /// you cut away counts as read.
+    Read {
+        /// Show tells already read, whole, and change nothing: the last 30, or more when the last
+        /// `read` marked more. A tell read over 24 hours ago is gone.
+        #[arg(long)]
+        again: bool,
+    },
     /// Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not
     /// read yet), `read`, `dead-lettered` or `dropped`.
     Sent,
@@ -846,27 +863,8 @@ pub(crate) enum Cmd {
         work: Option<String>,
     },
     /// How long a task may take, by rules from the record (#2198): the usual time and the slow
-    /// quarter of its repository, and of the tasks alike it.
-    Assess {
-        /// An issue: `owner/name#12`, or `12` with `--repo`.
-        #[arg(required_unless_present_any = ["title", "score"])]
-        issue: Option<String>,
-        /// What is to be done, in words, instead of an issue.
-        #[arg(long, requires = "repo", conflicts_with = "issue")]
-        title: Option<String>,
-        /// The repository, `owner/name`.
-        #[arg(long)]
-        repo: Option<String>,
-        /// How good the advice is over the newest third of the finished tasks, each judged only
-        /// by what had ended before it began.
-        #[arg(long, conflicts_with_all = ["issue", "title", "repo"])]
-        score: bool,
-        /// Read this event log instead of asking the hub.
-        #[arg(long)]
-        db: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
+    /// quarter of its repository, and of the tasks alike it; and what kind its title says.
+    Assess(assess::Args),
     /// Scorecard per routing profile (or agent program): speed, quality and predictability,
     /// computed from the events the hub already logs. `--log` prints the fleet's own vitals
     /// instead: doorbell latency and loss, event lag, host and hub load.
