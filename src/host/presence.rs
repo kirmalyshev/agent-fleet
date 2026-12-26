@@ -556,7 +556,7 @@ impl Host {
         let text = format!(
             "{name} is back at its shell in {pane} after a herdr restart; nothing was started. Resume it with: herdr pane run {pane} '{resume}'"
         );
-        eprintln!("agent-fleet host: {text}");
+        eprintln!("agent-fleet host: {name} is back at its shell in {pane} after a herdr restart");
         let leads = self.at_shell_leads(&agent);
         if leads.is_empty() {
             eprintln!(
@@ -1184,6 +1184,7 @@ impl Host {
                 return Ok(());
             }
             let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+                let line = crate::cmdline::unlogged(&line);
                 eprintln!("agent-fleet host: unreadable herdr event: {line}");
                 continue;
             };
@@ -1391,6 +1392,7 @@ impl Host {
                 }
             };
             let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+                let line = crate::cmdline::unlogged(&line);
                 eprintln!("agent-fleet host: unreadable herdr event: {line}");
                 continue;
             };

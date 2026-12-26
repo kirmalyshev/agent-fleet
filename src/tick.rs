@@ -1110,6 +1110,7 @@ pub async fn run_probe(command: &str) -> Result<Option<String>> {
     if !out.status.success() {
         let stderr = one_line(&String::from_utf8_lossy(&out.stderr));
         if !stderr.is_empty() {
+            let stderr = crate::cmdline::without_userinfo(&stderr);
             eprintln!("agent-fleet: tick: probe failed: {stderr}");
         }
         return Ok(None);
