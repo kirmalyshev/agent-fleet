@@ -12,7 +12,16 @@ use super::{Profile, blocking_screen, expand_tilde, input_box_shows, input_box_w
 use crate::event::*;
 use crate::host::Host;
 use crate::mux::{FirstRun, Mux, herdr_call};
+use crate::program::Program;
 use crate::program::start::{BeforeBrief, before_brief};
+
+/// How early the kernel takes an agent when memory runs out (`oom_score_adj`, 0 to 1000): before
+/// the hub, the host, the multiplexer and the person's own programs, which stay at or near 0.
+const AGENT_SCORE: u32 = 500;
+/// An agent's command goes before the agent's program, so that the program survives it.
+const COMMAND_SCORE: u32 = 800;
+/// In the host's data folder: what a program's shell runs before each of its commands.
+const COMMAND_ENV: &str = "command-env.sh";
 
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
 /// `HERDR_*` env); an Orca or tmux pane has no such env, so it is told its agent id and the
@@ -45,6 +54,53 @@ pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> St
 pub(super) fn path_first_line(bin: &Path) -> String {
     let bin = crate::cmdline::sh_quote(&bin.to_string_lossy());
     format!("export PATH={bin}:\"$PATH\"")
+}
+
+/// Have the kernel take the agent in `pane` before the fleet itself when memory runs out, and
+/// the agent's commands before its program (#2216). What the pane's shell starts afterwards
+/// inherits it, so call this before the program starts. Nothing where the system has no such
+/// number. It limits nothing: it only says who goes first.
+pub(super) async fn goes_first(
+    sock: &Mux,
+    pane: &str,
+    agent: &str,
+    program: Option<&Program>,
+    data_dir: &Path,
+) -> Result<()> {
+    let Some(score) = crate::platform::FACTS.oom_score else {
+        return Ok(());
+    };
+    let env = match program.and_then(|p| p.start.command_env) {
+        Some(var) => Some((var, command_env_file(data_dir, score)?)),
+        None => None,
+    };
+    let (line, guard) = goes_first_line(score, env.as_ref().map(|(var, f)| (*var, f.as_path())));
+    pane_run_confirmed(sock, pane, agent, "out-of-memory order", &line, &guard).await
+}
+
+/// The pane's line for [`goes_first`], and the guard that it took. `env` is the program's
+/// variable and the file it is to name.
+fn goes_first_line(score: &str, env: Option<(&str, &Path)>) -> (String, String) {
+    let mut line = format!("echo {AGENT_SCORE} > \"{score}\"");
+    if let Some((var, file)) = env {
+        let file = crate::cmdline::sh_quote(&file.to_string_lossy());
+        // A file of the person's own stays; their agent's commands then rank as its program.
+        line += &format!(" && {{ [ -n \"${var}\" ] || export {var}={file}; }}");
+    }
+    let guard = output_guard(&format!("/bin/cat {score}"), &format!("{AGENT_SCORE}\n"));
+    (line, guard)
+}
+
+/// Write the file of [`COMMAND_ENV`] and say where it is. One for every agent of this host,
+/// rewritten in place, so there is nothing to remove later.
+fn command_env_file(data_dir: &Path, score: &str) -> Result<std::path::PathBuf> {
+    let file = data_dir.join(COMMAND_ENV);
+    let tmp = file.with_extension("tmp");
+    let text = format!("{{ echo {COMMAND_SCORE} > \"{score}\"; }} 2>/dev/null || :\n");
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, &file))
+        .with_context(|| format!("write {}", file.display()))?;
+    Ok(file)
 }
 
 /// Arithmetic guard proving the pane's shell would start `file` for `name`: an alias, a function
@@ -656,6 +712,32 @@ mod tests {
             marker,
             "{fused}"
         );
+    }
+
+    /// The typed line in a real shell: the shell and what it starts go first, and the file the
+    /// program sources before a command puts that command further ahead.
+    #[test]
+    fn a_pane_and_what_it_starts_go_first_and_its_commands_before_them() {
+        let Some(score) = crate::platform::FACTS.oom_score else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let env = command_env_file(dir.path(), score).unwrap();
+        let (setup, guard) = goes_first_line(score, Some(("COMMANDS", &env)));
+        let (marker, line) = confirmed_line("s-7", "order", 0, &setup, &guard);
+        let child = format!("/bin/sh -c '/bin/cat {score}'");
+        let script = format!("{line}; {child}; . \"$COMMANDS\"; {child}");
+        let run = |own: Option<&str>| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c").arg(&script).env_remove("COMMANDS");
+            if let Some(own) = own {
+                cmd.env("COMMANDS", own);
+            }
+            String::from_utf8(cmd.output().unwrap().stdout).unwrap()
+        };
+        assert_eq!(run(None), format!("{marker}\n500\n800\n"));
+        // A person's own file is kept, so their agent's commands stay where the agent is.
+        assert_eq!(run(Some("/dev/null")), format!("{marker}\n500\n500\n"));
     }
 
     #[test]

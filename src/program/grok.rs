@@ -38,6 +38,7 @@ pub(super) const PROGRAM: Program = Program {
         log_flag: None,
         resume: None,
         resume_word: "--resume",
+        command_env: None,
         coordinator: Coordinator::No,
         t3code: None,
     },

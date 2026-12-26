@@ -29,6 +29,10 @@ pub(crate) struct Start {
     /// The word before a session's id that resumes it, in a command shown to a person.
     pub resume_word: &'static str,
     pub coordinator: Coordinator,
+    /// The variable that names a file this program's shell runs before each command, so the
+    /// fleet can act on the command alone, not the program (`spawn::pane::goes_first`).
+    /// `None`: it has no such thing, and its commands rank as the program does.
+    pub command_env: Option<&'static str>,
     /// The provider T3 Code runs it as. `None`: T3 Code does not start it.
     pub t3code: Option<&'static str>,
 }
