@@ -25,7 +25,7 @@ const TABS = [
 test('/stats and /flow are asked only by the tabs that show them, and once', () =>
   open('#token=good', {}, async tab => {
     await tab.getByRole('heading', {level: 1}).waitFor();
-    assert.deepEqual(asked.filter(path => path !== '/board'), []);
+    assert.deepEqual(asked.filter(path => path !== '/board' && !path.startsWith('/board/app/')), []);
     for (const name of [/^Doorbells\b/, /^Hosts\b/, /^Doorbells\b/]) await tab.getByRole('link', {name}).click();
     await tab.getByText('send → working, median').waitFor();
     assert.equal(asked.filter(path => path === '/stats').length, 1);

@@ -285,16 +285,16 @@ it also opens the board on that tab in the machine's browser (`$BROWSER`, else `
 and `xdg-open` elsewhere). The URL carries no token, since the opener's argv is visible to every
 local user: the browser is signed in from an earlier `agent-fleet ui`, or the page asks for the
 token. The board page is
-served with a Content-Security-Policy that allows only its own inline script, fonts from the hub alone and
-refuses framing (`frame-ancestors 'none'`). Its fonts are files of their own,
-`/board/font/<name>-<hash of the bytes>.woff2`, open like the page and sent with
-`Cache-Control: public, max-age=31536000, immutable`; a path the hub's build does not have is `404`,
-and the page then draws in a system font. The Goals tab is a second file, `/board/late.js`, open like the page:
-the page fetches it once a board with goals is drawn, or at once on the tab's address. Its first
-line names the build; a page of another build loads again, but not over typed text or an upload.
-The terminal code is a third file, `/board/term.js`, open like the page:
-the page fetches it when a pane is first shown and runs it as an inline script. Its first line names
-the build, and a page of another build loads again. A picture is served with `default-src 'none'; sandbox`.
+served with a Content-Security-Policy that allows only its own files and the one inline script it
+names by hash, fonts from the hub alone, and
+refuses framing (`frame-ancestors 'none'`). Its modules are files of their own,
+`/board/app/<hash of the build>/<name>`, and its fonts
+`/board/font/<name>-<hash of the bytes>.woff2`, all open like the page and sent with
+`Cache-Control: public, max-age=31536000, immutable`; a path the hub's build does not have is `404`.
+A page of another build says so and offers to reload, and a font it does not get is drawn as a system
+one. A page open since before the files asks for
+`/board/late.js` or `/board/term.js`, which are `404`, and takes that as another build. A page whose script is not there loads
+again; a page that is itself a reload says so instead, so it never loops. A picture is served with `default-src 'none'; sandbox`.
 
 `ask.withdrawn` drops an `ask.raised` that went stale — the PR merged, a later release
 superseded the gate, the human answered in chat — without deciding anything, so it is not
@@ -2438,13 +2438,20 @@ the host re-reads it each minute.
 - Leftover scratch folders (#2288): each sweep lists the folders under the session's scratch
   root whose agent is not up in `leftover-scratch.tsv` (the host's data dir, mode 0600), with
   what keeps each, and changes nothing. `[sweep] remove_leftover_scratch = true` (the machine's
-  fleet.toml; default off) also removes those nothing keeps, each judged again right before. One
+  fleet.toml; default off) also removes those nothing keeps, each judged again right before. An
+  older binary refuses a fleet.toml with the key: set it only once every binary on the machine
+  knows it, and take it out before a rollback. A pass removes only when the pass before it is
+  recent (two sweeps, at least a day), so a jumped clock is no reason by itself. A file named
+  `keep`, also empty, in the root of a folder or of a `scratchpad` in it holds the whole folder
+  at any age. The pass says its sums, with
+  no folder named, in the host log and in `doctor`. One
   goes only when the log knows the name; the agent is not up, not lost, no standing agent, has no
   start record, no open spawn and no open task; no worktree of the name is there; no retire holds
   it; no open question names a path in it; no repository in it has uncommitted changes, a stash
   or commits on no remote; every file in it
   lies under a folder only a tool or a test makes, and none in a `scratchpad` counts as such (one
-  list, `a_tools_folder`; no file is opened); nothing in it was written for 4 days; no process is in it; and all of
+  list, `a_tools_folder`; no file is opened); nothing in it was written for 4 days (the newer of mtime and ctime of everything in it),
+  and, when it holds files of its own, for 30 days; no write in it is in the future; no process is in it; and all of
   that could be read. A rename ties the old name's folder to the living agent.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
@@ -4844,7 +4851,7 @@ A handshake message is at most 512 bytes. After message 4 each direction carries
 transport messages, counted from 0 (the hub's 0 is message 4). The stream is HTTP/1.1, WebSockets
 included.
 
-**What a paired phone reaches** is a router of its own: `/`, `/board/late.js`, `/board/term.js`, `/board/font/<file>`, `GET /board`,
+**What a paired phone reaches** is a router of its own: `/`, `/board/app/<build>/<name>`, `/board/font/<file>`, `GET /board`,
 `POST /board/answer`, `/board/undo`, `/board/task`, `/board/dismiss` and `/board/retake`, `POST /board/goals`, `GET /board/goals/goal`, `GET /board/goals/history`, `GET /board/goals/none`, `GET /board/goals/reached`, `GET /board/panes`, the WebSocket
 `/board/pane`, `POST` and `GET` of `/asks/<ask>/images`, `POST /files` and `GET /files/<file>`,
 and the board's read-only numbers `GET /stats`, `/flow`, `/disk`, `/did`, `/kept` and `/tokens`, each as under

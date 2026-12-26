@@ -1010,6 +1010,10 @@ pub(crate) enum Cmd {
         /// root coordinator about the others (not again while its last tell is pending).
         #[arg(long)]
         apply: bool,
+        /// Only say who of the agents up on this machine would come back if the multiplexer's
+        /// server ended now, and why not. Reads this machine's files and the log; changes nothing.
+        #[arg(long, conflicts_with_all = ["json", "apply"])]
+        comeback: bool,
     },
     /// One-shot #785 migration: end every open task the record already decided — one whose
     /// GitHub record closed, a bare task whose owner is gone, or a task of a repository no
