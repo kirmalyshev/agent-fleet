@@ -232,6 +232,7 @@ jobs:
           /scripts/playwright-install.sh
           /scripts/web-shard-skip.sh
           /src/board-next.html
+          /src/board-late.js
           /src/board-term.js
           /src/board-font-*.woff2
           /src/board-next.licenses.md
@@ -273,7 +274,7 @@ jobs:
     - name: The committed page is fresh
       if: steps.change.outputs.skip != 'true' && matrix.shard == 3
       timeout-minutes: 1
-      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-font-figtree.woff2 ../src/board-font-mono.woff2 ../src/board-font-mono-cyrillic.woff2 ../src/board-next.licenses.md
+      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-late.js ../src/board-term.js ../src/board-font-figtree.woff2 ../src/board-font-mono.woff2 ../src/board-font-mono-cyrillic.woff2 ../src/board-next.licenses.md
     - uses: ./.github/actions/playwright-cache
       if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
@@ -293,7 +294,8 @@ jobs:
   web-webkit:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Room for both tries of both halves of Install WebKit, and the tests.
+    timeout-minutes: 18
     defaults:
       run:
         working-directory: web
@@ -321,10 +323,10 @@ jobs:
       timeout-minutes: 5
       run: bun install --frozen-lockfile
     # `--with-deps`: the runner lacks libraries WebKit needs. Two bounded tries, as the other
-    # browser (#1488), longer for those libraries. Not cached: an entry under the shards' key would
+    # browser (#1488), longer for those libraries, the second from another mirror. Not cached: an entry under the shards' key would
     # lack their browser for good.
     - name: Install WebKit
-      timeout-minutes: 6
+      timeout-minutes: 12
       env:
         PLAYWRIGHT_TRY_SECONDS: "150"
       run: ../scripts/playwright-install.sh --with-deps webkit

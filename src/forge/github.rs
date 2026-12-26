@@ -6,6 +6,10 @@ use serde_json::Value;
 use std::process::Output;
 use std::time::Duration;
 
+mod answer;
+pub(super) mod reads;
+pub use answer::answer;
+
 /// The `gh` to run: what `AGENT_FLEET_GH` names, else `gh` from the PATH.
 pub fn bin() -> String {
     std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into())
@@ -107,7 +111,7 @@ pub(super) async fn issue_closed(bin: &str, repo: &str, n: &str) -> Option<bool>
 }
 
 /// Whether `gh`'s error says the number is no pull request: an issue, or nothing.
-pub fn no_such_pr(stderr: &str) -> bool {
+fn no_such_pr(stderr: &str) -> bool {
     stderr.contains("Could not resolve to a PullRequest")
 }
 
@@ -181,6 +185,179 @@ pub(super) async fn pr_commits(bin: &str, repo: &str, pr: u64) -> Result<super::
         // GitHub lists the first 100 commits.
         cut: listed.len() >= 100,
     })
+}
+
+/// The fields of one open PR the tick reads.
+const PR_FIELDS: &str = "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup,reviewDecision,\
+     baseRefName";
+
+/// One `gh pr` call of the tick. `gh` is a network call; an unbounded one would make the cheap
+/// script the hang it exists to prevent.
+async fn pr_json<T: serde::de::DeserializeOwned>(bin: &str, args: &[&str]) -> Result<T> {
+    let args: Vec<&str> = ["pr"].iter().chain(args).copied().collect();
+    let cmd = tokio::process::Command::from(command(bin, &args)?);
+    let out = crate::kill::limited(cmd, Duration::from_secs(15)).await?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// As [`crate::forge::open_prs`] answers it.
+pub(super) async fn open_prs(bin: &str, repo: &str, mine: bool) -> Result<Vec<super::OpenPr>> {
+    let limit = super::OPEN_PRS_LIMIT.to_string();
+    let mut args = vec![
+        "list", "-R", repo, "--state", "open", "--limit", &limit, "--json", PR_FIELDS,
+    ];
+    if mine {
+        args.extend(["--author", "@me"]);
+    }
+    pr_json(bin, &args).await
+}
+
+/// As [`crate::forge::open_prs_now`] answers it.
+pub(super) fn open_prs_now(bin: &str, repo: &str, mine: bool) -> Result<Vec<super::OpenPr>> {
+    let limit = super::OPEN_PRS_LIMIT.to_string();
+    let args = [
+        "pr", "list", "-R", repo, "--state", "open", "--limit", &limit,
+    ];
+    let mut c = command(bin, &args)?;
+    c.args([
+        "--json",
+        "number,title,headRefName,isDraft,url,mergeable,statusCheckRollup",
+    ]);
+    if mine {
+        c.args(["--author", "@me"]);
+    }
+    let out = crate::kill::limited_sync(c, LIMIT).context("run gh pr list")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+
+/// As [`crate::forge::open_pr`] answers it.
+pub(super) async fn open_pr(bin: &str, repo: &str, n: u64) -> Result<super::OpenPr> {
+    let n = n.to_string();
+    pr_json(bin, &["view", &n, "-R", repo, "--json", PR_FIELDS]).await
+}
+
+/// As [`crate::forge::open_heads`] answers it.
+pub(super) async fn open_heads(bin: &str, repo: &str, limit: usize) -> Result<Vec<super::Head>> {
+    let limit = limit.to_string();
+    let fields = "number,headRefName,isCrossRepository";
+    let args = [
+        "list", "-R", repo, "--state", "open", "--limit", &limit, "--json", fields,
+    ];
+    pr_json(bin, &args).await
+}
+
+/// The stdout of `gh pr list` run to its end within `limit`.
+fn listed(c: std::process::Command, limit: Duration) -> Result<Vec<u8>> {
+    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
+}
+
+/// As [`crate::forge::own_prs`] answers it.
+pub(super) fn own_prs(bin: &str, repo: &str, limit: Duration) -> Result<Vec<super::Pr>> {
+    let args = [
+        "pr", "list", "-R", repo, "--state", "all", "--author", "@me",
+    ];
+    let mut c = command(bin, &args)?;
+    c.args([
+        "--limit",
+        "1000",
+        "--json",
+        "headRefName,state,headRefOid,number",
+    ]);
+    Ok(serde_json::from_slice(&listed(c, limit)?)?)
+}
+
+/// As [`crate::forge::merged_prs_of`] answers it.
+pub(super) fn merged_prs_of(
+    bin: &str,
+    repo: &str,
+    branch: &str,
+    limit: Duration,
+) -> Result<Vec<super::Pr>> {
+    let args = [
+        "pr", "list", "-R", repo, "--head", branch, "--state", "merged",
+    ];
+    let mut c = command(bin, &args)?;
+    c.args(["--json", "headRefName,state,headRefOid,number"]);
+    serde_json::from_slice(&listed(c, limit)?).context("gh pr list: bad JSON")
+}
+
+/// As [`crate::forge::open_heads_now`] answers it.
+pub(super) fn open_heads_now(
+    bin: &str,
+    repo: &str,
+    max: usize,
+    limit: Duration,
+) -> Result<Vec<super::Head>> {
+    let max = max.to_string();
+    let args = ["pr", "list", "-R", repo, "--state", "open", "--limit", &max];
+    let mut c = command(bin, &args)?;
+    c.args(["--json", "number,headRefName,isCrossRepository"]);
+    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
+    if !out.status.success() {
+        bail!(
+            "gh pr list: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    serde_json::from_slice(&out.stdout).context("gh pr list: bad JSON")
+}
+
+/// As [`crate::forge::ended_pr`] answers it.
+pub(super) async fn ended_pr(bin: &str, repo: &str, pr: u64) -> Result<Option<super::Ended>> {
+    use crate::event::PrPhase;
+    let n = pr.to_string();
+    let fields = "state,headRefOid,baseRefName,statusCheckRollup";
+    let args = ["pr", "view", &n, "-R", repo, "--json", fields];
+    let cmd = tokio::process::Command::from(command(bin, &args)?);
+    let out = crate::kill::limited(cmd, Duration::from_secs(15)).await?;
+    let v: serde_json::Value = if out.status.success() {
+        serde_json::from_slice(&out.stdout)?
+    } else if no_such_pr(&String::from_utf8_lossy(&out.stderr)) {
+        serde_json::json!({ "state": "CLOSED" })
+    } else {
+        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    };
+    let state = match v["state"].as_str() {
+        Some("MERGED") => PrPhase::Merged,
+        Some("CLOSED") => PrPhase::Closed,
+        _ => return Ok(None),
+    };
+    let head = v["headRefOid"].as_str().map(str::to_string);
+    let seen = super::OpenPr {
+        number: pr,
+        title: String::new(),
+        branch: String::new(),
+        draft: false,
+        url: String::new(),
+        mergeable: String::new(),
+        checks: serde_json::from_value(v["statusCheckRollup"].clone()).unwrap_or_default(),
+        head: head.clone().unwrap_or_default(),
+        review: String::new(),
+        base: v["baseRefName"].as_str().unwrap_or_default().to_string(),
+    };
+    Ok(Some(super::Ended {
+        state: crate::event::PrState {
+            repo: repo.to_string(),
+            pr,
+            state,
+            head,
+            checks: None,
+            review: None,
+            mergeable: None,
+            ci: None,
+        },
+        pr: seen,
+    }))
 }
 
 /// Whether `e` is a `gh` that gave no answer in time: a write it was asked for may have happened.

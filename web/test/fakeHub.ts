@@ -116,6 +116,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       const page = read('../../src/board-next.html');
       return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(loads ? page.replace('__BOARD_PAGE__', loads) : page);
     }
+    if (path === '/board/late.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(read('../../src/board-late.js'));
     const font = fontAt(path);
     if (font) return reply.writeHead(200, {'content-type': 'font/woff2'}).end(font);
     if (path === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(read('../../src/board-term.js'));

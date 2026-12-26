@@ -10,14 +10,12 @@ merge 5
 merge/serve 6
 merge/stack 1
 orphanpr 2
-prs 3
 red_main 8
 red_main/night 1
 release 2
 review 1
 setup 2
 sweep 2
-tick 4
+tick 1
 tui 1
 watch 1
-worktree 6

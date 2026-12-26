@@ -22,7 +22,7 @@ IFS='
 for file in $changed; do
   case $file in
   # What the web tests read outside web/; the shards' sparse checkout has the same.
-  src/board-next.html | src/board-term.js | src/board-font-*.woff2 | src/board-next.licenses.md | src/board-csp.txt)
+  src/board-next.html | src/board-late.js | src/board-term.js | src/board-font-*.woff2 | src/board-next.licenses.md | src/board-csp.txt)
     run "they read $file"
     ;;
   src/* | tests/* | docs/* | schema/* | desktop/* | mobile/* | programs/* | packaging/* | agents/*) ;;

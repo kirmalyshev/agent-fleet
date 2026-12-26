@@ -1,6 +1,8 @@
 //! `agent-fleet found` (#2193): the agents that run here or on the fleet's hosts and that the
 //! fleet does not know. It only reads, and it never prints a text from a chat or a screen.
 
+mod windows;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -36,6 +38,8 @@ struct Found {
     shares_folder: Vec<String>,
     /// Of a chat and a scanned program in one folder, where nothing proves it either way.
     may_be_same_as: Vec<String>,
+    /// The tmux pane or Orca terminal of a process of this machine.
+    window: Option<windows::Window>,
     reach: Reach,
 }
 
@@ -94,6 +98,7 @@ fn chat_entry(c: Chat, host: &str) -> Found {
         served: None,
         shares_folder: Vec::new(),
         may_be_same_as: Vec::new(),
+        window: None,
         reach: Reach {
             by: Some("T3 Code's own send, once taken in"),
             no: None,
@@ -122,6 +127,7 @@ fn processes(s: &State) -> impl Iterator<Item = Found> {
         served: None,
         shares_folder: Vec::new(),
         may_be_same_as: Vec::new(),
+        window: None,
         reach: Reach {
             by: None,
             no: Some("a process the scan found: no way to send to it is proven"),
@@ -189,9 +195,6 @@ fn branch_of(dir: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The variables a terminal program gives what runs in its panes.
-const PANE_MARKS: [&str; 3] = ["TMUX_PANE", "HERDR_PANE_ID", "ORCA_PANE_KEY"];
-
 /// For each chat of `chats` (id, program), the one process of this machine that is its own.
 /// The chat's id in an environment is inherited, by every window of a terminal program started
 /// from the chat too, so it proves nothing alone: the process must be in no such pane, run the
@@ -207,7 +210,10 @@ fn own_of<'a>(
         .filter(|p| p.host == here)
         .filter_map(|p| {
             let pid = p.process.as_ref()?.pid;
-            if PANE_MARKS.iter().any(|m| env(pid, m).is_some()) {
+            if crate::seat::PANE_MARKS
+                .iter()
+                .any(|m| env(pid, m).is_some())
+            {
                 return None;
             }
             Some((env(pid, "T3CODE_THREAD_ID")?, p))
@@ -340,6 +346,15 @@ fn render(r: &Report, now: DateTime<Utc>) -> String {
             unknown(&e.repository, "no repository known"),
             unknown(&e.branch, "no branch known"),
         );
+        match &e.window {
+            Some(windows::Window::Tmux { socket, pane }) => {
+                out += &format!("  in tmux: {socket}, pane {pane}\n");
+            }
+            Some(windows::Window::Orca { pane_key }) => {
+                out += &format!("  in Orca: {pane_key}\n");
+            }
+            None => {}
+        }
         if e.served == Some(false) {
             out += "  the fleet does not serve this repository\n";
         }
@@ -366,6 +381,34 @@ fn render(r: &Report, now: DateTime<Utc>) -> String {
     out
 }
 
+/// Each process of this machine says which window it sits in, with that window's title.
+async fn put_in_windows(report: &mut Report, here: &str, instance: &str) {
+    let of_here = |e: &Found| e.process.as_ref().filter(|_| e.host == here).map(|p| p.pid);
+    let pids: Vec<u32> = report.found.iter().filter_map(of_here).collect();
+    let (placed, failed) = windows::of(&pids, instance).await;
+    for e in &mut report.found {
+        let Some(p) = of_here(e).and_then(|pid| placed.get(&pid)) else {
+            continue;
+        };
+        e.window = Some(match &p.window {
+            windows::Window::Tmux { socket, pane } => windows::Window::Tmux {
+                socket: clean(socket),
+                pane: clean(pane),
+            },
+            windows::Window::Orca { pane_key } => windows::Window::Orca {
+                pane_key: clean(pane_key),
+            },
+        });
+        e.title = e.title.take().or(p.title.as_deref().map(clean));
+    }
+    report
+        .not_answered
+        .extend(failed.into_iter().map(|(source, why)| Missing {
+            source,
+            why: clean(&why),
+        }));
+}
+
 /// T3 Code's chats; `None` on a machine whose fleet.toml names no `[t3code]`.
 async fn chats(ctx: &Ctx) -> Option<Result<Chats>> {
     let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)?;
@@ -378,7 +421,9 @@ async fn chats(ctx: &Ctx) -> Option<Result<Chats>> {
 
 pub(crate) async fn run(ctx: &Ctx, json: bool) -> Result<()> {
     let state = async { ctx.client()?.state().await }.await;
-    let report = gather(state, chats(ctx).await, &ctx.host_name(), scan::env_value);
+    let here = ctx.host_name();
+    let mut report = gather(state, chats(ctx).await, &here, scan::env_value);
+    put_in_windows(&mut report, &here, &ctx.cli.instance).await;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
