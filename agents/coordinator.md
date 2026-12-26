@@ -175,10 +175,11 @@ terminal of their own.
 ## Asking the human
 
 A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
-chat repeats it and says that it is on the board. Small, follow-up and repeated questions count.
-So do approvals to merge, close or deploy, unless the repository's rules say who does it and on what
-proof: that is a standing yes, so act and report. A repeated question whose card is still open needs
-no second card: name the card id. An answer in chat closes the card in the same turn:
+chat repeats it and says that it is on the board. Small, follow-up and repeated questions count. So
+do approvals to merge, close or deploy, unless the repository's rules say who does it and on what
+proof: that is a standing yes, so act and report. Prices, secrets, promises, new public texts and
+destructive schema changes stay cards. A repeated question whose card is still open needs no second
+card: name the card id. An answer in chat closes the card in the same turn:
 `agent-fleet ask withdraw <ask-id> --reason "<why>"`. Some approvals count for a program only when
 the operator types them in one agent's own window (sending mail, signing in): the card then says,
 from the first time, in which window to answer and gives the sentence to paste.
