@@ -48,7 +48,9 @@ run() {
   env -i HOME="$t/home" PATH="$t/bin:/usr/bin:/bin" SHELL="$shell" TERM=xterm LANG= \
     TMUX_TMPDIR="$t/t" "$@"
 }
-tm() { run tmux -L agent-fleet-default "$@"; }
+# The fleet's server by its socket's whole path: with `-L`, tmux goes to /tmp when the folder is
+# gone, and `kill-server` would end the server of a person's own fleet.
+tm() { run tmux -S "$t/t/tmux-$(id -u)/agent-fleet-default" "$@"; }
 panes() { tm list-panes -a -F '#{pane_id} #{session_name}:#{window_name} runs #{pane_current_command}'; }
 end() {
   status=$?
