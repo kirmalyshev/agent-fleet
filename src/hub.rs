@@ -2089,7 +2089,9 @@ pub async fn serve(
     );
     // A supervisor's short PATH has no gh, and every verdict is then refused (#634): say so at start.
     let gh = crate::gh::bin();
-    if let Err(e) = std::process::Command::new(&gh).arg("--version").output() {
+    if !crate::forge::no_connected_repo_on_github()
+        && let Err(e) = crate::gh::command(&gh, &["--version"]).and_then(|mut c| Ok(c.output()?))
+    {
         eprintln!(
             "agent-fleet hub: cannot run {gh}: {e}; verdicts will be refused. Set PATH in the hub's service file"
         );

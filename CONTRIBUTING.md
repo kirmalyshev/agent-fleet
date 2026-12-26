@@ -163,7 +163,8 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/held.rs` | A run held by host load (#246): the `held` scope marker on a lock seat, the 5 min threshold, and the coordinator tell text naming the busiest worktrees. |
 | `src/cmdline.rs` | Command lines: a word quoted for a shell, a line cut for a notice, the end of an output (`tail`), a word found in a text, the path of this program to start it again, the commit it was built from. |
 | `src/lock.rs` | File locks between programs of this machine: taken at once, within a time limit, or waited for. |
-| `src/gh.rs` | How the fleet starts `gh` where the caller has no time limit of its own: one of 60 s. |
+| `src/gh.rs` | The only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. |
+| `src/forge.rs` | Which forge a repository is on: `[forge."owner/repo"]`, else its checkout's `origin`. `for_proof` before a delete, `to_ask` for every other call. |
 | `src/git.rs` | How the fleet starts `git` on a repository it names: which of the caller's variables reach it, and no optional lock. |
 | `src/heavy.rs` | The machine-wide heavy-job queue (`run --heavy`): the `[heavy]` config, the ticket and running-mark lock-dir layout, and the flock-guarded admission rule (memory and swap floor, load, spacing). |
 | `src/scan/open_files.rs` | What a process has open or stands in: the `lsof` or `/proc` probe, the wait for a tree to come free, each process's cwd. |

@@ -1096,6 +1096,15 @@ on another host or in a checkout that names none, of any repository. Of such a P
 keeps what was last said of it being unowned: a listed one stays, an unlisted one is not added,
 and neither is a change to wake on (#2097).
 
+Which forge a repository is on is `forge` of the machine's fleet.toml (#2141),
+`[forge."owner/repo"]` with `kind = "none"` (no forge, only git) or `"github"`; any other kind reads
+as not GitHub. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
+proves work safe before a delete asks only when the tree's own `origin` is a github.com address,
+and every other call follows the checkout's `origin`, or asks as before where the machine has no
+checkout. No event and no `State` field carries it. Rollout: an older binary refuses a fleet.toml
+with this key, so add it only once the hub and every host run one that knows it, and remove it
+before rolling a machine back; no command writes it yet.
+
 Which open PRs are watched is `[watch_prs]` of the machine's fleet.toml (#1360), `"owner/repo" =
 "ours"` (the default, also for a repository it does not name) or `"all"`, slugs compared without
 case; another value fails both parsers of the file with an error naming the key. Under `ours` a PR

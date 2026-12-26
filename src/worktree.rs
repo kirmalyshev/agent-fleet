@@ -128,11 +128,11 @@ pub(crate) fn merged_prs_of(
     branch: &str,
     limit: std::time::Duration,
 ) -> Result<Vec<Pr>> {
-    let mut c = std::process::Command::new(gh);
-    c.args([
+    let args = [
         "pr", "list", "-R", slug, "--head", branch, "--state", "merged",
-    ])
-    .args(["--json", "headRefName,state,headRefOid,number"]);
+    ];
+    let mut c = crate::gh::command(gh, &args)?;
+    c.args(["--json", "headRefName,state,headRefOid,number"]);
     let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -468,11 +468,11 @@ pub fn prs(slug: &str) -> Result<Vec<Pr>> {
 }
 
 pub(crate) fn prs_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<Pr>> {
-    let mut c = std::process::Command::new(gh);
-    c.args([
+    let args = [
         "pr", "list", "-R", slug, "--state", "all", "--author", "@me",
-    ])
-    .args([
+    ];
+    let mut c = crate::gh::command(gh, &args)?;
+    c.args([
         "--limit",
         "1000",
         "--json",
@@ -503,15 +503,20 @@ const OPEN_HEADS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Every open PR of `slug`, anyone's, drafts included: one `gh pr list`. An Err is no answer.
 pub fn open_heads(slug: &str) -> Result<Vec<OpenHead>> {
+    // It has no pull request to keep an agent for. One that is only not known to be on GitHub
+    // is refused by `gh::command`, which keeps.
+    if crate::forge::to_ask(slug) == crate::forge::Forge::None {
+        return Ok(Vec::new());
+    }
     let gh = crate::gh::bin();
     open_heads_with(&gh, slug, OPEN_HEADS_WAIT)
 }
 
 fn open_heads_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<OpenHead>> {
     let max = OPEN_HEADS_LIMIT.to_string();
-    let mut c = std::process::Command::new(gh);
-    c.args(["pr", "list", "-R", slug, "--state", "open", "--limit", &max])
-        .args(["--json", "number,headRefName,isCrossRepository"]);
+    let args = ["pr", "list", "-R", slug, "--state", "open", "--limit", &max];
+    let mut c = crate::gh::command(gh, &args)?;
+    c.args(["--json", "number,headRefName,isCrossRepository"]);
     let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
     if !out.status.success() {
         bail!(
@@ -1020,10 +1025,15 @@ async fn scan(
     let base = git(dir, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
         .unwrap_or_else(|| "origin/main".into());
     let default = base.trim_start_matches("origin/").to_string();
-    let prs = prs(slug).unwrap_or_else(|e| {
-        notes.push(format!("gh failed, PR checks skipped: {e:#}"));
+    // No pull request proves anything of a repository that is not on GitHub.
+    let prs = if crate::forge::for_proof(slug, dir) == crate::forge::Forge::GitHub {
+        prs(slug).unwrap_or_else(|e| {
+            notes.push(format!("gh failed, PR checks skipped: {e:#}"));
+            Vec::new()
+        })
+    } else {
         Vec::new()
-    });
+    };
     let Some(list) = git(dir, &["worktree", "list", "--porcelain"]) else {
         bail!("{} is not a git checkout", dir.display());
     };

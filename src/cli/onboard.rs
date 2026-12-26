@@ -446,7 +446,10 @@ pub(crate) async fn setup_fleet(ctx: Ctx, remove: bool, answers: Answers) -> Res
     let mux = fleet_config::registered(&dir)
         .ok()
         .and_then(|_| fleet_config::mux_kind(&dir).ok());
-    let missing = setup::missing(&path, mux);
+    let mut missing = setup::missing(&path, mux);
+    if crate::forge::no_connected_repo_on_github() {
+        missing.retain(|(program, _)| *program != "gh");
+    }
     steps::run(ctx, &dir, answers, agents, missing).await
 }
 
