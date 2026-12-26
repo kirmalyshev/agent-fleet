@@ -346,6 +346,53 @@ fn the_next_remove_ends_an_empty_server_that_was_left() {
     });
 }
 
+/// The host that `--remove` ended reported a moment ago: `setup` starts one all the same.
+#[test]
+fn setup_at_once_after_remove_starts_a_host_again() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    home.remove_in_a_terminal();
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("started the host"),
+        "{said}"
+    );
+    assert!(said.contains("the coordinator is up"), "{said}");
+}
+
+/// A host that `setup` has no record of, as one started by hand, is seen: none beside it.
+#[test]
+fn a_host_that_setup_did_not_start_is_not_doubled() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let file = home.at("data/setup.json");
+    let mut made: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let panes = made["panes"].as_array_mut().unwrap();
+    panes.retain(|p| p["role"] != "host");
+    std::fs::write(&file, made.to_string()).unwrap();
+    let windows = || {
+        let out = home
+            .command("tmux")
+            .args(["list-windows", "-a", "-F", "#{window_name}"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let before = windows();
+
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && !said.contains("started the host"),
+        "{said}"
+    );
+    assert_eq!(windows(), before);
+}
+
 #[test]
 fn a_persons_own_window_on_the_fleets_server_outlives_remove() {
     let Some(home) = tmux_machine() else { return };

@@ -790,6 +790,13 @@ pub(crate) async fn note_flags(
     Ok(held)
 }
 
+/// Whether a host of this instance runs on this computer, however it was started: it holds the
+/// lock of its flags for as long as it runs. A report in the hub's log says only that one ran.
+pub(crate) fn host_runs(data_dir: &Path) -> Result<bool> {
+    let lock = data_dir.join("served-repos.lock");
+    Ok(lock.exists() && crate::lock::try_lock(&lock)?.is_none())
+}
+
 /// The checkouts the host of this instance serves, as another process reads them: `[repos]`
 /// under the flags it noted, as `host::Config::checkouts_now` has them.
 pub(crate) fn served(

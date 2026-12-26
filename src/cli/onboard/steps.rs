@@ -22,7 +22,7 @@ use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::cmdline::sh_quote;
 use crate::fleet_config::FleetConfig;
-use crate::fleet_config::{self, MuxKind};
+use crate::fleet_config::{self, MuxKind, host_runs};
 use crate::mux::{self, Mux, herdr_call};
 use crate::platform::UserServices;
 use crate::program::Program;
@@ -51,6 +51,9 @@ const ROLE_WAIT: Duration = Duration::from_secs(90);
 /// Longer for a person who may first have to answer the program's own question.
 const ROLE_WAIT_PERSON: Duration = Duration::from_secs(300);
 const PROGRAM_WAIT: Duration = Duration::from_secs(20);
+/// How long the host gets to start the coordinator; `spawn` itself waits for as long as its
+/// request lives, a quarter of an hour.
+const SPAWN_WAIT: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_millis(500);
 
 fn say(line: Line) {
@@ -462,6 +465,17 @@ fn command_line(ctx: &Ctx, args: &[&str]) -> Result<String> {
 
 /// `agent-fleet <args>` run here, for a step that has its own command.
 fn run_own(ctx: &Ctx, cwd: &Path, socket: Option<&Path>, args: &[&str]) -> Result<()> {
+    run_own_within(Duration::MAX, ctx, cwd, socket, args)
+}
+
+/// [`run_own`], ended when it has given no answer within `limit`.
+fn run_own_within(
+    limit: Duration,
+    ctx: &Ctx,
+    cwd: &Path,
+    socket: Option<&Path>,
+    args: &[&str],
+) -> Result<()> {
     let mut c = Command::new(own_program()?);
     if ctx.cli.instance != DEFAULT_INSTANCE {
         c.args(["--instance", &ctx.cli.instance]);
@@ -470,7 +484,23 @@ fn run_own(ctx: &Ctx, cwd: &Path, socket: Option<&Path>, args: &[&str]) -> Resul
     if let Some(s) = socket {
         c.env("HERDR_SOCKET_PATH", s);
     }
-    let out = c.output().context("run agent-fleet")?;
+    let mut child = c
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run agent-fleet")?;
+    let start = std::time::Instant::now();
+    // What these print of a failure is far under a pipe's size, so none waits for a reader.
+    while child.try_wait().context("wait for agent-fleet")?.is_none() {
+        if start.elapsed() >= limit {
+            // The child started above; its end is waited for below.
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("it gave no answer in {} s", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().context("read agent-fleet")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -925,13 +955,14 @@ fn recent(ts: DateTime<Utc>) -> bool {
 /// Whether a host was started here.
 async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
     let name = ctx.host_name();
-    let was = panes.made.pane(Role::Host).and_then(|p| p.program);
-    let dead = was.is_some_and(|p| !p.alive());
-    if !dead && reported(ctx).await.is_some_and(recent) {
+    // Never by a report's age alone: one that `--remove` ended reported a moment ago.
+    let runs = host_runs(&ctx.paths.dir)?;
+    if runs && reported(ctx).await.is_some_and(recent) {
         say(good(format!("this machine's host ({name}) reports")));
         return Ok(false);
     }
-    if panes.services.is_none()
+    if !runs
+        && panes.services.is_none()
         && let Some(start) = service("host", &ctx.cli.instance)
     {
         return Err(Halt::failed(
@@ -940,7 +971,7 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
         ));
     }
     let since = Utc::now() - chrono::Duration::seconds(1);
-    if panes.services.is_some() || !panes.running(Role::Host) {
+    if !runs && (panes.services.is_some() || !panes.running(Role::Host)) {
         let socket = panes.socket.as_ref();
         let socket = socket.map(|s| s.to_string_lossy().into_owned());
         let session = panes.session.clone();
@@ -966,9 +997,12 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
         None => {
             return Err(Halt::failed(
                 "the host has not reported",
-                match panes.services {
-                    Some(_) => "`systemctl --user status 'agent-fleet-*'` says why",
-                    None => "read the pane `fleet host`: it says why",
+                if panes.services.is_some() || service("host", &ctx.cli.instance).is_some() {
+                    "`systemctl --user status 'agent-fleet-*'` says why"
+                } else if panes.running(Role::Host) {
+                    "read the pane `fleet host`: it says why"
+                } else {
+                    "a host runs on this computer and does not report: look where it was started"
                 },
             ));
         }
@@ -1125,7 +1159,12 @@ async fn coordinator(
                 let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
                 // Only one that was not there before this start is this start's.
                 let was = state(ctx).await.is_none_or(|s| s.agents.contains_key(&id));
-                let spawned = run_own(
+                say(note(format!(
+                    "waiting for this computer's host to start the coordinator, up to {} minutes",
+                    SPAWN_WAIT.as_secs() / 60
+                )));
+                let spawned = run_own_within(
+                    SPAWN_WAIT,
                     ctx,
                     checkout,
                     socket,
@@ -1160,11 +1199,27 @@ async fn coordinator(
             }
         }
     }
+    let no_host = || {
+        Halt::failed(
+            "no host runs on this computer, so the coordinator is not coming up",
+            "run `agent-fleet setup` again",
+        )
+    };
+    if up().await.is_none() && !host_runs(&ctx.paths.dir)? {
+        return Err(no_host());
+    }
     let wait = match failed.as_deref() {
         Some(e) if session::name_taken(e) => Duration::ZERO,
         _ if person => ROLE_WAIT_PERSON,
         _ => ROLE_WAIT,
     };
+    if !wait.is_zero() && up().await.is_none() {
+        say(note(format!(
+            "waiting up to {} s for the coordinator to take its role (`{open}`, {place} \
+             `coordinator` shows it)",
+            wait.as_secs()
+        )));
+    }
     match until(wait, up).await {
         Some(id) => say(good(format!("the coordinator is up ({id})"))),
         None => {
@@ -1172,6 +1227,10 @@ async fn coordinator(
                 "look at its pane (`{open}`, {place} `coordinator`). A sign-in or a question \
                  about the folder is yours to answer"
             );
+            // The host may have ended while this waited.
+            if !host_runs(&ctx.paths.dir)? {
+                return Err(no_host());
+            }
             // What the start answered says more than whether its pane still runs.
             if let Some(e) = failed {
                 let next = match session::name_taken(&e) {
