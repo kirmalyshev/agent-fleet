@@ -330,10 +330,30 @@ on `main`. Its number is in its tag, `0.1.2` with no `v`: major and minor from `
 them in a PR), the patch one above the last release. Nothing pushes a tag by hand: a pushed tag
 releases nothing.
 
-Before pressing, list the wire changes of which `main` holds only the first phase (`AGENTS.md`, the
-wire rule; such a field says "no writer" in its doc comment or in `docs/PROTOCOL.md`), so that a
-release does not carry half of one unnoticed. Machines on a release update by hand: a writer may
-only ship in a release after the one with its reader. A PR's `By hand:` lines head the notes.
+### Before each press: read what is half on the wire
+
+`main` may hold a reader whose writer is not merged yet (`AGENTS.md`, the wire rule). Read the list
+of them before every press, so that a release does not carry half of one unnoticed. A machine on
+releases needs the release with the reader installed before the release with the writer: never both
+halves in one.
+
+1. Start from the last list on [#2003](https://github.com/kirmalyshev/agent-fleet/issues/2003).
+2. Add what is new on the wire since the last release, field by field:
+
+   ```sh
+   fields() { git cat-file -p "${1}:schema/agent-fleet.schema.json" |
+     jq -r 'paths | select(.[-2]? == "properties") | "\(.[-3]).\(.[-1])"' | sort -u; }
+   diff <(fields <last release>) <(fields origin/main) | grep '^>' | grep -v '^> [0-9]'
+   git grep -n -i -E 'no (writer|host|command)[^.]* yet|writes it yet|readers first' -- src docs
+   ```
+
+   A file a machine or a repository writes (`fleet.toml`) is not in the schema: read the PRs.
+3. For each entry, look in the code for what writes it (`git grep 'Known::<Event>'`, or the field
+   set to more than `None`). A "no writer" comment may be out of date.
+4. Post the new list on #2003. A writer on `main` whose reader is not in the last release holds the
+   press. A PR's `By hand:` lines head the notes.
+
+### The press
 
 1. `pick` takes the newest commit of `main` after the last release whose push runs passed and whose
    workflow files equal `main`'s. `agent-fleet release --plan` in a whole clone shows the same.

@@ -350,7 +350,7 @@ fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
 /// A moved tag of an action must not reach a program the machines run.
 #[test]
 fn every_action_of_the_release_is_githubs_own_at_a_full_commit() {
-    for file in ["release", "release-build"] {
+    for file in ["release", "release-build", "homebrew"] {
         for uses in workflow(file)
             .lines()
             .filter_map(|l| l.split_once("uses: "))
