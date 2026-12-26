@@ -145,6 +145,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub limits: Option<toml::Value>,
+    /// `[prices."<model>"]`: rows over `src/prices.toml` (#1721). Read only from the machine's
+    /// own fleet.toml; raw, and accepted and ignored in a checkout's, as `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub prices: Option<toml::Value>,
     /// `[update]` (`fleet_config::update_follows`): what this machine's self-update takes. Read
     /// only from the machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as
     /// `phones` is.

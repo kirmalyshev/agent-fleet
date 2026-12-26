@@ -629,6 +629,26 @@ tasks included. A lead's row holds the rows of the leads under it. A reviewer's 
 row. A `*` marks a partial total, and the lines under the tables say why. Claude Code and Codex are the
 programs counted so far.
 
+Beside the counts stands an estimate in dollars at list price, once a host says what a price needs;
+until then there is no price column. It is not a bill: a subscription does not pay by token. The
+rates, with the page and the day each was read, are in
+[`src/prices.toml`](../src/prices.toml); nothing is fetched. `at least $X` says that some tokens
+have no price (a model with no row, counted before prices were, not at list price), and the lines
+under the tables say which; `price unknown` stands where none has one. A machine replaces a row in
+its own fleet.toml, in USD per million tokens:
+
+```toml
+[prices."claude-opus-5-6"]
+input = 4.0
+cache_write = 5.0        # the shorter cache lifetime
+cache_write_long = 8.0
+cache_read = 0.2
+output = 20.0
+```
+
+A binary from before this table refuses a fleet.toml that has it: remove it before you roll a
+machine back.
+
 The board shows the same counts, once there are any: on each task, its output and all input over
 the 90 days kept; under a lead's row on the Agents tab, the lead and its team over the last 7
 days; and on the Stats tab the card **Tokens**, over the period picked there (all time is the 90

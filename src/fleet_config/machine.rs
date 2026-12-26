@@ -425,6 +425,9 @@ impl TickConfig {
 
 #[derive(Deserialize)]
 struct Machine {
+    /// Raw for the same reason as `watch_prs` (`prices_override`).
+    #[serde(default)]
+    prices: Option<toml::Value>,
     #[serde(default)]
     repos: BTreeMap<String, PathBuf>,
     #[serde(default)]
@@ -628,6 +631,11 @@ pub fn watch_prs(dir: &Path) -> Result<WatchPrs> {
             .try_into()
             .with_context(|| file(dir).display().to_string()),
     }
+}
+
+/// The machine's `[prices]`: its own rows of the price table (`prices::Table::load`).
+pub fn prices_override(dir: &Path) -> Result<Option<toml::Value>> {
+    Ok(machine(dir)?.and_then(|m| m.prices))
 }
 
 /// The `kind` of each `[forge."owner/repo"]` of the machine's file. Its other keys are read by no

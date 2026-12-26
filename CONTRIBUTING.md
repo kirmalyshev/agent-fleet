@@ -121,6 +121,7 @@ installers goes there.
 | `src/state/pr.rs` | The reducer's pull requests: `pr.state` observations, the fold of each PR's lifecycle (`apply_pr_lifecycle`), the implementer, reviewer and verdict checks, the PR and sha a tell names (`pr_of`, `sha_of`), and what a reviewer spawn's `why` carries (`made`, `made_parts`, `task_of`). |
 | `src/state/proofs.rs` | The reducer's process proofs: the queries and writers of orphan proofs, keeps and service claims over `proof.rs`'s machine, and the keep that covers a process. |
 | `src/state/retire.rs` | The reducer's worktrees: who works in a tree (`workers`), who holds it (`held_by_another`, `TreeHolder`), and which tree a closed pane retires (`retire_target`, `retire_block`). |
+| `src/prices.rs`, `src/prices.toml` | What token counts cost at list price (#1721): the dated table, a machine's own rows over it, and why a figure is not the whole. Money is worked out where it is shown, never kept. |
 | `src/state/tokens.rs` | The reducer's token counts (#1721): `State.tokens`, one entry per day, agent, task and host, the larger count kept, the newest 90 days. |
 | `src/state/restarts.rs` | The reducer's restarts: each `restart.requested`, who may ask it, and its one result. |
 | `src/state/spawns.rs` | The reducer's spawns: a spawn request's phase and transition table, early answers, the queue, handoff targets and replacements, the worktree a spawn assigns, an agent started by hand and adopted. |

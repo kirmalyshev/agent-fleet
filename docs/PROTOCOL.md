@@ -2671,6 +2671,12 @@ Rollout of the machine fleet.toml keys `[coordinator] mcp`, `connectors` and `ru
 read a fleet.toml that sets them. Set them only once the new binary runs on every host that
 reads that file; absent, they change nothing.
 
+Rollout of the machine fleet.toml table `[prices."<model>"]` (#1721, a machine's own rows of
+`src/prices.toml`): the key `prices` is new, so a binary from before refuses a fleet.toml with the
+table. Set it only once every `agent-fleet` on the machine knows it, and remove it before a
+rollback. Read where prices are shown (`stats --tokens`); no event and no `State` field carries
+money.
+
 Rollout of the machine fleet.toml table `[limits]` (#2216, the limits on agents' memory and
 tasks; docs/GUIDE.md "Limits"): the key `limits` is new, so a binary from before refuses a
 fleet.toml with the table. Set it only once every `agent-fleet` on the machine knows it, and
