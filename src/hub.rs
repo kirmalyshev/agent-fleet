@@ -1147,7 +1147,16 @@ impl Hub {
                 };
                 let work = self.state.given_work.get(id);
                 let text = m.map(|m| m.msg.text.as_str());
-                json!({
+                let goal = self.state.goal_of_given(id).and_then(|(goal, is_new)| {
+                    let g = self.state.goals.get(goal)?;
+                    let mut out = json!({ "id": goal, "text": g.words.text, "project": g.project,
+                        "isNew": is_new, "version": g.words.version });
+                    if let Some(known) = &g.words.known {
+                        out["known"] = json!(known);
+                    }
+                    Some(out)
+                });
+                let mut row = json!({
                     "id": id,
                     "press": m.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF)),
                     "text": text.or_else(|| work.map(|w| w.text.as_str())),
@@ -1160,7 +1169,11 @@ impl Hub {
                         crate::state::GivenPhase::Open => None,
                     }),
                     "agents": work.map(|w| self.started_for(w)).unwrap_or_default(),
-                })
+                });
+                if let Some(goal) = goal {
+                    row["goal"] = goal;
+                }
+                row
             })
             .collect();
         let mut sent = sent;
@@ -2527,6 +2540,9 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
+        .route("/board/goals/history", get(goals::get_history))
+        .route("/board/goals/none", get(goals::get_no_goal))
+        .route("/board/goals/reached", get(goals::get_reached))
         .route("/board/panes", get(panes::get_panes))
         .route(
             "/asks/{ask}/images",
