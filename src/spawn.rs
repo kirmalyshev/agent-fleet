@@ -5083,6 +5083,7 @@ profile = "devin"
                     vec![
                         json!({"result": {}}),
                         json!({"result": {}}),
+                        json!({"result": {}}),
                         // The tmpdir line, then each proof of its retry's ctrl-c; the pane takes
                         // what comes after.
                         err("agent_pane_busy"),
@@ -5404,8 +5405,6 @@ profile = "devin"
                 "pane.send_keys",
                 "pane.send_input",
                 "pane.wait_for_output",
-                "pane.send_input",
-                "pane.wait_for_output",
                 "agent.start",
                 "pane.process_info",
                 "agent.wait",
@@ -5607,8 +5606,6 @@ profile = "devin"
                 "pane.send_keys",
                 "pane.send_input",
                 "pane.wait_for_output",
-                "pane.send_input",
-                "pane.wait_for_output",
                 "agent.start",
                 "pane.process_info",
                 "agent.wait",
@@ -5658,7 +5655,12 @@ profile = "devin"
                 ("worktree.create", vec![created(wt.to_str().unwrap())]),
                 (
                     "pane.wait_for_output",
-                    vec![json!({"result": {}}), err("timeout"), json!({"result": {}})],
+                    vec![
+                        json!({"result": {}}),
+                        json!({"result": {}}),
+                        err("timeout"),
+                        json!({"result": {}}),
+                    ],
                 ),
             ],
         )
@@ -5701,8 +5703,6 @@ profile = "devin"
                 "pane.send_input",
                 "pane.wait_for_output",
                 "pane.send_keys",
-                "pane.send_input",
-                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "agent.start",
@@ -5866,14 +5866,12 @@ profile = "devin"
                 ],
             )
             .await;
-            execute(
-                &host,
-                "req1",
-                &spawn_of(req(None)),
-                &State::default(),
-                busy(&host),
-            )
-            .await;
+            // A claude profile: the line the screen shows names that program.
+            let mut r = req(None);
+            r.profile = "sonnet".into();
+            r.name = "s-7".into();
+            r.agent = "agent:h/s/s-7".into();
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
             let calls = stub.calls();
             let first = calls.iter().position(|m| m == "agent.start").unwrap();
             let typed = calls[first..].iter().filter(|m| *m == "pane.send_input");
@@ -5919,8 +5917,6 @@ profile = "devin"
                 "pane.send_input",
                 "pane.wait_for_output",
                 "pane.send_keys",
-                "pane.send_input",
-                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "agent.start",
@@ -10654,8 +10650,6 @@ profile = "devin"
                 "pane.send_keys",
                 "pane.send_input",
                 "pane.wait_for_output",
-                "pane.send_input",
-                "pane.wait_for_output",
                 "agent.start",
                 "pane.process_info",
                 "agent.wait",
@@ -10995,7 +10989,19 @@ env = { API_KEY = "sk-made-up-env" }"#,
                 ("worktree.create", vec![created(wt.to_str().unwrap())]),
                 (
                     "pane.wait_for_output",
-                    vec![json!({"result": {}}), json!({"result": {}}), err("timeout")],
+                    // The probe, its proof and the scrub; then each export times out and the
+                    // proof before its retry comes.
+                    [
+                        true, true, true, false, true, false, true, false, true, false, true, false,
+                    ]
+                    .map(|ok| {
+                        if ok {
+                            json!({"result": {}})
+                        } else {
+                            err("timeout")
+                        }
+                    })
+                    .to_vec(),
                 ),
             ],
         )

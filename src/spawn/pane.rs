@@ -235,7 +235,7 @@ pub(super) async fn pane_run_confirmed(
         if attempt > 0 {
             pane_interrupt(sock, pane, agent)
                 .await
-                .context("ctrl-c before shell setup retry")?;
+                .with_context(|| format!("ctrl-c before the retry of {use_}"))?;
         }
         let (marker, line) = confirmed_line(agent, use_, attempt, setup, arithmetic_guard);
         match pane_input(sock, pane, &line).await {
