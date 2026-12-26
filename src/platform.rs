@@ -152,6 +152,7 @@ pub(crate) use os::argvs;
 /// `pid`'s working directory.
 pub(crate) use os::cwd;
 pub(crate) use os::terminal_input;
+pub(crate) use os::terminal_of;
 
 /// `pid`'s environment, NUL-separated.
 pub(crate) use os::environ;

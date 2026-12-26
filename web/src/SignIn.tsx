@@ -60,7 +60,7 @@ export function SignIn({isRefused, linkFailure, onSignIn}: {isRefused: boolean; 
               <Banner status="warning" title="The hub did not answer." description="Is the fleet running? Then ask for a new link: this one may be used up." />
             )}
             {linkFailure === 'other-user' && (
-              <Banner status="error" title="This link was made for another user of this computer." description="If it should be yours, agent-fleet ui --link prints a link without this limit. Or paste the hub token below." />
+              <Banner status="error" title="This link was made for another user of this computer." description={`If it should be yours, ${command} --link prints a link without this limit. Or paste the hub token below.`} />
             )}
             {linkFailure === 'refused' && (
               <Banner

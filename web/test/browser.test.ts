@@ -580,6 +580,7 @@ test('the sign-in page names the command with the fleet, and says why a link did
   await open('#code=spent', {}, tab => tab.getByText(/used already or is older than 10 minutes/).waitFor());
   await open('#code=theirs', {}, async tab => {
     await tab.getByText('This link was made for another user of this computer.').waitFor();
+    await tab.getByText('agent-fleet --instance blue ui --link prints').waitFor();
     assert.equal(await tab.getByText(/used already/).count(), 0);
   });
   await open('#code=proxied', {}, async tab => {
