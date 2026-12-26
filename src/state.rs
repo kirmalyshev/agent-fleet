@@ -44,7 +44,7 @@ pub use restarts::Restart;
 mod asks;
 mod batches;
 mod ci;
-mod decisions;
+pub(crate) mod decisions;
 pub use ci::CI_TELL;
 mod episodes;
 mod first_steps;

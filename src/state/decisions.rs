@@ -8,8 +8,9 @@
 
 use super::*;
 use crate::event::{Actor, BOARD_ACTOR, DecisionNoted, over_goal_limit};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     /// An `ask.answered`.
     Answer,
@@ -32,7 +33,7 @@ pub enum Whose {
 
 /// Whether a written decision still stands. Table 1, for notes and chat answers; an answer that
 /// the operator changed is `Corrected` by the newer one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Standing {
     Stands,
     /// Only the newer words are shown: the end.
@@ -82,7 +83,7 @@ impl Standing {
 }
 
 /// Whether an answer is a decision, or only a question or a comment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Mark {
     Decision,
     Comment,
@@ -108,7 +109,7 @@ impl Mark {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub kind: Kind,
     pub project: String,
@@ -153,7 +154,7 @@ impl Entry {
 }
 
 /// The decisions of a log, by the id of the event that made each.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Book {
     pub entries: BTreeMap<String, Entry>,
 }

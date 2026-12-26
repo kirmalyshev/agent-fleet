@@ -35,6 +35,7 @@ use crate::state::{AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
+mod book;
 mod files;
 mod goals;
 mod link;
@@ -94,6 +95,8 @@ pub struct Hub {
     local: panes::Local,
     /// The fleet instance this hub serves: its tmux server holds the panes it may show.
     instance: Option<String>,
+    /// The decisions of the log (#2191); `None` while they are being read.
+    book: Option<crate::state::decisions::Book>,
 }
 
 /// The `/stats` dedup gate: `lock_owned` lets the guard ride inside `spawn_blocking`, so the
@@ -357,6 +360,7 @@ impl Hub {
             phones: None,
             fetchers: Default::default(),
             goal_presses: Default::default(),
+            book: None,
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
@@ -845,6 +849,9 @@ impl Hub {
     fn applied(&mut self, e: event::Event) -> Result<Accepted, Reject> {
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         self.state.apply(&e);
+        if let Some(book) = &mut self.book {
+            book.apply(&self.state, &e);
+        }
         let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
         let _ = self.tx.send((e.id.clone(), json));
         self.waiters.changed();
@@ -2222,6 +2229,7 @@ pub async fn serve(
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
+    book::start(&shared, db);
     // Only the instance's own hub: another db beside this machine's fleet.toml is a trial.
     if let Some(config) = phones
         && hub_file.is_some()

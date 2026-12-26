@@ -488,3 +488,26 @@ fn the_work_of_a_text_whose_goal_is_reached_stays() {
     ));
     assert_eq!(refused, "goal:a is reached");
 }
+
+#[test]
+fn the_book_has_what_was_written_before_it_was_read_and_after() {
+    let mut h = hub();
+    let note = |words: &str| {
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: words.into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: None,
+            changes: None,
+        })
+    };
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    let before = lead_says(&mut h, note("before"));
+    assert!(h.book.is_none());
+    h.take_book(state, Default::default(), None).unwrap();
+    let after = lead_says(&mut h, note("after"));
+    let book = h.book.as_ref().unwrap();
+    assert!(book.holds(&before) && book.holds(&after));
+}
