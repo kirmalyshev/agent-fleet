@@ -34,6 +34,19 @@ const OPT_NAME: &str = "@fleet_name";
 const OPT_FLEET: &str = "@fleet";
 const OPT_WORKTREE: &str = "@fleet_worktree";
 
+/// `display-message`'s "pid start_time" as an identity: anything else is none, as two empty
+/// answers would else be "the same server".
+fn server_id(out: &str) -> Result<String> {
+    let mut words = out.split_whitespace().map(str::parse::<u64>);
+    match (words.next(), words.next(), words.next()) {
+        (Some(Ok(pid)), Some(Ok(started)), None) => Ok(format!("{pid} {started}")),
+        _ => anyhow::bail!("tmux display-message: no pid and start time in {out:?}"),
+    }
+}
+
+/// How often a poll reads the list again for a pane that is ending.
+const ENDING_READS: u32 = 3;
+
 /// One pane a line: the path last, since only it may hold a tab. `#{pid}` is the server's.
 const LIST_FMT: &str = "#{pane_id}\t#{window_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}\t#{pid}\t#{@fleet_name}\t#{pane_current_path}";
 
@@ -248,6 +261,9 @@ fn refusal(what: &str, target: &str, err: &str) -> anyhow::Error {
 
 /// tmux, on the fleet's own server.
 pub struct Tmux {
+    /// Test: how long a poll waits between its pane list and the process table.
+    #[cfg(test)]
+    pub(crate) after_rows: AtomicU64,
     /// Test: how much longer a read of the process table takes.
     #[cfg(test)]
     pub(crate) slow_table: AtomicU64,
@@ -281,6 +297,8 @@ impl Tmux {
             session: session.to_string(),
             instance: instance.to_string(),
             server: AtomicU32::new(0),
+            #[cfg(test)]
+            after_rows: AtomicU64::new(0),
             #[cfg(test)]
             slow_table: AtomicU64::new(0),
             feed: OnceLock::new(),
@@ -409,7 +427,7 @@ impl Tmux {
         let out = self
             .run(&["display-message", "-p", "#{pid} #{start_time}"])
             .await?;
-        Ok(out.trim().to_string())
+        server_id(&out)
     }
 
     /// Whether the session has `pane`.
@@ -423,7 +441,12 @@ impl Tmux {
 
     /// Each row with its agent and that agent's state.
     async fn panes(&self) -> Result<Vec<(Row, Pane)>> {
-        let rows = self.rows().await?;
+        let mut rows = self.rows().await?;
+        #[cfg(test)]
+        tokio::time::sleep(Duration::from_millis(
+            self.after_rows.load(Ordering::Relaxed),
+        ))
+        .await;
         let t = tokio::task::spawn_blocking(crate::kill::table)
             .await
             .context("ps")??;
@@ -432,6 +455,17 @@ impl Tmux {
             self.slow_table.load(Ordering::Relaxed),
         ))
         .await;
+        // A row with a pid no process has is a pane on its way out, not one its agent left
+        // (a live shell is in the table): ask again until tmux drops it.
+        for _ in 0..ENDING_READS {
+            let ending = |r: &Row| !r.dead && !t.contains_key(&r.pid);
+            if !rows.iter().any(ending) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let now = self.rows().await?;
+            rows.retain(|r| !ending(r) || now.iter().any(|n| n.id == r.id));
+        }
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             // A dead pane's pid is stale: it proves no agent.
@@ -1076,6 +1110,14 @@ mod tests {
     }
 
     #[test]
+    fn a_server_is_known_by_a_pid_and_a_start_time_only() {
+        assert_eq!(server_id("41 1700000000\n").unwrap(), "41 1700000000");
+        for out in ["", "\n", "41", "41 then", "41 17 3"] {
+            assert!(server_id(out).is_err(), "{out:?}");
+        }
+    }
+
+    #[test]
     fn a_list_panes_line_is_a_row_and_a_short_one_none() {
         let r = Row::parse("%3\t@2\t4242\tzsh\t0\t77\tw-1\t/trees/w 1\twith a tab").unwrap();
         assert_eq!(
@@ -1329,6 +1371,27 @@ mod tests {
         let fake = dir.join("claude");
         std::fs::copy(sh, &fake).unwrap();
         fake.to_string_lossy().into_owned()
+    }
+
+    /// A pane that ends between the list and the process table is not one its agent left: that
+    /// would take the agent down before its close, which then cleans nothing.
+    #[tokio::test]
+    async fn a_pane_that_ends_during_a_poll_is_gone_not_left_by_its_agent() {
+        let Some(srv) = Server::start() else { return };
+        let t = srv.tmux.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let claude = format!("{} -c 'sleep 600 & wait'", fake_claude(dir.path()));
+        srv.tmux(&["new-session", "-d", "-s", "fleet", "sleep 600"]);
+        let pane = srv.tmux(&["new-window", "-d", "-P", "-F", "#{pane_id}", &claude]);
+        let pane = pane.trim().to_string();
+        t.after_rows.store(1000, Ordering::Relaxed);
+        let reading = t.clone();
+        let poll = tokio::spawn(async move { reading.poll().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        srv.tmux(&["kill-pane", "-t", &pane]);
+        let panes = poll.await.unwrap().unwrap();
+        assert!(!panes.contains_key(&pane), "it is gone");
+        assert_eq!(panes.len(), 1, "the other pane stays");
     }
 
     /// #729: two windows of one exact name — a close would have to guess which, so it is
