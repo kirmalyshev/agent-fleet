@@ -831,8 +831,9 @@ impl Hub {
             return Ok(());
         };
         let persons = |from: &str| from == event::BOARD_ACTOR || from == crate::state::OPERATOR;
+        // Only a Start new text: the board sends other tells, which are the hub's words.
         let went_to = match self.state.mail.get(re) {
-            Some(m) => persons(&m.msg.from).then(|| m.msg.to.clone()),
+            Some(m) => (persons(&m.msg.from) && m.msg.kind == BOARD_TASK).then(|| m.msg.to.clone()),
             // The fold drops an ended tell after a while: the log still has it.
             None => {
                 let logged = self.store.event(re);
@@ -840,7 +841,7 @@ impl Hub {
                 logged
                     .filter(|t| persons(&t.actor.id))
                     .and_then(|t| match t.body {
-                        event::Body::Known(Known::MsgSent(m)) => Some(m.to),
+                        event::Body::Known(Known::MsgSent(m)) if m.kind == BOARD_TASK => Some(m.to),
                         _ => None,
                     })
             }
@@ -4023,6 +4024,45 @@ mod tests {
         // Dropped from the state, it is still found in the log.
         h.state.mail.clear();
         h.submit(&goal("d", &persons.id)).unwrap();
+
+        // What the board tells of a goal press is not a text of theirs.
+        let other = |kind: &str, to: &str| {
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: "press:2".into(),
+                text: "the operator, on goal:c: accepted it".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            Envelope::new(board_operator(), "p", body).into_event()
+        };
+        let pressed = other("FYI", root);
+        h.append(pressed.clone()).unwrap();
+        assert!(h.submit(&goal("e", &pressed.id)).is_err());
+        h.state.mail.clear();
+        assert!(h.submit(&goal("f", &pressed.id)).is_err());
+        // A Start new text that went to another agent is not a lead's to write down.
+        let lead = "agent:h/s/lead";
+        let up = Known::AgentRole(event::AgentRole {
+            agent: lead.into(),
+            level: Some(event::Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        h.append(Envelope::new(agent(root), "p", up).into_event())
+            .unwrap();
+        let theirs = other("TASK", root);
+        h.append(theirs.clone()).unwrap();
+        let body = Known::GoalCreated(event::GoalCreated {
+            goal: "goal:g".into(),
+            project: "p".into(),
+            text: "A".into(),
+            known: None,
+            proposed: false,
+        });
+        let by_lead = Envelope::new(agent(lead), "p", body).re(&theirs.id);
+        assert!(h.submit(&serde_json::to_value(by_lead).unwrap()).is_err());
     }
 
     /// #254: an agent's own `wait` is a blocker on no task and no owner; nothing else goes
