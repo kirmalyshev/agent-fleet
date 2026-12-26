@@ -13,6 +13,7 @@ import {ExtLink} from '../ExtLink.tsx';
 import {shortId} from '../findings.ts';
 import {webUrl} from '../inbox.ts';
 import {Page} from '../Page.tsx';
+import {count, partialWords, type Sum} from '../tokens.ts';
 import {gateRows, taskChoices, taskRows, type GateRow, type TaskRow} from '../tables.ts';
 import {FACETS, NO_OWNER, NO_VIEW, readView, viewAddress, type Facet, type SortKey, type TaskView} from '../taskView.ts';
 import {useGrowing} from '../useGrowing.ts';
@@ -21,6 +22,38 @@ import type {TabProps} from './tab.ts';
 
 type Row = TaskRow & Record<string, unknown>;
 type Run = GateRow & Record<string, unknown>;
+
+/** What a task used, over the 90 days kept: output, and all input under it. */
+const used = (sum: Sum, isOneLine = false) => {
+  const out = `${count(sum.output)} out${sum.partial?.length ? ' *' : ''}`;
+  const all = `${count(sum.input)} in`;
+  return isOneLine ? (
+    <Text type="supporting" color="secondary">{`${out} · ${all}`}</Text>
+  ) : (
+    <VStack gap={0} hAlign="end">
+      <Text>{out}</Text>
+      <Text type="supporting" color="secondary">{all}</Text>
+    </VStack>
+  );
+};
+
+const tokenColumn = (tasks: Record<string, Sum>): TableColumn<Row> => ({
+  key: 'tokens',
+  header: 'Tokens',
+  align: 'end',
+  width: proportional(1, {minWidth: 120}),
+  renderCell: t => (tasks[t.id] ? used(tasks[t.id]!) : '–'),
+});
+
+/** The columns, with what each task used where the hub counts it. A phone has it under the title. */
+function withTokens(columns: TableColumn<Row>[], tasks: Record<string, Sum> | undefined, isPhone: boolean): TableColumn<Row>[] {
+  if (!tasks) return columns;
+  // The title gives it the room, so the last column stays in view at 1440 px.
+  const narrower = columns.map(c => (c.key === 'title' ? {...c, width: proportional(2.5, {minWidth: 300})} : c));
+  if (!isPhone) return [...narrower.slice(0, -1), tokenColumn(tasks), ...narrower.slice(-1)];
+  const [first, ...rest] = columns;
+  return [{...first!, renderCell: (t: Row) => (<VStack>{first!.renderCell!(t)}{tasks[t.id] && used(tasks[t.id]!, true)}</VStack>)}, ...rest];
+}
 
 const code = (t: Row) => t.id.replace(/^task:/, '');
 
@@ -169,6 +202,9 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
   useFilterInAddress(card, filter, onFilter);
   // The same rows across the draws of a growing table, so only the new ones are built.
   const {rows, matched, unfiltered} = useMemo(() => taskRows(board, filter, all.isShown, Date.now(), view), [board, filter, all.isShown, view]);
+  // The column is there only when a task shown has a number to put in it.
+  const sums = rows.some(r => board.tokens?.tasks[r.id]) ? board.tokens?.tasks : undefined;
+  const columns = useMemo(() => withTokens(isMobile ? PHONE_COLUMNS : COLUMNS, sums, isMobile), [isMobile, sums]);
   const choices = useMemo(() => taskChoices(board, view), [board, view]);
   const sortable = useTableSortable<Row, SortKey>({
     sort: view.sort ? [{sortKey: view.sort.key, direction: view.sort.isDescending ? 'descending' : 'ascending'}] : [],
@@ -183,6 +219,7 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
   };
   const count = useGrowing(rows.length);
   const drawn = useMemo(() => rows.slice(0, count) as Row[], [rows, count]);
+  const why = partialWords(drawn.map(r => sums?.[r.id]));
   const gates = gateRows(board, filter) as Run[];
   const total = board.task_window?.total ?? Object.keys(board.state.tasks).length;
   const open = Object.values(board.state.tasks).filter(t => !TERMINAL.includes(taskState(t) ?? '')).length;
@@ -207,7 +244,8 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
       {rows.length > 0 ? (
         <VStack gap={2} paddingBlockStart={gates.length > 0 ? 4 : 0}>
           {gates.length > 0 && <Heading level={2}>Tasks</Heading>}
-          <Table density="compact" hasHover idKey="id" plugins={{sortable}} data={drawn} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
+          <Table density="compact" hasHover idKey="id" plugins={{sortable}} data={drawn} columns={columns} verticalAlign="top" />
+          {why && <Text type="supporting" color="secondary">{why}</Text>}
         </VStack>
       ) : total === 0 ? (
         <EmptyState headingLevel={2} title="No tasks yet" description="Agents record theirs with agent-fleet task add when they start an issue." />
