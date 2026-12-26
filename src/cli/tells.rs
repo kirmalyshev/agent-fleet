@@ -557,11 +557,11 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
             anyhow::bail!("{}", ready_unmatched(reference, repo));
         };
         let gh = crate::forge::github::bin();
-        match crate::tick::not_a_pr(&gh, &slug, n).await {
-            Some(crate::tick::NotAPr::Number) => {
+        match crate::forge::not_a_pr(&gh, &slug, n).await {
+            Some(crate::forge::NotAPr::Number) => {
                 anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR")
             }
-            Some(crate::tick::NotAPr::Repository) => anyhow::bail!(
+            Some(crate::forge::NotAPr::Repository) => anyhow::bail!(
                 "READY refused: GitHub shows `gh` here no repository {slug}, so no review would start; name the PR as `<owner/repo>#{n}`"
             ),
             None => {}
