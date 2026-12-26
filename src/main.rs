@@ -804,6 +804,7 @@ async fn main() -> Result<()> {
             top::run(&ctx.state_to_show().await?, &ctx.host_name())
         ),
         Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
+        Cmd::Found { json } => return cli::found::run(&ctx, *json).await,
         Cmd::Pair => return cli::phones::pair(&ctx).await,
         Cmd::Devices { cmd } => return cli::phones::devices(&ctx, cmd.as_ref()).await,
         Cmd::SelfUpdate { host: only } => {

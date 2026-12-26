@@ -3,6 +3,7 @@
 
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
+pub(crate) mod found;
 pub(crate) mod gate;
 pub(crate) mod kill;
 pub(crate) mod leads;
@@ -155,6 +156,12 @@ pub(crate) enum Cmd {
     },
     /// What every agent is doing.
     Ps,
+    /// The agents that run already and the fleet does not know: T3 Code's chats and the programs
+    /// the hosts' scan sees. It only reads, and prints no text of a chat.
+    Found {
+        #[arg(long)]
+        json: bool,
+    },
     /// What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last.
     Top,
     /// Print what is on an agent's screen, without opening its window. It only reads, and for
