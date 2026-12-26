@@ -660,11 +660,18 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 cli::PanesCmd::On { token_file } => Some(token_file.as_path()),
                 cli::PanesCmd::Off => None,
             };
+            if token_file.is_some() {
+                println!(
+                    "From now on whoever holds the hub's shared token, or a paired phone, sees the \
+                     screens of this machine's coordinator and leads, with whatever stands on \
+                     them, secrets included. `agent-fleet panes off` ends it."
+                );
+            }
             remote_pane::turn(&dir, token_file)?;
             match token_file {
                 Some(_) => println!(
-                    "the board may read this machine's coordinator and leads; its running host \
-                     connects by itself (`agent-fleet doctor` says if it cannot)"
+                    "on: its running host connects by itself (`agent-fleet doctor` says if it \
+                     cannot)"
                 ),
                 None => println!("off: the board reads no pane of this machine"),
             }

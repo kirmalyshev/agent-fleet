@@ -1567,13 +1567,16 @@ agent-fleet mint-token panes:<that host's name> --out panes.token
 agent-fleet panes on panes.token
 ```
 
-The running host picks it up by itself; `agent-fleet panes off` there ends open views within a
-second, and `agent-fleet doctor` on that machine says what is missing. Know what it opens: whoever
+The running host picks it up by itself. `agent-fleet panes off` there ends open views within a
+second (a view waiting on a stalled line notices when the line moves, or after 30 s, and nothing
+more is read from the pane meanwhile), and `agent-fleet doctor` on that machine says what is missing. Know what it opens: whoever
 holds the hub's shared token or a paired phone then sees the screens of that machine's coordinator
 and leads, with whatever stands on them, secrets included. The token posts nothing and reads
 nothing of the hub; a lost one lets someone pose as that host's panes. Take it away by deleting its
 line in `pane-tokens` beside the hub's log. Screen bytes cross your network as the hub's address
-carries them: plain HTTP, so private only over a private link such as Tailscale.
+carries them: plain HTTP, so private only over a private link such as Tailscale. A host reaches
+an `https` hub address with the public certificate authorities only, and these two sockets take no
+proxy from the environment. Where a machine runs several hosts, one of them shows its panes.
 
 **The composer** is the box under the focused pane, beside the terminal: typing into the terminal
 works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new

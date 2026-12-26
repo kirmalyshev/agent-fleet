@@ -2082,6 +2082,12 @@ impl Tokens {
         found
     }
 
+    /// Whether `table` holds a pane token for `host`.
+    fn names_pane_host(table: &Path, host: &str) -> bool {
+        let line = format!("panes:{host} ");
+        std::fs::read_to_string(table).is_ok_and(|t| t.lines().any(|l| l.trim().starts_with(&line)))
+    }
+
     /// The token a browser signs in with.
     fn shared(&self) -> &str {
         &self.shared

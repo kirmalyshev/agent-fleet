@@ -201,8 +201,10 @@ pub(super) async fn get_panes(
             v["reason"] = Value::Null;
             if !offers {
                 v["reason"] = json!(format!(
-                    "{}. To read it on this board instead, run the two commands after it",
-                    elsewhere(&s.host)
+                    "{}. To read it on this board instead: run the second command on the hub's \
+                     machine, carry the file panes.token it writes to {}, and run the third there",
+                    elsewhere(&s.host),
+                    s.host
                 ));
                 let mut commands = vec![json!({ "machine": s.host, "command": peek(&s.agent) })];
                 commands.extend(remote::commands(&s.host, fleet.as_deref()));
