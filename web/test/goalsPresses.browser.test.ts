@@ -499,6 +499,14 @@ test('while the hub reads its book, no number is drawn and the page says the hub
     await tab.getByText('The hub says: reading the log. Asking again.').first().waitFor();
   }, /503/));
 
+test('the leads’ answers the hub refuses are said in its words, not waited for without end', () =>
+  at('goals', COMPUTER, async tab => {
+    await tab.route('**/board/goals/decisions*', route => (route.request().url().includes('who=leads') ? route.fulfill({status: 503, json: {error: 'reading the log'}}) : route.fallback()));
+    await tab.getByRole('link', {name: 'Decisions: 2 open, 13 made'}).click();
+    await tab.getByRole('button', {name: 'Show them'}).last().click();
+    await tab.getByText('The hub says: reading the log. Asking again.').first().waitFor();
+  }, /503/));
+
 test('the Inbox’s lines of what was written down are struck out or cleared', () =>
   at('inbox', COMPUTER, async (tab, sent) => {
     board.goals!.noted = [{id: 'n1', words: 'Keep paying by invoice, but only for firms.', project: 'storefront', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead'), said: 'chat', at: new Date().toISOString()}];

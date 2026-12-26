@@ -154,6 +154,8 @@ export function DecisionsPage({project, board, token, skew, askedAt, paneOf}: {p
     if (isDrawn) top.current?.focus();
   }, [isDrawn]);
 
+  /** What is said where the hub did not give what was asked. */
+  const refused = (asked: string) => `The hub says: ${askError(asked, token) ?? 'no answer'}. Asking again.`;
   const has = (d: Decision) => matches(filter, d.question, d.words, d.was);
   const groupsOf = (from: Decisions | null) => (from?.groups ?? []).map(g => ({...g, decisions: g.decisions.filter(has)})).filter(g => g.decisions.length);
   const groups = groupsOf(page);
@@ -193,7 +195,7 @@ export function DecisionsPage({project, board, token, skew, askedAt, paneOf}: {p
       </VStack>
       {!page ? (
         isSettled(path, token)
-          ? <EmptyState headingLevel={2} title="No decisions to show yet" description={`The hub says: ${askError(path, token) ?? 'no answer'}. Asking again.`} />
+          ? <EmptyState headingLevel={2} title="No decisions to show yet" description={refused(path)} />
           : [0, 1, 2].map(i => <Skeleton key={i} height={20} width="100%" index={i} />)
       ) : (
         <>
@@ -235,7 +237,9 @@ export function DecisionsPage({project, board, token, skew, askedAt, paneOf}: {p
           {page.byLeads > 0 && (
             <VStack gap={4}>
               <More says={`${plural(page.byLeads, 'more question was', 'more questions were')} answered by leads, without you.`} isShown={hasLeads} onClick={() => setLeads(!hasLeads)} />
-              {hasLeads && (leads ? groupsOf(leads).map(g => group(g, true)) : <Skeleton height={20} width="100%" />)}
+              {hasLeads && (leads ? groupsOf(leads).map(g => group(g, true))
+                : isSettled(GOAL_PATHS.byLeads(project), token) ? <Dim>{refused(GOAL_PATHS.byLeads(project))}</Dim>
+                : <Skeleton height={20} width="100%" />)}
             </VStack>
           )}
         </>
