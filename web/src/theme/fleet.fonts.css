@@ -1,5 +1,6 @@
 /*
- * Every font the board uses, inlined into the page by the build: it loads nothing from elsewhere.
+ * Every font the board uses. The build takes each out as a file of its own, which the hub serves
+ * (#2293, `FONTS` in vite.config.ts): the board loads nothing from elsewhere.
  * Figtree for text, JetBrains Mono for headings, names and code; one variable file per script.
  * Figtree has no Cyrillic, so Russian text takes the system font.
  */
@@ -22,4 +23,94 @@
   font-display: swap;
   src: url('@fontsource-variable/jetbrains-mono/files/jetbrains-mono-cyrillic-wght-normal.woff2') format('woff2');
   unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+/* The Panes terminal's (#2311, `TERM_FONT` in fonts.ts): the two files above with a shorter line. */
+@font-face {
+  font-family: 'JetBrains Mono Terminal';
+  font-weight: 100 800;
+  font-display: swap;
+  src: url('@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2') format('woff2');
+  ascent-override: 93%;
+  descent-override: 24%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'JetBrains Mono Terminal';
+  font-weight: 100 800;
+  font-display: swap;
+  src: url('@fontsource-variable/jetbrains-mono/files/jetbrains-mono-cyrillic-wght-normal.woff2') format('woff2');
+  ascent-override: 93%;
+  descent-override: 24%;
+  line-gap-override: 0%;
+  unicode-range: U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+
+/*
+ * What stands in while a font comes, or for good when none does: a font of the system, stretched to
+ * the same measures, so that the text does not move. Figtree's are 95% above the line and 25% below,
+ * and Arial is as wide at its normal weights, 4% wider at its bold; JetBrains Mono's are 102% and 30%,
+ * 0.6 em a letter, as most monospaced fonts have but Consolas. Figtree's stand-in takes its letters
+ * only, so that Russian text stays in the system's font.
+ */
+@font-face {
+  font-family: 'Figtree fallback';
+  font-weight: 300 500;
+  src: local('Arial'), local('Liberation Sans'), local('Arimo'), local('Roboto');
+  size-adjust: 100.5%;
+  ascent-override: 94.5%;
+  descent-override: 24.9%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'Figtree fallback';
+  font-weight: 501 900;
+  src: local('Arial Bold'), local('Liberation Sans Bold'), local('Arimo Bold'), local('Roboto Bold');
+  size-adjust: 96%;
+  ascent-override: 99%;
+  descent-override: 26%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: 'JetBrains Mono fallback';
+  font-weight: 100 500;
+  src: local('Menlo'), local('Liberation Mono'), local('DejaVu Sans Mono'), local('Droid Sans Mono');
+  size-adjust: 100%;
+  ascent-override: 102%;
+  descent-override: 30%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD, U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: 'JetBrains Mono fallback';
+  font-weight: 501 800;
+  src: local('Menlo Bold'), local('Liberation Mono Bold'), local('DejaVu Sans Mono Bold'), local('Droid Sans Mono');
+  size-adjust: 100%;
+  ascent-override: 102%;
+  descent-override: 30%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD, U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: 'Consolas fallback';
+  font-weight: 100 500;
+  src: local('Consolas');
+  size-adjust: 109.1%;
+  ascent-override: 93.5%;
+  descent-override: 27.5%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD, U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
+}
+@font-face {
+  font-family: 'Consolas fallback';
+  font-weight: 501 800;
+  src: local('Consolas Bold');
+  size-adjust: 109.1%;
+  ascent-override: 93.5%;
+  descent-override: 27.5%;
+  line-gap-override: 0%;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD, U+0301, U+0400-045F, U+0490-0491, U+04B0-04B1, U+2116;
 }

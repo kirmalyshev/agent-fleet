@@ -26,6 +26,7 @@ pub use gates::GateRun;
 #[cfg(test)]
 pub use given::MAX_ANSWER;
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
+pub use given::{chat_task_head, chat_task_text};
 pub use giveups::Giveup;
 pub(crate) use goals::*;
 pub use jobs::Job;
@@ -86,6 +87,10 @@ pub struct State {
     /// Id of the last event folded in.
     pub last: Option<String>,
     pub hosts: BTreeMap<String, Host>,
+    /// The repositories, in lower case, whose issues and pull requests are numbered apart
+    /// ([`State::numbers_apart`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub numbers_apart: BTreeSet<String>,
     #[serde(flatten)]
     #[schemars(with = "crate::presence::Wire")]
     pub agents: Agents,
@@ -2400,6 +2405,17 @@ impl State {
                 {
                     new.breakdown = old.breakdown.clone();
                 }
+                // Only a host that says anything of it changes what is known of its repositories.
+                if let Some(apart) = &d.numbers_apart {
+                    for repo in &d.repos {
+                        let key = repo.to_ascii_lowercase();
+                        if apart.iter().any(|a| a.eq_ignore_ascii_case(repo)) {
+                            self.numbers_apart.insert(key);
+                        } else {
+                            self.numbers_apart.remove(&key);
+                        }
+                    }
+                }
                 self.hosts.insert(
                     d.host.clone(),
                     Host {
@@ -3200,11 +3216,7 @@ impl State {
                 self.ci_observed(d, ts);
                 let key = Self::verdict_key(&d.repo, d.pr);
                 // A late older observation, or a move GitHub never makes, is refused.
-                if self
-                    .pr_states
-                    .get(&key)
-                    .is_none_or(|o| o.at <= ts && o.state.state.may_become(d.state))
-                {
+                if self.takes_pr_state(d, ts) {
                     self.pr_states.insert(
                         key,
                         PrObserved {
@@ -6857,6 +6869,7 @@ mod tests {
                 ActorKind::Host,
                 Known::HostHealth(Box::new(HostHealth {
                     host: "h".into(),
+                    numbers_apart: None,
                     disk_free: 1,
                     disk_total: 2,
                     agents: 0,
@@ -7076,6 +7089,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    numbers_apart: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7381,6 +7395,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    numbers_apart: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7436,6 +7451,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    numbers_apart: None,
                     claude_untrusted: None,
                     commit: Some("aaa".into()),
                     behind_since: None,
@@ -7496,6 +7512,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                numbers_apart: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -7601,6 +7618,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                numbers_apart: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -7656,6 +7674,7 @@ mod tests {
     fn host_health_carries_the_commit() {
         let health = Known::HostHealth(Box::new(HostHealth {
             host: "h1".into(),
+            numbers_apart: None,
             disk_free: 1,
             disk_total: 2,
             agents: 0,

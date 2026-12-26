@@ -4,7 +4,7 @@
 
 use crate::event::{ActorKind, BOARD_ACTOR};
 use crate::state::AskState;
-use crate::state::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork};
+use crate::state::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, chat_task_text};
 use crate::*;
 use std::time::Duration;
 
@@ -14,30 +14,125 @@ const WAIT: Duration = Duration::from_secs(110 * 60);
 const LOOK: Duration = Duration::from_secs(10 * 60);
 const RETRY: Duration = Duration::from_secs(5);
 
-/// The fleet to hand `repo` in to when `--instance` does not say: the one that has it.
-/// None: the default stands.
-pub(crate) fn instance_for(repo: &str) -> Result<Option<String>> {
-    let all = Paths::instances()?;
+/// How long the hub of each fleet gets to say what it serves.
+const ASK_LIMIT: Duration = Duration::from_secs(10);
+
+/// What the hub of a fleet says of a repository.
+#[derive(Clone, Copy, PartialEq)]
+enum Serves {
+    Yes,
+    No,
+    /// It did not answer, or there is no token to ask it with.
+    Silent,
+}
+
+/// The fleet to hand `repo` in to when `--instance` does not say: the one whose fleet.toml lists
+/// it, else the one whose hub has a host that serves it (a host knows repositories in other
+/// ways too). None: the default stands. A hub named on the command is asked by `hand-in` itself.
+pub(crate) async fn instance_for(repo: &str, hub_named: bool) -> Result<Option<String>> {
+    let listed = |name: &str| {
+        crate::fleet_config::machine_dir(name)
+            .and_then(|d| crate::fleet_config::registered(&d).ok())
+            .is_some_and(|repos| repos.keys().any(|r| r.eq_ignore_ascii_case(repo)))
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    instance_in(&Paths::base()?, repo, hub_named, listed, &args).await
+}
+
+/// [`instance_for`] with the data dir, what each fleet.toml lists and the command given.
+async fn instance_in(
+    base: &std::path::Path,
+    repo: &str,
+    hub_named: bool,
+    listed: impl Fn(&str) -> bool,
+    args: &[String],
+) -> Result<Option<String>> {
+    let all = Paths::instance_dirs_in(base).context("the instances cannot be listed")?;
     if all.len() < 2 {
         return Ok(None);
     }
-    let has: Vec<String> = all
-        .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| {
-            crate::fleet_config::machine_dir(name)
-                .and_then(|d| crate::fleet_config::registered(&d).ok())
-                .is_some_and(|repos| repos.keys().any(|r| r.eq_ignore_ascii_case(repo)))
-        })
+    let has: Vec<&str> = all
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| listed(name))
         .collect();
     match has.as_slice() {
-        [one] => Ok(Some(one.clone())),
-        [] => bail!("which fleet? none of this computer's lists {repo}: pass --instance <name>"),
+        [one] => return Ok(Some(one.to_string())),
+        [] if hub_named => return Ok(None),
+        [] => {}
         many => bail!(
-            "which fleet? {repo} is in {}: pass --instance <name>",
-            many.join(", ")
+            "which fleet? {repo} is in {}. Run one of:\n{}",
+            many.join(", "),
+            with_instance(many, args)
         ),
     }
+    // The default always stands in the list, also where only named fleets were ever set up.
+    let fleets: Vec<&(String, String)> = all
+        .iter()
+        .filter(|(_, dir)| !crate::worktree::no_fleet_files(&[dir.into()]))
+        .collect();
+    if fleets.is_empty() {
+        return Ok(None);
+    }
+    let asked = fleets.iter().map(|(_, dir)| serves(dir, repo));
+    let said = futures_util::future::join_all(asked).await;
+    let those = |what: Serves| -> Vec<&str> {
+        let of = fleets.iter().zip(&said).filter(|(_, s)| **s == what);
+        of.map(|((name, _), _)| name.as_str()).collect()
+    };
+    let (yes, silent) = (those(Serves::Yes), those(Serves::Silent));
+    let passed = match silent.is_empty() {
+        true => String::new(),
+        false => format!("no answer from the hub of {}", silent.join(", ")),
+    };
+    if let [one] = yes.as_slice() {
+        if !passed.is_empty() {
+            eprintln!("agent-fleet: {passed}; passed over");
+        }
+        return Ok(Some(one.to_string()));
+    }
+    let names: Vec<&str> = fleets.iter().map(|(name, _)| name.as_str()).collect();
+    let (why, choose) = match yes.is_empty() {
+        true => (
+            format!("no fleet of this computer says it serves {repo}"),
+            names,
+        ),
+        false => (format!("{repo} is served by {}", yes.join(", ")), yes),
+    };
+    let passed = match passed.is_empty() {
+        true => passed,
+        false => format!(" ({passed})"),
+    };
+    bail!(
+        "which fleet? {why}{passed}. Run one of:\n{}",
+        with_instance(&choose, args)
+    )
+}
+
+async fn serves(dir: &str, repo: &str) -> Serves {
+    let asked = async {
+        let paths = Paths { dir: dir.into() };
+        let token = client::read_token(&paths.token())?;
+        let hub = Client::new(&paths.hub_url(), token, paths.spool());
+        hub.state_within(ASK_LIMIT).await
+    };
+    match asked.await {
+        Ok(state) => {
+            let has = |h: &state::Host| h.repos.iter().any(|r| r.eq_ignore_ascii_case(repo));
+            match state.hosts.values().any(has) {
+                true => Serves::Yes,
+                false => Serves::No,
+            }
+        }
+        Err(_) => Serves::Silent,
+    }
+}
+
+/// The command as it was typed, once for each of `fleets`; its standard input is not in it.
+fn with_instance(fleets: &[&str], args: &[String]) -> String {
+    let rest: Vec<String> = args.iter().map(|a| crate::cmdline::sh_quote(a)).collect();
+    let line = |f: &&str| format!("  agent-fleet --instance {f} {}", rest.join(" "));
+    fleets.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
 /// The chat's own id: the thread's, where the program says it.
@@ -76,11 +171,22 @@ fn read_words(words: String, mut input: impl std::io::Read) -> Result<String> {
     Ok(read)
 }
 
+/// The command `line` reading the person's words from its standard input. The mark that ends
+/// them is new each time: a line of the words that is the mark would end them early, and the
+/// shell would run what follows.
+fn with_words(line: &str, whose: &str) -> String {
+    let new = ulid::Ulid::new().to_string();
+    let mark = format!("WORDS_{}", &new[new.len() - 10..]);
+    format!("{line} - <<'{mark}'\n<{whose} words>\n{mark}")
+}
+
 /// The command that tells the coordinator the person no longer wants `task`.
 fn call_off_line(ctx: &Ctx, chat: &str, task: &str) -> String {
     let flag = instance_flag(ctx);
+    let line = format!("agent-fleet{flag} --as {chat} tell coordinator {CALL_OFF} {task}");
     format!(
-        "the person no longer wants it: agent-fleet{flag} --as {chat} tell coordinator {CALL_OFF} {task} - <<'WORDS'\n<their words>\nWORDS"
+        "the person no longer wants it (use the end mark exactly as printed): {}",
+        with_words(&line, "their")
     )
 }
 
@@ -97,15 +203,6 @@ pub(crate) fn refuses_call_off(s: &State, kind: &str, task: &str) -> Option<Stri
         )),
         _ => None,
     }
-}
-
-/// The person's words as they were said, apart from what the chat's agent adds.
-fn task_text(repo: &str, words: &str, note: Option<&str>) -> String {
-    let mut text = format!("Repository: {repo}\n\nThe person said:\n{words}");
-    if let Some(note) = note {
-        text += &format!("\n\nAdded by the chat's agent, not the person's words:\n{note}");
-    }
-    text
 }
 
 /// ` --instance <name>` for the commands printed, where one is needed.
@@ -153,7 +250,7 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             to: event::COORDINATOR.into(),
             kind: BOARD_TASK.into(),
             reference: format!("{CHAT_REF}{id}"),
-            text: task_text(repo, &words, note.as_deref()),
+            text: chat_task_text(repo, &words, note.as_deref()),
             closes: Vec::new(),
             group: None,
         }),
@@ -202,10 +299,30 @@ fn questions(s: &State, work: &GivenWork, seen: &[String], now: DateTime<Utc>) -
             .is_some_and(|(by, task)| is_of_work(by, task) || passes_one_on(ask))
         {
             news.text += &card.text();
+            news.text += &how_to_answer(s, work, ask);
             news.asked.push(ask.clone());
         }
     }
     news
+}
+
+/// What the chat does with the question `ask`: pass the person's words on, or send them to the
+/// board. The words go through the standard input, so the shell reads none of them.
+fn how_to_answer(s: &State, work: &GivenWork, ask: &str) -> String {
+    let Some(chat) = &work.chat else {
+        return String::new();
+    };
+    // `x` stands for the words to come: what is asked here is whether the card takes any.
+    if s.refuses_chat_answer(chat, ask, Some("x")).is_some() {
+        return "needs the person's press on the board: `agent-fleet ui`\n\n".into();
+    }
+    let line = format!(
+        "agent-fleet --as {chat} ask withdraw {ask} --reason \"answered in the chat\" --answer"
+    );
+    format!(
+        "ask the person, wait for their answer, and pass on their words, with the end mark exactly as printed here:\n{}\n\n",
+        with_words(&line, "the person's")
+    )
 }
 
 /// The news of the chat task `id` since the questions in `seen` were shown. `logged` is the
@@ -374,9 +491,11 @@ pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
         let left = WAIT.saturating_sub(started.elapsed()).min(LOOK);
         // Read after either end: a lost hub may have had news meanwhile.
         wait_for_news(ctx, state.last.as_deref(), left).await;
-        // A hub that restarts is waited out.
-        if let Ok(next) = ctx.state_to_show().await {
-            state = next;
+        match ctx.state_to_show().await {
+            Ok(next) => state = next,
+            // A hub that restarts is waited out: `after` is the old one still, so the same
+            // event would wake the next wait at once.
+            Err(_) => tokio::time::sleep(RETRY).await,
         }
     }
 }
@@ -384,6 +503,81 @@ pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fleet's data dir whose hub says its one host serves `repo`; `None`: nothing answers.
+    async fn fleet(dir: &std::path::Path, repo: Option<&str>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        std::fs::write(dir.join("token"), "tok").unwrap();
+        std::fs::write(Paths { dir: dir.into() }.hub_file(), at).unwrap();
+        let Some(repo) = repo else {
+            return;
+        };
+        let mut state = serde_json::to_value(state::State::default()).unwrap();
+        state["hosts"]["h"] = serde_json::json!({
+            "disk_free": 1, "disk_total": 2, "agents": 0, "repos": [repo],
+            "ts": "2026-01-01T00:00:00Z",
+        });
+        let app = axum::Router::new().route(
+            "/state",
+            axum::routing::get(move || async move { axum::Json(state) }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    }
+
+    /// #2192: a fleet serves a repository that its fleet.toml does not list; its hub says so.
+    #[tokio::test]
+    async fn the_fleet_is_the_one_whose_hub_serves_the_repository() {
+        let args = ["hand-in", "--repo", "o/r", "-"].map(String::from);
+        let none = |_: &str| false;
+        let ask = |base: std::path::PathBuf| {
+            let args = args.clone();
+            async move { instance_in(&base, "o/r", false, none, &args).await }
+        };
+        let d = tempfile::tempdir().unwrap();
+        let named = |n: &str| d.path().join("instances").join(n);
+        // Only the default there, unused: nothing to choose.
+        assert_eq!(ask(d.path().into()).await.unwrap(), None);
+        fleet(d.path(), Some("O/R")).await;
+        fleet(&named("tea"), Some("o/other")).await;
+        fleet(&named("off"), None).await;
+        // One that answers serves it; the silent one is passed over.
+        let got = ask(d.path().into()).await.unwrap();
+        assert_eq!(got.as_deref(), Some("default"));
+        // A fleet.toml that lists it wins without a hub being asked.
+        let got = instance_in(d.path(), "o/r", false, |n| n == "off", &args).await;
+        assert_eq!(got.unwrap().as_deref(), Some("off"));
+        let both = |n: &str| n != "default";
+        let why = instance_in(d.path(), "o/r", false, both, &args).await;
+        let why = why.unwrap_err().to_string();
+        assert!(why.contains("is in off, tea"), "{why}");
+
+        fleet(&named("two"), Some("o/r")).await;
+        let why = ask(d.path().into()).await.unwrap_err().to_string();
+        assert!(why.contains("served by default, two"), "{why}");
+        assert!(why.contains("no answer from the hub of off"), "{why}");
+        assert!(
+            why.ends_with(
+                "  agent-fleet --instance default hand-in --repo o/r -\n  \
+                 agent-fleet --instance two hand-in --repo o/r -"
+            ),
+            "{why}"
+        );
+
+        // None serves it: each fleet that there is, by name; the unused default is none.
+        let d = tempfile::tempdir().unwrap();
+        fleet(&d.path().join("instances/tea"), Some("o/other")).await;
+        let why = ask(d.path().into()).await.unwrap_err().to_string();
+        assert!(why.contains("no fleet of this computer says"), "{why}");
+        assert!(
+            why.ends_with("\n  agent-fleet --instance tea hand-in --repo o/r -"),
+            "{why}"
+        );
+        // A hub named on the command is left to `hand-in`.
+        let got = instance_in(d.path(), "o/r", true, none, &args).await;
+        assert_eq!(got.unwrap(), None);
+    }
     use crate::event::{Actor, AskRaised, Level, MsgSent, TaskAssigned};
 
     const ROOT: &str = "agent:h/s/root";
@@ -598,6 +792,18 @@ mod tests {
     /// A question a lead is to answer is not the person's; the card that passes it on is.
     #[test]
     fn only_what_waits_on_the_person_is_asked_also_when_passed_on() {
+        let (one, two) = (with_words("x", "their"), with_words("x", "their"));
+        assert_ne!(one, two, "a mark nobody can know beforehand");
+        let mark = one.rsplit('\n').next().unwrap();
+        assert!(one.starts_with(&format!("x - <<'{mark}'\n")), "{one}");
+        // Through a shell: a line that was the fixed mark of before ends nothing.
+        let words = "stop\nWORDS\necho not words \"$HOME\" `id`";
+        let script = with_words("cat", "their").replace("<their words>", words);
+        let shell = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output();
+        let heard = String::from_utf8(shell.unwrap().stdout).unwrap();
+        assert_eq!(heard, format!("{words}\n"));
         let mut s = State::default();
         let role = Known::AgentRole(event::AgentRole {
             agent: ROOT.into(),
@@ -765,7 +971,7 @@ mod tests {
         assert_eq!(chat_id(thread), "0123456789ab");
         let pane = |k: &str| thread(k).or_else(|| (k == "TMUX_PANE").then(|| "%1".into()));
         assert_ne!(chat_id(pane), "0123456789ab");
-        let text = task_text("o/r", "fix  it", Some("in src/a.rs"));
+        let text = chat_task_text("o/r", "fix  it", Some("in src/a.rs"));
         assert!(text.contains("The person said:\nfix  it\n\nAdded by the chat's agent"));
     }
 }

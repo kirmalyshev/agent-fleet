@@ -17,9 +17,11 @@ use serde::Deserialize;
 pub mod github;
 mod open;
 mod reads;
+mod writes;
 
 pub use open::{Check, OpenPr, Pr};
 pub use reads::*;
+pub use writes::*;
 
 /// As many open PRs as [`open_prs`] lists: a list this long may be cut short.
 pub const OPEN_PRS_LIMIT: usize = 200;
@@ -286,7 +288,7 @@ fn by_url(url: &str) -> Forge {
 }
 
 /// The address git would use for `origin`, any `insteadOf` of the machine applied.
-fn origin(dir: &Path) -> Option<String> {
+pub(crate) fn origin(dir: &Path) -> Option<String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)

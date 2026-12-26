@@ -1,3 +1,7 @@
+// First: its macro is for every module after it.
+#[macro_use]
+mod said;
+
 mod adopt;
 mod agent_id;
 mod asklog;
@@ -18,6 +22,7 @@ mod cleared;
 mod cli;
 mod client;
 mod cmdline;
+mod comeback;
 mod context_snapshot;
 mod dev;
 mod devin;
@@ -83,6 +88,7 @@ mod scan;
 mod scorecard;
 mod scratch_host;
 mod seat;
+mod service_unit;
 mod setup;
 mod shipped;
 mod shown;
@@ -243,9 +249,14 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     }
     if let Cmd::HandIn { repo, .. } = &cli.cmd
         && matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
-        && let Some(name) = cli::chat::instance_for(repo)?
+        && let Some(name) = cli::chat::instance_for(repo, cli.hub.is_some()).await?
     {
         cli.instance = name;
+    }
+    // Every command reads `[forge]` (#2141): nothing is dispatched before this line, and
+    // tests/forge_gate.rs holds it so.
+    if let Ok(paths) = Paths::resolve(&cli.instance) {
+        forge::read_from(fleet_config::machine_dir(&cli.instance), paths.dir);
     }
     if let Cmd::Api { cmd } = &cli.cmd {
         match cmd {
@@ -501,19 +512,23 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         remove,
         repo,
         checkout,
+        no_forge,
         program,
         session,
         port,
         agreed,
+        service,
     } = &cli.cmd
     {
         let answers = cli::onboard::Answers {
             repo: repo.clone(),
             checkout: checkout.clone(),
+            no_forge: *no_forge,
             program: program.clone(),
             session: session.clone(),
             port: *port,
             agreed: agreed.clone(),
+            service: *service,
         };
         let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;
@@ -527,10 +542,6 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         paths: Paths::from_env(&cli.instance)?,
         cli,
     };
-    forge::read_from(
-        fleet_config::machine_dir(&ctx.cli.instance),
-        ctx.paths.dir.clone(),
-    );
     // `repo sample` with nothing to print or write is a spawn with the brief in the binary.
     if let Cmd::Repo {
         cmd: RepoCmd::Sample {
@@ -584,6 +595,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 );
             }
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
+            // Started by a limited agent's command, the hub would end with it (#2216).
+            limits::leave("hub", &ctx.paths.dir);
             // A broken fleet.toml never keeps the hub down: the switch is off then.
             let switches = match crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| crate::fleet_config::hub_config(&d))
@@ -654,6 +667,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             waiting_min,
             stuck_act,
         } => {
+            // Before the host hides itself: after that it cannot set its own score (#2216).
+            limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
             let config_dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {

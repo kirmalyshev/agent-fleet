@@ -186,6 +186,21 @@ pub(crate) use os::services;
 /// has them, and the command that starts the one of each. `config` is `$XDG_CONFIG_HOME`.
 pub(crate) use os::service_files;
 
+/// Whether `setup` makes services of the user on this platform, and can here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum UserServices {
+    Here,
+    /// This platform has them, and `setup` does not make them yet.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    NotYet,
+    /// The system runs no service manager, as in a container.
+    Absent,
+    /// It runs one, and this user's does not answer.
+    NoManager,
+}
+pub(crate) use os::user_services;
+
 pub(crate) use os::memory;
 
 /// Gives `owner`'s rights on the folder `name` in the open folder `parent` back to it, also when
