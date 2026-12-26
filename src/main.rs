@@ -9,6 +9,7 @@ mod born;
 mod brief;
 mod broadcast;
 mod cache;
+mod chat_folder;
 mod checkpoint;
 mod chores;
 mod ci_time;
@@ -46,6 +47,7 @@ mod lead_advice;
 mod lead_watch;
 mod lean;
 mod leftovers;
+mod limits;
 mod lock;
 mod merge;
 mod mux;
@@ -131,8 +133,8 @@ use cli::coordinator::machine_config;
 use cli::ctx::{Ctx, host_name, short};
 use cli::tells::{read_ack, read_acks};
 use cli::{
-    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, HookCmd, RepoCmd, ResourceCmd, TaskCmd,
-    WorktreeCmd,
+    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, GoalCmd, HookCmd, RepoCmd, ResourceCmd,
+    TaskCmd, WorktreeCmd,
 };
 use client::{Client, Paths, Sent};
 use event::*;
@@ -202,10 +204,11 @@ fn main() -> Result<()> {
     // The coordinator in its chat has no pane to name its session: the seat does, for every
     // command that asks the environment.
     if let Ok(paths) = Paths::resolve(&cli.instance)
-        && let Some(session) = seat::coordinator_chat(&paths.dir, seat::var)
+        && let Some(place) = seat::coordinator_chat(&paths.dir, seat::var)
     {
         // SAFETY: as above.
-        unsafe { std::env::set_var("HERDR_SESSION", session) };
+        unsafe { std::env::set_var("HERDR_SESSION", &place.session) };
+        seat::note_chat(place);
     }
     run(matches, cli)
 }
@@ -368,6 +371,17 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     )
                     .await
                 {
+                    let _ = std::io::Write::write_all(
+                        &mut std::io::stdout().lock(),
+                        format!("{out}\n").as_bytes(),
+                    );
+                }
+                std::process::exit(0);
+            }
+            HookCmd::Answered { .. } => {
+                let mut input = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+                if let Some(out) = chat_folder::answered(&input) {
                     let _ = std::io::Write::write_all(
                         &mut std::io::stdout().lock(),
                         format!("{out}\n").as_bytes(),
@@ -720,6 +734,19 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
                     )
                 });
+            // The chat's folder, for a seated coordinator (#2227). Written again at each
+            // start when the program's path or the hooks changed.
+            if let Err(e) = cmdline::this_exe().and_then(|exe| {
+                let fleet = chat_folder::Fleet {
+                    instance: &ctx.cli.instance,
+                    host: &cfg.host,
+                    hub: ctx.cli.hub.as_deref(),
+                    token_file: ctx.cli.token_file.as_deref(),
+                };
+                chat_folder::write_if_seated(&cfg.data_dir, &exe, &fleet)
+            }) {
+                eprintln!("agent-fleet host: the coordinator's chat folder: {e:#}");
+            }
             // Without `--as`: the tick writes as the host.
             let mut tick = ctx.cli.passed_on();
             tick.extend(["coordinator".into(), "tick".into()]);
@@ -1163,6 +1190,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 missing.retain(|(program, _)| *program != "gh");
             }
             let missing = doctor::missing_findings(missing);
+            let config = fleet_config::machine_dir(&ctx.cli.instance);
+            if !*json && let Some(line) = limits::off_line(config.as_deref()) {
+                println!("{line}");
+            }
             let state = match ctx.state().await {
                 Ok(s) => s,
                 Err(e) => {
@@ -1488,6 +1519,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             }
         }
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
+        Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
+        Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
         Cmd::Hook { .. } | Cmd::Worktree { .. } => unreachable!("handled before the context"),

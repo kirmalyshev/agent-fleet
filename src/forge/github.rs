@@ -6,6 +6,10 @@ use serde_json::Value;
 use std::process::Output;
 use std::time::Duration;
 
+mod answer;
+pub(super) mod reads;
+pub use answer::answer;
+
 /// The `gh` to run: what `AGENT_FLEET_GH` names, else `gh` from the PATH.
 pub fn bin() -> String {
     std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into())
@@ -246,6 +250,66 @@ pub(super) async fn open_heads(bin: &str, repo: &str, limit: usize) -> Result<Ve
         "list", "-R", repo, "--state", "open", "--limit", &limit, "--json", fields,
     ];
     pr_json(bin, &args).await
+}
+
+/// The stdout of `gh pr list` run to its end within `limit`.
+fn listed(c: std::process::Command, limit: Duration) -> Result<Vec<u8>> {
+    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
+}
+
+/// As [`crate::forge::own_prs`] answers it.
+pub(super) fn own_prs(bin: &str, repo: &str, limit: Duration) -> Result<Vec<super::Pr>> {
+    let args = [
+        "pr", "list", "-R", repo, "--state", "all", "--author", "@me",
+    ];
+    let mut c = command(bin, &args)?;
+    c.args([
+        "--limit",
+        "1000",
+        "--json",
+        "headRefName,state,headRefOid,number",
+    ]);
+    Ok(serde_json::from_slice(&listed(c, limit)?)?)
+}
+
+/// As [`crate::forge::merged_prs_of`] answers it.
+pub(super) fn merged_prs_of(
+    bin: &str,
+    repo: &str,
+    branch: &str,
+    limit: Duration,
+) -> Result<Vec<super::Pr>> {
+    let args = [
+        "pr", "list", "-R", repo, "--head", branch, "--state", "merged",
+    ];
+    let mut c = command(bin, &args)?;
+    c.args(["--json", "headRefName,state,headRefOid,number"]);
+    serde_json::from_slice(&listed(c, limit)?).context("gh pr list: bad JSON")
+}
+
+/// As [`crate::forge::open_heads_now`] answers it.
+pub(super) fn open_heads_now(
+    bin: &str,
+    repo: &str,
+    max: usize,
+    limit: Duration,
+) -> Result<Vec<super::Head>> {
+    let max = max.to_string();
+    let args = ["pr", "list", "-R", repo, "--state", "open", "--limit", &max];
+    let mut c = command(bin, &args)?;
+    c.args(["--json", "number,headRefName,isCrossRepository"]);
+    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
+    if !out.status.success() {
+        bail!(
+            "gh pr list: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    serde_json::from_slice(&out.stdout).context("gh pr list: bad JSON")
 }
 
 /// As [`crate::forge::ended_pr`] answers it.

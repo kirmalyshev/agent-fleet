@@ -9,25 +9,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use anyhow::{Result, bail};
 
 use crate::scan::Procs;
 use crate::state::{State, worktree_key};
 use crate::sweep::Keep;
 use crate::tui::Fleet;
 
-/// One of your PRs, as `gh pr list --json headRefName,state,headRefOid,number` gives it.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Pr {
-    #[serde(rename = "headRefName")]
-    pub branch: String,
-    /// `OPEN`, `MERGED` or `CLOSED`.
-    pub state: String,
-    #[serde(rename = "headRefOid")]
-    pub tip: String,
-    pub number: u64,
-}
+pub(crate) use crate::forge::merged_prs_of;
+pub use crate::forge::{Head as OpenHead, Pr};
 
 /// Why `branch` at `tip` may be deleted, or `None` to keep it. `in_main`: the tip is an ancestor
 /// of the default branch; `pushed`: `origin/<branch>` contains it; `behind`: its commits are on
@@ -195,25 +185,6 @@ fn fetch_pr_head(tree: &Path, number: u64) {
     );
     c.env("GIT_TERMINAL_PROMPT", "0");
     let _ = crate::kill::limited_sync(c, GIT_LIMIT);
-}
-
-/// The merged PRs of `slug` whose head branch is `branch`, anyone's.
-pub(crate) fn merged_prs_of(
-    gh: &str,
-    slug: &str,
-    branch: &str,
-    limit: std::time::Duration,
-) -> Result<Vec<Pr>> {
-    let args = [
-        "pr", "list", "-R", slug, "--head", branch, "--state", "merged",
-    ];
-    let mut c = crate::forge::github::command(gh, &args)?;
-    c.args(["--json", "headRefName,state,headRefOid,number"]);
-    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    serde_json::from_slice(&out.stdout).context("gh pr list: bad JSON")
 }
 
 /// What a removal is judged on: this fleet's state, and the other instances' on this machine.
@@ -539,36 +510,12 @@ const GH_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Your PRs in `slug`: one `gh pr list`, killed (with its process group) past `GH_LIST_LIMIT`.
 /// `AGENT_FLEET_GH` names the binary.
 pub fn prs(slug: &str) -> Result<Vec<Pr>> {
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     prs_with(&gh, slug, GH_LIST_LIMIT)
 }
 
 pub(crate) fn prs_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<Pr>> {
-    let args = [
-        "pr", "list", "-R", slug, "--state", "all", "--author", "@me",
-    ];
-    let mut c = crate::forge::github::command(gh, &args)?;
-    c.args([
-        "--limit",
-        "1000",
-        "--json",
-        "headRefName,state,headRefOid,number",
-    ]);
-    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
-
-/// An open or draft PR of a repository, by its head branch.
-#[derive(Debug, Clone, Deserialize)]
-pub struct OpenHead {
-    pub number: u64,
-    #[serde(rename = "headRefName")]
-    pub branch: String,
-    #[serde(rename = "isCrossRepository")]
-    pub fork: bool,
+    crate::forge::own_prs(gh, slug, limit)
 }
 
 /// More open PRs than this and the list may be cut short, which proves no branch has none.
@@ -580,28 +527,16 @@ const OPEN_HEADS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Every open PR of `slug`, anyone's, drafts included: one `gh pr list`. An Err is no answer.
 pub fn open_heads(slug: &str) -> Result<Vec<OpenHead>> {
     // It has no pull request to keep an agent for. One that is only not known to be on GitHub
-    // is refused by `github::command`, which keeps.
+    // is refused by the forge, which keeps.
     if crate::forge::to_ask(slug) == crate::forge::Forge::None {
         return Ok(Vec::new());
     }
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     open_heads_with(&gh, slug, OPEN_HEADS_WAIT)
 }
 
 fn open_heads_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<OpenHead>> {
-    let max = OPEN_HEADS_LIMIT.to_string();
-    let args = ["pr", "list", "-R", slug, "--state", "open", "--limit", &max];
-    let mut c = crate::forge::github::command(gh, &args)?;
-    c.args(["--json", "number,headRefName,isCrossRepository"]);
-    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
-    if !out.status.success() {
-        bail!(
-            "gh pr list: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let heads: Vec<OpenHead> =
-        serde_json::from_slice(&out.stdout).context("gh pr list: bad JSON")?;
+    let heads = crate::forge::open_heads_now(gh, slug, OPEN_HEADS_LIMIT, limit)?;
     if heads.len() >= OPEN_HEADS_LIMIT {
         bail!("{slug} has {OPEN_HEADS_LIMIT} or more open PRs: the list may be cut short");
     }
@@ -1267,7 +1202,7 @@ pub async fn run(
 ) -> String {
     let here = std::env::current_dir().unwrap_or_default();
     let host = fleet.host();
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     let procs = crate::scan::table();
     // Process groups and start times, which every platform reports: what `dev` records.
     let groups = Procs::read();
@@ -1457,6 +1392,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
 
     use crate::event::{AgentState, Known, WorktreeState};
     use crate::state::{Agent, Usage, Worktree};

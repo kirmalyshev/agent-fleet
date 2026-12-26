@@ -6,8 +6,8 @@
 //! the list of what the fleet started, and a program from before this file would archive on
 //! close whatever it found there. It does not know this file, so to it the chat is a stranger's.
 //!
-//! This build only reads the file; `found --take` and `--release` (#2193) write it. A host
-//! builds the port with these chats only when the file is there **at its start**.
+//! This build only reads the file, at each listing; `found --take` and `--release` (#2193)
+//! write it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -320,17 +320,5 @@ mod tests {
             .filter(|t| !matches!(*t, "t3_thread_list" | "t3_thread_read"))
             .collect();
         assert!(changed.is_empty(), "{changed:?}");
-    }
-
-    #[test]
-    fn a_host_without_the_file_has_the_port_it_always_had() {
-        let dir = tempfile::tempdir().unwrap();
-        let herdr = Mux::herdr("/s");
-        assert_eq!(herdr.clone().with_seat(dir.path(), "s", "i"), herdr);
-        std::fs::write(path(dir.path()), "{").unwrap();
-        assert!(matches!(
-            herdr.with_seat(dir.path(), "s", "i"),
-            Mux::Joined(_)
-        ));
     }
 }

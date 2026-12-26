@@ -59,6 +59,19 @@ pub(crate) struct Program {
     pub commands: Commands,
     /// How `setup --check` asks it whether it is signed in; `None`: the fleet cannot tell.
     pub sign_in: Option<SignIn>,
+    /// Where a host counts the tokens it spent (#1721).
+    pub token_log: TokenLog,
+}
+
+/// Where a program writes down what its answers cost.
+#[derive(Clone, Copy)]
+pub(crate) enum TokenLog {
+    /// Nowhere the fleet reads: the totals its work is in say they are partial.
+    No,
+    /// Claude Code's transcripts, under each config dir's `projects`.
+    Transcripts,
+    /// Codex's rollout files, under the folder this gives for the user's home.
+    Rollouts(fn(&std::path::Path) -> std::path::PathBuf),
 }
 
 /// A run of the program that only says whether it is signed in.
