@@ -1833,8 +1833,6 @@ mod tests {
 
 #[cfg(test)]
 mod run_flags {
-    use clap::Parser;
-
     #[test]
     fn an_unknown_flag_of_run_is_refused_and_the_commands_own_pass() {
         let parse = |line: &str| super::Cli::try_parse_from(line.split(' '));
