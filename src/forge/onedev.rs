@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use reqwest::{StatusCode, Url};
 use serde_json::Value;
 
-/// How long one call may take.
-const LIMIT: Duration = Duration::from_secs(10);
+/// How long one call may take, and all of a repository's look together.
+pub const LIMIT: Duration = Duration::from_secs(10);
 
 /// A project of one server, as an entry of `[forge]` names it.
 #[derive(Debug, Clone)]

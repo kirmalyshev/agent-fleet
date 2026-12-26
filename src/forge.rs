@@ -236,20 +236,38 @@ pub async fn onedev_findings(config_dir: &Path) -> Vec<(bool, String, String)> {
         Err(e) => return vec![(true, "fleet.toml".into(), format!("[forge]: {e:#}"))],
     };
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    let looked = entries
+        .into_iter()
+        .map(|(repo, entry)| onedev_looked(repo, entry, home.as_deref()));
+    futures_util::future::join_all(looked).await.concat()
+}
+
+/// The lines of one repository, within [`onedev::LIMIT`] for all its calls together.
+async fn onedev_looked(
+    repo: String,
+    entry: crate::fleet_config::ForgeServer,
+    home: Option<&Path>,
+) -> Vec<(bool, String, String)> {
+    let checked = tokio::time::timeout(onedev::LIMIT, onedev_checked(&entry, home)).await;
+    let checked = checked.unwrap_or_else(|_| {
+        let url = entry.url.as_deref().unwrap_or_default();
+        Err(anyhow::anyhow!(
+            "{url} did not answer within {} s",
+            onedev::LIMIT.as_secs()
+        ))
+    });
     let mut out = Vec::new();
-    for (repo, entry) in entries {
-        let (broken, what) = match onedev_checked(&entry, home.as_deref()).await {
-            Ok((branch, warning)) => {
-                out.extend(warning.map(|w| (true, repo.clone(), w)));
-                let what = format!(
-                    "OneDev answers and the token signs in{branch}. The fleet reads nothing else there yet: it opens, reviews and merges no pull request. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
-                );
-                (false, what)
-            }
-            Err(e) => (true, format!("{e:#}")),
-        };
-        out.push((broken, repo, what));
-    }
+    let (broken, what) = match checked {
+        Ok((branch, warning)) => {
+            out.extend(warning.map(|w| (true, repo.clone(), w)));
+            let what = format!(
+                "OneDev answers and the token signs in{branch}. The fleet reads nothing else there yet: it opens, reviews and merges no pull request. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
+            );
+            (false, what)
+        }
+        Err(e) => (true, format!("{e:#}")),
+    };
+    out.push((broken, repo, what));
     out
 }
 

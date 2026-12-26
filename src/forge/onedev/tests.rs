@@ -140,3 +140,39 @@ fn an_address_that_could_leak_the_token_is_refused() {
     );
     assert!(new("https://git.example/app", "token").is_err());
 }
+
+/// The server answers a sign-in only once both repositories have asked, so one asked after the
+/// other would never be answered.
+#[tokio::test]
+async fn doctor_asks_the_repositories_at_the_same_time() {
+    let both = Arc::new(tokio::sync::Barrier::new(2));
+    let app = axum::Router::new().fallback(move |r: Request| {
+        let both = both.clone();
+        async move {
+            if r.uri() == "/~api/users/me" {
+                both.wait().await;
+            }
+            let (status, body) = signed_in(&r.uri().to_string());
+            (StatusCode::from_u16(status).unwrap(), body)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let dir = tempfile::tempdir().unwrap();
+    server(&format!("{url}/team/app"), dir.path(), "t");
+    let token = dir.path().join("token");
+    let entry = |name: &str| {
+        format!(
+            "[forge.\"{name}\"]\nkind = \"onedev\"\nurl = \"{url}/team/app\"\ntoken_file = {token:?}\n"
+        )
+    };
+    std::fs::write(
+        dir.path().join("fleet.toml"),
+        entry("o/one") + &entry("o/two"),
+    )
+    .unwrap();
+    let found = crate::forge::onedev_findings(dir.path()).await;
+    let answered = found.iter().filter(|(broken, ..)| !broken).count();
+    assert_eq!(answered, 2, "{found:?}");
+}
