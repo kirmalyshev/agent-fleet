@@ -426,7 +426,8 @@ the tests on the Intel macOS runner image, without debug info, with the whole jo
 44 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
-beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
+beside the crate's own, with an empty `TMPDIR` that must be empty afterwards: a test takes away what
+it makes, also when it fails. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
 which also downloads the pinned toolchain meanwhile); a pull request restores it. `main` restores
 only a cache of the same `Cargo.toml` and `Cargo.lock`, so that it saves no old results beside new
 ones; a `target/` restored over its limit (unpacked bytes) is named in a warning, and `main` then
