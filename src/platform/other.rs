@@ -67,6 +67,10 @@ pub fn terminal_input(_: u32) -> Option<std::time::SystemTime> {
     None
 }
 
+pub fn terminal_of(_: u32) -> Option<PathBuf> {
+    None
+}
+
 pub fn environ(_: u32) -> Option<Vec<u8>> {
     None
 }
