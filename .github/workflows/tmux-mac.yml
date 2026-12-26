@@ -9,7 +9,7 @@ on:
     - cron: "17 3 * * *"
   workflow_dispatch:
   push:
-    tags: [ "v*" ]
+    tags: [ "[0-9]+.[0-9]+.[0-9]+" ]
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,7 +34,8 @@ jobs:
       timeout-minutes: 30
       run: scripts/mac-tmux-tests.sh
 
-  # The one retry, when no machine took the first.
+  # The one retry, when no machine took the first. The run then ends red for the dropped job all
+  # the same, although `report` says nothing (#1528).
   again:
     needs: [test]
     if: ${{ !cancelled() && needs.test.outputs.started != 'true' }}

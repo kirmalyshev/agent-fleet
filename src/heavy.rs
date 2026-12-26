@@ -30,8 +30,11 @@ const ADMIT_EVERY_S: i64 = 60;
 /// A waiter this old goes under the memory floor while no heavy job runs, so a machine that
 /// stays short of memory still works through its queue.
 const RELEASE_AFTER_S: i64 = 15 * 60;
-/// Swap this full counts as under the memory floor.
+/// Swap this full counts as under the memory floor, while little memory is available: old, idle
+/// pages stay in swap long after the memory came free again (#2037).
 const SWAP_FULL: f64 = 0.9;
+/// Available memory under this part of the total is little enough for full swap to count.
+const SWAP_MATTERS_UNDER: u64 = 4;
 /// The ticket scope (the command line) is cut to this many chars.
 const SCOPE_MAX: usize = 200;
 
@@ -52,15 +55,54 @@ pub struct Measure {
     /// Bytes the machine still has available. `None` — the platform cannot say — never reads
     /// as critical.
     pub memory_free: Option<u64>,
+    /// 0 where the machine cannot say: full swap then counts by itself.
+    pub memory_total: u64,
     pub swap_used: u64,
     /// 0 where the machine has no swap, or cannot say.
     pub swap_total: u64,
+    /// The platform's answer: `full_swap_is_a_shortage`.
+    pub swap_counts: bool,
+    /// The platform's answer: `memory_pressed`.
+    pub pressed: bool,
 }
 
 impl Measure {
     fn under_floor(&self, rule: &Rule) -> bool {
-        self.memory_free.is_some_and(|f| f < rule.min_memory_free)
-            || (self.swap_total > 0 && self.swap_used as f64 >= SWAP_FULL * self.swap_total as f64)
+        let swap_full = self.swap_counts
+            && self.swap_total > 0
+            && self.swap_used as f64 >= SWAP_FULL * self.swap_total as f64;
+        let little = self.memory_total == 0
+            || self
+                .memory_free
+                .is_none_or(|f| f < self.memory_total / SWAP_MATTERS_UNDER);
+        self.pressed
+            || self.memory_free.is_some_and(|f| f < rule.min_memory_free)
+            || (swap_full && little)
+    }
+
+    /// Why a waiter that was not admitted waits, for its own stderr.
+    fn why(&self, rule: &Rule) -> String {
+        if !self.under_floor(rule) {
+            return "it waits its turn: another heavy job runs or an older waiter is ahead".into();
+        }
+        const GIB: f64 = (1u64 << 30) as f64;
+        let free = self
+            .memory_free
+            .map_or("unknown".into(), |f| format!("{:.1} GiB", f as f64 / GIB));
+        let swap = match self.swap_total {
+            0 => 0,
+            t => self.swap_used * 100 / t,
+        };
+        let said = if self.pressed {
+            ", and the system says memory is short"
+        } else {
+            ""
+        };
+        format!(
+            "it waits for memory ({free} available, swap {swap}% full{said}); after {} minutes the \
+             oldest waiter goes if no heavy job runs",
+            RELEASE_AFTER_S / 60
+        )
     }
 }
 
@@ -73,8 +115,11 @@ pub fn measure() -> Measure {
             c => m.load1 / c as f64,
         },
         memory_free: (m.memory_total > 0).then(|| m.memory_total.saturating_sub(m.memory_used)),
+        memory_total: m.memory_total,
         swap_used: m.swap_used,
         swap_total: m.swap_total,
+        swap_counts: crate::platform::full_swap_is_a_shortage(),
+        pressed: crate::platform::memory_pressed(),
     }
 }
 
@@ -151,7 +196,10 @@ pub fn admit(
             return Ok(job);
         }
         if !std::mem::replace(&mut told, true) {
-            eprintln!("agent-fleet: {scope} queues for machine room");
+            eprintln!(
+                "agent-fleet: {scope} queues for machine room: {}",
+                measure().why(rule)
+            );
         }
         std::thread::sleep(POLL);
     }
@@ -599,8 +647,11 @@ mod tests {
         Measure {
             load_per_core: 99.0,
             memory_free: Some(u64::MAX),
+            memory_total: 0,
             swap_used: 0,
             swap_total: 0,
+            swap_counts: true,
+            pressed: false,
         }
     }
 
@@ -608,8 +659,11 @@ mod tests {
         Measure {
             load_per_core: 0.1,
             memory_free: Some(u64::MAX),
+            memory_total: 0,
             swap_used: 0,
             swap_total: 0,
+            swap_counts: true,
+            pressed: false,
         }
     }
 
@@ -763,6 +817,76 @@ mod tests {
             });
             assert_eq!(got.unwrap(), Some(next.pid()));
         }
+    }
+
+    #[test]
+    fn full_swap_counts_only_while_little_memory_is_available() {
+        let floor = Rule {
+            max_load_per_core: 2.0,
+            min_memory_free: 10,
+        };
+        let full = |free| Measure {
+            memory_free: Some(free),
+            memory_total: 100,
+            swap_used: 90,
+            swap_total: 100,
+            ..calm()
+        };
+        // Much available: admitted at once.
+        let tmp = tempfile::tempdir().unwrap();
+        let (w, job) = (Sleeper::new(), Sleeper::new());
+        let me = waiter(w.pid(), "a", "/w");
+        let roomy = || full(80);
+        let got = take(
+            tmp.path(),
+            &floor,
+            &me,
+            &roomy,
+            &mut || Ok(job.pid()),
+            &|| at(1000),
+        );
+        assert_eq!(got.unwrap(), Some(job.pid()));
+        assert!(!full(25).under_floor(&floor), "a quarter is enough");
+        // macOS: full swap says nothing, the floor of available memory still holds.
+        let mac = |free| Measure {
+            swap_counts: false,
+            ..full(free)
+        };
+        assert!(!mac(24).under_floor(&floor));
+        assert!(mac(9).under_floor(&floor));
+        // The system's own word counts whatever is free.
+        let pressed = Measure {
+            pressed: true,
+            ..mac(80)
+        };
+        assert!(pressed.under_floor(&floor));
+        assert!(
+            pressed
+                .why(&floor)
+                .contains("the system says memory is short")
+        );
+        // Little available: it waits, its 15 minutes at most, and says why.
+        let tmp = tempfile::tempdir().unwrap();
+        let (w, job) = (Sleeper::new(), Sleeper::new());
+        let me = waiter(w.pid(), "a", "/w");
+        let short = || full(24);
+        enqueue(tmp.path(), me.pid, "a", "/w", at(100)).unwrap();
+        let none = take(tmp.path(), &floor, &me, &short, &mut not_now(), &|| at(999));
+        assert_eq!(none.unwrap(), None);
+        let why = full(24).why(&floor);
+        assert!(
+            why.contains("swap 90% full") && why.contains("after 15 minutes"),
+            "{why}"
+        );
+        let got = take(
+            tmp.path(),
+            &floor,
+            &me,
+            &short,
+            &mut || Ok(job.pid()),
+            &|| at(1000),
+        );
+        assert_eq!(got.unwrap(), Some(job.pid()));
     }
 
     #[test]

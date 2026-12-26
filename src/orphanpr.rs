@@ -367,14 +367,43 @@ pub fn live_branches_where(
     s: &crate::state::State,
     counts: impl Fn(&str) -> bool,
 ) -> (BTreeSet<String>, bool) {
+    let (set, unknown) = live_and_unknown(s, counts);
+    (set, !unknown.is_empty())
+}
+
+/// The `(host, main checkout)` of an agent's tree record; `None` when it has none.
+pub type Held = Option<(String, String)>;
+
+/// Whether an agent with an unknown branch may hold a PR of `slug`: its tree record names one
+/// repository. With no record, on another host, or a checkout that names none, any.
+pub fn may_hold(
+    unknown: &BTreeSet<Held>,
+    host: &str,
+    slug: &str,
+    slug_of: impl Fn(&str) -> Option<String>,
+) -> bool {
+    unknown.iter().any(|held| match held {
+        Some((h, repo)) if h == host => slug_of(repo).is_none_or(|s| s.eq_ignore_ascii_case(slug)),
+        _ => true,
+    })
+}
+
+/// The branches of the live agents, and where each agent with an unknown one stands.
+pub fn live_and_unknown(
+    s: &crate::state::State,
+    counts: impl Fn(&str) -> bool,
+) -> (BTreeSet<String>, BTreeSet<Held>) {
     let mut set = BTreeSet::new();
-    let mut unknown = false;
+    let mut unknown = BTreeSet::new();
     for (_, a) in s.agents.iter().filter(|(id, _)| counts(id)) {
-        match crate::state::worktree_of(s, a).and_then(|(_, w)| w.state.branch.clone()) {
+        let tree = crate::state::worktree_of(s, a).map(|(_, w)| &w.state);
+        match tree.and_then(|w| w.branch.clone()) {
             Some(b) => {
                 set.insert(b);
             }
-            None => unknown = true,
+            None => {
+                unknown.insert(tree.map(|w| (w.host.clone(), w.repo.clone())));
+            }
         }
     }
     // An agent briefly down may be back (#534): the branch of the tree it last landed in
@@ -398,16 +427,18 @@ pub fn live_branches_where(
         let Some((host, tree)) = crate::spawn::landed_tree(s, id) else {
             continue;
         };
-        let branch = s.worktrees.values().find_map(|w| {
-            (w.state.host == host && crate::scan::real(&w.state.path) == crate::scan::real(tree))
-                .then(|| w.state.branch.clone())
-                .flatten()
-        });
-        match branch {
+        let mut here =
+            s.worktrees.values().map(|w| &w.state).filter(|w| {
+                w.host == host && crate::scan::real(&w.path) == crate::scan::real(tree)
+            });
+        let record = here.clone().next();
+        match here.find_map(|w| w.branch.clone()) {
             Some(b) => {
                 set.insert(b);
             }
-            None => unknown = true,
+            None => {
+                unknown.insert(record.map(|w| (w.host.clone(), w.repo.clone())));
+            }
         }
     }
     (set, unknown)
@@ -1472,5 +1503,27 @@ esac
                 .unwrap()
                 .contains("pr close 2")
         );
+    }
+}
+
+#[cfg(test)]
+mod may_hold_tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_branch_counts_for_the_repository_of_its_tree() {
+        let slug_of = |dir: &str| (dir == "/a").then(|| "o/a".to_string());
+        let at =
+            |host: &str, repo: &str| BTreeSet::from([Some((host.to_string(), repo.to_string()))]);
+        let holds = |unknown: &BTreeSet<Held>, slug| may_hold(unknown, "h", slug, slug_of);
+        assert!(!holds(&BTreeSet::new(), "o/a"));
+        assert!(holds(&at("h", "/a"), "O/A"));
+        assert!(
+            !holds(&at("h", "/a"), "o/b"),
+            "another repository is still said"
+        );
+        assert!(holds(&at("h", "/nameless"), "o/b"));
+        assert!(holds(&at("other", "/a"), "o/b"));
+        assert!(holds(&BTreeSet::from([None]), "o/b"), "no record: any");
     }
 }

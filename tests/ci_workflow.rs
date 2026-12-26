@@ -76,7 +76,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     assert!(
         before_steps
             .lines()
-            .any(|line| line == "    timeout-minutes: 34"),
+            .any(|line| line == "    timeout-minutes: 44"),
         "the macOS job itself is bounded so an unlisted step cannot hold a scarce runner"
     );
     assert!(
@@ -85,8 +85,9 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
-    // About 1.4x the Intel times without a cache measured in #1519; together they fit the job's 34.
-    for (name, limit) in [("Clippy", 10), ("Run tests", 22)] {
+    // About 1.4x the slowest Intel times seen (#1519, and the tests again on 25 Dec); together
+    // they fit the job's 44.
+    for (name, limit) in [("Clippy", 10), ("Run tests", 32)] {
         assert!(
             step(macos, name)
                 .lines()
@@ -98,7 +99,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     assert!(
         step(macos, "Clippy")
             .lines()
-            .any(|line| line.trim() == "if: startsWith(github.ref, 'refs/tags/v')")
+            .any(|line| line.trim() == "if: startsWith(github.ref, 'refs/tags/')")
     );
 }
 
@@ -126,6 +127,25 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
     );
     // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
     assert!(!macos_job(&text).contains("tmux"));
+}
+
+/// #2003: a release tag is `0.1.2`. The three workflows a tag starts take the same pattern, which
+/// no `build-…` tag matches, so a condition only asks whether it was a tag.
+#[test]
+fn the_workflows_a_release_tag_starts_take_one_pattern_and_no_v() {
+    for name in ["rust", "desktop", "tmux-mac"] {
+        let path = format!(
+            "{}/.github/workflows/{name}.yml",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        let tags: Vec<&str> = text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("tags:"))
+            .collect();
+        assert_eq!(tags, ["    tags: [ \"[0-9]+.[0-9]+.[0-9]+\" ]"], "{name}");
+        assert!(!text.contains("refs/tags/v"), "{name}");
+    }
 }
 
 /// #2003: the programs Homebrew gets carry the number of the release, not `Cargo.toml`'s.
@@ -555,10 +575,11 @@ fn publish_step(ours: &str, main: &str, create: i32) -> (i32, String) {
 }
 
 #[test]
-fn publish_skips_a_commit_its_token_may_not_tag_and_fails_on_any_other_refusal() {
+fn publish_asks_github_first_and_skips_only_a_refusal_of_a_commit_behind_main() {
     assert_eq!(publish_step("a", "a", 0), (0, "create\n".into()));
-    // main has other workflow files: nothing is asked of GitHub.
-    assert_eq!(publish_step("a", "b", 0), (0, String::new()));
+    // main has other workflow files: GitHub may still take the commit, and may refuse it.
+    assert_eq!(publish_step("a", "b", 0), (0, "create\n".into()));
+    assert_eq!(publish_step("a", "b", 1), (0, "create\n".into()));
     // Refused though the files match: a real failure.
     assert_eq!(publish_step("a", "a", 1), (1, "create\n".into()));
 }
@@ -592,11 +613,10 @@ fn release_step(name: &str, gh: &str, env: &[(&str, &str)]) -> (i32, String) {
 #[test]
 fn a_tag_is_released_only_when_it_is_the_crates_version_on_main() {
     let text = workflow();
-    assert!(text.contains("    tags: [ \"v*\" ]\n"));
     let release = job(&text, "release");
     assert!(
         release
-            .contains("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') &&\n")
+            .contains("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&\n")
     );
     for need in [
         "clippy",
@@ -623,12 +643,14 @@ fn a_tag_is_released_only_when_it_is_the_crates_version_on_main() {
         ];
         release_step("The tag is the crate's version, on main", gh, &env).0
     };
-    let tag = concat!("v", env!("CARGO_PKG_VERSION"));
+    let tag = env!("CARGO_PKG_VERSION");
     assert_eq!(check(tag, "behind"), 0);
     assert_eq!(check(tag, "identical"), 0);
     assert_eq!(check(tag, "ahead"), 1, "not merged");
     assert_eq!(check(tag, "diverged"), 1, "not merged");
-    assert_eq!(check("v999.0.0", "behind"), 1, "another version");
+    assert_eq!(check("999.0.0", "behind"), 1, "another version");
+    let v = concat!("v", env!("CARGO_PKG_VERSION"));
+    assert_eq!(check(v, "behind"), 1, "a release tag has no v");
 }
 
 #[test]
@@ -795,7 +817,9 @@ setsid sh -c "sleep 4; : >'$d/done'" & exec sleep 60"#;
 fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
     let text = workflow();
     let homebrew = job(&text, "homebrew");
-    assert!(homebrew.contains("startsWith(github.ref, 'refs/tags/v')"));
+    assert!(homebrew.contains("startsWith(github.ref, 'refs/tags/')"));
+    // `current`, which the proof waits for: the address the formula script writes.
+    assert!(homebrew.contains("/releases/download/$version/"));
     assert!(homebrew.contains("\n    environment: homebrew-tap\n"));
     let (before, push) = homebrew
         .split_once("    - name: Push it to the tap\n")

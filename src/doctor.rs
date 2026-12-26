@@ -855,6 +855,48 @@ pub async fn scratchpad_findings(
     out
 }
 
+/// How long `doctor` runs before it skips the checks that walk disks and ask other programs.
+pub const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `doctor`'s time budget, and what it left out. A check that has started is not cut short.
+pub struct Budget {
+    until: std::time::Instant,
+    skipped: Vec<&'static str>,
+}
+
+impl Budget {
+    pub fn new(limit: std::time::Duration) -> Self {
+        Self {
+            until: std::time::Instant::now() + limit,
+            skipped: Vec::new(),
+        }
+    }
+
+    /// Whether there is time for `check`; when not, it is named in `finding`.
+    pub fn allows(&mut self, check: &'static str) -> bool {
+        let left = std::time::Instant::now() < self.until;
+        if !left {
+            self.skipped.push(check);
+        }
+        left
+    }
+
+    /// `skipped`: what was not looked at, so a short list never reads as a clean one.
+    pub fn finding(&self) -> Option<Finding> {
+        (!self.skipped.is_empty()).then(|| {
+            finding(
+                "skipped",
+                "doctor",
+                format!(
+                    "out of time, not checked: {}; run `agent-fleet doctor` again when the \
+                     machine is less busy",
+                    self.skipped.join(", ")
+                ),
+            )
+        })
+    }
+}
+
 /// `fleet-toml`: a connected checkout whose `.agent-fleet/fleet.toml` has no local edit but
 /// differs from the default branch's (`origin/HEAD`, as of the last fetch): the host reads the
 /// working tree, so the change on the default branch does nothing until the checkout is pulled (#258).
@@ -881,6 +923,75 @@ pub fn stale_fleet_toml_findings(
                     ),
                 )
             })
+        })
+        .collect()
+}
+
+/// #1989: `agent-fleet merge` here cannot rebuild a repository's built files without the Bun its
+/// rebuild script pins. Only a script with a `# needs-bun: <file>` line says so. The script and
+/// that file are read at the default branch, as a merge reads them, and the script is never run.
+/// Bun is looked for as the script does: on `path`, then in `installed`, its installer's place.
+pub fn bun_findings(
+    checkouts: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    path: &std::ffi::OsStr,
+    installed: Option<&std::path::Path>,
+) -> Vec<Finding> {
+    let version = |dir: &std::path::Path| {
+        let out = std::process::Command::new(dir.join("bun"))
+            .arg("--version")
+            .output()
+            .ok()?;
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && !line.is_empty()).then_some(line)
+    };
+    let mut on_path = None;
+    checkouts
+        .iter()
+        .filter_map(|(repo, dir)| {
+            let git = |a: &[&str]| crate::worktree::git(dir, a);
+            let base = git(&["rev-parse", "--abbrev-ref", "origin/HEAD"])?;
+            let base = base.trim();
+            let script = git(&["show", &format!("{base}:.agent-fleet/rebuild.sh")])?;
+            let file = script
+                .lines()
+                .find_map(|l| l.strip_prefix("# needs-bun:"))?;
+            let package = git(&["show", &format!("{base}:{}", file.trim())])?;
+            let package: serde_json::Value = serde_json::from_str(&package).ok()?;
+            let want = package["packageManager"].as_str()?.strip_prefix("bun@")?;
+            // It goes into a command line a person runs: a version and nothing else.
+            if !want
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+            {
+                return None;
+            }
+            let on_path = on_path
+                .get_or_insert_with(|| {
+                    std::env::split_paths(path)
+                        .find(|d| d.join("bun").is_file())
+                        .and_then(|d| version(&d))
+                })
+                .as_deref();
+            let there = installed.and_then(version);
+            if on_path == Some(want) || there.as_deref() == Some(want) {
+                return None;
+            }
+            let place = installed.map_or_else(
+                || "its installer's place".to_string(),
+                |d| d.display().to_string(),
+            );
+            Some(finding(
+                "missing",
+                repo,
+                format!(
+                    "agent-fleet merge on this machine cannot rebuild the built files of {repo}: \
+                     needs Bun {want}, found {} on PATH and {} in {place}. Install it: \
+                     curl -fsSL https://bun.sh/install | bash -s bun-v{want} (checked with this \
+                     shell's PATH; a host service that merges has a PATH of its own)",
+                    on_path.unwrap_or("none"),
+                    there.as_deref().unwrap_or("none"),
+                ),
+            ))
         })
         .collect()
 }
@@ -6157,6 +6268,83 @@ mod tests {
         assert!(lead_findings(&s, &leads).is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_without_the_bun_a_repositorys_rebuild_pins_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let sh = |d: &std::path::Path, a: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(a)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{a:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        let (origin, co, other) = (t.path().join("o"), t.path().join("c"), t.path().join("p"));
+        std::fs::create_dir(&origin).unwrap();
+        sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        sh(t.path(), &["clone", "-q", origin.to_str().unwrap(), "p"]);
+        let put = |script: &str| {
+            std::fs::create_dir_all(other.join(".agent-fleet")).unwrap();
+            std::fs::create_dir_all(other.join("web")).unwrap();
+            std::fs::write(other.join(".agent-fleet/rebuild.sh"), script).unwrap();
+            let package = "{\"packageManager\": \"bun@1.2.3\"}";
+            std::fs::write(other.join("web/package.json"), package).unwrap();
+            sh(&other, &["add", "."]);
+            sh(&other, &["commit", "-qm", "x", "--allow-empty"]);
+            sh(&other, &["push", "-q", "origin", "HEAD:main"]);
+        };
+        // Run, it would leave a mark: it is only read.
+        let mark = t.path().join("ran");
+        put(&format!(
+            "# needs-bun: web/package.json\ntouch {}\n",
+            mark.display()
+        ));
+        sh(t.path(), &["clone", "-q", origin.to_str().unwrap(), "c"]);
+        let repos = std::collections::BTreeMap::from([("o/r".to_string(), co.clone())]);
+        let (on_path, installed) = (t.path().join("path"), t.path().join("installed"));
+        std::fs::create_dir(&on_path).unwrap();
+        std::fs::create_dir(&installed).unwrap();
+        let fake = |dir: &std::path::Path, v: &str| {
+            crate::write_script(&dir.join("bun"), &format!("#!/bin/sh\necho {v}\n"));
+        };
+        let look = || bun_findings(&repos, on_path.as_os_str(), Some(&installed));
+
+        let f = look();
+        assert_eq!(kinds(&f), vec![("missing", "o/r")], "{f:#?}");
+        let said = &f[0].detail;
+        assert!(
+            said.contains("needs Bun 1.2.3, found none on PATH and none in"),
+            "{said}"
+        );
+        assert!(said.contains("bash -s bun-v1.2.3"), "{said}");
+
+        fake(&on_path, "1.0.0");
+        assert!(look()[0].detail.contains("found 1.0.0 on PATH and none in"));
+        fake(&installed, "1.2.3");
+        assert!(look().is_empty(), "the installer's place has it");
+        std::fs::remove_file(installed.join("bun")).unwrap();
+        fake(&on_path, "1.2.3");
+        assert!(look().is_empty(), "the PATH has it");
+        std::fs::remove_file(on_path.join("bun")).unwrap();
+
+        // Whatever branch the checkout is on, the default branch's script counts.
+        sh(&co, &["checkout", "-q", "-b", "elsewhere"]);
+        std::fs::remove_file(co.join(".agent-fleet/rebuild.sh")).unwrap();
+        assert_eq!(look().len(), 1);
+
+        put("npm run build\n");
+        sh(&co, &["fetch", "-q", "origin"]);
+        assert!(look().is_empty(), "a script without the line says nothing");
+        assert!(!mark.exists());
+    }
+
     #[test]
     fn a_checkout_behind_the_default_branch_fleet_toml_is_named() {
         let t = tempfile::tempdir().unwrap();
@@ -7060,5 +7248,21 @@ profile = "devin"
         assert!(grok_findings(None).is_empty());
         let got = here(Some("grok 3.0.1 (abc)"));
         assert!(got[0].detail.contains("3.0.1"), "{got:?}");
+    }
+
+    #[test]
+    fn a_spent_budget_names_every_check_it_skipped() {
+        let mut time = Budget::new(std::time::Duration::from_secs(3600));
+        assert!(time.allows("temp folders"));
+        assert!(time.finding().is_none());
+        let mut spent = Budget::new(std::time::Duration::ZERO);
+        assert!(!spent.allows("temp folders"));
+        assert!(!spent.allows("scratchpads"));
+        let said = spent.finding().unwrap();
+        assert!(
+            said.detail.contains("temp folders, scratchpads"),
+            "{}",
+            said.detail
+        );
     }
 }

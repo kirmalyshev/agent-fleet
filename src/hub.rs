@@ -678,27 +678,59 @@ impl Hub {
                 _ => {}
             }
         }
-        // A card answered in chat: each question it passed on hears that answer (#1750).
+        // Another agent's word for the operator's does not close a card that needs a press
+        // (#2173). Without an answer a stale one is still withdrawn.
+        if let (Known::AskWithdrawn(d), Some(ask)) = (&e.body, &e.re)
+            && d.answer.is_some()
+            && self.state.needs_press(&e.actor.id, ask)
+        {
+            return Err(Reject::Forbidden(format!(
+                "{ask} {WAITS_FOR_PRESS}: a chat answer written by another agent does not close a card that has a command to run, comes from a host, or names a rule of merge approval, deploy, money, deleting, sending outside, access or login, an unknown rule or none"
+            )));
+        }
+        // A card answered in chat: each question it passed on hears that answer (#1750), and so
+        // does the agent that raised it, when someone else wrote it down (#2173).
         if let (Known::AskWithdrawn(d), Some(card)) = (&e.body, &e.re)
             && let Some(answer) = &d.answer
         {
-            let (actor, now) = (e.actor.clone(), e.ts);
-            let by = actor.id.clone();
-            let mut events: Vec<event::Event> = self
+            let by = e.actor.id.as_str();
+            let mut hear: Vec<(&str, &crate::state::Ask, &str)> = self
                 .state
                 .asks
                 .iter()
                 .filter_map(|(id, a)| match a {
-                    AskState::Passed(p) if p.card == *card => Some((id, &p.ask)),
+                    AskState::Passed(p) if p.card == *card => {
+                        Some((id.as_str(), &p.ask, "question"))
+                    }
                     _ => None,
                 })
-                .map(|(id, q)| {
+                .collect();
+            let raised = match self.state.asks.get(card) {
+                Some(
+                    AskState::Open(a)
+                    | AskState::Passed(crate::state::Passed { ask: a, .. })
+                    | AskState::Pending(crate::state::Pending { ask: a, .. }),
+                ) => Some(a),
+                _ => None,
+            };
+            if let Some(a) = raised
+                && self.state.current(&a.by) != self.state.current(by)
+                && a.by.starts_with("agent:")
+                && !hear
+                    .iter()
+                    .any(|(_, q, _)| self.state.current(&q.by) == self.state.current(&a.by))
+            {
+                hear.push((card, a, "card"));
+            }
+            let mut events: Vec<event::Event> = hear
+                .into_iter()
+                .map(|(id, q, what)| {
                     let text = format!(
-                        "the operator answered your question \"{}\" in chat, as {by} reports it: {answer}",
+                        "the operator answered your {what} \"{}\" in chat, as {by} reports it: {answer}",
                         q.question
                     );
-                    let mut tell = board_event(q, now, answer_tell(&q.by, id, "ANSWER", text));
-                    tell.actor = actor.clone();
+                    let mut tell = board_event(q, e.ts, answer_tell(&q.by, id, "ANSWER", text));
+                    tell.actor = e.actor.clone();
                     checked(tell)
                 })
                 .collect::<Result<_, _>>()?;
@@ -889,9 +921,18 @@ impl Hub {
         // Of every task: one cleared from the list still counts as asked.
         let repos = self.cleanup_repos(&ids, now);
         let dismissed = self.dismissed();
+        let answered_at = |id: &String| match &self.state.given_work.get(id)?.phase {
+            crate::state::GivenPhase::Answered { at, .. } => Some(*at),
+            crate::state::GivenPhase::Open => None,
+        };
         let is_over = |id: &String| {
             let finished = self.state.given_work.get(id).and_then(|w| w.finished_at);
-            finished.is_some_and(|at| now - at >= DONE_SHOWN)
+            let shown = if answered_at(id).is_some() {
+                ANSWER_SHOWN
+            } else {
+                DONE_SHOWN
+            };
+            finished.is_some_and(|at| now - at >= shown)
         };
         let sent: Vec<Value> = ids
             .into_iter()
@@ -916,7 +957,8 @@ impl Hub {
                     "id": id,
                     "press": m.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF)),
                     "text": text.or_else(|| work.map(|w| w.text.as_str())),
-                    "since": since,
+                    // An answer's line counts its age from the answer.
+                    "since": answered_at(id).unwrap_or(since),
                     "state": state,
                     "outcome": work.map(|w| self.state.outcome_of(w)),
                     "answer": work.and_then(|w| match &w.phase {
@@ -1564,6 +1606,8 @@ const PRESS_REF: &str = "press:";
 const GIVEN_SHOWN: usize = 3;
 /// How long a finished one stays listed (#1971).
 const DONE_SHOWN: chrono::Duration = chrono::Duration::minutes(10);
+/// How long an answered one does, unless cleared: it leaves no work behind to look at (#1902).
+const ANSWER_SHOWN: chrono::Duration = chrono::Duration::days(1);
 /// The store's note of the sent tasks the operator cleared from the list: a JSON list of ids.
 /// The hub's own, not an event: it changes nothing about the work.
 const DISMISSED: &str = "board.dismissed";
@@ -1585,6 +1629,9 @@ async fn send_due_forever(hub: Shared) {
         tokio::time::sleep(if all { SEND_POLL } else { SEND_RETRY }).await;
     }
 }
+
+/// What the refusal of a chat answer says (#2173); `ask withdraw` adds the way on to it.
+pub(crate) const WAITS_FOR_PRESS: &str = "waits for a press on the board";
 
 /// What `Hub::hold` did. `hold` is `None` only when the answer in force already says the same.
 #[derive(Debug, PartialEq)]
@@ -4939,9 +4986,9 @@ mod tests {
             let body = first.bytes().await.unwrap();
             if encoding == "gzip" {
                 assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
-                // 600 000 until the terminal code became a file of its own (#1767): the page is
-                // about 497 000 since, and the lower limit keeps that.
-                assert!(body.len() < 520_000, "{} bytes on the wire", body.len());
+                // 520 000 while the page was about 511 000. Astryx 0.7.36 brought it to about
+                // 730 000 (#2090): its own motion, gestures and CSS, inside the components used.
+                assert!(body.len() < 740_000, "{} bytes on the wire", body.len());
                 let mut plain = String::new();
                 std::io::Read::read_to_string(
                     &mut flate2::read::GzDecoder::new(&body[..]),
@@ -6811,6 +6858,209 @@ console.log("ok");
         assert!(told(&h, &q)[0].contains("(your lead, not the operator)"));
     }
 
+    /// #2173: a chat answer somebody else wrote down reaches the agent that raised the card.
+    #[test]
+    fn whoever_raised_a_card_hears_the_chat_answer_another_writes_down() {
+        let (root, lead) = ("agent:h/s/root", "agent:h/s/lead");
+        let mut h = hub();
+        for (who, level, under) in [
+            (root, Level::RootCoordinator, None),
+            (lead, Level::DomainLead, Some(root)),
+        ] {
+            let role = Known::AgentRole(AgentRole {
+                agent: who.into(),
+                level: Some(level),
+                lead: under.map(Into::into),
+                domain: None,
+            });
+            h.submit(&serde_json::to_value(Envelope::new(agent(who), "p", role)).unwrap())
+                .unwrap();
+        }
+        let raise = |h: &mut Hub, question: &str| {
+            let body = Known::AskRaised(
+                serde_json::from_value(
+                    serde_json::json!({ "question": question, "rule": "product choice" }),
+                )
+                .unwrap(),
+            );
+            let e = Envelope::new(agent(lead), "p", body).task("task:p/1");
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let close = |h: &mut Hub, who: &str, card: &str, answer: Option<&str>| {
+            let body = Known::AskWithdrawn(AskWithdrawn {
+                answer: answer.map(Into::into),
+                reason: "r".into(),
+            });
+            let e = Envelope::new(agent(who), "p", body).re(card);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+        };
+        let told = |h: &Hub, card: &str| {
+            let tells = h.state.mail.values().filter(|m| m.msg.reference == card);
+            tells
+                .map(|m| (m.msg.to.clone(), m.msg.kind.clone(), m.msg.text.clone()))
+                .collect::<Vec<_>>()
+        };
+        let card = raise(&mut h, "merge it?");
+        close(&mut h, root, &card, Some("yes, merge"));
+        let text = format!(
+            "the operator answered your card \"merge it?\" in chat, as {root} reports it: yes, merge"
+        );
+        assert_eq!(told(&h, &card), [(lead.into(), "ANSWER".into(), text)]);
+        assert!(h.state.asks[&card].withdrawal().is_some());
+
+        // Its own card, and a withdrawal with no answer, tell nobody.
+        let own = raise(&mut h, "own?");
+        close(&mut h, lead, &own, Some("no"));
+        assert!(told(&h, &own).is_empty());
+        let stale = raise(&mut h, "stale?");
+        close(&mut h, root, &stale, None);
+        assert!(told(&h, &stale).is_empty());
+    }
+
+    /// #2173: a chat answer the coordinator writes down closes no card that needs a press.
+    #[test]
+    fn a_chat_answer_closes_no_other_agents_card_that_needs_a_press() {
+        let (root, lead) = ("agent:h/s/root", "agent:h/s/lead");
+        let mut h = hub();
+        for (who, level, under) in [
+            (root, Level::RootCoordinator, None),
+            (lead, Level::DomainLead, Some(root)),
+        ] {
+            let role = Known::AgentRole(AgentRole {
+                agent: who.into(),
+                level: Some(level),
+                lead: under.map(Into::into),
+                domain: None,
+            });
+            h.submit(&serde_json::to_value(Envelope::new(agent(who), "p", role)).unwrap())
+                .unwrap();
+        }
+        let raise = |h: &mut Hub, who: &str, card: serde_json::Value| {
+            let body = Known::AskRaised(serde_json::from_value(card).unwrap());
+            let e = Envelope::new(agent(who), "p", body).task("task:p/1");
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let close = |h: &mut Hub, who: &str, id: &str, answer: Option<&str>| {
+            let body = Known::AskWithdrawn(AskWithdrawn {
+                answer: answer.map(Into::into),
+                reason: "r".into(),
+            });
+            let e = Envelope::new(agent(who), "p", body).re(id);
+            h.submit(&serde_json::to_value(e).unwrap())
+        };
+        let card = |rule: Option<&str>, context: Option<&str>| serde_json::json!({ "question": "q", "rule": rule, "context": context });
+        for waits in [
+            card(Some("merge approval"), None),
+            card(Some("deploy or shared environment"), None),
+            card(Some("money"), None),
+            card(Some("deleting or irreversible"), None),
+            card(Some("sending or publishing outside"), None),
+            card(Some("access or login"), None),
+            card(Some("a rule of my own"), None),
+            card(None, None),
+            card(Some("product choice"), Some("facts\n$ h: rm x")),
+        ] {
+            let id = raise(&mut h, lead, waits.clone());
+            let Err(Reject::Forbidden(why)) = close(&mut h, root, &id, Some("yes")) else {
+                panic!("closed: {waits}");
+            };
+            assert!(why.contains("waits for a press on the board"), "{why}");
+            // A stale one is still withdrawn, with no answer.
+            close(&mut h, root, &id, None).unwrap();
+        }
+        // A card under another rule, an agent's own, and a question that waits on an agent.
+        let id = raise(&mut h, lead, card(Some("product choice"), None));
+        close(&mut h, root, &id, Some("yes")).unwrap();
+        let own = raise(&mut h, lead, card(Some("money"), None));
+        close(&mut h, lead, &own, Some("yes")).unwrap();
+        let worker = "agent:h/s/worker";
+        let q = serde_json::json!({ "question": "q", "addressee": root });
+        let id = raise(&mut h, worker, q);
+        let up = Known::AgentUp(event::AgentUp {
+            agent: root.into(),
+            host: "h".into(),
+            kind: None,
+            state: event::AgentState::Idle,
+            pane: None,
+        });
+        assert!(h.state.needs_press(root, &id), "nobody up: the operator's");
+        let host = || event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let up = Envelope::new(host(), "p", up);
+        h.submit(&serde_json::to_value(up).unwrap()).unwrap();
+        close(&mut h, root, &id, Some("yes")).unwrap();
+        // A question passed on is judged by the card that carries it.
+        let q = serde_json::json!({ "question": "q", "addressee": lead });
+        let q = raise(&mut h, worker, q);
+        let carries = serde_json::json!({ "question": "q", "rule": "money", "passes": [&q] });
+        raise(&mut h, lead, carries);
+        assert!(matches!(
+            close(&mut h, root, &q, Some("yes")),
+            Err(Reject::Forbidden(_))
+        ));
+        // A host's card, whatever it names.
+        let e = Envelope::new(
+            host(),
+            "p",
+            Known::AskRaised(serde_json::from_value(card(Some("product choice"), None)).unwrap()),
+        )
+        .task("task:p/1");
+        let id = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
+        assert!(matches!(
+            close(&mut h, root, &id, Some("yes")),
+            Err(Reject::Forbidden(_))
+        ));
+    }
+
+    /// #2173: a renamed agent's own card stays its own.
+    #[test]
+    fn a_renamed_agent_still_closes_its_own_card_with_an_answer() {
+        let (old, new) = ("agent:h/s/w1", "agent:h/s/lead2");
+        let mut h = hub();
+        let host = || event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let up = Known::AgentUp(event::AgentUp {
+            agent: old.into(),
+            host: "h".into(),
+            kind: None,
+            state: event::AgentState::Idle,
+            pane: Some("p".into()),
+        });
+        h.submit(&serde_json::to_value(Envelope::new(host(), "p", up)).unwrap())
+            .unwrap();
+        let body = Known::AskRaised(
+            serde_json::from_value(serde_json::json!({ "question": "q", "rule": "money" }))
+                .unwrap(),
+        );
+        let card = Envelope::new(agent(old), "p", body).task("task:p/1");
+        let card = h.submit(&serde_json::to_value(card).unwrap()).unwrap().id;
+        let renamed = Known::AgentRenamed(event::AgentRenamed {
+            agent: new.into(),
+            pane: "p".into(),
+            from: Some(old.into()),
+            rule: "rename".into(),
+            prev: None,
+        });
+        h.state.follows_renames("h");
+        let renamed = Envelope::new(agent(old), "p", renamed);
+        h.submit(&serde_json::to_value(renamed).unwrap()).unwrap();
+        assert_eq!(h.state.current(old), new, "renamed");
+        assert!(!h.state.needs_press(new, &card));
+        assert!(!h.state.needs_press(old, &card));
+        assert!(h.state.needs_press("agent:h/s/other", &card));
+        let body = Known::AskWithdrawn(AskWithdrawn {
+            answer: Some("yes".into()),
+            reason: "r".into(),
+        });
+        let e = Envelope::new(agent(new), "p", body).re(&card);
+        h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+        assert!(h.state.mail.values().all(|m| m.msg.reference != card));
+    }
+
     /// An `ask.withdrawn` of `ask` written by `actor`.
     fn withdraw(h: &mut Hub, actor: &str, ask: &str) -> Result<Accepted, Reject> {
         let e = Envelope::new(
@@ -7815,7 +8065,8 @@ console.log("ok");
         h.submit(&serde_json::to_value(role).unwrap()).unwrap();
         presence(&mut h, root, Some(AgentState::Idle));
         let t0 = chrono::Utc::now();
-        h.give("set it up", "p1", t0).unwrap();
+        let asked = t0 - chrono::Duration::hours(2);
+        h.give("set it up", "p1", asked).unwrap();
         let tell = |h: &mut Hub, from: &str, kind: &str, reference: &str, text: &str| {
             let e = Envelope::new(
                 agent(from),
@@ -7844,17 +8095,20 @@ console.log("ok");
         }
         let mail = h.state.mail.len();
         tell(&mut h, root, "DONE", "press:p1", "Already there.").unwrap();
-        // Nobody is rung for it, and the line says it, as a finished one.
+        // Nobody is rung for it, and the line says it, as old as the answer.
         assert_eq!(h.state.mail.len(), mail);
         let line = h.given(chrono::Utc::now())["sent"][0].clone();
         assert_eq!(
             (&line["outcome"], &line["answer"]),
             (&json!("answered"), &json!("Already there."))
         );
+        let since = line["since"].as_str().unwrap();
+        assert!(since.parse::<chrono::DateTime<chrono::Utc>>().unwrap() >= t0);
         let again = tell(&mut h, root, "DONE", "press:p1", "Or not.");
         assert!(matches!(again, Err(Reject::Conflict(_))), "{again:?}");
-        let later = chrono::Utc::now() + DONE_SHOWN;
-        assert_eq!(h.given(later)["sent"], json!([]));
+        let at = |after| h.given(chrono::Utc::now() + after)["sent"].clone();
+        assert_eq!(at(DONE_SHOWN)[0]["answer"], json!("Already there."));
+        assert_eq!(at(ANSWER_SHOWN), json!([]));
 
         // One an agent has taken on ends by that agent's work, not by an answer.
         h.give("do it", "p2", t0).unwrap();
@@ -8261,6 +8515,7 @@ console.log("ok");
             link.starts_with("agentfleet://pair?v=1&a=hub.example:7443&k="),
             "{link}"
         );
+        assert!(link.ends_with("&name=desk"), "{link}");
         let (_, listed) = ask("devices", Some("shared")).await;
         assert_eq!(listed["devices"][0]["name"], "pocket", "{listed}");
         assert!(listed["devices"][0].get("key").is_none(), "{listed}");
@@ -8287,6 +8542,7 @@ console.log("ok");
         let phones = listen_for_phones.then(|| crate::fleet_config::PhonesConfig {
             listen: free(),
             address: None,
+            name: None,
         });
         let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
         let task = tokio::spawn(async move {

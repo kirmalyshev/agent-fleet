@@ -184,7 +184,7 @@ pub(super) async fn remove_trees(
 ) -> Result<(), (PathBuf, Keep)> {
     for t in trees {
         let sizes = super::measured_sizes(t).await;
-        let (size, repo) = (sizes.freed, crate::retire::repo_name(t));
+        let (size, repo) = (sizes.disk, crate::retire::repo_name(t));
         let gone = match judge_scratch_tree(t, pr_head).await {
             Ok(head) => super::remove_tree(t, &head).await,
             Err(e) => Err(e),
@@ -193,6 +193,7 @@ pub(super) async fn remove_trees(
             return Err((t.clone(), e.remove_failed()));
         }
         rep.freed += size;
+        rep.measured += sizes.measured();
         rep.cleared.tree_freed(repo.as_deref(), &sizes);
         rep.removed
             .push(format!("{} ({:.1} GB)", t.display(), size as f64 / 1e9));

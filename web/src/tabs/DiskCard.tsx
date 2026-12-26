@@ -1,7 +1,6 @@
 // The card of the disk space the fleet cleared (#1715): a compact panel (#1895) of the total,
 // the split by repository, kind of data or machine beside a column a day, and four numbers in a
-// line, for the period picked (#1995). What was counted with shared files is drawn pale and never
-// summed without saying so. A row or a day pointed at, focused or tapped shows its details and
+// line, for the period picked (#1995). Only measured sizes are on it (#2102). A row or a day pointed at, focused or tapped shows its details and
 // dims the other groups.
 import {Card} from '@astryxdesign/core/Card';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
@@ -10,13 +9,9 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useState, type KeyboardEvent} from 'react';
-import {columnsOf, dayName, groupFacts, groupsOf, NOT_RECORDED, periodOf, PERIODS, share, size, SPLITS, upTo, type By, type Disk, type Group, type Period, unrecorded} from '../freed.ts';
-import {DISK_PERIOD, load, save} from '../storage.ts';
+import {columnsOf, dayName, groupFacts, groupsOf, notCounted, NOT_RECORDED, periodOf, share, size, SPLITS, type By, type Disk, type Group, type Period, type Told, unrecorded} from '../freed.ts';
 import {BARE, COLORS, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
 
-/** The same colour, clearly weaker: counted with shared files. */
-const pale = (color: string) => `color-mix(in srgb, ${color} 38%, transparent)`;
-const SHARED = 'counted with shared files, so the real number is lower';
 const colorOf = (groups: Group[], i: number) => (groups[i].name === NOT_RECORDED ? 'var(--color-data-neutral)' : COLORS[i]);
 const GREEN = 'light-dark(var(--color-data-shamrock-4), var(--color-data-shamrock-3))';
 const TEAL = 'light-dark(var(--color-data-teal-5), var(--color-data-teal-3))';
@@ -26,7 +21,7 @@ function Days({columns, groups, point, dim}: {columns: ReturnType<typeof columns
   const [stop, setStop] = useState(columns.length - 1);
   const weekly = !!columns[0]?.weekly;
   const name = (day: string, year = true) => (weekly ? `week of ${dayName(day, year)}` : dayName(day, year));
-  const said = (d: (typeof columns)[number]) => (d.bytes ? upTo(d.bytes, d.shared) : 'nothing cleared');
+  const said = (d: (typeof columns)[number]) => (d.bytes ? size(d.bytes) : 'nothing cleared');
   const top = Math.max(1, ...columns.map(d => d.bytes));
   const move = (event: KeyboardEvent<HTMLButtonElement>, from: number) => {
     const to = from + (event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0);
@@ -41,15 +36,14 @@ function Days({columns, groups, point, dim}: {columns: ReturnType<typeof columns
         {columns.map((d, i) => (
           <button key={d.day} type="button" tabIndex={i === Math.min(stop, columns.length - 1) ? 0 : -1}
             aria-label={`${name(d.day)}: ${said(d)}`} onKeyDown={event => move(event, i)}
-            style={{...BARE, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', gap: 2, borderRadius: 4}}
+            style={{...BARE, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', gap: 2, borderRadius: 'var(--radius-inner)'}}
             {...point(`${name(d.day, false)}: ${said(d)}`, [
-              ...d.parts.map(p => [p.shared ? `${p.name}, shared files` : p.name, size(p.bytes)] as [string, string]),
-              ...(d.shared ? [['Of it exact', d.bytes > d.shared ? size(d.bytes - d.shared) : 'none'] as [string, string]] : []),
+              ...d.parts.map(p => [p.name, size(p.bytes)] as [string, string]),
               ...(d.bytes ? [['Cleanups', String(d.cleanups)] as [string, string]] : []),
             ])}>
             {/* The first group stands on the baseline. */}
             {d.parts.toReversed().map(p => (
-              <span key={`${p.group} ${p.shared}`} data-shared={p.shared || undefined} style={{display: 'block', minHeight: 2, height: `${(100 * p.bytes) / top}%`, borderRadius: 3, background: p.shared ? pale(colorOf(groups, p.group)) : colorOf(groups, p.group), opacity: dim(p.group)}} />
+              <span key={p.group} style={{display: 'block', minHeight: 2, height: `${(100 * p.bytes) / top}%`, borderRadius: 'var(--radius-inner)', background: colorOf(groups, p.group), opacity: dim(p.group)}} />
             ))}
           </button>
         ))}
@@ -64,14 +58,16 @@ function Days({columns, groups, point, dim}: {columns: ReturnType<typeof columns
   );
 }
 
-export function DiskCard({disk: all}: {disk: Disk}) {
+export function DiskCard({told, period}: {told: Told; period: Period}) {
   const [by, setBy] = useState<By>('repo');
-  const [period, setPeriod] = useState<Period>(() => PERIODS.find(p => p.period === load(DISK_PERIOD))?.period ?? 'all');
   const {tip, setTip, point} = useTip();
   const isNarrow = useMediaQuery('(max-width: 640px)');
-  if (!all.since || !all.cuts?.length) return null;
+  // A hub from before does not say what was measured: no card rather than its sums.
+  const all: Disk | undefined = told.measured;
+  if (!all || !told.cleanups) return null;
 
-  const span = periodOf(all, period);
+  // Nothing measured yet: the period and the line of what is not counted still stand.
+  const span = periodOf({...all, since: all.since ?? new Date().toISOString()}, period);
   const {cuts, total} = span;
   const groups = groupsOf(cuts, by);
   const whole = unrecorded(cuts);
@@ -85,17 +81,17 @@ export function DiskCard({disk: all}: {disk: Disk}) {
     `${span.days} ${span.days === 1 ? 'day' : 'days'}`,
     `${size(span.per_day)} per day`,
   ].join(' · ');
-  // A hub from before does not say which of its cuts are the counted-high ones.
-  const isUntold = all.high > 0 && !all.cuts.some(c => c.high);
+  const from = all.since?.slice(0, 10);
+  const rest = notCounted(told);
   const notes = [
     "Counted from the fleet's own log.",
     ...(whole.retired > 0 ? [`${size(whole.retired)} of removed worktrees has no record of kinds and counts as a whole.`] : []),
     ...(whole.swept > 0 ? [`${size(whole.swept)} is from disk sweeps that recorded no repository and no kind of data.`] : []),
-    ...(isUntold ? [`${size(all.high)} counts files shared with a package cache too, so the real number is lower.`] : []),
   ].join(' ');
   const machinesSaid = `cleared on ${machines === 1 ? '1 machine' : `${machines} machines`}`;
-  const sinceSaid = period === 'all' ? ` since ${dayName(new Date(span.start * 86_400_000).toISOString().slice(0, 10))}` : ` in the last ${period} days`;
-
+  // A period that starts before the first measured day names that day, not its own length.
+  const isWhole = period !== 'all' && !!from && Date.parse(from) / 86_400_000 <= span.today - Number(period) + 1;
+  const sinceSaid = isWhole ? ` in the last ${period} days` : `, measured since ${dayName(from ?? '', false)}`;
   return (
     <>
       <Card maxWidth={920} padding={4} style={{background: 'radial-gradient(120% 90% at 0 0, var(--color-background-green), var(--color-background-card) 70%)'}}>
@@ -103,51 +99,43 @@ export function DiskCard({disk: all}: {disk: Disk}) {
           <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
             <Heading level={3}>Disk space cleared</Heading>
             <HStack gap={2} wrap="wrap">
-              <SegmentedControl label="Period" value={period} onChange={value => { setPeriod(value as Period); save(DISK_PERIOD, value); setTip(null); }}>
-                {PERIODS.map(p => <SegmentedControlItem key={p.period} value={p.period} label={p.label} />)}
-              </SegmentedControl>
               <SegmentedControl label="Split by" value={by} onChange={value => { setBy(value as By); setTip(null); }}>
                 {SPLITS.map(split => <SegmentedControlItem key={split.by} value={split.by} label={isNarrow ? split.short : split.label} />)}
               </SegmentedControl>
             </HStack>
           </HStack>
 
-          <HStack gap={2} vAlign="end" wrap="wrap">
-            <span style={{fontSize: 'var(--font-size-2xl)', fontWeight: 700, lineHeight: 1.2, fontVariantNumeric: 'tabular-nums', backgroundImage: `linear-gradient(90deg, ${GREEN}, ${TEAL})`, backgroundClip: 'text', color: 'transparent'}}>
-              {upTo(total, span.shared)}
-            </span>
-            {span.shared > 0 && <Text weight="semibold">{span.exact ? `${size(span.exact)} of it exact` : 'none of it exact'}</Text>}
-            <Text color="secondary">{total ? `${machinesSaid}${sinceSaid}` : `nothing cleared${sinceSaid}`}</Text>
-          </HStack>
-
-          <div style={{display: 'grid', gridTemplateColumns: isNarrow ? 'minmax(0, 1fr)' : 'minmax(0, 1.2fr) minmax(0, 1fr)', gap: isNarrow ? 12 : 24, alignItems: 'end'}}>
-            <VStack gap={0}>
-              {groups.map((group, i) => (
-                <button key={`${by} ${group.name}`} type="button" {...about(i)}
-                  style={{...BARE, display: 'grid', gridTemplateColumns: '10px minmax(0, 1.4fr) minmax(0, 1fr) 72px 34px', gap: 8, alignItems: 'center', textAlign: 'left', padding: '1px 4px', borderRadius: 6, background: tip?.group === i ? RAIL : 'none', opacity: dim(i)}}>
-                  <Swatch color={colorOf(groups, i)} />
-                  <Text>{group.name}</Text>
-                  <span aria-hidden="true" style={{display: 'flex', height: 6, borderRadius: 3, background: RAIL, overflow: 'hidden'}}>
-                    <span style={{height: '100%', width: `${Math.max((100 * group.bytes) / total, 0.6)}%`, display: 'flex'}}>
-                      <span style={{flexGrow: group.bytes - group.shared, background: colorOf(groups, i)}} />
-                      <span style={{flexGrow: group.shared, background: pale(colorOf(groups, i))}} />
-                    </span>
-                  </span>
-                  <span style={{textAlign: 'right'}}><Text type="supporting" color="secondary" hasTabularNumbers>{group.shared ? `≤ ${size(group.bytes)}` : size(group.bytes)}</Text></span>
-                  <span style={{textAlign: 'right'}}><Text type="supporting" color="secondary" hasTabularNumbers>{share(group.bytes, total)}</Text></span>
-                </button>
-              ))}
-            </VStack>
-            <Days columns={columns} groups={groups} point={point} dim={dim} />
-          </div>
-
-          {span.shared > 0 && (
-            <HStack gap={2} vAlign="center">
-              <Swatch color={pale('var(--color-data-neutral)')} />
-              <Text type="supporting" color="secondary">{`Pale, and ≤: ${SHARED}`}</Text>
+          {from && (
+            <HStack gap={2} vAlign="end" wrap="wrap">
+              <span style={{fontSize: 'var(--font-size-2xl)', fontWeight: 700, lineHeight: 1.2, fontVariantNumeric: 'tabular-nums', backgroundImage: `linear-gradient(90deg, ${GREEN}, ${TEAL})`, backgroundClip: 'text', color: 'transparent'}}>
+                {size(total)}
+              </span>
+              <Text color="secondary">{total ? `${machinesSaid}${sinceSaid}` : `nothing cleared${sinceSaid}`}</Text>
             </HStack>
           )}
-          <Text hasTabularNumbers>{span.shared > 0 ? `Exact part only: ${facts}` : facts}</Text>
+
+          {from && (
+            <div style={{display: 'grid', gridTemplateColumns: isNarrow ? 'minmax(0, 1fr)' : 'minmax(0, 1.2fr) minmax(0, 1fr)', gap: isNarrow ? 12 : 24, alignItems: 'end'}}>
+              <VStack gap={0}>
+                {groups.map((group, i) => (
+                  <button key={`${by} ${group.name}`} type="button" {...about(i)}
+                    style={{...BARE, display: 'grid', gridTemplateColumns: '10px minmax(0, 1.4fr) minmax(0, 1fr) 72px 34px', gap: 8, alignItems: 'center', textAlign: 'left', padding: '1px 4px', borderRadius: 'var(--radius-inner)', background: tip?.group === i ? RAIL : 'none', opacity: dim(i)}}>
+                    <Swatch color={colorOf(groups, i)} />
+                    <Text>{group.name}</Text>
+                    <span aria-hidden="true" style={{display: 'flex', height: 6, borderRadius: 'var(--radius-inner)', background: RAIL, overflow: 'hidden'}}>
+                      <span style={{height: '100%', width: `${Math.max((100 * group.bytes) / total, 0.6)}%`, background: colorOf(groups, i)}} />
+                    </span>
+                    <span style={{textAlign: 'right'}}><Text type="supporting" color="secondary" hasTabularNumbers>{size(group.bytes)}</Text></span>
+                    <span style={{textAlign: 'right'}}><Text type="supporting" color="secondary" hasTabularNumbers>{share(group.bytes, total)}</Text></span>
+                  </button>
+                ))}
+              </VStack>
+              <Days columns={columns} groups={groups} point={point} dim={dim} />
+            </div>
+          )}
+
+          {from && <Text hasTabularNumbers>{facts}</Text>}
+          {rest && <Text type="supporting" color="secondary">{rest}</Text>}
           <Text type="supporting" color="secondary">{notes}</Text>
         </VStack>
         <VisuallyHidden as="div">
@@ -157,7 +145,6 @@ export function DiskCard({disk: all}: {disk: Disk}) {
               <tr>
                 <th scope="col">{columns[0]?.weekly ? 'Week of' : 'Day'}</th>
                 {groups.map(g => <th key={g.name} scope="col">{g.name}</th>)}
-                {span.shared > 0 && <th scope="col">Of it counted with shared files</th>}
               </tr>
             </thead>
             <tbody>
@@ -165,7 +152,6 @@ export function DiskCard({disk: all}: {disk: Disk}) {
                 <tr key={d.day}>
                   <th scope="row">{dayName(d.day)}</th>
                   {groups.map((g, i) => <td key={g.name}>{size(d.parts.reduce((n, p) => n + (p.group === i ? p.bytes : 0), 0))}</td>)}
-                  {span.shared > 0 && <td>{size(d.shared)}</td>}
                 </tr>
               ))}
             </tbody>

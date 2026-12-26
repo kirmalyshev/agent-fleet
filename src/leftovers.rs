@@ -126,6 +126,32 @@ pub enum Step {
     Withdraw(String),
 }
 
+/// Puts the answer of `card` on its trees, once. True when the answer named one.
+fn apply_answer(ledger: &mut Ledger, card: Option<&Card>, now: DateTime<Utc>) -> bool {
+    let Some(c) = card else { return false };
+    let Some(answer) = &c.answer else {
+        return false;
+    };
+    if ledger.applied.as_ref() == Some(&c.id) {
+        return false;
+    }
+    let said = verdicts(answer, &listed(&c.question));
+    // One that names no tree: the card comes back, not at once.
+    if said.is_empty() {
+        ledger.raised = Some(now);
+    }
+    let named = !said.is_empty();
+    for (path, keep) in said {
+        let to = match keep {
+            true => Stage::Kept,
+            false => Stage::GivenUp { at: now },
+        };
+        ledger.put(&path, to);
+    }
+    ledger.applied = Some(c.id.clone());
+    named
+}
+
 /// What a pass does, and the ledger after it.
 pub fn plan(
     trees: &[Tree],
@@ -138,26 +164,7 @@ pub fn plan(
     ledger
         .trees
         .retain(|p, s| *s == Stage::Kept || trees.iter().any(|t| t.path == *p));
-    let mut answered = false;
-    if let Some(c) = card
-        && let Some(answer) = &c.answer
-        && ledger.applied.as_ref() != Some(&c.id)
-    {
-        let said = verdicts(answer, &listed(&c.question));
-        // One that names no tree: the card comes back, not at once.
-        answered = !said.is_empty();
-        if !answered {
-            ledger.raised = Some(now);
-        }
-        for (path, keep) in said {
-            let to = match keep {
-                true => Stage::Kept,
-                false => Stage::GivenUp { at: now },
-            };
-            ledger.put(&path, to);
-        }
-        ledger.applied = Some(c.id.clone());
-    }
+    let answered = apply_answer(&mut ledger, card, now);
     for t in trees {
         let due = |at: &DateTime<Utc>| now - *at >= ANSWER_IN;
         let lead = || {
@@ -253,6 +260,10 @@ fn gives_up(
             Ok(())
         }
         Some(Stage::Card { .. }) if is_root => Ok(()),
+        Some(Stage::Card { .. }) => Err(
+            "it is on the operator's card with no answer: until then only the root coordinator \
+             gives it up",
+        ),
         Some(_) => Err("only the one asked about it, or the root coordinator, gives it up"),
         None => Err("the host asked nobody about it"),
     }
@@ -270,13 +281,18 @@ pub fn may_give_up(
 ) -> Result<(), String> {
     let tree = crate::scan::real(path);
     let file = data_dir.join("ownerless.json");
-    let ledger: Ledger = std::fs::read_to_string(&file)
+    let mut ledger: Ledger = std::fs::read_to_string(&file)
         .map_err(|e| e.to_string())
         .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
         .map_err(|e| format!("{}: {e}", file.display()))?;
     let known = |p: &String| crate::scan::real(p) == tree;
+    // An answer on the card counts from the moment it is given, not from the next pass.
+    apply_answer(&mut ledger, card_of(s, host).as_ref(), Utc::now());
     let stage = ledger.trees.iter().find(|(p, _)| known(p)).map(|(_, s)| s);
-    gives_up(stage, caller, s.coordinator()).map_err(|why| format!("{tree}: {why}"))?;
+    gives_up(stage, caller, s.coordinator()).map_err(|why| {
+        let who = caller.unwrap_or("no agent's pane, and --as is not read");
+        format!("{tree}: {why} (run from: {who})")
+    })?;
     if !crate::doctor::ownerless(s, host)
         .iter()
         .any(|(_, w)| known(&w.state.path))
@@ -1288,6 +1304,45 @@ mod tests {
         // A held refusal of a tree that is gone by then says so.
         assert_eq!(after_hold("/", "why".into()), (false, "why".into()));
         assert!(after_hold("/no/such/tree", "why".into()).0);
+    }
+
+    /// #1830: the operator's answer on the card lets the tree go before the host's pass has
+    /// written it down; a `keep` holds it.
+    #[test]
+    fn a_give_up_counts_a_card_answer_the_pass_has_not_applied() {
+        let (_d, root, tree, mut s) = nobodys_tree();
+        let mut ledger = Ledger::default();
+        ledger
+            .trees
+            .insert(tree.clone(), Stage::Card { asked: true });
+        let text = serde_json::to_string(&ledger).unwrap();
+        std::fs::write(root.join("ownerless.json"), text).unwrap();
+        let question = format!("Keep or give up:\n1. {tree} | 1 MB");
+        let answered = |s: &mut State, at: i64, answer: &str| {
+            let raised = Known::AskRaised(
+                serde_json::from_value(serde_json::json!({
+                    "question": question, "cause": cause("h"),
+                }))
+                .unwrap(),
+            );
+            let mut ask = event("card", at, ActorKind::Host, raised, None);
+            ask.id = format!("card-{at}");
+            s.apply(&ask);
+            let body = serde_json::json!({ "answer": answer, "msg": "m" });
+            let body = Known::AskAnswered(serde_json::from_value(body).unwrap());
+            let re = format!("card-{at}");
+            s.apply(&event("said", at + 1, ActorKind::Human, body, Some(&re)));
+        };
+        let may = |s: &State| may_give_up(s, "h", &root, &tree, None);
+        let why = may(&s).unwrap_err();
+        assert!(
+            why.contains("card with no answer") && why.contains("--as is not read"),
+            "{why}"
+        );
+        answered(&mut s, 1, "give up all");
+        assert_eq!(may(&s), Ok(()));
+        answered(&mut s, 10, "keep 1");
+        assert!(may(&s).unwrap_err().contains("kept it"));
     }
 
     #[test]

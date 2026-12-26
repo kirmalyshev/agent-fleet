@@ -7,6 +7,11 @@ use crate::*;
 /// How long a command waits for the state of a hub that took its connection.
 const SLOW_HUB: std::time::Duration =
     std::time::Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+/// The pauses between the asks of a command that would else fold the replica.
+const SLOW_HUB_PAUSES: [std::time::Duration; 2] = [
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 5 }),
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 15 }),
+];
 
 /// `Ctx::resolve_agent` in a `state` already read.
 pub(crate) fn resolve_in(state: &Result<State>, name: &str) -> Result<String> {
@@ -22,7 +27,9 @@ pub(crate) fn resolve_in(state: &Result<State>, name: &str) -> Result<String> {
 
 impl tui::Fleet for Ctx {
     async fn snapshot(&self) -> Result<(State, Option<String>)> {
-        self.snapshot_state().await
+        // One ask: the screen is refreshed again anyway, and must not be written over.
+        let got = self.client()?.state_within(SLOW_HUB).await;
+        self.or_replica(got)
     }
 
     async fn flow(&self) -> Result<std::collections::BTreeMap<String, flow::ProjectFlow>> {
@@ -271,11 +278,17 @@ impl Ctx {
     /// The hub's state, or the local replica's with a note saying so when the hub is unreachable
     /// or hangs. A caller that writes or decides must not take a failed read for "no state".
     pub(crate) async fn snapshot_state(&self) -> Result<(State, Option<String>)> {
+        let got = self.state_waiting().await;
+        self.or_replica(got)
+    }
+
+    /// `got`, or the local replica's state when it says the hub is unreachable or hangs.
+    fn or_replica(&self, got: Result<State>) -> Result<(State, Option<String>)> {
         let unreachable = |err: &anyhow::Error| {
             err.downcast_ref::<reqwest::Error>()
                 .is_some_and(|e| e.is_connect() || e.is_timeout())
         };
-        match self.client()?.state_within(SLOW_HUB).await {
+        match got {
             Ok(s) => Ok((s, None)),
             // Only an unreachable hub falls back; a 401 or a 500 is a problem to see, not hide.
             Err(err) if unreachable(&err) && self.paths.replica().exists() => {
@@ -318,7 +331,18 @@ impl Ctx {
 
     /// The local replica's state, with a note that names why (`err`) and its age.
     fn replica_state(&self, err: &anyhow::Error) -> Result<(State, Option<String>)> {
-        let s = State::fold(&self.replica_events()?);
+        // A page at a time: the whole log at once is over a GB on a long-lived replica (#2030).
+        let replica = self.replica()?;
+        let mut s = State::default();
+        let mut after: Option<String> = None;
+        loop {
+            let page = replica.after(after.as_deref(), 1000)?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.id.clone());
+            for e in &page {
+                s.apply(e);
+            }
+        }
         let age = s
             .last
             .as_deref()
@@ -329,11 +353,34 @@ impl Ctx {
         Ok((s, Some(note)))
     }
 
-    /// The local replica's log, without what the hub has refused since the host last ran.
-    fn replica_events(&self) -> Result<Vec<Event>> {
+    /// The local replica, without what the hub has refused since the host last ran.
+    fn replica(&self) -> Result<Store> {
         let replica = Store::open(&self.paths.replica())?;
         self.client()?.apply_verdicts(&replica)?;
-        replica.all()
+        Ok(replica)
+    }
+
+    /// The hub's state, asked again after a pause while the hub is up but does not answer:
+    /// folding the replica in its place costs a core and slows that hub further (#2030).
+    async fn state_waiting(&self) -> Result<State> {
+        let client = self.client()?;
+        for pause in SLOW_HUB_PAUSES {
+            match client.state_within(SLOW_HUB).await {
+                Err(err)
+                    if err
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.is_timeout() && !e.is_connect()) =>
+                {
+                    eprintln!(
+                        "agent-fleet: the hub is slow; asking again in {} s",
+                        pause.as_secs()
+                    );
+                    tokio::time::sleep(pause).await;
+                }
+                r => return r,
+            }
+        }
+        client.state_within(SLOW_HUB).await
     }
 
     /// The hub's event log, or the local replica's when the hub is unreachable.
@@ -344,7 +391,7 @@ impl Ctx {
         };
         match self.client()?.all_events().await {
             Ok(events) => Ok(events),
-            Err(err) if unreachable(&err) && self.paths.replica().exists() => self.replica_events(),
+            Err(err) if unreachable(&err) && self.paths.replica().exists() => self.replica()?.all(),
             Err(err) => Err(err),
         }
     }
@@ -656,6 +703,61 @@ mod tests {
         let down = ctx_with_replica(dir.path(), "http://127.0.0.1:1", &["ps"]);
         let s = down.state_to_show().await.unwrap();
         assert!(s.agents.contains_key("agent:h/s/b"));
+    }
+
+    #[tokio::test]
+    async fn a_hub_slow_once_is_asked_again_before_the_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listener, url) = hung_hub().await;
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow_once = axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        tokio::time::sleep(SLOW_HUB * 3).await;
+                    }
+                    next.run(req).await
+                }
+            },
+        );
+        let app = hub::router(hub::Hub::new(store).unwrap(), "tok".into()).layer(slow_once);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let ctx = ctx_with_replica(dir.path(), &url, &["ps"]);
+        let (s, note) = ctx.snapshot_state().await.unwrap();
+        assert_eq!(note, None);
+        assert!(
+            !s.agents.contains_key("agent:h/s/b"),
+            "the hub's, not the replica's"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replica_longer_than_a_page_is_folded_to_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_with_replica(dir.path(), "http://127.0.0.1:1", &["ps"]);
+        let replica = Store::open(&ctx.paths.replica()).unwrap();
+        for i in 0..1000 {
+            let up = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::AgentUp(crate::event::AgentUp {
+                    agent: format!("agent:h/s/n-{i}"),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: None,
+                }),
+            );
+            replica.append(&up.into_event()).unwrap();
+        }
+        let (s, note) = ctx.snapshot_state().await.unwrap();
+        assert!(note.is_some());
+        assert_eq!(s.agents.len(), 1001);
     }
 
     /// An agent seldom repeats a tell that failed: a hub that hangs must not lose it (#1374).
