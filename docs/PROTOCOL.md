@@ -2574,7 +2574,8 @@ run the host stopped before `/exit` spends no try. A session herdr does not name
 a second scan. It holds the pane as a restart does, tries three starts, then
 gives up. The agent gets one `INFO`; its leads get one message a pass naming every agent that
 is not put right and why, once each. No `restart.requested` or `restart.result` is written.
-The stages are in `<data dir>/right.json`.
+The stages are in `<data dir>/right.json`. After claude's exit dialog, which it shows for background
+work, no new `/exit` is typed for 30 minutes.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it

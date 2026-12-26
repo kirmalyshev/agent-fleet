@@ -1499,7 +1499,7 @@ mod tests {
         for n in 1..=3 {
             f.host.right_move(AGENT, &crate::right::Move::Seen(at));
             f.host
-                .right_move(AGENT, &crate::right::Move::Begin("gone".into()));
+                .right_move(AGENT, &crate::right::Move::Begin("gone".into(), Utc::now()));
             f.host.right_move(AGENT, &crate::right::Move::Cut);
             match stage(&f) {
                 Some(crate::right::Stage::Due { tries, .. }) => assert_eq!(tries, n),
@@ -1571,7 +1571,7 @@ mod tests {
         f.host
             .right_move(AGENT, &crate::right::Move::Seen(Utc::now()));
         f.host
-            .right_move(AGENT, &crate::right::Move::Begin("cut".into()));
+            .right_move(AGENT, &crate::right::Move::Begin("cut".into(), Utc::now()));
         let run = Run {
             agent: AGENT.into(),
             by: AGENT.into(),
@@ -1671,6 +1671,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn after_the_exit_dialog_no_new_exit_is_typed_for_half_an_hour() {
+        let (f, _repo) = bare(|f| {
+            f.stays = true;
+            f.dialog = true;
+        })
+        .await;
+        let mut looked = Default::default();
+        passes(&f, &mut looked, 3).await;
+        let asked = |f: &Fx| f.fake.lock().unwrap().keys.len();
+        assert_eq!(asked(&f), 1, "one /exit, one esc");
+        let Some(crate::right::Stage::Due {
+            tries: 0,
+            not_before: Some(until),
+            ..
+        }) = stage(&f)
+        else {
+            panic!("{:?}", stage(&f));
+        };
+        assert!(until > Utc::now() + chrono::Duration::minutes(29));
+        // The half hour over.
+        if let Some(crate::right::Stage::Due { not_before, .. }) =
+            f.host.restarts.lock().unwrap().right.get_mut(AGENT)
+        {
+            *not_before = Some(Utc::now());
+        }
+        passes(&f, &mut looked, 1).await;
+        assert_eq!(asked(&f), 2);
+    }
+
+    #[tokio::test]
     async fn a_run_cut_before_exit_spends_no_try() {
         let (f, _repo) = bare(|f| f.status = "working".into()).await;
         f.host
@@ -1678,7 +1708,7 @@ mod tests {
         for n in 0..4 {
             let id = format!("cut{n}");
             f.host
-                .right_move(AGENT, &crate::right::Move::Begin(id.clone()));
+                .right_move(AGENT, &crate::right::Move::Begin(id.clone(), Utc::now()));
             let run = Run {
                 agent: AGENT.into(),
                 by: AGENT.into(),

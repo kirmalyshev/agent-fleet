@@ -13,7 +13,13 @@ pub const TRIES: u32 = 3;
 #[serde(tag = "stage", rename_all = "snake_case")]
 pub enum Stage {
     /// To be put right once it comes to rest. `since`: when it was first seen.
-    Due { tries: u32, since: DateTime<Utc> },
+    Due {
+        tries: u32,
+        since: DateTime<Utc>,
+        /// No run before this: claude showed its exit dialog at the last `/exit`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        not_before: Option<DateTime<Utc>>,
+    },
     /// The restart run `run` works on it.
     Running {
         tries: u32,
@@ -28,7 +34,10 @@ pub enum Stage {
 pub enum Move {
     /// Its program runs bare and may be put right.
     Seen(DateTime<Utc>),
-    Begin(String),
+    /// A run starts, at that time.
+    Begin(String, DateTime<Utc>),
+    /// Its program had background work to stop: not left, and not asked again before then.
+    Busy(String, DateTime<Utc>),
     /// The run typed nothing that counts: try again later.
     Refused(String),
     Failed(String, String),
@@ -48,16 +57,32 @@ impl Stage {
             (None, Move::Seen(at)) => Some(S::Due {
                 tries: 0,
                 since: *at,
+                not_before: None,
             }),
-            (Some(S::Due { tries, since }), Move::Begin(run)) => Some(S::Running {
+            (
+                Some(S::Due {
+                    tries,
+                    since,
+                    not_before,
+                }),
+                Move::Begin(run, at),
+            ) if not_before.is_none_or(|t| *at >= t) => Some(S::Running {
                 tries: *tries,
                 since: *since,
                 run: run.clone(),
             }),
+            (Some(S::Running { tries, since, run }), Move::Busy(of, until)) if run == of => {
+                Some(S::Due {
+                    tries: *tries,
+                    since: *since,
+                    not_before: Some(*until),
+                })
+            }
             (Some(S::Running { tries, since, run }), Move::Refused(of)) if run == of => {
                 Some(S::Due {
                     tries: *tries,
                     since: *since,
+                    not_before: None,
                 })
             }
             (Some(S::Running { run, .. }), Move::Failed(of, why)) if run == of => {
@@ -67,6 +92,7 @@ impl Stage {
                 n if n < TRIES => S::Due {
                     tries: n,
                     since: *since,
+                    not_before: None,
                 },
                 _ => S::GivenUp {
                     why: format!("the host stopped under its restart {TRIES} times"),
@@ -119,7 +145,17 @@ mod tests {
     fn the_recovery_table_lists_every_legal_move_and_no_other() {
         use Stage as S;
         let at = DateTime::<Utc>::default();
-        let due = |tries| S::Due { tries, since: at };
+        let due = |tries| S::Due {
+            tries,
+            since: at,
+            not_before: None,
+        };
+        let later = at + chrono::Duration::minutes(30);
+        let held = S::Due {
+            tries: 0,
+            since: at,
+            not_before: Some(later),
+        };
         let running = |tries| S::Running {
             tries,
             since: at,
@@ -129,7 +165,7 @@ mod tests {
         let cut = gave("the host stopped under its restart 3 times");
         let moves = [
             Move::Seen(at),
-            Move::Begin("r".into()),
+            Move::Begin("r".into(), at),
             Move::Refused("r".into()),
             Move::Failed("r".into(), "w".into()),
             Move::Cut,
@@ -138,6 +174,9 @@ mod tests {
             Move::Refused("older".into()),
             Move::Failed("older".into(), "w".into()),
             Move::Done("older".into()),
+            Move::Busy("r".into(), later),
+            Move::Busy("older".into(), later),
+            Move::Begin("r".into(), later),
         ];
         let legal = [
             (None, 0, Some(due(0))),
@@ -152,6 +191,10 @@ mod tests {
             (Some(running(0)), 5, None),
             (Some(running(2)), 5, None),
             (Some(gave("w")), 6, None),
+            (Some(due(0)), 12, Some(running(0))),
+            (Some(running(0)), 10, Some(held.clone())),
+            (Some(held.clone()), 12, Some(running(0))),
+            (Some(held.clone()), 6, None),
         ];
         let stages = [
             None,
@@ -159,6 +202,7 @@ mod tests {
             Some(running(0)),
             Some(running(2)),
             Some(gave("w")),
+            Some(held.clone()),
         ];
         for from in &stages {
             for (i, m) in moves.iter().enumerate() {
