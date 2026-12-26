@@ -1,6 +1,6 @@
 // Invented data: the goals of one invented shop, with the hard cases of the approved pictures.
 import type {Board} from '../src/board.ts';
-import type {History, NoGoal, Reached, GoalPage, GoalRow, GoalsBoard, GoalTask} from '../src/goals.ts';
+import type {Decisions, History, NoGoal, Reached, GoalPage, GoalRow, GoalsBoard, GoalTask} from '../src/goals.ts';
 import {BOARD} from './fixture.ts';
 
 const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
@@ -133,6 +133,23 @@ export function goalPage(): GoalPage {
       {id: 'd3', question: 'Which countries must work on the first day?', words: 'All five. Do not start with one.', noted: {by: agent('checkout-lead'), said: 'chat'}, at: ago(D), version: 2},
     ],
     decisionsAll: 7,
+  };
+}
+
+/** A project's decisions page. */
+export function decisions(): Decisions {
+  const made = goalPage().decisions!;
+  return {
+    project: 'storefront',
+    chatSince: ago(2 * D),
+    counts: {open: 2, made: 13, struck: 1},
+    open: [{ask: 'q1'}, {goal: {id: GIFT_ID, text: 'Product pages open in under a second on a phone.'}, kind: 'close'}],
+    groups: [
+      {goal: {id: CHECKOUT, text: WORDS}, decisions: [{...made[0], canStrike: true}, {...made[1], canUndo: true}, {...made[2], canStrike: true}, {id: 'd4', question: 'Turn old invoices into text?', words: 'Yes, that is worth 40 euros', at: ago(9 * D), was: 'No.'}]},
+      {decisions: [{id: 'd5', question: 'Update the payment library before the holidays?', words: 'Wait until January', at: ago(3 * D)}]},
+    ],
+    comments: [{id: 'c1', question: 'Show tax as its own line?', words: 'What do other shops do?', at: ago(4 * D), markedBy: agent('prices-lead')}],
+    byLeads: 23,
   };
 }
 

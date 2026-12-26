@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Page, Route} from 'playwright';
 import type {Board} from '../src/board.ts';
-import {agent, change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, history, noGoal, proposedPage, reached, WORDS, withGoals} from './goalsFixture.ts';
+import {agent, change, CHECKOUT, closing, GIFT, GIFT_ID, decisions, goalPage, history, noGoal, proposedPage, reached, WORDS, withGoals} from './goalsFixture.ts';
 import {fakeHub, overflow} from './harness.ts';
 
 let board: Board = withGoals();
@@ -15,6 +15,7 @@ const {open} = fakeHub((path, query) => {
   if (path === '/board/goals/history') return history();
   if (path === '/board/goals/reached') return reached();
   if (path === '/board/goals/none') return noGoal();
+  if (path === '/board/goals/decisions') return decisions();
   if (path === '/board/goals/goal') return query?.get('id') === GIFT_ID ? gift : page;
 });
 beforeEach(() => {
@@ -457,4 +458,62 @@ test('the Inbox counts no question where only a goal waits', () =>
     // With only goals in it, the Inbox has no prompt field: Start new is how something is started.
     await tab.getByRole('button', {name: /Start new/}).click();
     await tab.getByRole('dialog').waitFor();
+  }));
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`a project’s decisions: struck out, taken back, and a comment made a decision, on ${name}`, () =>
+    at('goals', size, async (tab, sent) => {
+      await tab.getByRole('link', {name: 'Decisions: 2 open, 13 made'}).click();
+      await tab.getByRole('heading', {name: 'Decisions', exact: true}).waitFor();
+      await tab.getByText('2 open, 13 made, 1 struck out. All goals of storefront.').waitFor();
+      await tab.getByText('Is this goal reached?').waitFor();
+      await tab.getByText('No goal: for all of storefront').waitFor();
+      await tab.getByText('1 older').click();
+      await tab.getByRole('button', {name: 'Show the earlier words'}).click();
+      await tab.getByText('“No.”').waitFor();
+      await fits(tab);
+      await tab.getByRole('button', {name: 'Strike out'}).first().click();
+      await until(tab, () => sent.length === 1);
+      assert.deepEqual(without(sent[0]), {do: 'strike', note: 'd1'});
+      await tab.getByRole('button', {name: 'Undo', exact: true}).click();
+      await until(tab, () => sent.length === 2);
+      assert.deepEqual(without(sent[1]), {do: 'undo', strike: 's1'});
+      await tab.getByRole('button', {name: 'Show them'}).first().click();
+      await tab.getByRole('button', {name: 'It is a decision'}).click();
+      await until(tab, () => sent.length === 3);
+      assert.deepEqual(without(sent[2]), {do: 'is-decision', answer: 'c1'});
+      // The leads' answers name nobody, and are not said to be the person's.
+      await tab.getByRole('button', {name: 'Show them'}).click();
+      await tab.getByText('Answered by a lead', {exact: false}).first().waitFor();
+      await fits(tab);
+      await tab.getByPlaceholder('Filter').fill('holidays');
+      await tab.getByText('0 open, 1 made, 0 struck out with “holidays”.', {exact: false}).waitFor();
+    }));
+}
+
+test('while the hub reads its book, no number is drawn and the page says the hub’s words', () =>
+  at('goals', COMPUTER, async tab => {
+    for (const p of board.goals!.projects) delete p.decisions.made;
+    await tab.route('**/board/goals/decisions*', route => route.fulfill({status: 503, json: {error: 'reading the log'}}));
+    await tab.getByRole('link', {name: 'Decisions: 2 open', exact: true}).click();
+    await tab.getByText('The hub says: reading the log. Asking again.').waitFor();
+  }, /503/));
+
+test('the Inbox’s lines of what was written down are struck out or cleared', () =>
+  at('inbox', COMPUTER, async (tab, sent) => {
+    board.goals!.noted = [{id: 'n1', words: 'Keep paying by invoice, but only for firms.', project: 'storefront', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead'), said: 'chat', at: new Date().toISOString()}];
+    await tab.getByText('Written down as said by you 1').waitFor();
+    await tab.getByRole('button', {name: 'Strike out'}).click();
+    await until(tab, () => sent.length === 1);
+    await tab.getByRole('button', {name: 'Clear from the list: Keep paying by invoice, but only for firms.'}).click();
+    await until(tab, () => sent.length === 2);
+    assert.deepEqual(sent.map(without), [{do: 'strike', note: 'n1'}, {do: 'clear', note: 'n1'}]);
+    await fits(tab);
+  }));
+
+test('a goal’s page has its newest decisions and the way to all of them', () =>
+  at(goal, COMPUTER, async tab => {
+    await tab.getByText('“Keep paying by invoice, but only for firms.”').waitFor();
+    await tab.getByRole('link', {name: 'All 7'}).click();
+    await tab.getByRole('heading', {name: 'Decisions', exact: true}).waitFor();
   }));
