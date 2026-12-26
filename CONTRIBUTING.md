@@ -174,7 +174,8 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/cmdline.rs` | Command lines: a word quoted for a shell, a line cut for a notice, the end of an output (`tail`), a word found in a text, the path of this program to start it again, the commit it was built from. |
 | `src/lock.rs` | File locks between programs of this machine: taken at once, within a time limit, or waited for. |
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
-| `src/forge.rs` | Which forge a repository is on: `[forge."owner/repo"]`, else its checkout's `origin`. `for_proof` before a delete, `to_ask` for every other call. |
+| `src/forge/open.rs` | An open pull request and its checks, as every forge's answer is read into. |
+| `src/forge.rs` | Which forge a repository is on: `[forge."owner/repo"]`, else its checkout's `origin`. `for_proof` before a delete, `to_ask` for every other call. And what a forge is asked (issues, pull requests), answered in `src/forge/`. |
 | `src/git.rs` | How the fleet starts `git` on a repository it names: which of the caller's variables reach it, and no optional lock. |
 | `src/heavy.rs` | The machine-wide heavy-job queue (`run --heavy`): the `[heavy]` config, the ticket and running-mark lock-dir layout, and the flock-guarded admission rule (memory and swap floor, load, spacing). |
 | `src/scan/open_files.rs` | What a process has open or stands in: the `lsof` or `/proc` probe, the wait for a tree to come free, each process's cwd. |
@@ -203,7 +204,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/standin.rs` | A test stand-in (#1801): whether a tmux tree in an agent's own scratch is proven that agent's, so `kill` and `retire` may end what goes by an agent's name; read from the processes, again before each signal. Linux only. |
 | `src/tempscan.rs` | `doctor`'s temp-dir report (#1179): folders in the temp roots over a limit, with size, proven owner and whether it is up. Report only. |
 | `src/starts.rs` | The record of how each agent was started (#2215): one file per agent in the data dir, its readers' three answers, its move on a rename and its removal. No secret in it. |
-| `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal, size. |
+| `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal (folders this user locked inside too), size. |
 | `src/tokens.rs` | The token ledger (#1721), `tokens.db` in the host's data dir: which session and tasks each agent had, one row per answer, the incremental reading of transcripts, the totals due, and the count before a claude folder is removed. |
 | `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
 | `src/sweep/tmp.rs` | The disk sweep's pass over old leftovers directly under `/tmp` and, on Linux, `$TMPDIR` (#1477), and when a tmpfs is pressure. |

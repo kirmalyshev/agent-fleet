@@ -408,6 +408,20 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
             .unwrap();
         assert_eq!(!out.status.success(), refused, "{thread}: {out:?}");
     }
+    // Through `run` its job is still the agent's thread's: no sign-in address either (#2227).
+    let through = link(&code);
+    let args: Vec<_> = through.get_args().map(ToOwned::to_owned).collect();
+    let mut run = Command::new(through.get_program());
+    run.args(["run", "--heavy", "--", env!("CARGO_BIN_EXE_agent-fleet")])
+        .args(args);
+    for (key, value) in through.get_envs() {
+        match value {
+            Some(v) => run.env(key, v),
+            None => run.env_remove(key),
+        };
+    }
+    let out = run.env("T3CODE_THREAD_ID", "th-1").output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
 
     for browser in [None, Some(std::path::Path::new("false"))] {
         let text = ui(&code, browser);
@@ -2694,4 +2708,114 @@ fn a_leads_ready_of_its_workers_head_is_refused_and_writes_nothing() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// #2227: the coordinator in its chat writes as the coordinator, and a pane opened by a
+/// terminal server that was started from the chat does not. Nothing the fleet starts is handed
+/// the chat's id.
+#[test]
+fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("coordinator-seat.json"),
+        r#"{"version":1,"attempt":"a","state":"seated","session":"fleet","program":"claude",
+            "url":"http://127.0.0.1:1","token_file":"/none","thread":"mcp:chat"}"#,
+    )
+    .unwrap();
+    let sock = HubSocket::new();
+    let addr = sock.addr.clone();
+    let command = |args: &[&str], pane: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        cmd.args(args)
+            .env("HOME", dir.path())
+            .env("AGENT_FLEET_HOME", &data)
+            .env("AGENT_FLEET_HOST", "h")
+            .env("AGENT_FLEET_HUB", format!("http://{addr}"))
+            .env("T3CODE_THREAD_ID", "mcp:chat");
+        for var in [
+            "AGENT_FLEET_AGENT",
+            "AGENT_FLEET_INSTANCE",
+            "AGENT_FLEET_TOKEN_FILE",
+            "HERDR_ENV",
+            "HERDR_PANE_ID",
+            "HERDR_SESSION",
+            "HERDR_SOCKET_PATH",
+            "TMUX",
+            "TMUX_PANE",
+            "ORCA_PANE_KEY",
+        ] {
+            cmd.env_remove(var);
+        }
+        if let Some(pane) = pane {
+            cmd.env("TMUX_PANE", pane);
+        }
+        cmd
+    };
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let db = data.join("hub.db");
+    let hub = ["hub", "--listen", &addr, "--db", db.to_str().unwrap()];
+    let _hub = Kill(sock.spawn(&mut command(&hub, None)));
+    // Who the hub was told each question is from.
+    let senders = || -> Vec<String> {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut rows = conn
+            .prepare("SELECT json FROM events WHERE type = 'ask.raised'")
+            .unwrap();
+        rows.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|json| {
+                let e: serde_json::Value = serde_json::from_str(&json.unwrap()).unwrap();
+                e["actor"]["id"].as_str().unwrap().to_string()
+            })
+            .collect()
+    };
+    let ask = [
+        "ask",
+        "task:p/1",
+        "Ship it now?",
+        "--rule",
+        "money",
+        "--why",
+        "A test.",
+    ];
+
+    let out = command(&ask, Some("%1")).output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("who is writing"), "{said}");
+    assert_eq!(senders(), [""; 0]);
+
+    let out = command(&ask, None).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(senders(), ["agent:h/fleet/coordinator"]);
+
+    // A job the chat starts is the chat's own, in the foreground and detached.
+    let program = env!("CARGO_BIN_EXE_agent-fleet");
+    let mut run = vec!["run", "--heavy", "--", program];
+    run.extend(ask);
+    run[5] = "task:p/2";
+    let out = command(&run, None).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(senders(), ["agent:h/fleet/coordinator"; 2]);
+    run[1] = "--detach";
+    run[5] = "task:p/3";
+    let out = command(&run, None).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while senders().len() < 3 {
+        assert!(
+            std::time::Instant::now() < until,
+            "the detached job asked nothing"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(senders(), ["agent:h/fleet/coordinator"; 3]);
 }
