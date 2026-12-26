@@ -188,7 +188,7 @@ impl Setup<'_> {
             machine: self.machine,
             checkout: self.checkout,
             tick: self.tick,
-            gh_limit: crate::forge::github::LIMIT,
+            gh_limit: crate::forge::LIMIT,
         }
     }
 }

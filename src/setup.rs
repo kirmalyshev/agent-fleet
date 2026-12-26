@@ -52,7 +52,7 @@ const GH_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// `mux` and `lsof` (#1882). It only reads: nothing is installed or signed in. `mux` is `None`
 /// when `fleet.toml` names none that can be read.
 pub fn missing(path: &std::ffi::OsStr, mux: Option<MuxKind>) -> Vec<Missing> {
-    let (gh, lsof) = (crate::forge::github::bin(), crate::scan::lsof_path());
+    let (gh, lsof) = (crate::forge::program(), crate::scan::lsof_path());
     missing_within(path, mux, &gh, lsof, GH_LIMIT)
 }
 
