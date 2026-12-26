@@ -8560,6 +8560,20 @@
               ],
               "description": "The lead's own sentences on where it stands."
             },
+            "start": {
+              "description": "The Start new text it was written from (the `re` of its `goal.created`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "versions": {
+              "description": "One for each version of the words, the first first. The words of the old ones stay in the\nlog, under the event each names.",
+              "items": {
+                "$ref": "#/$defs/Version"
+              },
+              "type": "array"
+            },
             "waits": {
               "additionalProperties": {
                 "$ref": "#/$defs/GoalWait"
@@ -14479,6 +14493,38 @@
               "type": "object"
             }
           ]
+        },
+        "Version": {
+          "description": "What a version of a goal's words keeps once a newer one stands.",
+          "properties": {
+            "accepted": {
+              "description": "The person said yes to it.",
+              "type": "boolean"
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "from": {
+              "description": "The event that holds its words: `goal.created`, `goal.changed` or `goal.change_proposed`.",
+              "type": "string"
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "from",
+            "by",
+            "at"
+          ],
+          "type": "object"
         },
         "Wait": {
           "description": "One report waiting on its lead.",

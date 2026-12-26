@@ -1,5 +1,5 @@
 // One row of the list of work sent to the coordinator, from the board or from a chat (#2192).
-import {useLayoutEffect, useRef, useState} from 'react';
+import {useLayoutEffect, useRef, useState, type ReactNode} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {IconButton} from '@astryxdesign/core/IconButton';
@@ -29,9 +29,11 @@ export type Line = {
   report?: string;
   /** Why it could not be cleared, or why it is not delivered. */
   note?: string;
+  /** The board's own task of this line; a chat's has none. */
+  given?: Given;
 };
 
-export const ofGiven = (g: Given): Line => ({id: g.id, state: g.state, says: taskSays(g), text: g.text, since: g.since, from: [], agents: g.agents ?? [], report: g.answer ?? undefined});
+export const ofGiven = (g: Given): Line => ({id: g.id, state: g.state, says: taskSays(g), text: g.text, since: g.since, from: [], agents: g.agents ?? [], report: g.answer ?? undefined, given: g});
 
 export const ofChat = (t: ChatTask): Line => ({
   id: t.id,
@@ -114,7 +116,7 @@ function AgentRow({agent, depth}: {agent: Started; depth: number}) {
 }
 
 /** `hasHosts`: the fleet has more than one machine, so the line names the agent's. */
-export function TaskRow({line, skew, hasHosts, onClear}: {line: Line; skew: number; hasHosts: boolean; onClear?: (button: HTMLElement, isKeys: boolean) => void}) {
+export function TaskRow({line, skew, hasHosts, onClear, under}: {line: Line; skew: number; hasHosts: boolean; onClear?: (button: HTMLElement, isKeys: boolean) => void; under?: ReactNode}) {
   const {says, text, agents} = line;
   // The agent that does the work: the last of its tree; '+N' opens the task's others.
   const tree = startedTree(agents);
@@ -164,6 +166,7 @@ export function TaskRow({line, skew, hasHosts, onClear}: {line: Line; skew: numb
           {line.report && <Report text={line.report} />}
         </div>
       )}
+      {under}
     </VStack>
   );
 }
