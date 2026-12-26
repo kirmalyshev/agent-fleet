@@ -383,7 +383,9 @@ halves in one.
    installs it on Linux and Apple Silicon. It needs a deploy key with write access to the tap, the
    secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment `homebrew-tap`, which must admit the tag
    pattern `[0-9]*.[0-9]*.[0-9]*`.
-5. The desktop app's installers are signed and added to that release on a Mac:
+5. After it is out, check from outside that a Mac finds it: `git ls-remote --tags origin
+   'refs/tags/build-<commit>'` of the release's commit answers, as `update.rs` asks.
+6. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md).
 
 **A release did not come:** look at the run of `Release` first (nothing to release, a build already
@@ -459,7 +461,7 @@ CI must be green before a PR merges.
 
 On a push to `main` the release binary is built as `cargo install` does on a host: for Linux x86_64
 by the `binary` job, for macOS arm64 by `binary-macos`, only once `build-macos` of that commit passed. Once every other job is green, `publish` attests the
-two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept, and those of
-the newest 3 releases.
+two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept, and that of every
+released commit.
 A commit whose run was dropped or not green has no build, nor has one GitHub refuses the job's token
 because its workflow files differ from `main`'s; a later one holds its changes.

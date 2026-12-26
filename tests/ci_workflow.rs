@@ -587,11 +587,11 @@ fn the_cleanup_of_builds_never_deletes_a_release() {
 
 /// A Mac takes a release only when its commit has a `build-` tag (`update.rs`).
 #[test]
-fn the_cleanup_of_builds_keeps_those_of_the_newest_releases() {
+fn the_cleanup_of_builds_keeps_that_of_every_released_commit() {
     let text = workflow();
     let publish = job(&text, "publish");
     for part in [
-        "sort -V | tail -n 3 |",
+        "| .commit.sha')",
         "case \"$released\" in *\"${tag#build-}\"*) continue ;; esac",
     ] {
         assert!(publish.contains(part), "{part}");

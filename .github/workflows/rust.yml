@@ -585,14 +585,13 @@ jobs:
           if behind; then skip; fi
           exit 1
         fi
-    # And those of the newest 3 releases: without its `build-` tag no Mac takes a release
+    # And that of every released commit: without its `build-` tag no Mac takes a release
     # (`update.rs`).
     - name: Keep the newest 20
       timeout-minutes: 3
       run: |
         released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[]
-          | select(.name | test("^v?[0-9]+[.][0-9]+[.][0-9]+$")) | "\(.name | ltrimstr("v")) \(.commit.sha)"' |
-          sort -V | tail -n 3 | cut -d' ' -f2)
+          | select(.name | test("^v?[0-9]+[.][0-9]+[.][0-9]+$")) | .commit.sha')
         gh release list --limit 200 --json tagName,createdAt --jq '[.[]
           | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[20:][].tagName' |
         while read -r tag; do
