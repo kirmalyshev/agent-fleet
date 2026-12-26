@@ -551,6 +551,16 @@ impl T3Code {
         }
     }
 
+    /// The MCP session the server holds for us: a restarted one knows none, and gives another.
+    pub(super) async fn server(&self) -> Result<String> {
+        self.session().await
+    }
+
+    /// Whether `pane`'s thread is still open on the server.
+    pub(super) async fn lists(&self, pane: &str) -> Result<bool> {
+        Ok(self.poll().await?.contains_key(pane))
+    }
+
     async fn poll(&self) -> Result<Panes> {
         let entries = self.ledger.snapshot();
         let listed = self.threads().await?;

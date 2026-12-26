@@ -33,6 +33,11 @@ pub(crate) use t3code::{
 };
 pub(crate) use tmux::Tmux;
 
+/// Which run of a multiplexer's server answers: equal before and after means it did not end and
+/// come back in between. Compared, never read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServerId(String);
+
 /// Which multiplexer a host runs its agents in: machine fleet.toml
 /// `mux = "herdr" | "orca" | "tmux" | "t3code"`.
 #[derive(Clone, Debug)]
@@ -61,6 +66,30 @@ impl PartialEq for Mux {
 }
 
 impl Mux {
+    /// The server that answers now; `Err` when that cannot be told. herdr's process at its
+    /// socket, tmux's server process, Orca's runtime, T3 Code's MCP session, each of which ends
+    /// with its server.
+    pub(crate) async fn server(&self) -> Result<ServerId> {
+        match self {
+            Mux::Herdr(sock) => herdr::server(sock).await,
+            Mux::Orca(o) => o.server().await,
+            Mux::Tmux(t) => t.server().await,
+            Mux::T3Code(t) => t.server().await,
+        }
+        .map(ServerId)
+    }
+
+    /// Whether the multiplexer lists `pane` now; `Err` when it does not say. No server is no
+    /// list on tmux, so `false` alone proves no close: `server` must answer the same after it.
+    pub(crate) async fn lists(&self, pane: &str) -> Result<bool> {
+        match self {
+            Mux::Herdr(_) => herdr::lists(self, pane).await,
+            Mux::Orca(o) => Ok(o.panes().await?.contains_key(pane)),
+            Mux::Tmux(t) => t.lists(pane).await,
+            Mux::T3Code(t) => t.lists(pane).await,
+        }
+    }
+
     /// Whether the backend implements `agent.rename`; the host reports it as `renames`. The match
     /// is exhaustive: a new backend must answer here, and implement the call, first (#759).
     pub fn renames(&self) -> bool {
@@ -129,6 +158,16 @@ impl Mux {
         let mut o = Orca::new(bin.into());
         o.instance = instance.to_string();
         Mux::Orca(Arc::new(o))
+    }
+
+    /// Which multiplexer it is, as `[mux]` spells it.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Mux::Herdr(_) => "herdr",
+            Mux::Orca(_) => "orca",
+            Mux::Tmux(_) => "tmux",
+            Mux::T3Code(_) => "t3code",
+        }
     }
 
     /// For the host's start line: `herdr=<socket>`, as it always read, `orca=<cli>`, or

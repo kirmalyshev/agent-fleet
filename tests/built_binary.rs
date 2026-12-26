@@ -1484,6 +1484,57 @@ fn a_tell_is_read_only_once_the_transcript_shows_it_whatever_command_looks() {
     }
 }
 
+/// #2247: the last line of `read`, stderr in the same stream, names every tell it marked, and
+/// `read --again` shows their texts again and writes nothing.
+#[test]
+fn a_cut_read_still_names_its_tells_and_shows_them_again() {
+    use std::io::Read as _;
+    let fleet = ReviewHub::start(&[]);
+    let me = "agent:h/s/me";
+    for (n, name) in [(1, "me"), (2, "lead")] {
+        let up = serde_json::json!({
+            "agent": format!("agent:h/s/{name}"), "host": "h", "kind": "claude", "state": "working",
+        });
+        fleet.post(n, "host:h", "agent.up", up, None);
+    }
+    for (n, kind) in [(11, "GO"), (12, "INFO")] {
+        let sent = serde_json::json!({
+            "to": me, "kind": kind, "ref": "o/r#1", "text": format!("tell number {n}"),
+        });
+        fleet.post(n, "agent:h/s/lead", "msg.sent", sent, None);
+    }
+    // Both streams in one pipe, as `2>&1` gives an agent.
+    let run = |args: &[&str]| {
+        let (mut rx, tx) = std::io::pipe().unwrap();
+        let mut c = fleet.cli();
+        c.args(["--as", me])
+            .args(args)
+            .stdout(tx.try_clone().unwrap())
+            .stderr(tx);
+        let mut child = c.spawn().unwrap();
+        drop(c);
+        let mut out = String::new();
+        rx.read_to_string(&mut out).unwrap();
+        assert!(child.wait().unwrap().success(), "{out}");
+        out
+    };
+    let first = run(&["read"]);
+    assert_eq!(
+        first.lines().last().unwrap(),
+        "marked read: 2 tells: lead GO o/r#1, lead INFO o/r#1. See them again: \
+         agent-fleet read --again",
+        "{first}"
+    );
+    let before = fleet.state()["mail"].clone();
+    let again = run(&["read", "--again"]);
+    assert!(
+        again.contains("tell number 11") && again.contains("tell number 12"),
+        "{again}"
+    );
+    assert!(!again.contains("msg.read"), "{again}");
+    assert_eq!(fleet.state()["mail"], before);
+}
+
 /// #1415: `ask` refuses a long question before anything is raised, and says where the rest goes.
 #[test]
 fn ask_refuses_a_question_over_300_characters() {
@@ -2407,4 +2458,157 @@ fn a_batch_finds_a_checkout_known_only_by_the_hosts_flag() {
     std::fs::write(data.join("served-repos.json"), served).unwrap();
     let err = dry();
     assert!(!err.contains(refused), "{err}");
+}
+
+/// #2252: a lead's READY of a head that stood in its worker's tree is refused with the worker's
+/// name and writes nothing.
+#[test]
+fn a_leads_ready_of_its_workers_head_is_refused_and_writes_nothing() {
+    use std::time::{Duration, Instant};
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let now = chrono::Utc::now().to_rfc3339();
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let (lead, dv) = ("agent:h/s/lead", "agent:h/s/dv");
+    let row = |n: u32, ty: &str, re: &str, data: serde_json::Value| {
+        let id = format!("01J000000000000000000000{n:02}");
+        let json = serde_json::json!({"id": id, "v": 1, "type": ty, "ts": now,
+            "actor": {"kind": "host", "id": "host:h"}, "project": "p", "data": data});
+        let mut json = json;
+        if !re.is_empty() {
+            json["re"] = re.into();
+        }
+        (id, ty.to_string(), json.to_string())
+    };
+    let up = |n, id: &str| {
+        row(
+            n,
+            "agent.up",
+            "",
+            serde_json::json!({"agent": id, "host": "h", "state": "idle"}),
+        )
+    };
+    let rows = [
+        up(1, lead),
+        up(2, dv),
+        row(
+            3,
+            "agent.role",
+            "",
+            serde_json::json!({"agent": lead, "level": "domain-lead"}),
+        ),
+        row(
+            4,
+            "agent.role",
+            "",
+            serde_json::json!({"agent": dv, "level": "implementer", "lead": lead}),
+        ),
+        row(
+            5,
+            "spawn.requested",
+            "",
+            serde_json::json!({"name": "dv", "agent": dv, "host": "h",
+            "session": "s", "repo": "o/r", "branch": "dv", "profile": "claude", "brief": "x",
+            "why": "work"}),
+        ),
+        row(
+            6,
+            "spawn.result",
+            "01J00000000000000000000005",
+            serde_json::json!({"agent": dv, "ok": true, "worktree": "/t/dv"}),
+        ),
+        row(
+            7,
+            "worktree.state",
+            "",
+            serde_json::json!({"host": "h", "path": "/t/dv", "repo": "/r",
+            "head": head, "unpushed": 0, "dirty": 0, "files": [], "last_commit": now}),
+        ),
+    ];
+    let db = h.join("hub.db");
+    let rows: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .map(|(i, t, j)| (i.as_str(), t.as_str(), j.as_str()))
+        .collect();
+    log(&db, &rows);
+    let gh = h.join("gh");
+    write_script(
+        &gh,
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*headRefOid*) echo {head} ;;\n*) echo '{{\"state\":\"OPEN\"}}' ;;\nesac\n"
+        ),
+    );
+    let sock = HubSocket::new();
+    let addr = sock.addr.clone();
+    let token = h.join("token");
+    let bin = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(["--token-file", token.to_str().unwrap()])
+            .args(args)
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env("AGENT_FLEET_GH", &gh)
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("HERDR_ENV");
+        c
+    };
+    let _hub = Kill(
+        sock.spawn(
+            bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        ),
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    while std::net::TcpStream::connect(&addr).is_err() || !token.exists() {
+        assert!(Instant::now() < until, "the hub did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let hub = format!("http://{addr}");
+    let tell = |who: &str, to: &str| {
+        let text = format!("done at {head}");
+        bin(&["--hub", &hub, "--host-name", "h", "--as", who])
+            .args(["tell", to, "READY", "o/r#7", &text])
+            .output()
+            .unwrap()
+    };
+    let state = || {
+        let token = std::fs::read_to_string(&token).unwrap();
+        http(&addr, "GET", token.trim(), "").1
+    };
+    let out = tell(lead, "dv");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("dv's tree") && err.contains("pass it on as INFO"),
+        "{err}"
+    );
+    assert!(!state().contains("\"kind\":\"READY\""));
+    let out = tell(dv, "lead");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The worker's READY reached the lead: a report waits until that is read.
+    let read = bin(&["--hub", &hub, "--host-name", "h", "--as", lead])
+        .arg("read")
+        .output()
+        .unwrap();
+    assert!(read.status.success());
+    let out = tell(lead, "dv");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
