@@ -472,6 +472,27 @@ mod tests {
         assert_eq!(seen(&s, &task), Seen::Failed(Some(older)));
     }
 
+    /// A hub from before the reporter was kept sends a report without it.
+    #[test]
+    fn a_report_with_no_reporter_passes_on_the_coordinators_card() {
+        for (asker, passes) in [(ROOT, true), (A, false)] {
+            let (mut s, task) = handed_in();
+            started(&mut s, &task);
+            let card = card(&mut s, asker);
+            tell(&mut s, ROOT, "human:board", "DONE", &task, &card);
+            let work = s.given_work.get_mut(&task).unwrap();
+            let GivenPhase::Answered { by, .. } = &mut work.phase else {
+                panic!("not reported");
+            };
+            *by = None;
+            assert_eq!(
+                matches!(seen(&s, &task), Seen::Card { .. }),
+                passes,
+                "{asker}"
+            );
+        }
+    }
+
     fn card(s: &mut State, by: &str) -> String {
         apply(
             s,

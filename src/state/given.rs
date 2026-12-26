@@ -152,7 +152,8 @@ pub enum Outcome {
 
 impl State {
     /// The card `setup`'s test `task` ends in: the ask its report names, raised after the task
-    /// by the coordinator who reported.
+    /// by the coordinator who reported; a report folded by an older hub names no reporter, so
+    /// then by the coordinator.
     pub(crate) fn test_card<'a>(&self, task: &str, work: &'a GivenWork) -> Option<&'a str> {
         let GivenPhase::Answered { words, by, .. } = &work.phase else {
             return None;
@@ -160,7 +161,8 @@ impl State {
         let card = words.trim();
         let ask = self.asks.get(card)?.ask();
         // Ids are ULIDs, so a card raised later sorts after the task.
-        let is_it = work.is_setup_test() && card > task && by.as_deref() == Some(&ask.by);
+        let by = by.as_deref().or_else(|| self.coordinator());
+        let is_it = work.is_setup_test() && card > task && by == Some(&ask.by);
         is_it.then_some(card)
     }
 
