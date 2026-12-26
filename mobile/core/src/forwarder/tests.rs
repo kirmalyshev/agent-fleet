@@ -188,14 +188,16 @@ async fn the_launch_address_sets_a_cookie_no_script_reads() {
     let path = format!("/__launch?k={}", f.secret.as_str());
     assert_eq!(f.launch_url(), format!("{}{path}", f.origin()));
     let said = says(&f, request(&f, &path, "").as_bytes()).await;
-    assert!(said.starts_with("HTTP/1.1 303 "), "{said}");
+    assert!(said.starts_with("HTTP/1.1 200 "), "{said}");
     let set = format!(
         "Set-Cookie: af_launch_{}={}; HttpOnly; SameSite=Strict; Path=/\r\n",
         f.port,
         f.secret.as_str()
     );
     assert!(said.contains(&set), "{said}");
-    assert!(said.contains("Location: /#token=phone\r\n"), "{said}");
+    // A redirect would take the Strict cookie's request for another site's (iOS).
+    assert!(!said.contains("Location:"), "{said}");
+    assert!(said.ends_with("content=\"0;url=/#token=phone\">"), "{said}");
     assert_eq!(stand.dialled.load(Ordering::SeqCst), 0);
     assert!(!format!("{f:?}").contains(f.secret.as_str()));
 }

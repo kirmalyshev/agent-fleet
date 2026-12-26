@@ -234,16 +234,19 @@ async fn serve(mut client: TcpStream, door: Arc<Door>, evicted: oneshot::Receive
         return;
     };
     match verdict {
-        Verdict::Refuse => answer(client, "403 Forbidden", "", "").await,
+        Verdict::Refuse => answer(client, "403 Forbidden", "", "text/plain", "").await,
         Verdict::Launch => {
-            // The board's page wants a token and sends it; the hub reads none from a phone.
+            // Not a redirect: the app's page starts this navigation, from another site, and iOS
+            // then sends no `SameSite=Strict` cookie with what a redirect leads to. A page of this
+            // origin moves on by itself, and that request is the site's own.
             let set = Zeroizing::new(format!(
-                "Set-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/\r\n\
-                 Location: /#token=phone\r\n",
+                "Set-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/\r\n",
                 door.cookie(),
                 door.secret.as_str()
             ));
-            answer(client, "303 See Other", &set, "").await;
+            // The board's page wants a token and sends it; the hub reads none from a phone.
+            let on = "<!doctype html><meta http-equiv=\"refresh\" content=\"0;url=/#token=phone\">";
+            answer(client, "200 OK", &set, "text/html", on).await;
         }
         Verdict::Carry => match noise::dial(&door.hub.peer(), &[]).await {
             Ok(tunnel) => {
@@ -255,15 +258,15 @@ async fn serve(mut client: TcpStream, door: Arc<Door>, evicted: oneshot::Receive
                     Failure::NotThisHub => "502 Bad Gateway",
                     Failure::Refused => "401 Unauthorized",
                 };
-                answer(client, status, "", &why.to_string()).await;
+                answer(client, status, "", "text/plain", &why.to_string()).await;
             }
         },
     }
 }
 
-async fn answer(mut client: TcpStream, status: &str, headers: &str, body: &str) {
+async fn answer(mut client: TcpStream, status: &str, headers: &str, kind: &str, body: &str) {
     let text = Zeroizing::new(format!(
-        "HTTP/1.1 {status}\r\n{headers}Content-Type: text/plain; charset=utf-8\r\n\
+        "HTTP/1.1 {status}\r\n{headers}Content-Type: {kind}; charset=utf-8\r\n\
          Content-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{body}",
         body.len()
     ));
