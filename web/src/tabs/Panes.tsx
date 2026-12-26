@@ -507,7 +507,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
       <div
         data-talk=""
         onFocus={event => setAnswering(!!question.current?.contains(event.target))}
-        style={room ? {position: 'fixed', insetInline: 0, top: room.top, height: room.height, zIndex: 1, background: 'var(--color-background-body)'} : {height: '100dvh'}}>
+        style={room ? {position: 'fixed', insetInline: 0, top: room.top, height: room.height, zIndex: 1, background: 'var(--color-background-body)'} : {height: '100%'}}>
         {main}
       </div>
     );

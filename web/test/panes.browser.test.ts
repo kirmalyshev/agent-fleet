@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Locator, Page, WebSocketRoute} from 'playwright';
 import {BOARD} from './fixture.ts';
+import {goalsBoard} from './goalsFixture.ts';
 import {fakeHub} from './harness.ts';
 import {arrived} from './fakeHub.ts';
 
@@ -935,3 +936,30 @@ test('an Enter while a word is still composed is sent, once', () =>
     await arrived(pane.said, 3);
     assert.deepEqual(pane.said, ['status', '\r', 'x'].map(text => ({type: 'text', text})));
   }));
+
+test('with goals a phone’s bar stands under the coordinator’s pane, and covers neither it nor what is over the keyboard', async () => {
+  board = {...BOARD, goals: goalsBoard(), given: {coordinator: seat.agent, sent: []}};
+  try {
+    await hub.open('#tab=kanban&token=good', PHONE, async page => {
+      await live(page);
+      await shows(page, count => count === 30);
+      const bar = page.getByRole('navigation', {name: 'Views'});
+      assert.equal(await bar.getByRole('link', {name: 'Coordinator'}).getAttribute('aria-current'), 'true');
+      const key = page.getByRole('button', {name: 'Esc'});
+      const {y} = (await bar.boundingBox())!;
+      for (const at of [key, page.getByText('Message the agent', {exact: true})]) {
+        const box = (await at.boundingBox())!;
+        assert.ok(box.y + box.height <= y, `${box.y + box.height} over ${y}`);
+        await inSight(page, at, 844);
+      }
+      const screen = (await page.locator('[data-talk]').boundingBox())!;
+      assert.ok(screen.y + screen.height <= y + 1, `${screen.y + screen.height} over ${y}`);
+      await page.locator('[data-pane]').tap();
+      await keyboard(page, 420);
+      await inSight(page, key, 420);
+      await inSight(page, page.getByRole('button', {name: 'Back'}), 420);
+    });
+  } finally {
+    board = BOARD;
+  }
+});
