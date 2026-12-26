@@ -69,7 +69,8 @@ pub struct Hub {
     db: Option<PathBuf>,
     /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
     images_version: u64,
-    /// Events applied since the log opened, counted here instead of scanning SQLite per poll.
+    /// The events in the log: counted when it opened and at each append, so that no request
+    /// counts them under the lock (#2363).
     events: u64,
     /// This hub process's unique start, part of `/board`'s ETag across restarts.
     board_start: String,
@@ -525,7 +526,7 @@ impl Hub {
     /// per answer — only the `log` fold is shared from `stats_gate` (#774).
     fn stats_hub(&self) -> anyhow::Result<Value> {
         let mut vitals = self.vitals();
-        vitals["events"] = json!(self.store.len()?);
+        vitals["events"] = json!(self.events);
         vitals["db_bytes"] = json!(self.store.bytes()?);
         Ok(vitals)
     }
@@ -8544,7 +8545,11 @@ console.log("ok");
         };
         assert_eq!(press(base.clone()).await["duplicate"], false);
         assert_eq!(press(base).await["duplicate"], true);
-        assert_eq!(shared.lock().unwrap().store.scans.get(), 0);
+        assert_eq!(
+            shared.lock().unwrap().store.scans.get(),
+            1,
+            "the count at the open"
+        );
 
         // A restarted hub whose fold no longer holds the tell finds it in the log.
         let mut h = open();
@@ -8552,7 +8557,11 @@ console.log("ok");
         let shared: Shared = Arc::new(Mutex::new(h));
         let base = serve_on(shared.clone()).await;
         assert_eq!(press(base).await["duplicate"], true);
-        assert_eq!(shared.lock().unwrap().store.scans.get(), 0);
+        assert_eq!(
+            shared.lock().unwrap().store.scans.get(),
+            1,
+            "the count at the open"
+        );
 
         // Appended after the search: the rows since are read under the lock.
         let seen = Searched::in_log(&db, format!("{PRESS_REF}p2")).unwrap();
@@ -8600,7 +8609,27 @@ console.log("ok");
         };
         assert_eq!(tell("agent:h/s/nobody").await, 400);
         assert_eq!(tell(old).await, 200);
-        assert_eq!(shared.lock().unwrap().store.scans.get(), 0);
+        assert_eq!(
+            shared.lock().unwrap().store.scans.get(),
+            1,
+            "the count at the open"
+        );
+    }
+
+    /// #2363: the vitals name the log's size as a count of it would, without counting.
+    #[test]
+    fn the_vitals_count_the_log_without_reading_it() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let role = serde_json::to_value(declares(root, Level::RootCoordinator, None)).unwrap();
+        h.submit(&role).unwrap();
+        // A replay is not another event.
+        h.submit(&role).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let scans = h.store.scans.get();
+        let said = h.stats_hub().unwrap()["events"].clone();
+        assert_eq!(h.store.scans.get(), scans);
+        assert_eq!(said, json!(h.store.len().unwrap()));
     }
 
     /// A task nothing rang for as long as `doctor` waits is said to be late.

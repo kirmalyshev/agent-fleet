@@ -359,7 +359,10 @@ impl Store {
         self.after(None, usize::MAX >> 1)
     }
 
+    /// Counts the rows: a whole index is read. The hub keeps its own count (`Hub::events`).
     pub fn len(&self) -> Result<u64> {
+        #[cfg(test)]
+        self.scans.set(self.scans.get() + 1);
         Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?)
