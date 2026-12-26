@@ -20,7 +20,7 @@ use tokio::sync::watch;
 
 use super::t3code::Unanswered;
 use super::taken::{self, Taken};
-use super::{Mux, NotTaken, Pane, Panes, Shot, T3Code, T3Settings};
+use super::{Mux, NotTaken, Pane, Panes, Question, Shot, T3Code, T3Settings};
 use crate::seat::{At, Place, Read};
 
 /// The chat's pane. No `:`, which would read as a herdr pane of a workspace.
@@ -192,6 +192,15 @@ impl Joined {
             ))
             .into()),
         }
+    }
+
+    /// `Mux::question`. A chat is never said to be clear unless its own side was asked, and
+    /// this build asks neither; every other pane is the agents' side's.
+    pub(super) async fn question(&self, pane: &str) -> Question {
+        if pane == SEAT_PANE || pane.starts_with(taken::PANE) {
+            return Question::Unread;
+        }
+        Box::pin(self.agents.question(pane)).await
     }
 
     /// `Mux::lists`: of the chat, its own side's word.
@@ -564,6 +573,15 @@ mod tests {
             std::fs::remove_file(&file).unwrap();
             assert_eq!(names().await, ["a"]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_chat_is_never_clear_unasked_and_other_panes_are_the_agents_sides() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = Mux::herdr("/s").with_seat(dir.path(), "s", "i");
+        assert_eq!(port.question(SEAT_PANE).await, Question::Unread);
+        assert_eq!(port.question("t3chat-mine").await, Question::Unread);
+        assert_eq!(port.question("w:1").await, Question::Clear);
     }
 
     /// Not run by `cargo test`: what one listing costs with and without the join.
