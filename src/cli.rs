@@ -1340,6 +1340,35 @@ pub(crate) enum DepCmd {
     Rm { task: String, on: String },
 }
 
+/// The derived parser lists every command in one function, whose frame in a debug build was 1.6 MiB
+/// when this was written: with the test's own, more than a test thread's 2 MiB. The program parses
+/// on its main thread, with 8. So a test parses on a thread of that size: in a test build these two
+/// stand before clap's in every `Cli::…` call.
+#[cfg(test)]
+impl Cli {
+    pub(crate) fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+        on_a_main_stack(|| <Self as Parser>::try_parse_from(args))
+    }
+
+    pub(crate) fn command() -> clap::Command {
+        on_a_main_stack(<Self as clap::CommandFactory>::command)
+    }
+}
+
+#[cfg(test)]
+fn on_a_main_stack<T: Send>(parse: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(8 << 20);
+        let parsed = thread.spawn_scoped(scope, parse).expect("a thread");
+        parsed.join().expect("the parse")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1441,11 +1470,18 @@ mod tests {
         found
     }
 
+    #[test]
+    fn a_thread_too_small_for_the_parser_parses_all_the_same() {
+        let small = std::thread::Builder::new().stack_size(512 << 10);
+        let parsed = small.spawn(|| Cli::try_parse_from(["agent-fleet", "ps"]).is_ok());
+        assert!(parsed.unwrap().join().unwrap());
+    }
+
     /// Fails on a command that this command line does not accept.
     fn accepted(commands: Vec<Vec<String>>) {
         use clap::error::ErrorKind;
         for words in commands {
-            let Err(e) = <Cli as CommandFactory>::command().try_get_matches_from(&words) else {
+            let Err(e) = Cli::command().try_get_matches_from(&words) else {
                 continue;
             };
             // The page may name a command without its arguments.
@@ -1476,7 +1512,7 @@ mod tests {
         let written = guide.matches("agent-fleet ").count();
         assert_eq!(commands.len(), written, "{commands:?}");
         accepted(commands);
-        let cli = <Cli as CommandFactory>::command();
+        let cli = Cli::command();
         let setup = cli.find_subcommand("setup").expect("setup");
         let flags: Vec<String> = setup
             .get_arguments()
