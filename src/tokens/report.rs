@@ -103,6 +103,171 @@ pub struct Report {
     pub days: Vec<DayRow>,
 }
 
+/// The days a task's number on the board counts, and a lead's (`view`).
+const BOARD_TASK_DAYS: u64 = crate::state::TOKEN_DAYS as u64;
+pub const BOARD_TEAM_DAYS: u64 = 7;
+/// The rows of the Stats card's two lists.
+const CARD_TASKS: usize = 5;
+const CARD_LEADS: usize = 10;
+/// The colours the card has; the models past them are one, `other`.
+const CARD_MODELS: usize = 7;
+
+/// A sum as the board draws it. A count is absent where it is unknown: a partial sum of nothing.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Shown {
+    pub output: Option<u64>,
+    /// All input: new, written to the cache and read from it.
+    pub input: Option<u64>,
+    /// Why the true numbers are higher; empty when these are whole.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub partial: BTreeSet<&'static str>,
+}
+
+impl Shown {
+    fn of(s: &Sum) -> Self {
+        let known = |n: u64| (n > 0 || s.partial.is_empty()).then_some(n);
+        Self {
+            output: known(s.output),
+            input: known(s.all_input()),
+            partial: s.partial.clone(),
+        }
+    }
+}
+
+impl Sum {
+    /// Nothing spent and nothing missed.
+    fn is_nothing(&self) -> bool {
+        self.output == 0 && self.all_input() == 0 && self.partial.is_empty()
+    }
+}
+
+/// The numbers `/board` carries: of each task it sends, and of each lead with its team.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OnBoard {
+    pub tasks: BTreeMap<String, Shown>,
+    /// Over the last `team_days` days.
+    pub teams: BTreeMap<String, Shown>,
+    pub team_days: u64,
+}
+
+/// `None` when nothing is counted: the board is then as it was.
+pub fn on_board<T>(state: &State, today: NaiveDate, sent: &BTreeMap<String, T>) -> Option<OnBoard> {
+    if state.tokens.days.is_empty() {
+        return None;
+    }
+    let tasks = report(state, today, BOARD_TASK_DAYS).tasks.into_iter();
+    let tasks = tasks.filter(|t| sent.contains_key(&t.task) && !t.sum.is_nothing());
+    let teams = report(state, today, BOARD_TEAM_DAYS).leads.into_iter();
+    let teams = teams.filter(|l| !l.sum.is_nothing());
+    Some(OnBoard {
+        tasks: tasks.map(|t| (t.task, Shown::of(&t.sum))).collect(),
+        teams: teams.map(|l| (l.lead, Shown::of(&l.sum))).collect(),
+        team_days: BOARD_TEAM_DAYS,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardRow {
+    pub id: String,
+    pub name: String,
+    #[serde(flatten)]
+    pub sum: Shown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardModel {
+    pub model: String,
+    pub output: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardDay {
+    pub day: NaiveDate,
+    /// Output by model, in the order of `Card::models`.
+    pub output: Vec<u64>,
+}
+
+/// `GET /tokens`: the Stats card.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Card {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub total: Shown,
+    /// Largest output first.
+    pub models: Vec<CardModel>,
+    pub days: Vec<CardDay>,
+    pub leads: Vec<CardRow>,
+    pub tasks: Vec<CardRow>,
+}
+
+/// `None` when nothing is counted in these days.
+pub fn card(state: &State, today: NaiveDate, days: u64) -> Option<Card> {
+    let r = report(state, today, days);
+    let (from, to) = (r.from?, r.to?);
+    let mut models: BTreeMap<&str, u64> = BTreeMap::new();
+    for d in &r.days {
+        let n = models.entry(&d.model).or_default();
+        *n = n.saturating_add(d.sum.output);
+    }
+    let mut models: Vec<CardModel> = models
+        .into_iter()
+        .map(|(model, output)| CardModel {
+            model: model.to_string(),
+            output,
+        })
+        .collect();
+    models.sort_by_key(|m| std::cmp::Reverse(m.output));
+    let mut by_day: BTreeMap<NaiveDate, Vec<u64>> = BTreeMap::new();
+    for d in &r.days {
+        let row = by_day.entry(d.day).or_insert_with(|| vec![0; models.len()]);
+        if let Some(i) = models.iter().position(|m| m.model == d.model) {
+            row[i] = d.sum.output;
+        }
+    }
+    if models.len() > CARD_MODELS {
+        let rest = models.split_off(CARD_MODELS - 1);
+        models.push(CardModel {
+            model: "other".into(),
+            output: rest.iter().map(|m| m.output).fold(0, u64::saturating_add),
+        });
+        for row in by_day.values_mut() {
+            let rest = row.split_off(CARD_MODELS - 1);
+            row.push(rest.into_iter().fold(0, u64::saturating_add));
+        }
+    }
+    let leads = r.leads.iter().filter(|l| !l.sum.is_nothing());
+    let tasks = r.tasks.iter().filter(|t| !t.sum.is_nothing());
+    Some(Card {
+        from,
+        to,
+        total: Shown::of(&r.total),
+        days: by_day
+            .into_iter()
+            .map(|(day, output)| CardDay { day, output })
+            .collect(),
+        leads: leads
+            .take(CARD_LEADS)
+            .map(|l| CardRow {
+                id: l.lead.clone(),
+                name: short(&l.lead).to_string(),
+                sum: Shown::of(&l.sum),
+            })
+            .collect(),
+        tasks: tasks
+            .take(CARD_TASKS)
+            .map(|t| {
+                let code = t.task.strip_prefix("task:").unwrap_or(&t.task);
+                CardRow {
+                    id: t.task.clone(),
+                    name: format!("{code} {}", t.title).trim_end().to_string(),
+                    sum: Shown::of(&t.sum),
+                }
+            })
+            .collect(),
+        models,
+    })
+}
+
 /// The counts of the `days` days that end at `today`.
 pub fn report(state: &State, today: NaiveDate, days: u64) -> Report {
     let start = today
@@ -351,5 +516,31 @@ mod tests {
         assert!(render(&all, true).contains("cache read"));
         assert_eq!(count(999_949), "999.9k");
         assert_eq!(count(999_950), "1.0M");
+    }
+
+    #[test]
+    fn what_the_board_draws_says_unknown_and_not_zero() {
+        let day = NaiveDate::from_ymd_opt(2026, 3, 9).unwrap();
+        let mut s = State::default();
+        let mut blind = entry("agent:h/s/w", Some("task:p/2"), 0);
+        blind.models.clear();
+        blind.gaps.insert(TokenGap::Program);
+        let rows = vec![entry("agent:h/s/w", Some("task:p/1"), 100), blind];
+        s.tokens.days.insert(day, rows);
+
+        let sent: BTreeMap<String, ()> = [("task:p/2".to_string(), ())].into();
+        let board = on_board(&s, day, &sent).unwrap();
+        assert_eq!(board.tasks.len(), 1, "only the tasks sent");
+        let blind = &board.tasks["task:p/2"];
+        assert_eq!((blind.output, blind.input), (None, None));
+        assert_eq!(blind.partial, BTreeSet::from([NO_COUNTS]));
+
+        let card = card(&s, day, 7).unwrap();
+        assert_eq!((card.total.output, card.total.input), (Some(100), Some(6)));
+        assert_eq!(card.models[0].output, 100);
+        assert_eq!(card.days[0].output, [100]);
+        assert_eq!(card.tasks[0].name, "p/1");
+        assert!(super::card(&State::default(), day, 7).is_none());
+        assert!(on_board(&State::default(), day, &sent).is_none());
     }
 }
