@@ -137,6 +137,48 @@ fn services_with_no_user_manager_are_refused_with_the_way_out_and_nothing_change
     assert!(!t.path().join(".config").exists(), "{said}");
 }
 
+/// #1901: a hub or a host made by hand, or in panes, is not moved to services.
+#[cfg(target_os = "linux")]
+#[test]
+fn services_for_a_fleet_that_already_runs_are_refused_and_nothing_changes() {
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let (bin, config, data) = (
+        t.path().join("bin"),
+        t.path().join("config"),
+        t.path().join("data"),
+    );
+    std::fs::create_dir_all(&bin).unwrap();
+    for name in ["git", "gh", "herdr", "lsof", "claude", "systemctl"] {
+        common::write_script(&bin.join(name), "#!/bin/sh\nexit 0\n");
+    }
+    let units = t.path().join(".config/systemd/user");
+    std::fs::create_dir_all(&units).unwrap();
+    std::fs::write(units.join("agent-fleet-hub.service"), "by hand\n").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["setup", "--service", "--agreed", "services"])
+        .env_clear()
+        .env("PATH", &bin)
+        .env("HOME", t.path())
+        .env("AGENT_FLEET_CONFIG_DIR", &config)
+        .env("AGENT_FLEET_HOME", &data)
+        .env("AGENT_FLEET_HUB", format!("http://127.0.0.1:{port}"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("cannot move it to services yet"), "{said}");
+    assert!(!config.exists() && !data.exists(), "{said}");
+    let unit = std::fs::read_to_string(units.join("agent-fleet-hub.service")).unwrap();
+    assert_eq!(unit, "by hand\n");
+}
+
 /// `await_gone` of scripts/setup-e2e.sh, run alone against `port` and the processes `pids`, with
 /// one second to wait. Whether it returned success, and what it said.
 fn await_gone(port: u16, pids: &[u32]) -> (bool, String) {
