@@ -1,11 +1,13 @@
-//! `found --take` and `found --release` (#2193): a chat of T3 Code becomes an agent of the
-//! fleet on the person's yes, and is given back. Both only write the file of taken chats
-//! (`mux/taken.rs`); the host lists the chat, records the adoption and sees it go.
+//! `found --propose`, `--take` and `--release` (#2193): the card that asks the person, a chat of
+//! T3 Code made an agent of the fleet on their yes, and given back. The last two only write the
+//! file of taken chats (`mux/taken.rs`); the host lists the chat, records the adoption and sees
+//! it go.
 
 use std::path::Path;
 use std::time::Duration;
 
 use crate::cli::FoundChange;
+use crate::event::AskRaised;
 use crate::mux::Chat;
 use crate::mux::taken::{self, Chat as Taken};
 use crate::state::AskState;
@@ -14,6 +16,41 @@ use crate::*;
 
 /// The answer of a card that lets chats be taken in.
 const YES: &str = "Take them in";
+/// What the person is told on the card, before their yes, with `release` of them: a card without
+/// each of these lines lets nothing be taken in, so no proposer words it for them.
+fn says(instance: &str, host: &str) -> [String; 4] {
+    let fleet = match instance {
+        "default" => String::new(),
+        named => format!("--instance {named} "),
+    };
+    [
+        "The fleet will write into each chat named here: one short line, when it is at rest, to \
+         say that a message waits. If a question opens in that very moment, T3 Code may take the \
+         line as your answer."
+            .into(),
+        "Each chat then works as an agent of the fleet, under its new name: it reads messages of \
+         other agents, may act on them, and writes to them. A chat that asks before commands \
+         still asks you. A chat with full access does not ask: a message can then lead it to run \
+         commands."
+            .into(),
+        "The fleet does not stop, close or clean up these chats, and does not change what they \
+         may do. Another chat is taken in only with another yes from you."
+            .into(),
+        format!("To take a chat out again, on {host}: agent-fleet {fleet}found --release <name>"),
+    ]
+}
+
+/// How the chat `name` stands on the card: what T3 Code says it asks before doing, never a guess.
+fn way(name: &str, mode: Option<&str>) -> String {
+    let way = match mode {
+        Some("approval-required") => "asks before commands".into(),
+        Some("full-access") => "full access".into(),
+        Some(other) => format!("not known (T3 Code says {other:?})"),
+        None => "not known".into(),
+    };
+    format!("chat {name}: {way}")
+}
+
 /// How long `--take` waits for the host, which reads its panes every 30 s.
 const WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 75 });
 
@@ -41,9 +78,88 @@ impl Line<'_> {
     }
 }
 
+/// One `--chat` of `--propose`: the six parts of a line, apart by spaces.
+fn parse(chat: &str) -> Result<Line<'_>> {
+    let parts: Vec<&str> = chat.split_whitespace().collect();
+    let [id, started, name, repo, profile, lead] = parts[..] else {
+        bail!("--chat {chat:?} is not `<id> <started> <name> <owner/repo> <profile> <lead>`");
+    };
+    Ok(Line {
+        id,
+        started,
+        name,
+        repo,
+        profile,
+        lead,
+    })
+}
+
+/// The card that asks the person about `chats`, each with its `way`: their lines, then `says`.
+fn card(chats: &[(Line, String)], says: &[String]) -> AskRaised {
+    let context: Vec<String> = chats
+        .iter()
+        .flat_map(|(line, way)| [line.text(), way.clone()])
+        .chain(says.iter().cloned())
+        .map(|l| format!("- {l}"))
+        .collect();
+    AskRaised {
+        question: match chats.len() {
+            1 => "Take this chat into the fleet?".into(),
+            n => format!("Take these {n} chats into the fleet?"),
+        },
+        options: vec![YES.into(), "Leave them".into()],
+        recommendation: None,
+        context: Some(context.join("\n")),
+        cause: None,
+        note_options: vec![],
+        not_urgent: false,
+        lead: None,
+        reference: None,
+        rule: Some("a chat joins the fleet only on your yes".into()),
+        why: Some("These are your own chats, which the fleet did not start.".into()),
+        addressee: None,
+        passes: vec![],
+    }
+}
+
+/// The chats T3 Code lists now, and the server and token they were read with.
+async fn listed(ctx: &Ctx) -> Result<(crate::mux::Chats, String, std::path::PathBuf)> {
+    let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)
+        .context("this machine has no fleet.toml")?;
+    let t3 = mux::t3_settings(&dir, &ctx.paths.dir)?
+        .context("this machine's fleet.toml has no [t3code] table")?;
+    let (url, token_file) = (t3.url.clone(), t3.token_file.clone());
+    let chats = crate::mux::T3Code::new(t3, &ctx.cli.instance)?
+        .chats()
+        .await?;
+    Ok((chats, url, token_file))
+}
+
+/// Raises the card for `chats` under `task`: always to the person, never to a lead. A chat that
+/// `--take` would refuse is refused here, before the person is asked.
+pub(crate) async fn propose(ctx: &Ctx, task: &str, chats: &[String]) -> Result<()> {
+    let lines = chats.iter().map(|c| parse(c)).collect::<Result<Vec<_>>>()?;
+    let (now, ..) = listed(ctx).await?;
+    let procs = crate::scan::table_wait().await;
+    let mut asked = Vec::new();
+    for line in lines {
+        let chat = takeable(&now.listed, &now.own, &ctx.paths.dir, line.id, line.started)?;
+        unmarked(procs.as_ref(), chat)?;
+        let way = way(line.name, chat.mode.as_deref());
+        asked.push((line, way));
+    }
+    let body = card(&asked, &says(&ctx.cli.instance, &ctx.host_name()));
+    let context = body.context.as_deref().unwrap_or_default();
+    if let Some(why) = crate::cli::tasks::wall_of_text(context) {
+        bail!("{why}");
+    }
+    ctx.task_event(task, Known::AskRaised(body)).await?;
+    Ok(())
+}
+
 /// Whether the person said yes to `line` on `card`. Only their own answer to the newest card
 /// that names the chat counts: not an agent's, not words written down on a withdrawn card.
-fn said_yes(s: &State, card: &str, line: &Line) -> Result<()> {
+fn said_yes(s: &State, card: &str, line: &Line, must: &[String]) -> Result<()> {
     let text = line.text();
     let Some(AskState::Answered(a)) = s.asks.get(card) else {
         bail!("card {card} is not answered");
@@ -58,13 +174,16 @@ fn said_yes(s: &State, card: &str, line: &Line) -> Result<()> {
         let context = ask.context.clone().unwrap_or_default();
         format!("{}\n{context}", ask.question)
     };
-    let names = |ask: &crate::state::Ask| {
-        lines(ask)
+    let holds = |want: &str| {
+        lines(&a.ask)
             .lines()
-            .any(|l| l.trim().trim_start_matches("- ") == text)
+            .any(|l| l.trim().trim_start_matches("- ") == want)
     };
-    if !names(&a.ask) {
+    if !holds(&text) {
         bail!("card {card} does not hold this line:\n{text}");
+    }
+    if let Some(missing) = must.iter().find(|m| !holds(m)) {
+        bail!("card {card} does not say this, so propose anew with --propose:\n{missing}");
     }
     let chat = format!("take {} ", line.id);
     if let Some((newer, _)) = s
@@ -120,6 +239,18 @@ pub(super) fn marked(procs: &crate::scan::Procs, program: &str, thread: &str) ->
     taken::chat_marked(processes, program, thread, crate::scan::env_value)
 }
 
+/// Refuses a chat whose program carries a pane's mark, where the processes can be read.
+fn unmarked(procs: Option<&crate::scan::Procs>, chat: &Chat) -> Result<()> {
+    if procs.is_some_and(|p| marked(p, &chat.program, &chat.id)) {
+        bail!(
+            "chat {} is not taken in: {}",
+            chat.id,
+            crate::seat::MARKED_CHAT
+        );
+    }
+    Ok(())
+}
+
 /// Why a chat of an untried program is not taken in.
 pub(super) const LISTED_ONLY: &str = "taking in a chat of its program was not tried";
 
@@ -145,7 +276,6 @@ pub(crate) async fn take(ctx: &Ctx, change: &FoundChange) -> Result<()> {
         profile: &profile,
         lead: &lead,
     };
-    said_yes(&s, &card, &line)?;
     let session = match &change.session {
         Some(session) => session.clone(),
         None => lead
@@ -164,20 +294,13 @@ pub(crate) async fn take(ctx: &Ctx, change: &FoundChange) -> Result<()> {
     if !s.lead_or_root(&lead) {
         bail!("{lead} is no lead");
     }
-    let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)
-        .context("this machine has no fleet.toml")?;
-    let t3 = mux::t3_settings(&dir, &ctx.paths.dir)?
-        .context("this machine's fleet.toml has no [t3code] table")?;
-    let (url, token_file) = (t3.url.clone(), t3.token_file.clone());
-    let chats = crate::mux::T3Code::new(t3, &ctx.cli.instance)?
-        .chats()
-        .await?;
+    let (chats, url, token_file) = listed(ctx).await?;
     let chat = takeable(&chats.listed, &chats.own, &ctx.paths.dir, &id, &started)?;
-    if let Some(procs) = crate::scan::table_wait().await
-        && marked(&procs, &chat.program, &chat.id)
-    {
-        bail!("chat {id} is not taken in: {}", crate::seat::MARKED_CHAT);
-    }
+    // The yes holds for the chat as the card said it: one that now asks for less is asked again.
+    let mut must = says(&ctx.cli.instance, &here).to_vec();
+    must.push(way(&name, chat.mode.as_deref()));
+    said_yes(&s, &card, &line, &must)?;
+    unmarked(crate::scan::table_wait().await.as_ref(), chat)?;
     let folder = chat.folder.clone().context("the chat has no folder")?;
     let found = crate::fleet_config::slug_of(Path::new(&folder));
     if !found.is_some_and(|f| f.eq_ignore_ascii_case(&repo)) {
@@ -292,12 +415,18 @@ pub(crate) async fn release(ctx: &Ctx, name: &str) -> Result<()> {
 /// no agent reads no tell; one refused write does not keep the others from hearing.
 async fn tell_senders(ctx: &Ctx, agent: &str, name: &str) -> Result<()> {
     let state = ctx.client()?.state().await?;
-    let me = ctx.me().await?;
+    let waiting: Vec<_> = state
+        .mail
+        .values()
+        .filter(|m| m.msg.to == agent && m.queued() && crate::event::is_agent_id(&m.msg.from))
+        .collect();
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    // The person, in a terminal of their own, is written as this machine.
+    let me = crate::cli::teardown::asker(ctx).await?;
     let mut failed = Ok(());
-    for m in state.mail.values() {
-        if m.msg.to != agent || !m.queued() || !crate::event::is_agent_id(&m.msg.from) {
-            continue;
-        }
+    for m in waiting {
         // One already in the chat was not lost with it.
         let fate = match m.state() {
             MailState::Delivered { .. } => "was put into its chat and is not marked read",

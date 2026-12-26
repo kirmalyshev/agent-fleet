@@ -1037,9 +1037,15 @@ pub(crate) enum Cmd {
 /// Taking a found T3 Code chat into the fleet, and giving it back (#2193).
 #[derive(clap::Args, Debug)]
 pub(crate) struct FoundChange {
-    /// Take this chat in, by its id. It needs every option below, and the person's yes: a card
-    /// for them whose text holds this line, answered `Take them in`:
-    /// `take <id> started <time> as <name> repo <owner/repo> profile <profile> lead <agent>`.
+    /// Ask the person about chats to take in: raises the card under this task, which says what
+    /// changes for them. Then `--take` each line on its yes.
+    #[arg(long, value_name = "TASK", requires = "chat", conflicts_with_all = ["take", "release"])]
+    pub propose: Option<String>,
+    /// With `--propose`, once for each chat: `<id> <started> <name> <owner/repo> <profile> <lead>`.
+    #[arg(long, value_name = "LINE", requires = "propose")]
+    pub chat: Vec<String>,
+    /// Take this chat in, by its id. It needs every option below, and the person's yes: the card
+    /// of `--propose` that names it, answered `Take them in`.
     #[arg(long, requires_all = ["started", "name", "repo", "profile", "lead", "card"])]
     pub take: Option<String>,
     /// When the chat started, as `found --json` says it.
