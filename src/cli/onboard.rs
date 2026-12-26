@@ -20,8 +20,11 @@ use crate::{doctor, fleet_config, kill, platform, setup, ui};
 
 mod board;
 mod made;
+mod run;
 mod steps;
+mod stop;
 
+pub(crate) use run::Agreed;
 pub(crate) use steps::Answers;
 
 /// What `setup --guide` prints: built in, so it is as old as the program that prints it.
