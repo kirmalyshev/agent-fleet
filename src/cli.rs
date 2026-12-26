@@ -284,6 +284,12 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: GoalCmd,
     },
+    /// The goals that are not closed: words, version, lead, state, what they wait for.
+    Goals {
+        /// Only those you lead.
+        #[arg(long)]
+        mine: bool,
+    },
     /// Dependencies between tasks: <task> is blocked by <on>.
     Dep {
         #[command(subcommand)]
@@ -1118,6 +1124,10 @@ pub(crate) enum GoalCmd {
         /// For work that was open already: the person accepts it or not. The coordinator only.
         #[arg(long)]
         proposed: bool,
+        /// The Start new text's event id, where the words are the person's own: without it the
+        /// goal stands as not accepted by them.
+        #[arg(long)]
+        re: Option<String>,
     },
     /// Give a goal to a lead.
     Give { goal: String, agent: String },

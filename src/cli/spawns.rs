@@ -566,6 +566,21 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             "agent-fleet: warning: your brief tells {name} to ask the operator; an implementer's question goes to its lead. Write \"bring it to me\""
         );
     }
+    // The work's goal stands first in the brief: a lead cannot confirm words it has not read.
+    let work_goal = (goal.as_deref().map(super::goals::goal_id))
+        // A caller with no name has no goal to pass on; the spawn says so further down.
+        .or_else(|| {
+            me.as_ref()
+                .ok()
+                .and_then(|a| super::goals::inherited(&state, &a.id))
+        });
+    let brief = match &work_goal {
+        Some(g) => {
+            let lead = matches!(d.level, Level::DomainLead | Level::ImplementationLead);
+            super::goals::brief_head(&state, g, lead)? + &brief
+        }
+        None => brief,
+    };
     if *dry_run {
         println!("spawn {target_ref} \"{}\"", issue.title);
         println!("rule      {}", d.why);
@@ -662,9 +677,6 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         mcp: mcp.clone(),
         why: d.why.clone(),
     };
-    if let Some(g) = goal {
-        super::goals::open_goal(&ctx.state().await?, &super::goals::goal_id(g))?;
-    }
     // An earlier run of this name may have left its task finished; this one opens it again.
     let reopens = issue_n
         .is_none()
@@ -688,6 +700,13 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     {
         eprintln!(
             "warning: {agent_id} is not named the reviewer of {slug}#{pr}, so its verdict will not count: {e:#}; run `agent-fleet reviewer {slug}#{pr} {agent_id}`"
+        );
+    }
+    // Queued or failed: the goal is not set, and nothing else would say so.
+    if let (Err(_), Some(g)) = (&waited, &work_goal) {
+        eprintln!(
+            "agent-fleet: {g} is not set on {task}; once {agent_id} is up: \
+             `agent-fleet task add {task} --to {agent_id} --goal {g}`"
         );
     }
     waited?;
@@ -751,11 +770,17 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             ),
         }
     }
-    if !no_wait {
-        let state = ctx.client()?.state().await?;
-        let explicit = goal.as_deref().map(super::goals::goal_id);
-        if let Some(g) = explicit.or_else(|| super::goals::inherited(&state, &me.id))
-            && let Err(e) = super::goals::hang(ctx, &me, &task, &g).await
+    // Not over a goal the task has, unless one was named.
+    if !no_wait && let Some(g) = &work_goal {
+        let has_one = ctx
+            .client()?
+            .state()
+            .await?
+            .tasks
+            .get(&task)
+            .is_some_and(|t| t.goal.is_some());
+        if (goal.is_some() || !has_one)
+            && let Err(e) = super::goals::hang(ctx, &me, &task, g).await
         {
             eprintln!("warning: {e:#}");
         }

@@ -1,10 +1,11 @@
-//! `agent-fleet goal`, and `--goal` on `task add`, `spawn` and a `GO` (#2130).
+//! `agent-fleet goal` and `goals`, and `--goal` on `task add`, `spawn` and a `GO` (#2130).
 //!
 //! The fold drops a goal event its writer may not write, in silence. So each is folded on the
 //! hub's state first, and written only if it changes what it is about.
 
 use std::collections::BTreeSet;
 
+use crate::state::{Goal, GoalPhase};
 use crate::*;
 
 /// `x` or `goal:x`.
@@ -15,26 +16,100 @@ pub(crate) fn goal_id(name: &str) -> String {
     }
 }
 
+/// Where a goal stands, for a refusal and for `goals`.
+fn stands(g: &Goal) -> String {
+    let phase = match g.phase() {
+        GoalPhase::Proposed => "proposed",
+        GoalPhase::Open => "open",
+        GoalPhase::Closing(_) => "asks to be closed",
+        GoalPhase::Reached { .. } => "reached",
+        GoalPhase::Dropped { .. } => "dropped",
+    };
+    let lead = g.answers().lead().unwrap_or("none");
+    format!("version {}, {phase}, lead {lead}", g.words.version)
+}
+
 /// Refuses a goal no task can hang on, before anything else is written.
-pub(crate) fn open_goal(state: &State, goal: &str) -> Result<()> {
+pub(crate) fn open_goal<'a>(state: &'a State, goal: &str) -> Result<&'a Goal> {
     match state.goals.get(goal) {
-        Some(g) if !g.phase().ended() => Ok(()),
-        Some(_) => bail!("{goal} is closed"),
-        None => bail!("no {goal}"),
+        Some(g) if !g.phase().ended() => Ok(g),
+        Some(g) => bail!("{goal} is closed ({})", stands(g)),
+        None => bail!("no {goal} (`agent-fleet goals` lists them)"),
     }
 }
 
-/// The one goal of the writer's own open tasks: work an agent makes is for the same goal.
+/// The goal new work of `me` is for, unnamed: the one of its own open tasks, else the one it
+/// leads. Never a proposed one, and no guess between two: that is said.
 pub(crate) fn inherited(state: &State, me: &str) -> Option<String> {
-    let mut goals = (state.tasks.values())
+    let taken_up = |id: &str| {
+        let g = state.goals.get(id);
+        g.is_some_and(|g| matches!(g.phase(), GoalPhase::Open | GoalPhase::Closing(_)))
+    };
+    let mut goals: BTreeSet<&str> = (state.tasks.values())
         .filter(|t| t.owner() == Some(me) && !t.state().is_terminal())
         .filter_map(|t| t.goal.as_ref())
         .map(|g| g.goal.as_str())
-        .filter(|g| open_goal(state, g).is_ok())
-        .collect::<BTreeSet<_>>()
-        .into_iter();
-    let goal = goals.next()?;
-    goals.next().is_none().then(|| goal.to_string())
+        .filter(|g| taken_up(g))
+        .collect();
+    if goals.is_empty() {
+        goals = (state.goals.iter())
+            .filter(|(id, g)| g.answers().lead() == Some(me) && taken_up(id))
+            .map(|(id, _)| id.as_str())
+            .collect();
+    }
+    if goals.len() > 1 {
+        let goals = Vec::from_iter(goals).join(", ");
+        eprintln!("agent-fleet: no goal set, you have several ({goals}): name it with --goal");
+        return None;
+    }
+    goals.pop_first().map(str::to_string)
+}
+
+/// What a brief starts with where the work has a goal.
+pub(crate) fn brief_head(state: &State, goal: &str, lead: bool) -> Result<String> {
+    let g = open_goal(state, goal)?;
+    let v = g.words.version;
+    let mut head = format!("Your goal, {goal} (version {v}): {}\n", g.words.text);
+    if let Some(known) = &g.words.known {
+        head += &format!("How we will know it: {known}\n");
+    }
+    if *g.phase() == GoalPhase::Proposed {
+        head += "Proposed: the person has not accepted it. Confirm nothing and change nothing \
+                 for it.\n";
+    } else if lead {
+        head += &format!(
+            "Confirm the words you work to (`agent-fleet goal confirm {goal} {v}`) and write \
+             `agent-fleet goal said {goal} \"...\"` when its state changes, not at each turn.\n"
+        );
+    }
+    Ok(head + "\n")
+}
+
+fn listed(state: &State, mine: Option<&str>) -> String {
+    let mut out = String::new();
+    for (id, g) in &state.goals {
+        if g.phase().ended() || mine.is_some_and(|me| g.answers().lead() != Some(me)) {
+            continue;
+        }
+        out += &format!("{id} ({})\n  {}\n", stands(g), g.words.text);
+        if let Some(known) = &g.words.known {
+            out += &format!("  known when: {known}\n");
+        }
+        for w in g.waits.values() {
+            out += &format!("  waits on {}: {}\n", w.on, w.what);
+        }
+    }
+    out
+}
+
+pub(crate) async fn goals(ctx: &Ctx) -> Result<()> {
+    let Cmd::Goals { mine } = &ctx.cli.cmd else {
+        unreachable!()
+    };
+    let me = if *mine { Some(ctx.me().await?) } else { None };
+    let state = ctx.state().await?;
+    print!("{}", listed(&state, me.as_ref().map(|a| a.id.as_str())));
+    Ok(())
 }
 
 /// The event if the fold takes it, else why not.
@@ -50,10 +125,9 @@ fn taken(state: &State, e: &Envelope<Known>, goal: &str) -> Result<()> {
              only the coordinator a proposed one"
         ),
         Some(g) => bail!(
-            "not taken: {goal} is at version {}, lead {}. Read the goal again; this may be for \
+            "not taken: {goal} is at {}. Read it again (`agent-fleet goals`); this may be for \
              its lead or a lead above it",
-            g.words.version,
-            g.answers().lead().unwrap_or("none")
+            stands(g)
         ),
     }
 }
@@ -62,7 +136,7 @@ fn taken(state: &State, e: &Envelope<Known>, goal: &str) -> Result<()> {
 pub(crate) async fn hang(ctx: &Ctx, me: &Actor, task: &str, goal: &str) -> Result<bool> {
     let client = ctx.client()?;
     let state = client.state().await?;
-    open_goal(&state, goal)?;
+    let stands = stands(open_goal(&state, goal)?);
     let on = |s: &State| {
         let g = s.tasks.get(task).and_then(|t| t.goal.as_ref());
         g.map(|g| g.goal.clone())
@@ -78,8 +152,8 @@ pub(crate) async fn hang(ctx: &Ctx, me: &Actor, task: &str, goal: &str) -> Resul
     after.apply(&e.clone().into_event());
     if on(&after).as_deref() != Some(goal) {
         bail!(
-            "{task} was not put under {goal}: its owner, who made it, a lead above either or \
-             the coordinator does that"
+            "{task} was not put under {goal} ({stands}): its owner, who made it, a lead above \
+             either or the coordinator does that"
         );
     }
     client.write_exclusive(&e).await?;
@@ -102,6 +176,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             text,
             known,
             proposed,
+            re: _,
         } => {
             let goal = goal_id(name);
             if state.goals.contains_key(&goal) {
@@ -142,7 +217,10 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         }
     };
     let project = (state.goals.get(&goal)).map_or(ctx.cli.project.clone(), |g| g.project.clone());
-    let e = Envelope::new(me, project, body);
+    let mut e = Envelope::new(me, project, body);
+    if let GoalCmd::Add { re, .. } = cmd {
+        e.re = re.clone();
+    }
     taken(&state, &e, &goal)?;
     let ty = e.body.type_name();
     client.write_exclusive(&e).await?;
@@ -164,8 +242,19 @@ mod tests {
         state.apply(&e.into_event());
     }
 
+    fn goal(state: &mut State, lead: &str, id: &str) {
+        let created = Known::GoalCreated(GoalCreated {
+            goal: id.into(),
+            project: "p".into(),
+            text: "t".into(),
+            known: None,
+            proposed: false,
+        });
+        says(state, lead, created, None);
+    }
+
     #[test]
-    fn work_an_agent_makes_is_for_the_one_goal_of_its_own_tasks() {
+    fn new_work_is_for_the_goal_of_the_writers_task_else_the_one_it_leads() {
         let mut s = State::default();
         let lead = "agent:h/s/lead";
         let role = Known::AgentRole(AgentRole {
@@ -175,33 +264,34 @@ mod tests {
             domain: None,
         });
         says(&mut s, lead, role, None);
-        for (n, task) in ["task:p/1", "task:p/2"].into_iter().enumerate() {
-            let goal = format!("goal:g{n}");
-            let created = Known::GoalCreated(GoalCreated {
-                goal: goal.clone(),
-                project: "p".into(),
-                text: "t".into(),
-                known: None,
-                proposed: false,
-            });
-            says(&mut s, lead, created, None);
-            let new = Known::TaskCreated(TaskCreated {
-                title: "t".into(),
-                url: None,
-            });
-            says(&mut s, lead, new, Some(task));
-            let assigned = Known::TaskAssigned(TaskAssigned {
-                agent: lead.into(),
-                lead: None,
-                expect: None,
-            });
-            says(&mut s, lead, assigned, Some(task));
-            assert_eq!(inherited(&s, lead), (n == 1).then(|| "goal:g0".to_string()));
-            let hung = Known::TaskGoalSet(TaskGoalSet { goal: Some(goal) });
-            says(&mut s, lead, hung, Some(task));
-        }
-        // Two goals: neither is taken for new work.
         assert_eq!(inherited(&s, lead), None);
+        goal(&mut s, lead, "goal:a");
+        assert_eq!(inherited(&s, lead).as_deref(), Some("goal:a"));
+        // Two it leads: no guess.
+        goal(&mut s, lead, "goal:b");
+        assert_eq!(inherited(&s, lead), None);
+        let new = Known::TaskCreated(TaskCreated {
+            title: "t".into(),
+            url: None,
+        });
+        says(&mut s, lead, new, Some("task:p/1"));
+        let assigned = Known::TaskAssigned(TaskAssigned {
+            agent: lead.into(),
+            lead: None,
+            expect: None,
+        });
+        says(&mut s, lead, assigned, Some("task:p/1"));
+        let hung = Known::TaskGoalSet(TaskGoalSet {
+            goal: Some("goal:b".into()),
+        });
+        says(&mut s, lead, hung, Some("task:p/1"));
+        assert_eq!(inherited(&s, lead).as_deref(), Some("goal:b"));
+        assert!(listed(&s, Some(lead)).contains("goal:a (version 1, open, lead agent:h/s/lead)"));
+        assert!(
+            brief_head(&s, "goal:b", true)
+                .unwrap()
+                .contains("goal confirm goal:b 1")
+        );
     }
 
     #[test]
@@ -219,6 +309,31 @@ mod tests {
             proposed: false,
         });
         assert!(taken(&s, &Envelope::new(actor, "p", body), "goal:a").is_err());
+        // A refusal of a goal that is there names its version and lead.
+        let mut s = State::default();
+        let lead = "agent:h/s/lead";
+        let role = Known::AgentRole(AgentRole {
+            agent: lead.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        says(&mut s, lead, role, None);
+        goal(&mut s, lead, "goal:a");
+        let stale = Known::GoalConfirmed(GoalConfirmed {
+            goal: "goal:a".into(),
+            version: 7,
+        });
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: lead.into(),
+        };
+        let why = taken(&s, &Envelope::new(actor, "p", stale), "goal:a").unwrap_err();
+        assert!(
+            why.to_string()
+                .contains("version 1, open, lead agent:h/s/lead"),
+            "{why}"
+        );
         assert_eq!(goal_id("a"), goal_id("goal:a"));
     }
 }

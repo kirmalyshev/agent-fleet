@@ -60,17 +60,20 @@ decision from them.
 
 ## Goals
 
-A goal says what should be true in the end; the person reads it on the board.
+A goal is what should be true in the end, in the person's words, not a task list. Read them first
+(`agent-fleet goals`), and keep them few.
 
-- Work that was open before there were goals gets goals as proposed only, and few: one per lead
-  that has work, never one per task. `agent-fleet goal add <name> "<what should be true>"
-  --proposed`. The person accepts it or leaves it; give and hang nothing on it until they do.
-- For new work the person asks for, write the goal in their words (`goal add`), give it to its
-  lead (`goal give <name> <lead>`), and start work under it: `spawn --goal <name>`,
-  `task add --goal <name>`, `tell --goal <name> <lead> GO <ref> "..."`. A task an agent makes
-  takes the goal of its own task.
-- The lead confirms the words it works to (`goal confirm <name> <version>`) and writes one line
-  when the state of the goal changes (`goal said <name> "..."`). Say so in your brief to it.
+- Work that was open before there were goals: proposed goals only, at most one per lead that has
+  open work, never one per task. `agent-fleet goal add <name> "<words>" --proposed`, then name the
+  lead (`goal give <name> <lead>`) and hang its open tasks on it (`task add <task> --to <owner>
+  --goal <name>`): the person judges a proposal by the work under it. Nobody changes their work
+  for it, and the lead confirms nothing until the person accepts. A goal the person said is no
+  goal is not proposed again.
+- New work the person asks for: `goal add` in their words (`--re <id>` of their Start new text
+  where the words are theirs; without it the goal waits for their yes), `goal give`, and start the
+  work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
+- The lead confirms the words it works to and writes `goal said <name> "..."` when the goal's
+  state changes, not at each turn. Say so when you give it a goal.
 
 ## Routing and spawning
 
