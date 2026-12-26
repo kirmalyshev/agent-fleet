@@ -1088,14 +1088,33 @@ async fn host_gone(ctx: &Ctx) -> Result<bool> {
     Ok(!host_runs(&ctx.paths.dir)? && !lately)
 }
 
-/// Whether the agent `id`, which the hub lists on this computer, is proven gone from it: no
-/// server of the multiplexer, no such pane, or nothing in the pane. Another computer's, and one
-/// that cannot be asked about, is taken as listed.
+/// What the multiplexer says of the pane listed for an agent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Seen {
+    /// No server runs, so nothing runs in it.
+    NoServer,
+    /// It could not be asked: nothing is proven.
+    NoAnswer,
+    Missing,
+    ShellOnly,
+    Busy,
+}
+
+/// Whether a listed agent is proven gone. `recorded_alive`: the program `setup` recorded for it
+/// still runs. `seen` is `None` for one with no [`mux_pane`], which no multiplexer can speak of. A rotated agent is a new program in the same pane, so the recorded one having
+/// ended proves nothing alone.
+fn proven_gone(recorded_alive: bool, seen: Option<Seen>) -> bool {
+    !recorded_alive && matches!(seen, Some(Seen::NoServer | Seen::Missing | Seen::ShellOnly))
+}
+
+/// The listed pane, when it is one a multiplexer can speak of: a T3 Code chat's is not.
+fn mux_pane(pane: Option<&str>) -> Option<&str> {
+    pane.filter(|p| !mux::chat_pane(p))
+}
+
+/// Whether the agent `id`, which the hub lists on this computer, is [`proven_gone`] from it.
+/// Another computer's is taken as listed. `mux` is `None` when no server runs.
 pub(super) async fn gone_from_here(ctx: &Ctx, mux: Option<&Mux>, made: &Made, id: &str) -> bool {
-    let program = made.pane(Role::Coordinator).and_then(|p| p.program);
-    if program.is_some_and(Proven::alive) {
-        return false;
-    }
     let here = agent_id::agent_place(id).is_some_and(|(host, _)| host == ctx.host_name());
     let Some(state) = state(ctx).await.filter(|_| here) else {
         return false;
@@ -1103,20 +1122,36 @@ pub(super) async fn gone_from_here(ctx: &Ctx, mux: Option<&Mux>, made: &Made, id
     let Some(agent) = state.agents.get(id) else {
         return false;
     };
-    let Some(mux) = mux else {
-        return true;
+    let seen = match (mux_pane(agent.pane.as_deref()), mux) {
+        (None, _) => None,
+        (Some(_), None) => Some(Seen::NoServer),
+        (Some(pane), Some(mux)) => Some(match read(mux, pane).await {
+            Ok(None) => Seen::Missing,
+            Ok(Some(now)) => {
+                let kind = agent.kind.as_deref().and_then(Program::of);
+                if nothing_runs(&now, kind.map(|p| p.process)) {
+                    Seen::ShellOnly
+                } else {
+                    Seen::Busy
+                }
+            }
+            Err(_) => Seen::NoAnswer,
+        }),
     };
-    let Some(pane) = agent.pane.as_deref() else {
-        return false;
-    };
-    match read(mux, pane).await {
-        Ok(now) => {
-            let kind = agent.kind.as_deref().and_then(Program::of);
-            nothing_runs(now.as_ref(), kind.map(|p| p.process))
-        }
-        // A server that cannot be asked proves nothing; the program `setup` saw there ended.
-        Err(_) => program.is_some(),
-    }
+    let program = made.pane(Role::Coordinator).and_then(|p| p.program);
+    proven_gone(program.is_some_and(Proven::alive), seen)
+}
+
+/// Whether only a shell is left in the pane read as `now`. A pane whose first process is the
+/// agent's own program `exe` runs it.
+fn nothing_runs(now: &Now, exe: Option<&str>) -> bool {
+    let first_is_it = now.shell.zip(exe).is_some_and(|(shell, exe)| {
+        crate::platform::argv(shell.pid)
+            .iter()
+            .take(2)
+            .any(|a| Path::new(a).file_name().is_some_and(|f| f == exe))
+    });
+    now.under.is_empty() && !first_is_it
 }
 
 /// [`gone_from_here`] for `setup --check`, which has no multiplexer open and starts none.
@@ -1141,21 +1176,6 @@ pub(super) async fn gone(ctx: &Ctx, dir: &Path, id: &str) -> bool {
         return false;
     };
     gone_from_here(ctx, Some(&mux), &made, id).await
-}
-
-/// Whether the pane read as `now` runs nothing: it is gone, or only its shell is left. A pane
-/// whose first process is the agent's own program `exe` runs it.
-fn nothing_runs(now: Option<&Now>, exe: Option<&str>) -> bool {
-    let Some(now) = now else {
-        return true;
-    };
-    let first_is_it = now.shell.zip(exe).is_some_and(|(shell, exe)| {
-        crate::platform::argv(shell.pid)
-            .iter()
-            .take(2)
-            .any(|a| Path::new(a).file_name().is_some_and(|f| f == exe))
-    });
-    now.under.is_empty() && !first_is_it
 }
 
 async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
@@ -2068,23 +2088,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pane_runs_nothing_when_it_is_gone_or_only_a_shell_is_left() {
+    fn gone_only_on_proof() {
+        use Seen::*;
+        // (the recorded program runs, what the pane says, gone)
+        for (alive, seen, gone) in [
+            (false, Some(NoServer), true),
+            (false, Some(Missing), true),
+            (false, Some(ShellOnly), true),
+            // After a rotation the recorded program has always ended.
+            (false, Some(Busy), false),
+            (false, Some(NoAnswer), false),
+            // No pane of a multiplexer, with or without a herdr server.
+            (false, None, false),
+            (true, Some(NoServer), false),
+            (true, Some(Missing), false),
+            (true, Some(ShellOnly), false),
+            (true, Some(Busy), false),
+            (true, Some(NoAnswer), false),
+            (true, None, false),
+        ] {
+            assert_eq!(proven_gone(alive, seen), gone, "{alive} {seen:?}");
+        }
+        // A T3 Code chat, the coordinator's seat or a taken one, counts as no pane.
+        assert_eq!(mux_pane(Some(mux::SEAT_PANE)), None);
+        assert_eq!(mux_pane(Some("t3chat-one")), None);
+        assert_eq!(mux_pane(None), None);
+        assert_eq!(mux_pane(Some("w:1")), Some("w:1"));
+    }
+
+    #[test]
+    fn a_pane_runs_nothing_when_only_a_shell_is_left() {
         let me = Proven::of(std::process::id()).unwrap();
         let bare = || Now {
             shell: Some(me),
             ..Now::default()
         };
-        assert!(nothing_runs(None, Some("claude")), "no such pane");
-        assert!(nothing_runs(Some(&bare()), Some("claude")), "only a shell");
+        assert!(nothing_runs(&bare(), Some("claude")), "only a shell");
         let busy = Now {
             under: vec![me],
             ..bare()
         };
-        assert!(!nothing_runs(Some(&busy), Some("claude")));
+        assert!(!nothing_runs(&busy, Some("claude")));
         // A pane with no shell between: its first process is the agent.
         let argv = crate::platform::argv(me.pid);
         let name = Path::new(&argv[0]).file_name().unwrap().to_str().unwrap();
-        assert!(!nothing_runs(Some(&bare()), Some(name)));
+        assert!(!nothing_runs(&bare(), Some(name)));
     }
 
     #[test]
