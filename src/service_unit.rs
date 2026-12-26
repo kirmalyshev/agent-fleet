@@ -116,8 +116,14 @@ mod tests {
             .filter_map(|(path, _)| path.split("/src/").last())
             .collect();
         callers.sort();
-        // chores reads a unit's state only; this file too.
-        let known = ["chores.rs", "cli/onboard/units.rs", "service_unit.rs"];
+        // chores reads a unit's state only; this file too. platform/linux.rs sets the limits
+        // of the agents' slices and drops the empty ones (#2216): no service's unit.
+        let known = [
+            "chores.rs",
+            "cli/onboard/units.rs",
+            "platform/linux.rs",
+            "service_unit.rs",
+        ];
         assert_eq!(
             callers, known,
             "a new caller of systemctl: does it change a unit?"
@@ -134,6 +140,12 @@ mod tests {
             assert!(!code.contains(&format!("\"{verb}\"")), "{verb}");
         }
         assert_eq!(code.matches("\"disable\"").count(), 1);
+        // The one stop there is of a slice with nothing in it.
+        let slices = include_str!("platform/linux.rs");
+        for verb in ["restart", "try-restart", "reload-or-restart", "kill"] {
+            assert!(!slices.contains(&format!("\"{verb}\"")), "{verb}");
+        }
+        assert_eq!(slices.matches("\"stop\"").count(), 1);
     }
 
     #[test]
