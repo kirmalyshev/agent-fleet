@@ -271,6 +271,12 @@ mod peer_tests {
         let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
         assert_eq!(super::peer_user(ends.0, ends.1), Some(me));
         drop(client);
+        // A test beside this one may be starting a program, which holds a copy of the socket
+        // until it runs: the close is then a moment late.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while super::peer_user(ends.0, ends.1).is_some() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert_eq!(super::peer_user(ends.0, ends.1), None);
     }
 }
