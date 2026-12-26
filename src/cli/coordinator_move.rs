@@ -87,6 +87,8 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
         "\nThe coordinator moves into a T3 Code chat (model {model}).\n\
          - The chat runs with FULL ACCESS: it runs commands on this computer without asking.\n\
          - The coordinator that runs now is ended first; its pane is closed.\n\
+         - The chat begins anew: it does not know the talk you had with the old coordinator. \
+         Tasks, questions and messages stay.\n\
          - While T3 Code is closed nobody hands out work, and nothing starts it after a restart.\n\
          - Back again: agent-fleet coordinator move --to herdr"
     );
@@ -101,7 +103,6 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     // The yes may have come an hour later.
     same_build(ctx, &host).await?;
     let token_file = data.join(seat::TOKEN);
-    mint(&t3, &data).await?;
     let place = Place {
         session,
         program: kind,
@@ -118,7 +119,7 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
         ) {
             bail!("the coordinator is being rotated: try again when that is done");
         }
-        if crash_return_under_way(&data, &root) {
+        if crash_return_under_way(&data, &root)? {
             bail!("the fleet is putting the coordinator right after a crash: try again after it");
         }
         if !matches!(
@@ -127,6 +128,8 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
         ) {
             bail!("another move began meanwhile");
         }
+        // After the last refusal: a session is made only for a move that begins.
+        mint(&t3, &data).await?;
         let seat = Seat::begin(place);
         seat_move::note(
             &data,
@@ -140,7 +143,7 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
         )?;
         seat::write(&data, &seat)?;
     }
-    watch(&data, before).await
+    watch(&data, before, To::Chat).await
 }
 
 pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
@@ -195,7 +198,7 @@ pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
             seat::write(&data, &seat.advance(&seat.attempt, next)?)?;
         }
     }
-    watch(&data, before).await
+    watch(&data, before, To::Home).await
 }
 
 /// What the new chat runs, first of all.
@@ -236,8 +239,32 @@ fn not_as(me: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Where a command asked the coordinator to go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum To {
+    Chat,
+    Home,
+}
+
+/// How the watch ends, once the seat says the move is over.
+fn over(seat: &Read, to: To) -> Option<Result<()>> {
+    let home = matches!(seat, Read::Missing | Read::Seat(Seat { at: At::Home, .. }));
+    match seat {
+        Read::Unreadable(why) => Some(Err(anyhow::anyhow!("{why}"))),
+        _ if home && to == To::Home => Some(Ok(())),
+        _ if home => Some(Err(anyhow::anyhow!(
+            "the move ended with the coordinator at home: see above"
+        ))),
+        Read::Seat(Seat {
+            at: At::Seated { .. },
+            ..
+        }) if to == To::Chat => Some(Ok(())),
+        _ => None,
+    }
+}
+
 /// Prints what the host says until the move ends.
-async fn watch(data: &Path, mut printed: usize) -> Result<()> {
+async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
     let began = tokio::time::Instant::now();
     loop {
         let said = seat_move::said(data);
@@ -248,19 +275,20 @@ async fn watch(data: &Path, mut printed: usize) -> Result<()> {
                 bail!("the host gave up: see above");
             }
         }
-        match seat::read(data) {
-            Read::Missing => return Ok(()),
-            Read::Seat(Seat {
-                at: At::Seated { .. },
-                ..
-            }) => return Ok(()),
-            Read::Unreadable(why) => bail!("{why}"),
-            Read::Seat(s) if began.elapsed() > WATCH => bail!(
-                "still under way ({:?}): the host goes on by itself; see `agent-fleet doctor`",
-                s.at
-            ),
-            Read::Seat(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        let seat = seat::read(data);
+        if let Some(end) = over(&seat, to) {
+            // The line that says why may have come after the look above.
+            if let Some(rest) = seat_move::said(data).get(printed..) {
+                print!("{rest}");
+            }
+            return end;
         }
+        if began.elapsed() > WATCH {
+            bail!(
+                "still under way ({seat:?}): the host goes on by itself; see `agent-fleet doctor`"
+            );
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -296,6 +324,12 @@ async fn same_build(ctx: &Ctx, host: &str) -> Result<Vec<String>> {
         );
     }
     let state = ctx.client()?.state().await?;
+    // The note outlives the host that wrote it, and an older one started later writes none.
+    if let Some(commit) = state.hosts.get(host).and_then(|h| h.commit.as_deref())
+        && commit != mine
+    {
+        bail!("the running host is {commit}, this command {mine}: {update}");
+    }
     let mut away = Vec::new();
     let live = |h: &crate::state::Host| crate::doctor::host_live(h.ts, Utc::now());
     if !state.hosts.get(host).is_some_and(live) {
@@ -373,16 +407,22 @@ async fn mint(t3: &PathBuf, data: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether #2215 is putting this coordinator right just now.
-fn crash_return_under_way(data: &Path, root: &str) -> bool {
-    let text = std::fs::read(data.join("right.json")).unwrap_or_default();
+/// Whether #2215 is putting this coordinator right just now. A file that is there and cannot
+/// be read refuses: it may say so.
+fn crash_return_under_way(data: &Path, root: &str) -> Result<bool> {
+    let file = data.join("right.json");
+    let text = match std::fs::read(&file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+    };
     let stages: std::collections::BTreeMap<String, Stage> =
-        serde_json::from_slice(&text).unwrap_or_default();
-    root.ends_with(COORDINATOR)
+        serde_json::from_slice(&text).with_context(|| format!("read {}", file.display()))?;
+    Ok(root.ends_with(COORDINATOR)
         && matches!(
             stages.get(root),
             Some(Stage::Due { .. } | Stage::Running { .. })
-        )
+        ))
 }
 
 #[cfg(test)]
@@ -393,5 +433,20 @@ mod tests {
     fn a_claim_that_says_who_it_is_does_not_count() {
         assert!(not_as(Some("agent:box/s/coordinator")).is_err());
         assert!(not_as(None).is_ok());
+    }
+
+    #[test]
+    fn a_watch_ends_well_only_where_it_was_asked_to_go() {
+        assert!(over(&Read::Missing, To::Home).unwrap().is_ok());
+        assert!(over(&Read::Missing, To::Chat).unwrap().is_err());
+    }
+
+    #[test]
+    fn a_right_file_that_cannot_be_read_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = "agent:box/s/coordinator";
+        assert!(!crash_return_under_way(dir.path(), root).unwrap());
+        std::fs::write(dir.path().join("right.json"), "{").unwrap();
+        assert!(crash_return_under_way(dir.path(), root).is_err());
     }
 }

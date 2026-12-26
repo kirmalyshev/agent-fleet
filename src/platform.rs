@@ -597,10 +597,19 @@ mod listen_tests {
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let env = super::environ(child.id());
+        // `spawn` can return before the new program's environment is in place.
+        let marked = || {
+            super::environ(child.id())
+                .is_some_and(|env| env.split(|b| *b == 0).any(|e| e == b"TMUX_PANE=%9"))
+        };
+        let began = std::time::Instant::now();
+        let mut seen = marked();
+        while !seen && began.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            seen = marked();
+        }
         child.kill().unwrap();
         child.wait().unwrap();
-        let env = env.expect("its environment is read");
-        assert!(env.split(|b| *b == 0).any(|e| e == b"TMUX_PANE=%9"));
+        assert!(seen, "its environment shows the mark");
     }
 }

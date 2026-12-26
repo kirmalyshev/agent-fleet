@@ -2564,10 +2564,15 @@ is the only writer of the seat from then on:
 
 | Seat | The host does | Next |
 | --- | --- | --- |
-| `agreed` | checks T3 Code answers, waits for rest, `/exit`; then watches the old one's pane until it has held nobody for 30 s | `old_ended`; `home` if it cannot ask, the exit dialog stays open, or it rests 10 min more |
+| `agreed` | checks T3 Code answers, waits for rest, `/exit`; then watches the old one's pane until it has held nobody for 30 s | `old_ended`; `home` if T3 Code does not answer or it never rests, or, once asked, its exit dialog stays open or it rests 10 min more (a failed `/exit` call is watched like a sent one) |
 | `old_ended` | pane closed; writes the chat's folder, a one-time word, `t3 thread start` | `starting`; `returning` |
 | `starting` | waits for `coordinator claim <word>` from the chat, and lists the chat itself | `seated`; `returning` after 10 min |
 | `returning` | once none is listed for 30 s, starts the coordinator in herdr, as a person does; after a start that did not end, names the agent in its pane or closes the pane; three starts a move | the file is removed |
+
+`/exit` is typed only to the agent `coordinator` in the noted pane, at rest with an empty prompt
+line. The host notes the multiplexer's server beside each pane: a pane is closed or an agent
+named only while that server answers, or the pane still carries the name; else it is left open and
+the log says so.
 
 `coordinator move --to herdr` is the way back and asks no build; it refuses while the chat is at
 work or in a question (a T3 Code that does not answer refuses nothing). `coordinator rotate` is

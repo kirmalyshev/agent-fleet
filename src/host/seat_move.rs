@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
 use crate::cmdline::sh_quote;
-use crate::mux::{Mux, herdr_call, mux_gone, running_agent};
+use crate::mux::{Mux, ServerId, herdr_call, mux_gone, running_agent};
 use crate::seat::{self, At, COORDINATOR, Place, Read, Seat};
 use crate::seat_move::{self, Facts, Leaving, Notes, Old, Step, say};
 
@@ -26,6 +26,8 @@ pub(crate) struct Moving {
     old_empty: Held,
     /// Since when the old one, asked to leave, has been at rest.
     old_rests: Held,
+    /// The last reason said for holding `/exit` back.
+    held_back: std::sync::Mutex<String>,
     home_empty: Held,
 }
 
@@ -79,6 +81,18 @@ fn held(slot: &Held, attempt: &str, so: bool, holds: Duration) -> bool {
 }
 
 const HOME_TRIES: u32 = 3;
+
+/// What a noted pane holds, as its own multiplexer answers.
+enum InPane {
+    /// An agent named `coordinator`, with its status.
+    Coordinator(String),
+    /// An agent of another name, or of none.
+    Another { named: bool },
+    /// No agent: a shell, or no pane.
+    Nobody,
+    /// The multiplexer did not say.
+    Unsure,
+}
 const START_LIMIT: Duration = Duration::from_secs(90);
 
 impl super::Host {
@@ -118,31 +132,20 @@ impl super::Host {
                 let pane = notes
                     .and_then(|n| n.pane)
                     .context("no pane is noted for the old coordinator")?;
-                say(data, "the coordinator is at rest: asking it to /exit");
-                let sock = self.cfg.mux.agents();
-                seat_move::update(data, &seat.attempt, |n| n.asked = true)?;
-                if let Err(e) = crate::rotate::ask_exit(sock, &pane).await {
-                    let why = format!("the coordinator would not end: {e:#}");
-                    return self.abort_move(seat, &why).await;
-                }
-                if let Err(e) = crate::rotate::await_exit(sock, &pane).await {
-                    say(
-                        data,
-                        &format!(
-                            "the coordinator has not left yet ({e:#}): watching it; \
-                             `agent-fleet coordinator move --to herdr` gives the move up"
-                        ),
-                    );
-                }
-                Ok(())
+                self.end_old(seat, &pane).await
             }
             Step::OldEnded => {
                 let place = place(&seat.at).context("the seat names no chat server")?;
-                if let Some(pane) = notes.and_then(|n| n.pane) {
-                    self.close_pane(&pane).await?;
+                if let Some(Notes {
+                    pane: Some(pane),
+                    pane_server,
+                    ..
+                }) = &notes
+                {
+                    self.close_proved(pane, pane_server.as_ref()).await?;
                 }
                 self.move_to(seat, At::OldEnded(place.clone()))?;
-                say(data, "the old coordinator has ended and its pane is closed");
+                say(data, "the old coordinator has ended");
                 Ok(())
             }
             Step::StartChat => {
@@ -165,9 +168,18 @@ impl super::Host {
             Step::StartHome => self.start_home(seat).await,
             Step::Done => {
                 *self.moving.home_tries.lock().unwrap() = Tries::default();
-                self.end_session_of_move(data).await;
-                seat::remove(data)?;
-                say(data, "the coordinator is home");
+                self.finish(seat).await?;
+                // Taken back after an `/exit`, the old one may leave a moment later.
+                say(
+                    data,
+                    match facts.home_up {
+                        true => "the coordinator is home",
+                        false => {
+                            "the move is taken back, and no coordinator is listed: start it with \
+                             `agent-fleet coordinator claude`"
+                        }
+                    },
+                );
                 Ok(())
             }
         }
@@ -188,11 +200,22 @@ impl super::Host {
         let listed_named = agents.is_some_and(|all| all.iter().any(|a| named(&a)));
         let old = match notes.and_then(|n| n.pane.as_deref()) {
             Some(pane) if matches!(seat.at, At::Agreed(_)) => {
-                self.old_in(seat, pane, listed_named).await
+                let notes = notes.expect("the pane came from them");
+                self.old_in(seat, notes, pane, listed_named).await
             }
             _ => Old::Unknown,
         };
         let asked = notes.filter(|n| n.asked && matches!(seat.at, At::Agreed(_)));
+        let hold = match (
+            &seat.at,
+            place(&seat.at),
+            notes.and_then(|n| n.pane.as_deref()),
+        ) {
+            (At::Agreed(_), Some(place), Some(pane)) if old == Old::Resting && asked.is_none() => {
+                self.hold_exit(pane, &place.program).await
+            }
+            _ => None,
+        };
         let rests = asked.is_some() && old == Old::Resting;
         let ignored = held(&self.moving.old_rests, &seat.attempt, rests, IGNORED_AFTER);
         let leaving = match asked {
@@ -238,6 +261,7 @@ impl super::Host {
             ready,
             old,
             leaving,
+            hold,
             claimed,
             home_up: listed_named,
             home_gone: held(
@@ -250,35 +274,189 @@ impl super::Host {
         }
     }
 
-    /// The old coordinator, asked of its own pane: a list may not name it yet.
-    async fn old_in(&self, seat: &Seat, pane: &str, listed_named: bool) -> Old {
+    /// Asks the old coordinator to `/exit`. From the moment it is noted as asked nothing gives
+    /// the move up but proof that it stays: a call that failed may still have typed the line.
+    async fn end_old(&self, seat: &Seat, pane: &str) -> Result<()> {
+        let data = &self.cfg.data_dir;
+        let program = &place(&seat.at)
+            .context("the seat names no chat server")?
+            .program;
+        let sock = self.cfg.mux.agents();
+        {
+            // No doorbell is typed between the look and the line.
+            let _typing = self.typing.lock().await;
+            // Looked at again, right before: only the coordinator is sent it, at rest, with
+            // nothing typed.
+            let resting = matches!(self.holds(pane).await,
+                InPane::Coordinator(status) if matches!(status.as_str(), "idle" | "done"));
+            if !resting || self.hold_exit(pane, program).await.is_some() {
+                return Ok(());
+            }
+            say(data, "the coordinator is at rest: asking it to /exit");
+            seat_move::update(data, &seat.attempt, |n| n.asked = true)?;
+            if let Err(e) = crate::rotate::ask_exit(sock, pane).await {
+                say(data, &format!("{e:#}: it may have arrived all the same"));
+            }
+        }
+        if let Err(e) = crate::rotate::await_exit(sock, pane).await {
+            say(
+                data,
+                &format!(
+                    "the coordinator has not left yet ({e:#}): watching it; `agent-fleet \
+                     coordinator move --to herdr` gives the move up"
+                ),
+            );
+        }
+        Ok(())
+    }
+
+    /// Why nothing may be typed into `pane` now: `/exit` behind a draft would send the draft.
+    async fn hold_exit(&self, pane: &str, program: &str) -> Option<String> {
+        let params = json!({ "target": pane, "source": "visible", "format": "ansi",
+            "strip_ansi": false });
+        let got: Result<Value> = herdr_call(self.cfg.mux.agents(), "agent.read", params).await;
+        let ansi = got
+            .ok()
+            .and_then(|v| v["read"]["text"].as_str().map(str::to_string));
+        let why = match ansi.map(|a| crate::program::screen::typed(program, &a)) {
+            Some(Some(false)) => None,
+            Some(Some(true)) => Some("its prompt line holds an unsent draft"),
+            Some(None) => Some("its prompt line is not on the screen (a dialog?)"),
+            None => Some("its screen cannot be read"),
+        }
+        .map(str::to_string);
+        let mut said = self.moving.held_back.lock().unwrap();
+        if let Some(why) = why.as_ref().filter(|why| **why != *said) {
+            say(
+                &self.cfg.data_dir,
+                &format!("waiting to ask the coordinator to /exit: {why}"),
+            );
+        }
+        *said = why.clone().unwrap_or_default();
+        why
+    }
+
+    async fn holds(&self, pane: &str) -> InPane {
         let asked = herdr_call(
             self.cfg.mux.agents(),
             "agent.get",
             json!({ "target": pane }),
         )
         .await;
-        let empty = match &asked {
-            Ok(got) => got.get("agent").is_some() && running_agent(got).is_none(),
-            Err(e) => {
-                format!("{e:#}").contains("agent_not_found")
-                    || mux_gone(e, &["pane_not_found", "terminal_not_found"])
+        match asked {
+            Ok(got) if running_agent(&got).is_some() => match got["agent"]["name"].as_str() {
+                Some(COORDINATOR) => InPane::Coordinator(
+                    got["agent"]["agent_status"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .into(),
+                ),
+                other => InPane::Another {
+                    named: other.is_some_and(|n| !n.is_empty()),
+                },
+            },
+            Ok(got) if got.get("agent").is_some() => InPane::Nobody,
+            Err(e)
+                if format!("{e:#}").contains("agent_not_found")
+                    || mux_gone(&e, &["pane_not_found", "terminal_not_found"]) =>
+            {
+                InPane::Nobody
             }
+            _ => InPane::Unsure,
+        }
+    }
+
+    /// Whether the multiplexer's server is still the one `noted`.
+    async fn same_server(&self, noted: Option<&ServerId>) -> bool {
+        match (noted, self.cfg.mux.agents().server().await) {
+            (Some(was), Ok(now)) => *was == now,
+            _ => false,
+        }
+    }
+
+    /// The old coordinator, asked of its own pane: a list may not name it yet.
+    async fn old_in(&self, seat: &Seat, notes: &Notes, pane: &str, listed_named: bool) -> Old {
+        let held_by = self.holds(pane).await;
+        let server = notes.pane_server.as_ref();
+        // Noted while the pane is proved to hold the coordinator.
+        if server.is_none()
+            && matches!(held_by, InPane::Coordinator(_))
+            && let Ok(now) = self.cfg.mux.agents().server().await
+        {
+            let noted = seat_move::update(&self.cfg.data_dir, &seat.attempt, |n| {
+                n.pane_server = Some(now)
+            });
+            if let Err(e) = noted {
+                eprintln!("agent-fleet host: coordinator move: {e:#}");
+            }
+        }
+        // An unnamed agent under another server may be the old one, resumed: not known.
+        let empty = match held_by {
+            InPane::Nobody | InPane::Another { named: true } => true,
+            InPane::Another { named: false } => self.same_server(server).await,
+            _ => false,
         };
-        // Named elsewhere: there is one, wherever it is now.
         let gone = empty && !listed_named;
         if held(&self.moving.old_empty, &seat.attempt, gone, EMPTY_HOLDS) {
             return Old::Gone;
         }
-        match asked {
-            Ok(got) if running_agent(&got).is_some() => {
-                match got["agent"]["agent_status"].as_str() {
-                    Some("idle" | "done") => Old::Resting,
-                    _ => Old::Working,
-                }
+        match held_by {
+            InPane::Coordinator(status) if matches!(status.as_str(), "idle" | "done") => {
+                Old::Resting
             }
+            InPane::Coordinator(_) => Old::Working,
             _ => Old::Unknown,
         }
+    }
+
+    /// Closes `pane` only on proof that it is still the one noted: it carries the name
+    /// `coordinator`, or holds nobody under the server it was noted under. Else it is left
+    /// open and said so: it may be a person's shell by now.
+    async fn close_proved(&self, pane: &str, noted: Option<&ServerId>) -> Result<()> {
+        let asked = herdr_call(
+            self.cfg.mux.agents(),
+            "agent.get",
+            json!({ "target": pane }),
+        )
+        .await;
+        let ours = match asked {
+            Ok(got) => match got["agent"]["name"].as_str() {
+                Some(COORDINATOR) => true,
+                _ => running_agent(&got).is_none() && self.same_server(noted).await,
+            },
+            Err(e) if mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => return Ok(()),
+            Err(e) if format!("{e:#}").contains("agent_not_found") => self.same_server(noted).await,
+            Err(e) => return Err(e.context(format!("look at {pane}"))),
+        };
+        if ours {
+            return self.close_pane(pane).await;
+        }
+        say(
+            &self.cfg.data_dir,
+            &format!("pane {pane} is left open: it is not proved to be the one the move noted"),
+        );
+        Ok(())
+    }
+
+    /// Ends a move: its files go under the lock, and only while the seat is still this move's,
+    /// so that the next one's are never taken. Then its token's session is ended.
+    async fn finish(&self, seat: &Seat) -> Result<()> {
+        let data = &self.cfg.data_dir;
+        let session = {
+            let _held = seat::lock(data)?;
+            match seat::read(data) {
+                Read::Seat(now) if now.attempt == seat.attempt => {
+                    let session = std::fs::read_to_string(data.join(seat::SESSION)).ok();
+                    seat::remove(data)?;
+                    session
+                }
+                _ => return Ok(()),
+            }
+        };
+        if let Some(id) = session {
+            self.end_session_of_move(id.trim()).await;
+        }
+        Ok(())
     }
 
     /// Seats the chat, if its claim still stands: under the lock the chat takes it back under.
@@ -310,25 +488,20 @@ impl super::Host {
         Ok(())
     }
 
-    /// Ends the token the host read the chat with. A failure is said, and stops nothing: the
-    /// files go either way.
-    async fn end_session_of_move(&self, data: &Path) {
-        let Ok(id) = std::fs::read_to_string(data.join(seat::SESSION)) else {
-            return;
-        };
+    /// Ends the token the host read the chat with. A failure is said, and stops nothing.
+    async fn end_session_of_move(&self, id: &str) {
         let Mux::Joined(joined) = &self.cfg.mux else {
             return;
         };
         let revoked = match joined.t3_program() {
-            Some(t3) => revoke(&t3, id.trim()).await,
+            Some(t3) => revoke(&t3, id).await,
             None => Err(anyhow!("no `t3` program")),
         };
         if let Err(e) = revoked {
             say(
-                data,
+                &self.cfg.data_dir,
                 &format!(
-                    "the host's T3 Code token was not ended ({e:#}): `t3 auth session revoke {}`",
-                    id.trim()
+                    "the host's T3 Code token was not ended ({e:#}): `t3 auth session revoke {id}`"
                 ),
             );
         }
@@ -350,8 +523,7 @@ impl super::Host {
             &self.cfg.data_dir,
             &format!("given up, the coordinator stays where it was: {why}"),
         );
-        self.end_session_of_move(&self.cfg.data_dir).await;
-        seat::remove(&self.cfg.data_dir)
+        self.finish(seat).await
     }
 
     fn return_home(&self, seat: &Seat, why: &str, thread: Option<String>) -> Result<()> {
@@ -437,9 +609,9 @@ impl super::Host {
         // A start cut off before it was seen to the end: one coordinator or none first.
         let left = seat_move::noted(data)
             .filter(|n| n.attempt == seat.attempt)
-            .and_then(|n| n.home_pane);
-        if let Some(pane) = left {
-            let kept = self.settle(&pane).await?;
+            .and_then(|n| Some((n.home_pane?, n.home_server)));
+        if let Some((pane, server)) = left {
+            let kept = self.settle(&pane, server.as_ref()).await?;
             seat_move::update(data, &seat.attempt, |n| n.home_pane = None)?;
             if kept {
                 return Ok(());
@@ -466,30 +638,31 @@ impl super::Host {
         Ok(())
     }
 
-    /// After a start that did not end well: an agent in `pane` is the coordinator, named and
-    /// kept (`true`); a pane with none is closed. An agent of another name is left alone.
-    async fn settle(&self, pane: &str) -> Result<bool> {
-        let sock = self.cfg.mux.agents();
-        match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
-            Ok(got) if running_agent(&got).is_some() => match got["agent"]["name"].as_str() {
-                Some(COORDINATOR) => Ok(true),
-                Some(other) if !other.is_empty() => Ok(false),
-                _ => {
-                    let named = json!({ "target": pane, "name": COORDINATOR });
-                    herdr_call(sock, "agent.rename", named)
-                        .await
-                        .with_context(|| format!("name the coordinator in {pane}"))?;
-                    Ok(true)
-                }
-            },
-            Err(e) if mux_gone(&e, &["pane_not_found", "terminal_not_found"]) => Ok(false),
-            Err(e) if !format!("{e:#}").contains("agent_not_found") => {
-                Err(e.context(format!("look at {pane}")))
+    /// After a start that did not end well: the coordinator in `pane` is kept (`true`). An
+    /// agent with no name is named only under the server the pane was noted under; a pane with
+    /// nobody is closed only on proof. Anything else is left alone.
+    async fn settle(&self, pane: &str, noted: Option<&ServerId>) -> Result<bool> {
+        match self.holds(pane).await {
+            InPane::Coordinator(_) => Ok(true),
+            InPane::Another { named: false } if self.same_server(noted).await => {
+                let named = json!({ "target": pane, "name": COORDINATOR });
+                herdr_call(self.cfg.mux.agents(), "agent.rename", named)
+                    .await
+                    .with_context(|| format!("name the coordinator in {pane}"))?;
+                Ok(true)
             }
-            _ => {
-                self.close_pane(pane).await?;
+            InPane::Another { .. } => {
+                say(
+                    &self.cfg.data_dir,
+                    &format!("pane {pane} is left alone: an agent the move did not start is in it"),
+                );
                 Ok(false)
             }
+            InPane::Nobody => {
+                self.close_proved(pane, noted).await?;
+                Ok(false)
+            }
+            InPane::Unsure => bail!("cannot see what runs in {pane}"),
         }
     }
 
@@ -515,11 +688,15 @@ impl super::Host {
             .context("no pane id")?;
         let data = &self.cfg.data_dir;
         let noted = Some(pane.to_string());
-        seat_move::update(data, &seat.attempt, |n| n.home_pane = noted)?;
+        let server = self.cfg.mux.agents().server().await.ok();
+        seat_move::update(data, &seat.attempt, |n| {
+            n.home_pane = noted;
+            n.home_server = server.clone();
+        })?;
         let started = self.type_start(program, pane, &folder, socket).await;
         if let Err(e) = started {
             // Whatever the start left is seen to before another one is made.
-            let kept = self.settle(pane).await?;
+            let kept = self.settle(pane, server.as_ref()).await?;
             seat_move::update(data, &seat.attempt, |n| n.home_pane = None)?;
             return match kept {
                 true => Ok(()),
@@ -613,7 +790,7 @@ async fn run(t3: &PathBuf, what: &[&str], folder: &Path, more: &[&str]) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::tests::fake_host;
+    use crate::host::tests::{FakeHerdr, fake_host};
 
     fn place() -> Place {
         Place {
@@ -660,62 +837,149 @@ mod tests {
         assert!(!dir.path().join(seat::TOKEN).exists(), "the token went");
     }
 
-    #[tokio::test]
-    async fn a_start_that_did_not_end_leaves_one_coordinator_or_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+    /// Claude's prompt box with `typed` in it.
+    fn prompt_box(typed: &str) -> String {
+        let rule = "─".repeat(40);
+        format!("{rule}\n❯ {typed}\n{rule}\n")
+    }
+
+    async fn pretend(dir: &Path) -> (Arc<crate::host::Host>, Arc<FakeHerdr>, Notes) {
+        let screen = prompt_box("");
+        let (host, fake, _) = fake_host(dir, "idle", "claude", (&screen, false)).await;
+        let notes = Notes {
+            attempt: "one".into(),
+            pane: Some("w:1".into()),
+            pane_server: Some(host.cfg.mux.agents().server().await.unwrap()),
+            ..Notes::default()
+        };
         fake.names
             .lock()
             .unwrap()
-            .insert("w:1".into(), String::new());
-        assert!(host.settle("w:1").await.unwrap(), "an agent is there: kept");
+            .insert("w:1".into(), COORDINATOR.into());
+        (host, fake, notes)
+    }
+
+    #[tokio::test]
+    async fn a_start_that_did_not_end_leaves_one_coordinator_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, notes) = pretend(dir.path()).await;
+        let server = notes.pane_server.as_ref();
+        let other = ServerId::other();
+        let name = |n: &str| {
+            fake.names.lock().unwrap().insert("w:1".into(), n.into());
+        };
+        name("");
+        assert!(
+            !host.settle("w:1", Some(&other)).await.unwrap(),
+            "a stranger"
+        );
+        assert!(
+            host.settle("w:1", server).await.unwrap(),
+            "ours: named and kept"
+        );
         let named = ("w:1".to_string(), COORDINATOR.to_string());
         assert_eq!(*fake.renames.lock().unwrap(), [named]);
+        name("somebody");
+        assert!(!host.settle("w:1", server).await.unwrap());
         assert!(fake.closed.lock().unwrap().is_empty());
 
-        *fake.left.lock().unwrap() = true;
-        assert!(!host.settle("w:1").await.unwrap());
+        *fake.no_agent.lock().unwrap() = true;
+        assert!(!host.settle("w:1", Some(&other)).await.unwrap());
+        assert!(
+            fake.closed.lock().unwrap().is_empty(),
+            "a shell after a restart stays"
+        );
+        assert!(!host.settle("w:1", server).await.unwrap());
         assert_eq!(*fake.closed.lock().unwrap(), ["w:1"]);
 
-        *fake.left.lock().unwrap() = false;
+        *fake.no_agent.lock().unwrap() = false;
         *fake.blind.lock().unwrap() = true;
         assert!(
-            host.settle("w:1").await.is_err(),
-            "not known: nothing else is started"
+            host.settle("w:1", server).await.is_err(),
+            "not known: nothing is started"
         );
     }
 
     #[tokio::test]
-    async fn the_old_one_is_gone_only_when_its_pane_stays_empty() {
+    async fn only_the_coordinator_in_its_pane_is_taken_for_the_old_one() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let (host, fake, mut notes) = pretend(dir.path()).await;
         let seat = seat_at(dir.path(), At::Agreed(place()));
+        let look = async |notes: &Notes| host.old_in(&seat, notes, "w:1", false).await;
+        let settled = async |notes: &Notes| {
+            look(notes).await;
+            tokio::time::sleep(EMPTY_HOLDS * 2).await;
+            look(notes).await
+        };
         // A multiplexer that just restarted lists nobody; the pane itself says who is there.
-        assert_eq!(host.old_in(&seat, "w:1", false).await, Old::Resting);
+        assert_eq!(look(&notes).await, Old::Resting);
+        // Another agent in the pane is not the old one, and is sent nothing.
+        fake.names
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), "somebody".into());
+        assert_eq!(settled(&notes).await, Old::Gone);
+        host.end_old(&seat, "w:1").await.unwrap();
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        // One with no name under another server may be the old one, resumed.
+        fake.names
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), String::new());
+        notes.pane_server = Some(ServerId::other());
+        assert_eq!(settled(&notes).await, Old::Unknown);
+        // A shell in the pane after a restart: gone, and the pane is left open.
+        *fake.no_agent.lock().unwrap() = true;
+        assert_eq!(settled(&notes).await, Old::Gone);
+        host.close_proved("w:1", notes.pane_server.as_ref())
+            .await
+            .unwrap();
+        assert!(fake.closed.lock().unwrap().is_empty());
+        // The restored pane that still carries the name is closed.
+        *fake.no_agent.lock().unwrap() = false;
         *fake.left.lock().unwrap() = true;
-        assert_eq!(host.old_in(&seat, "w:1", false).await, Old::Unknown);
-        tokio::time::sleep(EMPTY_HOLDS * 2).await;
-        assert_eq!(
-            host.old_in(&seat, "w:1", true).await,
-            Old::Unknown,
-            "named elsewhere"
-        );
-        assert_eq!(host.old_in(&seat, "w:1", false).await, Old::Unknown);
-        tokio::time::sleep(EMPTY_HOLDS * 2).await;
-        assert_eq!(host.old_in(&seat, "w:1", false).await, Old::Gone);
+        host.close_proved("w:1", notes.pane_server.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(*fake.closed.lock().unwrap(), ["w:1"]);
+    }
+
+    #[tokio::test]
+    async fn no_exit_is_typed_behind_a_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = pretend(dir.path()).await;
+        let seat = seat_at(dir.path(), At::Agreed(place()));
+        *fake.screen.lock().unwrap() = prompt_box("half a thought");
+        let why = host.hold_exit("w:1", "claude").await.expect("held");
+        assert!(why.contains("unsent draft"), "{why}");
+        host.end_old(&seat, "w:1").await.unwrap();
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        *fake.screen.lock().unwrap() = prompt_box("");
+        assert_eq!(host.hold_exit("w:1", "claude").await, None);
+    }
+
+    #[tokio::test]
+    async fn the_end_of_one_move_takes_nothing_of_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = pretend(dir.path()).await;
+        let old = seat_at(dir.path(), At::Agreed(place()));
+        let next = Seat {
+            attempt: "two".into(),
+            ..old.clone()
+        };
+        seat::write(dir.path(), &next).unwrap();
+        std::fs::write(dir.path().join(seat::TOKEN), "t").unwrap();
+        host.finish(&old).await.unwrap();
+        assert_eq!(seat::read(dir.path()), Read::Seat(next));
+        assert!(dir.path().join(seat::TOKEN).exists());
     }
 
     #[tokio::test]
     async fn an_exit_that_was_not_taken_ends_the_wait() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let (host, fake, mut notes) = pretend(dir.path()).await;
         let seat = seat_at(dir.path(), At::Agreed(place()));
-        let notes = Notes {
-            attempt: seat.attempt.clone(),
-            pane: Some("w:1".into()),
-            asked: true,
-            ..Notes::default()
-        };
+        notes.asked = true;
         let leaving = async || host.seat_facts(&seat, Some(&notes)).await.leaving;
         assert_eq!(
             leaving().await,
@@ -726,6 +990,36 @@ mod tests {
         assert_eq!(leaving().await, Leaving::Stays);
         fake.set("working").await;
         assert_eq!(leaving().await, Leaving::Asked, "at work again: watched");
+    }
+
+    #[tokio::test]
+    async fn a_failed_exit_call_does_not_give_the_move_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, notes) = pretend(dir.path()).await;
+        let seat = seat_at(dir.path(), At::Agreed(place()));
+        seat_move::note(dir.path(), &notes).unwrap();
+        // The line is taken and the call fails; the old one leaves all the same.
+        *fake.refuse.lock().unwrap() = true;
+        let sent = host.end_old(&seat, "w:1");
+        let leaves = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            *fake.left.lock().unwrap() = true;
+        };
+        let (done, ()) = tokio::join!(sent, leaves);
+        done.unwrap();
+        assert!(seat_move::noted(dir.path()).unwrap().asked, "it was sent");
+        assert_eq!(
+            seat::read(dir.path()),
+            Read::Seat(seat.clone()),
+            "not given up"
+        );
+        host.seat_step(&seat).await.unwrap();
+        tokio::time::sleep(EMPTY_HOLDS * 2).await;
+        host.seat_step(&seat).await.unwrap();
+        let Read::Seat(now) = seat::read(dir.path()) else {
+            panic!("the move goes on");
+        };
+        assert_eq!(now.at, At::OldEnded(place()));
     }
 
     #[tokio::test]

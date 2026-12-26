@@ -504,9 +504,6 @@ fn refuse_unstartable(current: &rotate::Rotation, me: &str, session: &str) -> Re
     }
 }
 
-/// The checks and the first state-write of the detached finish child. Everything here happens
-/// before the attempt exists in the rotation file, so a failure has no `rotate.failed` shape:
-/// the caller reports it as a tell instead.
 /// A coordinator that is moved, or on its way, is not rotated: the pane would be taken from
 /// under the move.
 fn refuse_while_moved(data_dir: &std::path::Path) -> Result<()> {
@@ -516,6 +513,9 @@ fn refuse_while_moved(data_dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// The checks and the first state-write of the detached finish child. Everything here happens
+/// before the attempt exists in the rotation file, so a failure has no `rotate.failed` shape:
+/// the caller reports it as a tell instead.
 async fn rotation_start(
     ctx: &Ctx,
     me: &Actor,
@@ -1579,8 +1579,6 @@ mod tests {
         (ctx, me, seed, server, session)
     }
 
-    /// A rotation reader that recovers a dead finish child puts that failure on the fleet
-    /// record itself. Otherwise a retry before the host's next minute would make the failure
     #[tokio::test]
     async fn a_coordinator_that_is_moved_is_not_rotated() {
         let dir = tempfile::tempdir().unwrap();
@@ -1606,6 +1604,8 @@ mod tests {
         assert_eq!(now.last_attempt(), 0, "no rotation was recorded");
     }
 
+    /// A rotation reader that recovers a dead finish child puts that failure on the fleet
+    /// record itself. Otherwise a retry before the host's next minute would make the failure
     /// vanish into the local file.
     #[tokio::test]
     async fn a_recovered_dead_rotation_is_reported_by_the_reader() {

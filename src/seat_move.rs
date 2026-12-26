@@ -29,6 +29,11 @@ pub(crate) struct Notes {
     /// A pane on the way back whose start is not yet seen to have left one coordinator or none.
     #[serde(default)]
     pub home_pane: Option<String>,
+    /// The multiplexer's server each pane was noted under: it gives pane numbers out again.
+    #[serde(default)]
+    pub pane_server: Option<crate::mux::ServerId>,
+    #[serde(default)]
+    pub home_server: Option<crate::mux::ServerId>,
 }
 
 const NOTES: &str = "coordinator-move.json";
@@ -113,6 +118,8 @@ pub(crate) struct Facts {
     pub ready: Result<(), String>,
     pub old: Old,
     pub leaving: Leaving,
+    /// Why `/exit` must not be typed now, where the old one is at rest.
+    pub hold: Option<String>,
     /// The thread that claimed this attempt and that the host itself has listed.
     pub claimed: Option<String>,
     /// A coordinator runs in the multiplexer.
@@ -148,7 +155,11 @@ pub(crate) fn due(at: &At, facts: &Facts) -> Step {
             }
             _ if facts.leaving == Leaving::Asked => Step::Wait,
             (_, Err(why)) => Step::Abort(why.clone()),
-            (Old::Resting, Ok(())) => Step::EndOld,
+            (Old::Resting, Ok(())) => match &facts.hold {
+                None => Step::EndOld,
+                Some(why) if facts.age > REST_LIMIT => Step::Abort(why.clone()),
+                Some(_) => Step::Wait,
+            },
             _ if facts.age > REST_LIMIT => Step::Abort("the coordinator never came to rest".into()),
             _ => Step::Wait,
         },
@@ -189,6 +200,7 @@ mod tests {
             ready: Ok(()),
             old: Old::Resting,
             leaving: Leaving::NotAsked,
+            hold: None,
             claimed: None,
             home_up: false,
             home_gone: true,
@@ -223,6 +235,20 @@ mod tests {
             (At::Home, facts(), Step::Done),
             (agreed.clone(), facts(), Step::EndOld),
             (agreed.clone(), down(), Step::Abort("no T3 Code".into())),
+            // A draft in the box: waited for, and after the limit the move is given up.
+            (
+                agreed.clone(),
+                with(|f| f.hold = Some("a draft".into())),
+                Step::Wait,
+            ),
+            (
+                agreed.clone(),
+                with(|f| {
+                    f.hold = Some("a draft".into());
+                    f.age = REST_LIMIT + Duration::from_secs(1);
+                }),
+                Step::Abort("a draft".into()),
+            ),
             (agreed.clone(), with(|f| f.old = Old::Working), Step::Wait),
             (agreed.clone(), with(|f| f.old = Old::Unknown), Step::Wait),
             // Already ended counts as `old_ended`, whatever else is wrong.
