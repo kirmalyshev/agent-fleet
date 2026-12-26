@@ -410,6 +410,17 @@ fn a_release_publishes_only_after_the_mac_tests_of_its_commit() {
     let publish = job(&build, "publish");
     assert!(publish.contains("needs.mac-tested.result == 'success'"));
     // `main`'s run makes no build of a commit whose Mac job was thrown out: the release does.
-    assert!(publish.contains("gh release create \"build-$GITHUB_SHA\" agent-fleet-*"));
+    let (release, mark) = publish
+        .split_once("- name: The mark a Mac host takes it by\n")
+        .expect("the mark, after the release");
+    assert!(release.contains("- name: Release\n"));
+    for part in [
+        "continue-on-error: true\n",
+        "gh release create \"$tag\" agent-fleet-*",
+        "if [ \"$(draft)\" = false ]; then exit 0; fi",
+        "GITHUB_STEP_SUMMARY",
+    ] {
+        assert!(mark.contains(part), "{part}");
+    }
     assert!(job(&build, "mac-test-again").contains("mac-test.outputs.started != 'true'"));
 }

@@ -2615,7 +2615,12 @@ chmod +x "$root/bin/agent-fleet"
     #[tokio::test]
     async fn a_mac_on_releases_takes_a_release_by_the_mark_the_release_leaves() {
         let workflow = include_str!("../.github/workflows/release-build.yml");
-        assert!(workflow.contains("gh release create \"build-$GITHUB_SHA\" agent-fleet-*"));
+        for part in [
+            "tag=\"build-$GITHUB_SHA\"",
+            "gh release create \"$tag\" agent-fleet-*",
+        ] {
+            assert!(workflow.contains(part), "{part}");
+        }
         let (_t, origin, clone, exe) = fixture();
         let a = sh(&clone, &["rev-parse", "HEAD"]);
         newer(&origin);
