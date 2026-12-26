@@ -24,6 +24,7 @@ mod client;
 mod cmdline;
 mod comeback;
 mod context_snapshot;
+mod daemon_log;
 mod dev;
 mod devin;
 mod did;
@@ -63,6 +64,7 @@ mod pane_shell;
 mod platform;
 mod pr_lifecycle;
 mod presence;
+mod prices;
 mod program;
 mod proof;
 mod provider;
@@ -235,7 +237,9 @@ fn main() -> Result<()> {
             }
         }
     }
-    run(matches, cli)
+    // A daemon's last lines reach its old output, however it ends.
+    let _log = daemon_log::AtEnd;
+    run(matches, cli).inspect_err(daemon_log::failed)
 }
 
 #[tokio::main]
@@ -590,6 +594,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 println!("ok: {} events", hub::check(&db, &ctx.paths.hub_tokens())?);
                 return Ok(());
             }
+            // Started by a limited agent's command, the hub would end with it (#2216).
+            limits::leave("hub", &ctx.paths.dir);
+            log_to_file("hub", &ctx);
             let token_file = ctx
                 .cli
                 .token_file
@@ -604,8 +611,6 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 );
             }
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
-            // Started by a limited agent's command, the hub would end with it (#2216).
-            limits::leave("hub", &ctx.paths.dir);
             // A broken fleet.toml never keeps the hub down: the switch is off then.
             let switches = match crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| crate::fleet_config::hub_config(&d))
@@ -679,6 +684,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // Before the host hides itself: after that it cannot set its own score (#2216).
             limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
+            log_to_file("host", &ctx);
             let config_dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {
                 Some(d) => crate::fleet_config::mux_kind(d)?,
@@ -848,12 +854,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         bail!("not in a git checkout");
                     };
                     // No GitHub origin: there is no pull request to show beside an agent.
-                    let prs = crate::fleet_config::slug_of(&repo).map_or_else(Vec::new, |slug| {
-                        prs::open_prs(&slug, false).unwrap_or_else(|e| {
-                            eprintln!("agent-fleet: gh failed, PRs unknown: {e:#}");
+                    let prs = match crate::fleet_config::slug_of(&repo) {
+                        Some(slug) => prs::open_prs(&slug, false).await.unwrap_or_else(|e| {
+                            eprintln!("agent-fleet: PRs unknown: {e:#}");
                             Vec::new()
-                        })
-                    });
+                        }),
+                        None => Vec::new(),
+                    };
                     let repo = repo.to_string_lossy();
                     print!(
                         "{}",
@@ -861,13 +868,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     );
                 }
                 dev::Cmd::Prs => {
-                    let repos: Vec<_> = worktree::repos(registered, &s, &host, here, None)?
-                        .into_iter()
-                        .map(|(slug, dir)| {
-                            let prs = prs::open_prs(&slug, true);
-                            (slug, dir, prs)
-                        })
-                        .collect();
+                    let found = worktree::repos(registered, &s, &host, here, None)?;
+                    let mut repos = Vec::new();
+                    for (slug, dir) in found {
+                        let prs = prs::open_prs(&slug, true).await;
+                        repos.push((slug, dir, prs));
+                    }
                     print!("{}", prs::prs(&s, &host, &repos, colour));
                 }
                 _ => unreachable!("dev::run runs the rest"),
@@ -1072,7 +1078,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if *tokens {
                 let state = client.state().await?;
                 let days = since.map_or(14, |s| s.unsigned_abs().div_ceil(86_400));
-                let v = tokens::report::report(&state, chrono::Utc::now().date_naive(), days);
+                let own = match fleet_config::machine_dir(&ctx.cli.instance) {
+                    Some(dir) => fleet_config::prices_override(&dir)?,
+                    None => None,
+                };
+                let prices = prices::Table::load(own)?;
+                let today = chrono::Utc::now().date_naive();
+                let v = tokens::report::report(&state, today, days, Some(&prices));
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 } else {
@@ -1304,6 +1316,22 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::context_findings(&state, t));
             }
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
+                let onedev = forge::onedev_findings(&d).await;
+                f.extend(onedev.into_iter().map(|(broken, subject, detail)| {
+                    if broken {
+                        doctor::Finding {
+                            kind: "forge-broken",
+                            subject,
+                            detail,
+                        }
+                    } else {
+                        doctor::Finding {
+                            kind: "forge",
+                            subject,
+                            detail,
+                        }
+                    }
+                }));
                 f.extend(doctor::idle_findings(&d));
                 f.extend(doctor::lead_findings(
                     &state,
@@ -1897,6 +1925,25 @@ fn up_named(s: &State, name: &str) -> Result<String> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+    }
+}
+
+/// The daemon's output goes to its own file from here on, when `[log]` says so. A fault in that
+/// is said, and the daemon goes on as it was.
+fn log_to_file(what: &str, ctx: &Ctx) {
+    let Some(dir) = fleet_config::machine_dir(&ctx.cli.instance) else {
+        return;
+    };
+    let on = fleet_config::log_config(&dir).and_then(|c| {
+        if c.file {
+            let max = c.max_mb.max(1) << 20;
+            let keep = std::time::Duration::from_secs(c.keep_days.max(1) * 24 * 3600);
+            daemon_log::start(what, &ctx.paths.dir, max, keep)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = on {
+        eprintln!("agent-fleet {what}: [log]: {e:#}; going on without the file");
     }
 }
 

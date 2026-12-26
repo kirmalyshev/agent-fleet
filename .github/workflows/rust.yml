@@ -144,7 +144,7 @@ jobs:
     # step's limit and only this one ends it, holding one of the few Macs until then: 15 of 381
     # jobs did in 2 days (#1563). Since then the test step alone outgrew its 22 min on a slow
     # machine; see at the step. The job's covers it, a tag's Clippy and the setup.
-    timeout-minutes: 44
+    timeout-minutes: 52
     # No incremental results: they make each cache several times larger, the 10 GB are shared,
     # and this job comes after the merge (#1525).
     env:
@@ -165,11 +165,11 @@ jobs:
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
-    # 25 Dec, seven runs of this step: 885, 980, 1128, 1204 and 1289 s, then 1325 and 1333 s cut
-    # off at 22 min with no test failed. Compile (449 to 729 s) and unit tests (343 to 491 s)
-    # move together: the machine's speed. About 1.4 times the slowest.
+    # 26 Dec, eight runs of this step: 1129 to 1755 s, under a limit of 32 min. The tests took
+    # about 690 s in the slowest as in others; the compile of the crate moved, 752 to 1007 s:
+    # the machine's speed. About 1.4 times the slowest.
     - name: Run tests
-      timeout-minutes: 32
+      timeout-minutes: 40
       run: cargo test --verbose
     # The macOS half of `host-install` (below): the install must refuse cleanly. A separate job
     # rebuilt the crate and timed out (#1085); `cargo test` already built target/debug/agent-fleet.

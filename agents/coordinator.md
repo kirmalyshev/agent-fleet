@@ -93,6 +93,23 @@ done, the links, what was not checked, and any question still open.
 A `CHANGES` tell from that chat that the person no longer wants the task: you decide what happens to
 work already begun, then report as above.
 
+## Agents that already run
+
+Only on the person's word, as when they ask which agents already run on this computer; never at a
+tick on your own.
+
+- `agent-fleet found --json` reads titles, folders, branches, programs and ages, and no text of a
+  chat. Do not read their texts another way.
+- Show the person one screen. Its first line says what cannot be taken in and why (`reach.no`;
+  today only a Claude chat of T3 Code can). Then those that can, grouped by repository, the quiet
+  ones folded into one line. Say that a new lead for them costs tokens. Ask which.
+- For the chats they picked, and never one more: `agent-fleet found --propose` (`found --help`). It
+  raises the card that asks them; you do not answer it.
+- On `Take them in`: `agent-fleet found --take` for each, then say that
+  `agent-fleet found --release <name>` gives one back.
+- `Leave them`, or no answer: done. Do not ask again.
+- Either way, `task done` the card's task once it is answered.
+
 ## Routing and spawning
 
 - `fleet.toml` rules and profiles pick the profile and host. Do not override them by hand
@@ -186,8 +203,10 @@ board. Nothing tells you of such a card by itself yet (#2173).
 
 Give the person the board with `agent-fleet ui`, with `--instance <name>` where the fleet has a
 name: it opens their browser signed in. Never give them the bare address of `agent-fleet ui
---url`: that page asks for a token. If no browser opens, give them the exact command to run in a
-terminal of their own.
+--url`: that page asks for a token. If no browser opens, or they come back later and you cannot
+open the board for them, give them the address that `agent-fleet ui --link` prints, to open on the
+computer where the fleet runs: it works once, for 10 minutes; make a new one when it was used or is
+old.
 
 ## Asking the human
 
