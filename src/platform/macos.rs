@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 
 use super::tools::{
     launchd_units, lsof_cwd, lsof_stdin, output, parse_lstart, parse_ps, parse_swapusage,
-    parse_vm_stat, ps_argv, ps_argvs,
+    parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
 };
 use super::{BootStart, Facts, Glance, Memory, Proc, Services};
 
@@ -76,6 +76,10 @@ pub fn started_exact(pid: u32) -> Option<DateTime<Utc>> {
             (info.pbi_start_tvusec as u32).saturating_mul(1_000),
         )
     }
+}
+
+pub fn memory_pressed() -> bool {
+    pressure_is_high(sysctl_u64("kern.memorystatus_vm_pressure_level"))
 }
 
 // macOS adds swap files as it goes: seen 90% full with a fifth to a third of memory free.
@@ -244,6 +248,11 @@ pub fn mounts() -> HashSet<PathBuf> {
         .collect()
 }
 
+/// APFS clones share blocks, and `uv` and `bun` clone by default (#2102).
+pub fn frees_its_blocks(_: &Path) -> bool {
+    false
+}
+
 /// macOS keeps no temp dir in memory.
 pub fn in_memory(_: &Path) -> bool {
     false
@@ -252,4 +261,14 @@ pub fn in_memory(_: &Path) -> bool {
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
     Some(Path::new(&home).join("Library/Application Support/agent-fleet"))
+}
+
+#[cfg(test)]
+mod tests {
+    /// A level that cannot be read says nothing, so a name the system refused would go unseen.
+    #[test]
+    fn this_mac_says_its_memory_pressure_level() {
+        let level = super::sysctl_u64("kern.memorystatus_vm_pressure_level");
+        assert!(matches!(level, Some(1 | 2 | 4)), "{level:?}");
+    }
 }

@@ -9,8 +9,7 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useState, type KeyboardEvent} from 'react';
-import {columnsOf, dayName, groupFacts, groupsOf, notCounted, NOT_RECORDED, periodOf, PERIODS, share, size, SPLITS, type By, type Disk, type Group, type Period, type Told, unrecorded} from '../freed.ts';
-import {DISK_PERIOD, load, save} from '../storage.ts';
+import {columnsOf, dayName, groupFacts, groupsOf, notCounted, NOT_RECORDED, periodOf, share, size, SPLITS, type By, type Disk, type Group, type Period, type Told, unrecorded} from '../freed.ts';
 import {BARE, COLORS, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
 
 const colorOf = (groups: Group[], i: number) => (groups[i].name === NOT_RECORDED ? 'var(--color-data-neutral)' : COLORS[i]);
@@ -59,9 +58,8 @@ function Days({columns, groups, point, dim}: {columns: ReturnType<typeof columns
   );
 }
 
-export function DiskCard({told}: {told: Told}) {
+export function DiskCard({told, period}: {told: Told; period: Period}) {
   const [by, setBy] = useState<By>('repo');
-  const [period, setPeriod] = useState<Period>(() => PERIODS.find(p => p.period === load(DISK_PERIOD))?.period ?? 'all');
   const {tip, setTip, point} = useTip();
   const isNarrow = useMediaQuery('(max-width: 640px)');
   // A hub from before does not say what was measured: no card rather than its sums.
@@ -101,9 +99,6 @@ export function DiskCard({told}: {told: Told}) {
           <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
             <Heading level={3}>Disk space cleared</Heading>
             <HStack gap={2} wrap="wrap">
-              <SegmentedControl label="Period" value={period} onChange={value => { setPeriod(value as Period); save(DISK_PERIOD, value); setTip(null); }}>
-                {PERIODS.map(p => <SegmentedControlItem key={p.period} value={p.period} label={p.label} />)}
-              </SegmentedControl>
               <SegmentedControl label="Split by" value={by} onChange={value => { setBy(value as By); setTip(null); }}>
                 {SPLITS.map(split => <SegmentedControlItem key={split.by} value={split.by} label={isNarrow ? split.short : split.label} />)}
               </SegmentedControl>

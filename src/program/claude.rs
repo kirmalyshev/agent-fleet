@@ -21,6 +21,7 @@ pub(super) const CLAUDE: Program = Program {
     compaction: Compaction::Before,
     cache_dir: Some("claude"),
     ends_turn_with: None,
+    turn_prompt: Some(crate::shown::prompted),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
         state: StateReader::Plain(state),

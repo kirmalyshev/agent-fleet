@@ -4,13 +4,11 @@
 import {Card} from '@astryxdesign/core/Card';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useState, type KeyboardEvent, type ReactNode} from 'react';
 import {didOf, minutes, OTHERS, type Did} from '../did.ts';
-import {dayName, PERIODS, type Period} from '../freed.ts';
-import {DID_PERIOD, load, save} from '../storage.ts';
+import {dayName, type Period} from '../freed.ts';
 import {BARE, COLORS, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
 
 type Shown = ReturnType<typeof didOf>;
@@ -77,9 +75,8 @@ function Asked({name, n, top, color}: {name: string; n: number; top: number; col
   );
 }
 
-export function DidCard({did}: {did: Did}) {
-  const [period, setPeriod] = useState<Period>(() => PERIODS.find(p => p.period === load(DID_PERIOD))?.period ?? 'all');
-  const {tip, setTip, point} = useTip();
+export function DidCard({did, period}: {did: Did; period: Period}) {
+  const {tip, point} = useTip();
   const isNarrow = useMediaQuery('(max-width: 640px)');
   const shown = didOf(did, period);
   const top = Math.max(1, ...shown.leads.map(l => l.n));
@@ -88,18 +85,13 @@ export function DidCard({did}: {did: Did}) {
     ['questions to leads', did.since.asked_leads], ['waiting', did.since.waiting]] as const)
     .flatMap(([label, day]) => (day ? [`${label} ${dayName(day, false)}`] : []));
   const grid = (columns: string) => ({display: 'grid', gridTemplateColumns: isNarrow ? 'minmax(0, 1fr)' : columns, gap: isNarrow ? 14 : 24});
-  const {waiting} = shown;
+  const {waiting, answers} = shown;
 
   return (
     <>
       <Card maxWidth={920} padding={4}>
         <VStack gap={3}>
-          <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
-            <Heading level={3}>What the fleet did</Heading>
-            <SegmentedControl label="Period" value={period} onChange={value => { setPeriod(value as Period); save(DID_PERIOD, value); setTip(null); }}>
-              {PERIODS.map(p => <SegmentedControlItem key={p.period} value={p.period} label={p.label} />)}
-            </SegmentedControl>
-          </HStack>
+          <Heading level={3}>What the fleet did</Heading>
 
           <div style={grid('minmax(0, 1.2fr) minmax(0, 1fr)')}>
             <VStack gap={1.5}>
@@ -117,10 +109,16 @@ export function DidCard({did}: {did: Did}) {
             </VStack>
             <VStack gap={1.5}>
               <Heading level={4}>Questions</Heading>
-              <HStack gap={3} wrap="wrap">
-                <Count n={shown.toLeads} said="from implementers to a lead" />
-                <Count n={shown.toYou} said="reached you, from leads and agents" />
-              </HStack>
+              {answers ? (
+                <VStack gap={0}>
+                  <HStack gap={3} vAlign="end" wrap="wrap">
+                    <Count n={answers.answered} said="you answered" />
+                    <Text type="supporting" color="secondary">{`${answers.back} taken back before an answer${answers.open ? ` · ${answers.open} open now` : ''}`}</Text>
+                  </HStack>
+                  <Text type="supporting" color="secondary">{`${answers.week.toFixed(1)} answered a day in the last 7 days, ${answers.before.toFixed(1)} in the 7 before`}</Text>
+                </VStack>
+              ) : <Count n={shown.toYou} said="cards raised" />}
+              <Count n={shown.toLeads} said="from implementers to a lead" />
               {shown.leads.map(l => <Asked key={l.name} name={l.name} n={l.n} top={top} color={l.name === OTHERS ? 'var(--color-data-neutral)' : COLORS[0]} />)}
             </VStack>
           </div>

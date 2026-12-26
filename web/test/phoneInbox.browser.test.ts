@@ -393,7 +393,9 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
         }).observe(document.body, {childList: true, subtree: true, characterData: true});
       });
       await dialog.getByRole('button', {name: 'Send'}).click();
-      await soon(page, page.getByText('The Inbox follows it.').first().waitFor());
+      // Not fast-forwarded: a clock that jumps 3 s at a time can bring the toast and dismiss it
+      // between two looks (#2128). The installed clock runs by itself too.
+      await page.getByText('The Inbox follows it.').first().waitFor();
       const {gone, said} = await page.evaluate(() => (window as unknown as {at: {gone: number; said: number}}).at);
       assert.ok(said - gone >= 300, `${said - gone} ms after the window went`);
     }));
