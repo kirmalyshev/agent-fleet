@@ -696,18 +696,8 @@ async fn main() -> Result<()> {
                         "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
                     )
                 });
-            let mut tick: Vec<std::ffi::OsString> = vec![
-                "--instance".into(),
-                ctx.cli.instance.clone().into(),
-                "--project".into(),
-                ctx.cli.project.clone().into(),
-            ];
-            if let Some(hub) = &ctx.cli.hub {
-                tick.extend(["--hub".into(), hub.into()]);
-            }
-            if let Some(file) = &ctx.cli.token_file {
-                tick.extend(["--token-file".into(), file.into()]);
-            }
+            // Without `--as`: the tick writes as the host.
+            let mut tick = ctx.cli.passed_on();
             tick.extend(["coordinator".into(), "tick".into()]);
             host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick).await?;
         }

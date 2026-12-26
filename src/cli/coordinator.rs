@@ -650,8 +650,12 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         eprintln!("agent-fleet: {note}");
     }
     let path = tick::snapshot_path(&dir);
-    let before = match tick::read_snapshot(&path) {
-        Ok(snap) => snap.unwrap_or_default(),
+    let mut first = false;
+    let mut before = match tick::read_snapshot(&path) {
+        Ok(snap) => {
+            first = snap.is_none();
+            snap.unwrap_or_default()
+        }
         Err(e) => {
             // The snapshot is a cache. A corrupt one must not silence every later wake.
             eprintln!(
@@ -791,6 +795,12 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                 snap.probe_unavailable(&name, &before);
             }
         }
+    }
+    // #2233: a machine with no snapshot takes what is there as its baseline. Written now:
+    // a quiet run writes none, and every later run would start over.
+    if first && !*dry_run && !*baseline {
+        before = tick::scheduled::first_baseline(&snap);
+        tick::write_snapshot(&path, &before)?;
     }
     // #456: only what outlived its dwell may wake — a divergence that settles inside it is
     // noise the coordinator never hears. The damped copy is what the diff, the wake and the

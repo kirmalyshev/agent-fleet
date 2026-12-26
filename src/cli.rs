@@ -60,6 +60,32 @@ pub(crate) struct Cli {
     pub(crate) cmd: Cmd,
 }
 
+impl Cli {
+    /// The global flags as given, for a command this one starts, but for `--as`: each caller
+    /// says whose that command is. A new global flag is added here.
+    pub(crate) fn passed_on(&self) -> Vec<String> {
+        let mut v = vec![
+            "--instance".into(),
+            self.instance.clone(),
+            "--project".into(),
+            self.project.clone(),
+        ];
+        for (flag, val) in [
+            ("--hub", self.hub.clone()),
+            (
+                "--token-file",
+                self.token_file.as_ref().map(|p| p.display().to_string()),
+            ),
+            ("--host-name", self.host_name.clone()),
+        ] {
+            if let Some(val) = val {
+                v.extend([flag.to_string(), val]);
+            }
+        }
+        v
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
     /// Run the hub: the log, the fold and the sequencer, over HTTP + SSE.

@@ -1,7 +1,6 @@
 //! #2233: the host runs `coordinator tick` itself, as a program of its own: which machine does,
 //! when, and what a second machine's tick leaves unsaid.
 
-use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -93,14 +92,28 @@ pub fn absorbed(before: &Snapshot, told: &[Change]) -> Snapshot {
     out
 }
 
+/// The baseline of a machine that has none: all that `now` shows, so that a new fleet is not
+/// told every open PR. A PR that fails or conflicts stays news, and so does a list or a probe
+/// that could not be read.
+pub fn first_baseline(now: &Snapshot) -> Snapshot {
+    let broken = |value: &str| {
+        // The health before the title: a title may say anything.
+        value.split_once(" title=").is_some_and(|(head, _)| {
+            head.ends_with(" health=failing") || head.ends_with(" health=conflict")
+        })
+    };
+    let mut out = now.clone();
+    out.entries.retain(|key, value| {
+        let unread = key.starts_with("prs.") || key.starts_with("probes.");
+        !unread && !(key.starts_with("pr.") && broken(value))
+    });
+    out
+}
+
 /// Starts `<this program> <args>` whenever a tick is due on this machine. One at a time: each is
 /// awaited, and killed with what it started when it takes longer than `LIMIT`. `args` name the
 /// hub as the host was given it, and end in `coordinator tick`.
-pub async fn loop_on(
-    host: Arc<crate::host::Host>,
-    hub_db: std::path::PathBuf,
-    args: Vec<OsString>,
-) {
+pub async fn loop_on(host: Arc<crate::host::Host>, hub_db: std::path::PathBuf, args: Vec<String>) {
     // A scratch host asks no outside service (#1559).
     if host.cfg.scratch.is_some() {
         return std::future::pending().await;
@@ -143,7 +156,7 @@ pub async fn loop_on(
 async fn one(
     exe: &Path,
     dir: &Path,
-    args: &[OsString],
+    args: &[String],
     tried: &mut Option<DateTime<Utc>>,
 ) -> anyhow::Result<()> {
     if !crate::fleet_config::host_tick(dir)? {
@@ -198,10 +211,10 @@ mod tests {
     async fn the_host_starts_one_tick_in_an_interval_and_none_after_a_cron_jobs() {
         let dir = tempfile::tempdir().unwrap();
         let ran = dir.path().join("ran");
-        let args: Vec<OsString> = [
+        let args: Vec<String> = [
             "-c".into(),
             "echo x >>\"$0\"".into(),
-            ran.clone().into_os_string(),
+            ran.display().to_string(),
         ]
         .into();
         let runs = || std::fs::read_to_string(&ran).map_or(0, |t| t.lines().count());
@@ -227,7 +240,7 @@ mod tests {
         std::fs::remove_file(dir.path().join("fleet.toml")).unwrap();
         one(sh, dir.path(), &args, &mut None).await.unwrap();
         assert_eq!(runs(), 2);
-        let bad: Vec<OsString> = ["-c".into(), "echo no hub >&2; exit 1".into()].into();
+        let bad: Vec<String> = ["-c".into(), "echo no hub >&2; exit 1".into()].into();
         let err = one(sh, dir.path(), &bad, &mut None).await.unwrap_err();
         assert_eq!(err.to_string(), "no hub");
     }
@@ -239,6 +252,25 @@ mod tests {
         assert_eq!(every(8), EVERY);
         assert_eq!(every(9), EVERY * 2);
         assert_eq!(every(20), EVERY * 3);
+    }
+
+    #[test]
+    fn a_first_run_tells_only_what_is_broken() {
+        let mut now = Snapshot::default();
+        for n in 0..30 {
+            let health = match n {
+                3 => "failing",
+                4 => "conflict",
+                _ => "unowned",
+            };
+            let value = format!("branch=b{n} health={health} title= health=failing");
+            now.entries.insert(format!("pr.o/r#{n:02}"), value);
+        }
+        now.entries.insert("host.a".into(), "pressure=-".into());
+        now.entries.insert("prs.o/x".into(), "unavailable".into());
+        let told = now.diff(&first_baseline(&now));
+        let keys: Vec<&str> = told.iter().map(Change::key).collect();
+        assert_eq!(keys, ["pr.o/r#03", "pr.o/r#04", "prs.o/x"]);
     }
 
     #[test]

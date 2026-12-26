@@ -1046,6 +1046,9 @@ host_tick = "off"
 It is in `[vars]` because an older `agent-fleet` refuses a file with a key it does not know
 elsewhere. `doctor` says so when the word is neither `on` nor `off`.
 
+A machine's first tick takes what it sees as the baseline, so a new fleet is not told every open
+PR: only those that fail a check or conflict, and a repository or probe that could not be read.
+
 The tick snapshots
 host pressure and quota exhaustion from fleet state, the watched open PRs of every connected
 repository (`[watch_prs]`, above), and the shell probes configured in `[coordinator_tick.probes]` in the machine's
