@@ -46,7 +46,7 @@ mod asks;
 mod batches;
 mod cards;
 mod ci;
-mod decisions;
+pub(crate) mod decisions;
 pub use ci::CI_TELL;
 mod episodes;
 mod first_steps;

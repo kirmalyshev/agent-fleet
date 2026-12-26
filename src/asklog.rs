@@ -204,6 +204,20 @@ fn took_advice(options: &[String], advice: Option<&str>, answer: &str) -> Option
     }
 }
 
+/// The event that answers `ask` now: the last `ask.answered` of it, or withdrawal that says
+/// what the operator answered.
+pub fn answer_of<'a>(events: &'a [Event], ask: &str) -> Option<&'a str> {
+    let answers = |e: &&Event| {
+        e.re.as_deref() == Some(ask)
+            && match &e.body {
+                Body::Known(Known::AskAnswered(_)) => true,
+                Body::Known(Known::AskWithdrawn(d)) => d.answer.is_some(),
+                _ => false,
+            }
+    };
+    events.iter().rev().find(answers).map(|e| e.id.as_str())
+}
+
 /// The record of the log `events` (of [`TYPES`], oldest first), of the questions asked at or
 /// after `since`.
 pub fn record(events: &[Event], guesses: &[Guess], since: Option<DateTime<Utc>>) -> Record {

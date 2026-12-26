@@ -35,6 +35,7 @@ use crate::state::{AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
+mod book;
 mod chats;
 mod files;
 mod fonts;
@@ -99,6 +100,8 @@ pub struct Hub {
     local: panes::Local,
     /// The fleet instance this hub serves: its tmux server holds the panes it may show.
     instance: Option<String>,
+    /// The decisions of the log (#2191); `None` while they are being read.
+    book: Option<crate::state::decisions::Book>,
 }
 
 /// The `/stats` dedup gate: `lock_owned` lets the guard ride inside `spawn_blocking`, so the
@@ -362,6 +365,7 @@ impl Hub {
             phones: None,
             fetchers: Default::default(),
             goal_presses: Default::default(),
+            book: None,
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
@@ -618,6 +622,13 @@ impl Hub {
             return Err(Reject::Conflict(why));
         }
         self.refuses_start_text(&e)?;
+        self.refuses_mark(&e)?;
+        if let Some(id) = self.refuses_note(&e)? {
+            return Ok(Accepted {
+                id,
+                duplicate: true,
+            });
+        }
         let raw_event = e.clone().into_event();
         if let Some(why) = self
             .state
@@ -913,6 +924,9 @@ impl Hub {
     fn applied(&mut self, e: event::Event) -> Result<Accepted, Reject> {
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         self.state.apply(&e);
+        if let Some(book) = &mut self.book {
+            book.apply(&self.state, &e);
+        }
         let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
         let _ = self.tx.send((e.id.clone(), json));
         self.waiters.changed();
@@ -922,12 +936,39 @@ impl Hub {
         })
     }
 
-    /// `goal.created` with `re` makes the words the person's own, so `re` has to be a text they
-    /// sent, and its writer the one it went to or the coordinator.
+    /// `answer.marked` is not kept in the state: the decision book says whether it is taken.
+    fn refuses_mark(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
+        let Known::AnswerMarked(d) = &e.body else {
+            return Ok(());
+        };
+        let Some(book) = &self.book else {
+            return Err(Reject::Conflict("reading the log: try again".into()));
+        };
+        let re = e.re.as_deref().unwrap_or_default();
+        match book.marked(&self.state, &e.actor, re, d.decision) {
+            Ok(_) => Ok(()),
+            Err(why) => Err(Reject::Conflict(why.into())),
+        }
+    }
+
+    /// `goal.created` with `re` makes the words the person's own, so they have to stand in that
+    /// text.
     fn refuses_start_text(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
         let (Known::GoalCreated(goal), Some(re)) = (&e.body, &e.re) else {
             return Ok(());
         };
+        let words = [Some(goal.text.as_str()), goal.known.as_deref()];
+        self.refuses_quote(re, &e.actor.id, words.into_iter().flatten())
+    }
+
+    /// Words given as the person's from the text `re`: it has to be one they sent, `writer` the
+    /// one it went to or the coordinator, and the words stand in it.
+    fn refuses_quote<'a>(
+        &self,
+        re: &str,
+        writer: &str,
+        mut words: impl Iterator<Item = &'a str>,
+    ) -> Result<(), Reject> {
         let persons = |from: &str| from == event::BOARD_ACTOR || from == crate::state::OPERATOR;
         // Only a Start new text: the board sends other tells, which are the hub's words.
         let went_to = match self.state.mail.get(re) {
@@ -947,33 +988,50 @@ impl Hub {
                     })
             }
         };
-        let writer = e.actor.id.as_str();
         let coordinator = self.state.coordinator() == Some(writer);
         // Line breaks and runs of spaces are not words.
         let spaced = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         match went_to {
             Some((to, said)) if coordinator || self.state.recipient(&to) == Some(writer) => {
                 let said = spaced(&said);
-                let mut words = [Some(&goal.text), goal.known.as_ref()]
-                    .into_iter()
-                    .flatten();
                 if words.all(|w| said.contains(&spaced(w))) {
                     return Ok(());
                 }
                 Err(Reject::Conflict(format!(
-                    "the goal's words and --known must stand in {re} as the person wrote them: \
-                     quote them, or leave out --re and the goal waits for their yes"
+                    "the words must stand in {re} as the person wrote them: quote them, or \
+                     leave out --re"
                 )))
             }
             Some(_) => Err(Reject::Conflict(format!(
-                "{re} was not sent to you: the one it went to or the coordinator writes its goal"
+                "{re} was not sent to you: the one it went to or the coordinator writes from it"
             ))),
             None => Err(Reject::Conflict(format!(
-                "{re} is no text the person sent: leave out --re, and the goal waits for their yes"
+                "{re} is no text the person sent: leave out --re"
             ))),
         }
     }
 
+    /// `decision.noted` is not kept in the state: the decision book says whether it is taken.
+    /// The id of the note a retry stands for, where there is one.
+    fn refuses_note(&self, e: &event::Envelope<Known>) -> Result<Option<String>, Reject> {
+        let Known::DecisionNoted(d) = &e.body else {
+            return Ok(None);
+        };
+        let Some(book) = &self.book else {
+            return Err(Reject::Conflict("reading the log: try again".into()));
+        };
+        let taking = book
+            .takes_note(&self.state, &e.actor, &e.project, d)
+            .map_err(Reject::Conflict)?;
+        if let crate::state::decisions::Taking::Again(id) = taking {
+            return Ok(Some(id));
+        }
+        // From a chat the hub hears nothing; from a Start new text it has the words.
+        if d.said != "chat" {
+            self.refuses_quote(&d.said, &e.actor.id, std::iter::once(d.words.as_str()))?;
+        }
+        Ok(None)
+    }
     /// The board's human channel: the operator answers an open Inbox question, or changes an
     /// answer already given — the asker gets a fresh `msg.sent` that says it replaces the old
     /// one. Appends the doorbell to the asker and `ask.answered` naming it in one transaction,
@@ -1297,6 +1355,29 @@ impl Hub {
                 json!({ "repo": repo, "hosts": hosts, "agent": agent, "waits": waits, "has": has })
             })
             .collect()
+    }
+
+    /// The notes the operator took off the Inbox.
+    fn cleared_notes(&self) -> BTreeSet<String> {
+        let kept = self.store.meta(CLEARED).ok().flatten();
+        kept.and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn clear_note(&mut self, id: &str) -> Result<(), Reject> {
+        let mut cleared = self.cleared_notes();
+        if !cleared.insert(id.to_string()) {
+            return Ok(());
+        }
+        let internal = |e: String| Reject::Internal(e);
+        let note = serde_json::to_string(&cleared).map_err(|e| internal(e.to_string()))?;
+        self.store
+            .set_meta(CLEARED, &note)
+            .map_err(|e| internal(e.to_string()))?;
+        // No event says so: the board is built anew.
+        self.board_cache = [None, None];
+        self.waiters.changed();
+        Ok(())
     }
 
     fn dismissed(&self) -> BTreeSet<String> {
@@ -1861,6 +1942,8 @@ const ANSWER_SHOWN: chrono::Duration = chrono::Duration::days(1);
 /// The store's note of the sent tasks the operator cleared from the list: a JSON list of ids.
 /// The hub's own, not an event: it changes nothing about the work.
 const DISMISSED: &str = "board.dismissed";
+/// The meta key of the notes cleared from the Inbox.
+const CLEARED: &str = "board.notes.cleared";
 
 /// How often the hub looks for held answers whose time is up, and how soon it tries again after
 /// one could not be written. Polled by the wall clock: a sleep to the deadline would stand still
@@ -2365,6 +2448,7 @@ pub async fn serve(
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
+    book::start(&shared, db);
     // Only the instance's own hub: another db beside this machine's fleet.toml is a trial.
     if let Some(config) = phones
         && hub_file.is_some()
@@ -2542,6 +2626,10 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))
+        .route(
+            "/board/goals/decisions",
+            get(goals::decisions::get_decisions),
+        )
         .route("/board/panes", get(panes::get_panes))
         .route(
             "/asks/{ask}/images",
@@ -2990,7 +3078,8 @@ fn board_json(
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
-    if let Some(goals) = goals::board(s, &hub.goal_presses.held, now) {
+    if let Some(mut goals) = goals::board(s, &hub.goal_presses.held, hub.book.as_ref(), now) {
+        goals.without_noted(&hub.cleared_notes());
         put(&mut body, b",\"goals\":", &goals)?;
     }
     if hub.pane_message_field {

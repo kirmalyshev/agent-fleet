@@ -69,7 +69,8 @@ export type GoalRow = {
 
 export type GoalProject = {
   name: string;
-  decisions: {open: number; made: number};
+  /** `made` is absent while the hub still reads its decision book: draw no number. */
+  decisions: {open: number; made?: number};
   noGoal: {open: number; working: number};
   reached: number;
 };
@@ -131,9 +132,10 @@ export type GoalPage = {
   others: {id: string; what: string; on: string; since: string; followed?: boolean}[];
   /** Grouped and ordered by the hub. */
   tasks: GoalTask[];
-  /** The newest three, and how many there are. From the log, as every `Decision`. */
-  decisions: Decision[];
-  decisionsAll: number;
+  /** The newest three, and how many there are. From the log, as every `Decision`. Both absent
+   *  while the hub still reads its decision book. */
+  decisions?: Decision[];
+  decisionsAll?: number;
 };
 
 export type GoalTask = {
@@ -176,6 +178,8 @@ export type Decision = {
   words: string;
   /** Written down by an agent; absent: the person's press on a card. */
   noted?: {by: string; said: 'chat' | 'start'};
+  /** A lead's answer to its team (`who=leads`): the agent id. */
+  answeredBy?: string;
   at: string;
   /** Only when it is not the goal's current version. */
   version?: number;

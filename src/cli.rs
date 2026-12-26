@@ -1197,6 +1197,26 @@ pub(crate) enum RepoCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum GoalCmd {
+    /// Write down what the person said in a chat: `<goal> ["<question>"] "<answer>"`. The
+    /// coordinator, or a lead for its own goals and projects. It is no approval.
+    Decide {
+        /// The goal, the question where one was asked, and what the person said. `-` for the
+        /// last reads it from the standard input.
+        #[arg(required = true, num_args = 1..=3)]
+        words: Vec<String>,
+        /// It holds for the whole project, not one goal: give no goal.
+        #[arg(long)]
+        whole_project: bool,
+        /// The earlier decision that no longer holds.
+        #[arg(long, value_name = "DECISION")]
+        changes: Option<String>,
+        /// Your own earlier note that this one puts right.
+        #[arg(long, value_name = "DECISION")]
+        corrects: Option<String>,
+        /// The Start new text's event id, where the words are quoted from it.
+        #[arg(long)]
+        re: Option<String>,
+    },
     /// Write down a goal: a lead, the coordinator or the person.
     Add {
         name: String,
@@ -1343,6 +1363,21 @@ pub(crate) enum AskCmd {
     /// Answer a question that is for you: an implementer's to its lead, or any such question as
     /// the root coordinator. The asker is told it is yours, not the operator's.
     Answer { ask: String, text: String },
+    /// Say whether an answer is a decision, or only a question or a comment: the asker, a lead
+    /// above it or the coordinator, until the operator has said. <ask> is the `ask.raised` id.
+    Mark {
+        ask: String,
+        /// It is only a question or a comment: it leaves the decisions.
+        #[arg(
+            long,
+            required_unless_present = "decision",
+            conflicts_with = "decision"
+        )]
+        comment: bool,
+        /// It is a decision.
+        #[arg(long)]
+        decision: bool,
+    },
     /// Every question in the log, open or not, with its answer, the operator's tick and the time
     /// to answer, and sums per rule and per asker (#1741). Questions between agents too.
     Log {

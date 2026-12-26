@@ -23,10 +23,12 @@ use super::super::{
     checked, operator_only,
 };
 use crate::event::{
-    Body, Envelope, GoalAccepted, GoalChangeAccepted, GoalChangeRefused, GoalChanged, GoalClosed,
-    GoalCreated, GoalGiven, GoalMoved, GoalOutcome, GoalReopened, GoalReturned, Known, MsgSent,
-    TaskGoalSet, over_goal_limit,
+    AnswerMarked, Body, DecisionRestored, DecisionStruck, Envelope, GoalAccepted,
+    GoalChangeAccepted, GoalChangeRefused, GoalChanged, GoalClosed, GoalCreated, GoalGiven,
+    GoalMoved, GoalOutcome, GoalReopened, GoalReturned, Known, MsgSent, TaskGoalSet,
+    over_goal_limit,
 };
+use crate::state::decisions::{Book, Entry, Kind, Standing, because};
 use crate::state::{Goal, GoalPhase, State};
 
 /// How many presses are remembered, so a retried one is taken once.
@@ -141,6 +143,22 @@ enum Action {
         given: String,
         to: To,
     },
+    /// "Strike out" on a note.
+    Strike {
+        note: String,
+    },
+    /// "Undo" of a strike.
+    Undo {
+        strike: String,
+    },
+    /// "It is a decision", on what was marked a question or a comment.
+    IsDecision {
+        answer: String,
+    },
+    /// Takes a note off the Inbox. No event: a note in the hub's store, for every screen.
+    Clear {
+        note: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,7 +195,12 @@ impl Action {
             | Self::Give { goal, .. }
             | Self::Move { goal, .. }
             | Self::Reopen { goal } => Some(goal),
-            Self::Task { .. } | Self::Given { .. } => None,
+            Self::Task { .. }
+            | Self::Given { .. }
+            | Self::Strike { .. }
+            | Self::Undo { .. }
+            | Self::IsDecision { .. }
+            | Self::Clear { .. } => None,
         }
     }
 }
@@ -227,6 +250,18 @@ fn stale(g: &Goal) -> Refused {
     Refused {
         why: Reject::Conflict("the words of this goal changed since the page showed them".into()),
         newest: Some(newest),
+    }
+}
+
+/// What the tell of a press on a decision says to one who reads it; `own`: they wrote it.
+fn said(what: &str, words: &str, wrote: bool, own: bool) -> String {
+    let who = if own { "you" } else { "was" };
+    match (wrote, own) {
+        (false, _) => format!("the operator {what}: \"{words}\""),
+        (true, true) => format!("the operator {what} what {who} wrote down as theirs: \"{words}\""),
+        (true, false) => {
+            format!("the operator {what} what {who} written down as theirs: \"{words}\"")
+        }
     }
 }
 
@@ -318,6 +353,12 @@ impl Hub {
                 return self.press_task(task, goal.as_deref(), &p.press, now);
             }
             Action::Given { given, to } => return self.press_given(given, to, &p.press, now),
+            Action::Strike { note } => return self.press_strike(note, &p.press, now),
+            Action::Undo { strike } => return self.press_undo(strike, &p.press, now),
+            Action::Clear { note } => return self.press_clear(note, now),
+            Action::IsDecision { answer } => {
+                return self.press_is_decision(answer, &p.press, now);
+            }
             _ => {}
         }
         let goal = p.action.goal().unwrap_or_default();
@@ -543,7 +584,13 @@ impl Hub {
                     "the goal cannot be reopened so",
                 )
             }
-            Action::TakeBack { .. } | Action::Task { .. } | Action::Given { .. } => {
+            Action::TakeBack { .. }
+            | Action::Task { .. }
+            | Action::Given { .. }
+            | Action::Strike { .. }
+            | Action::Undo { .. }
+            | Action::IsDecision { .. }
+            | Action::Clear { .. } => {
                 unreachable!("answered above")
             }
         };
@@ -671,6 +718,135 @@ impl Hub {
         let no = "no open goal to put it under";
         let coordinator = self.write_goals(press, &told, &said, events, false, now, no)?;
         Ok(answer(now, coordinator))
+    }
+
+    fn book(&self) -> Result<&Book, Refused> {
+        self.book
+            .as_ref()
+            .ok_or_else(|| conflict("reading the log"))
+    }
+
+    fn press_strike(
+        &mut self,
+        note: &str,
+        press: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Value, Refused> {
+        if !self.book()?.can_strike(note) {
+            let why = self.book()?.in_the_way(note, false);
+            let refused = because("only a note that holds can be struck out", why);
+            return Err(conflict(&refused));
+        }
+        let strike = Known::DecisionStruck(DecisionStruck {});
+        let coordinator = self.write_on(note, note, strike, "struck out", press, now)?;
+        // It does not come back to the Inbox with an Undo.
+        self.clear_note(note)?;
+        Ok(answer(now, coordinator))
+    }
+
+    fn press_undo(
+        &mut self,
+        strike: &str,
+        press: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Value, Refused> {
+        let book = self.book()?;
+        let struck =
+            |e: &Entry| matches!(&e.standing, Standing::Struck { strike: s, .. } if s == strike);
+        let Some((note, _)) = book.entries.iter().find(|(_, e)| struck(e)) else {
+            return Err(conflict("there is nothing to take back"));
+        };
+        let note = note.clone();
+        if !book.can_undo(&note) {
+            let changed = book.entries.get(&note).and_then(|e| e.changes.as_deref());
+            let why = book.in_the_way(changed.unwrap_or_default(), false);
+            return Err(conflict(&because("what it changed no longer holds", why)));
+        }
+        let restored = Known::DecisionRestored(DecisionRestored {});
+        let coordinator = self.write_on(
+            &note,
+            strike,
+            restored,
+            "took back the strike of",
+            press,
+            now,
+        )?;
+        Ok(answer(now, coordinator))
+    }
+
+    fn press_clear(&mut self, note: &str, now: DateTime<Utc>) -> Result<Value, Refused> {
+        let is_note = (self.book()?.entries.get(note)).is_some_and(|e| e.kind != Kind::Answer);
+        if !is_note {
+            return Err(Reject::BadRequest(format!("no note {note}")).into());
+        }
+        self.clear_note(note)?;
+        Ok(json!({ "now": now }))
+    }
+
+    fn press_is_decision(
+        &mut self,
+        answer_id: &str,
+        press: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Value, Refused> {
+        let book = self.book()?;
+        if (book.entries.get(answer_id)).is_some_and(|e| e.mark.is_decision()) {
+            return Err(conflict("it is a decision already"));
+        }
+        (book.marked(&self.state, &board_operator(), answer_id, true)).map_err(conflict)?;
+        let mark = Known::AnswerMarked(AnswerMarked { decision: true });
+        let what = "said it is a decision";
+        let coordinator = self.write_on(answer_id, answer_id, mark, what, press, now)?;
+        Ok(answer(now, coordinator))
+    }
+
+    /// Writes `body` on the decision `note`, and tells who asked or wrote it down and its goal's
+    /// lead, the coordinator where neither can hear. Whether the coordinator alone was told.
+    fn write_on(
+        &mut self,
+        note: &str,
+        re: &str,
+        body: Known,
+        what: &str,
+        press: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, Refused> {
+        let book = self.book()?;
+        let Some(e) = book.entries.get(note) else {
+            return Err(Reject::BadRequest(format!("no note {note}")).into());
+        };
+        let project = book.project_of(&self.state, e).to_string();
+        let lead = Book::goal_of(&self.state, e)
+            .and_then(|g| self.state.goals.get(g))
+            .and_then(|g| g.answers().lead());
+        // An answer is its asker's to hear of, a note its writer's.
+        let theirs = e.asker.as_deref().unwrap_or(&e.by);
+        let mut to: BTreeSet<&str> = [Some(theirs), lead]
+            .into_iter()
+            .flatten()
+            .map(|a| self.state.current(a))
+            .filter(|a| self.state.agent_gone(a, now).is_none())
+            .collect();
+        let coordinator = to.is_empty();
+        if coordinator {
+            to.insert(crate::event::COORDINATOR);
+        }
+        let theirs = self.state.current(theirs);
+        let (words, wrote) = (e.words.clone(), e.kind != Kind::Answer);
+        let mut events = vec![checked(event(&project, now, body, Some(re)))?];
+        for to in to {
+            let tell = Known::MsgSent(MsgSent {
+                to: to.into(),
+                kind: "FYI".into(),
+                reference: format!("{PRESS_REF}{press}"),
+                text: said(what, &words, wrote, to == theirs),
+                closes: Vec::new(),
+                group: None,
+            });
+            events.push(checked(event(&project, now, tell, None))?);
+        }
+        self.append_all(events)?;
+        Ok(coordinator)
     }
 
     /// An unused `goal:<slug>` after the first words of `text`.

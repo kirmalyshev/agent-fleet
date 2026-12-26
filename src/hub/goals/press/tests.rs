@@ -115,7 +115,7 @@ fn not_a_goal_waits_for_an_undo_and_then_is_written() {
     proposed_goal(&mut h);
     let held = press(&mut h, "p1", now(), not_a_goal()).unwrap();
     assert_eq!(held["until"], json!(now() + HOLD));
-    let row = serde_json::to_value(board(&h.state, &h.goal_presses.held, now())).unwrap();
+    let row = serde_json::to_value(board(&h.state, &h.goal_presses.held, None, now())).unwrap();
     assert_eq!(row["rows"][0]["notAGoal"]["held"], held["held"]);
     why(press(&mut h, "p2", now(), accept(1)));
     let back = json!({"do": "take-back", "goal": "goal:a", "held": held["held"]});
@@ -582,4 +582,206 @@ fn a_text_with_a_finished_task_still_moves() {
         press(&mut h, "p3", now(), moved(json!({"goal": "goal:b"}))).unwrap();
         assert_eq!(h.state.goal_of_given("given"), Some(("goal:b", false)));
     }
+}
+
+#[test]
+fn the_book_has_what_was_written_before_it_was_read_and_after() {
+    let mut h = hub();
+    let note = |words: &str| {
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: words.into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: None,
+            changes: None,
+        })
+    };
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    let before = lead_says(&mut h, note("before"));
+    assert!(h.book.is_none());
+    h.take_book(state, Default::default(), None).unwrap();
+    let after = lead_says(&mut h, note("after"));
+    let book = h.book.as_ref().unwrap();
+    assert!(book.holds(&before) && book.holds(&after));
+}
+
+#[test]
+fn a_note_is_struck_taken_back_and_cleared_by_a_press() {
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    let note = lead_says(
+        &mut h,
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: "yes".into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: None,
+            changes: None,
+        }),
+    );
+    let strike = json!({"do": "strike", "note": note});
+    assert_eq!(
+        why(press(&mut h, "p0", now(), strike.clone())),
+        "reading the log"
+    );
+    h.take_book(state, Default::default(), None).unwrap();
+    press(&mut h, "p1", now(), strike.clone()).unwrap();
+    assert!(!h.book.as_ref().unwrap().holds(&note));
+    assert!(h.cleared_notes().contains(&note));
+    why(press(&mut h, "p2", now(), strike));
+    let entry = h.book.as_ref().unwrap().entries[&note].standing.clone();
+    let crate::state::decisions::Standing::Struck { strike, .. } = entry else {
+        panic!("{entry:?}");
+    };
+    let undo = json!({"do": "undo", "strike": strike});
+    press(&mut h, "p3", now(), undo.clone()).unwrap();
+    assert!(h.book.as_ref().unwrap().holds(&note));
+    why(press(&mut h, "p4", now(), undo));
+    let told: Vec<&str> = (h.state.mail.values()).map(|m| m.msg.to.as_str()).collect();
+    assert_eq!(told, [LEAD, LEAD]);
+    press(&mut h, "p5", now(), json!({"do": "clear", "note": note})).unwrap();
+    why(press(
+        &mut h,
+        "p6",
+        now(),
+        json!({"do": "clear", "note": "x"}),
+    ));
+}
+
+#[test]
+fn an_answer_is_marked_and_the_person_settles_it() {
+    let mut h = hub();
+    let state = h.state.clone();
+    let raised = json!({"type": "ask.raised", "data": {"question": "q"}});
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Agent,
+        id: LEAD.into(),
+    };
+    let mut e = Envelope::new(actor, "project:p", serde_json::from_value(raised).unwrap());
+    e.task = Some("task:p/1".into());
+    let ask = h.append(checked(e).unwrap()).unwrap().id;
+    let answered = json!({"type": "ask.answered", "data": {"answer": "what?", "msg": ask}});
+    let e = event(
+        "project:p",
+        now(),
+        serde_json::from_value(answered).unwrap(),
+        Some(&ask),
+    );
+    let answer = h.append_all(vec![checked(e).unwrap()]).unwrap().id;
+    let mark = |h: &mut Hub, decision| {
+        let body = Known::AnswerMarked(crate::event::AnswerMarked { decision });
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        let mut e = Envelope::new(actor, "project:p", body);
+        e.re = Some(answer.clone());
+        h.refuses_mark(&e)
+            .map(|()| h.append(checked(e).unwrap()).unwrap())
+    };
+    let press_it = json!({"do": "is-decision", "answer": answer});
+    assert!(mark(&mut h, false).is_err(), "the book is not read yet");
+    h.take_book(state, Default::default(), None).unwrap();
+    assert_eq!(
+        why(press(&mut h, "p1", now(), press_it.clone())),
+        "it is a decision already"
+    );
+    mark(&mut h, false).unwrap();
+    press(&mut h, "p2", now(), press_it).unwrap();
+    assert!(h.book.as_ref().unwrap().holds(&answer));
+    let Err(Reject::Conflict(refused)) = mark(&mut h, false) else {
+        panic!("the person settled it");
+    };
+    assert_eq!(
+        refused,
+        "the operator has said which it is: only they change it"
+    );
+}
+
+#[test]
+fn a_note_is_refused_with_the_reason_and_a_retry_gets_its_id() {
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    let note = |words: &str, said: &str| {
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: words.into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: said.into(),
+            corrects: None,
+            changes: None,
+        })
+    };
+    let envelope = |body| {
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        Envelope::new(actor, "project:p", body)
+    };
+    let id = lead_says(&mut h, note("yes", "chat"));
+    let retry = h.refuses_note(&envelope(note("yes", "chat"))).unwrap();
+    assert_eq!(retry, Some(id.clone()));
+    let strike = json!({"do": "strike", "note": id});
+    press(&mut h, "p1", now(), strike).unwrap();
+    for (body, why) in [
+        (note("yes", "chat"), "Undo is the way back"),
+        (note("no", "nowhere"), "is no text the person sent"),
+    ] {
+        let Err(Reject::Conflict(refused)) = h.refuses_note(&envelope(body)) else {
+            panic!("taken");
+        };
+        assert!(refused.contains(why), "{refused}");
+    }
+}
+
+#[test]
+fn a_refusal_names_the_note_in_the_way_and_a_goals_lead_hears_of_a_chat_answer() {
+    assert_eq!(
+        said("struck out", "yes", true, true),
+        "the operator struck out what you wrote down as theirs: \"yes\""
+    );
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    let note = |words: &str, changes: Option<String>| {
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: words.into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: None,
+            changes,
+        })
+    };
+    let first = lead_says(&mut h, note("one", None));
+    let second = lead_says(&mut h, note("two", Some(first.clone())));
+    let refused = why(press(
+        &mut h,
+        "p1",
+        now(),
+        json!({"do": "strike", "note": first}),
+    ));
+    // A person's press quotes the note in the way, and names no id.
+    assert!(
+        refused.contains("\"two\"") && !refused.contains(&second),
+        "{refused}"
+    );
+    let long = "é日🙂".repeat(100);
+    let third = lead_says(&mut h, note(&long, Some(second)));
+    let strike = json!({"do": "strike", "note": first});
+    let refused = why(press(&mut h, "p2", now(), strike));
+    let quoted: String = long.chars().take(80).collect();
+    let end = format!(": \"{quoted}…\" holds in its place");
+    assert!(refused.ends_with(&end), "{refused}");
+    let book = h.book().unwrap();
+    assert!(book.in_the_way(&first, true).unwrap().contains(&third));
+    assert_eq!(book.in_the_way(&third, true), None);
 }
