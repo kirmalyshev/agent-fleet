@@ -3,6 +3,7 @@
 //! the pane is the restart's (`Phase::holds_pane`) nothing else types into it and its shell is
 //! no news: no `agent.down`, no at-shell report. The shell keeps the environment it exported.
 
+use crate::pane_shell::{not_started, pane_interrupt, program_missing};
 use std::collections::HashSet;
 
 use super::*;
@@ -569,7 +570,24 @@ impl Host {
         }
     }
 
+    /// The resume typed into the pane, with one new try when the program is not there (#2237).
     async fn restart_start(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
+        let mux = &self.cfg.mux;
+        self.restart_typed(agent, pane, plan).await?;
+        if !program_missing(mux, pane).await {
+            return Ok(());
+        }
+        pane_interrupt(mux, pane, short(agent))
+            .await
+            .map_err(|e| Stop::Fail(format!("the resume did not start: {e:#}")))?;
+        self.restart_typed(agent, pane, plan).await?;
+        if program_missing(mux, pane).await {
+            return Err(Stop::Fail(not_started(mux, pane).await));
+        }
+        Ok(())
+    }
+
+    async fn restart_typed(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
         let params = json!({
             "name": short(agent),
             "kind": plan.kind,

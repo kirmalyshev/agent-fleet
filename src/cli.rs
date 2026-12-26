@@ -2,6 +2,7 @@
 //! their argument values.
 
 pub(crate) mod assess;
+pub(crate) mod chat;
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
 pub(crate) mod gate;
@@ -403,6 +404,29 @@ pub(crate) enum Cmd {
         blocker: String,
         #[arg(long)]
         note: Option<String>,
+    },
+    /// From a chat outside the fleet: give the coordinator a task, in the person's own words
+    /// (#2192). Prints its id and how to hear of it with `follow`.
+    HandIn {
+        /// `owner/name`.
+        #[arg(long)]
+        repo: String,
+        /// What the chat's agent adds (files, guesses, a summary), kept apart from the words.
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(required = true)]
+        words: Vec<String>,
+    },
+    /// Wait for the next news of a task handed in with `hand-in`: a question, or the report.
+    /// Ends by itself after 110 minutes without any, and prints the command that waits on.
+    Follow {
+        task: String,
+        /// Questions shown already, not told again.
+        #[arg(long, value_delimiter = ',')]
+        seen: Vec<String>,
+        /// Do not wait: say where it stands.
+        #[arg(long)]
+        now: bool,
     },
     /// Raise a question for an operator (`ask <task> <question>`), or manage open asks:
     /// `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale
@@ -927,6 +951,10 @@ pub(crate) enum Cmd {
         /// Print the board's address instead of opening it (the token is not in it).
         #[arg(long, conflicts_with = "text")]
         url: bool,
+        /// Print an address that signs a browser in once, within 10 minutes: for a chat. Of the
+        /// fleet's agents, only the coordinator may.
+        #[arg(long, conflicts_with_all = ["text", "url"])]
+        link: bool,
     },
     /// Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one
     /// phone. Only in a terminal of your own.

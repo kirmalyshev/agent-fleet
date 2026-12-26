@@ -208,8 +208,14 @@ computer. Nothing is installed there, and no port is opened on the server.
 
 Over ssh (`SSH_CONNECTION` is set; inside tmux, the session's current value) `agent-fleet ui` still
 runs `$BROWSER` when it is set: Cursor and VS Code set it to a helper that opens the page on your
-computer and forwards the port. That helper takes the signed-in address on its command line, which
-other users of the server can see while it runs. Without `$BROWSER`, or when it fails, `ui` opens no
+computer and forwards the port. That helper takes an address with a one-time sign-in code on its
+command line, which other users of the server can see while it runs: whoever uses it first is
+signed in for good, and you are not.
+
+The same holds at your own computer's screen. Who is concerned is another user of the same
+computer, not people on the network: they can read the code in
+the opener's arguments and use it before your browser does. That is one race within minutes,
+where before the token could be read at any time: better, not closed. Without `$BROWSER`, or when it fails, `ui` opens no
 browser and prints a line such as this and the board's address. It does the same on a Linux server
 with no screen (`DISPLAY`, `WAYLAND_DISPLAY` and `BROWSER` unset) and no `SSH_CONNECTION`, as under
 herdr run as a service, and leaves the address to you:
@@ -1909,6 +1915,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `resource` | Capacity rules for the resources hosts report |
 | `unblock` | Resolve a blocker by its id |
 | `wait` | Declare this agent's own wait, with no task (`wait <reason> [--until <text>]`, `wait --clear`): ps shows it held and its lead is rung HELD, not IDLE |
+| `hand-in` | From a chat outside the fleet: give the coordinator a task, in the person's own words (#2192). Prints its id and how to hear of it with `follow` |
+| `follow` | Wait for the next news of a task handed in with `hand-in`: a question, or the report. Ends by itself after 110 minutes without any, and prints the command that waits on |
 | `ask` | Raise a question for an operator (`ask <task> <question>`), or manage open asks: `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale without answering it |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
