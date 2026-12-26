@@ -2050,6 +2050,8 @@ impl Host {
         // Every linked worktree of a scanned repo, for the name-claiming attribution (#442).
         let mut named: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut unanswered: HashSet<String> = HashSet::new();
+        // What holds the scan time still: (repository, tree).
+        let mut held = Vec::new();
         let herdr = herdr_ground(&self.cfg.mux);
         for repo in repos {
             let found = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await;
@@ -2069,6 +2071,7 @@ impl Host {
             let Some(found) = found else {
                 // A repo that did not answer cannot prove its other trees gone: `gone` below
                 // must not count them (a transient git error is not `rm -rf`).
+                held.push((repo.clone(), None));
                 unanswered.insert(repo);
                 continue;
             };
@@ -2093,12 +2096,18 @@ impl Host {
                 all.push((path, linked));
             }
             // A silent tree nothing recorded is in no fold: this scan must not prove it gone.
-            let unrecorded = |(path, _): &(String, Option<String>)| {
-                !known.contains_key(&crate::state::worktree_key(&self.cfg.host, path))
-            };
-            if found.silent.iter().any(unrecorded) {
-                unanswered.insert(repo);
+            for (path, _) in &found.silent {
+                let key = crate::state::worktree_key(&self.cfg.host, path);
+                if !known.contains_key(&key) {
+                    held.push((repo.clone(), Some(path.clone())));
+                    unanswered.insert(repo.clone());
+                }
             }
+        }
+        let scanned_at = state.hosts.get(&self.cfg.host).and_then(|h| h.scanned_at);
+        let dir = &self.cfg.data_dir;
+        if let Err(e) = crate::scan_held::write(dir, held, scanned_at, Utc::now()) {
+            eprintln!("agent-fleet host: {}: {e}", crate::scan_held::FILE);
         }
         (repo_list, all, named, unanswered, herdr)
     }
@@ -5561,6 +5570,10 @@ pub(crate) mod tests {
             assert!(all.contains(&(tree.clone(), true)), "{all:?}");
             assert_eq!(named[&tree].as_deref(), Some("wip"));
             assert_eq!(unanswered.contains(&repo), !recorded, "{recorded}");
+            // Named in the file while it holds, and the file goes with the record.
+            let file = dir.path().join(crate::scan_held::FILE);
+            let named_there = std::fs::read_to_string(file).unwrap_or_default();
+            assert_eq!(named_there.contains(&tree), !recorded, "{named_there}");
         }
         // No commit yet is an answer: listed, and the scan time moves.
         let empty = at.join("empty").display().to_string();
