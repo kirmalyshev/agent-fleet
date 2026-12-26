@@ -162,3 +162,42 @@ fn an_answer_of_a_lead_says_who_gave_it() {
             .is_none()
     );
 }
+
+#[test]
+fn the_inbox_has_only_what_was_written_down_since_there_are_goals() {
+    let mut l = Log::new();
+    let ask = l.say(LEAD, "ask.raised", json!({"question": "q"}), None);
+    let told = json!({"answer": "old", "reason": "said in chat"});
+    l.say(LEAD, "ask.withdrawn", told, Some(&ask));
+    assert_eq!(noted(&l.s, &l.book).len(), 1);
+    for g in l.s.goals.values_mut() {
+        g.versions[0].at = l.at + Duration::minutes(1);
+    }
+    l.at += Duration::minutes(1);
+    let new = l.note("new", None, json!({}));
+    let shown: Vec<_> = (noted(&l.s, &l.book).into_iter()).map(|n| n.id).collect();
+    assert_eq!(shown, [new]);
+    assert_eq!(l.page(false)["counts"]["made"], 2);
+}
+
+#[test]
+fn a_leads_marked_answer_is_no_comment_of_the_person() {
+    let mut l = Log::new();
+    let worker = "agent:h/s/worker";
+    let up = json!({"agent": worker, "host": "h", "state": "idle", "pane": "w2"});
+    l.say("host:h", "agent.up", up, None);
+    let role = json!({"agent": worker, "level": "implementer", "lead": LEAD});
+    l.say(LEAD, "agent.role", role, None);
+    let ask = json!({"question": "q", "addressee": LEAD});
+    let ask = l.say(worker, "ask.raised", ask, None);
+    let answer = json!({"answer": "why?", "msg": ask});
+    let answer = l.say(LEAD, "ask.answered", answer, Some(&ask));
+    l.say(
+        worker,
+        "answer.marked",
+        json!({"decision": false}),
+        Some(&answer),
+    );
+    assert_eq!(l.page(false)["comments"], json!([]));
+    assert_eq!(l.page(true)["comments"][0]["id"], answer.as_str());
+}

@@ -253,6 +253,18 @@ fn stale(g: &Goal) -> Refused {
     }
 }
 
+/// What the tell of a press on a decision says to one who reads it; `own`: they wrote it.
+fn said(what: &str, words: &str, wrote: bool, own: bool) -> String {
+    let who = if own { "you" } else { "was" };
+    match (wrote, own) {
+        (false, _) => format!("the operator {what}: \"{words}\""),
+        (true, true) => format!("the operator {what} what {who} wrote down as theirs: \"{words}\""),
+        (true, false) => {
+            format!("the operator {what} what {who} written down as theirs: \"{words}\"")
+        }
+    }
+}
+
 /// `what`, with the person's own words where they gave some.
 fn with(what: &str, words: Option<&str>) -> String {
     match words.map(str::trim).filter(|w| !w.is_empty()) {
@@ -721,7 +733,9 @@ impl Hub {
         now: DateTime<Utc>,
     ) -> Result<Value, Refused> {
         if !self.book()?.can_strike(note) {
-            return Err(conflict("only a note that holds can be struck out"));
+            let why = self.book()?.in_the_way(note);
+            let refused = format!("only a note that holds can be struck out: {why}");
+            return Err(conflict(&refused));
         }
         let strike = Known::DecisionStruck(DecisionStruck {});
         let coordinator = self.write_on(note, note, strike, "struck out", press, now)?;
@@ -744,10 +758,19 @@ impl Hub {
         };
         let note = note.clone();
         if !book.can_undo(&note) {
-            return Err(conflict("what it changed has been changed again since"));
+            let changed = book.entries.get(&note).and_then(|e| e.changes.as_deref());
+            let why = book.in_the_way(changed.unwrap_or_default());
+            return Err(conflict(&format!("what it changed no longer holds: {why}")));
         }
         let restored = Known::DecisionRestored(DecisionRestored {});
-        let coordinator = self.write_on(&note, strike, restored, "took back", press, now)?;
+        let coordinator = self.write_on(
+            &note,
+            strike,
+            restored,
+            "took back the strike of",
+            press,
+            now,
+        )?;
         Ok(answer(now, coordinator))
     }
 
@@ -772,7 +795,7 @@ impl Hub {
         }
         (book.marked(&self.state, &board_operator(), answer_id, true)).map_err(conflict)?;
         let mark = Known::AnswerMarked(AnswerMarked { decision: true });
-        let what = "said it is a decision,";
+        let what = "said it is a decision";
         let coordinator = self.write_on(answer_id, answer_id, mark, what, press, now)?;
         Ok(answer(now, coordinator))
     }
@@ -793,7 +816,7 @@ impl Hub {
             return Err(Reject::BadRequest(format!("no note {note}")).into());
         };
         let project = book.project_of(&self.state, e).to_string();
-        let lead = (e.goal.as_ref())
+        let lead = Book::goal_of(&self.state, e)
             .and_then(|g| self.state.goals.get(g))
             .and_then(|g| g.answers().lead());
         // An answer is its asker's to hear of, a note its writer's.
@@ -808,14 +831,15 @@ impl Hub {
         if coordinator {
             to.insert(crate::event::COORDINATOR);
         }
-        let said = format!("the operator {what} \"{}\", their words", e.words);
+        let theirs = self.state.current(theirs);
+        let (words, wrote) = (e.words.clone(), e.kind != Kind::Answer);
         let mut events = vec![checked(event(&project, now, body, Some(re)))?];
         for to in to {
             let tell = Known::MsgSent(MsgSent {
                 to: to.into(),
                 kind: "FYI".into(),
                 reference: format!("{PRESS_REF}{press}"),
-                text: said.clone(),
+                text: said(what, &words, wrote, to == theirs),
                 closes: Vec::new(),
                 group: None,
             });

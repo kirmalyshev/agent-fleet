@@ -5,10 +5,9 @@
 
 use std::collections::BTreeSet;
 
-use crate::state::{Asked, Goal, GoalPhase};
+use crate::state::{Answers, Asked, Goal, GoalPhase};
 use crate::*;
 
-/// `x` or `goal:x`.
 /// The goal, question and answer of `goal decide`.
 fn note(words: &[String], whole_project: bool) -> Result<(Option<String>, Option<String>, String)> {
     let (goal, rest) = match (whole_project, words) {
@@ -63,6 +62,7 @@ async fn decide(
     Ok(())
 }
 
+/// `x` or `goal:x`.
 pub(crate) fn goal_id(name: &str) -> String {
     match name.strip_prefix("goal:") {
         Some(_) => name.into(),
@@ -154,6 +154,14 @@ fn listed(state: &State, mine: Option<&str>) -> String {
         if let Some(known) = &g.words.known {
             out += &format!("  known when: {known}\n");
         }
+        if let Some(said) = &g.said {
+            out += &format!("  lead said: {}\n", said.text);
+        }
+        let c = state.goal_counts(id);
+        out += &format!(
+            "  tasks: {} done, {} in work, {} blocked, {} not started\n",
+            c.done, c.in_work, c.blocked, c.not_started
+        );
         for (wait, w) in &g.waits {
             out += &format!("  waits on {}: {} ({wait})\n", w.on, w.what);
         }
@@ -169,6 +177,17 @@ pub(crate) async fn goals(ctx: &Ctx) -> Result<()> {
     let state = ctx.state().await?;
     print!("{}", listed(&state, me.as_ref().map(|a| a.id.as_str())));
     Ok(())
+}
+
+/// Whether `agent`, the goal's lead, has confirmed `version`, the newest one.
+fn confirmed_by(state: &State, goal: &str, agent: &str, version: u32) -> bool {
+    state.goals.get(goal).is_some_and(|g| {
+        let theirs = Answers::Confirmed {
+            lead: agent.into(),
+            version,
+        };
+        g.words.version == version && *g.answers() == theirs
+    })
 }
 
 /// The proposal to close that `goal return` answers.
@@ -288,6 +307,11 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         }
         GoalCmd::Confirm { goal, version } => {
             let goal = goal_id(goal);
+            // A lead's own new goal is confirmed as it is created: asking again is no error.
+            if confirmed_by(&state, &goal, &me.id, *version) {
+                println!("{goal} is confirmed already at version {version}");
+                return Ok(());
+            }
             let confirmed = GoalConfirmed {
                 goal: goal.clone(),
                 version: *version,
@@ -466,6 +490,16 @@ mod tests {
         says(&mut s, lead, hung, Some("task:p/1"));
         assert_eq!(inherited(&s, lead).as_deref(), Some("goal:b"));
         assert!(listed(&s, Some(lead)).contains("goal:a (version 1, open, lead agent:h/s/lead)"));
+        let said = Known::GoalSaid(GoalSaid {
+            goal: "goal:b".into(),
+            text: "halfway".into(),
+        });
+        says(&mut s, lead, said, None);
+        let all = listed(&s, Some(lead));
+        assert!(all.contains("lead said: halfway"), "{all}");
+        assert!(all.contains("1 in work"), "{all}");
+        assert!(confirmed_by(&s, "goal:a", lead, 1));
+        assert!(!confirmed_by(&s, "goal:a", "agent:h/s/other", 1));
         assert!(
             brief_head(&s, "goal:b", true)
                 .unwrap()

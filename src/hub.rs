@@ -954,7 +954,7 @@ impl Hub {
         };
         let taking = book
             .takes_note(&self.state, &e.actor, &e.project, d)
-            .map_err(|why| Reject::Conflict(why.into()))?;
+            .map_err(Reject::Conflict)?;
         if let crate::state::decisions::Taking::Again(id) = taking {
             return Ok(Some(id));
         }

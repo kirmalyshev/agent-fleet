@@ -645,3 +645,37 @@ fn a_note_is_refused_with_the_reason_and_a_retry_gets_its_id() {
         assert!(refused.contains(why), "{refused}");
     }
 }
+
+#[test]
+fn a_refusal_names_the_note_in_the_way_and_a_goals_lead_hears_of_a_chat_answer() {
+    assert_eq!(
+        said("struck out", "yes", true, true),
+        "the operator struck out what you wrote down as theirs: \"yes\""
+    );
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    let note = |words: &str, changes: Option<String>| {
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: words.into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: None,
+            changes,
+        })
+    };
+    let first = lead_says(&mut h, note("one", None));
+    let second = lead_says(&mut h, note("two", Some(first.clone())));
+    let refused = why(press(
+        &mut h,
+        "p1",
+        now(),
+        json!({"do": "strike", "note": first}),
+    ));
+    assert!(
+        refused.contains("\"two\"") && refused.contains(&second),
+        "{refused}"
+    );
+}

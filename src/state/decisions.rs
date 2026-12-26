@@ -232,11 +232,32 @@ impl Book {
             .map(|(id, _)| id.as_str())
     }
 
+    /// The goal of an entry now: the one a note names, else its task's.
+    pub fn goal_of<'a>(s: &'a State, e: &'a Entry) -> Option<&'a str> {
+        let task = || e.task.as_ref().and_then(|t| s.tasks.get(t));
+        (e.goal.as_deref()).or_else(|| task().and_then(|t| s.goal_of(t)))
+    }
+
+    /// Why `id` does not hold, naming the note in the way.
+    pub fn in_the_way(&self, id: &str) -> String {
+        let Some(e) = self.entries.get(id) else {
+            return "there is no decision by that id".into();
+        };
+        let by = match &e.standing {
+            Standing::Struck { .. } => return "it is struck out".into(),
+            Standing::Corrected { by } => Some(by.as_str()),
+            Standing::Stands => self.in_force(&e.line, None),
+        };
+        match by.and_then(|by| Some((by, self.entries.get(by)?))) {
+            Some((by, x)) => format!("\"{}\" ({by}) holds in its place", x.words),
+            None => "it is marked a question or a comment".into(),
+        }
+    }
+
     /// The project of an entry now: its goal can have moved to another since it was written.
     pub fn project_of<'a>(&self, s: &'a State, e: &'a Entry) -> &'a str {
-        let task = || e.task.as_ref().and_then(|t| s.tasks.get(t));
-        let goal = (e.goal.as_deref()).or_else(|| task().and_then(|t| s.goal_of(t)));
-        goal.and_then(|g| s.goals.get(g))
+        Self::goal_of(s, e)
+            .and_then(|g| s.goals.get(g))
             .map_or(&e.project, |g| &g.project)
     }
 
@@ -399,16 +420,16 @@ impl Book {
         actor: &Actor,
         project: &str,
         d: &DecisionNoted,
-    ) -> Result<Taking, &'static str> {
+    ) -> Result<Taking, String> {
         if actor.kind != ActorKind::Agent || d.words.trim().is_empty() {
-            return Err("only an agent writes down what was said, and not nothing");
+            return Err("only an agent writes down what was said, and not nothing".into());
         }
         let goal = d.goal.as_ref().map(|g| s.goals.get(g));
         // Its project is its goal's; a goal nobody made is refused.
         let project = match goal {
             None => project,
             Some(Some(g)) => g.project.as_str(),
-            Some(None) => return Err("there is no such goal"),
+            Some(None) => return Err("there is no such goal".into()),
         };
         // The coordinator, or a lead for its own goals and projects.
         let answers = |g: &Goal| g.answers().lead() == Some(actor.id.as_str());
@@ -417,7 +438,7 @@ impl Book {
             None => (s.goals.values()).any(|g| g.project == project && answers(g)),
         };
         if !(own || s.is_root(&actor.id)) {
-            return Err("only the coordinator, or a lead for its own goals and projects");
+            return Err("only the coordinator, or a lead for its own goals and projects".into());
         }
         let writer = |entry: &Entry| s.current(&entry.by) == actor.id;
         let question = asked(&d.question);
@@ -438,7 +459,7 @@ impl Book {
                 Standing::Struck { .. }
                     if theirs == question || theirs.is_none() || question.is_none() =>
                 {
-                    return Err("the operator struck these words out: Undo is the way back");
+                    return Err("the operator struck these words out: Undo is the way back".into());
                 }
                 // A retry of the same writer.
                 Standing::Stands
@@ -457,14 +478,19 @@ impl Book {
         let mut old = None;
         if let Some(id) = &d.corrects {
             let Some(entry) = self.entries.get(id).filter(|_| self.holds(id)) else {
-                return Err("only a decision that holds can be corrected");
+                let why = self.in_the_way(id);
+                return Err(format!(
+                    "only a decision that holds can be corrected: {why}"
+                ));
             };
             // The id of the note is not known yet; the fold names it.
             let correct = StandingEvent::Correct { by: "" };
             if entry.kind == Kind::Answer
                 || entry.standing.next(correct, false, writer(entry)).is_none()
             {
-                return Err("only the one who wrote a note corrects it, and no answer of a card");
+                return Err(
+                    "only the one who wrote a note corrects it, and no answer of a card".into(),
+                );
             }
             old = Some((id.clone(), entry.changes.clone(), entry.line.clone()));
         }
@@ -477,18 +503,19 @@ impl Book {
             && changes != kept
         {
             let Some(to) = self.entries.get(target) else {
-                return Err("there is no decision to change by that id");
+                return Err("there is no decision to change by that id".into());
             };
             if d.corrects.as_ref() == Some(target)
                 || self.in_force(&to.line, d.corrects.as_deref()) != Some(target.as_str())
             {
-                return Err("only a decision that holds can be changed");
+                let why = self.in_the_way(target);
+                return Err(format!("only a decision that holds can be changed: {why}"));
             }
             if to.whose() == Whose::Agent {
-                return Err("an answer of an agent is no decision of the operator");
+                return Err("an answer of an agent is no decision of the operator".into());
             }
             if self.project_of(s, to) != project {
-                return Err("that decision is of another project");
+                return Err("that decision is of another project".into());
             }
             line = Some(to.line.clone());
         }

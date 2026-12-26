@@ -154,8 +154,7 @@ impl<'a> Read<'a> {
     }
 
     fn goal(&self, e: &'a Entry) -> Option<(&'a str, &'a Goal)> {
-        let task = || e.task.as_ref().and_then(|t| self.state.tasks.get(t));
-        let id = (e.goal.as_deref()).or_else(|| task().and_then(|t| self.state.goal_of(t)))?;
+        let id = Book::goal_of(self.state, e)?;
         self.state.goals.get(id).map(|g| (id, g))
     }
 
@@ -245,11 +244,16 @@ pub(super) fn of_goal(state: &State, book: &Book, goal: &str) -> (Vec<Decision>,
     )
 }
 
-/// What an agent wrote down as said by the person, newest first.
+/// What an agent wrote down as said by the person since there are goals, newest first. Older
+/// chat answers are on the decisions page only: nobody was asked to look at them here.
 pub(super) fn noted(state: &State, book: &Book) -> Vec<NotedLine> {
+    let first = |g: &Goal| g.versions.first().map(|v| v.at);
+    let Some(since) = state.goals.values().filter_map(first).min() else {
+        return Vec::new();
+    };
     let read = Read::new(state, book);
     (read.entries().into_iter())
-        .filter(|(id, e)| read.holding.contains(id) && e.whose() == Whose::Chat)
+        .filter(|(id, e)| read.holding.contains(id) && e.whose() == Whose::Chat && e.at >= since)
         .map(|(id, e)| NotedLine {
             id: id.into(),
             words: e.words.clone(),
@@ -312,7 +316,8 @@ fn page(state: &State, book: &Book, project: &str, leads: bool) -> Decisions {
     let mut comments = Vec::new();
     for (id, e) in &here {
         if !e.mark.is_decision() {
-            if e.standing == Standing::Stands {
+            // A lead's answer to its team is not the person's, marked or not.
+            if e.standing == Standing::Stands && (leads || persons(e)) {
                 comments.push(Comment {
                     decision: read.decision(id, e),
                     marked_by: who(e.marked_by.as_deref().unwrap_or_default()),
