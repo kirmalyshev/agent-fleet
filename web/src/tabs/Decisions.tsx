@@ -122,7 +122,7 @@ export function GoalDecisions({project, decisions, all, token}: {project: string
 const Under = ({title, tag, children}: {title: ReactNode; tag?: ReactNode; children: ReactNode}) => (
   <VStack gap={2}>
     <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
-      <Heading level={4} accessibilityLevel={3} wordBreak="break-word">{title}</Heading>
+      <h3 style={{margin: 0, minWidth: 0}}><Text weight="medium" display="block" wordBreak="break-word">{title}</Text></h3>
       {tag}
     </HStack>
     {children}
@@ -219,7 +219,7 @@ export function DecisionsPage({project, board, token, skew, askedAt, paneOf}: {p
           {!made.length && !comments.length && !questions.length && !asks.length && (
             <EmptyState headingLevel={2} isCompact title={filter.trim() ? 'Nothing matches the filter' : 'No decision yet'} />
           )}
-          {groups.length > 0 && <Section title="Made">{groups.map(g => group(g))}</Section>}
+          {groups.length > 0 && <Section title="Made"><VStack gap={5}>{groups.map(g => group(g))}</VStack></Section>}
           {comments.length > 0 && (
             <VStack gap={2}>
               <More says={`${plural(comments.length, 'answer was', 'answers were')} only a question or a comment, not a decision.`} isShown={hasComments} onClick={() => setComments(!hasComments)} />
