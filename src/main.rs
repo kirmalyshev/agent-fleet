@@ -29,7 +29,6 @@ mod flow;
 mod follow;
 mod forge;
 mod freed;
-mod gh;
 mod git;
 mod handoff;
 mod heavy;
@@ -382,7 +381,7 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Release { notes, .. } = &cli.cmd {
         let here = std::env::current_dir()?;
-        match release::plan(&here, &gh::bin()).await? {
+        match release::plan(&here, &forge::github::bin()).await? {
             Ok(r) => {
                 if let Some(path) = notes {
                     std::fs::write(path, &r.notes)?;
@@ -703,7 +702,10 @@ async fn main() -> Result<()> {
                         "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
                     )
                 });
-            host_loops::run(cfg, ctx.client()?).await?;
+            // Without `--as`: the tick writes as the host.
+            let mut tick = ctx.cli.passed_on();
+            tick.extend(["coordinator".into(), "tick".into()]);
+            host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
@@ -844,6 +846,7 @@ async fn main() -> Result<()> {
             top::run(&ctx.state_to_show().await?, &ctx.host_name())
         ),
         Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
+        Cmd::Found { json } => return cli::found::run(&ctx, *json).await,
         Cmd::Pair => return cli::phones::pair(&ctx).await,
         Cmd::Devices { cmd } => return cli::phones::devices(&ctx, cmd.as_ref()).await,
         Cmd::SelfUpdate { host: only } => {
@@ -1371,7 +1374,7 @@ async fn main() -> Result<()> {
                     Ok(c) => (c.unwrap_or_default(), None),
                     Err(e) => (Default::default(), Some(format!("{e:#}"))),
                 };
-            let gh = crate::gh::bin();
+            let gh = crate::forge::github::bin();
             let (orphans, errs) = orphanpr::scan(&gh, &state, &cfg, now).await;
             for o in &orphans {
                 let key = format!("{}#{}", o.repo, o.number);

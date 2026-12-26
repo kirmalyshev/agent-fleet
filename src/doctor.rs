@@ -1033,9 +1033,19 @@ pub fn tick_findings(
     if s.agents.get(root)?.host != host {
         return None;
     }
+    let id = format!("{host}:coordinator-tick");
+    let by_host = match crate::fleet_config::host_tick(dir) {
+        Ok(by_host) => by_host,
+        // Said also while a cron job still ticks: the host does not.
+        Err(e) => return Some(finding("tick", id, format!("the host runs no tick: {e:#}"))),
+    };
     let path = crate::tick::completed_path(dir);
+    // The host ticks less often over many repositories: two missed ticks are not yet stale.
+    let repos = crate::fleet_config::registered(dir).map_or(0, |r| r.len());
+    let interval = crate::tick::scheduled::every(repos).as_secs();
+    let limit = TICK_STALE.max(Duration::seconds(3 * interval as i64));
     let what = match crate::tick::read_completed(&path) {
-        Ok(Some(at)) if now - at <= TICK_STALE => return None,
+        Ok(Some(at)) if now - at <= limit => return None,
         Ok(Some(at)) => format!(
             "`coordinator tick` last completed {} minutes ago",
             (now - at).num_minutes()
@@ -1056,14 +1066,28 @@ pub fn tick_findings(
         crate::client::DEFAULT_INSTANCE => String::new(),
         name => format!(" --instance {name}"),
     };
+    let fix = if by_host {
+        format!(
+            "The host of this machine runs it: is `agent-fleet host{flag}` up, and what does its \
+             log say?"
+        )
+    } else {
+        let exe = crate::cmdline::this_exe().map_or_else(
+            |_| "agent-fleet".into(),
+            |p| crate::cmdline::sh_quote(&p.to_string_lossy()),
+        );
+        format!(
+            "`[vars] host_tick` is off, so schedule it (docs/GUIDE.md): cron `*/5 * * * * {exe} \
+             coordinator tick{flag}` with a PATH that holds `gh`; on macOS the LaunchAgent there, \
+             not cron"
+        )
+    };
     Some(finding(
         "tick",
-        format!("{host}:coordinator-tick"),
+        id,
         format!(
             "{what}: red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is \
-             not refreshed. Schedule it (docs/GUIDE.md): cron `*/5 * * * * \
-             /usr/local/bin/agent-fleet coordinator tick{flag}` with a PATH that holds `gh`; on \
-             macOS the LaunchAgent there, not cron"
+             not refreshed. {fix}"
         ),
     ))
 }
@@ -7253,10 +7277,32 @@ profile = "devin"
         );
         let named = tick_findings(&s, "h", dir.path(), "p", now).unwrap();
         assert!(
-            named.detail.contains("coordinator tick --instance p`"),
+            named.detail.contains("`agent-fleet host --instance p` up"),
             "{}",
             named.detail
         );
+        assert!(!named.detail.contains("cron"), "{}", named.detail);
+
+        // Switched off: a scheduler of one's own, started by the path the program has.
+        let toml = dir.path().join("fleet.toml");
+        std::fs::write(&toml, "[vars]\nhost_tick = \"off\"\n").unwrap();
+        let off = tick_findings(&s, "h", dir.path(), "p", now).unwrap().detail;
+        let exe = crate::cmdline::sh_quote(&crate::cmdline::this_exe().unwrap().to_string_lossy());
+        assert!(
+            off.contains(&format!("{exe} coordinator tick --instance p`")),
+            "{off}"
+        );
+
+        // A word that is neither: said even when a tick just completed.
+        std::fs::write(&toml, "[vars]\nhost_tick = \"no\"\n").unwrap();
+        crate::tick::write_completed(&path, now).unwrap();
+        let bad = find(&s, "h").unwrap();
+        assert!(
+            bad.contains("host_tick") && bad.contains("\"off\""),
+            "{bad}"
+        );
+        std::fs::remove_file(&toml).unwrap();
+        std::fs::remove_file(&path).unwrap();
 
         crate::tick::write_completed(&path, now - TICK_STALE).unwrap();
         assert_eq!(find(&s, "h"), None, "fresh");

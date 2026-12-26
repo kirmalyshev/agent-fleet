@@ -465,6 +465,9 @@ struct Machine {
     /// Raw for the same reason (`phones_config`).
     #[serde(default)]
     phones: Option<toml::Value>,
+    /// Raw for the same reason (`host_tick`).
+    #[serde(default)]
+    vars: Option<toml::Value>,
 }
 
 impl Machine {
@@ -652,6 +655,21 @@ pub fn idle_repos(dir: &Path) -> Result<IdleRepos> {
             .try_into()
             .map(|idle: IdleConfig| idle.repos)
             .with_context(|| file(dir).display().to_string()),
+    }
+}
+
+/// Whether this machine's host runs `coordinator tick` (#2233): yes, unless `[vars] host_tick` is
+/// `"off"`. In `[vars]` because every other table refuses a key an older binary does not know.
+pub fn host_tick(dir: &Path) -> Result<bool> {
+    let vars = machine(dir)?.and_then(|m| m.vars);
+    match vars.as_ref().and_then(|v| v.get("host_tick")) {
+        None => Ok(true),
+        Some(v) if v.as_str() == Some("on") => Ok(true),
+        Some(v) if v.as_str() == Some("off") => Ok(false),
+        Some(v) => bail!(
+            "{}: [vars] host_tick is {v}: it takes \"on\" or \"off\"",
+            file(dir).display()
+        ),
     }
 }
 

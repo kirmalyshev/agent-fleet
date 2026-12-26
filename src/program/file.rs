@@ -93,6 +93,7 @@ const CAREFUL: Program = Program {
         log_flag: None,
         resume: None,
         resume_word: "--resume",
+        command_env: None,
         coordinator: Coordinator::No,
         strongest: &[],
         t3code: None,
@@ -461,6 +462,7 @@ mod tests {
             log_flag,
             resume,
             resume_word,
+            command_env,
             coordinator,
             strongest,
             t3code,
@@ -468,7 +470,7 @@ mod tests {
         assert!(strongest.is_empty());
         assert!(setup == Setup::Untouched && before_brief == BeforeBrief::Nothing);
         assert!(home.is_none() && args.is_none() && log_flag.is_none());
-        assert!(resume.is_none() && t3code.is_none());
+        assert!(resume.is_none() && t3code.is_none() && command_env.is_none());
         assert_eq!(resume_word, "--resume");
         let Coordinator::Args(args) = coordinator else {
             panic!("omp coordinates");

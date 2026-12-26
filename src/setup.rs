@@ -52,7 +52,7 @@ const GH_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 /// `mux` and `lsof` (#1882). It only reads: nothing is installed or signed in. `mux` is `None`
 /// when `fleet.toml` names none that can be read.
 pub fn missing(path: &std::ffi::OsStr, mux: Option<MuxKind>) -> Vec<Missing> {
-    let (gh, lsof) = (crate::gh::bin(), crate::scan::lsof_path());
+    let (gh, lsof) = (crate::forge::github::bin(), crate::scan::lsof_path());
     missing_within(path, mux, &gh, lsof, GH_LIMIT)
 }
 
@@ -115,7 +115,7 @@ fn missing_within(
 /// all, or GitHub's own refusal. Nothing `gh` printed is repeated: it names accounts.
 fn gh_sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
     let unchecked = "could not check that `gh` is signed in: run `gh auth status`";
-    let Ok(c) = crate::gh::command(&gh.to_string_lossy(), &["auth", "status"]) else {
+    let Ok(c) = crate::forge::github::command(&gh.to_string_lossy(), &["auth", "status"]) else {
         return Some(unchecked.into());
     };
     let Ok(out) = crate::kill::limited_sync(c, limit) else {

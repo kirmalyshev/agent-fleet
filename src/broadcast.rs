@@ -54,22 +54,13 @@ impl Audience {
     }
 }
 
-/// The tree an agent works in: where its spawn started it, else the directory a hand-started
-/// agent first reported.
-fn tree_of<'a>(s: &'a State, agent: &str) -> Option<&'a str> {
-    s.spawn_of(agent)
-        .and_then(|sp| sp.result()?.worktree.as_deref())
-        .filter(|w| !w.is_empty())
-        .or_else(|| s.first_cwd.get(agent).map(String::as_str))
-}
-
 /// The agent's repo: its spawn's, else the connected repo whose checkout holds its tree or first
 /// cwd (the innermost checkout), else `None`.
 pub fn repo_of(s: &State, agent: &str, checkouts: &Checkouts) -> Option<String> {
     if let Some(sp) = s.spawn_of(agent) {
         return Some(sp.request.repo.clone());
     }
-    let tree = Path::new(tree_of(s, agent)?);
+    let tree = Path::new(s.tree_path(agent)?);
     checkouts
         .iter()
         .filter(|(_, dir)| tree.starts_with(dir))
@@ -89,7 +80,7 @@ pub(crate) fn agent_at<'a>(s: &'a State, host: &str, cwd: &str) -> Option<&'a St
     s.agents
         .iter()
         .filter(|(_, a)| a.host == host)
-        .filter_map(|(id, _)| Some((id, Path::new(tree_of(s, id)?))))
+        .filter_map(|(id, _)| Some((id, Path::new(s.tree_path(id)?))))
         .filter(|(_, t)| Path::new(cwd).starts_with(t))
         .max_by_key(|(_, t)| t.components().count())
         .map(|(id, _)| id)
