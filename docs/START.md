@@ -46,7 +46,8 @@ codex --sandbox workspace-write -c sandbox_workspace_write.network_access=true \
 writes let it run commands without a permission prompt. Read `fleet.toml` before you give the fleet real
 work, and change the `args` if you do not want that.
 
-You need a Mac or a Linux machine that stays on while the agents work, and a GitHub account.
+You need a Mac or a Linux machine that stays on while the agents work, and for a project on GitHub
+a GitHub account.
 
 **A second machine?** When the fleet runs and you want agents on one more machine, paste this
 into a program on the **new** machine. Put in your repository, and how you reach the machine where
@@ -210,6 +211,10 @@ coordinator.
 
 No checkout yet: `gh repo clone OWNER/NAME`, in a folder the person agrees to.
 
+Not on GitHub? Then the fleet has no pull requests and no checks: the agents push branches, and the
+work is merged with git. If the person agrees, add `--no-forge`; `OWNER/NAME` is then a two-part
+name for the project, and `gh` is not needed.
+
 `setup` writes the settings, starts the **hub** (it keeps the fleet's log) and the **host** (it
 watches this machine's agents) in herdr panes, connects the repository and starts the
 **coordinator**. It proves each step before the next, installs nothing and signs in nowhere. With
@@ -222,12 +227,17 @@ no terminal of the person's own it asks nothing.
 - The coordinator has not taken its role: ask the person to run the command that line names
   (`herdr`, or `herdr --session <name>` where the fleet has a session of its own), open the workspace
   `coordinator` there and answer what it asks. Do not answer it yourself. Then run `setup` again.
+- `the coordinator is not started yet: …`: this computer has no room for one more agent now, and
+  the line says why. The host starts it by itself, for up to 2 h: tell the person, look with
+  `agent-fleet setup --check`, and once it is up run `setup` once more.
 - Port 7710 is taken by another program: add `--port 7711`.
 - `agent-fleet setup --check` only looks, and changes nothing. If its last line is
   `Nothing to fix.`, the fleet is ready, also with `!` lines above it.
 
 After a restart of the machine, run `agent-fleet setup` again: it brings the fleet back. If the
-person wants that by itself, ask, then follow
+person wants that by itself, ask. A new fleet on Linux: add `--service --agreed services` to the
+command above, and the hub, the host and, with tmux, tmux itself start with the computer. With
+herdr the agents do not come back whole yet. A Mac, or a fleet that runs already: follow
 [Run the hub and host as services](GUIDE.md#run-the-hub-and-host-as-services). What `setup` started,
 `agent-fleet setup --remove` takes away.
 It asks before it closes the coordinator, and leaves it while other agents run. A fleet that
@@ -268,6 +278,9 @@ for 10 minutes. If it was used or is too old, make a new one.
 To open the board again they run `agent-fleet ui`, or ask you to: open it, or give them a new link.
 This chat is not part of the fleet, and the fleet cannot write into it.
 
+**Agents already running on this computer?** Tell them to ask the coordinator: "which agents
+already run on this computer?"
+
 **Say how questions reach them.** They wait on the board, in **Inbox**, and are answered there. Then
 offer once: "Shall I look every 5 minutes for questions of the fleet and show them here?" Offer it
 only if your program can come back by itself; if it cannot, say so instead. After a yes, each time:
@@ -291,8 +304,8 @@ The person answers on the board. Do not answer for them, and do not run anything
 proposes.
 
 **Say what else they should know:** what still waits for them, such as a sign-in or the question
-about the folder; what you started, and in which herdr workspaces (`fleet hub`, `fleet host` and `coordinator`); that `agent-fleet setup` brings it
-back after a restart; and that workers run without asking (`fleet.toml`).
+about the folder; what you started, and in which herdr workspaces (`fleet hub`, `fleet host` and `coordinator`); that after a restart `agent-fleet setup` brings it
+back, unless you made services; and that workers run without asking (`fleet.toml`).
 
 More than one fleet on this machine? Name the fleet in every sentence about it, too.
 
