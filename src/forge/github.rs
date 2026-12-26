@@ -6,6 +6,10 @@ use serde_json::Value;
 use std::process::Output;
 use std::time::Duration;
 
+mod answer;
+pub(super) mod reads;
+pub use answer::answer;
+
 /// The `gh` to run: what `AGENT_FLEET_GH` names, else `gh` from the PATH.
 pub fn bin() -> String {
     std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into())

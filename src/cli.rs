@@ -7,6 +7,7 @@ pub(crate) mod coordinator;
 pub(crate) mod ctx;
 pub(crate) mod found;
 pub(crate) mod gate;
+pub(crate) mod goals;
 pub(crate) mod kill;
 pub(crate) mod leads;
 pub(crate) mod merges;
@@ -326,6 +327,17 @@ pub(crate) enum Cmd {
         #[command(subcommand)]
         cmd: TaskCmd,
     },
+    /// Goals: what should be true in the end. A name is `x` or `goal:x` (a-z, 0-9, -).
+    Goal {
+        #[command(subcommand)]
+        cmd: GoalCmd,
+    },
+    /// The goals that are not closed: words, version, lead, state, what they wait for.
+    Goals {
+        /// Only those you lead.
+        #[arg(long)]
+        mine: bool,
+    },
     /// Dependencies between tasks: <task> is blocked by <on>.
     Dep {
         #[command(subcommand)]
@@ -604,6 +616,10 @@ pub(crate) enum Cmd {
         /// Print the decision and the rendered brief; write nothing.
         #[arg(long)]
         dry_run: bool,
+        /// The goal the work is for [default: the one goal of your own open tasks]. Set once
+        /// the agent is up, so a queued spawn does not carry it.
+        #[arg(long, conflicts_with = "no_wait")]
+        goal: Option<String>,
         /// Write `spawn.requested` and return without waiting for the result.
         #[arg(long)]
         no_wait: bool,
@@ -852,6 +868,10 @@ pub(crate) enum Cmd {
         /// Put it before the text: after it, it is part of the text.
         #[arg(long)]
         force: bool,
+        /// With `GO`: the goal of the task REF names, else of the agent's one open task. Put it
+        /// before the text.
+        #[arg(long)]
+        goal: Option<String>,
     },
     /// Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it),
     /// `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other
@@ -1171,6 +1191,32 @@ pub(crate) enum RepoCmd {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum GoalCmd {
+    /// Write down a goal: a lead, the coordinator or the person.
+    Add {
+        name: String,
+        /// What should be true, in one or two sentences.
+        text: String,
+        /// How we will know it.
+        #[arg(long)]
+        known: Option<String>,
+        /// For work that was open already: the person accepts it or not. The coordinator only.
+        #[arg(long)]
+        proposed: bool,
+        /// The Start new text's event id, where the goal's words and --known are quoted from
+        /// it: without it the goal waits for the person's yes.
+        #[arg(long)]
+        re: Option<String>,
+    },
+    /// Give a goal to a lead.
+    Give { goal: String, agent: String },
+    /// Say you work to this version of the goal's words: its lead.
+    Confirm { goal: String, version: u32 },
+    /// One line on where the goal stands: its lead.
+    Said { goal: String, text: String },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum TaskCmd {
     /// Create a task if new and assign it. Refused (409) if someone holds it; never spooled.
     /// `--queued` only records it, with no owner, as work that waits its turn; `--after`
@@ -1192,6 +1238,9 @@ pub(crate) enum TaskCmd {
         /// A task this one waits on; repeat for several.
         #[arg(long, value_name = "TASK")]
         after: Vec<String>,
+        /// The goal the task is for [default: the one goal of your own open tasks].
+        #[arg(long)]
+        goal: Option<String>,
     },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {
