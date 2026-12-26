@@ -200,17 +200,33 @@ fn main() -> Result<()> {
     // SAFETY: no thread has started yet, here and at the `set_var` below.
     unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // An agent in a chat has no pane to name its session: the chat's file does, for every
     // command that asks the environment.
-    if let Ok(paths) = Paths::resolve(&cli.instance)
-        && let Some(here) = mux::taken::chat_here(&paths.dir, seat::var)
-    {
-        // SAFETY: as above.
-        unsafe { std::env::set_var("HERDR_SESSION", &here.session) };
-        // The hooks are the coordinator's: a taken chat's project has none of the fleet's.
-        if let Some(place) = seat::coordinator_chat(&paths.dir, seat::var) {
-            seat::note_chat(place);
+    if let Ok(paths) = Paths::resolve(&cli.instance) {
+        match mux::taken::chat_here(&paths.dir, seat::var) {
+            mux::taken::Shell::Neither => {}
+            mux::taken::Shell::Chat(here) => {
+                // SAFETY: as above.
+                unsafe { std::env::set_var("HERDR_SESSION", &here.session) };
+                // The hooks are the coordinator's: a taken chat's project has none of the
+                // fleet's.
+                if let Some(place) = seat::coordinator_chat(&paths.dir, seat::var) {
+                    seat::note_chat(place);
+                }
+            }
+            // What says who this is goes, so that no command and no hook speaks as the pane's
+            // agent; `--as` on the command line still says it.
+            mux::taken::Shell::Marked => {
+                for key in seat::PANE_MARKS.iter().chain(&["AGENT_FLEET_AGENT"]) {
+                    // SAFETY: as above.
+                    unsafe { std::env::remove_var(key) };
+                }
+                if matches.value_source("me") == Some(clap::parser::ValueSource::EnvVariable) {
+                    cli.me = None;
+                }
+                seat::note_marked();
+            }
         }
     }
     run(matches, cli)

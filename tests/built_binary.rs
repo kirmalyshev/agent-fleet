@@ -2819,3 +2819,48 @@ fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
     }
     assert_eq!(senders(), ["agent:h/fleet/coordinator"; 3]);
 }
+
+/// #2193: a shell with a chat's thread id and a pane's mark speaks for neither, through every
+/// way a writer is found.
+#[test]
+fn a_chats_shell_with_a_panes_mark_writes_as_nobody() {
+    let home = tempfile::tempdir().unwrap();
+    let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
+        "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
+    std::fs::write(home.path().join("taken-chats.json"), chat.to_string()).unwrap();
+    std::fs::write(home.path().join("token"), "t\n").unwrap();
+    let ask = |thread: &str, named: bool, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        cmd.args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("AGENT_FLEET_HOME", home.path())
+            .env("AGENT_FLEET_HUB", "http://127.0.0.1:1")
+            .env("T3CODE_THREAD_ID", thread)
+            .env("CLAUDECODE", "1")
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w:1")
+            .env("HERDR_SOCKET_PATH", home.path().join("no.sock"))
+            .stdin(std::process::Stdio::null());
+        if named {
+            cmd.env("AGENT_FLEET_AGENT", "agent:h/s/the-panes");
+        }
+        let out = cmd.output().unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // Neither the pane nor the name the pane's shell was given.
+    for named in [false, true] {
+        let (_, err) = ask("c", named, &["read"]);
+        assert!(err.contains("so it is nobody here"), "{err}");
+    }
+    let (out, _) = ask("c", true, &["hook", "unread"]);
+    assert_eq!(out, "");
+    let (_, err) = ask("c", false, &["--as", "agent:h/s/y", "read"]);
+    assert!(!err.contains("nobody here"), "{err}");
+    // A thread no file names: the pane's shell is who it was.
+    let (_, err) = ask("another", false, &["read"]);
+    assert!(err.contains("which agent this pane holds"), "{err}");
+}

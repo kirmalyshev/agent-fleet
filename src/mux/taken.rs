@@ -155,30 +155,66 @@ pub(crate) struct Here {
     pub name: String,
 }
 
-/// Who `var`, the environment of a shell, says it is: the chat the seat file seats, else a
-/// taken chat by its thread id, while the file has it. A terminal's pane is neither. It says
-/// who someone is as strongly as a pane's id does, not more.
-pub(crate) fn chat_here(data_dir: &Path, var: impl Fn(&str) -> Option<String>) -> Option<Here> {
-    if let Some(place) = crate::seat::coordinator_chat(data_dir, &var) {
-        return Some(Here {
+/// What the environment of a shell says of the two files of chats.
+pub(crate) enum Shell {
+    /// Neither file names its thread id: a pane, a person, or a chat the fleet does not have.
+    Neither,
+    Chat(Here),
+    /// A file names its thread id and it carries a pane's mark too. A terminal server opened
+    /// from a chat hands the id to its panes, and a T3 Code started in a pane hands the mark to
+    /// its chats (0.1.17 removes neither), so such a shell speaks for nobody.
+    Marked,
+}
+
+/// Who `var` says it is: the chat the seat file seats, else a taken chat, by its thread id and
+/// while the file has it. It says who someone is as strongly as a pane's id does, not more.
+pub(crate) fn chat_here(data_dir: &Path, var: impl Fn(&str) -> Option<String>) -> Shell {
+    let Some(id) = var("T3CODE_THREAD_ID").filter(|v| !v.is_empty()) else {
+        return Shell::Neither;
+    };
+    let seated = match crate::seat::read(data_dir) {
+        crate::seat::Read::Seat(crate::seat::Seat {
+            at: crate::seat::At::Seated { place, thread },
+            ..
+        }) if thread == id => Some(Here {
             session: place.session,
             name: crate::seat::COORDINATOR.into(),
-        });
-    }
-    if crate::seat::PANE_MARKS
-        .iter()
-        .any(|k| var(k).is_some_and(|v| !v.is_empty()))
-    {
-        return None;
-    }
-    let id = var("T3CODE_THREAD_ID").filter(|v| !v.is_empty())?;
-    let Read::Chats(chats) = read(data_dir) else {
-        return None;
+        }),
+        _ => None,
     };
-    let chat = chats.into_iter().find(|c| c.thread == id)?;
-    Some(Here {
-        session: chat.session,
-        name: chat.name,
+    let here = seated.or_else(|| {
+        let Read::Chats(chats) = read(data_dir) else {
+            return None;
+        };
+        let chat = chats.into_iter().find(|c| c.thread == id)?;
+        Some(Here {
+            session: chat.session,
+            name: chat.name,
+        })
+    });
+    let Some(here) = here else {
+        return Shell::Neither;
+    };
+    let mark = |k: &&str| var(k).is_some_and(|v| !v.is_empty());
+    match crate::seat::PANE_MARKS.iter().any(mark) {
+        true => Shell::Marked,
+        false => Shell::Chat(here),
+    }
+}
+
+/// Whether a program of the chat `thread` carries a pane's mark: its shells would be nobody.
+pub(crate) fn chat_marked<'a>(
+    mut processes: impl Iterator<Item = (u32, &'a str)>,
+    program: &str,
+    thread: &str,
+    env: impl Fn(u32, &str) -> Option<String>,
+) -> bool {
+    processes.any(|(pid, name)| {
+        name == program
+            && env(pid, "T3CODE_THREAD_ID").as_deref() == Some(thread)
+            && crate::seat::PANE_MARKS
+                .iter()
+                .any(|m| env(pid, m).is_some_and(|v| !v.is_empty()))
     })
 }
 
@@ -519,25 +555,58 @@ mod tests {
     }
 
     #[test]
-    fn a_taken_chats_shell_is_its_agent_while_the_file_has_it() {
+    fn a_chats_shell_is_its_agent_and_with_a_panes_mark_it_is_nobody() {
         let dir = tempfile::tempdir().unwrap();
         let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
             "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
         std::fs::write(path(dir.path()), chat.to_string()).unwrap();
+        let seat = serde_json::json!({"version": 1, "attempt": "a", "state": "seated",
+            "session": "s", "program": "claude", "url": "u", "token_file": "/t",
+            "thread": "boss"});
+        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
         let here = |env: &[(&str, &str)]| {
             let var = |k: &str| {
                 env.iter()
                     .find(|(n, _)| *n == k)
                     .map(|(_, v)| v.to_string())
             };
-            chat_here(dir.path(), var).map(|h| format!("{}/{}", h.session, h.name))
+            match chat_here(dir.path(), var) {
+                Shell::Neither => "neither".to_string(),
+                Shell::Marked => "nobody".to_string(),
+                Shell::Chat(h) => format!("{}/{}", h.session, h.name),
+            }
         };
-        let mine = ("T3CODE_THREAD_ID", "c");
-        assert_eq!(here(&[mine]).as_deref(), Some("s/w"));
-        assert_eq!(here(&[("T3CODE_THREAD_ID", "other")]), None);
-        assert_eq!(here(&[mine, ("TMUX_PANE", "%1")]), None);
+        let tmux = ("TMUX_PANE", "%1");
+        let herdr = [
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "w:1"),
+            ("HERDR_SOCKET_PATH", "/s"),
+        ];
+        for (thread, agent) in [("c", "s/w"), ("boss", "s/coordinator")] {
+            let mine = ("T3CODE_THREAD_ID", thread);
+            assert_eq!(here(&[mine]), agent);
+            assert_eq!(here(&[mine, tmux]), "nobody");
+            assert_eq!(here(&[mine, herdr[0], herdr[1], herdr[2]]), "nobody");
+            assert_eq!(here(&[mine, ("ORCA_PANE_KEY", "k")]), "nobody");
+        }
+        // An id no file names changes nothing for a pane.
+        let other = ("T3CODE_THREAD_ID", "other");
+        assert_eq!(here(&[other, tmux]), "neither");
+        assert_eq!(here(&[other]), "neither");
         std::fs::remove_file(path(dir.path())).unwrap();
-        assert_eq!(here(&[mine]), None);
+        assert_eq!(here(&[("T3CODE_THREAD_ID", "c")]), "neither");
+    }
+
+    #[test]
+    fn a_chat_is_marked_by_its_own_program_only() {
+        let env = |pid: u32, key: &str| match (pid, key) {
+            (1 | 2, "T3CODE_THREAD_ID") => Some("c".to_string()),
+            (1 | 3, "TMUX_PANE") => Some("%1".to_string()),
+            _ => None,
+        };
+        let marked = |pid, program| chat_marked([(pid, program)].into_iter(), "claude", "c", env);
+        assert!(marked(1, "claude"));
+        assert!(!marked(1, "bash") && !marked(2, "claude") && !marked(3, "claude"));
     }
 
     /// A change is one step, keeps what is there and never touches a file it cannot read.

@@ -257,7 +257,15 @@ impl Ctx {
 
     /// The agent of the chat this is the shell of (`mux::taken::chat_here`).
     fn chat_agent(&self) -> Option<Actor> {
-        let here = crate::mux::taken::chat_here(&self.paths.dir, crate::seat::var)?;
+        if crate::seat::marked() {
+            return None;
+        }
+        let dir = &self.paths.dir;
+        let crate::mux::taken::Shell::Chat(here) =
+            crate::mux::taken::chat_here(dir, crate::seat::var)
+        else {
+            return None;
+        };
         Some(Actor {
             kind: ActorKind::Agent,
             id: format!("agent:{}/{}/{}", self.host_name(), here.session, here.name),
@@ -290,6 +298,12 @@ impl Ctx {
         }
         if let Some(chat) = self.chat_agent() {
             return Ok(chat);
+        }
+        if crate::seat::marked() {
+            bail!(
+                "who is writing? {}; or pass --as agent:<host>/<session>/<name>",
+                crate::seat::MARKED_SHELL
+            );
         }
         bail!("who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT")
     }

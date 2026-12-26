@@ -114,6 +114,12 @@ fn takeable<'a>(
     Ok(chat)
 }
 
+/// `taken::chat_marked` of this machine's processes.
+pub(super) fn marked(procs: &crate::scan::Procs, program: &str, thread: &str) -> bool {
+    let processes = procs.0.iter().map(|(&pid, p)| (pid, p.name.as_str()));
+    taken::chat_marked(processes, program, thread, crate::scan::env_value)
+}
+
 /// Why a chat of an untried program is not taken in.
 pub(super) const LISTED_ONLY: &str = "taking in a chat of its program was not tried";
 
@@ -167,6 +173,11 @@ pub(crate) async fn take(ctx: &Ctx, change: &FoundChange) -> Result<()> {
         .chats()
         .await?;
     let chat = takeable(&chats.listed, &chats.own, &ctx.paths.dir, &id, &started)?;
+    if let Some(procs) = crate::scan::table_wait().await
+        && marked(&procs, &chat.program, &chat.id)
+    {
+        bail!("chat {id} is not taken in: {}", crate::seat::MARKED_CHAT);
+    }
     let folder = chat.folder.clone().context("the chat has no folder")?;
     let found = crate::fleet_config::slug_of(Path::new(&folder));
     if !found.is_some_and(|f| f.eq_ignore_ascii_case(&repo)) {

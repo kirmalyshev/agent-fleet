@@ -471,6 +471,16 @@ pub(crate) async fn run(ctx: &Ctx, json: bool) -> Result<()> {
     }
     let mut report = gather(state, listed, &here, scan::env_value);
     say_maybe_taken(&mut report, &ctx.paths.dir, &here, scan::env_value);
+    if let Some(procs) = scan::table_wait().await {
+        for e in &mut report.found {
+            if e.source == "t3code" && take::marked(&procs, &e.program, &e.id) {
+                e.reach = Reach {
+                    by: None,
+                    no: Some(crate::seat::MARKED_CHAT),
+                };
+            }
+        }
+    }
     put_in_windows(&mut report, &here, &ctx.cli.instance).await;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
