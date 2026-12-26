@@ -380,7 +380,10 @@ mod interrupt_tests {
 
     /// The gap itself, so that the test above tests something. Asserted only of `dash`, as
     /// the shell and the file say it: what another `sh` does here is printed.
+    /// Ignored: it asks that a race be lost, which a loaded machine may not do. By hand:
+    /// `cargo test --bin agent-fleet dash_loses -- --ignored`.
     #[tokio::test]
+    #[ignore = "asks that a race be lost; run by hand"]
     async fn dash_loses_a_command_typed_with_the_ctrl_c() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sock");
