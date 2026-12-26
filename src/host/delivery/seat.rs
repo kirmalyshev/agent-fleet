@@ -161,14 +161,19 @@ mod tests {
         let says: Says = Arc::new(Mutex::new(says));
         let sent = dir.join("sent");
         let (now, lines) = (says.clone(), sent.clone());
-        let (url, _) = crate::mux::serve(move |tool, _| {
+        let (url, _) = crate::mux::serve(move |tool, args| {
             let (listed, mut read) = now.lock().unwrap().clone();
             let text = std::fs::read_to_string(&lines).unwrap_or_default();
             Some(match tool {
                 "t3_thread_list" => {
                     let mut t = listed;
                     t["threadId"] = "mcp:chat".into();
-                    json!({"nextCursor": null, "threads": [t]})
+                    // As T3 Code: the chat is in its own project, listed only across all.
+                    let threads = match args["allProjects"] == json!(true) {
+                        true => vec![t],
+                        false => vec![],
+                    };
+                    json!({"nextCursor": null, "threads": threads})
                 }
                 _ => {
                     read["threadId"] = "mcp:chat".into();
@@ -300,5 +305,28 @@ mod tests {
         assert!(until(|| delivered(&host) == 1).await, "{:?}", types(&host));
         assert_eq!(sent(dir.path()).len(), 1);
         looping.abort();
+    }
+
+    /// A question that stays open holds up every tell, so it is said, and taken back.
+    #[tokio::test]
+    async fn a_question_open_for_long_is_said_and_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listed, _) = idle();
+        let open = (
+            listed,
+            json!({"status": "running", "pendingRequestCount": 1}),
+        );
+        let (host, says) = seated(dir.path(), open, "").await;
+        host.inventory().await.unwrap();
+        assert_eq!(host.cfg.mux.coordinator_away(), None);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::Question)
+        );
+        *says.lock().unwrap() = idle();
+        host.inventory().await.unwrap();
+        assert_eq!(host.cfg.mux.coordinator_away(), None);
     }
 }

@@ -745,7 +745,9 @@ impl T3Code {
     /// waiting, the thread itself says no request is pending, and neither says it is at work.
     /// 0.1.17 gives each field in one of the two only; a missing one proves nothing.
     pub(super) async fn idle_proved(&self, thread: &str) -> Question {
-        let Ok(listed) = self.threads().await else {
+        // Every project: the chat is in one of its own, and this reader was given none.
+        let all = json!({"allProjects": true, "includeSubagents": false});
+        let Ok(listed) = self.pages("t3_thread_list", all, "threads").await else {
             return Question::Unread;
         };
         let Some(listed) = listed.iter().find(|t| t["threadId"] == json!(thread)) else {
