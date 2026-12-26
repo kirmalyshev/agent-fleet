@@ -579,6 +579,7 @@ impl Hub {
             return Err(Reject::Conflict(why));
         }
         self.refuses_start_text(&e)?;
+        self.refuses_mark(&e)?;
         let raw_event = e.clone().into_event();
         if let Some(why) = self
             .state
@@ -859,6 +860,21 @@ impl Hub {
             id: e.id,
             duplicate: false,
         })
+    }
+
+    /// `answer.marked` is not kept in the state: the decision book says whether it is taken.
+    fn refuses_mark(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
+        let Known::AnswerMarked(d) = &e.body else {
+            return Ok(());
+        };
+        let Some(book) = &self.book else {
+            return Err(Reject::Conflict("reading the log: try again".into()));
+        };
+        let re = e.re.as_deref().unwrap_or_default();
+        match book.marked(&self.state, &e.actor, re, d.decision) {
+            Ok(_) => Ok(()),
+            Err(why) => Err(Reject::Conflict(why.into())),
+        }
     }
 
     /// `goal.created` with `re` makes the words the person's own, so `re` has to be a text they

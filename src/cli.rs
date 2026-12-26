@@ -1324,6 +1324,21 @@ pub(crate) enum AskCmd {
     /// Answer a question that is for you: an implementer's to its lead, or any such question as
     /// the root coordinator. The asker is told it is yours, not the operator's.
     Answer { ask: String, text: String },
+    /// Say whether an answer is a decision, or only a question or a comment: the asker, a lead
+    /// above it or the coordinator, until the operator has said. <ask> is the `ask.raised` id.
+    Mark {
+        ask: String,
+        /// It is only a question or a comment: it leaves the decisions.
+        #[arg(
+            long,
+            required_unless_present = "decision",
+            conflicts_with = "decision"
+        )]
+        comment: bool,
+        /// It is a decision.
+        #[arg(long)]
+        decision: bool,
+    },
     /// Every question in the log, open or not, with its answer, the operator's tick and the time
     /// to answer, and sums per rule and per asker (#1741). Questions between agents too.
     Log {

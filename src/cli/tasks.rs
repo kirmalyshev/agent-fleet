@@ -902,6 +902,22 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             ctx.client()?.write_unspooled(&e).await?;
             println!("answered {id}; its asker is told");
         }
+        Some(AskCmd::Mark { ask, decision, .. }) => {
+            let events = ctx.client()?.events_of(&asklog::TYPES, None).await?;
+            let Some(answer) = asklog::answer_of(&events, ask) else {
+                bail!("{ask} has no answer");
+            };
+            let body = Known::AnswerMarked(AnswerMarked {
+                decision: *decision,
+            });
+            // Not spooled: the hub may refuse it, and the one who marks must hear that.
+            let e = Envelope::new(ctx.me().await?, &ctx.cli.project, body).re(answer);
+            ctx.client()?.write_unspooled(&e).await?;
+            match decision {
+                true => println!("marked: {answer} is a decision"),
+                false => println!("marked: {answer} is only a question or a comment"),
+            }
+        }
         Some(AskCmd::Log {
             since,
             json,

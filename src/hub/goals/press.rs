@@ -23,9 +23,10 @@ use super::super::{
     checked, operator_only,
 };
 use crate::event::{
-    Body, DecisionRestored, DecisionStruck, Envelope, GoalAccepted, GoalChangeAccepted,
-    GoalChangeRefused, GoalChanged, GoalClosed, GoalCreated, GoalGiven, GoalMoved, GoalOutcome,
-    GoalReopened, GoalReturned, Known, MsgSent, TaskGoalSet, over_goal_limit,
+    AnswerMarked, Body, DecisionRestored, DecisionStruck, Envelope, GoalAccepted,
+    GoalChangeAccepted, GoalChangeRefused, GoalChanged, GoalClosed, GoalCreated, GoalGiven,
+    GoalMoved, GoalOutcome, GoalReopened, GoalReturned, Known, MsgSent, TaskGoalSet,
+    over_goal_limit,
 };
 use crate::state::decisions::{Book, Entry, Kind, Standing};
 use crate::state::{Goal, GoalPhase, State};
@@ -150,6 +151,10 @@ enum Action {
     Undo {
         strike: String,
     },
+    /// "It is a decision", on what was marked a question or a comment.
+    IsDecision {
+        answer: String,
+    },
     /// Takes a note off the Inbox. No event: a note in the hub's store, for every screen.
     Clear {
         note: String,
@@ -194,6 +199,7 @@ impl Action {
             | Self::Given { .. }
             | Self::Strike { .. }
             | Self::Undo { .. }
+            | Self::IsDecision { .. }
             | Self::Clear { .. } => None,
         }
     }
@@ -338,6 +344,9 @@ impl Hub {
             Action::Strike { note } => return self.press_strike(note, &p.press, now),
             Action::Undo { strike } => return self.press_undo(strike, &p.press, now),
             Action::Clear { note } => return self.press_clear(note, now),
+            Action::IsDecision { answer } => {
+                return self.press_is_decision(answer, &p.press, now);
+            }
             _ => {}
         }
         let goal = p.action.goal().unwrap_or_default();
@@ -568,6 +577,7 @@ impl Hub {
             | Action::Given { .. }
             | Action::Strike { .. }
             | Action::Undo { .. }
+            | Action::IsDecision { .. }
             | Action::Clear { .. } => {
                 unreachable!("answered above")
             }
@@ -714,7 +724,7 @@ impl Hub {
             return Err(conflict("only a note that holds can be struck out"));
         }
         let strike = Known::DecisionStruck(DecisionStruck {});
-        let coordinator = self.write_on_note(note, note, strike, "struck out", press, now)?;
+        let coordinator = self.write_on(note, note, strike, "struck out", press, now)?;
         // It does not come back to the Inbox with an Undo.
         self.clear_note(note)?;
         Ok(answer(now, coordinator))
@@ -737,7 +747,7 @@ impl Hub {
             return Err(conflict("what it changed has been changed again since"));
         }
         let restored = Known::DecisionRestored(DecisionRestored {});
-        let coordinator = self.write_on_note(&note, strike, restored, "took back", press, now)?;
+        let coordinator = self.write_on(&note, strike, restored, "took back", press, now)?;
         Ok(answer(now, coordinator))
     }
 
@@ -750,9 +760,26 @@ impl Hub {
         Ok(json!({ "now": now }))
     }
 
-    /// Writes `body` on the note `note`, and tells who wrote it down and its goal's lead, the
-    /// coordinator where neither can hear. Whether the coordinator alone was told.
-    fn write_on_note(
+    fn press_is_decision(
+        &mut self,
+        answer_id: &str,
+        press: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Value, Refused> {
+        let book = self.book()?;
+        if (book.entries.get(answer_id)).is_some_and(|e| e.mark.is_decision()) {
+            return Err(conflict("it is a decision already"));
+        }
+        (book.marked(&self.state, &board_operator(), answer_id, true)).map_err(conflict)?;
+        let mark = Known::AnswerMarked(AnswerMarked { decision: true });
+        let what = "said it is a decision,";
+        let coordinator = self.write_on(answer_id, answer_id, mark, what, press, now)?;
+        Ok(answer(now, coordinator))
+    }
+
+    /// Writes `body` on the decision `note`, and tells who asked or wrote it down and its goal's
+    /// lead, the coordinator where neither can hear. Whether the coordinator alone was told.
+    fn write_on(
         &mut self,
         note: &str,
         re: &str,
@@ -769,7 +796,9 @@ impl Hub {
         let lead = (e.goal.as_ref())
             .and_then(|g| self.state.goals.get(g))
             .and_then(|g| g.answers().lead());
-        let mut to: BTreeSet<&str> = [Some(e.by.as_str()), lead]
+        // An answer is its asker's to hear of, a note its writer's.
+        let theirs = e.asker.as_deref().unwrap_or(&e.by);
+        let mut to: BTreeSet<&str> = [Some(theirs), lead]
             .into_iter()
             .flatten()
             .map(|a| self.state.current(a))
@@ -779,10 +808,7 @@ impl Hub {
         if coordinator {
             to.insert(crate::event::COORDINATOR);
         }
-        let said = format!(
-            "the operator {what} \"{}\", written down as said by them",
-            e.words
-        );
+        let said = format!("the operator {what} \"{}\", their words", e.words);
         let mut events = vec![checked(event(&project, now, body, Some(re)))?];
         for to in to {
             let tell = Known::MsgSent(MsgSent {

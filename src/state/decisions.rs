@@ -294,18 +294,9 @@ impl Book {
             }
             Known::AnswerMarked(d) => {
                 let Some(re) = e.re.as_deref() else { return };
-                let Some(entry) = self.entries.get(re) else {
+                let Ok(next) = self.marked(s, &e.actor, re, d.decision) else {
                     return;
                 };
-                let next = entry.mark.next(d.decision, person).filter(|_| {
-                    entry.kind != Kind::Note && may_mark(s, &e.actor, entry.asker.as_deref())
-                });
-                let Some(next) = next else { return };
-                // A decision again only while what it changes still holds, as with an Undo.
-                let again = next.is_decision() && !entry.mark.is_decision();
-                if again && entry.changes.as_ref().is_some_and(|c| !self.holds(c)) {
-                    return;
-                }
                 if let Some(entry) = self.entries.get_mut(re) {
                     entry.mark = next;
                     entry.marked_by = Some(e.actor.id.clone());
@@ -313,6 +304,37 @@ impl Book {
             }
             _ => {}
         }
+    }
+
+    /// The mark `actor` gives the answer `re`, or why it may not: what the fold takes and what
+    /// the hub refuses.
+    pub fn marked(
+        &self,
+        s: &State,
+        actor: &Actor,
+        re: &str,
+        decision: bool,
+    ) -> Result<Mark, &'static str> {
+        let entry = self.entries.get(re).ok_or("there is no such answer")?;
+        if entry.kind == Kind::Note {
+            return Err("a note is not marked");
+        }
+        if !may_mark(s, actor, entry.asker.as_deref()) {
+            return Err("only the asker, a lead above it, the coordinator or the operator may");
+        }
+        let person = actor.kind == ActorKind::Human && actor.id == BOARD_ACTOR;
+        let Some(next) = entry.mark.next(decision, person) else {
+            return Err(match entry.mark {
+                Mark::Settled { .. } => "the operator has said which it is: only they change it",
+                _ => "it is marked so already",
+            });
+        };
+        // A decision again only while what it changes still holds, as with an Undo.
+        let again = next.is_decision() && !entry.mark.is_decision();
+        if again && entry.changes.as_ref().is_some_and(|c| !self.holds(c)) {
+            return Err("what it changed no longer holds");
+        }
+        Ok(next)
     }
 
     fn answered(&mut self, e: &Event, kind: Kind, ask_id: &str, ask: &Ask, answer: &str) {

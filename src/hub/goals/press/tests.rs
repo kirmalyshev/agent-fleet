@@ -556,3 +556,53 @@ fn a_note_is_struck_taken_back_and_cleared_by_a_press() {
         json!({"do": "clear", "note": "x"}),
     ));
 }
+
+#[test]
+fn an_answer_is_marked_and_the_person_settles_it() {
+    let mut h = hub();
+    let state = h.state.clone();
+    let raised = json!({"type": "ask.raised", "data": {"question": "q"}});
+    let actor = crate::event::Actor {
+        kind: crate::event::ActorKind::Agent,
+        id: LEAD.into(),
+    };
+    let mut e = Envelope::new(actor, "project:p", serde_json::from_value(raised).unwrap());
+    e.task = Some("task:p/1".into());
+    let ask = h.append(checked(e).unwrap()).unwrap().id;
+    let answered = json!({"type": "ask.answered", "data": {"answer": "what?", "msg": ask}});
+    let e = event(
+        "project:p",
+        now(),
+        serde_json::from_value(answered).unwrap(),
+        Some(&ask),
+    );
+    let answer = h.append_all(vec![checked(e).unwrap()]).unwrap().id;
+    let mark = |h: &mut Hub, decision| {
+        let body = Known::AnswerMarked(crate::event::AnswerMarked { decision });
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        let mut e = Envelope::new(actor, "project:p", body);
+        e.re = Some(answer.clone());
+        h.refuses_mark(&e)
+            .map(|()| h.append(checked(e).unwrap()).unwrap())
+    };
+    let press_it = json!({"do": "is-decision", "answer": answer});
+    assert!(mark(&mut h, false).is_err(), "the book is not read yet");
+    h.take_book(state, Default::default(), None).unwrap();
+    assert_eq!(
+        why(press(&mut h, "p1", now(), press_it.clone())),
+        "it is a decision already"
+    );
+    mark(&mut h, false).unwrap();
+    press(&mut h, "p2", now(), press_it).unwrap();
+    assert!(h.book.as_ref().unwrap().holds(&answer));
+    let Err(Reject::Conflict(refused)) = mark(&mut h, false) else {
+        panic!("the person settled it");
+    };
+    assert_eq!(
+        refused,
+        "the operator has said which it is: only they change it"
+    );
+}
