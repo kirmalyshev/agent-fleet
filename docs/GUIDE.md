@@ -608,6 +608,12 @@ then that agent's lead to look inside, and lists what neither answered for on on
 give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody.
 
+A tree a killed gate left, with tracked files deleted and its build output showing as untracked,
+can be given up like a clean one ([what that takes](PROTOCOL.md)). A gate script's temporary
+checkout `merge-gate.XXXXXX` that nothing used for an hour is removed by the next
+`agent-fleet merge` of that repository; `git worktree lock` keeps one,
+`AGENT_FLEET_KEEP_GATE_TREES=1` in the merging host's environment keeps all.
+
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or
 branch names exactly that one agent. The fleet marker is written only when the tree provably
@@ -646,6 +652,12 @@ newest 90 days that hold something. Output and all input stand apart and are nev
 tasks included. A lead's row holds the rows of the leads under it. A reviewer's task has its own
 row. A `*` marks a partial total, and the lines under the tables say why. Claude Code and Codex are the
 programs counted so far.
+
+The board shows the same counts, once there are any: on each task, its output and all input over
+the 90 days kept; under a lead's row on the Agents tab, the lead and its team over the last 7
+days; and on the Stats tab the card **Tokens**, over the period picked there (all time is the 90
+days kept). A paired phone and an older hub have no card. `unknown` stands where nothing could be
+counted, never 0.
 
 ### What the cleanups freed
 
@@ -955,6 +967,11 @@ of control groups (v1 or hybrid), and on macOS, there is no limit, and `setup` a
 so. A manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the
 kernel itself to end it whole (`memory.oom.group`).
 
+A command ended for memory shows only `Killed` and exit 137, so `hook unread` tells the agent at
+its next tool call: a limit ended it, run it smaller or in parts. It names the agent's own limit
+when the kernel says that one ran out. A background command gets no hook of its own when it ends:
+its word comes with the next tool call. The tasks limit ends no command: a fork in it fails.
+
 What is not covered:
 
 - commands of programs other than Claude Code, and the agent's program itself;
@@ -1040,6 +1057,7 @@ file) or to `~/.claude/settings.json`:
       "command": "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash" } ] } ],
     "PostToolUse":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook mail || true" } ] },
                           { "hooks": [ { "type": "command", "command": "agent-fleet hook unread || true" } ] } ],
+    "PostToolUseFailure": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook unread || true" } ] } ],
     "Stop":             [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "StopFailure":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "Notification":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],

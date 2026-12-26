@@ -29,6 +29,7 @@ use crate::state::State;
 use crate::store::{Standing, Store, UnknownCursor};
 
 mod behind_restart;
+mod comeback;
 mod delivery;
 mod disk;
 mod failures;
@@ -285,6 +286,8 @@ pub(crate) struct Host {
     pane_servers: Mutex<HashMap<String, crate::mux::ServerId>>,
     /// The server each pane's agent was last seen running under (`ran.rs`).
     ran: Mutex<ran::Ran>,
+    /// Held over each read and write of `mux-up.json` (`comeback.rs`).
+    comeback_file: Mutex<()>,
     /// Test: how often the panes are re-read, when not `presence`'s own interval.
     #[cfg(test)]
     pub(crate) slow_reread: Mutex<Option<Duration>>,
@@ -709,6 +712,7 @@ impl Host {
             stream: Mutex::new(None),
             pane_servers: Mutex::default(),
             ran,
+            comeback_file: Mutex::default(),
             #[cfg(test)]
             slow_reread: Mutex::default(),
             folded: Default::default(),
@@ -4174,6 +4178,8 @@ pub(crate) mod tests {
         pub(super) bare: Mutex<Vec<Value>>,
         /// The pid of a `claude` in front of each pane's shell, for `pane.process_info`.
         pub(super) front: Mutex<Option<u64>>,
+        /// The `claude` of `front` runs under another command, which leads the group.
+        pub(super) wrapped: Mutex<bool>,
         /// pane → `shell_pid` for `pane.process_info`.
         pub(super) shell_pids: Mutex<HashMap<String, u64>>,
         /// What `worktree.list` lists.
@@ -4370,10 +4376,15 @@ pub(crate) mod tests {
                             let delay = *fake.delay.lock().unwrap();
                             tokio::time::sleep(Duration::from_millis(delay)).await;
                             let mut info = json!({ "shell_pid": pid });
+                            info["foreground_process_group_id"] = json!(pid);
                             if let Some(front) = *fake.front.lock().unwrap() {
                                 info["foreground_process_group_id"] = json!(front);
-                                info["foreground_processes"] =
-                                    json!([{ "pid": front, "argv": ["claude"] }]);
+                                info["foreground_processes"] = if *fake.wrapped.lock().unwrap() {
+                                    json!([{ "pid": front, "argv": ["sh"] },
+                                        { "pid": front + 1, "argv": ["claude"] }])
+                                } else {
+                                    json!([{ "pid": front, "argv": ["claude"] }])
+                                };
                             }
                             wr.write_all(
                                 reply(json!({ "type": "pane_process_info",
@@ -5129,6 +5140,11 @@ pub(crate) mod tests {
         for (event, matcher, command) in [
             ("PostToolUse", None, "agent-fleet hook mail || true"),
             ("PostToolUse", None, "agent-fleet hook unread || true"),
+            (
+                "PostToolUseFailure",
+                None,
+                "agent-fleet hook unread || true",
+            ),
             (
                 "PreToolUse",
                 Some("Bash|exec"),

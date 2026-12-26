@@ -22,6 +22,7 @@ mod cleared;
 mod cli;
 mod client;
 mod cmdline;
+mod comeback;
 mod context_snapshot;
 mod dev;
 mod devin;
