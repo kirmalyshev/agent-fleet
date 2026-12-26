@@ -216,7 +216,7 @@ fn services_are_refused_for_a_temporary_tmux_dir_and_a_temporary_program() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     let copy = t.path().join("agent-fleet");
-    std::fs::copy(env!("CARGO_BIN_EXE_agent-fleet"), &copy).unwrap();
+    common::copy_program(env!("CARGO_BIN_EXE_agent-fleet").as_ref(), &copy);
     let said = run(&copy, None);
     assert!(said.contains("runs from a temporary folder"), "{said}");
     // The built program itself lasts, unless the tree is in a temporary folder too.

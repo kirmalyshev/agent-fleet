@@ -177,7 +177,8 @@ async function latePart() {
   const gives = found.map(index => {
     // None found: a CommonJS module asks for it, which takes all of it.
     const names = [...(bound.get(index) ?? [])].sort();
-    const isWhole = names.includes('*') || !names.length;
+    // A default beside names, of React: all of it, which the page has anyway, serves as both.
+    const isWhole = names.includes('*') || !names.length || (names.includes('default') && names.length > 1 && WHOLE.test(asked[index]));
     if (isWhole && !WHOLE.test(asked[index])) whole.push(asked[index]);
     // The bundler reads a default import of the page as all that the page gives for the module.
     if (!isWhole && names.length > 1 && names.includes('default')) throw new Error(`the late part asks ${asked[index]} for its default and more: import one or the other`);

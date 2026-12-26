@@ -68,7 +68,7 @@ export function Crumb({project, end, goal}: {project?: string; end?: ReactNode; 
 const SINCE = {blocked: 'blocked', working: 'in work', todo: 'added', done: 'done'};
 
 /** A task's line. `agents`: the board, where its agents show. */
-export function TaskRow({t, mark, says, agents: board, paneOf, now}: {t: GoalTask; mark: Mark; says: string; agents?: Board; paneOf: Paneof; now: number}) {
+export function TaskRow({t, mark, says, agents: board, paneOf, now, act, isTimeOff}: {t: GoalTask; mark: Mark; says: string; agents?: Board; paneOf: Paneof; now: number; /** What can be done with it. */ act?: ReactNode; /** No time beside it on a computer. */ isTimeOff?: boolean}) {
   const {isMobile} = useAppShellMobile();
   const when = `${SINCE[t.kind]} ${brief(t.since, now)}${t.kind === 'todo' || t.kind === 'done' ? ' ago' : ''}`;
   return (
@@ -90,10 +90,11 @@ export function TaskRow({t, mark, says, agents: board, paneOf, now}: {t: GoalTas
             )
           )}
           {t.why && <Dim>{t.why}</Dim>}
-          {isMobile && (t.url || t.pr) && (
+          {isMobile && (t.url || t.pr || act) && (
             <HStack gap={5} vAlign="center">
               {t.url && t.ref && <ExtLink href={t.url} style={TALL}>{t.ref.slice(t.ref.indexOf('#'))}</ExtLink>}
               {t.pr && <ExtLink href={t.pr.url} style={TALL}>{`PR #${t.pr.number}`}</ExtLink>}
+              {act && <StackItem size="fill"><HStack hAlign="end">{act}</HStack></StackItem>}
             </HStack>
           )}
           {board && t.agents?.map(a => {
@@ -110,7 +111,12 @@ export function TaskRow({t, mark, says, agents: board, paneOf, now}: {t: GoalTas
           })}
         </VStack>
       }
-      endContent={(isMobile ? undefined : <Text type="supporting" color="secondary" textWrap="nowrap">{when}</Text>)}
+      endContent={isMobile ? undefined : (
+        <HStack gap={3} vAlign="center">
+          {!isTimeOff && <Text type="supporting" color="secondary" textWrap="nowrap">{when}</Text>}
+          {act}
+        </HStack>
+      )}
     />
   );
 }
