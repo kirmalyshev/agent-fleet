@@ -29,7 +29,6 @@ mod flow;
 mod follow;
 mod forge;
 mod freed;
-mod gh;
 mod git;
 mod handoff;
 mod heavy;
@@ -382,7 +381,7 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Release { notes, .. } = &cli.cmd {
         let here = std::env::current_dir()?;
-        match release::plan(&here, &gh::bin()).await? {
+        match release::plan(&here, &forge::github::bin()).await? {
             Ok(r) => {
                 if let Some(path) = notes {
                     std::fs::write(path, &r.notes)?;
@@ -1372,7 +1371,7 @@ async fn main() -> Result<()> {
                     Ok(c) => (c.unwrap_or_default(), None),
                     Err(e) => (Default::default(), Some(format!("{e:#}"))),
                 };
-            let gh = crate::gh::bin();
+            let gh = crate::forge::github::bin();
             let (orphans, errs) = orphanpr::scan(&gh, &state, &cfg, now).await;
             for o in &orphans {
                 let key = format!("{}#{}", o.repo, o.number);

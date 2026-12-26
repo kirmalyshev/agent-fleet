@@ -152,7 +152,9 @@ impl Cache {
             Some(v) => v,
             None => {
                 let path = format!("repos/{repo}/actions/runs/{id}/jobs?per_page=100");
-                let out = crate::gh::text(bin, &["api", &path]).await.ok()?;
+                let out = crate::forge::github::text(bin, &["api", &path])
+                    .await
+                    .ok()?;
                 serde_json::from_str(&out).ok()?
             }
         };
@@ -303,7 +305,7 @@ async fn required(
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let context = |c: &Value| c["context"].as_str().map(String::from);
     let at = format!("repos/{repo}/branches/{branch}");
-    let v = json(crate::gh::text(bin, &["api", &at]).await?)?;
+    let v = json(crate::forge::github::text(bin, &["api", &at]).await?)?;
     let p = &v["protection"]["required_status_checks"];
     let mut any = false;
     let mut names = BTreeSet::new();
@@ -317,7 +319,7 @@ async fn required(
         return Ok((any, names));
     }
     let at = format!("repos/{repo}/rules/branches/{branch}");
-    match crate::gh::text(bin, &["api", &at]).await {
+    match crate::forge::github::text(bin, &["api", &at]).await {
         Ok(out) => {
             let rules = list(&json(out)?);
             let status = rules
@@ -358,7 +360,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         let mut all = vec!["run", "list", "-R", repo, "--limit", &limit];
         all.extend(args);
         all.extend(extra.iter().map(String::as_str));
-        let out = crate::gh::text(bin, &all).await?;
+        let out = crate::forge::github::text(bin, &all).await?;
         serde_json::from_str::<Value>(&out).context("gh run list: bad JSON")
     };
     let push = runs(
@@ -457,7 +459,8 @@ pub async fn read_gated(
     cache: &Cache,
 ) -> Result<Option<(String, Ci)>> {
     let path = format!("repos/{repo}");
-    let branch = crate::gh::text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
+    let branch =
+        crate::forge::github::text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
     let branch = branch.trim().to_string();
     let ci = read(bin, repo, &branch, cache).await?;
     // The config is read only when there is something to say.
@@ -530,7 +533,7 @@ async fn gone_past(
     let base_ref = crate::merge::enc(base);
     let compare = format!("repos/{repo}/compare/{base_ref}...{head}");
     let jq = ".files[] | [.filename, .previous_filename] | @json";
-    let out = crate::gh::text(bin, &["api", &compare, "--jq", jq]).await?;
+    let out = crate::forge::github::text(bin, &["api", &compare, "--jq", jq]).await?;
     let mut files = Vec::new();
     for line in out.lines().filter(|l| !l.trim().is_empty()) {
         let (name, before): (String, Option<String>) =
@@ -546,7 +549,7 @@ async fn gone_past(
     let folder = format!("repos/{repo}/contents/.github/workflows");
     let at = format!("{folder}?ref={base_ref}");
     let jq = ".[] | select(.type == \"file\") | .name";
-    let out = crate::gh::text(bin, &["api", &at, "--jq", jq]).await?;
+    let out = crate::forge::github::text(bin, &["api", &at, "--jq", jq]).await?;
     let mut texts = Vec::new();
     for name in out
         .lines()
@@ -554,7 +557,7 @@ async fn gone_past(
     {
         let file = format!("{folder}/{}?ref={base_ref}", crate::merge::enc(name));
         let accept = "Accept: application/vnd.github.raw+json";
-        texts.push(crate::gh::text(bin, &["api", "-H", accept, &file]).await?);
+        texts.push(crate::forge::github::text(bin, &["api", "-H", accept, &file]).await?);
     }
     let workflows: Vec<_> = texts.iter().map(|t| filters::read(t)).collect();
     Ok(reds

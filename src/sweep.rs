@@ -1166,7 +1166,7 @@ pub fn real_pr_head<'a>(
     tree: &'a Path,
     sha: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     Box::pin(async move { pr_head_with(&gh, tree, sha).await })
 }
 
@@ -1186,8 +1186,9 @@ async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> 
     let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
     let path = format!("repos/{slug}/commits/{sha}/pulls");
     let args = ["api", &path, "--jq", &jq];
-    let c =
-        tokio::process::Command::from(crate::gh::command(gh, &args).map_err(|e| format!("{e:#}"))?);
+    let c = tokio::process::Command::from(
+        crate::forge::github::command(gh, &args).map_err(|e| format!("{e:#}"))?,
+    );
     let out = crate::kill::limited(c, GH_LIMIT)
         .await
         .map_err(|e| format!("gh: {e:#}"))?;

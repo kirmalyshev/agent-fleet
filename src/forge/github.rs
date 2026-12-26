@@ -2,6 +2,7 @@
 //! (#1724). What an answer, or none, means is the caller's.
 
 use anyhow::{Context, Result, bail};
+use serde_json::Value;
 use std::process::Output;
 use std::time::Duration;
 
@@ -63,6 +64,48 @@ pub async fn text(bin: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// `gh issue view`, as [`crate::forge::issue`] answers it.
+pub(super) async fn issue(bin: &str, repo: &str, n: u64) -> Result<super::Issue> {
+    let n = n.to_string();
+    let args = [
+        "issue",
+        "view",
+        &n,
+        "-R",
+        repo,
+        "--json",
+        "title,body,labels",
+    ];
+    let out = text(bin, &args).await?;
+    let v: Value = serde_json::from_str(&out).context("gh issue view: bad JSON")?;
+    Ok(super::Issue {
+        title: v["title"].as_str().unwrap_or_default().to_string(),
+        body: v["body"].as_str().unwrap_or_default().to_string(),
+        labels: v["labels"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["name"].as_str().map(str::to_string))
+            .collect(),
+    })
+}
+
+/// Whether `gh issue view --json state` says the issue is closed; `None` when it says nothing
+/// usable.
+fn closed_in(json: &[u8]) -> Option<bool> {
+    let v: Value = serde_json::from_slice(json).ok()?;
+    Some(v["state"].as_str()?.eq_ignore_ascii_case("closed"))
+}
+
+/// As [`crate::forge::issue_closed`] answers it.
+pub(super) async fn issue_closed(bin: &str, repo: &str, n: &str) -> Option<bool> {
+    let args = ["issue", "view", n, "-R", repo, "--json", "state"];
+    let c = tokio::process::Command::from(command(bin, &args).ok()?);
+    let limit = Duration::from_secs(20);
+    let out = crate::kill::limited(c, limit).await.ok()?;
+    out.status.success().then(|| closed_in(&out.stdout))?
+}
+
 /// Whether `e` is a `gh` that gave no answer in time: a write it was asked for may have happened.
 pub fn timed_out(e: &anyhow::Error) -> bool {
     e.downcast_ref::<crate::kill::TimedOut>().is_some()
@@ -71,6 +114,14 @@ pub fn timed_out(e: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_issue_is_read_from_gh_state_and_unknown_is_not_closed() {
+        assert_eq!(closed_in(br#"{"state":"CLOSED"}"#), Some(true));
+        assert_eq!(closed_in(br#"{"state":"OPEN"}"#), Some(false));
+        assert_eq!(closed_in(b"{}"), None);
+        assert_eq!(closed_in(b"not json"), None);
+    }
 
     #[test]
     fn the_repository_is_read_from_every_form_gh_is_asked_in() {
