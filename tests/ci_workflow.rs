@@ -406,7 +406,8 @@ fn the_required_rust_jobs_run_on_every_pr() {
 #[test]
 fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
     // `cargo` says `bins` for the crate's tests and `others` for those of tests/.
-    let run_on = |event: &str, bins: &str, others: &str| {
+    // `chmod` is what the script's `chmod` does; none keeps the machine's.
+    let run_with = |event: &str, bins: &str, others: &str, chmod: Option<&str>| {
         let dir = tempfile::tempdir().unwrap();
         let cargo = format!(
             "#!/bin/sh\ncase \"$*\" in\n*--bins) {bins} ;;\n*\"--test *\") {others} ;;\nesac\n"
@@ -423,6 +424,10 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
             .status()
             .unwrap();
         assert!(written.success());
+        if let Some(chmod) = chmod {
+            // A link to a program no test writes, so no held descriptor can refuse the exec.
+            std::os::unix::fs::symlink(chmod, dir.path().join("chmod")).unwrap();
+        }
         let path = std::env::var("PATH").unwrap();
         let out = Command::new("sh")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
@@ -435,10 +440,14 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
     };
+    let run_on = |event: &str, bins: &str, others: &str| run_with(event, bins, others, None);
     let run = |bins: &str, others: &str| run_on("pull_request", bins, others);
     let fine = "echo 'test a::quick ... ok'";
     let slow = "echo 'test a::waits has been running for over 60 seconds'";
     assert!(run(fine, fine).0);
+    // A clean-up that fails, as when a process removes a file just then, is no red run.
+    let failing = run_with("pull_request", fine, fine, Some("/bin/false"));
+    assert!(failing.0, "{}", failing.1);
     for (bins, others) in [(slow, fine), (fine, slow)] {
         let (ok, said) = run(bins, others);
         assert!(!ok, "{said}");

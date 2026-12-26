@@ -11,7 +11,8 @@ binlog=$(mktemp)
 passed=$(mktemp)
 # The tests' own TMPDIR, empty: what is in it afterwards, a test left behind.
 left=$(mktemp -d)
-trap 'rm -f "$log" "$binlog" "$passed"; chmod -R u+rwX "$left"; rm -rf "$left"' EXIT
+# Under `set -e` a failure here would end the trap and turn a green run red, saying nothing.
+trap 'rm -f "$log" "$binlog" "$passed"; chmod -R u+rwX "$left" || true; rm -rf "$left" || true' EXIT
 export TMPDIR="$left"
 cargo test --no-fail-fast --test '*' >"$log" 2>&1 &
 others=$!
