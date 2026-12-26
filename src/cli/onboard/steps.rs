@@ -1708,11 +1708,13 @@ async fn refuse_with_agents(ctx: &Ctx, ours: Option<&str>, attach: &str) -> Resu
     Ok(())
 }
 
-/// Removes the services, and notes the host ended when its unit's stop ended it.
+/// Removes the services, and notes the host ended when its unit's stop ended it: not one that was
+/// gone before, as the note would cover a host that somebody else started and that holds no lock.
 fn remove_services(ctx: &Ctx) -> Result<()> {
     let had = !run::services(&ctx.paths.dir)?.units.is_empty();
+    let ran = had && host_runs(&ctx.paths.dir)?;
     units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
-    if had && !host_runs(&ctx.paths.dir)? {
+    if ran && !host_runs(&ctx.paths.dir)? {
         note_host_ended(&ctx.paths.dir)?;
     }
     Ok(())
@@ -1728,6 +1730,9 @@ fn take_skill_away(ctx: &Ctx) -> Result<()> {
 /// `agent-fleet setup --remove`.
 pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     let mut made = Made::load(&ctx.paths.dir)?;
+    // Only a host that ran as this began may be noted as one that this run ended.
+    let host = made.pane(Role::Host).and_then(|p| p.program);
+    let host_ran = host.is_some_and(Proven::alive);
     let stays = || {
         println!(
             "\nKept: the settings in {}, the log and token in {}, and every worktree.",
@@ -1865,8 +1870,9 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                 kept.push(pane.role);
             }
         }
-        // Closed, or gone before: a host of 0.1.3 and older leaves no other proof.
-        if pane.role == Role::Host && pane.program.is_some_and(|p| !p.alive()) {
+        // Ended here: a host of 0.1.3 and older leaves no other proof. One that was gone before
+        // gets no note, or it would cover a host started by hand.
+        if pane.role == Role::Host && host_ran && pane.program.is_some_and(|p| !p.alive()) {
             note_host_ended(&ctx.paths.dir)?;
         }
     }
