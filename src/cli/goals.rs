@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::event::{MAX_REACHED, over_goal_limit};
 use crate::state::{Asked, Goal, GoalPhase};
 use crate::*;
 
@@ -173,6 +174,25 @@ pub(crate) async fn writers_project(ctx: &Ctx, state: &State, me: &str) -> Resul
     };
     let folder = slug.as_deref().map(crate::state::task_project);
     new_project(state, me, folder, connected)
+}
+
+/// Why a text of `k` is too long for the hub and the fold, with its length and the limit.
+fn too_long(k: &Known) -> Option<String> {
+    let (field, max) = over_goal_limit(k)?;
+    let chars = |v: &serde_json::Value| v.as_str().map_or(0, |s| s.chars().count());
+    let data = serde_json::to_value(k).ok()?;
+    let what = match &data["data"][field] {
+        serde_json::Value::Array(lines) => match lines.iter().map(chars).find(|n| *n > max) {
+            // Over its number of lines, not over the length of one.
+            _ if max == MAX_REACHED && lines.len() > max => {
+                let n = lines.len();
+                return Some(format!("{n} `{field}` lines, the limit is {max}"));
+            }
+            n => format!("a `{field}` line is {} characters", n.unwrap_or_default()),
+        },
+        text => format!("`{field}` is {} characters", chars(text)),
+    };
+    Some(format!("{what}, the limit is {max}: shorten it"))
 }
 
 /// The event if the fold takes it, else why not.
@@ -380,6 +400,9 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
         GoalCmd::Return { .. } => e.re = Some(returns(&state, &goal)?),
         _ => {}
     }
+    if let Some(why) = too_long(&e.body) {
+        bail!("{why}");
+    }
     if let Some(other) = or
         && taken(&state, &e, &goal).is_err()
     {
@@ -415,6 +438,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{MAX_GOAL_NAME, MAX_GOAL_SAID, MAX_GOAL_WORDS, MAX_REACHED_LINE};
 
     fn says(state: &mut State, actor: &str, body: Known, task: Option<&str>) {
         let actor = Actor {
@@ -656,6 +680,55 @@ mod tests {
         };
         assert!(taken(&s, &moved("agent:h/s/worker"), "goal:a").is_err());
         taken(&s, &moved(lead), "goal:a").unwrap();
+    }
+
+    #[test]
+    fn a_text_over_its_limit_is_named_with_both_numbers_and_the_help_states_the_limits() {
+        let said = |n| {
+            too_long(&Known::GoalSaid(GoalSaid {
+                goal: "goal:a".into(),
+                text: "é".repeat(n),
+            }))
+        };
+        assert_eq!(said(MAX_GOAL_SAID), None);
+        assert_eq!(
+            said(MAX_GOAL_SAID + 1).unwrap(),
+            "`text` is 301 characters, the limit is 300: shorten it"
+        );
+        let close = |reached: Vec<String>| {
+            too_long(&Known::GoalCloseProposed(GoalCloseProposed {
+                goal: "goal:a".into(),
+                version: 1,
+                reached,
+                left: None,
+            }))
+            .unwrap()
+        };
+        let many = vec!["x".into(); MAX_REACHED + 1];
+        assert_eq!(close(many), "11 `reached` lines, the limit is 10");
+        let long = vec!["ok".into(), "x".repeat(MAX_REACHED_LINE + 1)];
+        assert!(close(long).starts_with("a `reached` line is 201 characters, the limit is 200"));
+
+        let help = |command: &str| {
+            let mut cli = Cli::command();
+            let goal = cli.find_subcommand_mut("goal").unwrap();
+            let sub = goal.find_subcommand_mut(command).unwrap();
+            sub.render_long_help().to_string()
+        };
+        for (command, limits) in [
+            ("add", vec![MAX_GOAL_WORDS]),
+            ("said", vec![MAX_GOAL_SAID]),
+            ("change", vec![MAX_GOAL_WORDS]),
+            ("close", vec![MAX_REACHED, MAX_REACHED_LINE, MAX_GOAL_WORDS]),
+            ("return", vec![MAX_GOAL_WORDS]),
+            ("wait", vec![MAX_GOAL_WORDS, MAX_GOAL_NAME]),
+            ("move", vec![MAX_GOAL_NAME]),
+        ] {
+            let help = help(command);
+            for max in limits {
+                assert!(help.contains(&max.to_string()), "{command}: {max}\n{help}");
+            }
+        }
     }
 
     #[test]
