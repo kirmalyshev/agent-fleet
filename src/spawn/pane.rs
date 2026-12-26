@@ -81,7 +81,8 @@ pub(super) async fn goes_first(
 /// The pane's line for [`goes_first`], and the guard that it took. `env` is the program's
 /// variable and the file it is to name.
 fn goes_first_line(score: &str, env: Option<(&str, &Path)>) -> (String, String) {
-    let mut line = format!("echo {AGENT_SCORE} > \"{score}\"");
+    // `>|`: a shell with `noclobber` set refuses `>` on a file that is there.
+    let mut line = format!("echo {AGENT_SCORE} >| \"{score}\"");
     if let Some((var, file)) = env {
         let file = crate::cmdline::sh_quote(&file.to_string_lossy());
         // A file of the person's own stays; their agent's commands then rank as its program.
@@ -95,8 +96,9 @@ fn goes_first_line(score: &str, env: Option<(&str, &Path)>) -> (String, String) 
 /// rewritten in place, so there is nothing to remove later.
 fn command_env_file(data_dir: &Path, score: &str) -> Result<std::path::PathBuf> {
     let file = data_dir.join(COMMAND_ENV);
-    let tmp = file.with_extension("tmp");
-    let text = format!("{{ echo {COMMAND_SCORE} > \"{score}\"; }} 2>/dev/null || :\n");
+    // A name of its own: two spawns at once would else take each other's file.
+    let tmp = file.with_extension(format!("{}.tmp", ulid::Ulid::new()));
+    let text = format!("{{ echo {COMMAND_SCORE} >| \"{score}\"; }} 2>/dev/null || :\n");
     std::fs::write(&tmp, text)
         .and_then(|()| std::fs::rename(&tmp, &file))
         .with_context(|| format!("write {}", file.display()))?;
@@ -729,7 +731,8 @@ mod tests {
         let script = format!("{line}; {child}; . \"$COMMANDS\"; {child}");
         let run = |own: Option<&str>| {
             let mut cmd = std::process::Command::new("sh");
-            cmd.arg("-c").arg(&script).env_remove("COMMANDS");
+            // `-C` is `noclobber`, which a person's shell may have set.
+            cmd.args(["-C", "-c"]).arg(&script).env_remove("COMMANDS");
             if let Some(own) = own {
                 cmd.env("COMMANDS", own);
             }
