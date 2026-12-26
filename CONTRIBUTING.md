@@ -130,6 +130,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/store.rs` | The append-only SQLite log. |
 | `src/checkpoint.rs` | The hub's folded state saved beside its log, so a start folds only the events after it (#1374). |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
+| `src/seat.rs` | The coordinator's seat (#2227): the data-dir file that says it sits in a T3 Code chat, the states of the move and their one table, and whether the fleet may start a coordinator itself. |
 | `src/shipped.rs`, `docs/shipped/` | Tells when a machine's `brief.md` or `coordinator.md` is behind (#1469). Change either text and a test asks for its line in the history. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |
@@ -154,6 +155,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/host/retire.rs` | The host's side of retiring a tree: who claims a tree (a spawn, a marker, a name), the ground a process may stand in (`Ground`), a retire's own claim (`claim_tree`, `LiveRetire`) and its end, the recovery of a retire nothing runs, a closed pane's retire, the dead-tree retire (`retire_dead`, `retire_tree`, `kept_patches`) and its per-lead report, and the reap of a retired agent's extra trees and clones (`reap_extras`, `CloneScan`). |
 | `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, Orca, tmux or T3 Code), the pane model the Orca and tmux sides share, and the shared poller (`feed`) for their events. |
 | `src/mux/herdr.rs` | The herdr side of the port: the socket transport, `herdr_call` and the subscribe every multiplexer answers, `NotTaken` and `mux_gone`. |
+| `src/mux/joined.rs` | The agents' multiplexer and the coordinator's seat behind one port (#2227): the chat is one more pane, only read, and never gone because T3 Code does not answer. |
 | `src/mux/orca.rs` | The Orca side of the port: herdr's RPC vocabulary answered through Orca's CLI. |
 | `src/mux/view.rs` | One pane for the board's Panes tab: occupant check, size, output stream, typing, history and the held size. herdr's half is `src/mux/herdr/view.rs` (`terminal session observe` and `control`), tmux's `src/mux/tmux/view.rs` (a control mode client nothing is written to, paste buffers, `resize-window`), Orca's `src/mux/orca/view.rs` (the screen read once a second). No process they hold stays the hub's child. |
 | `src/mux/t3code.rs` | The T3 Code side of the port: herdr's vocabulary answered through T3 Code's MCP endpoint (a pane is a thread), and the ledger of the threads the fleet launched, the only proof one is its own. Research: [docs/mux-t3code.md](docs/mux-t3code.md). |

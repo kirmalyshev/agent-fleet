@@ -677,9 +677,10 @@ impl Card {
         })
     }
 
-    /// Who asks and on which task, while the question is open.
-    pub fn open_by(&self) -> Option<(&str, Option<&str>)> {
-        (self.state == "open").then_some((&self.asker, self.task.as_deref()))
+    /// Who asks and on which task, while the question is open and waits on the operator.
+    pub fn waits_on_the_person(&self) -> Option<(&str, Option<&str>)> {
+        (self.state == "open" && self.waits_on == "operator")
+            .then_some((&self.asker, self.task.as_deref()))
     }
 
     pub fn text(&self) -> String {

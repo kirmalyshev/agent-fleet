@@ -43,6 +43,9 @@ impl Host {
             .read()
             .agents()
             .map(|(p, l)| (p.clone(), l.agent.clone()))
+            // A coordinator's chat (#2227) has no arguments to read, and the record kept
+            // under its name is the one of the coordinator before the move: left as it is.
+            .filter(|(p, _)| self.cfg.mux.has_processes(p))
             .collect();
         for (pane, agent) in panes {
             if !view.state.agents.contains_key(&agent) {
@@ -100,6 +103,9 @@ impl Host {
 
     /// A restart is a start: its time is the record's from now on. With no good record one is made as for any agent found running.
     pub(super) async fn record_restart(&self, agent: &str, pane: &str) {
+        if !self.cfg.mux.has_processes(pane) {
+            return;
+        }
         let data = &self.cfg.data_dir;
         let record = match crate::starts::read(data, agent) {
             Read::Found(mut r) => {
@@ -135,7 +141,7 @@ impl Host {
     /// two looks around the arguments: they would not be one program's.
     async fn in_pane(&self, pane: &str) -> Result<Option<InPane>, Silent> {
         // Only herdr says how a program was started.
-        if !matches!(self.cfg.mux, crate::mux::Mux::Herdr(_)) {
+        if !self.cfg.mux.is_herdr() || !self.cfg.mux.has_processes(pane) {
             return Ok(None);
         }
         let Some(got) = self.ask("agent.get", json!({ "target": pane })).await? else {
