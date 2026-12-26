@@ -1376,6 +1376,9 @@ mod tests {
         passes(&f, &mut Default::default(), 3).await;
         assert_eq!(f.fake.lock().unwrap().starts.len(), 3);
         assert!(!f.host.restart_holds("w:1"));
+        // The agent is down, so its tasks go the usual way.
+        let down = |k: &Known| matches!(k, Known::AgentDown(d) if d.agent == AGENT);
+        assert!(f.events().iter().any(down));
         assert!(matches!(
             stage(&f),
             Some(crate::right::Stage::GivenUp { .. })
