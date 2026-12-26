@@ -2561,7 +2561,7 @@ impl Host {
     /// chosen now, stopped in a task of its own. A keep spares its process.
     async fn stop_scratch_leaks(self: &Arc<Self>, view: Arc<View>, agent: &str) {
         let host = self.cfg.host.clone();
-        let Some(dir) = crate::tmpdir::base().and_then(|b| crate::kill::scratch_ground(&b, agent))
+        let Some(dir) = crate::tmpdir::base().and_then(|b| crate::kill::ScratchDir::of(&b, agent))
         else {
             return;
         };
@@ -2600,7 +2600,7 @@ impl Host {
         });
         let base_real = scan::real(&base.to_string_lossy());
         for agent in gone_scratch_owners(state, &fleet, &base_real, paths, Utc::now()) {
-            let Some(dir) = crate::kill::scratch_ground(&base, &agent) else {
+            let Some(dir) = crate::kill::ScratchDir::of(&base, &agent) else {
                 continue;
             };
             let now = Utc::now();
