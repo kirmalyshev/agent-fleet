@@ -652,6 +652,7 @@ pub(crate) fn uncounted_review(repo: &str, title: &str, profile: &str) -> Option
     let (slug, pr) = words.find_map(|w| {
         let (slug, n) = w.trim_matches(crate::state::PUNCT).split_once('#')?;
         let slug = if slug.contains('/') { slug } else { repo };
+        let n = n.strip_prefix("pr").unwrap_or(n);
         Some((slug, n.parse::<u64>().ok()?))
     })?;
     Some(format!(
@@ -1467,11 +1468,9 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn a_title_with_the_pr_form_of_a_forge_that_numbers_apart_names_no_pr() {
-        assert_eq!(
-            uncounted_review("team/app", "review team/app#pr2", "opus"),
-            None
-        );
+    fn a_title_with_the_pr_form_of_a_forge_that_numbers_apart_names_that_pr() {
+        let why = uncounted_review("team/app", "review team/app#pr2", "opus").unwrap();
+        assert!(why.contains("reviews team/app#2,"), "{why}");
     }
 
     #[test]
