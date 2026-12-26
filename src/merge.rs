@@ -1132,10 +1132,9 @@ async fn gate_output(
             c.args(rest).arg(script);
             c
         }
-        None => tokio::process::Command::from(crate::platform::class_command(
-            script.as_os_str(),
-            lower,
-        )),
+        None => {
+            tokio::process::Command::from(crate::platform::class_command(script.as_os_str(), lower))
+        }
     };
     cmd.arg(head)
         .current_dir(cwd)

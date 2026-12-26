@@ -308,10 +308,11 @@ mod lower_tests {
             if let Some(text) = text {
                 crate::write_script(&tool, text);
             }
-            let line = super::REPLACE_SHELL
-                .replace("/usr/sbin/taskpolicy", &tool.to_string_lossy());
+            let line =
+                super::REPLACE_SHELL.replace("/usr/sbin/taskpolicy", &tool.to_string_lossy());
             let script = format!("{line}\necho \"alive ${{CLAMPED:-no}}\"\n");
-            let mut sh = Command::new("sh")
+            // bash, as a pane's: dash reads a piped script whole, and its successor gets none.
+            let mut sh = Command::new("bash")
                 .env("HOME", dir.path())
                 .env_remove("ENV")
                 .stdin(Stdio::piped())

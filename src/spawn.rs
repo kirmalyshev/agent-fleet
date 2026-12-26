@@ -345,10 +345,8 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
     }
     // A ready script builds: below the person's own programs, as a heavy job (#2367).
     let lower = crate::fleet_config::lowers();
-    let mut cmd = tokio::process::Command::from(crate::platform::class_command(
-        script.as_os_str(),
-        lower,
-    ));
+    let mut cmd =
+        tokio::process::Command::from(crate::platform::class_command(script.as_os_str(), lower));
     cmd.args(args).arg(worktree).current_dir(worktree);
     let out = crate::kill::limited(cmd, Duration::from_secs(15 * 60))
         .await
