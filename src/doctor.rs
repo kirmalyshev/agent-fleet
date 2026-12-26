@@ -765,6 +765,11 @@ pub fn say_what_keeps(found: &mut [Finding], kept: &std::collections::BTreeMap<S
     }
 }
 
+/// `tmp`: the sums of the host's last look at the leftover scratch folders (#2443).
+pub fn leftover_finding(sums: String) -> Finding {
+    finding("tmp", "leftover-scratch", sums)
+}
+
 /// `tmp`: each scratch dir on this machine's disk (`base/<session>/<name>`, see `tmpdir`), in a
 /// session `host`'s agents or spawns use, that holds files, with its size, named as `host`'s
 /// agent. One whose agent is not up says so: nothing removed it (a pane closed while no host ran,
@@ -3094,8 +3099,6 @@ mod tests {
         assert_eq!(with(&|h| h.away = Some("away".into())), 0);
     }
 
-    /// `kill`'s attempt check: an explicit proof only through `may_kill`, legacy group
-    /// evidence only for a process started by its table read, and neither refuses.
     #[test]
     fn a_tmp_line_says_what_the_list_says_keeps_the_folder() {
         let kept = std::collections::BTreeMap::from([
@@ -3119,6 +3122,8 @@ mod tests {
         );
     }
 
+    /// `kill`'s attempt check: an explicit proof only through `may_kill`, legacy group
+    /// evidence only for a process started by its table read, and neither refuses.
     #[test]
     fn a_kill_proof_names_only_its_own_process_attempt() {
         use super::*;
