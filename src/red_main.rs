@@ -717,7 +717,13 @@ mod tests {
                 failed: vec!["cccccccccc".into(), "bbbbbbbbbb".into()],
                 run: 3,
                 jobs: Vec::new(),
-                waiting: None,
+                // The running one is the newest: it may clear this.
+                waiting: Some(Waiting {
+                    run: 5,
+                    sha: "eeeeeeeeee".into(),
+                    status: String::new(),
+                    since: String::new(),
+                }),
             }]
         );
         let cleared = json!([
