@@ -8404,6 +8404,13 @@
               "default": {},
               "type": "object"
             },
+            "chat": {
+              "description": "The chat that handed it in (#2192); none for a task from the board. Its `answer` is the\nreport, taken once from the root coordinator, also after agents took it on. It approves\nnothing.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "finished_at": {
               "description": "Since when the work reads `Done` (#1971); none again once it goes on.",
               "format": "date-time",
