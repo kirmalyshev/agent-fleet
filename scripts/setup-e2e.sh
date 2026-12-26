@@ -81,7 +81,9 @@ end() {
     done
   fi
   run herdr server stop >/dev/null 2>&1 || true
-  run herdr --session tea server stop >/dev/null 2>&1 || true
+  run herdr --session garden server stop >/dev/null 2>&1 || true
+  run herdr --session spare server stop >/dev/null 2>&1 || true
+  run herdr --session walk server stop >/dev/null 2>&1 || true
   rm -rf "$t"
   exit $status
 }
@@ -184,6 +186,79 @@ show --check
 exits 0
 said "Nothing to fix."
 
+# A second fleet beside the first (#2180). Told to share its session, where only one agent can be
+# `coordinator`, it stops before it starts anything.
+port2=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+show --instance garden --session default --port "$port2"
+exits 1
+said "holds the coordinator of the fleet \`default\`"
+said "agent-fleet --instance garden setup --session garden"
+[ "$(panes)" -eq "$before" ]
+[ ! -e "$data/instances/garden/token" ]
+
+# With no `--session` it gets a session of its own name, its board opens too, and every command
+# it is told names it.
+show --instance garden --port "$port2"
+exits 0
+said "(agent:"
+said "/garden/coordinator)"
+said "I opened the board in your browser"
+said "agent-fleet --instance garden setup --remove"
+if grep -qE '`agent-fleet (ui|setup)' "$t/out"; then echo "setup-e2e: a command without the fleet" >&2; exit 1; fi
+opens 2
+grep -qE "http://127.0.0.1:$port2/#(token|code)=" "$t/opened"
+if grep -qF "$(cat "$data/instances/garden/token")" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
+[ "$(panes)" -eq "$before" ]
+
+# Taking the second away leaves the first running.
+take_away() {
+  own=$(run herdr workspace create --label mine --no-focus)
+  own_ws=$(echo "$own" | grep -o '"workspace_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+  own_pane=$(echo "$own" | grep -o '"pane_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+  run herdr pane run "$own_pane" "agent-fleet --instance $1 setup --remove" >/dev/null
+  run herdr pane wait-output "$own_pane" --match "(yes/no)" --timeout 30000 >/dev/null
+  run herdr pane run "$own_pane" yes >/dev/null
+  run herdr pane wait-output "$own_pane" --match "every worktree" --timeout 60000 >/dev/null
+  run herdr workspace close "$own_ws" >/dev/null
+}
+take_away garden
+
+# A fleet with a coordinator up and no record, as one built by hand: it stays in its session.
+port4=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+show --instance shed --session walk --port "$port4"
+exits 0
+opens 3
+mv "$data/instances/shed/setup.json" "$t/shed-setup.json"
+all=$(panes)
+show --instance shed
+exits 0
+said "/walk/coordinator)"
+[ "$(panes)" -eq "$all" ]
+mv "$t/shed-setup.json" "$data/instances/shed/setup.json"
+take_away shed
+show --check
+exits 0
+said "Nothing to fix."
+[ "$(panes)" -eq "$before" ]
+
+# A session where an agent no fleet knows has the name: the start fails, and the reason is in
+# plain words, without herdr's JSON and without a window to look at.
+env -i HOME="$t/home" PATH="$t/bin:/usr/bin:/bin" SHELL=/bin/sh TERM=xterm \
+  herdr --session spare server >/dev/null 2>&1 &
+for _ in $(seq 50); do run herdr --session spare pane list >/dev/null 2>&1 && break; sleep 0.2; done
+by_hand=$(run herdr --session spare workspace create --label hand --no-focus |
+  grep -o '"pane_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+run herdr --session spare pane run "$by_hand" claude >/dev/null
+for _ in $(seq 100); do
+  run herdr --session spare agent rename "$by_hand" coordinator >/dev/null 2>&1 && break
+  sleep 0.2
+done
+port3=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+show --instance tea --session spare --port "$port3"
+exits 1
+said "the coordinator could not be started: another agent in the herdr session \`spare\` already has the name"
+if grep -qE 'agent_name_taken|has not taken its role' "$t/out"; then echo "setup-e2e: the reason is not in plain words" >&2; exit 1; fi
+
 # The agent the coordinator started runs: it is named and nothing goes.
 show --remove
 exits 1
@@ -276,16 +351,4 @@ show --remove
 exits 0
 said "stopped the herdr server"
 [ ! -e "$data/setup.json" ]
-
-# A second fleet, by name, in a session of its own (#2180): its board opens too, and every command
-# it is told names it.
-port2=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-show --instance tea --session tea --port "$port2"
-exits 0
-said "I opened the board in your browser"
-said "agent-fleet --instance tea setup --remove"
-if grep -qE '`agent-fleet (ui|setup)' "$t/out"; then echo "setup-e2e: a command without the fleet" >&2; exit 1; fi
-opens 2
-grep -qE "http://127.0.0.1:$port2/#(token|code)=" "$t/opened"
-if grep -qF "$(cat "$data/instances/tea/token")" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
 echo "setup-e2e: ok"

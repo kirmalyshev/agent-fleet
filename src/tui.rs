@@ -2677,7 +2677,6 @@ fn output(f: &mut Frame, out: &Output, scroll: u16) {
 mod tests {
     use super::*;
     use crate::state::Agent;
-    use clap::Parser;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -2867,7 +2866,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         for args in [
             vec!["init", "-q"],
-            vec!["remote", "add", "origin", "https://host.example/o/r"],
+            vec!["remote", "add", "origin", "https://github.com/o/r"],
         ] {
             let ok = std::process::Command::new("git")
                 .arg("-C")

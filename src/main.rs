@@ -1,6 +1,7 @@
 mod adopt;
 mod agent_id;
 mod asklog;
+mod assess;
 mod batch;
 mod behind;
 mod bench;
@@ -26,6 +27,7 @@ mod files;
 mod fleet_config;
 mod flow;
 mod follow;
+mod forge;
 mod freed;
 mod gh;
 mod git;
@@ -114,7 +116,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+// A test build takes `Cli::command` from `cli.rs`.
+#[cfg(not(test))]
+use clap::CommandFactory;
+use clap::{FromArgMatches, Parser, Subcommand};
 use serde_json::json;
 
 use cli::coordinator::machine_config;
@@ -448,6 +453,10 @@ async fn main() -> Result<()> {
         paths: Paths::from_env(&cli.instance)?,
         cli,
     };
+    forge::read_from(
+        fleet_config::machine_dir(&ctx.cli.instance),
+        ctx.paths.dir.clone(),
+    );
     // `repo sample` with nothing to print or write is a spawn with the brief in the binary.
     if let Cmd::Repo {
         cmd: RepoCmd::Sample {
@@ -660,11 +669,14 @@ async fn main() -> Result<()> {
                 stuck_act: *stuck_act,
                 scratch,
             };
-            if let Err(e) = crate::fleet_config::note_flags(&cfg.data_dir, &cfg.checkouts) {
-                eprintln!(
-                    "agent-fleet host: --repo flags not noted, `merge --batch` misses them: {e:#}"
-                );
-            }
+            // Held while this host runs; the exec of a self-update lets it go and takes it anew.
+            let _served = crate::fleet_config::note_flags(&cfg.data_dir, &cfg.checkouts)
+                .await
+                .inspect_err(|e| {
+                    eprintln!(
+                        "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
+                    )
+                });
             host_loops::run(cfg, ctx.client()?).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
@@ -718,12 +730,12 @@ async fn main() -> Result<()> {
                     let Some(repo) = here else {
                         bail!("not in a git checkout");
                     };
-                    let slug = crate::fleet_config::slug_of(&repo).ok_or_else(|| {
-                        anyhow::anyhow!("{} has no origin remote", repo.display())
-                    })?;
-                    let prs = prs::open_prs(&slug, false).unwrap_or_else(|e| {
-                        eprintln!("agent-fleet: gh failed, PRs unknown: {e:#}");
-                        Vec::new()
+                    // No GitHub origin: there is no pull request to show beside an agent.
+                    let prs = crate::fleet_config::slug_of(&repo).map_or_else(Vec::new, |slug| {
+                        prs::open_prs(&slug, false).unwrap_or_else(|e| {
+                            eprintln!("agent-fleet: gh failed, PRs unknown: {e:#}");
+                            Vec::new()
+                        })
                     });
                     let repo = repo.to_string_lossy();
                     print!(
@@ -884,6 +896,24 @@ async fn main() -> Result<()> {
         Cmd::Sweep { .. } => return cli::teardown::sweep(&ctx, now).await,
         Cmd::Leads { repo, work } => {
             return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
+        }
+        Cmd::Assess {
+            issue,
+            title,
+            repo,
+            score,
+            db,
+            json,
+        } => {
+            let asked = cli::assess::Asked {
+                issue: issue.as_deref(),
+                title: title.as_deref(),
+                repo: repo.as_deref(),
+                score: *score,
+                db: db.as_deref(),
+                json: *json,
+            };
+            return cli::assess::run(&ctx, asked).await;
         }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
@@ -1087,7 +1117,11 @@ async fn main() -> Result<()> {
                 Some(d) => crate::fleet_config::mux_kind(&d).ok(),
                 None => Some(Default::default()),
             };
-            let missing = doctor::missing_findings(setup::missing(&path, mux));
+            let mut missing = setup::missing(&path, mux);
+            if !forge::any_connected_on_github() {
+                missing.retain(|(program, _)| *program != "gh");
+            }
+            let missing = doctor::missing_findings(missing);
             let state = match ctx.state().await {
                 Ok(s) => s,
                 Err(e) => {
@@ -1143,10 +1177,18 @@ async fn main() -> Result<()> {
                     now,
                 ));
             }
+            if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance)
+                && let Some(sock) = cli::coordinator::herdr_socket().ok().map(mux::Mux::herdr)
+            {
+                let host = ctx.host_name();
+                let instance = &ctx.cli.instance;
+                f.extend(cli::coordinator::start_finding(&state, &host, instance, &d, &sock).await);
+            }
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
+            f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(
                 program::local(),
                 program::refused(),

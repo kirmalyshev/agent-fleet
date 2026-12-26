@@ -287,6 +287,17 @@ pub(super) struct Registry {
     pub refused: Vec<(PathBuf, String)>,
 }
 
+/// Where the program of `kind` comes from, which the registry holds.
+pub(super) fn source(kind: &str) -> &'static str {
+    if super::IN_CODE.iter().any(|p| p.kind == kind) {
+        "built-in"
+    } else if SHIPPED.iter().any(|(k, _)| *k == kind) {
+        "shipped"
+    } else {
+        "local"
+    }
+}
+
 /// This machine's own folder of programs.
 pub(super) fn folder() -> Option<PathBuf> {
     crate::tmpdir::config_dir().map(|d| d.join("programs"))
@@ -572,6 +583,13 @@ mod tests {
         assert!(word_of_a_file(Some("opencode")));
         for kind in ["claude", "codex", "omp", "no-such-program"] {
             assert!(!word_of_a_file(Some(kind)), "{kind}");
+        }
+    }
+
+    #[test]
+    fn each_program_says_where_it_comes_from() {
+        for (kind, from) in [("claude", "built-in"), ("omp", "shipped"), ("pi", "local")] {
+            assert_eq!(source(kind), from, "{kind}");
         }
     }
 

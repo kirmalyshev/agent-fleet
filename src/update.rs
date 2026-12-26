@@ -4022,7 +4022,7 @@ chmod +x "$root/bin/agent-fleet"
                     homebrew: false,
                     ts,
                     started: None,
-                    programs: None,
+                    programs: Vec::new(),
                 },
             );
         }

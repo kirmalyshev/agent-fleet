@@ -136,6 +136,12 @@ pub(crate) fn processes() -> &'static [&'static str] {
     &file::registry().processes
 }
 
+/// Every program this machine knows, and where it comes from: `built-in`, `shipped` or `local`.
+pub(crate) fn listed() -> Vec<(&'static str, &'static str)> {
+    let source = |p: &&Program| (p.kind, file::source(p.kind));
+    all().iter().map(source).collect()
+}
+
 /// The programs of this machine's own folder, with their files.
 pub(crate) fn local() -> &'static [(&'static str, std::path::PathBuf)] {
     &file::registry().local
