@@ -530,9 +530,44 @@ impl Hub {
         Ok(vitals)
     }
 
-    /// Validates and appends one event posted with a token of `scope`. Runs under the hub lock,
-    /// so the 409 check and the append are one step: this is the sequencer.
+    /// The agent a tell is to when the fold does not know it, so only the log can.
+    fn not_in_fold<'a>(&self, e: &'a event::Envelope<Known>) -> Option<&'a str> {
+        match &e.body {
+            Known::MsgSent(m)
+                if m.to.starts_with("agent:") && !self.state.knows_agent(&m.to, e.ts) =>
+            {
+                Some(&m.to)
+            }
+            _ => None,
+        }
+    }
+
+    /// What `submit_seen` will have to find in the log for `raw`: what to search for before
+    /// the lock is taken for it.
+    fn to_search(&self, raw: &Value) -> Option<String> {
+        if raw["type"] != "msg.sent" {
+            return None;
+        }
+        let mut e = event::parse_strict(raw).ok()?;
+        self.state.canonical(&mut e);
+        self.not_in_fold(&e).map(str::to_string)
+    }
+
+    /// `submit_seen` with no search made: the log is read here where it is needed.
+    #[cfg(test)]
     pub fn submit_as(&mut self, raw: &Value, scope: &Scope) -> Result<Accepted, Reject> {
+        self.submit_seen(raw, scope, None)
+    }
+
+    /// Validates and appends one event posted with a token of `scope`. Runs under the hub lock,
+    /// so the 409 check and the append are one step: this is the sequencer. `seen`: the search
+    /// of the log made before the lock was taken (`to_search`).
+    pub fn submit_seen(
+        &mut self,
+        raw: &Value,
+        scope: &Scope,
+        seen: Option<&Searched>,
+    ) -> Result<Accepted, Reject> {
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         // A known id is acknowledged before anything else, so replaying an event this hub
         // already accepted never fails, even if the rules have tightened since.
@@ -602,17 +637,11 @@ impl Hub {
         }
         // #456: a tell to an agent id the log never had can only dead-letter hours later; it
         // is refused at send time instead. One the fold has pruned still dead-letters.
-        if let Known::MsgSent(m) = &e.body
-            && m.to.starts_with("agent:")
-            && !self.state.knows_agent(&m.to, e.ts)
-            && !self
-                .store
-                .mentions_after(&m.to, 0)
-                .map_err(|e| Reject::Internal(format!("{e:#}")))?
+        if let Some(to) = self.not_in_fold(&e)
+            && !self.logged(to, seen)?
         {
             return Err(Reject::BadRequest(format!(
-                "no agent {}: it never came up or was asked for here",
-                m.to
+                "no agent {to}: it never came up or was asked for here"
             )));
         }
         // A `CARD` tell is the fleet's word that a card waits (#2173): no agent or person
@@ -3105,6 +3134,11 @@ async fn stamp_at_head(gh: &str, raw: &mut Value) -> Result<(), String> {
 /// Stamp, then sequence. The stamp runs before the lock: `gh` is a network call.
 async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<Accepted, Reject> {
     let stamped = stamp_at_head(gh, &mut raw).await;
+    let search = hub.lock().unwrap().to_search(&raw);
+    let seen = match search {
+        Some(to) => search_outside(hub, to).await,
+        None => None,
+    };
     let mut h = hub.lock().unwrap();
     if let Err(why) = stamped {
         // A replay of an event already in the log is still acknowledged.
@@ -3119,7 +3153,7 @@ async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<A
             return Err(Reject::Conflict(why));
         }
     }
-    h.submit_as(&raw, scope)
+    h.submit_seen(&raw, scope, seen.as_ref())
 }
 
 /// The event body, with extraction failures answered in the hub's own error shape. Without
@@ -8528,6 +8562,45 @@ console.log("ok");
         h.state.mail.clear();
         let again = h.give_after("do it", "p2", chrono::Utc::now(), Some(&seen));
         assert!(again.unwrap().duplicate);
+    }
+
+    /// #2363: a posted tell to an agent the fold does not know is answered as before, and
+    /// the hub's own store never reads the whole log for it.
+    #[tokio::test]
+    async fn a_tell_to_an_unknown_agent_does_not_read_the_log_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        // An agent only the log still names: nothing of it is in the fold.
+        let old = "agent:h/s/old";
+        let mut named = task_event(0);
+        named.actor.id = old.into();
+        store.append(&named).unwrap();
+        let mut h = Hub::new(store).unwrap();
+        h.state = State::default();
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let base = serve_on(shared.clone()).await;
+        let tell = |to: &str| {
+            let e = Envelope::new(
+                agent("agent:h/s/a"),
+                "p",
+                Known::MsgSent(event::MsgSent {
+                    to: to.into(),
+                    kind: "INFO".into(),
+                    reference: "x".into(),
+                    text: "t".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            );
+            let post = reqwest::Client::new()
+                .post(format!("{base}/events"))
+                .bearer_auth("tok")
+                .json(&e);
+            async move { post.send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(tell("agent:h/s/nobody").await, 400);
+        assert_eq!(tell(old).await, 200);
+        assert_eq!(shared.lock().unwrap().store.scans.get(), 0);
     }
 
     /// A task nothing rang for as long as `doctor` waits is said to be late.
