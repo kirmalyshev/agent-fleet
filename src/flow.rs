@@ -820,6 +820,35 @@ mod tests {
         is(events, MERGE);
         // No sha, nothing to judge at.
         is(vec![told("1", 0, "please look")], NEITHER);
+        // A named reviewer: the row says who, and its post at the sha ends the wait.
+        const NAMED: &str = "agent:h/s/n";
+        let mut events = vec![
+            ev(
+                "role2",
+                -9,
+                "human:x",
+                "agent.role",
+                json!({"agent": OTHER_LEAD, "level": "domain-lead"}),
+            ),
+            told("1", 0, SHA1),
+            ev(
+                "n",
+                1,
+                OTHER_LEAD,
+                "review.named",
+                json!({"repo": "o/r", "pr": 5, "reviewer": NAMED}),
+            ),
+        ];
+        let w = waiting(&folded(events.clone()), at(60))["o/r"][0].clone();
+        assert_eq!(w.reviewer.as_deref(), Some(NAMED));
+        events.push(ev(
+            "p",
+            2,
+            NAMED,
+            "review.posted",
+            json!({"repo": "o/r", "pr": 5, "sha": SHA1, "findings": 0}),
+        ));
+        is(events, NEITHER);
     }
 
     #[test]
