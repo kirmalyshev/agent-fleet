@@ -180,7 +180,7 @@ impl Host {
                 MayStart::Unreadable(why) => return cannot(why),
             },
             Source::Profile { profile, repo } => {
-                let prof = match self.profile_of(&record.kind, profile, repo) {
+                let prof = match self.profile_checked(&record.kind, profile, repo) {
                     Ok(p) => p,
                     Err(why) => return cannot(why),
                 };
@@ -280,7 +280,7 @@ impl Host {
     }
 
     /// The profile as it reads now, if a start of `kind` can be made from it.
-    pub(in crate::host) fn profile_of(
+    pub(in crate::host) fn profile_checked(
         &self,
         kind: &str,
         profile: &str,

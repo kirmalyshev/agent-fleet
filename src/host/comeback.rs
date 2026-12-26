@@ -16,9 +16,10 @@ use super::Host;
 use crate::comeback::{Facts, Line, Rank, Spot, Verdict, block, decide};
 use crate::event::Level;
 use crate::mux::ServerId;
+use crate::presence::Life;
 use crate::seat::{MayStart, may_start_coordinator};
 use crate::starts::{Read, Source};
-use crate::state::{Life, State};
+use crate::state::State;
 
 /// The server and the agents it listed, each with its pane.
 const UP: &str = "mux-up.json";
@@ -189,7 +190,7 @@ impl Host {
             _ => None,
         };
         let profile = found.and_then(|r| match &r.source {
-            Source::Profile { profile, repo } => self.profile_of(&r.kind, profile, repo).err(),
+            Source::Profile { profile, repo } => self.profile_checked(&r.kind, profile, repo).err(),
             _ => None,
         });
         let seat = match found.map(|r| &r.source) {

@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn who_comes_back_and_how() {
-        use Verdict::{Back, Cannot, Stays};
+        use Verdict::{Back, Stays};
         let ok = of(|_| {});
         assert_eq!(decide(&facts(&ok)), Back(Way::SamePane));
         let taken = Facts {
