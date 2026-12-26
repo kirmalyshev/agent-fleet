@@ -28,10 +28,22 @@ async function terminal() {
 }
 
 const LATE = 'src/late.ts';
-/** The page's own modules, as the late file has them: `page:3` reads `agentFleetPage.m3`. */
+/** The page's own modules, as the late file has them: `page:3` is the third it asks for. */
 const FROM_PAGE = '\0page:';
 /** The module that puts on `agentFleetPage` what the late file takes from the page. */
 const GIVEN = 'virtual:page-gives';
+/** Library modules of functions and constants alone, with no state: the late file has its own copy of
+ *  what it uses, so the page keeps no export for it. Any other module in both fails the build. */
+const TWICE = [
+  'utils/characters.js',
+  'utils/color.js',
+  'motion/opacityFloor.js',
+  'theme/tokens.stylex.js',
+  'Field/inputStyles.stylex.js',
+  'DropdownMenu/menuTouchAction.stylex.js',
+  'i18n/generated-english/',
+].map(path => `/node_modules/@astryxdesign/core/dist/${path}`);
+const isTwice = (id: string) => TWICE.some(path => id.includes(path));
 /** Whole in the page anyway: these may be asked for as a whole. */
 const WHOLE = /\/node_modules\/(react|react-dom)\//;
 
@@ -78,19 +90,22 @@ async function latePart() {
   const imports = new Map<string, number>();
   /** By the same: the names imported by those words; `*` is all of it. */
   const written = new Map<string, string[]>();
+  /** By `asked`: what the module reads, once the first build has found its names. The page gives an
+   *  array, so that no name is in the page: the late file has them, with their places in it. */
+  const reads = new Map<number, string>();
   const fromPage: Plugin = {
     name: 'from-page',
     enforce: 'pre',
     async resolveId(source, importer, options) {
       const found = await this.resolve(source, importer, {...options, skipSelf: true});
-      if (!found || !page.has(found.id)) return null;
+      if (!found || !page.has(found.id) || isTwice(found.id)) return null;
       if (!asked.includes(found.id)) asked.push(found.id);
       imports.set(`${importer}\n${source}`, asked.indexOf(found.id));
       return `${FROM_PAGE}${asked.indexOf(found.id)}`;
     },
     // CommonJS, so the bundler needs no list of its names. Not `external`: it named some of those
     // and bound none.
-    load: id => (id.startsWith(FROM_PAGE) ? `module.exports = globalThis.agentFleetPage.m${id.slice(FROM_PAGE.length)};` : null),
+    load: id => (id.startsWith(FROM_PAGE) ? `module.exports = ${reads.get(Number(id.slice(FROM_PAGE.length))) ?? '{}'};` : null),
   };
   // The bundler does not say which names a module imports, so they are read off each module. A module
   // is read before its imports are resolved: the two are put together after the build.
@@ -112,7 +127,7 @@ async function latePart() {
       return null;
     },
   };
-  const built = await build({
+  const pass = () => build({
     configFile: false,
     logLevel: 'warn',
     plugins: [react(), fromPage, names],
@@ -125,25 +140,35 @@ async function latePart() {
       lib: {entry: LATE, formats: ['iife'], name: 'agentFleetLate', fileName: 'late'},
     },
   });
-  const files = [built].flat().flatMap(one => ('output' in one ? one.output : []));
-  const [code, ...more] = files.filter(file => file.type === 'chunk');
-  const licenses = files.find(file => file.type === 'asset' && file.fileName === LICENSES);
-  if (!code || more.length || licenses?.type !== 'asset' || files.length !== 2) throw new Error('the late part is not one script and its licences');
+  const output = async () => {
+    const files = [await pass()].flat().flatMap(one => ('output' in one ? one.output : []));
+    const [code, ...more] = files.filter(file => file.type === 'chunk');
+    const licenses = files.find(file => file.type === 'asset' && file.fileName === LICENSES);
+    if (!code || more.length || licenses?.type !== 'asset' || files.length !== 2) throw new Error('the late part is not one script and its licences');
+    if (code.imports.length) throw new Error(`the late part imports ${code.imports.join(', ')}, which nothing gives it`);
+    return {code, licenses};
+  };
+  // The first build finds which names of which modules; the second reads each at its place.
+  const found = (await output()).code.moduleIds.filter(id => id.startsWith(FROM_PAGE)).map(id => Number(id.slice(FROM_PAGE.length))).sort((a, b) => a - b);
   const bound = new Map<number, Set<string>>();
   for (const [key, index] of imports) for (const name of written.get(key) ?? []) (bound.get(index) ?? bound.set(index, new Set()).get(index)!).add(name);
   const whole: string[] = [];
-  if (code.imports.length) throw new Error(`the late part imports ${code.imports.join(', ')}, which nothing gives it`);
-  const gives = code.moduleIds.filter(id => id.startsWith(FROM_PAGE)).map(id => {
-    const index = Number(id.slice(FROM_PAGE.length));
+  let places = 0;
+  const at = () => `globalThis.agentFleetPage[${places++}]`;
+  const gives = found.map(index => {
     // None found: a CommonJS module asks for it, which takes all of it.
-    const names = [...(bound.get(index) ?? [])];
+    const names = [...(bound.get(index) ?? [])].sort();
     const isWhole = names.includes('*') || !names.length;
     if (isWhole && !WHOLE.test(asked[index])) whole.push(asked[index]);
     // The bundler reads a default import of the page as all that the page gives for the module.
     if (!isWhole && names.length > 1 && names.includes('default')) throw new Error(`the late part asks ${asked[index]} for its default and more: import one or the other`);
+    // All of a module, or a default alone, is given as itself.
+    const isItself = isWhole || names.join() === 'default';
+    reads.set(index, isItself ? at() : `{${names.map(name => `${JSON.stringify(name)}: ${at()}`).join(', ')}}`);
     return {index, id: asked[index], names: isWhole ? null : names};
   });
   if (whole.length) throw new Error(`the late part asks for all of these, which keeps all of each in the page; import names:\n${whole.join('\n')}`);
+  const {code, licenses} = await output();
   return {code: code.code.trimEnd(), gives, modules: code.moduleIds.filter(id => !id.startsWith('\0')), licenses: String(licenses.source)};
 }
 
@@ -156,16 +181,16 @@ function pageGives(late: Awaited<ReturnType<typeof latePart>>): Plugin {
     load(id) {
       if (id !== `\0${GIVEN}`) return null;
       const imports: string[] = [];
-      const given = late.gives.map(({index, id, names}) => {
+      // In the order the late file counts them.
+      const given = late.gives.flatMap(({index, id, names}) => {
         const from = JSON.stringify(id);
-        if (!names) return (imports.push(`import * as m${index} from ${from};`), `m${index}`);
+        if (!names) return (imports.push(`import * as m${index} from ${from};`), [`m${index}`]);
+        if (names.join() === 'default') return (imports.push(`import m${index} from ${from};`), [`m${index}`]);
         imports.push(`import {${names.map((name, i) => `${name} as m${index}_${i}`).join(', ')}} from ${from};`);
-        // A default alone is given as itself: the late file takes what it gets for a default import.
-        if (names.join() === 'default') return (imports.push(`import m${index} from ${from};`), `m${index}`);
         // Plain values: this module runs once all it imports has run.
-        return `m${index}: {${names.map((name, i) => `${JSON.stringify(name)}: m${index}_${i}`).join(', ')}}`;
+        return names.map((_, i) => `m${index}_${i}`);
       });
-      return `${imports.join('\n')}\nglobalThis.agentFleetPage = {${given.join(', ')}};\n`;
+      return `${imports.join('\n')}\nglobalThis.agentFleetPage = [${given.join(', ')}];\n`;
     },
     transform: (code, id) => (id.endsWith('/src/main.tsx') ? `${code}\nimport '${GIVEN}';\n` : null),
   };
@@ -203,7 +228,7 @@ function oneFile(name: string, term: Awaited<ReturnType<typeof terminal>>, late:
         const [entry, ...others] = Object.values(bundle).filter(out => out.type === 'chunk');
         if (!entry || others.length) throw new Error('the page is not one script');
         // Twice would be two Reacts, or two of a store.
-        const both = late.modules.filter(id => entry.moduleIds.includes(id));
+        const both = late.modules.filter(id => entry.moduleIds.includes(id) && !isTwice(id));
         if (both.length) throw new Error(`in the page and in the late part: ${both.slice(0, 5).join(', ')}`);
         // Of both: the late part reads the page's names, so another page is another build.
         const mark = `/* agent-fleet late ${createHash('sha256').update(entry.code).update(late.code).digest('hex').slice(0, 16)} */`;
