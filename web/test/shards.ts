@@ -53,7 +53,8 @@ export function short(report: string, names: string[], source: (name: string) =>
 export const ON_NODE: boolean = false;
 
 function run(files: string[], env = process.env): number {
-  if (ON_NODE) return spawnSync('node', ['--test', ...files.map(name => here + name)], {stdio: 'inherit', env}).status ?? 1;
+  // Also for `node test/shards.ts`, as the merge gate's WebKit run calls it in an image with no Bun.
+  if (ON_NODE || !process.versions.bun) return spawnSync('node', ['--test', ...files.map(name => here + name)], {stdio: 'inherit', env}).status ?? 1;
   const dir = mkdtempSync(join(tmpdir(), 'shard-'));
   try {
     const report = join(dir, 'junit.xml');
