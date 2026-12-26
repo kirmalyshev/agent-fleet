@@ -823,10 +823,17 @@ impl Ask<'_> {
         ] {
             if !names.is_empty() {
                 lines.push(format!(
-                    "  set in {of}, not in the service: {}",
+                    "  set in {of}; not set, or set otherwise, in the service: {}",
                     names.join(", ")
                 ));
             }
+        }
+        if !self.differs.is_empty() || !self.terminal.is_empty() {
+            lines.push(
+                "  nothing is needed unless the fleet relies on one; to give it to a service: \
+                 `systemctl --user edit <its unit>`, `[Service]`, `Environment=NAME=value`"
+                    .to_string(),
+            );
         }
         for repo in self.unreadable {
             lines.push(format!(
@@ -899,9 +906,10 @@ mod tests {
         let all = ask.lines().join("\n");
         for said in [
             "lingering is turned on",
-            "set in the running hub, not in the service: B",
+            "set in the running hub; not set, or set otherwise, in the service: B",
+            "systemctl --user edit",
             "cannot read o/r",
-            "set in this terminal, not in the service: B",
+            "set in this terminal; not set, or set otherwise, in the service: B",
         ] {
             assert!(all.contains(said), "{said}: {all}");
         }

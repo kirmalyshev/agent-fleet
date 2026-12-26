@@ -343,4 +343,102 @@ one_of_each "after the way back"
 for role in hub host; do
   [ "$(windows | grep -c "^fleet $role\$")" = 1 ] || fail "not one pane of the $role: $(windows)"
 done
+
+# Where the move stands, as the record has it.
+at() {
+  root python3 -c 'import json; r = json.load(open("/home/u/.local/share/agent-fleet/setup-record.json"))
+print(r.get("shift", {}).get("state", "none"))'
+}
+in_panes() {
+  [ "$(at)" = panes ] || fail "$1: the record says $(at)"
+  for unit in $units; do
+    user "test ! -e .config/systemd/user/$unit.service" || fail "$1: $unit is still there"
+  done
+  for role in hub host; do
+    [ "$(windows | grep -c "^fleet $role\$")" = 1 ] || fail "$1: not one pane of the $role: $(windows)"
+  done
+  answers
+  one_of_each "$1"
+}
+in_services() {
+  [ "$(at)" = services ] || fail "$1: the record says $(at)"
+  for unit in agent-fleet-hub agent-fleet-host; do
+    user "systemctl --user is-active -q $unit" || fail "$1: $unit is not active"
+  done
+  ! windows | grep -q '^fleet ' || fail "$1: a pane of the hub or the host is left: $(windows)"
+  answers
+  one_of_each "$1"
+}
+
+for broken in agent-fleet-hub agent-fleet-host; do
+  echo "== a move whose $broken cannot start goes back"
+  user "mkdir -p .config/systemd/user/$broken.service.d &&
+    printf '[Service]\nExecStartPre=/bin/false\n' >.config/systemd/user/$broken.service.d/fail.conf"
+  user 'cd repo && agent-fleet setup --service --agreed services </dev/null' >"$out" 2>&1 &&
+    { cat "$out"; fail "the move did not fail"; }
+  grep -q "going back" "$out" || { cat "$out"; fail "the way back was not said"; }
+  in_panes "$broken cannot start"
+  user "rm .config/systemd/user/$broken.service.d/fail.conf && systemctl --user daemon-reload"
+done
+
+# Runs `setup <$1>` and ends it, as a closed terminal would, once the record says $2. One process
+# watches inside the container: a state can last less than a `docker exec` takes.
+killed_at() {
+  root python3 -c '
+import glob, json, os, signal, sys, time
+record = "/home/u/.local/share/agent-fleet/setup-record.json"
+end = time.time() + 300
+while time.time() < end:
+    time.sleep(0.01)
+    try:
+        if json.load(open(record)).get("shift", {}).get("state") != sys.argv[1]:
+            continue
+    except (OSError, ValueError):
+        continue
+    for f in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            args = open(f, "rb").read().split(b"\0")
+        except OSError:
+            continue
+        if args[:2] == [b"agent-fleet", b"setup"]:
+            os.kill(int(f.split("/")[2]), signal.SIGKILL)
+            sys.exit(0)
+    sys.exit("no setup to end")
+sys.exit("the state never came")
+' "$2" &
+  watcher=$!
+  user "cd repo && setsid -f sh -c 'agent-fleet setup $1 --agreed services </dev/null >../move.log 2>&1'"
+  wait $watcher || { user '/usr/bin/cat move.log'; fail "setup $1 was not ended in $2: $(at)"; }
+  sleep 1
+  [ "$(at)" = "$2" ] || fail "ended too late: the record says $(at), not $2"
+}
+finished() {
+  user 'cd repo && agent-fleet setup </dev/null' >"$out" 2>&1 || { cat "$out"; fail "$1: setup did not finish it"; }
+}
+for state in hub_moving host_moving; do
+  echo "== setup killed in $state, then run again"
+  killed_at --service $state
+  finished "killed in $state"
+  in_services "killed in $state"
+  echo "== setup --no-service killed, then run again"
+  killed_at --no-service going_back
+  finished "killed going back"
+  in_panes "killed going back"
+done
+
+echo "== after a move, the server the panes were in ends: the unit's takes over"
+user 'cd repo && agent-fleet setup --service --agreed services </dev/null' >"$out" 2>&1 ||
+  { cat "$out"; fail "the move failed"; }
+in_services "the last move"
+user 'tmux -L agent-fleet-default kill-server'
+for _ in $(seq 60); do
+  user 'systemctl --user is-active -q agent-fleet-tmux' && break
+  sleep 1
+done
+user 'systemctl --user is-active -q agent-fleet-tmux' || fail "the unit did not start"
+[ "$(server)" = "$(main_pid agent-fleet-tmux)" ] || fail "the server is not the unit's"
+user "cd repo && agent-fleet spawn o/r --title 'After the move' --as $coordinator </dev/null" >"$out" 2>&1 ||
+  { cat "$out"; fail "the spawn was not taken"; }
+for _ in $(seq 120); do windows 2>/dev/null | grep -qi move && break; sleep 1; done
+windows | grep -qi move || { user 'agent-fleet ps' || true; fail "the agent did not come up"; }
 echo "setup-service-e2e: ok"
