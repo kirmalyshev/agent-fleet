@@ -38,4 +38,14 @@ function Page() {
   );
 }
 
-createRoot(document.getElementById('root')!).render(<Page />);
+declare global {
+  interface Window {
+    /** Set by index.html while a one-time code is swapped for the token. */
+    signingIn?: Promise<unknown>;
+  }
+}
+
+const root = createRoot(document.getElementById('root')!);
+const draw = () => root.render(<Page />);
+if (window.signingIn) void window.signingIn.then(draw);
+else draw();

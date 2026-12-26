@@ -283,7 +283,8 @@ The hub prints the Inbox address (`/#tab=inbox` on every address it listens on) 
 that lands there. With `[hub] open_asks = true` in the hub machine's fleet.toml (off by default),
 it also opens the board on that tab in the machine's browser (`$BROWSER`, else `open` on macOS
 and `xdg-open` elsewhere). The URL carries no token, since the opener's argv is visible to every
-local user: the browser has it from `agent-fleet ui`, or the page asks for it. The board page is
+local user: the browser is signed in from an earlier `agent-fleet ui`, or the page asks for the
+token. The board page is
 served with a Content-Security-Policy that allows only its own inline script and fonts and refuses framing
 (`frame-ancestors 'none'`). The terminal code is a second file, `/board/term.js`, open like the page:
 the page fetches it when a pane is first shown and runs it as an inline script. Its first line names
@@ -808,6 +809,8 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/files/<file>` | one attached file, for any fleet token, as a picture or `text/plain` with `nosniff`; `404` for a name the hub does not have |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given. Gzip-encoded when the client accepts it, with a strong `ETag` from its content (one per encoding) and `Cache-Control: no-cache`: a browser asks each time and gets `304` while the page is the same. The page sends its first `/board` request before its script has loaded. The hub writes the page's own name into it; when `Board-Page` names another, the open board says that a new version is ready and offers Refresh, which fetches `/` past the browser's copy before it reloads. It asks once: if the page it then gets is still the old one, it says so and offers no button |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
+| `POST` | `/ui/code` | `{code}`: a new one-time sign-in code (see The board); shared token only |
+| `POST` | `/ui/sign-in` | `{code}`: `200 {token}` with `Cache-Control: no-store`, the shared token for the code. No `Authorization` header. `403` without an `Origin` naming the request's own `Host` (the code stays good), `410` for a code used, ended or unknown |
 | `POST` | `/phones/pair` | `{link, minutes}`: a new pairing code (see Phones); shared token only. `409` when the hub listens for no phones, or while pairing is paused |
 | `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
 | `POST` | `/phones/remove` | `{name}`: `{removed}`, false when no phone has the name; shared token only; `409` as above |
@@ -4520,10 +4523,32 @@ stopped and it is retired. `:dev ls` runs at once from the screen; `:dev clean` 
 
 ## The board
 
-`agent-fleet ui` opens the hub's page in the default browser, already signed in: the token rides
-in the URL fragment, which a browser never sends to a server, and the page keeps it in local
-storage and drops it from the address bar. `--url` prints the address without the token;
-anyone else opening it pastes the token once. The page refreshes every 3 s with a conditional
+`agent-fleet ui` opens the hub's page in the default browser, already signed in. It asks the hub
+for a one-time code (`POST /ui/code`) and opens `<hub>/#code=<code>`: the part after `#` is never
+sent to a server, and the opener's arguments, which every local user can read, hold no token. The
+page drops the code from the address bar before anything else, swaps it for the token
+(`POST /ui/sign-in`) and keeps the token in local storage. A code is 128 random bits, made,
+hashed and compared as a phone's pairing code; the hub holds only its hash, in memory, so a
+restart drops it, and it is in no event, log or file. It works once, within 10 minutes, and is
+gone at its first use, also when the answer never arrives. At most 3 are open; a fourth ends the
+oldest. Wrong codes are not limited: they cannot be guessed, and a limit would shut out a good
+link. A code wins over an earlier sign-in of that browser; when it fails, that sign-in stays.
+Whoever opens the address first, and reaches the hub, is signed in as the operator. That holds
+also for `ui` at the machine's own screen: another user of the same computer (not people on the
+network) can read the code in the opener's arguments and use it before the browser does. They are then signed in for good, and
+you are not. This is better than a token readable there at any time (one race within minutes),
+and it is not closed.
+
+`ui --link` prints such an address, for a chat. It refuses a fleet agent other than a root
+coordinator, known by the identity in its environment (a role or a spawn record) or, in T3 Code,
+by its thread in the fleet's `t3code-ledger.json`: a guard against accidents, not a boundary, since
+whoever holds the shared token can ask the hub itself. The phones' port has neither address. A
+hub older than the codes answers `404`: `ui` then opens `#token=<token>` as before, and `--link`
+says to update the hub. Only a `404` does that. Any other failure to get a code ends the command
+with a nonzero exit, opens no browser and prints no token: a hub that does not answer (run
+`agent-fleet setup`, with `--instance` for a named fleet), a refused token (the token file is not
+this hub's) and a scoped one (only the operator's token opens the board signed in). `--url` prints the address without the token; anyone else opening it
+pastes the token once. The page refreshes every 3 s with a conditional
 request: the hub answers `304` without rebuilding the JSON when neither the log nor an open
 ask's picture listing changed, and compresses a changed answer for a client that accepts gzip.
 `/board` is a projection for the page, not another `/state`: it carries the views' current

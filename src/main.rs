@@ -1419,7 +1419,7 @@ async fn main() -> Result<()> {
         } => print!("{}", bench::run(*events, *concurrency).await?),
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
-        Cmd::Ui { url, .. } => {
+        Cmd::Ui { url, link, .. } => {
             let mut hub = tui::Fleet::hub(&ctx);
             // A browser takes one address: of a list, the one that answers.
             if hub.contains(',') {
@@ -1427,8 +1427,10 @@ async fn main() -> Result<()> {
             }
             if *url {
                 println!("{hub}/");
+            } else if *link {
+                cli::remote_board::link(&ctx, &hub).await?;
             } else {
-                cli::remote_board::show(&ctx, &hub)?;
+                cli::remote_board::show(&ctx, &hub).await?;
             }
         }
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
