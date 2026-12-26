@@ -1640,7 +1640,7 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   missed while down survives. The host only reads: the scripts keep doing the locking.
 
   `agent-fleet run --heavy --list` prints what runs, who waits and what holds the next one. The
-  ticket of a waiter that was stopped is set aside (`heavy.left/`) for 5 minutes: it admits nothing
+  ticket of a waiter that was stopped is set aside (`heavy.left/`) until 5 minutes after its last look (each look stamps the ticket): it admits nothing
   and blocks nobody, and the same command from the same tree takes its place back.
   `agent-fleet run --heavy` queues on one machine-wide lock of this shape: `<data root>/heavy`,
   next to `instances/`, shared by every fleet instance on the machine, which its host reports as
