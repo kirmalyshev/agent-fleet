@@ -148,3 +148,32 @@ pub(super) fn xdg_data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathB
     let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
     Some(Path::new(&home).join(".local/share/agent-fleet"))
 }
+
+/// Whether `/proc/net/route` or `/proc/net/ipv6_route` holds an up non-loopback default route
+/// (#2351). `None` when neither table was readable.
+pub(super) fn has_default_route(ipv4: Option<&str>, ipv6: Option<&str>) -> Option<bool> {
+    if ipv4.is_none() && ipv6.is_none() {
+        return None;
+    }
+    let v4 = ipv4.is_some_and(|s| {
+        s.lines().skip(1).any(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            cols.len() >= 8
+                && cols[0] != "lo"
+                && cols[1] == "00000000"
+                && cols[7] == "00000000"
+                && u32::from_str_radix(cols[3], 16).is_ok_and(|f| f & 1 != 0)
+        })
+    });
+    let v6 = ipv6.is_some_and(|s| {
+        s.lines().any(|line| {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            cols.len() >= 10
+                && cols[9] != "lo"
+                && cols[0] == "00000000000000000000000000000000"
+                && cols[1] == "00"
+                && u32::from_str_radix(cols[8], 16).is_ok_and(|f| f & 1 != 0)
+        })
+    });
+    Some(v4 || v6)
+}

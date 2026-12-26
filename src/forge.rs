@@ -122,6 +122,24 @@ pub async fn issue_closed(gh: &str, repo: &str, n: &str) -> Option<bool> {
     github::issue_closed(gh, repo, n).await
 }
 
+/// What the forge's CLI says about a `github.com` URL that answered 404 anonymously (#2351).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkCheck {
+    /// Confirmed to exist via authenticated API.
+    Exists,
+    /// Confirmed missing (authenticated API answered 404).
+    Missing(String),
+    /// Cannot tell (unsupported URL shape, `gh` missing or not signed in, 401/403, or other error).
+    Unknown,
+    /// Network or timeout error from `gh`.
+    Offline,
+}
+
+/// Checks whether a `github.com` URL exists using the host's `gh` login, within `limit` (#2351).
+pub async fn check_github_link(url: &str, limit: std::time::Duration) -> LinkCheck {
+    github::check_link(&github::bin(), url, limit).await
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Forge {
     GitHub,

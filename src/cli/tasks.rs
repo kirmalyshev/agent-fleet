@@ -840,7 +840,7 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
 async fn ask_with<F, Fut>(ctx: &Ctx, now: DateTime<Utc>, check: F) -> Result<()>
 where
     F: FnOnce(String, Option<String>, Vec<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<Option<&'static str>>>,
+    Fut: std::future::Future<Output = Result<Option<String>>>,
 {
     let Cmd::Ask {
         cmd: sub,
@@ -992,7 +992,7 @@ where
             let context = match check(question.clone(), context.clone(), options.clone()).await? {
                 Some(note) => match context {
                     Some(c) if !c.trim().is_empty() => Some(format!("{c}\n\n{note}")),
-                    _ => Some(note.to_string()),
+                    _ => Some(note),
                 },
                 None => context,
             };
@@ -1298,15 +1298,22 @@ fn wall_of_text(context: &str) -> Option<String> {
 
 /// Per-link budget for `ask` link checks (#2351); links run concurrently, so the whole check
 /// finishes within a few seconds.
-const LINK_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+const LINK_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const LINK_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const LINKS_UNCHECKED_NOTE: &str = "Note: links were not checked (network unreachable).";
+const LINKS_TIMED_OUT_NOTE: &str = "Note: links were not checked (timed out).";
+const LINKS_SIGN_IN_NOTE: &str = "Note: some links require sign-in and were not checked.";
+const LINKS_RATE_LIMITED_NOTE: &str = "Note: some links were rate-limited and were not checked.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum LinkOutcome {
     Ok,
     Dead(String),
+    NeedsSignIn,
+    RateLimited,
     NoNetwork,
+    DnsFailed(String),
+    TimedOut,
 }
 
 /// Every distinct http(s) link in a card's question, context (outside command lines and backticks)
@@ -1396,47 +1403,110 @@ fn skip_link(url: &str) -> bool {
     })
 }
 
-fn is_no_network_io(io: &std::io::Error) -> bool {
-    if matches!(
-        io.kind(),
-        std::io::ErrorKind::NetworkUnreachable
-            | std::io::ErrorKind::NetworkDown
-            | std::io::ErrorKind::HostUnreachable
-    ) {
-        return true;
-    }
-    let msg = io.to_string().to_ascii_lowercase();
-    msg.contains("temporary failure in name resolution")
-        || msg.contains("network is unreachable")
-        || msg.contains("network is down")
-        || msg.contains("no route to host")
+fn is_github_url(url: &str) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|u| {
+        u.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("github.com") || h.eq_ignore_ascii_case("www.github.com")
+        })
+    })
 }
 
-fn is_no_network(err: &reqwest::Error) -> bool {
+fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn net_error_of(err: &reqwest::Error) -> crate::platform::NetError {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    let mut saw_dns = false;
     while let Some(e) = cur {
-        if let Some(io) = e.downcast_ref::<std::io::Error>()
-            && is_no_network_io(io)
-        {
-            return true;
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            match crate::platform::classify_net_error(io) {
+                crate::platform::NetError::NoNetwork => {
+                    return crate::platform::NetError::NoNetwork;
+                }
+                crate::platform::NetError::DnsLookup => saw_dns = true,
+                crate::platform::NetError::Other => {}
+            }
         }
         cur = e.source();
     }
-    false
+    if saw_dns {
+        crate::platform::NetError::DnsLookup
+    } else {
+        crate::platform::NetError::Other
+    }
 }
 
 fn classify_reqwest_error(err: &reqwest::Error) -> LinkOutcome {
-    if err.is_timeout() {
-        return LinkOutcome::Dead("timed out".into());
-    }
-    if is_no_network(err) {
+    let net = net_error_of(err);
+    if net == crate::platform::NetError::NoNetwork {
         return LinkOutcome::NoNetwork;
+    }
+    if err.is_timeout() {
+        return LinkOutcome::TimedOut;
     }
     let mut root: &dyn std::error::Error = err;
     while let Some(s) = root.source() {
         root = s;
     }
-    LinkOutcome::Dead(root.to_string())
+    let why = root.to_string();
+    if net == crate::platform::NetError::DnsLookup {
+        LinkOutcome::DnsFailed(why)
+    } else {
+        LinkOutcome::Dead(why)
+    }
+}
+
+async fn classify_http_status<G, GFut>(
+    url: &str,
+    status: reqwest::StatusCode,
+    gh_check: G,
+) -> LinkOutcome
+where
+    G: FnOnce(String) -> GFut,
+    GFut: std::future::Future<Output = crate::forge::LinkCheck>,
+{
+    if !status.is_client_error() && !status.is_server_error() {
+        return LinkOutcome::Ok;
+    }
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        if is_github_url(url)
+            && matches!(
+                gh_check(url.to_string()).await,
+                crate::forge::LinkCheck::Exists
+            )
+        {
+            return LinkOutcome::Ok;
+        }
+        return LinkOutcome::NeedsSignIn;
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return LinkOutcome::RateLimited;
+    }
+    if status == reqwest::StatusCode::NOT_FOUND && is_github_url(url) {
+        return match gh_check(url.to_string()).await {
+            crate::forge::LinkCheck::Exists => LinkOutcome::Ok,
+            crate::forge::LinkCheck::Missing(why) => LinkOutcome::Dead(why),
+            crate::forge::LinkCheck::Unknown | crate::forge::LinkCheck::Offline => {
+                LinkOutcome::NeedsSignIn
+            }
+        };
+    }
+    LinkOutcome::Dead(format!("HTTP {status}"))
 }
 
 async fn probe_link(client: &reqwest::Client, url: &str) -> LinkOutcome {
@@ -1451,7 +1521,11 @@ async fn probe_link(client: &reqwest::Client, url: &str) -> LinkOutcome {
                 return LinkOutcome::Ok;
             }
         }
-        Err(err) if err.is_timeout() || err.is_connect() || is_no_network(&err) => {
+        Err(err)
+            if err.is_timeout()
+                || err.is_connect()
+                || net_error_of(&err) != crate::platform::NetError::Other =>
+        {
             return classify_reqwest_error(&err);
         }
         Err(_) => {}
@@ -1460,11 +1534,10 @@ async fn probe_link(client: &reqwest::Client, url: &str) -> LinkOutcome {
         Ok(resp) => {
             let status = resp.status();
             drop(resp);
-            if status.is_client_error() || status.is_server_error() {
-                LinkOutcome::Dead(format!("HTTP {status}"))
-            } else {
-                LinkOutcome::Ok
-            }
+            classify_http_status(url, status, |u| async move {
+                crate::forge::check_github_link(&u, LINK_REQUEST_TIMEOUT).await
+            })
+            .await
         }
         Err(err) => classify_reqwest_error(&err),
     }
@@ -1473,7 +1546,7 @@ async fn probe_link(client: &reqwest::Client, url: &str) -> LinkOutcome {
 async fn probe_link_timed(client: &reqwest::Client, url: &str) -> LinkOutcome {
     match tokio::time::timeout(LINK_CHECK_TIMEOUT, probe_link(client, url)).await {
         Ok(outcome) => outcome,
-        Err(_) => LinkOutcome::Dead("timed out".into()),
+        Err(_) => LinkOutcome::TimedOut,
     }
 }
 
@@ -1481,7 +1554,7 @@ async fn check_links(
     question: &str,
     context: Option<&str>,
     options: &[String],
-) -> Result<Option<&'static str>> {
+) -> Result<Option<String>> {
     let urls = links_to_check(question, context, options);
     if urls.is_empty() {
         return Ok(None);
@@ -1492,14 +1565,22 @@ async fn check_links(
         .timeout(LINK_REQUEST_TIMEOUT)
         .build()
         .context("build HTTP client for link check")?;
-    check_links_with(urls, |url| {
-        let client = client.clone();
-        async move { probe_link_timed(&client, &url).await }
-    })
+    check_links_with(
+        urls,
+        |url| {
+            let client = client.clone();
+            async move { probe_link_timed(&client, &url).await }
+        },
+        crate::platform::has_network_route,
+    )
     .await
 }
 
-async fn check_links_with<F, Fut>(urls: Vec<String>, probe: F) -> Result<Option<&'static str>>
+async fn check_links_with<F, Fut>(
+    urls: Vec<String>,
+    probe: F,
+    has_route: impl FnOnce() -> Option<bool>,
+) -> Result<Option<String>>
 where
     F: Fn(String) -> Fut,
     Fut: std::future::Future<Output = LinkOutcome>,
@@ -1512,13 +1593,41 @@ where
         async move { (url, fut.await) }
     }))
     .await;
+    let any_remote_answered = results.iter().any(|(url, outcome)| {
+        !is_loopback_url(url)
+            && matches!(
+                outcome,
+                LinkOutcome::Ok | LinkOutcome::NeedsSignIn | LinkOutcome::RateLimited
+            )
+    });
     let mut dead = Vec::new();
-    let mut unchecked = false;
+    let mut dns_failed = Vec::new();
+    let mut no_network = false;
+    let mut timed_out = false;
+    let mut needs_sign_in = false;
+    let mut rate_limited = false;
     for (url, outcome) in results {
         match outcome {
             LinkOutcome::Ok => {}
             LinkOutcome::Dead(why) => dead.push((url, why)),
-            LinkOutcome::NoNetwork => unchecked = true,
+            LinkOutcome::NeedsSignIn => needs_sign_in = true,
+            LinkOutcome::RateLimited => rate_limited = true,
+            LinkOutcome::NoNetwork => no_network = true,
+            LinkOutcome::DnsFailed(why) => dns_failed.push((url, why)),
+            LinkOutcome::TimedOut => {
+                if is_loopback_url(&url) || any_remote_answered {
+                    dead.push((url, "timed out".into()));
+                } else {
+                    timed_out = true;
+                }
+            }
+        }
+    }
+    if !dns_failed.is_empty() {
+        if any_remote_answered || has_route() == Some(true) {
+            dead.extend(dns_failed);
+        } else {
+            no_network = true;
         }
     }
     if !dead.is_empty() {
@@ -1533,10 +1642,20 @@ where
             .join("\n");
         bail!("nothing was raised: links did not open:\n{list}");
     }
-    if unchecked {
-        return Ok(Some(LINKS_UNCHECKED_NOTE));
+    let mut notes = Vec::new();
+    if no_network {
+        notes.push(LINKS_UNCHECKED_NOTE);
     }
-    Ok(None)
+    if timed_out {
+        notes.push(LINKS_TIMED_OUT_NOTE);
+    }
+    if needs_sign_in {
+        notes.push(LINKS_SIGN_IN_NOTE);
+    }
+    if rate_limited {
+        notes.push(LINKS_RATE_LIMITED_NOTE);
+    }
+    Ok((!notes.is_empty()).then(|| notes.join("\n")))
 }
 
 #[cfg(test)]
@@ -1640,34 +1759,64 @@ mod tests {
         );
     }
 
-    /// #2351: host-level no-route failures are distinct from a dead target or bad domain.
-    #[test]
-    fn ask_link_error_classification_separates_no_network_from_dead_links() {
-        for kind in [
-            std::io::ErrorKind::NetworkUnreachable,
-            std::io::ErrorKind::NetworkDown,
-            std::io::ErrorKind::HostUnreachable,
-        ] {
-            assert!(is_no_network_io(&std::io::Error::new(kind, "no route")));
+    /// #2351: private-repo GitHub links and auth-walled / rate-limited HTTP answers do not
+    /// refuse the card; a GitHub link confirmed missing by `gh` still refuses.
+    #[tokio::test]
+    async fn ask_github_and_auth_status_classification_handles_private_repos_and_sign_in() {
+        use crate::forge::LinkCheck;
+        use reqwest::StatusCode;
+
+        let gh_url = "https://github.com/o/private/pull/7";
+        assert_eq!(
+            classify_http_status(gh_url, StatusCode::NOT_FOUND, |_| async {
+                LinkCheck::Exists
+            })
+            .await,
+            LinkOutcome::Ok
+        );
+        assert_eq!(
+            classify_http_status(gh_url, StatusCode::NOT_FOUND, |_| async {
+                LinkCheck::Missing("HTTP 404 Not Found".into())
+            })
+            .await,
+            LinkOutcome::Dead("HTTP 404 Not Found".into())
+        );
+        assert_eq!(
+            classify_http_status(gh_url, StatusCode::NOT_FOUND, |_| async {
+                LinkCheck::Unknown
+            })
+            .await,
+            LinkOutcome::NeedsSignIn
+        );
+        async fn no_gh(_: String) -> crate::forge::LinkCheck {
+            panic!("gh must not run for non-GitHub URLs")
         }
-        assert!(is_no_network_io(&std::io::Error::other(
-            "failed to lookup address information: Temporary failure in name resolution"
-        )));
-        assert!(!is_no_network_io(&std::io::Error::new(
-            std::io::ErrorKind::ConnectionRefused,
-            "connection refused"
-        )));
-        assert!(!is_no_network_io(&std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "timed out"
-        )));
-        assert!(!is_no_network_io(&std::io::Error::other(
-            "failed to lookup address information: Name or service not known"
-        )));
+        assert_eq!(
+            classify_http_status("https://app.example/dash", StatusCode::UNAUTHORIZED, no_gh).await,
+            LinkOutcome::NeedsSignIn
+        );
+        assert_eq!(
+            classify_http_status("https://app.example/dash", StatusCode::FORBIDDEN, no_gh).await,
+            LinkOutcome::NeedsSignIn
+        );
+        assert_eq!(
+            classify_http_status(
+                "https://app.example/dash",
+                StatusCode::TOO_MANY_REQUESTS,
+                no_gh
+            )
+            .await,
+            LinkOutcome::RateLimited
+        );
+        assert_eq!(
+            classify_http_status("https://app.example/missing", StatusCode::NOT_FOUND, no_gh).await,
+            LinkOutcome::Dead("HTTP 404 Not Found".into())
+        );
     }
 
     /// #2351: `ask` checks http(s) links against a local server (HEAD with GET fallback); a good
-    /// card raises, and a 4xx, 5xx or unreachable target refuses with the link and reason.
+    /// card raises, 401/403 raises with a sign-in note, and a 404/500/unreachable target refuses
+    /// with the link and reason.
     #[tokio::test]
     async fn ask_checks_links_against_local_server_and_refuses_dead_ones() {
         use axum::Router;
@@ -1698,6 +1847,8 @@ mod tests {
                 head(|| async { StatusCode::METHOD_NOT_ALLOWED }).get(|| async { "ok" }),
             )
             .route("/redirect", get(|| async { Redirect::temporary("/ok") }))
+            .route("/auth", get(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/forbidden", get(|| async { StatusCode::FORBIDDEN }))
             .route("/missing", get(|| async { StatusCode::NOT_FOUND }))
             .route(
                 "/broken",
@@ -1782,27 +1933,41 @@ mod tests {
         )
         .await
         .unwrap();
+
+        // 401 and 403 raise the card with the sign-in unchecked note.
+        ask(
+            &make_ctx("Check auth?", &["--context", &format!("{web_base}/auth")]),
+            now,
+        )
+        .await
+        .unwrap();
+        ask(
+            &make_ctx(
+                "Check forbidden?",
+                &["--context", &format!("{web_base}/forbidden")],
+            ),
+            now,
+        )
+        .await
+        .unwrap();
+
         let events = seed.all_events().await.unwrap();
-        assert_eq!(events.len(), 1);
-        let Body::Known(Known::AskRaised(raised)) = &events[0].body else {
-            panic!("expected ask.raised");
+        assert_eq!(events.len(), 3);
+        let ctx_of = |i: usize| match &events[i].body {
+            Body::Known(Known::AskRaised(raised)) => raised.context.as_deref().unwrap_or(""),
+            _ => panic!("expected ask.raised"),
         };
-        assert!(
-            !raised
-                .context
-                .as_deref()
-                .unwrap_or("")
-                .contains(LINKS_UNCHECKED_NOTE),
-            "{:?}",
-            raised.context
-        );
+        assert!(!ctx_of(0).contains("not checked"), "{:?}", ctx_of(0));
+        assert!(ctx_of(1).contains(LINKS_SIGN_IN_NOTE), "{:?}", ctx_of(1));
+        assert!(ctx_of(2).contains(LINKS_SIGN_IN_NOTE), "{:?}", ctx_of(2));
 
         web_server.abort();
         hub_server.abort();
     }
 
-    /// #2351: when the asking host has no network route at all, the card is still raised with a
-    /// note saying the links were not checked; a dead link alongside it still refuses.
+    /// #2351: when the asking host is offline (no route, macOS offline DNS failure, or every
+    /// remote link timing out), the card is still raised with a note; an online bad domain, a
+    /// timeout beside an answered remote link, or a dead link still refuses.
     #[tokio::test]
     async fn ask_with_no_network_raises_card_with_unchecked_note() {
         let dir = tempfile::tempdir().unwrap();
@@ -1841,9 +2006,11 @@ mod tests {
             }
         };
         let offline = |q: String, c: Option<String>, o: Vec<String>| async move {
-            check_links_with(links_to_check(&q, c.as_deref(), &o), |_| async {
-                LinkOutcome::NoNetwork
-            })
+            check_links_with(
+                links_to_check(&q, c.as_deref(), &o),
+                |_| async { LinkOutcome::NoNetwork },
+                || Some(false),
+            )
             .await
         };
         let now = Utc::now();
@@ -1878,6 +2045,70 @@ mod tests {
         );
         assert_eq!(contexts[1], LINKS_UNCHECKED_NOTE);
 
+        // macOS offline DNS text ("nodename nor servname provided, or not known"): passes with
+        // note when the host has no route, and refuses when the host is online.
+        let mac_dns =
+            "failed to lookup address information: nodename nor servname provided, or not known";
+        assert_eq!(
+            check_links_with(
+                vec!["https://example.com/a".into()],
+                |_| async { LinkOutcome::DnsFailed(mac_dns.into()) },
+                || Some(false),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some(LINKS_UNCHECKED_NOTE)
+        );
+        let err = check_links_with(
+            vec!["https://no-such-domain.invalid/a".into()],
+            |_| async { LinkOutcome::DnsFailed(mac_dns.into()) },
+            || Some(true),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("https://no-such-domain.invalid/a") && err.contains("nodename"),
+            "{err}"
+        );
+
+        // When every remote link times out (no answer at all), the card still goes with a note.
+        assert_eq!(
+            check_links_with(
+                vec!["https://a.example/1".into(), "https://b.example/2".into()],
+                |_| async { LinkOutcome::TimedOut },
+                || Some(true),
+            )
+            .await
+            .unwrap()
+            .as_deref(),
+            Some(LINKS_TIMED_OUT_NOTE)
+        );
+
+        // When another remote link answered, a timed-out link is refused.
+        let err = check_links_with(
+            vec![
+                "https://good.example/1".into(),
+                "https://hung.example/2".into(),
+            ],
+            |url| async move {
+                if url.contains("good") {
+                    LinkOutcome::Ok
+                } else {
+                    LinkOutcome::TimedOut
+                }
+            },
+            || Some(true),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("https://hung.example/2") && err.contains("timed out"),
+            "{err}"
+        );
+
         // A dead link alongside a no-network link still refuses.
         let err = check_links_with(
             vec![
@@ -1891,6 +2122,7 @@ mod tests {
                     LinkOutcome::NoNetwork
                 }
             },
+            || Some(false),
         )
         .await
         .unwrap_err()

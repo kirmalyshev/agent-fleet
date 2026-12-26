@@ -254,6 +254,13 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
 }
 
+pub fn has_network_route() -> Option<bool> {
+    super::procfs::has_default_route(
+        text("/proc/net/route").as_deref(),
+        text("/proc/net/ipv6_route").as_deref(),
+    )
+}
+
 /// An `O_PATH` handle opens a folder with no rights on it, and its `/proc` entry changes what is
 /// open, not whatever the name leads to by then.
 pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io::Result<()> {

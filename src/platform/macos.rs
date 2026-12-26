@@ -268,6 +268,10 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(Path::new(&home).join("Library/Application Support/agent-fleet"))
 }
 
+pub fn has_network_route() -> Option<bool> {
+    output("netstat", &["-rn"]).map(|s| super::tools::has_default_route(&s))
+}
+
 /// macOS opens no folder without the right to read it, so the change is by name inside the open
 /// parent, which follows no link.
 pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io::Result<()> {

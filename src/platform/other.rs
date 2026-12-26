@@ -114,6 +114,10 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
 }
 
+pub fn has_network_route() -> Option<bool> {
+    None
+}
+
 pub fn open_to_owner(_: BorrowedFd<'_>, _: &CStr, _: u32) -> std::io::Result<()> {
     Err(std::io::ErrorKind::PermissionDenied.into())
 }
