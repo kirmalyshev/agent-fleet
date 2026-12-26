@@ -650,8 +650,9 @@ async fn run_spawn(
             // A stale base still exists when fetch has no network; create fails clearly without it.
             if let Err(e) = git(&checkout, &["fetch", "origin"]).await {
                 eprintln!(
-                    "agent-fleet host: spawn {}: git fetch origin: {e:#}",
-                    r.name
+                    "agent-fleet host: spawn {}: git fetch origin: {}",
+                    r.name,
+                    crate::cmdline::without_userinfo(&format!("{e:#}"))
                 );
             }
             let has = |rf: String| {
