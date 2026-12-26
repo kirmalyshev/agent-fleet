@@ -538,7 +538,7 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           const sent = page.locator('[data-given]');
           // The window goes once the hub has the task, and says so.
           await dialog(page).waitFor({state: 'detached'});
-          await page.getByText('Sent to the coordinator. The Inbox follows it.').first().waitFor();
+          await page.getByText('Sent to the coordinator. You find it at the bottom of the Inbox.').first().waitFor();
           await page.goto(`${hub.url}#inbox`);
           await sent.getByText(/^sent ·/).first().waitFor();
           assert.deepEqual(hub.tasks.map(t => t.text), ['1\nand the second line']);
@@ -683,6 +683,67 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
           await soon(page, page.waitForFunction(() => !document.body.textContent!.includes('This was not me')));
           assert.deepEqual(hub.retaken, ['x']);
           assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+        },
+        {width},
+      ));
+
+    test(`#2192: 'Sent to the coordinator' is last on the Inbox, with a question and with none, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.given(g => {
+            g.sent.push({id: 't1', press: 'p1', text: 'board task', since: new Date().toISOString(), state: 'read', outcome: 'working', agents: []});
+            g.chats = {tasks: [], answered: [{ask: 'x', question: 'Blue or green?', answer: 'green', chat: 'abc', again: false}]};
+          });
+          const heading = page.getByRole('heading', {name: 'Sent to the coordinator'});
+          // Whether nothing the Inbox shows comes after the list, in the page's order and on screen.
+          const isLast = () =>
+            page.evaluate(() => {
+              const rows = [...document.querySelectorAll('[data-given]')];
+              const before = [...document.querySelectorAll('[data-card], a[href^="#inbox/"], h1, h2, h3, h4, h5')].filter(e => e.textContent !== 'Sent to the coordinator');
+              return rows.length > 0 && before.length > 0 && before.every(e => Boolean(e.compareDocumentPosition(rows[0]) & Node.DOCUMENT_POSITION_FOLLOWING) && e.getBoundingClientRect().top < rows[0].getBoundingClientRect().top);
+            });
+          await soon(page, heading.waitFor());
+          await soon(page, page.getByText('Answered from a chat: green.').waitFor());
+          assert.ok(await page.locator('[data-card], a[href^="#inbox/"]').count(), 'a question waits');
+          assert.ok(await isLast(), 'with a question');
+          hub.change(() => []);
+          await soon(page, page.waitForFunction(() => !document.querySelector('[data-card], a[href^="#inbox/"]')));
+          assert.ok(await isLast(), 'with none');
+        },
+        {width},
+      ));
+
+    test(`#2192: a send from the page's own field says where the task went, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.change(() => []);
+          await soon(page, field(page).waitFor());
+          await field(page).fill('tidy the release notes');
+          await sendTask(page).click();
+          await page.getByText('Sent to the coordinator. You find it at the bottom of the Inbox.').first().waitFor();
+          await soon(page, page.locator('[data-given]').getByText('tidy the release notes').waitFor());
+          assert.equal(await page.evaluate(() => scrollY), 0, 'the page does not jump');
+        },
+        {width},
+      ));
+
+    test(`#2192: a send that did not go through stays at the field, not in the list, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.change(() => []);
+          await soon(page, field(page).waitFor());
+          hub.unreachable = true;
+          await field(page).fill('tidy the release notes');
+          await sendTask(page).click();
+          const why = page.getByText('Not sent: The hub is unreachable.');
+          await why.waitFor();
+          assert.equal(await field(page).inputValue(), 'tidy the release notes');
+          assert.ok((await why.boundingBox())!.y > (await field(page).boundingBox())!.y);
+          assert.equal(await page.locator('[data-given]').count(), 0);
+          hub.unreachable = false;
+          await sendTask(page).click();
+          await soon(page, page.locator('[data-given]').getByText('tidy the release notes').waitFor());
+          assert.equal(await why.count(), 0);
         },
         {width},
       ));

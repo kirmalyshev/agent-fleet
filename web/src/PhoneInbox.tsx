@@ -17,7 +17,7 @@ import {AnswerCard} from './AnswerCard.tsx';
 import {folded} from './answers.ts';
 import {age, hasHosts, type Board} from './board.ts';
 import {ExtLink} from './ExtLink.tsx';
-import {GiveTask} from './GiveTask.tsx';
+import {GiveTask, SentTasks} from './GiveTask.tsx';
 import {OpenPane, usePanes} from './OpenPane.tsx';
 import {PlainWords} from './PlainWords.tsx';
 import {headingOf, inboxItems, inboxOrder, isShort, refLabel, webUrl, type Item} from './inbox.ts';
@@ -143,7 +143,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
       <Heading level={1}>Inbox</Heading>
       {/* Nothing above the field but the title: with a keyboard up, Send has to stay over it. */}
       {board.given && (
-        <GiveTask given={board.given} hasHosts={hasHosts(board)} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
+        <GiveTask given={board.given} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
       )}
       <FirstSteps board={board} hasField={isEmpty} />
       {/* What was just chosen, with its Undo, and what did not go through. */}
@@ -195,6 +195,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
         ))}
       {board.given?.chats?.answered.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={retakeAsk} />)}
       <Agents board={board} skew={skew} />
+      {board.given && <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} />}
     </VStack>
   );
 }

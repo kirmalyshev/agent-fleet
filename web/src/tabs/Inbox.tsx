@@ -29,7 +29,7 @@ import {age, hasHosts, type Board} from '../board.ts';
 import {formatted} from '../command.ts';
 import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
-import {GiveTask} from '../GiveTask.tsx';
+import {GiveTask, SentTasks} from '../GiveTask.tsx';
 import {
   currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, takesTick, tickOf, urlsIn, webUrl, whyYou,
   type Ask, type Item,
@@ -836,7 +836,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       {/* One element, empty or not, so a question that arrives takes nothing from under the person typing. */}
       {board.given && (
         <div style={{width: '100%', maxWidth: isEmpty ? 680 : 'none', marginInline: 'auto', marginTop: isEmpty ? '16vh' : 0}}>
-          <GiveTask given={board.given} hasHosts={hasHosts(board)} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
+          <GiveTask given={board.given} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
         </div>
       )}
       <FirstSteps board={board} hasField={isEmpty} />
@@ -858,6 +858,11 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
           {answered(take(sent))}
           {section('The agent that asked is gone', take(gone))}
         </VStack>
+      )}
+      {board.given && (
+        <div style={{width: '100%', maxWidth: isEmpty && hasNone ? 680 : 'none', marginInline: 'auto'}}>
+          <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} />
+        </div>
       )}
     </VStack>
   );

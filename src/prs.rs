@@ -83,8 +83,9 @@ pub fn failing(pr: &OpenPr) -> Option<(&str, &'static str)> {
 }
 
 /// #2012: how long `pr`'s checks took: from the first one's start to the end of the last of
-/// `required` (of all when none is), and each one's run. `None` when a required one is missing
-/// or a time is not said.
+/// `required` (of all when none is), and each one's run. `None` when a required one did not run
+/// (missing, or skipped under every entry of its name: the head did not do the work the others
+/// are timed by) or a time is not said.
 pub fn times(pr: &OpenPr, required: &BTreeSet<String>) -> Option<crate::event::CiTimes> {
     let at = |t: &Option<String>| {
         let t = chrono::DateTime::parse_from_rfc3339(t.as_deref()?).ok()?;
@@ -99,10 +100,11 @@ pub fn times(pr: &OpenPr, required: &BTreeSet<String>) -> Option<crate::event::C
         let Some(name) = c.name.as_deref().or(c.context.as_deref()) else {
             continue;
         };
-        let counts = required.is_empty() || missing.remove(name) || required.contains(name);
+        let counts = required.is_empty() || required.contains(name);
         if c.conclusion.as_deref() == Some("SKIPPED") {
             continue;
         }
+        missing.remove(name);
         let (from, to) = (at(&c.started), at(&c.completed));
         if let Some(from) = from {
             start = Some(start.map_or(from, |s: i64| s.min(from)));
