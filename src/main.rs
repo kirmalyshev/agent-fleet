@@ -26,6 +26,7 @@ mod files;
 mod fleet_config;
 mod flow;
 mod follow;
+mod forge;
 mod freed;
 mod gh;
 mod git;
@@ -410,8 +411,14 @@ async fn main() -> Result<()> {
         let paths = Paths::resolve(&cli.instance)?;
         return cli::coordinator::repo_check(&Ctx { cli, paths }, repo).await;
     }
+    // Before the paths: it needs no settings, data dir or hub.
+    if let Cmd::Setup { guide: true, .. } = &cli.cmd {
+        cli::onboard::guide();
+        return Ok(());
+    }
     // Before the context: no data dir is made before `setup` changes something.
     if let Cmd::Setup {
+        guide: _,
         check,
         remove,
         repo,
@@ -419,6 +426,7 @@ async fn main() -> Result<()> {
         program,
         session,
         port,
+        agreed,
     } = &cli.cmd
     {
         let answers = cli::onboard::Answers {
@@ -427,6 +435,7 @@ async fn main() -> Result<()> {
             program: program.clone(),
             session: session.clone(),
             port: *port,
+            agreed: agreed.clone(),
         };
         let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;
@@ -440,6 +449,10 @@ async fn main() -> Result<()> {
         paths: Paths::from_env(&cli.instance)?,
         cli,
     };
+    forge::read_from(
+        fleet_config::machine_dir(&ctx.cli.instance),
+        ctx.paths.dir.clone(),
+    );
     // `repo sample` with nothing to print or write is a spawn with the brief in the binary.
     if let Cmd::Repo {
         cmd: RepoCmd::Sample {
@@ -710,12 +723,12 @@ async fn main() -> Result<()> {
                     let Some(repo) = here else {
                         bail!("not in a git checkout");
                     };
-                    let slug = crate::fleet_config::slug_of(&repo).ok_or_else(|| {
-                        anyhow::anyhow!("{} has no origin remote", repo.display())
-                    })?;
-                    let prs = prs::open_prs(&slug, false).unwrap_or_else(|e| {
-                        eprintln!("agent-fleet: gh failed, PRs unknown: {e:#}");
-                        Vec::new()
+                    // No GitHub origin: there is no pull request to show beside an agent.
+                    let prs = crate::fleet_config::slug_of(&repo).map_or_else(Vec::new, |slug| {
+                        prs::open_prs(&slug, false).unwrap_or_else(|e| {
+                            eprintln!("agent-fleet: gh failed, PRs unknown: {e:#}");
+                            Vec::new()
+                        })
                     });
                     let repo = repo.to_string_lossy();
                     print!(
@@ -1079,7 +1092,11 @@ async fn main() -> Result<()> {
                 Some(d) => crate::fleet_config::mux_kind(&d).ok(),
                 None => Some(Default::default()),
             };
-            let missing = doctor::missing_findings(setup::missing(&path, mux));
+            let mut missing = setup::missing(&path, mux);
+            if !forge::any_connected_on_github() {
+                missing.retain(|(program, _)| *program != "gh");
+            }
+            let missing = doctor::missing_findings(missing);
             let state = match ctx.state().await {
                 Ok(s) => s,
                 Err(e) => {

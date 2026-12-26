@@ -6,25 +6,48 @@ use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::Result;
 use chrono::Utc;
 
 use super::ctx::Ctx;
+use super::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::program::Program;
 use crate::{doctor, fleet_config, kill, platform, setup, ui};
 
+mod board;
 mod made;
+mod run;
 mod steps;
+mod stop;
 
+pub(crate) use run::Agreed;
 pub(crate) use steps::Answers;
+
+/// What `setup --guide` prints: built in, so it is as old as the program that prints it.
+pub(crate) const GUIDE: &str = include_str!("../../docs/SETUP-GUIDE.md");
+
+/// `agent-fleet setup --guide`.
+pub(crate) fn guide() {
+    // A reader that stops early, such as `head`, is no error.
+    let _ = std::io::Write::write_all(&mut std::io::stdout().lock(), GUIDE.as_bytes());
+}
 
 /// How long a program may take to say whether it is signed in, and a hub to answer.
 const ASK_LIMIT: Duration = Duration::from_secs(10);
 /// How many of the health check's findings are listed here.
 const FINDINGS_SHOWN: usize = 5;
+
+/// The fleet this run is about, for the commands its lines name.
+static FLEET: OnceLock<String> = OnceLock::new();
+
+fn named(text: &str) -> String {
+    let instance = FLEET.get().map_or(DEFAULT_INSTANCE, String::as_str);
+    remote_board::in_fleet(text, instance)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mark {
@@ -62,9 +85,10 @@ impl Line {
             Mark::Fix => ("✗", "31"),
             Mark::Note => ("!", "33"),
         };
+        let text = named(&self.text);
         match colour {
-            true => format!("  \x1b[{code}m{sign}\x1b[0m {}\n", self.text),
-            false => format!("  {sign} {}\n", self.text),
+            true => format!("  \x1b[{code}m{sign}\x1b[0m {text}\n"),
+            false => format!("  {sign} {text}\n"),
         }
     }
 }
@@ -411,6 +435,7 @@ fn machine(ctx: &Ctx) -> Result<(PathBuf, std::ffi::OsString, Vec<Found>)> {
 
 /// `agent-fleet setup`, and with `--remove`.
 pub(crate) async fn setup_fleet(ctx: Ctx, remove: bool, answers: Answers) -> Result<()> {
+    FLEET.get_or_init(|| ctx.cli.instance.clone());
     if remove {
         let dir = fleet_config::machine_dir(&ctx.cli.instance);
         let dir = dir.ok_or_else(|| anyhow::anyhow!("no user config dir"))?;
@@ -421,12 +446,16 @@ pub(crate) async fn setup_fleet(ctx: Ctx, remove: bool, answers: Answers) -> Res
     let mux = fleet_config::registered(&dir)
         .ok()
         .and_then(|_| fleet_config::mux_kind(&dir).ok());
-    let missing = setup::missing(&path, mux);
+    let mut missing = setup::missing(&path, mux);
+    if crate::forge::no_connected_repo_on_github() {
+        missing.retain(|(program, _)| *program != "gh");
+    }
     steps::run(ctx, &dir, answers, agents, missing).await
 }
 
 /// `setup --check`. Ends the process with 1 while something is to fix.
 pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
+    FLEET.get_or_init(|| ctx.cli.instance.clone());
     let (dir, path, agents) = machine(ctx)?;
     // A fleet.toml that cannot be read is said under Settings; the default one is looked for.
     let mux = fleet_config::mux_kind(&dir).unwrap_or_default();

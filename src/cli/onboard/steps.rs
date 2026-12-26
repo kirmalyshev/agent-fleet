@@ -11,8 +11,10 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use super::made::{Made, MadePane, Proven, Role, Stands, close, read, reusable, stands};
-use super::{ASK_LIMIT, Found, Line, fix, good, local, note, service};
-use crate::cli::ctx::Ctx;
+use super::run::{Agreed, Journal, Step};
+use super::stop::{self, Halt};
+use super::{ASK_LIMIT, Found, Line, board, good, local, named, note, service};
+use crate::cli::ctx::{Ctx, open_board, read_token};
 use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::cmdline::sh_quote;
@@ -30,6 +32,7 @@ pub(crate) struct Answers {
     pub program: Option<String>,
     pub session: Option<String>,
     pub port: Option<u16>,
+    pub agreed: Vec<Agreed>,
 }
 
 const HUB_PORT: u16 = 7710;
@@ -50,13 +53,6 @@ fn say(line: Line) {
 fn colour() -> bool {
     use std::io::IsTerminal;
     std::io::stdout().is_terminal()
-}
-
-/// A step that cannot go on: the line says what fixes it.
-fn stop(text: impl Into<String>) -> ! {
-    say(fix(text));
-    println!("\nStopped here. Fix that and run `agent-fleet setup` again: what is done stays.");
-    std::process::exit(1);
 }
 
 fn ask(question: &str, default: &str) -> Result<String> {
@@ -289,10 +285,35 @@ fn herdr_cli(session: &str) -> Command {
     c.env_remove("HERDR_SOCKET_PATH")
         .env_remove("HERDR_SESSION")
         .stdin(Stdio::null());
-    if session != "default" {
-        c.args(["--session", session]);
-    }
+    c.args(session_flag(session));
     c
+}
+
+/// What names `session` to herdr: nothing for its default one.
+fn session_flag(session: &str) -> Vec<&str> {
+    match session {
+        "default" => Vec::new(),
+        name => vec!["--session", name],
+    }
+}
+
+/// herdr on `session`, as a line tells a person to type it.
+fn herdr_command(session: &str) -> String {
+    let words = session_flag(session).into_iter().map(sh_quote);
+    std::iter::once("herdr".to_string())
+        .chain(words)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The command that opens the session `setup` works in, and what that program calls the place
+/// an agent runs in.
+fn to_open(mux: &Mux, session: &str) -> (String, &'static str) {
+    match mux {
+        Mux::Tmux(tmux) => (tmux.attach_command(), "window"),
+        // `setup` starts panes in no other multiplexer than these two.
+        Mux::Herdr(_) | Mux::Orca(_) | Mux::T3Code(_) => (herdr_command(session), "workspace"),
+    }
 }
 
 /// The socket of `session`'s server; `None` only when herdr says it does not run. A server that
@@ -334,7 +355,10 @@ async fn herdr_server(session: &str, made: &mut Made, data_dir: &Path) -> Result
     })
     .await;
     say(good("started the herdr server"));
-    socket.context("the herdr server did not come up: run `herdr` and look")
+    socket.with_context(|| {
+        let open = herdr_command(session);
+        format!("the herdr server did not come up: run `{open}` and look")
+    })
 }
 
 fn session_of(answers: &Answers, made: &Made, kind: MuxKind) -> String {
@@ -371,10 +395,13 @@ async fn multiplexer(
     let socket = match kind {
         MuxKind::Herdr => Some(herdr_server(session, made, &ctx.paths.dir).await?),
         MuxKind::Tmux => None,
-        MuxKind::Orca | MuxKind::T3Code => stop(
-            "setup starts panes in herdr or tmux only: start `agent-fleet hub` and `agent-fleet \
-             host` yourself (https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md)",
-        ),
+        MuxKind::Orca | MuxKind::T3Code => {
+            return Err(Halt::person(
+                "setup starts panes in herdr or tmux only",
+                "start `agent-fleet hub` and `agent-fleet host` yourself \
+                 (https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md)",
+            ));
+        }
     };
     let mux = mux::for_host(kind, socket.clone(), &ctx.cli.instance, session, None)?;
     Ok((mux, socket))
@@ -459,23 +486,31 @@ async fn hub(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
             say(good(format!("the hub answers at {url}")));
             return Ok(());
         }
-        HubSays::Error(why) => stop(format!("the hub at {url} answers with an error: {why}")),
-        HubSays::Foreign => stop(format!(
-            "something else answers at {url}, not this instance's hub: run \
-             `agent-fleet setup --port <another port>`"
-        )),
+        HubSays::Error(why) => {
+            return Err(Halt::failed(
+                format!("the hub at {url} answers with an error: {why}"),
+                "look at the hub's own output, and start it again",
+            ));
+        }
+        HubSays::Foreign => {
+            return Err(Halt::failed(
+                format!("something else answers at {url}, not this instance's hub"),
+                "free that port, or run `agent-fleet setup --port <another port>`",
+            ));
+        }
         HubSays::Down => {}
     }
     if let Some(start) = service("hub", &ctx.cli.instance) {
-        stop(format!(
-            "the hub is installed as a service and is not running: run `{start}`"
+        return Err(Halt::failed(
+            "the hub is installed as a service and is not running",
+            format!("run `{start}`"),
         ));
     }
     let elsewhere = ctx.paths.hub_file().is_file() && !ctx.paths.hub_db().exists();
     if elsewhere || !local(&url) {
-        stop(format!(
-            "the hub at {url} does not answer and runs on another machine: start it there or \
-             open the way to it"
+        return Err(Halt::failed(
+            format!("the hub at {url} does not answer and runs on another machine"),
+            "start it there, or open the way to it",
         ));
     }
     let port = reqwest::Url::parse(&url)?.port_or_known_default();
@@ -488,9 +523,12 @@ async fn hub(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
     let up = until(HUB_WAIT, async || state(ctx).await.map(drop)).await;
     match up {
         Some(()) => say(good(format!("started the hub at {url}"))),
-        None => stop(format!(
-            "the hub does not answer at {url}: its pane `fleet hub` says why"
-        )),
+        None => {
+            return Err(Halt::failed(
+                format!("the hub does not answer at {url}"),
+                "read the pane `fleet hub`: it says why",
+            ));
+        }
     }
     Ok(())
 }
@@ -520,8 +558,9 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
         return Ok(false);
     }
     if let Some(start) = service("host", &ctx.cli.instance) {
-        stop(format!(
-            "the host is installed as a service and does not report: run `{start}`"
+        return Err(Halt::failed(
+            "the host is installed as a service and does not report",
+            format!("run `{start}`"),
         ));
     }
     let since = Utc::now() - chrono::Duration::seconds(1);
@@ -543,7 +582,12 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
     .await;
     match up {
         Some(_) => say(good(format!("started the host of this machine ({name})"))),
-        None => stop("the host has not reported: its pane `fleet host` says why"),
+        None => {
+            return Err(Halt::failed(
+                "the host has not reported",
+                "read the pane `fleet host`: it says why",
+            ));
+        }
     }
     Ok(true)
 }
@@ -560,10 +604,11 @@ fn connect(dir: &Path, choice: &Choice) -> Result<String> {
             say(good(format!("{slug} is connected")));
             Ok(slug)
         }
-        None => stop(
-            "which repository? Run `agent-fleet setup` in its checkout, or give \
+        None => Err(Halt::person(
+            "no repository is named",
+            "say which one: run `agent-fleet setup` in its checkout, or give \
              `--repo <owner/repo> --checkout <folder>`",
-        ),
+        )),
     }
 }
 
@@ -611,11 +656,12 @@ async fn coordinator(
     let (slug, checkout) = repos.iter().next().context("no repository is connected")?;
     let folder = rotate::coordinator_folder(dir)?.unwrap_or_else(|| checkout.clone());
     let how = Program::of(program).map(|p| p.start.coordinator);
+    let (open, place) = to_open(&panes.mux, &session);
     if !panes.running(Role::Coordinator) {
         if matches!(how, Some(Coordinator::PromptFile)) && lean::root_would_ask_trust(&folder) {
             say(note(format!(
-                "{program} will ask whether to trust {}: the answer is yours. Run `herdr`, open \
-                 the workspace `coordinator` and answer",
+                "{program} will ask whether to trust {}: the answer is yours. Run `{open}`, open \
+                 the {place} `coordinator` and answer",
                 folder.display()
             )));
         }
@@ -678,25 +724,46 @@ async fn coordinator(
     let wait = if person { ROLE_WAIT_PERSON } else { ROLE_WAIT };
     match until(wait, up).await {
         Some(id) => say(good(format!("the coordinator is up ({id})"))),
-        None => stop(
-            "the coordinator has not taken its role: look at its pane (`herdr`, workspace \
-             `coordinator`). A sign-in or a question about the folder is yours to answer",
-        ),
+        None => {
+            let what = "the coordinator has not taken its role";
+            let next = format!(
+                "look at its pane (`{open}`, {place} `coordinator`). A sign-in or a question \
+                 about the folder is yours to answer"
+            );
+            // A pane setup typed into whose program has ended asks nobody anything.
+            let ended = panes.made.pane(Role::Coordinator).is_some() && {
+                !panes.running(Role::Coordinator)
+            };
+            return Err(match ended {
+                true => Halt::failed(what, next),
+                false => Halt::person(what, next),
+            });
+        }
     }
     Ok(())
 }
 
-fn board(ctx: &Ctx, url: &str, person: bool) -> Result<()> {
+/// The end of a good run: the board opens signed in. For a person at the terminal it is `ui`;
+/// for an agent it opens once, and the token stays out of its output.
+fn show_board(ctx: &Ctx, url: &str, person: bool) -> Result<()> {
     println!();
     if person {
-        return remote_board::show(ctx, url);
+        remote_board::show(ctx, url)?;
+        if remote_board::screen_here() {
+            board::remember(&ctx.paths.dir);
+        }
+        return Ok(());
     }
-    // The token stays out of an agent's output: the address alone.
-    println!("The board: {url}/ (`agent-fleet ui` in your own terminal opens it signed in)");
+    let said = board::open_once(&ctx.paths.dir, remote_board::screen_here(), || {
+        // As `ui` opens it: its error names the token file, so it is not passed on.
+        read_token(ctx).is_ok_and(|t| open_board(url, &t).is_ok())
+    });
+    println!("{}", named(said));
     Ok(())
 }
 
-/// `agent-fleet setup`. `agents` and `missing` are what the check found.
+/// `agent-fleet setup`. `agents` and `missing` are what the check found. A run that stops says
+/// what failed, what is on the computer and what to do, and writes that it stopped.
 pub(crate) async fn run(
     mut ctx: Ctx,
     dir: &Path,
@@ -704,52 +771,83 @@ pub(crate) async fn run(
     agents: Vec<Found>,
     missing: Vec<setup::Missing>,
 ) -> Result<()> {
+    // Only read until something is to change.
+    ctx.cli.hub = Some(hub_url(&ctx, answers.port));
+    let (journal, done) = match Journal::open(&ctx.paths.dir) {
+        Ok(mut journal) => {
+            let done = steps(&ctx, dir, answers, agents, missing, &mut journal).await;
+            (Some(journal), done)
+        }
+        Err(e) => (None, Err(e)),
+    };
+    if let Err(e) = done {
+        stop::report(&ctx, dir, journal.as_ref(), e).await;
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+async fn steps(
+    ctx: &Ctx,
+    dir: &Path,
+    answers: Answers,
+    agents: Vec<Found>,
+    missing: Vec<setup::Missing>,
+    journal: &mut Journal,
+) -> Result<()> {
     let person = remote_board::person_reads();
     // Before anything starts: the file may name another multiplexer than the usual one.
-    let kind = match multiplexer_of(dir) {
-        Ok(kind) => kind,
-        Err(e) => stop(format!("{e:#}")),
-    };
+    let kind = multiplexer_of(dir)?;
     let before = Made::load(&ctx.paths.dir)?;
     if before.mux.is_some_and(|was| was != kind) && !before.panes.is_empty() {
-        stop(
-            "fleet.toml names another multiplexer than the one setup's panes are in: run \
-             `agent-fleet setup --remove` first",
-        );
+        return Err(Halt::failed(
+            "fleet.toml names another multiplexer than the one setup's panes are in",
+            "run `agent-fleet setup --remove` first",
+        ));
     }
     // Without these nothing can start; the rest is said and left to the person.
     let (needed, rest): (Vec<_>, Vec<_>) = missing
         .into_iter()
         .partition(|(p, _)| !matches!(*p, "gh" | "lsof"));
-    for (_, line) in &needed {
-        say(fix(line.clone()));
-    }
+    let mut lacks: Vec<String> = needed.into_iter().map(|(_, line)| line).collect();
     if agents.is_empty() {
-        say(fix(format!(
+        lacks.push(format!(
             "no agent program is installed: install one of {}",
             crate::program::offered().join(", ")
-        )));
+        ));
     }
-    if !needed.is_empty() || agents.is_empty() {
-        println!("\nNothing was changed. Install these and run `agent-fleet setup` again.");
-        std::process::exit(1);
+    if !lacks.is_empty() {
+        return Err(Halt::person(
+            "this computer lacks what the fleet needs",
+            lacks.join("\n"),
+        ));
     }
     let choice = choose(dir, &answers, &agents, person)?;
     let found: Vec<&str> = agents.iter().map(|a| a.kind).collect();
-    let wrote = setup::init(dir, &found)?.iter().any(|(_, wrote)| *wrote);
+    std::fs::create_dir_all(&ctx.paths.dir)
+        .with_context(|| format!("create {}", ctx.paths.dir.display()))?;
+    journal.begin()?;
+    journal.agreed(&answers.agreed)?;
+    // No step of today needs a yes; one that does is left undone without it.
+    journal.reached(Step::Agreed)?;
+    journal.doing = Step::HubUp;
+    let written = setup::init(dir, &found)?;
+    let new: Vec<PathBuf> = written
+        .into_iter()
+        .filter_map(|(file, wrote)| wrote.then_some(file))
+        .collect();
+    journal.wrote(&new)?;
+    let wrote = !new.is_empty();
     say(good(match wrote {
         true => format!("wrote the settings in {}", dir.display()),
         false => format!("kept the settings in {}", dir.display()),
     }));
-    std::fs::create_dir_all(&ctx.paths.dir)
-        .with_context(|| format!("create {}", ctx.paths.dir.display()))?;
-    ctx.cli.hub = Some(hub_url(&ctx, answers.port));
     let url = ctx.cli.hub.clone().unwrap_or_default();
     let mut made = Made::load(&ctx.paths.dir)?;
     let session = session_of(&answers, &made, kind);
     made.session = session.clone();
     made.mux = Some(kind);
-    let (mux, socket) = multiplexer(&ctx, kind, &session, &mut made).await?;
+    let (mux, socket) = multiplexer(ctx, kind, &session, &mut made).await?;
     let mut panes = Panes {
         mux,
         made,
@@ -758,12 +856,23 @@ pub(crate) async fn run(
         socket,
     };
     let home = std::env::var_os("HOME").map_or_else(|| dir.to_path_buf(), PathBuf::from);
-    hub(&ctx, &mut panes, &home).await?;
+    hub(ctx, &mut panes, &home).await?;
+    journal.reached(Step::HubUp)?;
+    journal.doing = Step::Connected;
+    // Connecting may change a settings file: one still as setup left it is listed anew.
+    let ours = journal.unchanged()?;
     let slug = connect(dir, &choice)?;
-    let started = host(&ctx, &mut panes, &home).await?;
-    served(&ctx, &slug).await;
-    coordinator(&ctx, dir, &mut panes, choice.program, person, started).await?;
-    board(&ctx, &url, person)?;
+    journal.wrote(&ours)?;
+    journal.doing = Step::HostUp;
+    let started = host(ctx, &mut panes, &home).await?;
+    journal.reached(Step::HostUp)?;
+    journal.doing = Step::Connected;
+    served(ctx, &slug).await;
+    journal.reached(Step::Connected)?;
+    journal.doing = Step::CoordinatorUp;
+    coordinator(ctx, dir, &mut panes, choice.program, person, started).await?;
+    journal.reached(Step::CoordinatorUp)?;
+    show_board(ctx, &url, person)?;
     println!();
     let signed_out: Vec<&str> = agents
         .iter()
@@ -781,10 +890,15 @@ pub(crate) async fn run(
         println!();
     }
     println!(
-        "Workers run without asking: read {}/fleet.toml.\nAfter a restart of this machine, run \
-         `agent-fleet setup` again: it brings the fleet back.\n`agent-fleet setup --remove` takes \
-         away what setup started.",
+        "Workers run without asking: read {}/fleet.toml.",
         dir.display()
+    );
+    println!(
+        "{}",
+        named(
+            "After a restart of this machine, run `agent-fleet setup` again: it brings the fleet \
+             back.\n`agent-fleet setup --remove` takes away what setup started."
+        )
     );
     Ok(())
 }
@@ -854,7 +968,10 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             for id in others {
                 println!("  {id}");
             }
-            println!("Retire them (`agent-fleet retire <name>`) and run this again.");
+            println!(
+                "{}",
+                named("Retire them (`agent-fleet retire <name>`) and run this again.")
+            );
             std::process::exit(1);
         }
     }
@@ -891,11 +1008,13 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                         if !format!("{e:#}").contains("confirmation_required") {
                             return Err(e);
                         }
-                        println!(
+                        let text = format!(
                             "herdr would close agents' worktree workspaces with the {name}'s pane, \
                              so it stays. Retire those agents (`agent-fleet retire <name>`) or \
-                             close their workspaces in herdr, and run this again."
+                             close their workspaces in herdr (`{}`), and run this again.",
+                            herdr_command(&session)
                         );
+                        println!("{}", named(&text));
                         std::process::exit(1);
                     }
                     say(good(format!("closed the {name}'s pane")));
@@ -928,15 +1047,17 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             made.server = None;
         } else {
             say(note(format!(
-                "left the herdr server (pid {}): it holds other workspaces; `herdr server stop` \
+                "left the herdr server (pid {}): it holds other workspaces; `{} server stop` \
                  ends it",
-                server.pid
+                server.pid,
+                herdr_command(&session)
             )));
         }
     } else {
         made.server = None;
     }
     made.save(&ctx.paths.dir)?;
+    board::forget(&ctx.paths.dir);
     stays();
     Ok(())
 }
@@ -944,6 +1065,23 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_command_a_person_is_told_opens_the_session_setup_uses() {
+        let herdr = Mux::herdr("/s");
+        let open = |session| to_open(&herdr, session).0;
+        assert_eq!(open("default"), "herdr");
+        assert_eq!(open("walk"), "herdr --session walk");
+        assert_eq!(open("a walk"), "herdr --session 'a walk'");
+        let tmux = mux::for_host(MuxKind::Tmux, None, "i", "fleet", None).unwrap();
+        assert_eq!(
+            to_open(&tmux, "fleet"),
+            (
+                "tmux -L agent-fleet-i attach -t fleet".to_string(),
+                "window"
+            )
+        );
+    }
 
     #[test]
     fn only_a_clear_answer_says_that_the_server_is_down() {

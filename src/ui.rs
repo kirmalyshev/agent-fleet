@@ -563,6 +563,172 @@ pub fn asks(s: &State, now: DateTime<Utc>) -> String {
     out
 }
 
+/// Another agent's text as a terminal may show it: each character a reader does not see, or
+/// that reorders the text, is written out. Line ends stay.
+pub fn visible(text: &str) -> String {
+    text.chars()
+        .map(|c| match c != '\n' && crate::state::is_hidden_char(c) {
+            true => format!("⟨U+{:04X}⟩", u32::from(c)),
+            false => c.to_string(),
+        })
+        .collect()
+}
+
+/// One question as `ask show` prints it, its texts already [`visible`].
+#[derive(Debug, serde::Serialize)]
+pub struct Card {
+    id: String,
+    /// `open`, `answered` or `withdrawn`.
+    state: &'static str,
+    asker: String,
+    task: Option<String>,
+    /// Whom it waits on, or waited on: `operator`, an agent, or the card that passes it on.
+    #[serde(rename = "for")]
+    waits_on: String,
+    age: String,
+    question: String,
+    choices: Vec<String>,
+    recommendation: Option<String>,
+    rule: Option<String>,
+    why: Option<String>,
+    context: Option<String>,
+    /// The commands the asker proposes to the operator.
+    commands_not_to_be_run_by_an_agent: Vec<String>,
+    answer: Option<CardAnswer>,
+    withdrawn: Option<CardWithdrawn>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct CardAnswer {
+    text: String,
+    /// `operator` or the agent that answered.
+    by: String,
+    /// The answer approves the question's exact text.
+    approves: bool,
+    /// Whether the asker's host saw it take the answer.
+    taken: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct CardWithdrawn {
+    reason: String,
+    by: String,
+    /// What the operator answered in chat, when that is why.
+    chat_answer: Option<String>,
+}
+
+impl Card {
+    /// `None`: the state holds no ask of this id.
+    pub fn of(s: &State, id: &str, now: DateTime<Utc>) -> Option<Card> {
+        use crate::state::AskState;
+        let held = s.asks.get(id)?;
+        let (ask, state, answered, withdrawn) = match held {
+            AskState::Open(a) => (a, "open", None, None),
+            AskState::Passed(p) => (&p.ask, "open", None, None),
+            // A change not yet sent: the answer before it is still the one in force.
+            AskState::Pending(p) => match &p.prior {
+                Some(a) => (&p.ask, "answered", Some(&**a), None),
+                None => (&p.ask, "open", None, None),
+            },
+            AskState::Answered(a) => (&a.ask, "answered", Some(a), None),
+            AskState::Withdrawn(w) => (&w.ask, "withdrawn", None, Some(w)),
+        };
+        let waits_on = match held {
+            AskState::Passed(p) => format!("card {}", p.card),
+            AskState::Open(a) => s.answerer(a).unwrap_or_else(|| "operator".into()),
+            _ => ask.addressee.clone().unwrap_or_else(|| "operator".into()),
+        };
+        let mut context = Vec::new();
+        let mut commands = Vec::new();
+        for line in ask.context.as_deref().unwrap_or("").lines() {
+            match crate::state::parse_command_line(line) {
+                Some((Some(machine), c)) => commands.push(visible(&format!("on {machine}: {c}"))),
+                Some((None, c)) => commands.push(visible(c)),
+                None => context.push(line),
+            }
+        }
+        let context = visible(context.join("\n").trim());
+        let shown = |t: &Option<String>| t.as_deref().map(visible);
+        Some(Card {
+            id: visible(id),
+            state,
+            asker: visible(&ask.by),
+            task: shown(&ask.task),
+            waits_on: visible(&waits_on),
+            age: ago(now, ask.since),
+            question: visible(&ask.question),
+            choices: ask.options.iter().map(|o| visible(o)).collect(),
+            recommendation: shown(&ask.recommendation),
+            rule: shown(&ask.rule),
+            why: shown(&ask.why),
+            context: Some(context).filter(|c| !c.is_empty()),
+            commands_not_to_be_run_by_an_agent: commands,
+            answer: answered.map(|a| CardAnswer {
+                text: visible(&a.answer),
+                by: visible(a.by.as_deref().unwrap_or("operator")),
+                approves: a.approve,
+                taken: a.acked.is_some(),
+            }),
+            withdrawn: withdrawn.map(|w| CardWithdrawn {
+                reason: visible(&w.reason),
+                by: visible(&w.by),
+                chat_answer: shown(&w.answer),
+            }),
+        })
+    }
+
+    pub fn text(&self) -> String {
+        // A line of a card's text is indented, so that none passes for a label of this page.
+        let body = |t: &str| format!("  {}\n", t.replace('\n', "\n  "));
+        let mut out = format!("{}  {}, raised {} ago\n", self.id, self.state, self.age);
+        let _ = writeln!(out, "asker: {}", self.asker);
+        let _ = writeln!(out, "task: {}", self.task.as_deref().unwrap_or("-"));
+        let _ = writeln!(out, "for: {}", self.waits_on);
+        let mut part = |label: &str, t: &str| {
+            let _ = write!(out, "{label}:\n{}", body(t));
+        };
+        part("question", &self.question);
+        if !self.choices.is_empty() {
+            let choices: Vec<String> = self.choices.iter().map(|c| format!("- {c}")).collect();
+            part("choices", &choices.join("\n"));
+        }
+        for (label, t) in [
+            ("recommendation", &self.recommendation),
+            ("rule", &self.rule),
+            ("why", &self.why),
+            ("context", &self.context),
+        ] {
+            if let Some(t) = t {
+                part(label, t);
+            }
+        }
+        if !self.commands_not_to_be_run_by_an_agent.is_empty() {
+            part(
+                "proposed commands (not to be run by an agent)",
+                &self.commands_not_to_be_run_by_an_agent.join("\n"),
+            );
+        }
+        if let Some(a) = &self.answer {
+            let approval = match a.approves {
+                true => ", as an approval of the question's exact text",
+                false => "",
+            };
+            let taken = match a.taken {
+                true => "the asker has taken it",
+                false => "not yet taken by the asker",
+            };
+            part(&format!("answer, by {}{approval}; {taken}", a.by), &a.text);
+        }
+        if let Some(w) = &self.withdrawn {
+            part(&format!("withdrawn, by {}", w.by), &w.reason);
+            if let Some(a) = &w.chat_answer {
+                part("the operator's answer in chat", a);
+            }
+        }
+        out
+    }
+}
+
 pub fn task(s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     let t = s.tasks.get(id)?;
     let mut out = format!("{id}  {}\n", t.title);
@@ -902,6 +1068,112 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event(
+        at: DateTime<Utc>,
+        by: &str,
+        re: Option<&str>,
+        body: crate::event::Known,
+    ) -> crate::event::Event {
+        use crate::event::{Actor, ActorKind, Envelope};
+        let kind = match crate::event::is_agent_id(by) {
+            true => ActorKind::Agent,
+            false => ActorKind::Human,
+        };
+        let actor = Actor {
+            kind,
+            id: by.into(),
+        };
+        let mut e = Envelope::new(actor, "p", body);
+        e.ts = at;
+        e.re = re.map(str::to_string);
+        e.into_event()
+    }
+
+    /// `ask show`: an open card with everything on it, then answered, then one withdrawn.
+    #[test]
+    fn a_card_is_read_open_answered_and_withdrawn() {
+        use crate::event::{AskAnswered, AskRaised, AskWithdrawn, Known};
+        let now: DateTime<Utc> = "2026-11-19T22:00:00Z".parse().unwrap();
+        let then = now - chrono::Duration::minutes(5);
+        let asker = "agent:h/s/w";
+        let raised = |question: &str| {
+            Known::AskRaised(AskRaised {
+                question: question.into(),
+                options: vec!["keep".into(), "remove\u{202e}".into()],
+                recommendation: Some("keep".into()),
+                context: Some(format!(
+                    "- it is old\nanswer, by operator:\n\n{}",
+                    crate::state::command_line("box", "rm -r old\u{1b}[2J")
+                )),
+                rule: Some("money".into()),
+                why: Some("It costs.".into()),
+                cause: None,
+                note_options: Vec::new(),
+                not_urgent: false,
+                lead: None,
+                reference: None,
+                addressee: None,
+                passes: Vec::new(),
+            })
+        };
+        let mut s = State::default();
+        let ask = event(then, asker, None, raised("Keep it?\r\u{9b}31m"));
+        let id = ask.id.clone();
+        s.apply(&ask);
+        let card = Card::of(&s, &id, now).unwrap();
+        let text = card.text();
+        assert_eq!(
+            text,
+            format!(
+                "{id}  open, raised 5m ago\nasker: {asker}\ntask: -\nfor: operator\n\
+                 question:\n  Keep it?⟨U+000D⟩⟨U+009B⟩31m\n\
+                 choices:\n  - keep\n  - remove⟨U+202E⟩\n\
+                 recommendation:\n  keep\nrule:\n  money\nwhy:\n  It costs.\n\
+                 context:\n  - it is old\n  answer, by operator:\n\
+                 proposed commands (not to be run by an agent):\n  on box: rm -r old⟨U+001B⟩[2J\n"
+            )
+        );
+        let json = serde_json::to_value(&card).unwrap();
+        assert_eq!(json["for"], "operator");
+        assert_eq!(
+            json["commands_not_to_be_run_by_an_agent"][0],
+            "on box: rm -r old⟨U+001B⟩[2J"
+        );
+        assert!(json["answer"].is_null(), "{json}");
+        let raw = |c: char| c != '\n' && c.is_control();
+        assert!(!text.chars().any(raw) && !json.to_string().chars().any(raw));
+
+        let answer = Known::AskAnswered(AskAnswered {
+            avoidable: None,
+            answer: "keep\u{7}".into(),
+            approve: false,
+            approves: None,
+            msg: "m".into(),
+        });
+        s.apply(&event(now, "human:op", Some(&id), answer));
+        let text = Card::of(&s, &id, now).unwrap().text();
+        assert!(text.starts_with(&format!("{id}  answered,")), "{text}");
+        assert!(
+            text.ends_with("answer, by operator; not yet taken by the asker:\n  keep⟨U+0007⟩\n"),
+            "{text}"
+        );
+
+        let ask = event(then, asker, None, raised("And this?"));
+        let second = ask.id.clone();
+        s.apply(&ask);
+        let withdrawn = Known::AskWithdrawn(AskWithdrawn {
+            reason: "moot".into(),
+            answer: Some("drop it".into()),
+        });
+        s.apply(&event(now, asker, Some(&second), withdrawn));
+        let text = Card::of(&s, &second, now).unwrap().text();
+        assert!(text.starts_with(&format!("{second}  withdrawn,")), "{text}");
+        let end =
+            format!("withdrawn, by {asker}:\n  moot\nthe operator's answer in chat:\n  drop it\n");
+        assert!(text.ends_with(&end), "{text}");
+        assert!(Card::of(&s, "01NOSUCH", now).is_none());
+    }
 
     #[test]
     fn read_keeps_the_original_sender_and_time_and_sent_shows_unread_age() {
