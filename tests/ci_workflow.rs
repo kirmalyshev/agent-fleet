@@ -385,7 +385,7 @@ fn the_required_rust_jobs_run_on_every_pr() {
             .unwrap();
     for part in [
         "cargo test --no-run --message-format=json-render-diagnostics |\n",
-        "{ cargo test --no-fail-fast --bins 2>&1 || echo",
+        "{ if cargo test --no-fail-fast --bins 2>&1; then echo ok >\"$passed\"; fi; } |",
         "wait \"$others\" || failed=1\n",
         "exit \"$failed\"\n",
     ] {
@@ -524,6 +524,11 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
         ci_test("push", "cat", slow, fine).0,
         "a push is not red for it"
     );
+    assert!(!ci_test("push", "cat", "exit 101", fine).0);
+    assert!(!ci_test("pull_request", "cat", "exit 101", fine).0);
+    // Killed in the middle of a line, as for want of memory.
+    let killed = "printf 'test a::half'; exit 137";
+    assert!(!ci_test("pull_request", "cat", killed, fine).0);
 }
 
 /// #1563: what a pull request built must never be what `main` restores.

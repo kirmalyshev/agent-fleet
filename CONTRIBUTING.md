@@ -417,7 +417,8 @@ the tests on the Intel macOS runner image, without debug info, with the whole jo
 44 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
-beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
+beside the crate's own, from the moment they and the program are built: cargo is then still building
+the crate's test program. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
 which also downloads the pinned toolchain meanwhile); a pull request restores it. `main` restores
 only a cache of the same `Cargo.toml` and `Cargo.lock`, so that it saves no old results beside new
 ones; a `target/` restored over its limit (unpacked bytes) is named in a warning, and `main` then
@@ -427,7 +428,7 @@ host takes only a commit that it passed on. A PR that wants it before the merge 
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check. `agent-fleet merge` holds the
 merge for it where `[merge] label_checks` names the label (#1563).
-On a pull request it fails when a test prints that it has been running for over 60 seconds.
+On a pull request the `test` job also fails when a test prints that it has been running for over 60 seconds.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and at each release, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.
