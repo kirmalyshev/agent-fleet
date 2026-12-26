@@ -6,7 +6,7 @@
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
-use super::{Commands, Compaction, Offer, OneShot, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
 pub(super) const PROGRAM: Program = Program {
     // What a profile's `kind` says, and herdr's `agent start --kind`.
@@ -21,6 +21,8 @@ pub(super) const PROGRAM: Program = Program {
     queues_input: false,
     // `After` when its hook before a compaction also fires for one that then fails.
     compaction: Compaction::Before,
+    // Where it writes down what its answers cost, if the fleet can read it.
+    token_log: TokenLog::No,
     // Its folder in the user's cache dir: the sweep then takes it for no agent's.
     cache_dir: None,
     // The limit after which its turn is over: the work moves at once, without the stall grace.
@@ -121,11 +123,13 @@ fn the_template_answers_as_an_unknown_program_does() {
         commands,
         sign_in,
         skills,
+        token_log,
     } = PROGRAM;
     assert!(Program::of(kind).is_none(), "the template is no program");
     assert!(offered == Offer::No && !queues_input);
     assert!(compaction == Compaction::of(none));
     assert!(turn_prompt.is_none() && newline.is_none());
+    assert!(matches!(token_log, TokenLog::No));
     assert!(cache_dir.is_none() && ends_turn_with.is_none() && version_of.is_none());
     assert!(skills.is_none());
 

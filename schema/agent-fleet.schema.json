@@ -4441,7 +4441,7 @@
           "oneOf": [
             {
               "const": "program",
-              "description": "A program that does not tell its counts did some of the work.",
+              "description": "Some of the work is in no file the host counts.",
               "type": "string"
             },
             {
@@ -14062,7 +14062,7 @@
           "oneOf": [
             {
               "const": "program",
-              "description": "A program that does not tell its counts did some of the work.",
+              "description": "Some of the work is in no file the host counts.",
               "type": "string"
             },
             {

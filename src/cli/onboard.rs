@@ -491,7 +491,12 @@ pub(crate) async fn setup_fleet(ctx: Ctx, remove: bool, answers: Answers) -> Res
     if crate::forge::no_connected_repo_on_github() {
         missing.retain(|(program, _)| *program != "gh");
     }
-    steps::run(ctx, &dir, answers, agents, missing).await
+    let config = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let done = steps::run(ctx, &dir, answers, agents, missing).await;
+    if let Some(line) = crate::limits::off_line(config.as_deref()) {
+        println!("{line}");
+    }
+    done
 }
 
 /// `setup --check`. Ends the process with 1 while something is to fix.
@@ -527,6 +532,11 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
     }
     if looked.hub == Hub::Up {
         report.0.push(("Health", health(&looked.findings)));
+    }
+    // A fact, not something `setup` can fix.
+    let config = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    if let Some(line) = crate::limits::off_line(config.as_deref()) {
+        report.0.push(("Limits", vec![note(line)]));
     }
     print!("{}", report.render(std::io::stdout().is_terminal()));
     if report.to_fix() > 0 {

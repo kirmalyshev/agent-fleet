@@ -175,7 +175,7 @@ impl Hub {
             let tell = board_event(&ask, now, answer_tell(&to, id, "CHANGES", text));
             events.push(checked(tell)?);
         }
-        self.append_answer(events)?;
+        self.append_all(events)?;
         Ok(())
     }
 }

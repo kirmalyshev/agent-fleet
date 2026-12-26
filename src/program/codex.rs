@@ -2,7 +2,7 @@
 //! carry clock times.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
@@ -13,7 +13,7 @@ use super::screen::{
     Blocking, Lines, ProgramScreen, Screen, StateReader, USUAL, draft, prompt_glyph_shows,
 };
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
-use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program};
+use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const CODEX: Program = Program {
@@ -21,6 +21,7 @@ pub(super) const CODEX: Program = Program {
     process: "codex",
     offered: Offer::Rules,
     queues_input: false,
+    token_log: TokenLog::Rollouts(rollouts),
     compaction: Compaction::Before,
     cache_dir: Some("codex"),
     ends_turn_with: Some(StuckCause::Quota),
@@ -321,6 +322,14 @@ fn sessions() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| crate::tmpdir::home().map(|h| h.join(".codex")))
         .map(|d| d.join("sessions"))
+}
+
+/// `sessions`, for a `home` given: a test's stands in for the user's, and for `$CODEX_HOME`.
+fn rollouts(home: &Path) -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .filter(|_| !cfg!(test))
+        .map_or_else(|| home.join(".codex"), PathBuf::from)
+        .join("sessions")
 }
 
 /// The provider its `-c` arguments choose: a later one wins.
