@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Page, Route} from 'playwright';
 import type {Board} from '../src/board.ts';
-import {change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, proposedPage, WORDS, withGoals} from './goalsFixture.ts';
+import {agent, change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, history, noGoal, proposedPage, reached, WORDS, withGoals} from './goalsFixture.ts';
 import {fakeHub, overflow} from './harness.ts';
 
 let board: Board = withGoals();
@@ -12,6 +12,9 @@ let page = goalPage();
 let gift = proposedPage();
 const {open} = fakeHub((path, query) => {
   if (path === '/board') return board;
+  if (path === '/board/goals/history') return history();
+  if (path === '/board/goals/reached') return reached();
+  if (path === '/board/goals/none') return noGoal();
   if (path === '/board/goals/goal') return query?.get('id') === GIFT_ID ? gift : page;
 });
 beforeEach(() => {
@@ -131,14 +134,34 @@ test('a goal’s page on a phone has Change and no Start new; its lists keep it'
     await tab.getByRole('button', {name: 'Start new'}).waitFor();
   }));
 
-test('a question leads to its card in the Inbox, and an ended goal has no Change', () => {
+test('a question is answered on the goal’s page with the Inbox’s card, Undo included; an ended goal has no Change', () => {
   page = {...page, phase: 'reached'};
+  board = {...board, inbox: [{...board.inbox![0], ask: {...board.inbox![0].ask, question: 'What should the order button say?', options: ['Pay now', 'Order now']}}]};
   return at(goal, COMPUTER, async tab => {
-    await tab.getByRole('link', {name: 'Answer', exact: true}).waitFor();
-    assert.equal(await tab.getByRole('link', {name: 'Answer', exact: true}).getAttribute('href'), '#inbox/q1');
+    const card = tab.locator('[data-card="q1"]');
+    const answered: Record<string, unknown>[] = [];
+    await tab.route('**/board/answer', route => (answered.push(route.request().postDataJSON() as Record<string, unknown>), route.fulfill({json: {held: 'h1', until: new Date(Date.now() + 8000).toISOString()}})));
+    await card.getByText('Pay now').click();
+    await card.getByRole('button', {name: /Undo/}).waitFor();
+    await until(tab, () => answered.length === 1);
+    assert.equal(answered[0].answer, 'Pay now');
+    // The hub shows the held answer on the question, and drops it from the goal: the card stays.
+    board = {...board, inbox: [{...board.inbox![0], pending: {answer: 'Pay now', approve: false, held: 'h1', until: new Date(Date.now() + 8000).toISOString()}}]};
+    page = {...page, asks: [], waits: 0};
+    await tab.waitForTimeout(3500);
+    await card.getByRole('button', {name: /Undo/}).waitFor();
+    await fits(tab);
     assert.equal(await tab.getByRole('button', {name: 'Change', exact: true}).count(), 0);
   });
 });
+
+test('on a phone a question opens its screen, and Back returns to the goal', () =>
+  at(goal, PHONE, async tab => {
+    await tab.getByRole('link', {name: /What should the order button say/}).click();
+    await tab.getByRole('button', {name: 'Back', exact: true}).click();
+    await tab.getByRole('button', {name: 'Change', exact: true}).waitFor();
+    assert.match(tab.url(), /#goals\/goal/);
+  }));
 
 const proposed = `goals/${GIFT_ID}`;
 /** The board as a hub sends it while it holds "Not a goal". */
@@ -275,3 +298,163 @@ test('a goal whose lead is gone promises the lead nothing, and says the coordina
     await tab.getByText('The coordinator was told').first().waitFor();
   });
 });
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`the history of a goal, and an older version taken again, on ${name}`, () =>
+    at(goal, size, async (tab, sent) => {
+      await tab.getByRole('link', {name: 'History', exact: true}).click();
+      await tab.getByRole('heading', {name: 'History'}).waitFor();
+      await tab.getByText('Changed by checkout-lead, you said yes', {exact: false}).waitFor();
+      // Not on the current version, nor on one with the same words.
+      assert.equal(await tab.getByRole('button', {name: 'Take this one again'}).count(), 1);
+      await fits(tab);
+      await tab.getByRole('button', {name: 'Take this one again'}).click();
+      await tab.getByText('It becomes version 4. Versions 1 to 3 stay in the history. The lead is told.').waitFor();
+      await tab.getByRole('button', {name: 'Make it version 4'}).click();
+      await until(tab, () => sent.length === 1);
+      assert.deepEqual(without(sent[0]), {do: 'again', goal: CHECKOUT, on: 3, version: 2});
+      await tab.getByRole('dialog').waitFor({state: 'hidden'});
+    }));
+}
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`a goal given to another and moved to another project, on ${name}`, () =>
+    at(goal, size, async (tab, sent, answer) => {
+      await tab.getByRole('button', {name: 'Give to another'}).click();
+      await tab.getByRole('heading', {name: 'Who answers for this goal?'}).waitFor();
+      await fits(tab);
+      // Nobody chosen: the coordinator chooses, and the page says it was asked.
+      answer(200, {now: new Date().toISOString(), said: 'coordinator'});
+      await tab.getByRole('button', {name: 'Give', exact: true}).click();
+      await until(tab, () => sent.length === 1);
+      assert.deepEqual(without(sent[0]), {do: 'give', goal: CHECKOUT});
+      await tab.getByText('The coordinator was asked').first().waitFor();
+      await tab.getByRole('button', {name: 'Give to another'}).click();
+      await tab.getByRole('dialog').getByRole('combobox').click();
+      await tab.getByRole('option', {name: 'search-lead'}).click();
+      await tab.getByRole('button', {name: 'Give', exact: true}).click();
+      await until(tab, () => sent.length === 2);
+      assert.deepEqual(without(sent[1]), {do: 'give', goal: CHECKOUT, lead: 'agent:studio/acme/search-lead'});
+      await tab.getByRole('button', {name: 'Change'}).click();
+      await tab.getByRole('menuitem', {name: 'Move to another project'}).click();
+      // Nothing is chosen at first, and nothing can be pressed until something is.
+      assert.equal(await tab.getByRole('button', {name: 'Move', exact: true}).isDisabled(), true);
+      await tab.getByRole('dialog').getByRole('combobox').click();
+      await tab.getByRole('option', {name: 'search'}).click();
+      await tab.getByRole('button', {name: 'Move', exact: true}).click();
+      await until(tab, () => sent.length === 3);
+      assert.deepEqual(without(sent[2]), {do: 'move', goal: CHECKOUT, project: 'search'});
+    }));
+}
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`the reached goals of a project, and one opened again, on ${name}`, () =>
+    at('goals', size, async (tab, sent) => {
+      page = {...goalPage(), phase: 'reached'};
+      await tab.getByText('2 goals reached').click();
+      await tab.getByRole('link', {name: 'One address form is enough.'}).waitFor();
+      await fits(tab);
+      await tab.evaluate(to => void (location.hash = to), goal);
+      await tab.getByRole('button', {name: 'Reopen'}).click();
+      await until(tab, () => sent.length === 1);
+      assert.deepEqual(without(sent[0]), {do: 'reopen', goal: CHECKOUT});
+    }));
+}
+
+test('a history whose goal the hub does not give says so', () =>
+  at(goal, COMPUTER, async tab => {
+    page = undefined as never;
+    await tab.evaluate(to => void (location.hash = to), `${goal}/history`);
+    await tab.getByRole('heading', {name: 'No history to show'}).waitFor();
+  }, /404/));
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`work with no goal put under one, and a task taken off its goal, on ${name}`, () =>
+    at('goals', size, async (tab, sent) => {
+      await tab.getByRole('link', {name: /Work with no goal: 5 open tasks, 2 in work/}).click();
+      await tab.getByRole('heading', {name: 'Work with no goal'}).waitFor();
+      await tab.getByText('Update the payment library').waitFor();
+      await fits(tab);
+      await tab.getByRole('button', {name: 'Put under a goal'}).first().click();
+      assert.equal(await tab.getByRole('button', {name: 'Put it there'}).isDisabled(), true);
+      await tab.getByRole('dialog').getByRole('combobox').click();
+      // A goal of this project comes first.
+      await tab.getByRole('option').first().click();
+      await tab.getByRole('button', {name: 'Put it there'}).click();
+      await until(tab, () => sent.length === 1);
+      assert.deepEqual(without(sent[0]), {do: 'task', task: noGoal().tasks[0].id, goal: CHECKOUT});
+      await tab.evaluate(to => void (location.hash = to), goal);
+      await tab.getByRole('button', {name: 'Goal of “Card field: say what is wrong while it is typed”'}).click();
+      await tab.getByRole('menuitem', {name: 'Take it off this goal'}).click();
+      await until(tab, () => sent.length === 2);
+      assert.deepEqual(without(sent[1]), {do: 'task', task: goalPage().tasks.find(t => t.title.startsWith('Card field'))!.id});
+    }));
+}
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`the Inbox shows the goals that wait and a lead's new one, which is accepted, on ${name}`, () =>
+    at('inbox', size, async (tab, sent) => {
+      board.goals!.waiting = [
+        {kind: 'close', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead')},
+        {kind: 'wait', goal: {id: GIFT_ID, text: GIFT}, what: 'Check addresses in Ireland', pr: {number: 221, url: 'https://example.test/pr/221'}, since: new Date(Date.now() - 3 * 86_400_000).toISOString()},
+      ];
+      board.goals!.fresh = [{id: 'goal:sold-out', project: 'storefront', text: 'Nobody orders a thing we do not have.', known: 'For four weeks no order is cancelled for it.', version: 1, by: agent('stock-lead'), at: new Date(Date.now() - 12 * 60_000).toISOString()}];
+      await tab.getByText(/Goals that wait for you \d/).waitFor();
+      await tab.getByText('New goals, written by a lead 1').waitFor();
+      await fits(tab);
+      await tab.getByRole('button', {name: 'Accept', exact: true}).click();
+      await until(tab, () => sent.length === 1);
+      assert.equal(sent[0].do, 'accept');
+      assert.equal(sent[0].goal, 'goal:sold-out');
+    }));
+}
+
+test('a phone’s bar has Goals and the coordinator where the hub sends goals, and Agents is in More', () =>
+  at('goals', PHONE, async tab => {
+    const bar = tab.getByRole('navigation', {name: 'Views'});
+    for (const name of [/^Inbox/, 'Goals', 'Coordinator', 'Panes', 'More']) await bar.getByRole('link', {name}).waitFor();
+    assert.equal(await bar.getByRole('link', {name: 'Agents'}).count(), 0);
+    await bar.getByRole('link', {name: 'More'}).click();
+    await tab.getByRole('link', {name: /Agents/}).waitFor();
+  }));
+
+test('a task taken off its goal leaves the focus on the next one', () =>
+  at(goal, COMPUTER, async (tab, sent) => {
+    const name = 'Goal of “Card field: say what is wrong while it is typed”';
+    await tab.getByRole('button', {name}).click();
+    await tab.getByRole('menuitem', {name: 'Take it off this goal'}).click();
+    await until(tab, () => sent.length === 1);
+    page = {...page, tasks: page.tasks.filter(t => !t.title.startsWith('Card field'))};
+    await tab.getByRole('button', {name}).waitFor({state: 'detached'});
+    await until(tab, () => true);
+    assert.match(await tab.evaluate(async () => (await new Promise(done => setTimeout(done, 50)), document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent ?? '')), /^Goal of /);
+  }));
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`a sent text is moved from its goal to none, and the hub’s words are shown when it will not, on ${name}`, () =>
+    at('inbox', size, async (tab, sent, answer) => {
+      board = {...board, given: {...board.given!, sent: [{id: 't1', press: 'p1', text: 'People should be able to send things back', since: new Date().toISOString(), state: 'read', goal: {id: CHECKOUT, project: 'storefront', text: WORDS, version: 1, isNew: false}}]}};
+      await tab.getByRole('button', {name: 'Move', exact: true}).click();
+      await fits(tab);
+      assert.equal(await tab.getByRole('dialog').getByRole('button', {name: 'Move', exact: true}).isDisabled(), true);
+      await tab.getByRole('dialog').getByRole('combobox').click();
+      await tab.getByRole('option', {name: 'No goal'}).click();
+      answer(409, {error: 'it is under no goal', now: new Date().toISOString()});
+      await tab.getByRole('dialog').getByRole('button', {name: 'Move', exact: true}).click();
+      await tab.getByText('it is under no goal', {exact: false}).waitFor();
+      assert.deepEqual(without(sent[0]), {do: 'given', given: 't1', to: 'none'});
+      answer(200, {now: new Date().toISOString()});
+      await tab.getByRole('dialog').getByRole('button', {name: 'Move', exact: true}).click();
+      await tab.getByRole('dialog').waitFor({state: 'detached'});
+    }, /409/));
+}
+
+test('the Inbox counts no question where only a goal waits', () =>
+  at('inbox', COMPUTER, async tab => {
+    board = {...board, inbox: []};
+    board.goals!.waiting = [{kind: 'close', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead')}];
+    await tab.getByText('1 thing on goals waits for you.').waitFor();
+    // With only goals in it, the Inbox has no prompt field: Start new is how something is started.
+    await tab.getByRole('button', {name: /Start new/}).click();
+    await tab.getByRole('dialog').waitFor();
+  }));

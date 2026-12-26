@@ -289,7 +289,7 @@ pub struct Ask<'a> {
     /// The unit of every wait (1 s; the tests use 0): `mergeable` 5 × 6, checks 27 × 20, the
     /// merge's landing 5 × 3.
     pub tick: Duration,
-    /// How long one `gh` of the merge may run (`crate::forge::github::LIMIT`; a test uses less). One that
+    /// How long one `gh` of the merge may run (`crate::forge::LIMIT`; a test uses less). One that
     /// gives no answer refuses the merge.
     pub gh_limit: Duration,
 }
@@ -1128,13 +1128,21 @@ async fn gate_output(
     note: &Path,
     limit: Option<&crate::limits::Gate>,
 ) -> Result<std::process::Output> {
+    // A gate builds and tests: below the person's own programs (#2367). The limit's wrap goes
+    // inside the lower class, which all it starts inherits.
+    let lower = crate::fleet_config::lowers();
     let mut cmd = match limit.and_then(|l| l.wrap.split_first()) {
         Some((first, rest)) => {
-            let mut c = tokio::process::Command::new(first);
+            let mut c = tokio::process::Command::from(crate::platform::class_command(
+                first.as_ref(),
+                lower,
+            ));
             c.args(rest).arg(script);
             c
         }
-        None => tokio::process::Command::new(script),
+        None => {
+            tokio::process::Command::from(crate::platform::class_command(script.as_os_str(), lower))
+        }
     };
     cmd.arg(head)
         .current_dir(cwd)
@@ -1493,7 +1501,7 @@ async fn run_gate(
 
 /// The gate of one `agent-fleet job-run` (#1412).
 pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync)) -> Result<()> {
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     let checkout = || Ok(s.checkout.clone());
     let ask = Ask {
         gh: &gh,
@@ -1508,7 +1516,7 @@ pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync
         machine: &Config::default(),
         checkout: &checkout,
         tick: Duration::from_secs(1),
-        gh_limit: crate::forge::github::LIMIT,
+        gh_limit: crate::forge::LIMIT,
     };
     // Not `println!`: a job goes on when its log cannot be written (#2272).
     let say = |l| {
@@ -2604,11 +2612,7 @@ esac
             let gh = self.dir.path().join("gh").display().to_string();
             // Only a call that hangs is waited out: no other test depends on the machine's speed.
             let hangs = self.dir.path().join("hang").exists();
-            let gh_limit = if hangs {
-                HANG
-            } else {
-                crate::forge::github::LIMIT
-            };
+            let gh_limit = if hangs { HANG } else { crate::forge::LIMIT };
             let checkout = self.dir.path().join("checkout");
             let said = std::sync::Mutex::new(vec![]);
             let co = move || Ok(checkout.clone());
