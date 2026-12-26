@@ -1573,6 +1573,11 @@ The log is the record, so most numbers are read off it; the hub stamps each even
 time, and the host agent reports its own vitals in `host.health.stats`. `agent-fleet stats --log`
 shows them, `GET /stats` returns them as JSON.
 
+A window holds the events whose `ts` is in it. For it the hub reads the log from the first event
+that arrived up to 5 minutes before the window, and before that only `agent.up` and `agent.down`,
+for who is down now. So an event stamped by a clock more than 5 minutes ahead, which arrived
+before that margin, is not counted.
+
 A tell a host digest stands for (`closes`) is delivered when the digest is, and read when the
 digest is read; the latencies time the digest's ring only. A tell still undelivered whose recipient is down now counts as `closed`. `lost` is
 the rest after 10 minutes, each listed in `lost_tells` with why; a `msg.sent` the fold refused is

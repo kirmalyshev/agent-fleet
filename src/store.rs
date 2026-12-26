@@ -231,20 +231,60 @@ impl Store {
         WHERE seq > ?1 AND (standing IS NULL OR standing = 'local') ORDER BY seq LIMIT ?2";
     const CURSOR_SQL: &str = "SELECT seq FROM events WHERE id = ?1";
 
-    /// Every event with the time it reached this store (unix ms; `None` for rows older than
-    /// the column).
-    pub fn all_with_arrival(&self) -> Result<Vec<(Event, Option<i64>)>> {
+    /// Gives `each`, in log order: every event of `types` that arrived before `from_ms` (unix
+    /// ms), then every event after those, each with its arrival time (`None` where unknown).
+    /// No other row is parsed, and one row at a time is held.
+    ///
+    /// The cut is by arrival, not by id: a host derives some ids from an older time, and a
+    /// spooled event keeps its old one. Arrival rises with `seq`. A row with no arrival time
+    /// (older than the column) is skipped only when a later row arrived before `from_ms`.
+    pub fn arrived_from(
+        &self,
+        from_ms: i64,
+        types: &[&str],
+        mut each: impl FnMut(Event, Option<i64>),
+    ) -> Result<()> {
+        let cut = self.last_before(from_ms)?;
+        for (seq, e) in self.of_types(types, 0, "", usize::MAX)? {
+            if seq <= cut {
+                each(e, None);
+            }
+        }
         let mut stmt = self
             .conn
-            .prepare_cached("SELECT json, at FROM events ORDER BY seq")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
-        })?;
-        rows.map(|row| {
-            let (json, at) = row?;
-            Ok((serde_json::from_str(&json)?, at))
-        })
-        .collect()
+            .prepare_cached("SELECT json, at FROM events WHERE seq > ?1 ORDER BY seq")?;
+        let mut rows = stmt.query([cut])?;
+        while let Some(r) = rows.next()? {
+            let json = r.get_ref(0)?.as_str()?;
+            each(serde_json::from_str(json)?, r.get(1)?);
+        }
+        Ok(())
+    }
+
+    /// The first row with an arrival time from `seq` on.
+    const TIMED_SQL: &str =
+        "SELECT seq, at FROM events WHERE seq >= ?1 AND at IS NOT NULL ORDER BY seq LIMIT 1";
+
+    /// The position of the last row that arrived before `from_ms`, 0 for none: a binary search
+    /// on `seq`, for `at` has no index.
+    fn last_before(&self, from_ms: i64) -> Result<i64> {
+        let mut timed = self.conn.prepare_cached(Self::TIMED_SQL)?;
+        let (mut low, mut high): (i64, i64) =
+            self.conn
+                .query_row("SELECT 0, COALESCE(MAX(seq), 0) FROM events", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+        while low < high {
+            let mid = low + (high - low + 1) / 2;
+            let found: Option<(i64, i64)> = timed
+                .query_row([mid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            match found {
+                Some((seq, at)) if at < from_ms => low = seq,
+                _ => high = mid - 1,
+            }
+        }
+        Ok(low)
     }
 
     pub fn bytes(&self) -> Result<u64> {
@@ -599,8 +639,9 @@ mod tests {
             .unwrap();
         let s = Store::open(&db).unwrap();
         s.append(&ev(1)).unwrap();
-        let rows = s.all_with_arrival().unwrap();
-        assert!(rows[0].1.is_some());
+        let mut arrival = None;
+        s.arrived_from(0, &[], |_, at| arrival = at).unwrap();
+        assert!(arrival.is_some());
         assert!(Store::open(&db).is_ok(), "the column is added once");
     }
 
@@ -614,6 +655,7 @@ mod tests {
         for (sql, args) in [
             (Store::TAIL_SQL, params![0, i64::MAX]),
             (Store::CURSOR_SQL, params![""]),
+            (Store::TIMED_SQL, params![1]),
         ] {
             let detail: Vec<String> = s
                 .conn
@@ -628,6 +670,55 @@ mod tests {
                 "{sql}: {detail:?}"
             );
         }
+    }
+
+    /// #2339: a read from a time parses only what arrived since, plus the asked types; a row
+    /// with no arrival time is not lost.
+    #[test]
+    fn arrived_from_reads_the_tail_and_the_asked_types_before_it() {
+        let s = Store::memory().unwrap();
+        // Arrival per row; 0 is a row from before the column.
+        let at = [0, 0, 100, 200, 0, 300, 400, 0, 500];
+        for (i, at) in at.iter().enumerate() {
+            s.append(&ev(i as u32)).unwrap();
+            let at = (*at > 0).then_some(*at);
+            s.conn
+                .execute(
+                    "UPDATE events SET at = ?1 WHERE seq = ?2",
+                    params![at, i as i64 + 1],
+                )
+                .unwrap();
+        }
+        let read = |from: i64, types: &[&str]| {
+            let mut got = Vec::new();
+            s.arrived_from(from, types, |e, _| got.push(e.task.unwrap()))
+                .unwrap();
+            got
+        };
+        let tasks =
+            |ns: std::ops::Range<u32>| ns.map(|n| format!("task:p/{n}")).collect::<Vec<_>>();
+        assert_eq!(read(0, &[]), tasks(0..9), "nothing arrived before 0");
+        assert_eq!(read(100, &[]), tasks(0..9), "the untimed rows stay");
+        assert_eq!(
+            read(300, &[]),
+            tasks(4..9),
+            "an untimed row after the cut stays"
+        );
+        assert_eq!(read(301, &[]), tasks(6..9));
+        assert_eq!(read(501, &[]), tasks(9..9));
+
+        // A row before the cut that is not of an asked type is never parsed.
+        s.conn
+            .execute(
+                "UPDATE events SET json = 'no json', type = 'x' WHERE seq = 4",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            read(301, &["task.created"])[..3],
+            ["task:p/0", "task:p/1", "task:p/2"]
+        );
+        assert_eq!(read(301, &["task.created"]).len(), 8);
     }
 
     #[test]
