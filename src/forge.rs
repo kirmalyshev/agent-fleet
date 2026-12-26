@@ -20,6 +20,10 @@ mod open;
 mod reads;
 mod writes;
 
+pub use github::orphans::{
+    close_orphan_pr, open_prs_of_branch, orphan_issues, orphan_merged_prs, orphan_open_prs,
+    orphan_pr_now,
+};
 pub use open::{Check, OpenPr, Pr};
 pub use reads::*;
 pub use writes::*;
