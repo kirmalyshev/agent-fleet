@@ -40,6 +40,7 @@ pub(super) const CLAUDE: Program = Program {
         args: Some(args),
         log_flag: None,
         resume: Some(resume),
+        transcript: Some(transcript),
         resume_word: "--resume",
         command_env: Some("CLAUDE_ENV_FILE"),
         coordinator: Coordinator::PromptFile,
@@ -230,6 +231,28 @@ fn endpoint(_: &[String], env: &BTreeMap<String, String>) -> Option<Endpoint> {
     })
 }
 
+/// Claude Code keeps a session as `projects/<folder>/<id>.jsonl`, and `--resume <id>` finds it
+/// from any folder (seen on 2.1.358: its own, one below, a linked worktree, an unrelated one).
+/// `Some(false)` only when a `projects` dir was read and no folder that could be read has it.
+fn transcript(config_dirs: &[std::path::PathBuf], session: &str) -> Option<bool> {
+    let file = format!("{session}.jsonl");
+    let mut read = false;
+    for dir in config_dirs {
+        let folders = match std::fs::read_dir(dir.join("projects")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            r => r.ok()?,
+        };
+        for folder in folders {
+            let folder = folder.ok()?.path();
+            if folder.is_dir() && folder.join(&file).try_exists().ok()? {
+                return Some(true);
+            }
+        }
+        read = true;
+    }
+    read.then_some(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +361,27 @@ mod tests {
         assert!(!claude_ready(
             "  Welcome! Please log in.\n ❯ 1. Claude account\n"
         ));
+    }
+
+    #[test]
+    fn a_transcript_is_found_under_any_folder_of_any_config_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (none, a, b) = (
+            tmp.path().join("none"),
+            tmp.path().join("a"),
+            tmp.path().join("b"),
+        );
+        std::fs::create_dir_all(a.join("projects/-x")).unwrap();
+        std::fs::write(a.join("projects/a-file"), "").unwrap();
+        std::fs::create_dir_all(b.join("projects/-y")).unwrap();
+        std::fs::write(b.join("projects/-y/s1.jsonl"), "").unwrap();
+        let dirs = [none.clone(), a.clone(), b];
+        assert_eq!(transcript(&dirs, "s1"), Some(true));
+        assert_eq!(transcript(&dirs, "s2"), Some(false));
+        // No `projects` dir read at all says nothing.
+        assert_eq!(transcript(&[none], "s1"), None);
+        // One that cannot be read says nothing either.
+        std::fs::write(tmp.path().join("projects"), "").unwrap();
+        assert_eq!(transcript(&[tmp.path().into(), a], "s1"), None);
     }
 }

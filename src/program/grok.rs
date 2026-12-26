@@ -40,6 +40,7 @@ pub(super) const PROGRAM: Program = Program {
         args: None,
         log_flag: None,
         resume: None,
+        transcript: None,
         resume_word: "--resume",
         command_env: None,
         coordinator: Coordinator::No,

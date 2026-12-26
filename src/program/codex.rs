@@ -43,6 +43,7 @@ pub(super) const CODEX: Program = Program {
         args: Some(args),
         log_flag: None,
         resume: Some(resume),
+        transcript: None,
         resume_word: "resume",
         command_env: None,
         coordinator: Coordinator::No,

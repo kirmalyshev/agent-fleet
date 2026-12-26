@@ -94,6 +94,7 @@ const CAREFUL: Program = Program {
         args: None,
         log_flag: None,
         resume: None,
+        transcript: None,
         resume_word: "--resume",
         command_env: None,
         coordinator: Coordinator::No,
@@ -467,12 +468,14 @@ mod tests {
             args,
             log_flag,
             resume,
+            transcript,
             resume_word,
             command_env,
             coordinator,
             strongest,
             t3code,
         } = start;
+        assert!(transcript.is_none());
         assert!(strongest.is_empty());
         assert!(setup == Setup::Untouched && before_brief == BeforeBrief::Nothing);
         assert!(home.is_none() && args.is_none() && log_flag.is_none());
