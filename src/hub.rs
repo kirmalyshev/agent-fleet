@@ -67,6 +67,8 @@ pub struct Hub {
     /// The log's path when the store has one: `/stats` opens a read-only twin on it, so the
     /// whole-log fold never sits inside this lock (#774).
     db: Option<PathBuf>,
+    /// The presses of the goals page the hub remembers (#2191).
+    goal_presses: goals::press::Presses,
     /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
     images_version: u64,
     /// Events applied since the log opened, counted here instead of scanning SQLite per poll.
@@ -356,6 +358,7 @@ impl Hub {
             files: None,
             phones: None,
             fetchers: Default::default(),
+            goal_presses: Default::default(),
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
@@ -758,7 +761,7 @@ impl Hub {
             if !events.is_empty() {
                 events.insert(0, e.into_event());
                 let id = events[0].id.clone();
-                self.append_answer(events)?;
+                self.append_all(events)?;
                 return Ok(Accepted {
                     id,
                     duplicate: false,
@@ -804,7 +807,7 @@ impl Hub {
         tell.id = d.msg.clone();
         let tell = checked(tell)?;
         let id = answered.id.clone();
-        self.append_answer(vec![tell, answered])?;
+        self.append_all(vec![tell, answered])?;
         Ok(Accepted {
             id,
             duplicate: false,
@@ -859,7 +862,7 @@ impl Hub {
             Answerable::New { open, prior, said } => {
                 let events =
                     self.answer_events(ask, &open, prior.as_deref(), answer.trim(), said, now)?;
-                self.append_answer(events)
+                self.append_all(events)
             }
         }
     }
@@ -1382,13 +1385,13 @@ impl Hub {
         events.into_iter().map(checked).collect()
     }
 
-    /// Appends an answer's events together: the log has the answer and its tell, or neither.
-    fn append_answer(&mut self, events: Vec<event::Event>) -> Result<Accepted, Reject> {
+    /// Appends `events` in one transaction and folds them: the log has all of them or none.
+    fn append_all(&mut self, events: Vec<event::Event>) -> Result<Accepted, Reject> {
         self.store
             .bulk(&events)
             .map_err(|e| Reject::Internal(e.to_string()))?;
         self.events += events.len() as u64;
-        let mut last = Err(Reject::Internal("an answer writes no event".into()));
+        let mut last = Err(Reject::Internal("no event to write".into()));
         for e in events {
             last = self.applied(e);
         }
@@ -1533,7 +1536,7 @@ impl Hub {
                     },
                     now,
                 )
-                .and_then(|events| self.append_answer(events));
+                .and_then(|events| self.append_all(events));
             if let Err(e) = sent {
                 eprintln!("agent-fleet hub: the held answer to {ask} was not sent: {e:?}");
                 all = false;
@@ -1645,7 +1648,8 @@ async fn send_due_forever(hub: Shared) {
             let mut hub = hub.lock().unwrap();
             let now = chrono::Utc::now();
             hub.hand_on(now);
-            hub.send_due(now)
+            let closed = hub.close_held_goals(now);
+            hub.send_due(now) && closed
         };
         tokio::time::sleep(if all { SEND_POLL } else { SEND_RETRY }).await;
     }
@@ -2305,6 +2309,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
         .route("/board/dismiss", post(post_dismiss))
+        .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
         .route("/board/panes", get(panes::get_panes))
         .route(
@@ -2745,7 +2750,7 @@ fn board_json(
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
-    if let Some(goals) = goals::board(s, now) {
+    if let Some(goals) = goals::board(s, &hub.goal_presses.held, now) {
         put(&mut body, b",\"goals\":", &goals)?;
     }
     if hub.pane_message_field {
@@ -3177,7 +3182,7 @@ async fn get_stats(AxState(hub): AxState<Shared>, Query(q): Query<Window>) -> Re
     {
         return stats_response(&hub, (**log).clone());
     }
-    // The window fold deserializes every row of the log — seconds on a fleet's log. It runs on
+    // A long window deserializes much of the log — seconds on a fleet's log. It runs on
     // a blocking thread with the gate's guard riding in the closure, so a caller going away
     // never lets a second fold stack on; for a file-backed hub it reads a read-only twin of
     // the log, so it holds neither a worker nor the hub lock.
@@ -3204,35 +3209,23 @@ fn stats_response(hub: &Shared, log: Value) -> Response {
     }
 }
 
-/// The log's share of `GET /stats` — the window fold where the log is: on a read-only twin of
-/// a file-backed store, so it never sits inside the lock; a store with no file (tests) reads
-/// the live one under it.
+/// The log's share of `GET /stats`: the window's part of the log, on a read-only twin of a
+/// file-backed store, so it never sits inside the lock; a store with no file (tests) reads the
+/// live one under it.
 fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     let (db, state) = {
         let mut h = hub.lock().unwrap();
         h.stats_folds += 1;
         (h.db.clone(), h.state.clone())
     };
+    let mut fold = stats::Window::new(chrono::Utc::now(), window);
+    let from = fold.read_from_ms();
+    let mut read = |s: &Store| s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| fold.add(e, at));
     match db {
-        Some(db) => {
-            let store = Store::open_readonly(&db)?;
-            Ok(json!(stats::compute(
-                &store.all_with_arrival()?,
-                &state,
-                chrono::Utc::now(),
-                window,
-            )))
-        }
-        None => {
-            let h = hub.lock().unwrap();
-            Ok(json!(stats::compute(
-                &h.store.all_with_arrival()?,
-                &state,
-                chrono::Utc::now(),
-                window,
-            )))
-        }
+        Some(db) => read(&Store::open_readonly(&db)?)?,
+        None => read(&hub.lock().unwrap().store)?,
     }
+    Ok(json!(fold.finish(&state)))
 }
 
 /// The space retires and sweeps freed (#1715). The first answer reads every record of the log
@@ -5307,6 +5300,45 @@ mod tests {
             answer = get("").await;
         }
         assert!(answer.contains("a title of o/b"), "{answer}");
+    }
+
+    /// #2339: `/stats` parses what arrived since the window (and the margin before it), not the
+    /// whole log.
+    #[test]
+    fn stats_reads_the_window_and_not_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let store = Store::open(&db).unwrap();
+        store
+            .bulk(&(0..3).map(task_event).collect::<Vec<_>>())
+            .unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let now = chrono::Utc::now();
+        let ago = |s: i64| now.timestamp_millis() - s * 1000;
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        // An old row no reader of this window may parse; then one that a clock 2 minutes ahead
+        // stamped inside the window though it arrived before it.
+        raw.execute(
+            "UPDATE events SET at = ?1, json = 'no json' WHERE seq = 1",
+            [ago(7200)],
+        )
+        .unwrap();
+        let mut early = task_event(1);
+        early.ts = now - chrono::Duration::seconds(3500);
+        raw.execute(
+            "UPDATE events SET at = ?1, json = ?2 WHERE seq = 2",
+            rusqlite::params![ago(3720), serde_json::to_string(&early).unwrap()],
+        )
+        .unwrap();
+        let mut late = task_event(2);
+        late.ts = now;
+        raw.execute(
+            "UPDATE events SET json = ?1 WHERE seq = 3",
+            [serde_json::to_string(&late).unwrap()],
+        )
+        .unwrap();
+        let log = log_fold(&shared, chrono::Duration::seconds(3600)).unwrap();
+        assert_eq!(log["events"], 2, "{log}");
     }
 
     /// #774: `/stats` folds the whole log; on a fleet's log that is seconds, all of it spent
@@ -8773,6 +8805,19 @@ console.log("ok");
     /// Whether a hub with this `hub_file` and `[phones]` opened the phones' port, which makes
     /// its key before anything else is served.
     async fn phones_opened(own_db: bool, listen_for_phones: bool) -> bool {
+        // A free port is let go here and bound by the hub later: another test can take it in
+        // between (#2333), so a hub that ends early is said and started again on another.
+        for attempt in 1..=5 {
+            match phones_opened_once(own_db, listen_for_phones).await {
+                Ok(opened) => return opened,
+                Err(e) => eprintln!("hub ended early, attempt {attempt}: {e}"),
+            }
+        }
+        panic!("the hub ended early 5 times");
+    }
+
+    /// `Err`: what `serve` returned before it answered.
+    async fn phones_opened_once(own_db: bool, listen_for_phones: bool) -> Result<bool, String> {
         let dir = tempfile::tempdir().unwrap();
         let free = || {
             std::net::TcpListener::bind("127.0.0.1:0")
@@ -8787,12 +8832,15 @@ console.log("ok");
             name: None,
         });
         let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        // This hub's own, so that no other test's hub on the port is taken for it.
+        let token = dir.path().display().to_string();
+        let tokens = Tokens::new(token.clone());
         let task = tokio::spawn(async move {
             serve(
                 &[board],
                 &db,
                 own_db.then_some(hub_file.as_path()),
-                Tokens::new("t".into()),
+                tokens,
                 Default::default(),
                 "h".into(),
                 "i".into(),
@@ -8800,17 +8848,22 @@ console.log("ok");
             )
             .await
         });
-        let page = format!("http://{board}/");
+        let state = reqwest::Client::new()
+            .get(format!("http://{board}/state"))
+            .bearer_auth(token);
         for _ in 0..500 {
-            if reqwest::get(&page).await.is_ok() {
-                break;
+            if task.is_finished() {
+                return Err(format!("{:?}", task.await));
+            }
+            let ours = state.try_clone().unwrap().send().await;
+            if ours.is_ok_and(|r| r.status().is_success()) {
+                let opened = dir.path().join("phone-key").exists();
+                task.abort();
+                return Ok(opened);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(reqwest::get(&page).await.is_ok(), "the hub serves");
-        let opened = dir.path().join("phone-key").exists();
-        task.abort();
-        opened
+        panic!("the hub runs and does not answer");
     }
 
     #[tokio::test]

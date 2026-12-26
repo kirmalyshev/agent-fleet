@@ -4717,7 +4717,8 @@ pub(crate) mod tests {
             Config {
                 host: "h".into(),
                 session: "s".into(),
-                mux: crate::mux::Mux::T3Code(t3.clone()),
+                // As every host has it: behind the joined port.
+                mux: crate::mux::Mux::T3Code(t3.clone()).with_seat(dir.path(), "s", "i"),
                 replica: dir.path().join("replica.db"),
                 data_dir: dir.path().to_path_buf(),
                 repos: Vec::new(),

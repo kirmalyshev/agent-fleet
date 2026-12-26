@@ -1209,6 +1209,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     }),
             );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
+            let kept = ctx.paths.dir.join(retire::KEPT_DIR);
+            f.extend(doctor::bundle_findings(&ctx.host_name(), &kept));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 for checkout in crate::fleet_config::registered(&d)?.into_values() {
