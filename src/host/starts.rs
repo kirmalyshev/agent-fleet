@@ -32,6 +32,8 @@ pub(super) struct Looked {
     others: HashMap<String, Option<String>>,
     /// The agents seen running without the fleet's settings and with no good record.
     bare: HashSet<String>,
+    /// The agents whose lead was told: also here, for when [`TOLD`] cannot be written.
+    told: BTreeSet<String>,
 }
 
 /// The agents whose lead was told they cannot be put right, kept over a restart of the host.
@@ -178,7 +180,7 @@ impl Host {
 
     /// One message to the lead for each agent that cannot be put right for want of a good
     /// record: it runs bare, or it is down with an open task. A healthy one is `doctor`'s line.
-    async fn tell_unrecorded(&self, state: &State, looked: &Looked) {
+    async fn tell_unrecorded(&self, state: &State, looked: &mut Looked) {
         let data = &self.cfg.data_dir;
         let path = data.join(TOLD);
         let mut told: BTreeSet<String> = std::fs::read(&path)
@@ -186,8 +188,7 @@ impl Host {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         let before = told.clone();
-        // A good record since, or forgotten: a later loss is told again.
-        told.retain(|a| state.agents.remembers(a) && crate::starts::wanting(data, a).is_some());
+        told.extend(looked.told.iter().cloned());
         let bare = looked
             .bare
             .iter()
@@ -206,6 +207,12 @@ impl Host {
             })
             .map(|a| (a, "is down with an open task"));
         let wanted: BTreeMap<&str, &str> = bare.chain(down).collect();
+        // A later loss is told again only after a good record, or once it is neither wanted
+        // here nor remembered: an agent that never came up is wanted and not remembered.
+        told.retain(|a| {
+            crate::starts::wanting(data, a).is_some()
+                && (wanted.contains_key(a.as_str()) || state.agents.remembers(a))
+        });
         for (agent, how) in wanted {
             let Some(why) = crate::starts::wanting(data, agent) else {
                 continue;
@@ -234,6 +241,7 @@ impl Host {
                 told.insert(agent.into());
             }
         }
+        looked.told.clone_from(&told);
         if told != before
             && let Err(e) = serde_json::to_vec(&told)
                 .map_err(std::io::Error::from)
@@ -400,13 +408,7 @@ impl Host {
         let names: Vec<&str> = state.scratch_names(agent).collect();
         let scratch_dirs: Vec<PathBuf> =
             names.iter().filter_map(|a| crate::tmpdir::dir(a)).collect();
-        let mut dirs = scratch_dirs.clone();
-        dirs.extend(self.cfg.config_dir.as_ref().map(|d| d.join("lean")));
-        let own = Own {
-            dirs,
-            data: data.clone(),
-        };
-
+        let own = self.own(state, agent);
         if !own.settings_in(&run.args) {
             return None;
         }
