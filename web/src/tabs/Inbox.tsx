@@ -812,7 +812,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       <>
         <Heading level={4} accessibilityLevel={2} color="secondary">Answered</Heading>
         {cards(items)}
-        {chatAnswers.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={ask => void retakeAsk(ask)} />)}
+        {chatAnswers.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={retakeAsk} />)}
       </>
     );
   const hasNone = !live.length && !sent.length && !chatAnswers.length;

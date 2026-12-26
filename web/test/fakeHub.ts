@@ -88,6 +88,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   const delivered: {ask: string; answer: string}[] = [];
   const tasks: {press: string; text: string}[] = [];
   const retaken: string[] = [];
+  let refusesRetake = false;
   const given: NonNullable<Board['given']> = {coordinator: 'agent:studio/acme/coordinator', sent: []};
   const timers = new Set<NodeJS.Timeout>();
   const csp = read('../../src/board-csp.txt');
@@ -152,6 +153,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       return json(200, {id: given.sent[0].id, duplicate: false});
     }
     if (path === '/board/retake') {
+      if (refusesRetake) return json(409, {error: 'neither the asker, its lead nor a coordinator is up to ask again'});
       const answer = given.chats?.answered.find(a => a.ask === body.ask);
       if (!answer) return json(400, {error: `${body.ask} has no answer from a chat`});
       retaken.push(answer.ask);
@@ -198,6 +200,9 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
     },
     tasks,
     retaken,
+    refuseRetake() {
+      refusesRetake = true;
+    },
     /** The hub serves page `name` from now on; `copy` is what a load then gets, if not that. */
     page(name: string | null, copy = name) {
       serves = name;

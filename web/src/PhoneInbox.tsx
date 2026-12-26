@@ -193,7 +193,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
             }}
           />
         ))}
-      {board.given?.chats?.answered.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={ask => void retakeAsk(ask)} />)}
+      {board.given?.chats?.answered.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={retakeAsk} />)}
       <Agents board={board} skew={skew} />
     </VStack>
   );

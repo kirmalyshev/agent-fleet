@@ -6255,6 +6255,7 @@ console.log("ok");
                 disk: None,
                 repos: vec!["o/r".into()],
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
@@ -8287,6 +8288,26 @@ console.log("ok");
                 .refuses_chat_answer(chat, &of_host, Some("x"))
                 .is_some()
         );
+
+        // A question passed on is read for its rule and its pull request as the card is.
+        let worker = "agent:h/s/worker";
+        for (extra, why) in [
+            (serde_json::json!({ "rule": "merge approval" }), "rule"),
+            (serde_json::json!({ "reference": "o/r#7" }), "pull request"),
+        ] {
+            let mut question = serde_json::json!({ "question": "may I?", "addressee": lead });
+            for (k, v) in extra.as_object().unwrap() {
+                question[k] = v.clone();
+            }
+            let question = raise(&mut h, worker, question);
+            let passing = raise(
+                &mut h,
+                lead,
+                card(serde_json::json!({ "passes": [question] })),
+            );
+            let said = refused(close(&mut h, chat, &passing, Some("blue")));
+            assert!(said.contains(why), "{extra}: {said}");
+        }
 
         close(&mut h, chat, &id, Some("blue, \"like\" $HOME")).unwrap();
         let Some(crate::state::AskState::Withdrawn(w)) = h.state.asks.get(&id) else {

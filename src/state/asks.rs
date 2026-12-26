@@ -644,7 +644,16 @@ impl State {
             lines.into_iter().any(|l| parse_command_line(l).is_some())
         };
         let rule = card.rule.as_deref().map(str::trim).unwrap_or_default();
-        let of_a_pr = |r: &String| self.prs.contains_key(&r.to_ascii_lowercase());
+        let allowed = |rule: &str| CHAT_RULES.iter().any(|r| r.eq_ignore_ascii_case(rule));
+        // A question passed on needs no rule; one it does name is read as the card's is.
+        let bad_rule = |ask: &Ask| {
+            let rule = ask.rule.as_deref().map(str::trim).unwrap_or_default();
+            !rule.is_empty() && !allowed(rule)
+        };
+        let of_a_pr = |ask: &Ask| {
+            let reference = ask.reference.as_deref();
+            reference.is_some_and(|r| self.prs.contains_key(&r.to_ascii_lowercase()))
+        };
         if answer.is_none_or(|a| a.trim().is_empty()) {
             Some("a chat closes a question only with the person's words")
         } else if !of_task(card) && !passed.iter().any(|a| of_task(a)) {
@@ -657,9 +666,9 @@ impl State {
             Some("it has a command to run")
         } else if !card.note_options.is_empty() {
             Some("it has a choice that needs a note on the board")
-        } else if card.reference.as_ref().is_some_and(of_a_pr) {
+        } else if of_a_pr(card) || passed.iter().any(|a| of_a_pr(a)) {
             Some("it is about a pull request")
-        } else if !CHAT_RULES.iter().any(|r| r.eq_ignore_ascii_case(rule)) {
+        } else if !allowed(rule) || passed.iter().any(|a| bad_rule(a)) {
             Some("its rule is not one a chat may answer under")
         } else {
             None

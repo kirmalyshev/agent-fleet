@@ -173,8 +173,10 @@ pub fn hosts(s: &State, now: DateTime<Utc>) -> String {
             "{name:<18} {load:>15} {mem:>15} {:>17} {:>8}  {}",
             format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total)),
             ago(now, h.ts),
-            h.mux_down
+            h.away
                 .iter()
+                .filter(|_| crate::doctor::host_live(h.ts, now))
+                .chain(&h.mux_down)
                 .chain(&pressure)
                 .cloned()
                 .collect::<Vec<_>>()
@@ -1429,6 +1431,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,

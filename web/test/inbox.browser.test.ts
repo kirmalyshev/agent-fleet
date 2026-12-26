@@ -687,6 +687,22 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
         {width},
       ));
 
+    test(`#2192: a refused 'This was not me' says so on its row, at ${width} px`, () =>
+      open(
+        async (page, hub) => {
+          hub.refuseRetake();
+          hub.given(g => void (g.chats = {tasks: [], answered: [{ask: 'x', question: 'Blue or green?', answer: 'green', chat: 'abc', again: false}]}));
+          const press = page.getByRole('button', {name: 'This was not me'});
+          await soon(page, press.waitFor());
+          await press.click();
+          await page.getByText('Not taken back: neither the asker, its lead nor a coordinator is up to ask again').waitFor();
+          assert.equal(await press.isDisabled(), false, 'it can be pressed again');
+          assert.deepEqual(hub.retaken, []);
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+        },
+        {width},
+      ));
+
     test(`#1535: under a sent task its agents stand as a tree, each with its machine and state, at ${width} px`, () =>
       open(
         async (page, hub) => {
