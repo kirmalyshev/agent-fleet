@@ -849,12 +849,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         bail!("not in a git checkout");
                     };
                     // No GitHub origin: there is no pull request to show beside an agent.
-                    let prs = crate::fleet_config::slug_of(&repo).map_or_else(Vec::new, |slug| {
-                        prs::open_prs(&slug, false).unwrap_or_else(|e| {
-                            eprintln!("agent-fleet: gh failed, PRs unknown: {e:#}");
+                    let prs = match crate::fleet_config::slug_of(&repo) {
+                        Some(slug) => prs::open_prs(&slug, false).await.unwrap_or_else(|e| {
+                            eprintln!("agent-fleet: PRs unknown: {e:#}");
                             Vec::new()
-                        })
-                    });
+                        }),
+                        None => Vec::new(),
+                    };
                     let repo = repo.to_string_lossy();
                     print!(
                         "{}",
@@ -862,13 +863,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     );
                 }
                 dev::Cmd::Prs => {
-                    let repos: Vec<_> = worktree::repos(registered, &s, &host, here, None)?
-                        .into_iter()
-                        .map(|(slug, dir)| {
-                            let prs = prs::open_prs(&slug, true);
-                            (slug, dir, prs)
-                        })
-                        .collect();
+                    let found = worktree::repos(registered, &s, &host, here, None)?;
+                    let mut repos = Vec::new();
+                    for (slug, dir) in found {
+                        let prs = prs::open_prs(&slug, true).await;
+                        repos.push((slug, dir, prs));
+                    }
                     print!("{}", prs::prs(&s, &host, &repos, colour));
                 }
                 _ => unreachable!("dev::run runs the rest"),
