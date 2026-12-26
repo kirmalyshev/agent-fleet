@@ -1594,6 +1594,15 @@ Start the hub with `agent-fleet hub --listen 127.0.0.1:<port>` and the host with
 an agent pane also needs to say who is writing: `AGENT_FLEET_AGENT=agent:<host>/<session>/<name>`
 or `--as` on each command, or it stops with `who is writing?`.
 
+`agent-fleet found` (`--json` for an agent) lists the agents that run already and the fleet does
+not know: the chats of every T3 Code project that are not in this host's ledger, and the programs
+the hosts' scan sees, newest change first. A chat and its own program on this machine are one entry, when one
+process alone can be that program: it runs the chat's program, is in no terminal pane, and names the
+chat.
+It only reads, and asks T3 Code for no text of a chat. A machine that does not
+run its agents on T3 Code is asked for its chats too when its `fleet.toml` has the `[t3code]` table;
+without one the answer says that T3 Code was not asked.
+
 ### Run on tmux
 
 To run a machine's agents in tmux, set `mux = "tmux"` at the top of the machine's `fleet.toml`
@@ -1894,6 +1903,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run |
 | `api` | Protocol metadata |
 | `ps` | What every agent is doing, with the memory (RSS) and CPU of its whole process tree as its host last sampled it, a PARKED column for an agent held on a blocker or queued for a resource, and a SEATS table of busy, parked and idle agents per profile and repository |
+| `found` | The agents that run already and the fleet does not know: T3 Code's chats and the programs the hosts' scan sees. It only reads, and prints no text of a chat |
 | `top` | What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last. The host line shows free disk; an agent with cached disk use (its worktree or an attributed cache) shows it and its share of the disk |
 | `peek` | Print what is on an agent's screen, without opening its window. It only reads, and for an agent of this machine only |
 | `room` | How many more agents each host has room for, heavy and light, from its last health report and what its agents held in the last day; the line names what gave none. It changes nothing |
