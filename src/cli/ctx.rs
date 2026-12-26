@@ -558,8 +558,9 @@ impl Ctx {
             ) => {
                 return Ok(ask.to_string());
             }
-            Some(crate::state::AskState::Answered(_)) => bail!("{ask} is already answered"),
-            Some(crate::state::AskState::Withdrawn(_)) => bail!("{ask} is already withdrawn"),
+            Some(crate::state::AskState::Answered(_) | crate::state::AskState::Withdrawn(_)) => {
+                bail!("{ask} {}", s.closed_how(ask).unwrap_or_default())
+            }
             None => {}
         }
         let task = self.task_id(ask);

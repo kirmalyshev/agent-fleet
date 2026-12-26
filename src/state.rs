@@ -26,6 +26,7 @@ pub use gates::GateRun;
 #[cfg(test)]
 pub use given::MAX_ANSWER;
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
+pub use given::{chat_task_head, chat_task_text};
 pub use giveups::Giveup;
 pub(crate) use goals::*;
 pub use jobs::Job;
