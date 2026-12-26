@@ -173,8 +173,10 @@ pub fn hosts(s: &State, now: DateTime<Utc>) -> String {
             "{name:<18} {load:>15} {mem:>15} {:>17} {:>8}  {}",
             format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total)),
             ago(now, h.ts),
-            h.mux_down
+            h.away
                 .iter()
+                .filter(|_| crate::doctor::host_live(h.ts, now))
+                .chain(&h.mux_down)
                 .chain(&pressure)
                 .cloned()
                 .collect::<Vec<_>>()
@@ -615,6 +617,8 @@ struct CardWithdrawn {
     by: String,
     /// What the operator answered in chat, when that is why.
     chat_answer: Option<String>,
+    /// The chat that was handed the work wrote it (#2192), not an agent that reports it.
+    from_chat: bool,
 }
 
 impl Card {
@@ -673,6 +677,7 @@ impl Card {
                 reason: visible(&w.reason),
                 by: visible(&w.by),
                 chat_answer: shown(&w.answer),
+                from_chat: s.writes_as_chat(&w.by),
             }),
         })
     }
@@ -728,7 +733,10 @@ impl Card {
         if let Some(w) = &self.withdrawn {
             part(&format!("withdrawn, by {}", w.by), &w.reason);
             if let Some(a) = &w.chat_answer {
-                part("the operator's answer in chat", a);
+                match w.from_chat {
+                    true => part(&format!("answered from the chat {}", w.by), a),
+                    false => part("the operator's answer in chat", a),
+                }
             }
         }
         out
@@ -1423,6 +1431,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,

@@ -850,7 +850,8 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
             static SHAPE: std::sync::Once = std::sync::Once::new();
             SHAPE.call_once(|| {
                 eprintln!(
-                    "agent-fleet host: agent.read {target}: no read.text in herdr's reply {v}"
+                    "agent-fleet host: agent.read {target}: no read.text in herdr's reply, {}",
+                    crate::cmdline::unlogged(&v.to_string())
                 )
             });
         }
@@ -1777,7 +1778,7 @@ fn merged(s: &State, events: &[Event], id: &str) -> bool {
         e.actor.id == id
             && matches!(&e.body, Body::Known(Known::MsgSent(m))
                 if m.kind == "READY"
-                    && crate::state::pr_of(&m.reference, &m.text)
+                    && s.pr_in(&m.reference, &m.text)
                         .is_some_and(|(slug, n)| s.pr_merged(&State::verdict_key(&slug, n))))
     })
 }
@@ -2657,6 +2658,7 @@ profile = "work"
             config_dir: Some(machine),
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

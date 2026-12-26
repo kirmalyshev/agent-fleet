@@ -12,8 +12,108 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
+use serde::Deserialize;
 
 pub mod github;
+pub mod onedev;
+mod open;
+mod reads;
+mod writes;
+
+pub use open::{Check, OpenPr, Pr};
+pub use reads::*;
+pub use writes::*;
+
+/// As many open PRs as [`open_prs`] lists: a list this long may be cut short.
+pub const OPEN_PRS_LIMIT: usize = 200;
+
+/// An open PR by its head branch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Head {
+    pub number: u64,
+    #[serde(rename = "headRefName")]
+    pub branch: String,
+    #[serde(rename = "isCrossRepository")]
+    pub fork: bool,
+}
+
+/// How a PR ended, and its checks as they then stood: a merge before a tick saw it green.
+pub struct Ended {
+    pub state: crate::event::PrState,
+    pub pr: OpenPr,
+}
+
+/// The open PRs of `repo`, at most [`OPEN_PRS_LIMIT`], only the fleet's account's when `mine`.
+pub async fn open_prs(gh: &str, repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    github::open_prs(gh, repo, mine).await
+}
+
+/// [`open_prs`] for a command that waits: what `dev prs` shows, so without the head, the review
+/// and the base.
+pub fn open_prs_now(repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    github::open_prs_now(&github::bin(), repo, mine)
+}
+
+/// The open PRs `dev prs` shows of `repo`: its forge's, none where it has none or one the fleet
+/// cannot ask.
+pub async fn open_prs_listed(repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    match to_ask(repo) {
+        Forge::GitHub => open_prs_now(repo, mine),
+        Forge::None => Ok(Vec::new()),
+        Forge::Elsewhere => match sources().onedev(repo)? {
+            Some(server) => server.open_prs(mine).await,
+            None => Ok(Vec::new()),
+        },
+    }
+}
+
+/// The open PR `n` of `repo`.
+pub async fn open_pr(gh: &str, repo: &str, n: u64) -> Result<OpenPr> {
+    github::open_pr(gh, repo, n).await
+}
+
+/// The head branches of the open PRs of `repo`, anyone's, at most `limit`.
+pub async fn open_heads(gh: &str, repo: &str, limit: usize) -> Result<Vec<Head>> {
+    github::open_heads(gh, repo, limit).await
+}
+
+/// The program a repository's forge is asked through, for a caller that hands it on:
+/// `AGENT_FLEET_GH`, else `gh`.
+pub fn program() -> String {
+    github::bin()
+}
+
+/// Every PR of `repo` the fleet's account wrote, the last 1000: one that is missing may still
+/// exist, so a list proves only what it holds.
+pub fn own_prs(gh: &str, repo: &str, limit: std::time::Duration) -> Result<Vec<Pr>> {
+    github::own_prs(gh, repo, limit)
+}
+
+/// The merged PRs of `repo` whose head branch is `branch`, anyone's.
+pub fn merged_prs_of(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    limit: std::time::Duration,
+) -> Result<Vec<Pr>> {
+    github::merged_prs_of(gh, repo, branch, limit)
+}
+
+/// [`open_heads`] for a command that waits, within `limit`.
+pub fn open_heads_now(
+    gh: &str,
+    repo: &str,
+    max: usize,
+    limit: std::time::Duration,
+) -> Result<Vec<Head>> {
+    github::open_heads_now(gh, repo, max, limit)
+}
+
+/// How a PR that left the open list ended: `None` while it is still open. A number that is no
+/// pull request reads as closed, which ends a lifecycle opened under an issue number.
+pub async fn ended_pr(gh: &str, repo: &str, pr: u64) -> Result<Option<Ended>> {
+    github::ended_pr(gh, repo, pr).await
+}
 
 /// What a forge says of an issue. A caller that needs one field leaves the others.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -21,6 +121,44 @@ pub struct Issue {
     pub title: String,
     pub body: String,
     pub labels: Vec<String>,
+}
+
+/// What of `<repo>#<n>` the forge does not know.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NotAPr {
+    /// The number is no pull request.
+    Number,
+    Repository,
+}
+
+/// The head of a pull request and the commits the forge lists for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrCommits {
+    pub head: String,
+    pub commits: Vec<String>,
+    /// The forge cut the list short: a commit missing from it may still be the PR's.
+    pub cut: bool,
+}
+
+/// Whether the forge says `<repo>#<n>` is not a pull request, and why. No answer is not a yes.
+pub async fn not_a_pr(gh: &str, repo: &str, n: u64) -> Option<NotAPr> {
+    github::not_a_pr(gh, repo, n).await
+}
+
+/// Whether `<repo>#<pr>` is still open, within 10 s; an unreadable one is no proof either way.
+pub async fn pr_open(gh: &str, repo: &str, pr: u64) -> Result<bool> {
+    github::pr_open(gh, repo, pr).await
+}
+
+/// The head and commits of `<repo>#<pr>`, within 10 s.
+pub async fn pr_commits(gh: &str, repo: &str, pr: u64) -> Result<PrCommits> {
+    github::pr_commits(gh, repo, pr).await
+}
+
+/// Whether `error`, of a call above, says there is no such repository, or none this account
+/// may see.
+pub fn says_no_such_repo(error: &str) -> bool {
+    github::no_such_repo(error)
 }
 
 /// The issue `n` of `repo`.
@@ -102,6 +240,80 @@ pub fn no_connected_repo_on_github() -> bool {
     !sources().connected().is_empty() && !any_connected_on_github()
 }
 
+/// What `doctor` says of each repository of this machine whose `[forge]` entry names a OneDev
+/// server: `(broken, repository, what)`, `broken` when a person has something to put right. It
+/// reads, and writes nothing.
+pub async fn onedev_findings(config_dir: &Path) -> Vec<(bool, String, String)> {
+    let entries = match crate::fleet_config::onedev_entries(config_dir) {
+        Ok(e) => e,
+        Err(e) => return vec![(true, "fleet.toml".into(), format!("[forge]: {e:#}"))],
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let looked = entries
+        .into_iter()
+        .map(|(repo, entry)| onedev_looked(repo, entry, home.as_deref()));
+    futures_util::future::join_all(looked).await.concat()
+}
+
+/// The lines of one repository, within [`onedev::LIMIT`] for all its calls together.
+async fn onedev_looked(
+    repo: String,
+    entry: crate::fleet_config::ForgeServer,
+    home: Option<&Path>,
+) -> Vec<(bool, String, String)> {
+    let checked = tokio::time::timeout(onedev::LIMIT, onedev_checked(&entry, home)).await;
+    let checked = checked.unwrap_or_else(|_| {
+        let url = entry.url.as_deref().unwrap_or_default();
+        Err(anyhow::anyhow!(
+            "{url} did not answer within {} s",
+            onedev::LIMIT.as_secs()
+        ))
+    });
+    let mut out = Vec::new();
+    let (broken, what) = match checked {
+        Ok((branch, warning)) => {
+            out.extend(warning.map(|w| (true, repo.clone(), w)));
+            let what = format!(
+                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests; the fleet opens, reviews and merges none yet. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
+            );
+            (false, what)
+        }
+        Err(e) => (true, format!("{e:#}")),
+    };
+    out.push((broken, repo, what));
+    out
+}
+
+fn onedev_server(
+    entry: &crate::fleet_config::ForgeServer,
+    home: Option<&Path>,
+) -> Result<onedev::Server> {
+    let (Some(url), Some(token_file)) = (&entry.url, &entry.token_file) else {
+        bail!("its [forge] entry needs url (server and project) and token_file");
+    };
+    onedev::Server::new(url, token_file, home)
+}
+
+async fn onedev_checked(
+    entry: &crate::fleet_config::ForgeServer,
+    home: Option<&Path>,
+) -> Result<(String, Option<String>)> {
+    let server = onedev_server(entry, home)?;
+    let found = server.check().await?;
+    let open_to_others = std::fs::metadata(server.token_file())
+        .is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0);
+    let warning = open_to_others.then(|| {
+        format!(
+            "others on this computer can read {}: chmod 600 it",
+            server.token_file().display()
+        )
+    });
+    let branch = found
+        .default_branch
+        .map_or_else(|| "no commit yet".into(), |b| format!("default branch {b}"));
+    Ok((format!(" as {}; {branch}", found.user), warning))
+}
+
 /// What the entry says; `None` when there is none.
 type Entry = Option<Forge>;
 
@@ -120,6 +332,19 @@ impl Sources {
             // An entry that cannot be read is not no entry.
             Err(_) => Some(Forge::Elsewhere),
         }
+    }
+
+    /// The server of `repo`'s entry of kind `onedev`, when it has one.
+    fn onedev(&self, repo: &str) -> Result<Option<onedev::Server>> {
+        let Some(dir) = self.config_dir.as_deref() else {
+            return Ok(None);
+        };
+        let entries = crate::fleet_config::onedev_entries(dir)?;
+        let Some((_, entry)) = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo)) else {
+            return Ok(None);
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        onedev_server(entry, home.as_deref()).map(Some)
     }
 
     fn connected(&self) -> BTreeMap<String, PathBuf> {
@@ -164,7 +389,7 @@ fn by_url(url: &str) -> Forge {
 }
 
 /// The address git would use for `origin`, any `insteadOf` of the machine applied.
-fn origin(dir: &Path) -> Option<String> {
+pub(crate) fn origin(dir: &Path) -> Option<String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)

@@ -76,7 +76,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
     assert!(
         before_steps
             .lines()
-            .any(|line| line == "    timeout-minutes: 44"),
+            .any(|line| line == "    timeout-minutes: 52"),
         "the macOS job itself is bounded so an unlisted step cannot hold a scarce runner"
     );
     assert!(
@@ -85,12 +85,12 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
-    // About 1.4x the slowest Intel times seen (#1519, and the tests again on 25 Dec); it fits the
-    // job's 44.
+    // About 1.4x the slowest Intel times seen (#1519, and the tests again on 26 Dec); it fits the
+    // job's 52.
     assert!(
         step(macos, "Run tests")
             .lines()
-            .any(|line| line.trim() == "timeout-minutes: 32"),
+            .any(|line| line.trim() == "timeout-minutes: 40"),
         "a hung macOS test step is bounded instead of holding a scarce runner"
     );
     // #2003: the Mac lints for a release only (`release-build.yml`); the `clippy` job covers
@@ -137,7 +137,6 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         "web",
         "host-install",
         "binary",
-        "binary-macos",
     ];
     let green = needs.map(|n| format!("      needs.{n}.result == 'success'"));
     let condition = format!(
@@ -165,7 +164,11 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         let lines = job.lines().filter(|l| !l.trim_start().starts_with('#'));
         lines.collect::<Vec<_>>().join("\n")
     };
-    let binaries = [job(&text, "binary"), job(&text, "binary-macos")];
+    let nightly = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/mac-binary.yml"),
+    )
+    .unwrap();
+    let binaries = [job(&text, "binary"), job(&nightly, "binary")];
     for binary in binaries {
         assert!(
             binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
@@ -177,14 +180,12 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
             "the shipped binary is not built incrementally"
         );
     }
-    // The macOS one only for a commit whose macOS tests passed. A skipped or replaced
-    // `build-macos` skips it, and `publish` asks for both programs.
-    for line in [
-        "    needs: build-macos\n",
-        "    if: ${{ !cancelled() && github.event_name == 'push' && needs.build-macos.result == 'success' }}\n",
-    ] {
-        assert!(binaries[1].contains(line), "{line}");
+    // #1563: the Mac one holds no push up: nightly, or by hand, and the leads hear of a red one.
+    for line in ["\n  schedule:\n", "\n  workflow_dispatch:\n"] {
+        assert!(nightly.contains(line), "{line}");
     }
+    assert!(!nightly.contains(": write"));
+    assert!(publish.contains("It holds no Mac program"));
     for own in ["checkout", "cargo ", "rustup"] {
         for writer in [publish, prune] {
             assert!(
@@ -266,9 +267,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 #[test]
 fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     let text = workflow();
-    assert_eq!(text.matches("runs-on: macos").count(), 2);
-    // The arm64 binary takes the second place, on a push only and after the first.
-    assert!(job(&text, "binary-macos").contains("    needs: build-macos\n"));
+    assert_eq!(text.matches("runs-on: macos").count(), 1);
     let binary = job(&text, "binary");
     assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
     // The web tests' two machines are Linux.
@@ -351,7 +350,7 @@ fn the_rebuild_script_names_every_file_the_web_job_proves() {
         .output()
         .unwrap();
     let listed = String::from_utf8(out.stdout).unwrap();
-    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-next.licenses.md";
+    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-late.js ../src/board-term.js ../src/board-font-figtree.woff2 ../src/board-font-mono.woff2 ../src/board-font-mono-cyrillic.woff2 ../src/board-next.licenses.md";
     assert!(
         workflow().contains(proved),
         "the web job changed: check --list"
@@ -384,8 +383,9 @@ fn the_required_rust_jobs_run_on_every_pr() {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
             .unwrap();
     for part in [
-        "cargo test --no-fail-fast --test '*' >\"$log\" 2>&1 &\n",
-        "cargo test --no-fail-fast --bins || failed=1\n",
+        "cargo test --no-fail-fast $tests >\"$log\" 2>&1 &\n",
+        "first=--bins\n",
+        "{ if cargo test --no-fail-fast $first 2>&1; then echo ok >\"$passed\"; fi; } |",
         "wait \"$others\" || failed=1\n",
         "exit \"$failed\"\n",
     ] {
@@ -398,6 +398,88 @@ fn the_required_rust_jobs_run_on_every_pr() {
             "scripts/ci-test.sh does not run the tests of {other}"
         );
     }
+}
+
+/// #1563: a test that waits a minute makes its pull request red, from either run; a failure of
+/// either run is red as before.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
+    // `cargo` says `bins` for the crate's tests and `others` for those of tests/.
+    // `chmod` is what the script's `chmod` does; none keeps the machine's.
+    let run_with = |event: &str, bins: &str, others: &str, chmod: Option<&str>, mode: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*--bins) {bins} ;;\n*\"--test \"*) {others} ;;\nesac\n"
+        );
+        // A child writes it: a descriptor held here would be shared by another test's fork.
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &cargo,
+            ])
+            .arg(dir.path().join("cargo"))
+            .status()
+            .unwrap();
+        assert!(written.success());
+        if let Some(chmod) = chmod {
+            // A link to a program no test writes, so no held descriptor can refuse the exec.
+            std::os::unix::fs::symlink(chmod, dir.path().join("chmod")).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap();
+        let out = Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
+            .arg(mode)
+            .env("PATH", format!("{}:{path}", dir.path().display()))
+            .env("GITHUB_EVENT_NAME", event)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let run_on = |event: &str, bins: &str, others: &str| run_with(event, bins, others, None, "");
+    let run = |bins: &str, others: &str| run_on("pull_request", bins, others);
+    let fine = "echo 'test a::quick ... ok'";
+    let slow = "echo 'test a::waits has been running for over 60 seconds'";
+    assert!(run(fine, fine).0);
+    // A clean-up that fails, as when a process removes a file just then, is no red run.
+    let failing = run_with("pull_request", fine, fine, Some("/bin/false"), "");
+    assert!(failing.0, "{}", failing.1);
+    for (bins, others) in [(slow, fine), (fine, slow)] {
+        let (ok, said) = run(bins, others);
+        assert!(!ok, "{said}");
+        assert!(
+            said.contains("::error::a::waits ran for over 60 s. Find"),
+            "{said}"
+        );
+    }
+    assert!(run_on("push", slow, fine).0, "a push is not red for it");
+    assert!(!run_on("push", "exit 101", fine).0);
+    assert!(!run("exit 101", fine).0);
+    // Killed in the middle of a line, as for want of memory.
+    assert!(!run("printf 'test a::half'; exit 137", fine).0);
+    assert!(!run(fine, "exit 101").0);
+    // #2306: what a test leaves in its TMPDIR is red, from either run, and is named.
+    let leaves = "mkdir \"$TMPDIR/left-by-a-test\"";
+    for (bins, others) in [(leaves, fine), (fine, leaves)] {
+        let (ok, said) = run(bins, others);
+        assert!(!ok && said.contains("::error::the tests left"), "{said}");
+        assert!(said.contains("left-by-a-test"), "{said}");
+        // Named, and not red: a red `main` holds every merge.
+        let (ok, said) = run_on("push", bins, others);
+        assert!(ok && said.contains("::warning::the tests left"), "{said}");
+        assert!(said.contains("left-by-a-test"), "{said}");
+    }
+    // What runs in `setup-e2e` is under the same checks.
+    for red in ["exit 101", slow, leaves] {
+        let (ok, said) = run_with("pull_request", fine, red, None, "elsewhere");
+        assert!(!ok, "{said}");
+    }
+    assert!(run_with("pull_request", "exit 101", fine, None, "elsewhere").0);
 }
 
 /// #1563: what a pull request built must never be what `main` restores.
@@ -521,13 +603,16 @@ fn web_passes_only_when_every_part_succeeded() {
 }
 
 /// #1563: `setup` is proven beside the root install, not after it, and still blocks a merge
-/// through `web`. It borrows that job's cache, so the 10 GB hold no more.
+/// through `web`. It borrows the cache of `test`, so the 10 GB hold no more.
 #[test]
-fn setup_runs_beside_the_host_install_on_its_cache() {
+fn setup_runs_beside_the_host_install_on_the_test_cache() {
     let text = workflow();
     let setup = job(&text, "setup-e2e");
     assert!(setup.contains("scripts/setup-e2e.sh target/debug/agent-fleet\n"));
-    assert!(setup.contains("      with:\n        of: host-install\n"));
+    assert!(
+        setup.contains("      with:\n        of: test\n        config: .github/cargo-test.toml\n")
+    );
+    assert!(setup.contains("      run: scripts/ci-test.sh elsewhere\n"));
     assert!(!setup.contains("\n    needs:") && !setup.contains("\n    if:"));
     assert!(!job(&text, "host-install").contains("setup-e2e"));
 }
@@ -583,6 +668,19 @@ fn publish_asks_github_first_and_skips_only_a_refusal_of_a_commit_behind_main() 
 #[test]
 fn the_cleanup_of_builds_never_deletes_a_release() {
     assert!(job(&workflow(), "publish").contains("select(.tagName | startswith(\"build-\"))"));
+}
+
+/// A Mac takes a release only when its commit has a `build-` tag (`update.rs`).
+#[test]
+fn the_cleanup_of_builds_keeps_that_of_every_released_commit() {
+    let text = workflow();
+    let publish = job(&text, "publish");
+    for part in [
+        "| .commit.sha')",
+        "case \"$released\" in *\"${tag#build-}\"*) continue ;; esac",
+    ] {
+        assert!(publish.contains(part), "{part}");
+    }
 }
 
 /// #1563: a closed PR's run is cancelled through its own concurrency group, never a run of main.
@@ -648,6 +746,22 @@ fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
     assert!(!webkit.contains("playwright-cache"));
     let script = include_str!("../scripts/playwright-install.sh");
     assert!(script.contains("limit=${PLAYWRIGHT_TRY_SECONDS:-90}\n"));
+    // A try is run again, so the script only installs: a test run until green would prove nothing.
+    for line in script
+        .lines()
+        .filter(|l| !l.starts_with('#') && l.contains(" bun "))
+    {
+        assert!(line.contains("bun run --bun playwright install"), "{line}");
+    }
+    // Both halves, both tries and the repair fit in the step, and the step and tests in the job.
+    let minutes = |from: &str| -> u64 {
+        let (_, rest) = from.split_once("timeout-minutes: ").unwrap();
+        rest.lines().next().unwrap().parse().unwrap()
+    };
+    let (_, install) = webkit.split_once("- name: Install WebKit\n").unwrap();
+    let step = minutes(install);
+    assert!(step * 60 >= 4 * (150 + 10) + 60, "{step}");
+    assert!(minutes(webkit) >= step + 3 + 2);
 }
 
 /// The install script with a `bun` that runs `body`, where `$n` is the try. Returns the exit
@@ -666,18 +780,25 @@ fn browser_install_of(args: &[&str], body: &str) -> (i32, String) {
         "#!/bin/sh\necho x >>'{0}/tries'\nn=$(wc -l <'{0}/tries')\n{body}\n",
         dir.display()
     );
-    // A child writes it: a descriptor held here would be shared by another test's fork.
-    let written = Command::new("sh")
-        .args([
-            "-c",
-            "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
-            "sh",
-            &bun,
-        ])
-        .arg(dir.join("bun"))
-        .status()
-        .unwrap();
-    assert!(written.success());
+    // The root's commands are written down, and only what `env` starts is run.
+    let sudo = format!(
+        "#!/bin/sh\necho \"$*\" >>'{0}/root'\n[ \"$1\" != env ] || exec \"$@\"\n",
+        dir.display()
+    );
+    for (name, body) in [("bun", bun), ("sudo", sudo)] {
+        // A child writes it: a descriptor held here would be shared by another test's fork.
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &body,
+            ])
+            .arg(dir.join(name))
+            .status()
+            .unwrap();
+        assert!(written.success());
+    }
     let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
     let status = Command::new("bash")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/playwright-install.sh"))
@@ -704,9 +825,15 @@ fn a_hung_or_failed_browser_download_gets_one_more_try_and_a_second_failure_is_r
     assert_eq!(browser_install("exit 7"), (1, "2".into()));
     let chromium = r#"[ "$*" = "run --bun playwright install --only-shell chromium" ]"#;
     assert_eq!(browser_install(chromium), (0, "1".into()));
-    let webkit = r#"[ "$*" = "run --bun playwright install --with-deps webkit" ]"#;
+    // With the system packages: they are one install, the browser another.
     let args = ["--with-deps", "webkit"];
-    assert_eq!(browser_install_of(&args, webkit), (0, "1".into()));
+    let webkit = r#"case "$*" in "run --bun playwright install-deps webkit"|"run --bun playwright install webkit") ;; *) exit 1 ;; esac"#;
+    assert_eq!(browser_install_of(&args, webkit), (0, "2".into()));
+    // The packages' first try hangs: the second starts, and the browser follows.
+    let hung = "[ $n != 1 ] || exec sleep 60";
+    assert_eq!(browser_install_of(&args, hung), (0, "3".into()));
+    // Both fail: red, and no download.
+    assert_eq!(browser_install_of(&args, "exit 3"), (1, "2".into()));
     // #1859: `apt-get` runs as root, out of the try's reach, and holds a lock the next try needs.
     // The first try leaves such a child; the second passes only once it is gone.
     let left = r#"d=${0%/*}; [ $n = 2 ] && { test -e "$d/done"; exit; }
@@ -866,6 +993,12 @@ fn the_rebuild_script_builds_with_the_pinned_bun_only() {
 /// What `scripts/web-shard-skip.sh` says of a pull request whose merge commit adds `change`
 /// (path, new content; `None` removes it) to its base: whether it skips, and what it printed.
 fn web_skip(event: &str, change: &[(&str, Option<&str>)]) -> (bool, String) {
+    let dir = merged(change);
+    web_skip_in(&dir.path().join("repo"), event)
+}
+
+/// `repo` in the returned directory: a merge commit that adds `change` to its base.
+fn merged(change: &[(&str, Option<&str>)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
@@ -900,7 +1033,7 @@ fn web_skip(event: &str, change: &[(&str, Option<&str>)]) -> (bool, String) {
     git(&["commit", "-qm", "change", "--allow-empty"]);
     git(&["checkout", "-q", "main"]);
     git(&["merge", "-q", "--no-ff", "-m", "merge", "change"]);
-    web_skip_in(&repo, event)
+    dir
 }
 
 fn web_skip_in(at: &Path, event: &str) -> (bool, String) {
@@ -936,7 +1069,9 @@ fn the_web_shards_skip_only_a_change_of_files_they_are_known_not_to_read() {
         "web/src/a.ts",
         "web/new",
         "src/board-next.html",
+        "src/board-late.js",
         "src/board-term.js",
+        "src/board-font-mono.woff2",
         "src/board-next.licenses.md",
         "src/board-csp.txt",
         ".github/workflows/rust.yml",
@@ -1006,17 +1141,213 @@ fn a_skipping_shard_runs_no_later_step_and_checks_out_what_the_script_calls_read
     }
 }
 
-/// #1563: the dependencies are optimised for the `test` job alone, by a config its cache is keyed on.
+/// #1563: the dependencies are optimised for the `test` job, by a config its cache is keyed on, and
+/// for the job that restores that cache.
 #[test]
-fn only_the_test_job_optimises_the_dependencies() {
+fn only_the_jobs_of_the_test_cache_optimise_the_dependencies() {
     let text = workflow();
     assert!(job(&text, "test").contains(
         "uses: ./.github/actions/rust-cache\n      with:\n        config: .github/cargo-test.toml\n"
     ));
-    assert_eq!(text.matches("config: .github/").count(), 1);
+    assert_eq!(text.matches("config: .github/").count(), 2);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = std::fs::read_to_string(root.join(".github/cargo-test.toml")).unwrap();
     assert!(config.contains("[profile.dev.package.\"*\"]\nopt-level = 2\n"));
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(!manifest.contains("opt-level"), "not for every build");
+}
+
+const DESKTOP_JOBS: [&str; 3] = ["linux", "bundle-linux", "bundle-windows"];
+
+/// What `scripts/desktop-skip.sh <job>` says of a change: whether it skips, and the line it
+/// wrote to the run's summary.
+fn desktop_skip(job: &str, event: &str, paths: &[&str]) -> (bool, String) {
+    let change: Vec<(&str, Option<&str>)> = paths.iter().map(|p| (*p, Some("x\n"))).collect();
+    let dir = merged(&change);
+    let (output, summary) = (dir.path().join("output"), dir.path().join("summary"));
+    let out = Command::new("sh")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/desktop-skip.sh"))
+        .arg(job)
+        .current_dir(dir.path().join("repo"))
+        .env("GITHUB_EVENT_NAME", event)
+        .env("GITHUB_OUTPUT", &output)
+        .env("GITHUB_STEP_SUMMARY", &summary)
+        .env("GIT_CEILING_DIRECTORIES", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let skip = std::fs::read_to_string(&output).unwrap_or_default() == "skip=true\n";
+    (skip, std::fs::read_to_string(&summary).unwrap_or_default())
+}
+
+/// The jobs of `DESKTOP_JOBS` that do not skip a pull request changing `path` alone.
+fn desktop_jobs_for(path: &str) -> Vec<&'static str> {
+    DESKTOP_JOBS
+        .into_iter()
+        .filter(|job| !desktop_skip(job, "pull_request", &[path]).0)
+        .collect()
+}
+
+#[test]
+fn a_desktop_job_runs_only_for_what_it_reads_or_does_not_know() {
+    let all = DESKTOP_JOBS.to_vec();
+    for (path, jobs) in [
+        ("desktop/src/main.rs", all.clone()),
+        ("desktop/Cargo.lock", all.clone()),
+        ("rust-toolchain.toml", all.clone()),
+        (".github/workflows/desktop.yml", all.clone()),
+        ("scripts/desktop-skip.sh", all.clone()),
+        ("newdir/file", all.clone()),
+        (".cargo/config.toml", all.clone()),
+        (".gitattributes", all.clone()),
+        ("web/index.html", vec!["linux"]),
+        ("src/board-next.html", vec!["linux"]),
+        ("Cargo.toml", vec!["linux", "bundle-linux"]),
+        ("Cargo.lock", vec!["bundle-linux"]),
+        ("build.rs", vec!["bundle-linux"]),
+        ("src/version.rs", vec!["bundle-linux"]),
+        ("web/package.json", vec!["bundle-linux", "bundle-windows"]),
+        ("src/hub/phones.rs", vec![]),
+        ("web/src/a.tsx", vec![]),
+        ("desktop/README.md", vec![]),
+        ("README.md", vec![]),
+        ("scripts/sign/macos.sh", vec![]),
+        (".github/workflows/rust.yml", vec![]),
+        (".agent-fleet/rebuild.sh", vec![]),
+    ] {
+        assert_eq!(desktop_jobs_for(path), jobs, "{path}");
+    }
+    let (skip, said) = desktop_skip(
+        "bundle-windows",
+        "pull_request",
+        &["src/hub.rs", "docs/x.md"],
+    );
+    assert!(skip, "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(
+        said.contains("skipped") && said.contains("docs/x.md"),
+        "{said}"
+    );
+}
+
+/// #1563: a push to `main` and a release's `workflow_dispatch` on its tag build everything.
+#[test]
+fn a_desktop_job_skips_nothing_but_a_pull_request() {
+    for event in ["push", "workflow_dispatch", ""] {
+        for job in DESKTOP_JOBS {
+            let (skip, said) = desktop_skip(job, event, &["docs/x.md"]);
+            assert!(!skip && said.contains("not a pull request"), "{said}");
+        }
+    }
+    let (skip, said) = desktop_skip("bundle-macos", "pull_request", &["docs/x.md"]);
+    assert!(!skip && said.contains("not a job"), "{said}");
+}
+
+/// Each rule against what its job reads: a file the app's code includes starts its tests, and
+/// one `build.rs` takes by path starts the build of the carried agent-fleet.
+#[test]
+fn a_desktop_rule_names_every_file_its_job_reads_outside_desktop() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut included = Vec::new();
+    for entry in std::fs::read_dir(root.join("desktop/src")).unwrap() {
+        let code = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        for part in code.split("include_str!(\"../../").skip(1) {
+            included.push(part.split_once('"').unwrap().0.to_string());
+        }
+    }
+    assert!(!included.is_empty());
+    for path in &included {
+        assert!(desktop_jobs_for(path).contains(&"linux"), "{path}");
+    }
+    let build = std::fs::read_to_string(root.join("build.rs")).unwrap();
+    for part in build.split("#[path = \"").skip(1) {
+        let path = part.split_once('"').unwrap().0;
+        assert!(desktop_jobs_for(path).contains(&"bundle-linux"), "{path}");
+    }
+}
+
+/// A skipping job runs no later step and still reports; the Mac bundle, which a label asks for,
+/// never asks; the board's page starts the workflow on a pull request alone.
+#[test]
+fn the_desktop_jobs_ask_before_they_work_and_the_mac_bundle_does_not() {
+    let text = include_str!("../.github/workflows/desktop.yml");
+    for name in DESKTOP_JOBS {
+        let job = job(text, name);
+        assert!(job.contains("\n        fetch-depth: 2\n"), "{name}");
+        assert!(
+            !job.contains("\n    if:"),
+            "{name}: the job itself is not skipped"
+        );
+        let (_, after) = job
+            .split_once(&format!("run: ../scripts/desktop-skip.sh {name}\n"))
+            .expect("the question");
+        for step in after
+            .split("\n    - ")
+            .filter(|s| s.contains("timeout-minutes"))
+        {
+            assert!(
+                step.contains("steps.change.outputs.skip != 'true'"),
+                "{name}: {step}"
+            );
+        }
+    }
+    assert!(!job(text, "bundle-macos").contains("desktop-skip"));
+    let (push, pull) = text.split_once("\n  pull_request:\n").unwrap();
+    let pull = pull.split_once("\n  workflow_dispatch:").unwrap().0;
+    assert!(!push.contains("- 'src/board-next.html'"));
+    for line in push.lines().filter(|l| l.starts_with("      - '")) {
+        assert!(pull.contains(line), "{line}");
+    }
+    assert!(pull.contains("- 'src/board-next.html'"));
+}
+
+/// #1563: `ci-test.sh` and `ci-test.sh elsewhere` run each file of tests/ once between them.
+#[test]
+fn no_file_of_tests_falls_out_of_both_jobs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut all: Vec<String> = std::fs::read_dir(root.join("tests"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter_map(|p| {
+            // The script reads the files alone: a folder with a main.rs would be missed.
+            assert!(!p.join("main.rs").exists(), "{p:?}");
+            (p.extension()? == "rs").then(|| p.file_stem().unwrap().to_str().unwrap().into())
+        })
+        .collect();
+    all.sort();
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(
+        !manifest.contains("[[test]]"),
+        "a test the script does not see"
+    );
+    let ran = |arg: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let out = Command::new("sh")
+            .args([
+                "-c",
+                "cargo() { echo \"$*\" >>\"$CALLS\"; }; . scripts/ci-test.sh",
+                "sh",
+            ])
+            .arg(arg)
+            .env("CALLS", dir.path().join("calls"))
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        std::fs::read_to_string(dir.path().join("calls"))
+            .unwrap()
+            .lines()
+            .flat_map(|l| {
+                l.split(" --test ")
+                    .skip(1)
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let (here, elsewhere) = (ran(""), ran("elsewhere"));
+    assert!(!elsewhere.is_empty());
+    let mut both = [here, elsewhere].concat();
+    both.sort();
+    assert_eq!(both, all);
 }

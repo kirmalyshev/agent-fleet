@@ -247,7 +247,7 @@ impl State {
         }
         if m.kind != ANSWERS {
             return Some(format!(
-                "the board takes only a {ANSWERS}, not a {}",
+                "the board takes only a {ANSWERS}, not a {:?}",
                 m.kind
             ));
         }
@@ -443,6 +443,27 @@ impl State {
         }
     }
 }
+
+/// The words of a `TASK` from a chat: the repository, the person's own words, and what the chat's
+/// agent adds, told apart.
+pub fn chat_task_text(repo: &str, words: &str, note: Option<&str>) -> String {
+    let mut text = format!("{REPO_LINE}{repo}\n\n{SAID_LINE}\n{words}");
+    if let Some(note) = note {
+        text += &format!("\n\nAdded by the chat's agent, not the person's words:\n{note}");
+    }
+    text
+}
+
+/// The repository and the first line of the person's words of a `chat_task_text`.
+pub fn chat_task_head(text: &str) -> (&str, &str) {
+    let repo = text.lines().next().and_then(|l| l.strip_prefix(REPO_LINE));
+    let said = text.split_once(SAID_LINE).map_or(text, |(_, said)| said);
+    let words = said.lines().find(|l| !l.trim().is_empty()).unwrap_or(said);
+    (repo.unwrap_or_default(), words.trim())
+}
+
+const REPO_LINE: &str = "Repository: ";
+const SAID_LINE: &str = "The person said:";
 
 /// The chat that handed `e` in: an agent `agent:<host>/chat/<id>` with a `chat:` ref.
 fn chat_of(e: &Event, reference: &str) -> Option<String> {

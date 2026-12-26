@@ -1,0 +1,997 @@
+//! Who was up under the multiplexer's server and what each held, on disk (#2215), and the list
+//! of those to come back when another server answers: `return.json`, each entry a state of
+//! `crate::returns`. The answers are `crate::comeback`'s; here are their facts. Starts nothing.
+//!
+//! The state alone does not do: a down drops the pane and the blockers, and an agent lost to a
+//! listing gap of the same server reads like one lost with it.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use super::Host;
+use super::ran::Front;
+use crate::comeback::{Facts, Line, Rank, Runs, Spot, Verdict, Way, block, decide};
+use crate::event::Level;
+use crate::mux::{Mux, ServerId, herdr_call};
+use crate::presence::Life;
+use crate::returns::{Blocked, Entry, Holds, State as Return, anew};
+use crate::seat::{MayStart, may_start_coordinator};
+use crate::starts::{Read, Source};
+use crate::state::State;
+
+/// The server, the agents it listed, each with its pane, and what each held.
+const UP: &str = "mux-up.json";
+/// Those to come back.
+const LIST: &str = "return.json";
+
+/// How long after another server is first seen before the answer is given. A multiplexer that
+/// resumes by itself had its program up 1.4 s after it started, with one idle agent; many real
+/// ones at once on a loaded machine take far longer, and one not yet up reads as not running.
+const WAIT: TimeDelta = TimeDelta::seconds(90);
+
+/// How long after that an agent said not to run is still looked at: under load a program may
+/// come much later, and the log then has a second line.
+const LATE: TimeDelta = TimeDelta::minutes(10);
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Up {
+    server: Option<ServerId>,
+    agents: BTreeMap<String, String>,
+    holds: BTreeMap<String, Holds>,
+    /// Booked lost at their shells, for the list still to be made.
+    at_shell: BTreeSet<String>,
+}
+
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct List {
+    /// When the server it was made for was seen.
+    at: DateTime<Utc>,
+    server: Option<ServerId>,
+    /// The first answer is given.
+    said: bool,
+    agents: BTreeMap<String, Entry>,
+}
+
+/// Whether the read that fails now was said.
+static UNREAD_SAID: AtomicBool = AtomicBool::new(false);
+
+/// A file of these; none is empty. One that was read and does not parse is said and put aside,
+/// so that it stays for a person to look at. `None` when it cannot be read just now, as on a
+/// machine out of file handles: nothing is changed then, and it is not saved over.
+fn load<T: DeserializeOwned + Default>(data: &Path, file: &str) -> Option<T> {
+    let path = data.join(file);
+    let text = match std::fs::read(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(T::default()),
+        Err(e) => {
+            if !UNREAD_SAID.swap(true, Ordering::Relaxed) {
+                eprintln!("agent-fleet host: {}: {e}: left as it is", path.display());
+            }
+            return None;
+        }
+    };
+    UNREAD_SAID.store(false, Ordering::Relaxed);
+    let why = match serde_json::from_slice(&text) {
+        Ok(read) => return Some(read),
+        Err(e) => e,
+    };
+    let aside = path.with_extension("unread");
+    let kept = match std::fs::rename(&path, &aside) {
+        Ok(()) => format!("; it is kept as {}", aside.display()),
+        Err(_) => String::new(),
+    };
+    eprintln!(
+        "agent-fleet host: {}: {why}: what it held is not known{kept}",
+        path.display()
+    );
+    Some(T::default())
+}
+
+/// Synced before it takes the old one's place: it is what is left after a crash. Its owner's
+/// only, as it holds what blockers say. Whether the file now holds `now`.
+fn save<T: Serialize + DeserializeOwned + Default + PartialEq>(
+    data: &Path,
+    file: &str,
+    now: &T,
+) -> bool {
+    match load::<T>(data, file) {
+        None => return false,
+        Some(was) if was == *now => return true,
+        Some(_) => {}
+    }
+    let path = data.join(file);
+    let tmp = path.with_extension("tmp");
+    let written = serde_json::to_vec_pretty(now)
+        .map_err(std::io::Error::from)
+        .and_then(|b| {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            std::io::Write::write_all(&mut f, &b)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &path)
+        });
+    if let Err(e) = &written {
+        eprintln!("agent-fleet host: {}: {e}", path.display());
+    }
+    written.is_ok()
+}
+
+/// Takes out what sits in no pane of `mux`: a chat does not end with its server (#2421).
+fn in_panes(mux: &Mux, agents: &mut BTreeMap<String, String>) {
+    agents.retain(|_, pane| mux.has_processes(pane));
+}
+
+/// Why the log says `agent` is not one to come back, however it got onto a list.
+fn ended(state: &State, agent: &str, now: DateTime<Utc>) -> Option<&'static str> {
+    if state.life(agent, now) == Life::Retired {
+        Some("retired")
+    } else if !state.agents.contains_key(agent) && !state.agents.lost_kept(agent, now) {
+        Some("it ended before the server did")
+    } else {
+        None
+    }
+}
+
+/// A move the look came to, for the attempt it saw.
+struct Found {
+    agent: String,
+    attempt: u32,
+    to: Return,
+    unknown: bool,
+}
+
+impl Host {
+    /// What `agent` holds now: its open tasks and their open blockers.
+    fn comeback_holds(&self, state: &State, agent: &str) -> Holds {
+        let tasks = open_tasks(state, agent);
+        let blockers = state.blockers.iter().filter_map(|(id, b)| {
+            let task = b.task.clone().filter(|t| tasks.contains(t))?;
+            let blocked = Blocked {
+                task,
+                what: b.what.clone(),
+                by: b.by.clone(),
+                owner: b.owner.clone(),
+                until: b.unblocks_when.clone(),
+                wake_at: b.wake_at,
+            };
+            Some((id.clone(), blocked))
+        });
+        Holds {
+            blockers: blockers.collect(),
+            tasks,
+        }
+    }
+
+    /// A blocker that was resolved does not come back with the list; one a down dropped does.
+    fn unresolved(&self, holds: &mut Holds) {
+        let resolved = self.resolved.lock().unwrap();
+        holds.blockers.retain(|id, _| !resolved.contains(id));
+    }
+
+    /// Before a listing's downs are written: when another server answers than the one that
+    /// listed who was up, the list is made anew from them.
+    pub(super) fn comeback_look(&self, server: &ServerId) {
+        // Folds what is new, so that a blocker resolved since the last listing is known.
+        let _ = self.view();
+        let _file = self.comeback_file.lock().unwrap();
+        let data = &self.cfg.data_dir;
+        let (Some(mut up), Some(list)) = (load::<Up>(data, UP), load::<List>(data, LIST)) else {
+            return;
+        };
+        if up.server.as_ref().is_none_or(|s| s == server)
+            || (up.agents.is_empty() && list.agents.is_empty())
+        {
+            return;
+        }
+        let under = std::mem::take(&mut up.agents).into_iter();
+        let under = under.map(|(agent, pane)| {
+            let mut holds = up.holds.remove(&agent).unwrap_or_default();
+            self.unresolved(&mut holds);
+            (agent, (pane, holds))
+        });
+        let mut agents = anew(list.agents, under.collect(), Utc::now());
+        for (agent, entry) in &mut agents {
+            entry.at_shell |= up.at_shell.contains(agent);
+        }
+        eprintln!(
+            "agent-fleet host: another multiplexer server answers; in {} s the log says who of \
+             the {} agents on the list would come back",
+            WAIT.num_seconds(),
+            agents.len()
+        );
+        // The list first: a host that ends between the two makes it again.
+        let list = List {
+            at: Utc::now(),
+            server: Some(server.clone()),
+            said: false,
+            agents,
+        };
+        // Not on disk: who is up stays as it was, and the next re-read makes the list.
+        if !save(data, LIST, &list) {
+            return;
+        }
+        up.server = Some(server.clone());
+        up.holds.clear();
+        up.at_shell.clear();
+        save(data, UP, &up);
+    }
+
+    /// Logs what is new to say of the list.
+    pub(super) async fn comeback_due(&self, now: DateTime<Utc>) {
+        if let Some(report) = self.comeback_report(now).await {
+            eprintln!("agent-fleet host: {report}");
+        }
+    }
+
+    /// Looks at each entry and writes where it stands now. The answer on the whole list once
+    /// `WAIT` is over; then, until `LATE`, a line for each that runs after all, or turns out not
+    /// to. A multiplexer that does not answer is asked again at the next look.
+    async fn comeback_report(&self, now: DateTime<Utc>) -> Option<String> {
+        let data = &self.cfg.data_dir;
+        let list = load::<List>(data, LIST)?;
+        if list.agents.is_empty() {
+            return None;
+        }
+        let state = self.view().ok()?.state.clone();
+        // The log's end of an agent holds at every look, whenever it came.
+        let mut found: Vec<Found> = Vec::new();
+        for (agent, e) in &list.agents {
+            if let Some(why) = ended(&state, agent, now)
+                && !matches!(e.state, Return::Back | Return::Left(_))
+            {
+                found.push(Found {
+                    agent: agent.clone(),
+                    attempt: e.attempt,
+                    to: Return::Left(why.into()),
+                    unknown: false,
+                });
+            }
+        }
+        let first = !list.said && now - list.at >= WAIT;
+        let again = list.said && now - list.at < LATE;
+        let mut all = Vec::new();
+        let mut later = Vec::new();
+        if first || again {
+            let listed = herdr_call(&self.cfg.mux, "agent.list", json!({}))
+                .await
+                .ok()?;
+            let rows: Vec<&Value> = listed["agents"].as_array()?.iter().collect();
+            let named = self.cfg.mux.server().await.is_ok();
+            for (agent, e) in &list.agents {
+                // The first answer names everybody, so that a wrong end is seen.
+                let now_in = found.iter().find(|f| f.agent == *agent);
+                if let Return::Left(why) = now_in.map_or(&e.state, |f| &f.to) {
+                    if first {
+                        let verdict = Verdict::Cannot(why.clone());
+                        all.push(self.comeback_line(&state, agent, e, verdict));
+                    }
+                    continue;
+                }
+                let lost = e.start_lost(self.up_since, now);
+                let open = lost || matches!(e.state, Return::Wanted | Return::Held(_));
+                let given = matches!(e.state, Return::GivenUp(_));
+                if !open && !given {
+                    if first {
+                        let verdict = match e.state {
+                            Return::Back => Verdict::Back(Way::Runs),
+                            _ => Verdict::Cannot("a start of it is under way".into()),
+                        };
+                        all.push(self.comeback_line(&state, agent, e, verdict));
+                    }
+                    continue;
+                }
+                let (runs, spot) = if named {
+                    self.comeback_runs(agent, &e.pane, &rows).await
+                } else {
+                    (Runs::Unknown("server not known".into()), Spot::Taken)
+                };
+                let unknown = matches!(runs, Runs::Unknown(_));
+                if again {
+                    match runs {
+                        Runs::Yes => later.push(format!("{agent}: runs after all")),
+                        Runs::No if e.unknown => {
+                            later.push(format!("{agent}: known now not to run"))
+                        }
+                        _ => {}
+                    }
+                }
+                let verdict = match &e.state {
+                    Return::GivenUp(why) if runs != Runs::Yes => {
+                        Verdict::Cannot(format!("given up: {why}"))
+                    }
+                    _ => self.would_come_back(&state, agent, runs, spot),
+                };
+                let to = match &verdict {
+                    Verdict::Back(Way::Runs) => Some(Return::Back),
+                    _ if given => None,
+                    Verdict::Back(_) => Some(Return::Wanted),
+                    Verdict::Cannot(why) => Some(Return::Held(why.clone())),
+                    Verdict::Stays(why) => Some(Return::Left(why.clone())),
+                };
+                if let Some(to) = to {
+                    found.push(Found {
+                        agent: agent.clone(),
+                        attempt: e.attempt,
+                        to,
+                        unknown,
+                    });
+                }
+                if first {
+                    all.push(self.comeback_line(&state, agent, e, verdict));
+                }
+            }
+        }
+        self.comeback_write(&state, &list, found, first, now);
+        if first {
+            let count = all.len();
+            return Some(format!(
+                "who of the {count} agents on the list would come back (nothing is started; \
+                 whether a session also runs outside its pane is not looked at here):\n{}",
+                block(all)
+            ));
+        }
+        (!later.is_empty()).then(|| later.join("; "))
+    }
+
+    fn comeback_line(&self, state: &State, agent: &str, e: &Entry, verdict: Verdict) -> Line {
+        let mut holds = e.holds.clone();
+        self.unresolved(&mut holds);
+        Line {
+            rank: rank(state, agent, &holds.tasks),
+            agent: agent.to_string(),
+            verdict,
+            blockers: holds.blockers.into_keys().collect(),
+            tasks: holds.tasks,
+            at_shell: e.at_shell,
+        }
+    }
+
+    /// Writes what a look found into the list as it is now, `seen` being the one it looked at,
+    /// and drops the entries that are over.
+    fn comeback_write(
+        &self,
+        state: &State,
+        seen: &List,
+        found: Vec<Found>,
+        said: bool,
+        now: DateTime<Utc>,
+    ) {
+        let _file = self.comeback_file.lock().unwrap();
+        let Some(mut list) = load::<List>(&self.cfg.data_dir, LIST) else {
+            return;
+        };
+        for f in found {
+            let Some(e) = list.agents.get_mut(&f.agent) else {
+                continue;
+            };
+            if e.state == f.to && e.attempt == f.attempt {
+                e.unknown = f.unknown;
+                continue;
+            }
+            match e.to(f.to, f.attempt, now) {
+                Ok(()) => e.unknown = f.unknown,
+                Err(why) => eprintln!(
+                    "agent-fleet host: the return of {}: a move not taken ({why:?})",
+                    f.agent
+                ),
+            }
+        }
+        list.agents.retain(|agent, e| {
+            self.unresolved(&mut e.holds);
+            let kept = state.agents.contains_key(agent) || state.agents.lost_kept(agent, now);
+            !e.over(kept, now)
+        });
+        // A list made anew while this one was looked at is still to be answered.
+        list.said |= said && list.at == seen.at;
+        save(&self.cfg.data_dir, LIST, &list);
+    }
+
+    /// Whether `agent`'s session runs, by the processes of its old pane and of any pane the
+    /// multiplexer names that session in, and what its old pane holds.
+    async fn comeback_runs(&self, agent: &str, pane: &str, rows: &[&Value]) -> (Runs, Spot) {
+        let record = match crate::starts::read(&self.cfg.data_dir, agent) {
+            Read::Found(r) => r,
+            // Its verdict does not get as far as asking.
+            _ => return (Runs::No, Spot::Taken),
+        };
+        let session = record.fleet_session.as_deref();
+        let elsewhere = rows.iter().filter_map(|r| {
+            let other = r["pane_id"].as_str()?;
+            (other != pane && session.is_some() && super::presence::session_of(r) == session)
+                .then_some(other)
+        });
+        let unknown = |why: String| (Runs::Unknown(why), Spot::Taken);
+        for other in elsewhere {
+            match self.front(other, &record.kind).await {
+                Some(Front::Program(_)) => return (Runs::Yes, Spot::Taken),
+                Some(Front::Behind) => {
+                    return unknown(format!(
+                        "a program of its kind is in pane {other} behind another command"
+                    ));
+                }
+                Some(Front::Shell | Front::Other) => {}
+                None => return unknown(format!("the processes of pane {other} cannot be read")),
+            }
+        }
+        match self.cfg.mux.lists(pane).await {
+            Ok(true) => {}
+            Ok(false) => return (Runs::No, Spot::Taken),
+            Err(_) => {
+                return unknown("the multiplexer does not say whether its pane is there".into());
+            }
+        }
+        let front = self.front(pane, &record.kind).await;
+        match front {
+            None => return unknown("its pane's processes cannot be read".into()),
+            Some(Front::Shell) => return (Runs::No, Spot::Shell),
+            Some(Front::Other) => return (Runs::No, Spot::Taken),
+            Some(Front::Program(_) | Front::Behind) => {}
+        }
+        // A program of its kind is there: not its own only if the pane is another agent's.
+        let row = rows.iter().find(|r| r["pane_id"] == pane);
+        let name = row.and_then(|r| r["name"].as_str().filter(|n| !n.is_empty()));
+        if name.is_some_and(|n| self.agent_id(n) != agent) {
+            return (Runs::No, Spot::Taken);
+        }
+        if front == Some(Front::Behind) {
+            return unknown("a program of its kind is in its pane behind another command".into());
+        }
+        let mut said = row.and_then(|r| super::presence::session_of(r).map(str::to_string));
+        if said.is_none()
+            && let Ok(Some(run)) = self.in_pane(pane).await
+        {
+            said = crate::program::start::resumed(&run.kind, &run.args).map(str::to_string);
+        }
+        match said {
+            Some(said) if Some(said.as_str()) == session => (Runs::Yes, Spot::Taken),
+            // The record takes a new session only on the next scan.
+            Some(_) => unknown("its pane runs another session than the record".into()),
+            None => unknown("a program runs in its pane and names no session".into()),
+        }
+    }
+
+    /// What `server` lists as running is who is up under it, with what each holds.
+    pub(super) fn comeback_listed(&self, server: ServerId, mut agents: BTreeMap<String, String>) {
+        in_panes(&self.cfg.mux, &mut agents);
+        let Ok(view) = self.view() else { return };
+        let _file = self.comeback_file.lock().unwrap();
+        let Some(was) = load::<Up>(&self.cfg.data_dir, UP) else {
+            return;
+        };
+        // Another server's list the look has not taken, as when its read failed: not to be
+        // written over. The next re-read's look takes it.
+        if was.server.as_ref().is_some_and(|s| *s != server) && !was.agents.is_empty() {
+            return;
+        }
+        let holds = agents
+            .keys()
+            .map(|a| (a.clone(), self.comeback_holds(&view.state, a)));
+        let holds = holds.collect();
+        let mut at_shell = was.at_shell;
+        at_shell.retain(|a| !agents.contains_key(a));
+        let now = Up {
+            server: Some(server),
+            holds,
+            agents,
+            at_shell,
+        };
+        save(&self.cfg.data_dir, UP, &now);
+    }
+
+    /// Just before the host writes `agent`'s down: what it holds, while it still does.
+    pub(super) fn comeback_down(&self, agent: &str) {
+        let Ok(view) = self.view() else { return };
+        if !view.state.agents.contains_key(agent) {
+            return;
+        }
+        let _file = self.comeback_file.lock().unwrap();
+        let Some(mut up) = load::<Up>(&self.cfg.data_dir, UP) else {
+            return;
+        };
+        if up.agents.contains_key(agent) {
+            let holds = self.comeback_holds(&view.state, agent);
+            up.holds.insert(agent.to_string(), holds);
+            save(&self.cfg.data_dir, UP, &up);
+        }
+    }
+
+    /// `agent` ended while its server lived: it is not one to come back.
+    pub(super) fn comeback_ended(&self, agent: &str) {
+        let _file = self.comeback_file.lock().unwrap();
+        let data = &self.cfg.data_dir;
+        if let Some(mut up) = load::<Up>(data, UP)
+            && up.agents.remove(agent).is_some()
+        {
+            up.holds.remove(agent);
+            save(data, UP, &up);
+        }
+        if let Some(mut list) = load::<List>(data, LIST)
+            && let Some(e) = list.agents.get_mut(agent)
+        {
+            let why = "it ended while its server lived";
+            // Refused for one that was back or had left: it stays so.
+            let _ = e.to(Return::Left(why.into()), e.attempt, Utc::now());
+            save(data, LIST, &list);
+        }
+    }
+
+    /// `agent` was booked lost at its shell.
+    pub(super) fn comeback_at_shell(&self, agent: &str) {
+        let _file = self.comeback_file.lock().unwrap();
+        let data = &self.cfg.data_dir;
+        // An entry still on its way takes the mark with it; one that is over is of an earlier
+        // crash, and the next list takes the mark from `UP`.
+        let mut over = true;
+        if let Some(mut list) = load::<List>(data, LIST)
+            && let Some(e) = list.agents.get_mut(agent)
+        {
+            e.at_shell = true;
+            over = matches!(e.state, Return::Back | Return::Left(_));
+            save(data, LIST, &list);
+        }
+        if over
+            && let Some(mut up) = load::<Up>(data, UP)
+            && up.at_shell.insert(agent.to_string())
+        {
+            save(data, UP, &up);
+        }
+    }
+
+    fn would_come_back(&self, state: &State, agent: &str, runs: Runs, spot: Spot) -> Verdict {
+        let ended = ended(state, agent, Utc::now());
+        let record = crate::starts::read(&self.cfg.data_dir, agent);
+        let found = match &record {
+            Read::Found(r) => Some(r),
+            _ => None,
+        };
+        let profile = found.and_then(|r| match &r.source {
+            Source::Profile { profile, repo } => self.profile_checked(&r.kind, profile, repo).err(),
+            _ => None,
+        });
+        let seat = match found.map(|r| &r.source) {
+            Some(Source::Coordinator) => may_start_coordinator(&self.cfg.data_dir),
+            _ => MayStart::Yes,
+        };
+        let verdict = decide(&Facts {
+            ended,
+            record: &record,
+            profile,
+            resumes: found.is_some_and(|r| crate::program::start::can_resume(&r.kind)),
+            seat,
+            runs,
+            spot,
+        });
+        // An open retire is not an end: it can be refused or withdrawn. It holds meanwhile.
+        match verdict {
+            v @ (Verdict::Back(Way::Runs) | Verdict::Stays(_)) => v,
+            _ if state.retires_of(agent).any(|r| r.open()) => {
+                Verdict::Cannot("a retire of it is open".into())
+            }
+            v => v,
+        }
+    }
+}
+
+/// The open tasks that are `agent`'s. They may be released by the time it is asked.
+fn open_tasks(state: &State, agent: &str) -> Vec<String> {
+    let own = state
+        .tasks
+        .iter()
+        .filter(|(_, t)| !t.state().is_terminal() && t.owner_or_last_owner() == Some(agent));
+    own.map(|(id, _)| id.clone()).collect()
+}
+
+/// Where `agent` stands in the order.
+fn rank(state: &State, agent: &str, tasks: &[String]) -> Rank {
+    match state.roles.get(agent).map(|r| r.level) {
+        Some(Level::RootCoordinator) => Rank::Coordinator,
+        Some(Level::DomainLead) => Rank::Lead,
+        _ if !tasks.is_empty() => Rank::Working,
+        _ => Rank::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{
+        Actor, ActorKind, AgentDown, BlockerRaised, BlockerResolved, Envelope, Known,
+        RetireRequested, TaskAssigned, TaskCreated,
+    };
+    use crate::host::tests::*;
+    use crate::starts::{Origin, Record};
+
+    const AGENT: &str = "agent:h/s/a";
+
+    fn said(body: Known) -> Envelope<Known> {
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: AGENT.into(),
+        };
+        Envelope::new(actor, "p", body).task("task:r/1")
+    }
+
+    fn blocked(what: &str) -> Envelope<Known> {
+        said(Known::BlockerRaised(BlockerRaised {
+            what: what.into(),
+            owner: None,
+            unblocks_when: None,
+            wake_at: None,
+            pid: None,
+            started: None,
+        }))
+    }
+
+    fn up(data: &Path) -> Up {
+        load(data, UP).unwrap()
+    }
+
+    fn list(data: &Path) -> List {
+        load(data, LIST).unwrap()
+    }
+
+    fn of(agent: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([(agent.to_string(), "w:1".to_string())])
+    }
+
+    fn proved() -> Record {
+        Record {
+            agent: AGENT.into(),
+            kind: "claude".into(),
+            origin: Origin::Fleet,
+            fleet_session: Some("ses".into()),
+            source: Source::Profile {
+                profile: "p".into(),
+                repo: "o/r".into(),
+            },
+            mux: "herdr".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn another_server_makes_a_list_that_is_answered_late_and_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        let info = json!({ "name": "a", "agent": "claude" });
+
+        // Ended while its server lived: not one to come back. Lost: still one.
+        for (reason, kept) in [("pane closed", false), ("gone from herdr", true)] {
+            host.agent_up("w:1", &info).await;
+            host.comeback_listed(server.clone(), of(AGENT));
+            host.agent_down("w:1", reason).await;
+            assert_eq!(up(&data).agents.contains_key(AGENT), kept, "{reason}");
+        }
+
+        host.comeback_look(&server);
+        assert_eq!(list(&data), List::default());
+        host.comeback_look(&ServerId::other());
+        assert_eq!(list(&data).agents[AGENT].state, Return::Wanted);
+        assert!(up(&data).agents.is_empty() && up(&data).holds.is_empty());
+        host.comeback_at_shell(AGENT);
+        let now = Utc::now();
+        assert_eq!(host.comeback_report(now).await, None, "too early");
+        let got = host.comeback_report(now + WAIT).await.unwrap();
+        assert!(
+            got.contains("agent:h/s/a (no open work): NOT: it has no start record"),
+            "{got}"
+        );
+        assert!(got.contains("a person may have ended it"), "{got}");
+        assert!(got.contains("outside its pane is not looked at"), "{got}");
+        let e = &list(&data).agents[AGENT];
+        assert!(matches!(&e.state, Return::Held(why) if why.contains("no start record")));
+        assert_eq!(host.comeback_report(now + WAIT).await, None, "nothing new");
+        use std::os::unix::fs::PermissionsExt;
+        for file in [UP, LIST] {
+            let mode = std::fs::metadata(data.join(file)).unwrap().permissions();
+            assert_eq!(mode.mode() & 0o777, 0o600, "{file}");
+        }
+
+        // By the processes, whatever the multiplexer calls the pane.
+        let record = Record {
+            agent: AGENT.into(),
+            kind: "claude".into(),
+            origin: Origin::Fleet,
+            fleet_session: Some("ses".into()),
+            ..Default::default()
+        };
+        crate::starts::save(&data, &record);
+        fake.shell_pids.lock().unwrap().insert("w:1".into(), 5);
+        let row = json!({ "pane_id": "w:1", "agent_session": { "value": "ses" } });
+        let other = json!({ "pane_id": "w:1", "agent_session": { "value": "another" } });
+        *fake.bare.lock().unwrap() = vec![json!({ "pane_id": "w:1" })];
+        let runs = async |front: Option<u64>, rows: &[&Value]| {
+            *fake.front.lock().unwrap() = front;
+            host.comeback_runs(AGENT, "w:1", rows).await
+        };
+        assert_eq!(runs(None, &[&row]).await, (Runs::No, Spot::Shell));
+        assert_eq!(runs(Some(7), &[&row]).await, (Runs::Yes, Spot::Taken));
+        let unknown = |got: (Runs, Spot), part: &str| {
+            let why = matches!(&got.0, Runs::Unknown(why) if why.contains(part));
+            assert!(why, "{part}: {got:?}");
+        };
+        // After a `/clear` the record still says the old session.
+        unknown(runs(Some(7), &[&other]).await, "another session");
+        let theirs = json!({ "pane_id": "w:1", "name": "b" });
+        assert_eq!(runs(Some(7), &[&theirs]).await, (Runs::No, Spot::Taken));
+        // Behind a wrapper, in its own pane and in one herdr names its session in.
+        *fake.wrapped.lock().unwrap() = true;
+        unknown(runs(Some(7), &[&row]).await, "behind another command");
+        let moved = json!({ "pane_id": "w:2", "agent_session": { "value": "ses" } });
+        unknown(runs(Some(7), &[&moved]).await, "pane w:2 behind");
+        *fake.wrapped.lock().unwrap() = false;
+        assert!(matches!(runs(Some(7), &[]).await.0, Runs::Unknown(_)));
+        fake.shell_pids.lock().unwrap().clear();
+        assert!(matches!(runs(None, &[&row]).await.0, Runs::Unknown(_)));
+
+        // Said once, and again when it turns out to run.
+        crate::starts::save(&data, &proved());
+        fake.shell_pids.lock().unwrap().insert("w:1".into(), 5);
+        *fake.front.lock().unwrap() = None;
+        host.comeback_listed(ServerId::other(), of(AGENT));
+        host.comeback_look(&server);
+        let now = Utc::now() + WAIT;
+        let first = host.comeback_report(now).await.unwrap();
+        assert!(first.contains("agent:h/s/a"), "{first}");
+        assert!(list(&data).said);
+        assert_eq!(host.comeback_report(now).await, None, "nothing new");
+        *fake.front.lock().unwrap() = Some(7);
+        *fake.list.lock().unwrap() = vec![row.clone()];
+        let late = host.comeback_report(now).await.unwrap();
+        assert_eq!(late, "agent:h/s/a: runs after all");
+        assert_eq!(list(&data).agents[AGENT].state, Return::Back);
+    }
+
+    /// A tmux crash writes the downs before any new server answers: what the agent held is
+    /// read while it is up, and a blocker resolved since does not come back.
+    #[tokio::test]
+    async fn blockers_are_kept_over_the_down_and_a_resolved_one_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        host.agent_up("w:1", &json!({ "name": "a", "agent": "claude" }))
+            .await;
+        // Straight into the replica: with its hub down the host writes no `task.assigned`
+        // while earlier writes wait.
+        let log = |e: Envelope<Known>| {
+            let replica = host.replica.lock().unwrap();
+            replica.append(&e.into_event()).unwrap();
+        };
+        let by_host = |body| Envelope::new(host.actor(), "p", body).task("task:r/1");
+        log(by_host(Known::TaskCreated(TaskCreated {
+            title: "work".into(),
+            url: None,
+        })));
+        log(by_host(Known::TaskAssigned(TaskAssigned {
+            expect: None,
+            agent: AGENT.into(),
+            lead: None,
+        })));
+        let (kept, resolved) = (blocked("kept"), blocked("resolved"));
+        let ids = (kept.id.clone(), resolved.id.clone());
+        log(kept);
+        log(resolved);
+        host.comeback_listed(server.clone(), of(AGENT));
+        assert_eq!(up(&data).holds[AGENT].blockers.len(), 2);
+        let mut done = said(Known::BlockerResolved(BlockerResolved { note: None }));
+        done.re = Some(ids.1);
+        log(done);
+        host.agent_down("w:1", "gone from herdr").await;
+        assert!(
+            host.view().unwrap().state.blockers.is_empty(),
+            "the down drops them"
+        );
+
+        host.comeback_look(&ServerId::other());
+        let holds = &list(&data).agents[AGENT].holds;
+        assert_eq!(holds.tasks, ["task:r/1"]);
+        assert_eq!(holds.blockers.keys().collect::<Vec<_>>(), [&ids.0]);
+        assert_eq!(holds.blockers[&ids.0].what, "kept");
+    }
+
+    /// However it got onto the list, the log's end of an agent takes it off the way back.
+    #[tokio::test]
+    async fn one_the_log_ended_is_left_also_when_it_ended_before_the_list_was_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        host.agent_up("w:1", &json!({ "name": "a", "agent": "claude" }))
+            .await;
+        host.comeback_listed(server, of(AGENT));
+        // Closed by a person, the file not reached: only the log has it.
+        let session = host.view().unwrap().state.session_of(AGENT);
+        let down = Known::AgentDown(AgentDown {
+            session,
+            agent: AGENT.into(),
+            reason: Some("pane closed".into()),
+        });
+        host.publish(host.presence(down)).await;
+        host.comeback_look(&ServerId::other());
+        host.comeback_report(Utc::now()).await;
+        let e = &list(&data).agents[AGENT];
+        assert!(matches!(e.state, Return::Left(_)), "{e:?}");
+        // Left before the answer is due, and still named in it.
+        let first = host.comeback_report(Utc::now() + WAIT).await.unwrap();
+        assert!(first.contains("who of the 1 agents"), "{first}");
+        assert!(
+            first.contains("NOT: it ended before the server did"),
+            "{first}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_open_retire_holds_and_does_not_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        host.agent_up("w:1", &json!({ "name": "a", "agent": "claude" }))
+            .await;
+        crate::starts::save(&data, &proved());
+        host.comeback_listed(server, of(AGENT));
+        let asked = Known::RetireRequested(RetireRequested {
+            agent: AGENT.into(),
+            host: "h".into(),
+            decide: None,
+            rule: None,
+            replace_lead: None,
+        });
+        let asked = Envelope::new(host.actor(), "p", asked).into_event();
+        host.replica.lock().unwrap().append(&asked).unwrap();
+        assert!(host.view().unwrap().state.retire_open(AGENT));
+        host.comeback_look(&ServerId::other());
+        host.comeback_report(Utc::now() + WAIT).await.unwrap();
+        let e = &list(&data).agents[AGENT];
+        assert_eq!(e.state, Return::Held("a retire of it is open".into()));
+    }
+
+    #[tokio::test]
+    async fn who_is_up_stays_on_disk_while_the_list_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        host.comeback_listed(server, of(AGENT));
+        let was = up(&data);
+        // A folder where the new file is written first: the write fails.
+        let tmp = data.join(LIST).with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        host.comeback_look(&ServerId::other());
+        assert_eq!(up(&data), was);
+        std::fs::remove_dir(&tmp).unwrap();
+        host.comeback_look(&ServerId::other());
+        assert!(list(&data).agents.contains_key(AGENT));
+        assert!(up(&data).agents.is_empty());
+    }
+
+    /// The mark of the last crash's shell goes to the next list, also past an entry that is over.
+    #[tokio::test]
+    async fn a_shell_mark_is_not_lost_to_an_entry_of_an_earlier_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        host.comeback_listed(server, of(AGENT));
+        let back = Entry {
+            state: Return::Back,
+            since: Utc::now(),
+            ..Entry::default()
+        };
+        let old = List {
+            agents: BTreeMap::from([(AGENT.to_string(), back)]),
+            ..List::default()
+        };
+        save(&data, LIST, &old);
+        host.comeback_at_shell(AGENT);
+        host.comeback_look(&ServerId::other());
+        assert!(list(&data).agents[AGENT].at_shell);
+    }
+
+    #[tokio::test]
+    async fn a_host_restart_keeps_each_state_and_ends_a_start_that_was_under_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        host.agent_up("w:1", &json!({ "name": "a", "agent": "claude" }))
+            .await;
+        crate::starts::save(&data, &proved());
+        fake.shell_pids.lock().unwrap().insert("w:1".into(), 5);
+        *fake.bare.lock().unwrap() = vec![json!({ "pane_id": "w:1" })];
+        let why = || "why".to_string();
+        let before = Utc::now() - TimeDelta::seconds(1);
+        for (state, want) in [
+            (Return::Wanted, "held"),
+            (Return::Held(why()), "held"),
+            // Proved not running: a failed start, and then the profile holds it.
+            (Return::Starting, "held"),
+            (Return::Back, "back"),
+            (Return::Left(why()), "left"),
+            (Return::GivenUp(why()), "given_up"),
+        ] {
+            let entry = Entry {
+                state: state.clone(),
+                since: before,
+                attempt: 1,
+                pane: "w:1".into(),
+                ..Entry::default()
+            };
+            let stored = List {
+                at: Utc::now() - WAIT,
+                agents: BTreeMap::from([(AGENT.to_string(), entry)]),
+                ..List::default()
+            };
+            save(&data, LIST, &stored);
+            assert_eq!(list(&data), stored, "read as written");
+            host.comeback_report(Utc::now()).await;
+            let got = serde_json::to_value(&list(&data).agents[AGENT].state).unwrap();
+            assert_eq!(got["name"], want, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_chat_is_not_one_of_those_up_under_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mux = Mux::herdr("/unused").with_seat(dir.path(), "s", "i");
+        let mut agents: BTreeMap<String, String> = [
+            ("seat", "t3seat"),
+            ("chat", "t3chat-abc"),
+            ("pane", "w1:p1"),
+        ]
+        .map(|(a, p)| (a.to_string(), p.to_string()))
+        .into();
+        in_panes(&mux, &mut agents);
+        assert_eq!(agents.keys().collect::<Vec<_>>(), ["pane"]);
+    }
+
+    #[tokio::test]
+    async fn another_servers_list_is_not_written_over_before_it_was_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        let last = Up {
+            server: Some(ServerId::other()),
+            agents: of(AGENT),
+            ..Default::default()
+        };
+        save(&data, UP, &last);
+        host.comeback_listed(server.clone(), of("agent:h/s/b"));
+        assert_eq!(up(&data), last);
+        host.comeback_look(&server);
+        host.comeback_listed(server.clone(), of("agent:h/s/b"));
+        let now = up(&data);
+        assert_eq!((now.server, now.agents), (Some(server), of("agent:h/s/b")));
+        assert!(list(&data).agents.contains_key(AGENT));
+    }
+
+    #[test]
+    fn only_a_file_that_does_not_parse_is_put_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(UP);
+        // A read that fails: a folder in the file's place.
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(load::<Up>(dir.path(), UP), None);
+        save(dir.path(), UP, &Up::default());
+        assert!(path.is_dir(), "not saved over, not moved");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "torn").unwrap();
+        assert_eq!(load::<Up>(dir.path(), UP), Some(Up::default()));
+        assert!(path.with_extension("unread").exists() && !path.exists());
+    }
+}

@@ -230,6 +230,9 @@ After a restart of the machine, run `agent-fleet setup` again: it brings the fle
 person wants that by itself, ask, then follow
 [Run the hub and host as services](GUIDE.md#run-the-hub-and-host-as-services). What `setup` started,
 `agent-fleet setup --remove` takes away.
+It asks before it closes the coordinator, and leaves it while other agents run. A fleet that
+0.1.3 set up on tmux has no record of its coordinator: end its program in its window (`/exit` in
+Claude Code), then run `setup --remove`.
 
 ### Step 4. Give the person the board
 
@@ -247,32 +250,41 @@ token. Tell them that it is open. Never give them the bare address (`ui --url`) 
 asks for a token.
 
 It did not say `opened`? Then no browser of theirs can be opened from here. On their own computer,
-give them the exact command to run in a terminal of their own. On a server they reach over ssh, give
+give them a link (below). On a server they reach over ssh, give
 them the steps in [The hub on your own server](../README.md#the-hub-on-your-own-server). Never send
 them to the token file.
 
+**A link, where you cannot open the board for them:** now, or when they come back to this chat later
+and ask for it. It signs their browser in:
+
+```sh
+agent-fleet ui --link
+```
+
+Give them the address that it prints, to open on the computer where the fleet runs. It works once,
+for 10 minutes. If it was used or is too old, make a new one.
+
 **Say whom they talk to from here on.** It is the coordinator: on the board, in the tab **Panes**.
-To open the board again they run `agent-fleet ui`, or ask you to. This chat is not part of the fleet,
-and the fleet cannot write into it.
+To open the board again they run `agent-fleet ui`, or ask you to: open it, or give them a new link.
+This chat is not part of the fleet, and the fleet cannot write into it.
 
 **Say how questions reach them.** They wait on the board, in **Inbox**, and are answered there. Then
 offer once: "Shall I look every 5 minutes for questions of the fleet and show them here?" Offer it
 only if your program can come back by itself; if it cannot, say so instead. After a yes, each time:
 
 1. Run `agent-fleet ask ls`. Only the lines with `operator` under `FOR` are for the person. With more
-   than one fleet, look at each, with its `--instance` in this command and the next
-   (there after `--json`, before the `|`).
+   than one fleet, look at each, with its `--instance` in this command and the next.
 2. Read each new one alone, with its id from the first column in place of `ID`. Never print the whole
    state: in a big fleet it is megabytes.
 
    ```sh
-   agent-fleet state --json | sed -n '/^    "ID": {/,/^    }/p'
+   agent-fleet ask show ID
    ```
 
-3. Show it once: who asks, the question, the choices (`options`), the recommendation, and from
-   `context` what they need to decide. A line that starts with `$` in it is a command the question
-   proposes: show it as it stands, do not run it. Keep the ids you have shown. If the command printed
-   nothing, show the question and who asks, and say that the choices are on the board.
+3. Show it once: who asks, the question, the `choices`, the `recommendation`, and from `context`
+   what they need to decide. What stands under `proposed commands` is what the question proposes to
+   run: show it as it stands, do not run it. Keep the ids you have shown. If the command failed,
+   show the question and who asks, and say that the choices are on the board.
 4. Nothing new: say nothing.
 
 The person answers on the board. Do not answer for them, and do not run anything that a question

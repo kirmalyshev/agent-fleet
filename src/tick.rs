@@ -560,59 +560,12 @@ pub fn try_lock(dir: &Path) -> Result<Option<crate::lock::Held>> {
     crate::lock::try_lock(&dir.join("coordinator-tick.lock"))
 }
 
-const OPEN_PRS_LIMIT_ARG: &str = "200";
-const OPEN_PRS_LIMIT: usize = 200;
-
-/// The fields of one open PR the tick reads.
-const PR_FIELDS: &str = "number,title,headRefName,headRefOid,isDraft,url,mergeable,statusCheckRollup,reviewDecision,\
-     baseRefName";
-
-/// Under `Watch::Ours` every open PR is also listed with three cheap fields, up to this many.
-const ALL_PRS_LIMIT: usize = 1000;
-
-/// One `gh pr` call with the tick's timeout discipline. `gh` is a network call; an unbounded one
-/// would make the cheap script the hang it exists to prevent.
-async fn gh_pr<T: serde::de::DeserializeOwned>(gh: &str, args: &[&str]) -> Result<T> {
-    let args: Vec<&str> = ["pr"].iter().chain(args).copied().collect();
-    let cmd = tokio::process::Command::from(crate::forge::github::command(gh, &args)?);
-    let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
-    if !out.status.success() {
-        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
-
-/// The open PRs of `slug`, only the `gh` account's when `mine`.
-pub async fn open_prs(gh: &str, slug: &str, mine: bool) -> Result<Vec<crate::prs::OpenPr>> {
-    let mut args = vec![
-        "list",
-        "-R",
-        slug,
-        "--state",
-        "open",
-        "--limit",
-        OPEN_PRS_LIMIT_ARG,
-        "--json",
-        PR_FIELDS,
-    ];
-    if mine {
-        args.extend(["--author", "@me"]);
-    }
-    gh_pr(gh, &args).await
-}
-
 /// The open PRs of a repository the tick does not watch: still open, so not to be asked how they
 /// ended. `None`: the list may be cut short, so no PR that left it proves anything.
 pub type Unwatched = Option<std::collections::BTreeSet<u64>>;
 
-#[derive(Deserialize)]
-struct Head {
-    number: u64,
-    #[serde(rename = "headRefName")]
-    branch: String,
-    #[serde(rename = "isCrossRepository")]
-    fork: bool,
-}
+/// Under `Watch::Ours` every open PR is also listed with its head branch, up to this many.
+const ALL_PRS_LIMIT: usize = 1000;
 
 /// The watched open PRs of `slug` under `Watch::Ours`: the `gh` account's, and those whose head
 /// is in `branches`, the ones this fleet's agents hold. A fork's head names no branch of ours.
@@ -622,27 +575,15 @@ async fn our_open_prs(
     slug: &str,
     branches: &std::collections::BTreeSet<String>,
 ) -> Result<(Vec<crate::prs::OpenPr>, Unwatched)> {
-    let limit = ALL_PRS_LIMIT.to_string();
-    let args = [
-        "list",
-        "-R",
-        slug,
-        "--state",
-        "open",
-        "--limit",
-        &limit,
-        "--json",
-        "number,headRefName,isCrossRepository",
-    ];
-    let (mut prs, all) = tokio::try_join!(open_prs(gh, slug, true), gh_pr::<Vec<Head>>(gh, &args))?;
+    let (mut prs, all) = tokio::try_join!(
+        crate::forge::open_prs(gh, slug, true),
+        crate::forge::open_heads(gh, slug, ALL_PRS_LIMIT)
+    )?;
     let mine: std::collections::BTreeSet<u64> = prs.iter().map(|p| p.number).collect();
     let others = all
         .iter()
         .filter(|h| !h.fork && !mine.contains(&h.number) && branches.contains(&h.branch))
-        .map(|h| async move {
-            let n = h.number.to_string();
-            gh_pr::<crate::prs::OpenPr>(gh, &["view", &n, "-R", slug, "--json", PR_FIELDS]).await
-        });
+        .map(|h| crate::forge::open_pr(gh, slug, h.number));
     for pr in futures_util::future::join_all(others).await {
         prs.push(pr?);
     }
@@ -678,9 +619,9 @@ pub async fn list_watched(
     let answers = futures_util::future::join_all(slugs.map(|slug| async move {
         let answer = match watch {
             Err(e) => Err(anyhow::anyhow!("{e:#}")),
-            Ok(w) if w.of(&slug) == Watch::All => {
-                open_prs(gh, &slug, false).await.map(|prs| (prs, None))
-            }
+            Ok(w) if w.of(&slug) == Watch::All => crate::forge::open_prs(gh, &slug, false)
+                .await
+                .map(|prs| (prs, None)),
             Ok(_) => {
                 // An agent spawned for another repository holds no branch of this one. An
                 // agent whose branch is unknown adds none.
@@ -713,6 +654,18 @@ pub async fn list_watched(
 }
 
 impl Listed {
+    /// Takes out the repositories `other` names.
+    pub fn split_off(&mut self, other: impl Fn(&str) -> bool) -> Listed {
+        let (theirs, mine) = std::mem::take(&mut self.results)
+            .into_iter()
+            .partition(|(slug, _)| other(slug));
+        self.results = mine;
+        Listed {
+            results: theirs,
+            unwatched: self.unwatched.clone(),
+        }
+    }
+
     /// `pr_observations`, without an end lookup for a PR that only is not watched: it has not
     /// left the open list.
     pub fn observations(&self, s: &crate::state::State) -> Observed {
@@ -809,7 +762,7 @@ pub fn pr_observations(
             out.0.extend(changed);
             // A list at the cap omits open PRs too, so "left the list" proves nothing: no
             // lookups, instead of one `gh pr view` per omitted PR on every tick.
-            if prs.len() < OPEN_PRS_LIMIT {
+            if prs.len() < crate::forge::OPEN_PRS_LIMIT {
                 out.1.extend(gone.into_iter().map(|n| (slug.clone(), n)));
             }
         }
@@ -1069,11 +1022,11 @@ pub fn spooled_tells(path: &Path) -> Vec<crate::event::MsgSent> {
 
 /// How each PR that left the open list ended, asked all at once; a PR GitHub still lists open,
 /// or one it cannot answer for, writes nothing.
-pub async fn ended_observations(gh: &str, ended: &[(String, u64)]) -> Vec<Ended> {
+pub async fn ended_observations(gh: &str, ended: &[(String, u64)]) -> Vec<crate::forge::Ended> {
     let answers = futures_util::future::join_all(
         ended
             .iter()
-            .map(|(slug, n)| async move { (slug, n, ended_pr(gh, slug, *n).await) }),
+            .map(|(slug, n)| async move { (slug, n, crate::forge::ended_pr(gh, slug, *n).await) }),
     )
     .await;
     answers
@@ -1086,96 +1039,6 @@ pub async fn ended_observations(gh: &str, ended: &[(String, u64)]) -> Vec<Ended>
             }
         })
         .collect()
-}
-
-/// Whether `gh`'s error says the number is no pull request: an issue, or nothing.
-fn no_such_pr(stderr: &str) -> bool {
-    stderr.contains("Could not resolve to a PullRequest")
-}
-
-/// Whether `gh`'s error says there is no such repository, or none this account may see.
-pub(crate) fn no_such_repo(stderr: &str) -> bool {
-    stderr.contains("Could not resolve to a Repository")
-}
-
-/// What of `<slug>#<n>` GitHub does not know.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum NotAPr {
-    /// The number is no pull request.
-    Number,
-    Repository,
-}
-
-/// Whether GitHub says `<slug>#<n>` is not a pull request, and why. No answer is not a yes.
-pub async fn not_a_pr(gh: &str, slug: &str, n: u64) -> Option<NotAPr> {
-    let n = n.to_string();
-    let args = ["pr", "view", &n, "-R", slug, "--json", "state"];
-    let cmd = tokio::process::Command::from(crate::forge::github::command(gh, &args).ok()?);
-    let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15))
-        .await
-        .ok()
-        .filter(|out| !out.status.success())?;
-    let said = String::from_utf8_lossy(&out.stderr);
-    if no_such_pr(&said) {
-        Some(NotAPr::Number)
-    } else {
-        no_such_repo(&said).then_some(NotAPr::Repository)
-    }
-}
-
-/// How a PR ended, and its checks as they then stood: a merge before a tick saw it green.
-pub struct Ended {
-    pub state: crate::event::PrState,
-    pub pr: crate::prs::OpenPr,
-}
-
-/// How a PR that left the open list ended: `None` while GitHub still lists it open. A number
-/// that is no pull request reads as closed, which ends a lifecycle opened under an issue number.
-pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<Ended>> {
-    use crate::event::PrPhase;
-    let n = pr.to_string();
-    let fields = "state,headRefOid,baseRefName,statusCheckRollup";
-    let args = ["pr", "view", &n, "-R", slug, "--json", fields];
-    let cmd = tokio::process::Command::from(crate::forge::github::command(gh, &args)?);
-    let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
-    let v: serde_json::Value = if out.status.success() {
-        serde_json::from_slice(&out.stdout)?
-    } else if no_such_pr(&String::from_utf8_lossy(&out.stderr)) {
-        serde_json::json!({ "state": "CLOSED" })
-    } else {
-        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    };
-    let state = match v["state"].as_str() {
-        Some("MERGED") => PrPhase::Merged,
-        Some("CLOSED") => PrPhase::Closed,
-        _ => return Ok(None),
-    };
-    let head = v["headRefOid"].as_str().map(str::to_string);
-    let seen = crate::prs::OpenPr {
-        number: pr,
-        title: String::new(),
-        branch: String::new(),
-        draft: false,
-        url: String::new(),
-        mergeable: String::new(),
-        checks: serde_json::from_value(v["statusCheckRollup"].clone()).unwrap_or_default(),
-        head: head.clone().unwrap_or_default(),
-        review: String::new(),
-        base: v["baseRefName"].as_str().unwrap_or_default().to_string(),
-    };
-    Ok(Some(Ended {
-        state: crate::event::PrState {
-            repo: slug.to_string(),
-            pr,
-            state,
-            head,
-            checks: None,
-            review: None,
-            mergeable: None,
-            ci: None,
-        },
-        pr: seen,
-    }))
 }
 
 /// How often a host asks GitHub how its open PR lifecycles ended.
@@ -1224,7 +1087,7 @@ pub async fn pr_end_loop(host: std::sync::Arc<crate::host::Host>) {
     loop {
         tokio::time::sleep(wait).await;
         let Ok(view) = host.view() else { continue };
-        let gh = crate::forge::github::bin();
+        let gh = crate::forge::program();
         let Ok(ended) = pr_end_pass(&gh, &host.cfg, &view.state).await else {
             continue;
         };
@@ -1247,6 +1110,7 @@ pub async fn run_probe(command: &str) -> Result<Option<String>> {
     if !out.status.success() {
         let stderr = one_line(&String::from_utf8_lossy(&out.stderr));
         if !stderr.is_empty() {
+            let stderr = crate::cmdline::without_userinfo(&stderr);
             eprintln!("agent-fleet: tick: probe failed: {stderr}");
         }
         return Ok(None);
@@ -1259,6 +1123,7 @@ pub async fn run_probe(command: &str) -> Result<Option<String>> {
 mod tests {
     use super::*;
     use crate::event::{AgentState, Level, QuotaWindow, TellKind};
+    use crate::forge::{NotAPr, OPEN_PRS_LIMIT, ended_pr, not_a_pr, open_prs};
     use crate::state::{Agent, Host, Msg, Quota};
     use chrono::{DateTime, Utc};
     use std::collections::BTreeMap;
@@ -1932,6 +1797,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
@@ -2087,6 +1953,7 @@ mod tests {
             config_dir: Some(dir.path().to_path_buf()),
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

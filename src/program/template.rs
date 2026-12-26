@@ -6,7 +6,7 @@
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
-use super::{Commands, Compaction, Offer, OneShot, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
 pub(super) const PROGRAM: Program = Program {
     // What a profile's `kind` says, and herdr's `agent start --kind`.
@@ -19,8 +19,11 @@ pub(super) const PROGRAM: Program = Program {
     // `true` only when a prompt typed mid-turn was seen to wait for the turn's end: otherwise the
     // fleet would type into a working agent.
     queues_input: false,
+    takes_in: false,
     // `After` when its hook before a compaction also fires for one that then fails.
     compaction: Compaction::Before,
+    // Where it writes down what its answers cost, if the fleet can read it.
+    token_log: TokenLog::No,
     // Its folder in the user's cache dir: the sweep then takes it for no agent's.
     cache_dir: None,
     // The limit after which its turn is over: the work moves at once, without the stall grace.
@@ -28,6 +31,8 @@ pub(super) const PROGRAM: Program = Program {
     // Its own reader when its `Stop` means a turn that ran to its end and its transcript tells
     // a typed prompt from a queued one.
     turn_prompt: None,
+    // `Some` once its own documents or a live run show which bytes make a new line in its box.
+    newline: None,
     screen: ProgramScreen {
         // A login, a trust question: name it, and who must act, and the brief is not typed on it.
         blocking: None,
@@ -63,6 +68,7 @@ pub(super) const PROGRAM: Program = Program {
         strongest: &[],
         t3code: None,
     },
+    skills: None,
     account: Account {
         // A file it writes, or a run of it that prints its limits. Until then only its screen says
         // that it is out.
@@ -106,22 +112,28 @@ fn the_template_answers_as_an_unknown_program_does() {
         process: _,
         offered,
         queues_input,
+        takes_in,
         compaction,
         cache_dir,
         ends_turn_with,
         turn_prompt,
+        newline,
         screen,
         start,
         account,
         version_of,
         commands,
         sign_in,
+        skills,
+        token_log,
     } = PROGRAM;
     assert!(Program::of(kind).is_none(), "the template is no program");
-    assert!(offered == Offer::No && !queues_input);
+    assert!(offered == Offer::No && !queues_input && !takes_in);
     assert!(compaction == Compaction::of(none));
-    assert!(turn_prompt.is_none());
+    assert!(turn_prompt.is_none() && newline.is_none());
+    assert!(matches!(token_log, TokenLog::No));
     assert!(cache_dir.is_none() && ends_turn_with.is_none() && version_of.is_none());
+    assert!(skills.is_none());
 
     let ProgramScreen {
         blocking,

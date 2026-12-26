@@ -9,25 +9,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use anyhow::{Result, bail};
 
 use crate::scan::Procs;
 use crate::state::{State, worktree_key};
 use crate::sweep::Keep;
 use crate::tui::Fleet;
 
-/// One of your PRs, as `gh pr list --json headRefName,state,headRefOid,number` gives it.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Pr {
-    #[serde(rename = "headRefName")]
-    pub branch: String,
-    /// `OPEN`, `MERGED` or `CLOSED`.
-    pub state: String,
-    #[serde(rename = "headRefOid")]
-    pub tip: String,
-    pub number: u64,
-}
+pub(crate) use crate::forge::merged_prs_of;
+pub use crate::forge::{Head as OpenHead, Pr};
 
 /// Why `branch` at `tip` may be deleted, or `None` to keep it. `in_main`: the tip is an ancestor
 /// of the default branch; `pushed`: `origin/<branch>` contains it; `behind`: its commits are on
@@ -53,6 +43,82 @@ pub fn stale(
     } else {
         None
     }
+}
+
+/// What is known of a repository's open pull requests when branches are judged (#2141).
+enum Open {
+    /// Every open one, anyone's.
+    Known(Vec<OpenHead>),
+    /// fleet.toml says it has no forge, so there is none.
+    NoForge,
+    /// The list could not be had: any branch may have one.
+    Unknown,
+}
+
+struct Listed {
+    /// Your own, which prove what was merged: a list cut short only proves less.
+    prs: Vec<Pr>,
+    open: Open,
+    /// Why branches are kept, in one line.
+    note: Option<String>,
+}
+
+/// The pull requests of `slug` as `forge` allows them to be asked; `ask` gives your own and
+/// every open one.
+fn listed(
+    forge: crate::forge::Forge,
+    slug: &str,
+    ask: impl FnOnce() -> (Result<Vec<Pr>>, Result<Vec<OpenHead>>),
+) -> Listed {
+    use crate::forge::Forge;
+    let (prs, open, note) = match forge {
+        Forge::None => (Vec::new(), Open::NoForge, None),
+        Forge::Elsewhere => {
+            let note = format!(
+                "branches kept: {slug} is not on GitHub as far as this machine can tell; if it has no forge, say so in fleet.toml: [forge.\"{slug}\"] kind = \"none\""
+            );
+            (Vec::new(), Open::Unknown, Some(note))
+        }
+        Forge::GitHub => match ask() {
+            (Ok(prs), Ok(heads)) => (prs, Open::Known(heads), None),
+            (Err(e), _) | (_, Err(e)) => {
+                let e = format!("{e:#}").replace('\n', " ");
+                let note = format!("branches kept: the PR list could not be had ({e})");
+                (Vec::new(), Open::Unknown, Some(note))
+            }
+        },
+    };
+    Listed { prs, open, note }
+}
+
+/// [`stale`], as far as what is known of open pull requests lets a branch go: with any open one,
+/// or none to be had, it stays; with no forge only git's proof that the work is in the default
+/// branch counts.
+fn finished(
+    of: &Listed,
+    branch: &str,
+    tip: &str,
+    in_main: bool,
+    pushed: bool,
+    behind: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    match &of.open {
+        Open::Unknown => None,
+        Open::NoForge => in_main.then_some("in main"),
+        Open::Known(heads) if heads.iter().any(|h| h.branch == branch) => None,
+        Open::Known(_) => stale(branch, tip, &of.prs, in_main, pushed, behind),
+    }
+}
+
+/// The default branch of a repository with no `origin`: its own `main`, else `master`.
+fn local_default(dir: &Path) -> Option<&'static str> {
+    if git(dir, &["remote", "get-url", "origin"]).is_some() {
+        return None;
+    }
+    ["main", "master"].into_iter().find(|b| {
+        let branch = format!("refs/heads/{b}");
+        git(dir, &["rev-parse", "-q", "--verify", &branch]).is_some()
+    })
 }
 
 /// Whether every commit up to `tip` is in a merged PR of `branch`: `tip` is that PR's head or
@@ -119,25 +185,6 @@ fn fetch_pr_head(tree: &Path, number: u64) {
     );
     c.env("GIT_TERMINAL_PROMPT", "0");
     let _ = crate::kill::limited_sync(c, GIT_LIMIT);
-}
-
-/// The merged PRs of `slug` whose head branch is `branch`, anyone's.
-pub(crate) fn merged_prs_of(
-    gh: &str,
-    slug: &str,
-    branch: &str,
-    limit: std::time::Duration,
-) -> Result<Vec<Pr>> {
-    let args = [
-        "pr", "list", "-R", slug, "--head", branch, "--state", "merged",
-    ];
-    let mut c = crate::forge::github::command(gh, &args)?;
-    c.args(["--json", "headRefName,state,headRefOid,number"]);
-    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    serde_json::from_slice(&out.stdout).context("gh pr list: bad JSON")
 }
 
 /// What a removal is judged on: this fleet's state, and the other instances' on this machine.
@@ -403,6 +450,14 @@ fn leftovers(
     (stop, guarded.into_iter().collect())
 }
 
+/// The `[repos]` name of the checkout `dir`.
+pub fn name_of(registered: &BTreeMap<String, PathBuf>, dir: &Path) -> Option<String> {
+    let real = |d: &Path| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+    let dir = real(dir);
+    let found = registered.iter().find(|(_, d)| real(d) == dir);
+    found.map(|(name, _)| name.clone())
+}
+
 /// The repositories to look at: the machine's `[repos]`, the main checkouts of the worktrees
 /// `host` reports (the `host --repo` ones and those agents work in) and `here`, the checkout you
 /// are in; or only `only` of them.
@@ -463,36 +518,12 @@ const GH_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Your PRs in `slug`: one `gh pr list`, killed (with its process group) past `GH_LIST_LIMIT`.
 /// `AGENT_FLEET_GH` names the binary.
 pub fn prs(slug: &str) -> Result<Vec<Pr>> {
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     prs_with(&gh, slug, GH_LIST_LIMIT)
 }
 
 pub(crate) fn prs_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<Pr>> {
-    let args = [
-        "pr", "list", "-R", slug, "--state", "all", "--author", "@me",
-    ];
-    let mut c = crate::forge::github::command(gh, &args)?;
-    c.args([
-        "--limit",
-        "1000",
-        "--json",
-        "headRefName,state,headRefOid,number",
-    ]);
-    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
-
-/// An open or draft PR of a repository, by its head branch.
-#[derive(Debug, Clone, Deserialize)]
-pub struct OpenHead {
-    pub number: u64,
-    #[serde(rename = "headRefName")]
-    pub branch: String,
-    #[serde(rename = "isCrossRepository")]
-    pub fork: bool,
+    crate::forge::own_prs(gh, slug, limit)
 }
 
 /// More open PRs than this and the list may be cut short, which proves no branch has none.
@@ -504,28 +535,16 @@ const OPEN_HEADS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Every open PR of `slug`, anyone's, drafts included: one `gh pr list`. An Err is no answer.
 pub fn open_heads(slug: &str) -> Result<Vec<OpenHead>> {
     // It has no pull request to keep an agent for. One that is only not known to be on GitHub
-    // is refused by `github::command`, which keeps.
+    // is refused by the forge, which keeps.
     if crate::forge::to_ask(slug) == crate::forge::Forge::None {
         return Ok(Vec::new());
     }
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     open_heads_with(&gh, slug, OPEN_HEADS_WAIT)
 }
 
 fn open_heads_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<OpenHead>> {
-    let max = OPEN_HEADS_LIMIT.to_string();
-    let args = ["pr", "list", "-R", slug, "--state", "open", "--limit", &max];
-    let mut c = crate::forge::github::command(gh, &args)?;
-    c.args(["--json", "number,headRefName,isCrossRepository"]);
-    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
-    if !out.status.success() {
-        bail!(
-            "gh pr list: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let heads: Vec<OpenHead> =
-        serde_json::from_slice(&out.stdout).context("gh pr list: bad JSON")?;
+    let heads = crate::forge::open_heads_now(gh, slug, OPEN_HEADS_LIMIT, limit)?;
     if heads.len() >= OPEN_HEADS_LIMIT {
         bail!("{slug} has {OPEN_HEADS_LIMIT} or more open PRs: the list may be cut short");
     }
@@ -1022,18 +1041,17 @@ async fn scan(
     if git_within(dir, &["fetch", "origin", "--prune", "--quiet"], FETCH_LIMIT).is_none() {
         notes.push("fetch failed, origin may be stale".into());
     }
-    let base = git(dir, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
-        .unwrap_or_else(|| "origin/main".into());
+    let forge = crate::forge::for_proof(slug, dir);
+    let of = listed(forge, slug, || (prs(slug), open_heads(slug)));
+    notes.extend(of.note.clone());
+    // With no forge and no remote the proof is the local default branch.
+    let local = local_default(dir).filter(|_| matches!(of.open, Open::NoForge));
+    let base = local.map(str::to_string).unwrap_or_else(|| {
+        git(dir, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
+            .unwrap_or_else(|| "origin/main".into())
+    });
     let default = base.trim_start_matches("origin/").to_string();
-    // No pull request proves anything of a repository that is not on GitHub.
-    let prs = if crate::forge::for_proof(slug, dir) == crate::forge::Forge::GitHub {
-        prs(slug).unwrap_or_else(|e| {
-            notes.push(format!("gh failed, PR checks skipped: {e:#}"));
-            Vec::new()
-        })
-    } else {
-        Vec::new()
-    };
+    let prs = &of.prs;
     let Some(list) = git(dir, &["worktree", "list", "--porcelain"]) else {
         bail!("{} is not a git checkout", dir.display());
     };
@@ -1047,9 +1065,9 @@ async fn scan(
             !in_main
                 && !pushed
                 && git(dir, &["branch", "-r", "--contains", tip]).is_some_and(|o| o.is_empty())
-                && in_merged_pr(dir, b, tip, &prs) == Ok(true)
+                && in_merged_pr(dir, b, tip, prs) == Ok(true)
         };
-        stale(b, tip, &prs, in_main, pushed, behind)
+        finished(&of, b, tip, in_main, pushed, behind)
     };
     let mut rows = Vec::new();
     for (i, (path, tip, branch)) in crate::scan::parse_worktrees(&list).into_iter().enumerate() {
@@ -1192,7 +1210,7 @@ pub async fn run(
 ) -> String {
     let here = std::env::current_dir().unwrap_or_default();
     let host = fleet.host();
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     let procs = crate::scan::table();
     // Process groups and start times, which every platform reports: what `dev` records.
     let groups = Procs::read();
@@ -1382,6 +1400,18 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn a_checkout_is_known_by_its_repos_entry_however_its_path_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let registered = BTreeMap::from([("team/app".to_string(), app.clone())]);
+        let spelled = app.join("..").join("app");
+        assert_eq!(name_of(&registered, &spelled).as_deref(), Some("team/app"));
+        assert_eq!(name_of(&registered, dir.path()), None);
+    }
 
     use crate::event::{AgentState, Known, WorktreeState};
     use crate::state::{Agent, Usage, Worktree};
@@ -1407,6 +1437,154 @@ mod tests {
         crate::write_script(&hangs, "#!/bin/sh\nsleep 60\n");
         let short = std::time::Duration::from_millis(200);
         assert!(open_heads_with(hangs.to_str().unwrap(), "o/r", short).is_err());
+    }
+
+    /// The lists behind the delete proofs: one that failed or was cut short is no answer, so
+    /// it never reads as "this branch has no PR" (#2141).
+    #[test]
+    fn a_list_that_failed_is_an_error_and_never_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        for (name, body) in [
+            ("fails", "exit 1"),
+            ("says-nothing", "exit 0"),
+            ("says-half", "printf '[{\"number\":7,'"),
+        ] {
+            let gh = dir.path().join(name);
+            crate::write_script(&gh, &format!("#!/bin/sh\n{body}\n"));
+            let bin = gh.to_str().unwrap();
+            assert!(prs_with(bin, "o/r", limit).is_err(), "{name}");
+            assert!(merged_prs_of(bin, "o/r", "b", limit).is_err(), "{name}");
+            assert!(open_heads_with(bin, "o/r", limit).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_list_of_open_heads_that_may_be_cut_short_is_no_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = dir.path().join("gh");
+        let one = r#"{"number":7,"headRefName":"b","isCrossRepository":false}"#;
+        let list = dir.path().join("list");
+        let limit = std::time::Duration::from_secs(10);
+        crate::write_script(&gh, &format!("#!/bin/sh\ncat '{}'\n", list.display()));
+        let answer = |n| {
+            std::fs::write(&list, format!("[{}]", vec![one; n].join(","))).unwrap();
+            open_heads_with(gh.to_str().unwrap(), "o/r", limit)
+        };
+        assert_eq!(
+            answer(OPEN_HEADS_LIMIT - 1).unwrap().len(),
+            OPEN_HEADS_LIMIT - 1
+        );
+        assert!(answer(OPEN_HEADS_LIMIT).is_err());
+    }
+
+    /// A fake `gh`: `prs` answers your list, `heads` the list of every open one.
+    fn lists(dir: &Path, prs: &str, heads: &str) -> Listed {
+        let gh = dir.join("gh-lists");
+        crate::write_script(
+            &gh,
+            &format!(
+                "#!/bin/sh\ncase \"$*\" in\n*isCrossRepository*) {heads};;\n*) {prs};;\nesac\n"
+            ),
+        );
+        let bin = gh.to_str().unwrap();
+        let limit = std::time::Duration::from_secs(10);
+        listed(crate::forge::Forge::GitHub, "o/r", || {
+            (
+                prs_with(bin, "o/r", limit),
+                open_heads_with(bin, "o/r", limit),
+            )
+        })
+    }
+
+    /// A branch that today's proofs let go: merged in a PR at its tip, pushed and in main.
+    fn goes(of: &Listed) -> Option<&'static str> {
+        finished(of, "b", "t1", true, true, || true)
+    }
+
+    const MERGED: &str =
+        r#"echo '[{"headRefName":"b","state":"MERGED","headRefOid":"t1","number":1}]'"#;
+
+    #[test]
+    fn a_branch_stays_when_the_pr_list_cannot_be_had() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(goes(&lists(dir.path(), MERGED, "echo '[]'")), Some("pr"));
+        for (prs, heads) in [(MERGED, "exit 1"), ("exit 1", "echo '[]'")] {
+            let of = lists(dir.path(), prs, heads);
+            assert_eq!(goes(&of), None, "{prs} {heads}");
+            let note = of.note.unwrap();
+            assert!(note.starts_with("branches kept: the PR list could not be had"));
+            assert!(!note.contains('\n'), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_branch_stays_when_the_open_list_is_cut_short() {
+        let dir = tempfile::tempdir().unwrap();
+        let one = r#"{"number":7,"headRefName":"x","isCrossRepository":false}"#;
+        let list = dir.path().join("list");
+        let cut = vec![one; OPEN_HEADS_LIMIT].join(",");
+        std::fs::write(&list, format!("[{cut}]")).unwrap();
+        let of = lists(dir.path(), MERGED, &format!("cat '{}'", list.display()));
+        assert_eq!(goes(&of), None);
+        assert!(of.note.unwrap().contains("cut short"));
+    }
+
+    #[test]
+    fn a_branch_stays_while_another_author_has_a_pr_open_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = r#"echo '[{"number":9,"headRefName":"b","isCrossRepository":false}]'"#;
+        let of = lists(dir.path(), "echo '[]'", theirs);
+        assert_eq!(goes(&of), None);
+        assert_eq!(
+            finished(&of, "c", "t", false, true, || false),
+            Some("pushed")
+        );
+    }
+
+    #[test]
+    fn with_no_forge_only_work_in_the_default_branch_goes() {
+        let of = listed(crate::forge::Forge::None, "o/r", || {
+            unreachable!("no forge")
+        });
+        assert_eq!(finished(&of, "b", "t", false, true, || true), None);
+        assert_eq!(
+            finished(&of, "b", "t", true, false, || false),
+            Some("in main")
+        );
+    }
+
+    #[test]
+    fn a_repository_not_known_to_be_on_github_keeps_and_names_the_setting() {
+        let of = listed(crate::forge::Forge::Elsewhere, "o/r", || {
+            unreachable!("not asked")
+        });
+        assert_eq!(goes(&of), None);
+        assert!(of.note.unwrap().contains("[forge.\"o/r\"] kind = \"none\""));
+    }
+
+    #[test]
+    fn only_a_repository_with_no_origin_has_a_local_default_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let ok = crate::git::command(dir.path(), args).status().unwrap();
+            assert!(ok.success(), "{args:?}");
+        };
+        run(&["init", "-q", "-b", "master"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "a",
+        ]);
+        assert_eq!(local_default(dir.path()), Some("master"));
+        run(&["remote", "add", "origin", "/nowhere"]);
+        assert_eq!(local_default(dir.path()), None);
     }
 
     #[test]

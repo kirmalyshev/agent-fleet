@@ -12,6 +12,9 @@ use crate::lean::{mcp_with, pane_config};
 use crate::program::Program;
 use crate::program::start::{BeforeBrief, before_brief, claude_setup};
 use crate::restart::{IDLE_BOUND_MIN, Move, Phase};
+use crate::right::Stage;
+
+mod right;
 
 /// The runs not yet answered, so a host that restarts knows which panes were cut off.
 const FILE: &str = "restarts.json";
@@ -47,6 +50,9 @@ struct Run {
     /// The command that brings the agent back by hand, once something was typed.
     #[serde(default)]
     recover: String,
+    /// The host's own, to put a bare program right: no request and no result of it (#2215).
+    #[serde(default)]
+    right: bool,
 }
 
 /// This host's restarts, by request id.
@@ -55,6 +61,12 @@ pub(crate) struct Runs {
     runs: BTreeMap<String, Run>,
     /// The ones a task of this process works on.
     live: HashSet<String>,
+    /// Where each agent's recovery is (#2215), kept in [`right::FILE`].
+    right: BTreeMap<String, Stage>,
+    /// One permit for each recovery between its last proof and its end ([`right::AT_ONCE`]).
+    typed: right::Permits,
+    /// The bare ones herdr named no session for at the last look.
+    unnamed: HashSet<String>,
 }
 
 impl Runs {
@@ -73,6 +85,9 @@ impl Runs {
         Self {
             runs,
             live: Default::default(),
+            right: right::load(dir),
+            typed: Default::default(),
+            unnamed: Default::default(),
         }
     }
 
@@ -174,6 +189,10 @@ impl Host {
         for (id, run) in cut {
             match run.phase {
                 Phase::Waiting => {
+                    // Nothing was typed: no try of a recovery is spent.
+                    if run.right {
+                        self.right_move(&run.agent, &crate::right::Move::Refused(id.clone()));
+                    }
                     let mut r = self.restarts.lock().unwrap();
                     r.runs.remove(&id);
                     r.save(&self.cfg.data_dir);
@@ -218,6 +237,7 @@ impl Host {
                     pane: pane.unwrap_or_default(),
                     phase,
                     recover: String::new(),
+                    right: false,
                 };
                 r.runs.insert(id.clone(), run);
                 r.live.insert(id.clone());
@@ -240,6 +260,9 @@ impl Host {
             Err(Stop::Refuse(why)) => self.restart_end(&id, Move::Refuse(why)).await,
             Err(Stop::Fail(why)) => self.restart_end(&id, Move::Fail(why)).await,
             Err(Stop::Later) => {
+                if run.right {
+                    self.right_move(&run.agent, &crate::right::Move::Refused(id.clone()));
+                }
                 let mut r = self.restarts.lock().unwrap();
                 r.runs.remove(&id);
                 r.save(&self.cfg.data_dir);
@@ -271,6 +294,9 @@ impl Host {
             run
         };
         self.restart_answer(id).await;
+        if run.right {
+            return;
+        }
         let name = short(&run.agent);
         let tells: Vec<(String, &str, String)> = match &run.phase {
             Phase::Failed { why } => self
@@ -293,7 +319,8 @@ impl Host {
             _ => Vec::new(),
         };
         for (to, kind, text) in tells {
-            eprintln!("agent-fleet host: {text}");
+            let said = crate::cmdline::unlogged(&text);
+            eprintln!("agent-fleet host: tells {to} of a restart ({kind}): {said}");
             self.publish(self.presence(Known::MsgSent(MsgSent {
                 to,
                 kind: kind.into(),
@@ -310,6 +337,9 @@ impl Host {
     async fn restart_answer(&self, id: &str) {
         let run = self.restarts.lock().unwrap().runs.get(id).cloned();
         let Some(run) = run else { return };
+        if run.right {
+            return self.right_ended(id).await;
+        }
         let name = short(&run.agent);
         let (outcome, text) = match &run.phase {
             Phase::Restarted => (
@@ -370,7 +400,7 @@ impl Host {
         pane: &str,
         mcp: &[String],
     ) -> Result<Plan, Stop> {
-        if !matches!(self.cfg.mux, crate::mux::Mux::Herdr(_)) {
+        if !self.cfg.mux.is_herdr() {
             return refuse("only herdr says how a program was started");
         }
         let got = self.restart_agent(pane).await?;
@@ -454,6 +484,10 @@ impl Host {
     }
 
     async fn restart_steps(&self, id: &str, agent: &str, pane: &str) -> Result<(), Stop> {
+        let right = self.restarts.lock().unwrap().runs.get(id).map(|r| r.right);
+        if right == Some(true) {
+            return self.right_steps(id, agent, pane).await;
+        }
         let mcp = match self.view() {
             Ok(v) => v.state.restarts.get(id).map(|r| r.request.mcp.clone()),
             Err(e) => return refuse(format!("the request cannot be read: {e:#}")),
@@ -505,6 +539,7 @@ impl Host {
         self.restart_start(agent, pane, &plan).await?;
         self.restart_move(id, Move::Started);
         self.restart_prove(agent, pane, &plan).await?;
+        self.program_started(agent);
         self.record_restart(agent, pane).await;
         Ok(())
     }
@@ -784,6 +819,12 @@ mod tests {
 
     /// herdr with one pane `w:1`: a program that `/exit` ends and `agent.start` starts.
     struct Fake {
+        /// A seat file is there when the host starts: the coordinator sits in a chat.
+        seated: bool,
+        /// The chat `mine` was taken in when the host starts.
+        chat: bool,
+        /// The arguments of the program in a pane other than `w:1`.
+        other_args: Vec<String>,
         running: bool,
         kind: String,
         status: String,
@@ -797,6 +838,8 @@ mod tests {
         args: Vec<String>,
         /// `agent.get` is never answered; `gets` counts them.
         mute: bool,
+        /// The pid the pane's program is listed under.
+        pid: u32,
         gets: u32,
         /// `/exit` leaves the program there: with `dialog` it shows claude's exit dialog.
         stays: bool,
@@ -815,9 +858,89 @@ mod tests {
         comes_back_as: Option<String>,
         start_ms: u64,
         prompts: Vec<String>,
+        /// The lines typed into the pane's shell.
+        lines: Vec<String>,
+        /// `/exit` ends the program and no shell comes to the front.
+        no_shell: bool,
+        /// Every pane is one of its own.
+        many: Option<Many>,
         starts: Vec<Value>,
         keys: Vec<Value>,
         subs: Vec<std::sync::Arc<tokio::sync::Mutex<OwnedWriteHalf>>>,
+    }
+
+    /// Several panes, each with its own program, and how many were between `/exit` and their
+    /// proof at once. A started one is unnamed until the host names it, the proof's last step.
+    #[derive(Default)]
+    struct Many {
+        exited: std::collections::BTreeSet<String>,
+        started: BTreeMap<String, Value>,
+        named: std::collections::BTreeSet<String>,
+        between: usize,
+        most: usize,
+    }
+
+    impl Many {
+        fn answer(&mut self, method: &str, p: &Value, cwd: &str) -> Option<Value> {
+            let pane = p["target"].as_str().or(p["pane_id"].as_str())?.to_string();
+            let running = !self.exited.contains(&pane) || self.started.contains_key(&pane);
+            // The fixture's own agent sits in `w:1`; the others are named after their pane.
+            let name = match pane.as_str() {
+                "w:1" => "a".to_string(),
+                p => format!("a{}", p.trim_start_matches("w:")),
+            };
+            Some(match method {
+                "agent.get" => {
+                    let unnamed = self.started.contains_key(&pane) && !self.named.contains(&pane);
+                    let mut a = json!({ "pane_id": pane, "agent_status": "idle",
+                        "name": if unnamed { "" } else { &name } });
+                    if running {
+                        a["agent"] = "claude".into();
+                        a["agent_session"] = json!({ "value": "s1" });
+                    }
+                    json!({ "agent": a })
+                }
+                "agent.read" => {
+                    let rule = "─".repeat(20);
+                    let text = if running {
+                        format!("{rule}\n❯ \n{rule}\n")
+                    } else {
+                        "$ \n".into()
+                    };
+                    json!({ "read": { "text": text } })
+                }
+                "pane.process_info" => {
+                    let mut argv = vec!["claude".to_string()];
+                    match self.started.get(&pane) {
+                        Some(s) => argv.extend(args_of(s)),
+                        None => argv.extend(["--resume".into(), "s1".into()]),
+                    }
+                    let procs = match running {
+                        true => json!([{ "pid": 7, "argv": argv, "cwd": cwd }]),
+                        false => json!([]),
+                    };
+                    json!({ "process_info": { "shell_pid": 1,
+                        "foreground_process_group_id": if running { 7 } else { 1 },
+                        "foreground_processes": procs } })
+                }
+                "agent.prompt" => {
+                    self.exited.insert(pane);
+                    self.between += 1;
+                    self.most = self.most.max(self.between);
+                    json!({ "agent": { "agent_status": "working" } })
+                }
+                "agent.start" => {
+                    self.started.insert(pane, p.clone());
+                    json!({})
+                }
+                "agent.rename" => {
+                    self.named.insert(pane);
+                    self.between -= 1;
+                    json!({})
+                }
+                _ => return None,
+            })
+        }
     }
 
     fn args_of(start: &Value) -> Vec<String> {
@@ -850,6 +973,11 @@ mod tests {
         }
 
         fn answer(&mut self, method: &str, p: &Value) -> Result<Value, &'static str> {
+            if let Some(many) = &mut self.many
+                && let Some(said) = many.answer(method, p, &self.cwd)
+            {
+                return Ok(said);
+            }
             Ok(match method {
                 "agent.get" => {
                     if self.gets_until_up > 0 {
@@ -862,14 +990,19 @@ mod tests {
                 "pane.process_info" => {
                     let mut argv = vec!["claude".to_string()];
                     match self.starts.last() {
+                        _ if p["pane_id"] != "w:1" => argv.extend(self.other_args.clone()),
                         Some(s) => argv.extend(args_of(s)),
                         None => argv.extend(self.args.iter().cloned()),
                     }
                     let procs = match self.argv && self.running {
-                        true => json!([{ "pid": 7, "argv": argv, "cwd": self.cwd }]),
+                        true => json!([{ "pid": self.pid, "argv": argv, "cwd": self.cwd }]),
                         false => json!([]),
                     };
-                    let fg = if self.running { 7 } else { 1 };
+                    let fg = if self.running || self.no_shell {
+                        self.pid
+                    } else {
+                        1
+                    };
                     json!({ "process_info": { "shell_pid": 1, "foreground_process_group_id": fg,
                         "foreground_processes": procs } })
                 }
@@ -909,6 +1042,11 @@ mod tests {
                     json!({})
                 }
                 "agent.rename" => json!({}),
+                "pane.send_input" => {
+                    self.lines.push(p["text"].as_str().unwrap().to_string());
+                    json!({})
+                }
+                "pane.send_keys" | "pane.wait_for_output" => json!({}),
                 "agent.list" => json!({ "agents": [self.agent()] }),
                 // Refused, not silence: a new call of the host fails its test at once.
                 _ => return Err("unknown_method"),
@@ -997,6 +1135,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("herdr.sock");
         let mut fake = Fake {
+            seated: false,
+            chat: false,
+            other_args: Vec::new(),
             running: true,
             kind: "claude".into(),
             status: "idle".into(),
@@ -1010,6 +1151,7 @@ mod tests {
                 .map(String::from)
                 .into(),
             mute: false,
+            pid: 7,
             gets: 0,
             stays: false,
             dialog: false,
@@ -1023,18 +1165,34 @@ mod tests {
             comes_back_as: None,
             start_ms: 0,
             prompts: Vec::new(),
+            lines: Vec::new(),
+            no_shell: false,
+            many: None,
             starts: Vec::new(),
             keys: Vec::new(),
             subs: Vec::new(),
         };
         change(&mut fake);
+        if fake.seated {
+            let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+                "program": "claude", "url": "http://127.0.0.1:1", "token_file": "/none",
+                "thread": "mcp:chat"});
+            std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        }
+        if fake.chat {
+            let chats = json!({"version": 1, "chats": [{"name": "mine", "session": "s",
+                "program": "claude", "url": "http://127.0.0.1:1", "token_file": "/none",
+                "thread": "mcp:mine"}]});
+            let file = dir.path().join("taken-chats.json");
+            std::fs::write(file, chats.to_string()).unwrap();
+        }
         let info = fake.agent();
         let fake = Arc::new(Mutex::new(fake));
         tokio::spawn(serve(fake.clone(), UnixListener::bind(&sock).unwrap()));
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            mux: crate::mux::Mux::herdr(sock),
+            mux: crate::mux::Mux::herdr(sock).with_seat(dir.path(), "s", "i"),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -1042,6 +1200,7 @@ mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -1168,6 +1327,499 @@ mod tests {
         f.append(answered.into_event());
     }
 
+    /// A spawned `a` with its record, back up without the fleet's settings: what a
+    /// multiplexer's own resume leaves. Its profile is in `repo`.
+    async fn bare(change: impl FnOnce(&mut Fake)) -> (Fx, tempfile::TempDir) {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".agent-fleet")).unwrap();
+        std::fs::write(
+            repo.path().join(".agent-fleet/fleet.toml"),
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\nargs = [\"--verbose\"]\n\
+             env = { FOO = \"bar\" }\n[[rules]]\nprofile = \"p\"\n",
+        )
+        .unwrap();
+        let checkouts = [("o/r".to_string(), repo.path().to_path_buf())].into();
+        let f = fx_in(
+            |f| {
+                f.args = ["--resume", "s1"].map(String::from).into();
+                change(f);
+            },
+            checkouts,
+        )
+        .await;
+        spawned_into(&f, "w:1");
+        let settings = crate::tmpdir::dir(AGENT)
+            .unwrap()
+            .join("fleet-settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{}").unwrap();
+        let folder = f.fake.lock().unwrap().cwd.clone();
+        let record = crate::starts::Record {
+            agent: AGENT.into(),
+            kind: "claude".into(),
+            args: Some(vec!["--settings".into(), settings.to_string_lossy().into()]),
+            model: Some("opus".into()),
+            folder,
+            source: crate::starts::Source::Profile {
+                profile: "p".into(),
+                repo: "o/r".into(),
+            },
+            origin: crate::starts::Origin::Fleet,
+            fleet_session: Some("s1".into()),
+            ..Default::default()
+        };
+        crate::starts::save(&f.host.cfg.data_dir, &record);
+        (f, repo)
+    }
+
+    /// Passes of the scan until no run is left.
+    async fn passes(f: &Fx, looked: &mut crate::host::starts::Looked, n: usize) {
+        for _ in 0..n {
+            f.host.keep_starts(looked).await;
+            for _ in 0..600 {
+                if f.host.restarts.lock().unwrap().runs.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    fn stage(f: &Fx) -> Option<crate::right::Stage> {
+        f.host.restarts.lock().unwrap().right.get(AGENT).cloned()
+    }
+
+    #[tokio::test]
+    async fn a_bare_agent_is_started_again_with_its_variables_and_arguments_and_told_once() {
+        let (f, _repo) = bare(|_| {}).await;
+        passes(&f, &mut Default::default(), 2).await;
+        let fake = f.fake.lock().unwrap();
+        assert_eq!(fake.prompts, ["/exit"]);
+        assert_eq!(fake.starts.len(), 1);
+        let args = args_of(&fake.starts[0]);
+        assert_eq!(&args[..3], ["--resume", "s1", "--verbose"]);
+        assert!(
+            args.ends_with(&["--model".into(), "opus".into()]),
+            "{args:?}"
+        );
+        assert!(args.contains(&"--settings".into()), "{args:?}");
+        assert!(
+            fake.lines.iter().any(|l| l.contains("FOO=bar")),
+            "{:?}",
+            fake.lines
+        );
+        drop(fake);
+        assert_eq!(stage(&f), None);
+        let info = f.told("INFO");
+        assert_eq!(info.len(), 1, "{info:?}");
+        assert_eq!(info[0].to, AGENT);
+        assert!(f.told("BLOCKED").is_empty());
+        // Held all along: never reported as gone, so no task of it was released.
+        let down = |k: &Known| matches!(k, Known::AgentDown(_));
+        assert!(!f.events().iter().any(down));
+    }
+
+    #[tokio::test]
+    async fn a_program_that_is_not_proved_the_fleets_is_named_to_the_lead_and_not_touched() {
+        let (f, _repo) = bare(|f| f.session = Some("another".into())).await;
+        let mut looked = Default::default();
+        passes(&f, &mut looked, 2).await;
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        let told = f.told("BLOCKED");
+        assert!(!told.is_empty());
+        assert!(told[0].text.contains("not the one proved"), "{told:?}");
+        passes(&f, &mut looked, 1).await;
+        assert_eq!(f.told("BLOCKED").len(), told.len());
+    }
+
+    #[tokio::test]
+    async fn one_that_is_not_at_rest_is_left_alone_and_stays_due() {
+        for change in [
+            (|f: &mut Fake| f.status = "working".into()) as fn(&mut Fake),
+            |f| f.typed = "half a line".into(),
+            |f| f.below = "dialog-after-exit".into(),
+        ] {
+            let (f, _repo) = bare(|f| {
+                change(f);
+                f.stays = f.below == "dialog-after-exit";
+            })
+            .await;
+            passes(&f, &mut Default::default(), 1).await;
+            assert!(f.fake.lock().unwrap().starts.is_empty());
+            assert!(matches!(
+                stage(&f),
+                Some(crate::right::Stage::Due { tries: 0, .. })
+            ));
+            assert!(f.host.restarts.lock().unwrap().runs.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn with_no_shell_left_after_exit_nothing_is_typed_and_the_hold_ends() {
+        let (f, _repo) = bare(|f| f.no_shell = true).await;
+        passes(&f, &mut Default::default(), 2).await;
+        let fake = f.fake.lock().unwrap();
+        assert!(fake.lines.is_empty(), "{:?}", fake.lines);
+        assert!(fake.starts.is_empty());
+        drop(fake);
+        assert!(!f.host.restart_holds("w:1"));
+        assert!(matches!(
+            stage(&f),
+            Some(crate::right::Stage::GivenUp { .. })
+        ));
+        assert!(
+            f.told("BLOCKED")
+                .iter()
+                .any(|m| m.text.contains("no shell"))
+        );
+    }
+
+    #[tokio::test]
+    async fn three_starts_that_fail_end_the_hold_and_tell_the_lead_the_way_back() {
+        let (f, _repo) = bare(|f| f.start_fails = true).await;
+        passes(&f, &mut Default::default(), 3).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 3);
+        assert!(!f.host.restart_holds("w:1"));
+        // The agent is down, so its tasks go the usual way.
+        let down = |k: &Known| matches!(k, Known::AgentDown(d) if d.agent == AGENT);
+        assert!(f.events().iter().any(down));
+        assert!(matches!(
+            stage(&f),
+            Some(crate::right::Stage::GivenUp { .. })
+        ));
+        let told = f.told("BLOCKED");
+        assert!(
+            told.iter().any(|m| m.text.contains("Recover it with")),
+            "{told:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_the_host_stopped_under_counts_as_a_try() {
+        let (f, _repo) = bare(|f| f.status = "working".into()).await;
+        let at = Utc::now();
+        for n in 1..=3 {
+            f.host.right_move(AGENT, &crate::right::Move::Seen(at));
+            f.host
+                .right_move(AGENT, &crate::right::Move::Begin("gone".into(), Utc::now()));
+            f.host.right_move(AGENT, &crate::right::Move::Cut);
+            match stage(&f) {
+                Some(crate::right::Stage::Due { tries, .. }) => assert_eq!(tries, n),
+                other => assert!(n == 3, "{n}: {other:?}"),
+            }
+        }
+        assert_eq!(super::right::load(&f.host.cfg.data_dir).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_is_started_only_on_a_yes_from_the_seat() {
+        for (seat, started, said) in [
+            (None, true, false),
+            (
+                Some(
+                    r#"{"version":1,"attempt":"a","state":"agreed","session":"s",
+                "program":"claude","url":"u","token_file":"/t"}"#,
+                ),
+                false,
+                false,
+            ),
+            (Some("{"), false, true),
+        ] {
+            let (f, _repo) = bare(|_| {}).await;
+            let data = f.host.cfg.data_dir.clone();
+            let crate::starts::Read::Found(mut r) = crate::starts::read(&data, AGENT) else {
+                panic!("no record");
+            };
+            r.source = crate::starts::Source::Coordinator;
+            crate::starts::save(&data, &r);
+            if let Some(text) = seat {
+                std::fs::write(crate::seat::path(&data), text).unwrap();
+            }
+            passes(&f, &mut Default::default(), 2).await;
+            assert_eq!(
+                !f.fake.lock().unwrap().starts.is_empty(),
+                started,
+                "{seat:?}"
+            );
+            assert_eq!(!f.told("BLOCKED").is_empty(), said, "{seat:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn one_message_names_all_of_a_leads_agents_and_each_lead_has_its_own() {
+        let f = fx(|_| {}).await;
+        let agents = ["agent:h/s/one", "agent:h/s/two", "agent:h/s/three"];
+        for (n, agent) in agents.into_iter().enumerate() {
+            let lead = if n < 2 {
+                "agent:h/s/l1"
+            } else {
+                "agent:h/s/l2"
+            };
+            never_came_up_asked(&f, agent, (ActorKind::Agent, lead));
+            owns_a_task(&f, agent, &format!("task:p/{n}"), false);
+        }
+        f.host.keep_starts(&mut Default::default()).await;
+        let mut told = f.told("BLOCKED");
+        told.sort_by(|a, b| a.to.cmp(&b.to));
+        let to: Vec<&str> = told.iter().map(|m| m.to.as_str()).collect();
+        assert_eq!(to, ["agent:h/s/l1", "agent:h/s/l2"], "{told:?}");
+        assert!(told[0].text.contains(agents[0]) && told[0].text.contains(agents[1]));
+        assert!(told[1].text.contains(agents[2]) && !told[1].text.contains(agents[0]));
+    }
+
+    #[tokio::test]
+    async fn a_run_cut_off_after_exit_ends_the_hold_and_is_given_up() {
+        let (f, _repo) = bare(|_| {}).await;
+        f.host
+            .right_move(AGENT, &crate::right::Move::Seen(Utc::now()));
+        f.host
+            .right_move(AGENT, &crate::right::Move::Begin("cut".into(), Utc::now()));
+        let run = Run {
+            agent: AGENT.into(),
+            by: AGENT.into(),
+            project: "p".into(),
+            pane: "w:1".into(),
+            phase: Phase::AtShell,
+            recover: String::new(),
+            right: true,
+        };
+        f.host
+            .restarts
+            .lock()
+            .unwrap()
+            .runs
+            .insert("cut".into(), run);
+        assert!(f.host.restart_holds("w:1"));
+        f.host.restarts_serve().await;
+        assert!(!f.host.restart_holds("w:1"));
+        assert!(matches!(
+            stage(&f),
+            Some(crate::right::Stage::GivenUp { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_draining_host_types_nothing_and_leaves_it_due() {
+        let (f, _repo) = bare(|_| {}).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        assert!(f.host.drain("c".into(), deadline));
+        passes(&f, &mut Default::default(), 1).await;
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        assert!(!f.host.restart_holds("w:1"));
+        assert!(matches!(
+            stage(&f),
+            Some(crate::right::Stage::Due { tries: 0, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_that_has_not_come_to_rest_for_half_an_hour_is_told_and_not_forced() {
+        let (f, _repo) = bare(|f| f.status = "working".into()).await;
+        let then = Utc::now() - chrono::Duration::minutes(31);
+        f.host.right_move(AGENT, &crate::right::Move::Seen(then));
+        passes(&f, &mut Default::default(), 2).await;
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        let told = f.told("BLOCKED");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].text.contains("30 minutes"), "{told:?}");
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_now_starts_another_program_is_said_and_not_started() {
+        let (f, repo) = bare(|_| {}).await;
+        let toml = repo.path().join(".agent-fleet/fleet.toml");
+        let text = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, text.replace("\"claude\"", "\"codex\"")).unwrap();
+        passes(&f, &mut Default::default(), 2).await;
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        let told = f.told("BLOCKED");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].text.contains("now starts codex"), "{told:?}");
+    }
+
+    #[tokio::test]
+    async fn no_more_than_three_are_between_exit_and_their_proof_at_once() {
+        let (f, _repo) = bare(|f| {
+            f.many = Some(Many::default());
+            // Long enough for every one to be on its way at once.
+            f.start_ms = 100;
+        })
+        .await;
+        let data = f.host.cfg.data_dir.clone();
+        let crate::starts::Read::Found(first) = crate::starts::read(&data, AGENT) else {
+            panic!("no record");
+        };
+        // `a` sits in `w:1`; four more, each named after its pane.
+        for n in 2..=5 {
+            let (agent, pane) = (format!("agent:h/s/a{n}"), format!("w:{n}"));
+            let settings = crate::tmpdir::dir(&agent)
+                .unwrap()
+                .join("fleet-settings.json");
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "{}").unwrap();
+            let mut record = (*first).clone();
+            record.agent = agent;
+            record.args = Some(vec!["--settings".into(), settings.to_string_lossy().into()]);
+            crate::starts::save(&data, &record);
+            let row = json!({ "name": format!("a{n}"), "pane_id": pane, "agent": "claude",
+                "agent_status": "idle", "agent_session": { "value": "s1" } });
+            f.host.agent_up(&pane, &row).await;
+        }
+        passes(&f, &mut Default::default(), 1).await;
+        let fake = f.fake.lock().unwrap();
+        let many = fake.many.as_ref().unwrap();
+        assert_eq!(many.started.len(), 5, "{:?}", many.started.keys());
+        assert_eq!((many.most, many.between), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn after_the_exit_dialog_no_new_exit_is_typed_for_half_an_hour() {
+        let (f, _repo) = bare(|f| {
+            f.stays = true;
+            f.below = "dialog-after-exit".into();
+        })
+        .await;
+        let mut looked = Default::default();
+        passes(&f, &mut looked, 3).await;
+        let asked = |f: &Fx| f.fake.lock().unwrap().keys.len();
+        assert_eq!(asked(&f), 1, "one /exit, one esc");
+        let Some(crate::right::Stage::Due {
+            tries: 0,
+            not_before: Some(until),
+            ..
+        }) = stage(&f)
+        else {
+            panic!("{:?}", stage(&f));
+        };
+        assert!(until > Utc::now() + chrono::Duration::minutes(29));
+        // The half hour over.
+        if let Some(crate::right::Stage::Due { not_before, .. }) =
+            f.host.restarts.lock().unwrap().right.get_mut(AGENT)
+        {
+            *not_before = Some(Utc::now());
+        }
+        passes(&f, &mut looked, 1).await;
+        assert_eq!(asked(&f), 2);
+    }
+
+    #[tokio::test]
+    async fn a_run_cut_before_exit_spends_no_try() {
+        let (f, _repo) = bare(|f| f.status = "working".into()).await;
+        f.host
+            .right_move(AGENT, &crate::right::Move::Seen(Utc::now()));
+        for n in 0..4 {
+            let id = format!("cut{n}");
+            f.host
+                .right_move(AGENT, &crate::right::Move::Begin(id.clone(), Utc::now()));
+            let run = Run {
+                agent: AGENT.into(),
+                by: AGENT.into(),
+                project: "p".into(),
+                pane: "w:1".into(),
+                phase: Phase::Waiting,
+                recover: String::new(),
+                right: true,
+            };
+            f.host.restarts.lock().unwrap().runs.insert(id, run);
+            f.host.restarts_serve().await;
+            assert!(matches!(
+                stage(&f),
+                Some(crate::right::Stage::Due { tries: 0, .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_herdr_has_not_named_yet_is_said_only_on_a_second_look() {
+        let (f, _repo) = bare(|f| f.session = None).await;
+        let mut looked = Default::default();
+        passes(&f, &mut looked, 1).await;
+        assert!(f.told("BLOCKED").is_empty());
+        passes(&f, &mut looked, 1).await;
+        let told = f.told("BLOCKED");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].text.contains("herdr names none"), "{told:?}");
+    }
+
+    #[tokio::test]
+    async fn a_profiles_own_settings_that_are_no_file_do_not_stop_it() {
+        let (f, repo) = bare(|_| {}).await;
+        let toml = repo.path().join(".agent-fleet/fleet.toml");
+        let text = std::fs::read_to_string(&toml).unwrap();
+        let args = "args = [\"--mcp-config\", \"rel/mcp.json\", \"--settings\", \"{}\"]";
+        std::fs::write(&toml, text.replace("args = [\"--verbose\"]", args)).unwrap();
+        passes(&f, &mut Default::default(), 2).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
+    }
+
+    /// #2227: a coordinator's chat has no arguments to read. It ends no pass for the agents
+    /// after it, and the record of the coordinator before the move stays as it was.
+    #[tokio::test]
+    async fn a_coordinators_chat_is_passed_over_by_the_start_records() {
+        const B: &str = "agent:h/s/b";
+        const OLD: &str = "agent:h/s/coordinator";
+        let settings = crate::tmpdir::dir(B).unwrap().join("fleet-settings.json");
+        let other = vec!["--settings".to_string(), settings.to_string_lossy().into()];
+        let f = fx(|f| {
+            f.seated = true;
+            f.args = settings_args();
+            f.other_args = other;
+        })
+        .await;
+        let row = |name: &str, pane: &str| {
+            json!({ "name": name, "pane_id": pane, "agent": "claude",
+                "agent_status": "idle", "agent_session": { "value": "s1" } })
+        };
+        f.host
+            .agent_up("t3seat", &row("coordinator", "t3seat"))
+            .await;
+        f.host.agent_up("w:2", &row("b", "w:2")).await;
+        let data = &f.host.cfg.data_dir;
+        let found = |agent: &str| match crate::starts::read(data, agent) {
+            crate::starts::Read::Found(r) => *r,
+            other => panic!("{agent}: {other:?}"),
+        };
+        f.host.keep_starts(&mut Default::default()).await;
+        let mut old = found(AGENT);
+        assert_eq!(found(B).agent, B);
+        old.agent = OLD.into();
+        old.fleet_session = Some("before".into());
+        crate::starts::save(data, &old);
+        let record = data.join("starts").join("s").join("coordinator.json");
+        let before = std::fs::read(&record).unwrap();
+
+        f.host.keep_starts(&mut Default::default()).await;
+        f.host.record_restart(OLD, "t3seat").await;
+        assert_eq!(std::fs::read(&record).unwrap(), before, "byte for byte");
+    }
+
+    /// #2193: an update or a person asking to restart a taken chat gets a no, and no key of it
+    /// reaches any pane.
+    #[tokio::test]
+    async fn a_taken_chat_is_not_restarted() {
+        let f = fx(|f| f.chat = true).await;
+        let row = json!({ "name": "mine", "pane_id": "t3chat-mine", "agent": "claude",
+            "agent_status": "idle", "agent_session": { "value": "mcp:mine" } });
+        f.host.agent_up("t3chat-mine", &row).await;
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let body = Known::RestartRequested(RestartRequested {
+            agent: "agent:h/s/mine".into(),
+            host: "h".into(),
+            mcp: Vec::new(),
+        });
+        let e = Envelope::new(by, "p", body).into_event();
+        let id = e.id.clone();
+        f.append(e);
+        f.host.restarts_serve().await;
+        let outcome = f.answer(&id).await.outcome;
+        assert_eq!(outcome, crate::event::RestartOutcome::Refused);
+        let fake = f.fake.lock().unwrap();
+        assert!(fake.prompts.is_empty() && fake.keys.is_empty() && fake.starts.is_empty());
+    }
+
     async fn kept_record(f: &Fx) -> crate::starts::Read {
         f.host.keep_starts(&mut Default::default()).await;
         crate::starts::read(&f.host.cfg.data_dir, AGENT)
@@ -1206,6 +1858,180 @@ mod tests {
             crate::starts::read(&f.host.cfg.data_dir, AGENT),
             crate::starts::Read::Missing
         );
+    }
+
+    #[tokio::test]
+    async fn a_lead_is_told_once_of_a_bare_agent_with_no_record_over_a_host_restart() {
+        let f = fx(|_| {}).await;
+        spawned_into(&f, "w:1");
+        let told = || f.told("BLOCKED").len();
+        f.host.keep_starts(&mut Default::default()).await;
+        let first = told();
+        assert!(first > 0, "nobody was told");
+        // A host that started again knows from its file.
+        f.host.keep_starts(&mut Default::default()).await;
+        assert_eq!(told(), first);
+        let data = &f.host.cfg.data_dir;
+        let why = crate::starts::unrecorded(data, &f.host.view().unwrap().state, "h");
+        assert_eq!(why.len(), 1, "doctor names it: {why:?}");
+    }
+
+    #[tokio::test]
+    async fn a_record_of_an_unknown_source_is_completed_once_the_spawn_is_known() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".agent-fleet")).unwrap();
+        std::fs::write(repo.path().join(".agent-fleet/b.md"), "go").unwrap();
+        std::fs::write(
+            repo.path().join(".agent-fleet/fleet.toml"),
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\nargs = [\"--model\", \"sonnet\"]\n\
+             [[rules]]\nprofile = \"p\"\n",
+        )
+        .unwrap();
+        let checkouts = [("o/r".to_string(), repo.path().to_path_buf())].into();
+        let f = fx_in(|_| {}, checkouts).await;
+        let data = f.host.cfg.data_dir.clone();
+        let unknown = crate::starts::Record {
+            agent: AGENT.into(),
+            kind: "claude".into(),
+            lost: vec!["--model".into(), "--odd".into()],
+            origin: crate::starts::Origin::Fleet,
+            ..Default::default()
+        };
+        crate::starts::save(&data, &unknown);
+        let source = || match crate::starts::read(&data, AGENT) {
+            crate::starts::Read::Found(r) => *r,
+            other => panic!("{other:?}"),
+        };
+        f.host.keep_starts(&mut Default::default()).await;
+        assert_eq!(
+            source().source,
+            crate::starts::Source::Unknown,
+            "no spawn yet"
+        );
+
+        spawned_into(&f, "w:1");
+        f.host.keep_starts(&mut Default::default()).await;
+        let r = source();
+        assert_eq!(
+            r.source,
+            crate::starts::Source::Profile {
+                profile: "p".into(),
+                repo: "o/r".into()
+            }
+        );
+        assert_eq!(r.model.as_deref(), Some("sonnet"));
+        assert_eq!(r.lost, ["--odd"]);
+        assert!(r.env.contains_key("AGENT_FLEET_PROJECT"), "{:?}", r.env);
+    }
+
+    /// `agent` owns a task; `finished`: and has completed it.
+    fn owns_a_task(f: &Fx, agent: &str, task: &str, finished: bool) {
+        let by = || Actor {
+            kind: ActorKind::Agent,
+            id: agent.into(),
+        };
+        let mut events = vec![
+            ("task.created", json!({ "title": "t" })),
+            ("task.assigned", json!({ "agent": agent })),
+        ];
+        if finished {
+            events.push(("task.state", json!({ "state": "completed" })));
+        }
+        for (kind, data) in events {
+            let raw = json!({ "id": ulid::Ulid::new().to_string(), "v": 1, "ts": Utc::now(),
+                "actor": by(), "project": "p", "task": task, "type": kind, "data": data });
+            f.append(serde_json::from_value(raw).unwrap());
+        }
+    }
+
+    /// The log says this host spawned `agent` an hour ago and it never came up.
+    fn never_came_up(f: &Fx, agent: &str) {
+        never_came_up_asked(f, agent, (ActorKind::Host, "host:h"));
+    }
+
+    /// As `never_came_up`, asked for by `asker`: an agent that asked is its lead.
+    fn never_came_up_asked(f: &Fx, agent: &str, asker: (ActorKind, &str)) {
+        let by = || Actor {
+            kind: asker.0,
+            id: asker.1.into(),
+        };
+        let request: SpawnRequested = serde_json::from_value(json!({
+            "name": short(agent), "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let mut asked = Envelope::new(by(), "p", Known::SpawnRequested(Box::new(request)));
+        asked.ts = Utc::now() - chrono::Duration::hours(1);
+        let id = asked.id.clone();
+        let ts = asked.ts;
+        f.append(asked.into_event());
+        let answer = crate::event::SpawnResult {
+            agent: agent.into(),
+            ok: true,
+            pane: Some("w:9".into()),
+            worktree: None,
+            error: None,
+            branch: None,
+        };
+        let mut answered = Envelope::new(by(), "p", Known::SpawnResult(answer));
+        answered.re = Some(id);
+        answered.ts = ts;
+        f.append(answered.into_event());
+    }
+
+    #[tokio::test]
+    async fn an_agent_down_with_an_open_task_is_told_once_and_one_with_a_finished_task_not() {
+        let f = fx(|_| {}).await;
+        let (open, done) = ("agent:h/s/never", "agent:h/s/done");
+        never_came_up(&f, open);
+        never_came_up(&f, done);
+        owns_a_task(&f, open, "task:p/1", false);
+        owns_a_task(&f, done, "task:p/2", true);
+        let state = f.host.view().unwrap().state.clone();
+        assert!(!state.agents.remembers(open), "it never came up");
+        let mut looked = Default::default();
+        f.host.keep_starts(&mut looked).await;
+        let first = f.told("BLOCKED");
+        assert!(!first.is_empty(), "nobody was told");
+        let named = |m: &MsgSent| m.text.contains(open) && !m.text.contains(done);
+        assert!(first.iter().all(named), "{first:?}");
+        // The next pass, and a host that started again.
+        f.host.keep_starts(&mut looked).await;
+        f.host.keep_starts(&mut Default::default()).await;
+        assert_eq!(f.told("BLOCKED").len(), first.len());
+    }
+
+    #[tokio::test]
+    async fn a_lead_is_told_once_where_the_list_of_the_told_cannot_be_written() {
+        let f = fx(|_| {}).await;
+        spawned_into(&f, "w:1");
+        // A folder stands where the file goes.
+        let list = f.host.cfg.data_dir.join("starts-told.json");
+        std::fs::create_dir_all(list.join("x")).unwrap();
+        let mut looked = Default::default();
+        f.host.keep_starts(&mut looked).await;
+        let first = f.told("BLOCKED").len();
+        assert!(first > 0, "nobody was told");
+        f.host.keep_starts(&mut looked).await;
+        assert_eq!(f.told("BLOCKED").len(), first);
+    }
+
+    #[tokio::test]
+    async fn a_healthy_agent_or_one_a_person_started_brings_no_message() {
+        // With the fleet's settings it gets its record; with no spawn it is a person's.
+        for spawned in [true, false] {
+            let f = fx(|f| {
+                if spawned {
+                    f.args = settings_args();
+                }
+            })
+            .await;
+            if spawned {
+                spawned_into(&f, "w:1");
+            }
+            f.host.keep_starts(&mut Default::default()).await;
+            assert!(f.told("BLOCKED").is_empty(), "spawned {spawned}");
+        }
     }
 
     #[tokio::test]
@@ -1256,6 +2082,40 @@ mod tests {
         runs(settings_args(), "s4");
         f.fake.lock().unwrap().argv = false;
         assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
+    }
+
+    #[tokio::test]
+    async fn where_herdr_names_no_session_the_statusline_of_the_panes_own_program_does() {
+        // This process stands for the pane's program: it has a start to be set against.
+        let own = std::process::id();
+        let f = fx(|f| {
+            f.args = settings_args();
+            f.session = None;
+            f.pid = own;
+        })
+        .await;
+        let data = f.host.cfg.data_dir.clone();
+        let names = |session: &str, program: u32| {
+            let file = crate::context_snapshot::session_file(&data, AGENT);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let body = json!({ "session": session, "program": program, "read_at": Utc::now() });
+            std::fs::write(file, body.to_string()).unwrap();
+        };
+        let proved = |read: crate::starts::Read| match read {
+            crate::starts::Read::Found(r) => r.fleet_session,
+            other => panic!("{other:?}"),
+        };
+        // A `claude` under the agent's own names itself, not the pane's program.
+        names("child", own + 1);
+        assert_eq!(proved(kept_record(&f).await), None);
+        names("A", own);
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("A"));
+        // `/clear`, before any answer.
+        names("B", own);
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("B"));
+        // herdr's own word wins whenever there is one.
+        f.fake.lock().unwrap().session = Some("H".into());
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("H"));
     }
 
     #[tokio::test]
@@ -1672,6 +2532,7 @@ mod tests {
             pane: "w:1".into(),
             phase: Phase::AtShell,
             recover: "the command".into(),
+            right: false,
         };
         f.host.restarts.lock().unwrap().runs.insert(id.clone(), run);
         f.host.restarts.lock().unwrap().save(&f.host.cfg.data_dir);

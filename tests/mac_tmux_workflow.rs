@@ -85,12 +85,14 @@ fn the_script_runs_every_file_with_a_live_tmux_test() {
     assert!(out.status.success(), "{out:?}");
     // How the script names each; a new file takes a line here and a place in the script.
     let named = [
+        ("src/cli/found/windows.rs", " tmux "),
         ("src/host/delivery.rs", "a_turn_shorter_than_a_read"),
         ("src/host/presence.rs", " lost_server_tests::"),
         ("src/hub/panes/tests/tmux.rs", " tmux "),
         ("src/mux/tmux.rs", " tmux "),
         ("src/standin.rs", " standin::"),
         ("tests/dev_env.rs", "--test dev_env"),
+        ("tests/setup_tmux.rs", "--test setup_tmux"),
         ("tests/two_hosts.rs", "--test two_hosts"),
     ];
     for file in String::from_utf8(out.stdout).unwrap().lines() {
@@ -103,5 +105,30 @@ fn the_script_runs_every_file_with_a_live_tmux_test() {
             .find(|(f, _)| *f == file)
             .unwrap_or_else(|| panic!("{file}: name its tests in scripts/mac-tmux-tests.sh"));
         assert!(script.contains(how), "{file}: {how}");
+    }
+}
+
+/// A file whose tests start tmux and that never asks for it would skip without it and read
+/// green, and the test above would not see it.
+#[test]
+fn every_file_that_starts_tmux_can_be_told_that_it_must_be_there() {
+    let files = |pattern: &str| {
+        let out = Command::new("git")
+            .args(["grep", "-lF", pattern, "--", "src", "tests/*.rs"])
+            .current_dir(root())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let asking = files("AGENT_FLEET_REQUIRE_TMUX");
+    // These call tmux in the program itself, and hold no test that starts a server.
+    let no_tests = ["src/cli/onboard/units.rs", "src/cli/remote_board.rs"];
+    for file in files(r#"Command::new("tmux")"#).lines() {
+        assert!(
+            no_tests.contains(&file) || asking.lines().any(|a| a == file),
+            "{file}: fail without tmux under AGENT_FLEET_REQUIRE_TMUX, then name its tests in \
+             scripts/mac-tmux-tests.sh"
+        );
     }
 }

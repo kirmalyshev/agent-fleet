@@ -1,6 +1,9 @@
 //! `agent-fleet found` (#2193): the agents that run here or on the fleet's hosts and that the
 //! fleet does not know. It only reads, and it never prints a text from a chat or a screen.
 
+pub(crate) mod take;
+mod windows;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -36,6 +39,8 @@ struct Found {
     shares_folder: Vec<String>,
     /// Of a chat and a scanned program in one folder, where nothing proves it either way.
     may_be_same_as: Vec<String>,
+    /// The tmux pane or Orca terminal of a process of this machine.
+    window: Option<windows::Window>,
     reach: Reach,
 }
 
@@ -83,7 +88,7 @@ fn chat_entry(c: Chat, host: &str) -> Found {
         id: c.id,
         process: None,
         host: host.into(),
-        program: c.program,
+        program: c.program.clone(),
         title: c.title,
         folder: c.folder,
         repository: None,
@@ -94,9 +99,19 @@ fn chat_entry(c: Chat, host: &str) -> Found {
         served: None,
         shares_folder: Vec::new(),
         may_be_same_as: Vec::new(),
-        reach: Reach {
-            by: Some("T3 Code's own send, once taken in"),
-            no: None,
+        window: None,
+        reach: match take::takes_in(&c.program) {
+            true => Reach {
+                by: Some(
+                    "T3 Code's own send, once taken in; a chat that asks before commands asks \
+                     before each `agent-fleet read`",
+                ),
+                no: None,
+            },
+            false => Reach {
+                by: None,
+                no: Some(take::LISTED_ONLY),
+            },
         },
     }
 }
@@ -122,6 +137,7 @@ fn processes(s: &State) -> impl Iterator<Item = Found> {
         served: None,
         shares_folder: Vec::new(),
         may_be_same_as: Vec::new(),
+        window: None,
         reach: Reach {
             by: None,
             no: Some("a process the scan found: no way to send to it is proven"),
@@ -189,9 +205,6 @@ fn branch_of(dir: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The variables a terminal program gives what runs in its panes.
-const PANE_MARKS: [&str; 3] = ["TMUX_PANE", "HERDR_PANE_ID", "ORCA_PANE_KEY"];
-
 /// For each chat of `chats` (id, program), the one process of this machine that is its own.
 /// The chat's id in an environment is inherited, by every window of a terminal program started
 /// from the chat too, so it proves nothing alone: the process must be in no such pane, run the
@@ -207,7 +220,10 @@ fn own_of<'a>(
         .filter(|p| p.host == here)
         .filter_map(|p| {
             let pid = p.process.as_ref()?.pid;
-            if PANE_MARKS.iter().any(|m| env(pid, m).is_some()) {
+            if crate::seat::PANE_MARKS
+                .iter()
+                .any(|m| env(pid, m).is_some())
+            {
                 return None;
             }
             Some((env(pid, "T3CODE_THREAD_ID")?, p))
@@ -224,6 +240,39 @@ fn own_of<'a>(
             }
         })
         .collect()
+}
+
+/// A taken chat is in the fleet: it is not found again, and its program is its own.
+fn leave_out_taken(c: &mut Chats, data_dir: &Path) {
+    let crate::mux::taken::Read::Chats(taken) = crate::mux::taken::read(data_dir) else {
+        return;
+    };
+    for t in taken {
+        c.listed.retain(|l| l.id != t.thread);
+        c.own.push((t.thread, t.program));
+    }
+}
+
+/// A program that carries a taken chat's thread id and could not be proved its own stays
+/// listed, and says so.
+fn say_maybe_taken(
+    report: &mut Report,
+    data_dir: &Path,
+    here: &str,
+    env: impl Fn(u32, &str) -> Option<String>,
+) {
+    let crate::mux::taken::Read::Chats(taken) = crate::mux::taken::read(data_dir) else {
+        return;
+    };
+    for e in report.found.iter_mut().filter(|e| e.host == here) {
+        let thread = e
+            .process
+            .as_ref()
+            .and_then(|p| env(p.pid, "T3CODE_THREAD_ID"));
+        if e.source == "process" && thread.is_some_and(|t| taken.iter().any(|c| c.thread == t)) {
+            e.reach.no = Some("it may belong to a chat that is taken in already: not proved");
+        }
+    }
 }
 
 /// Each source on its own: one that fails is named and the others still answer. `env` reads a
@@ -340,6 +389,15 @@ fn render(r: &Report, now: DateTime<Utc>) -> String {
             unknown(&e.repository, "no repository known"),
             unknown(&e.branch, "no branch known"),
         );
+        match &e.window {
+            Some(windows::Window::Tmux { socket, pane }) => {
+                out += &format!("  in tmux: {socket}, pane {pane}\n");
+            }
+            Some(windows::Window::Orca { pane_key }) => {
+                out += &format!("  in Orca: {pane_key}\n");
+            }
+            None => {}
+        }
         if e.served == Some(false) {
             out += "  the fleet does not serve this repository\n";
         }
@@ -366,6 +424,34 @@ fn render(r: &Report, now: DateTime<Utc>) -> String {
     out
 }
 
+/// Each process of this machine says which window it sits in, with that window's title.
+async fn put_in_windows(report: &mut Report, here: &str, instance: &str) {
+    let of_here = |e: &Found| e.process.as_ref().filter(|_| e.host == here).map(|p| p.pid);
+    let pids: Vec<u32> = report.found.iter().filter_map(of_here).collect();
+    let (placed, failed) = windows::of(&pids, instance).await;
+    for e in &mut report.found {
+        let Some(p) = of_here(e).and_then(|pid| placed.get(&pid)) else {
+            continue;
+        };
+        e.window = Some(match &p.window {
+            windows::Window::Tmux { socket, pane } => windows::Window::Tmux {
+                socket: clean(socket),
+                pane: clean(pane),
+            },
+            windows::Window::Orca { pane_key } => windows::Window::Orca {
+                pane_key: clean(pane_key),
+            },
+        });
+        e.title = e.title.take().or(p.title.as_deref().map(clean));
+    }
+    report
+        .not_answered
+        .extend(failed.into_iter().map(|(source, why)| Missing {
+            source,
+            why: clean(&why),
+        }));
+}
+
 /// T3 Code's chats; `None` on a machine whose fleet.toml names no `[t3code]`.
 async fn chats(ctx: &Ctx) -> Option<Result<Chats>> {
     let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)?;
@@ -378,7 +464,24 @@ async fn chats(ctx: &Ctx) -> Option<Result<Chats>> {
 
 pub(crate) async fn run(ctx: &Ctx, json: bool) -> Result<()> {
     let state = async { ctx.client()?.state().await }.await;
-    let report = gather(state, chats(ctx).await, &ctx.host_name(), scan::env_value);
+    let here = ctx.host_name();
+    let mut listed = chats(ctx).await;
+    if let Some(Ok(c)) = &mut listed {
+        leave_out_taken(c, &ctx.paths.dir);
+    }
+    let mut report = gather(state, listed, &here, scan::env_value);
+    say_maybe_taken(&mut report, &ctx.paths.dir, &here, scan::env_value);
+    if let Some(procs) = scan::table_wait().await {
+        for e in &mut report.found {
+            if e.source == "t3code" && take::marked(&procs, &e.program, &e.id) {
+                e.reach = Reach {
+                    by: None,
+                    no: Some(crate::seat::MARKED_CHAT),
+                };
+            }
+        }
+    }
+    put_in_windows(&mut report, &here, &ctx.cli.instance).await;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -401,6 +504,7 @@ mod tests {
             status: "idle",
             since: None,
             active: None,
+            mode: None,
         }
     }
 
@@ -433,6 +537,18 @@ mod tests {
             .status()
             .unwrap();
         assert!(ok.success(), "{args:?}");
+    }
+
+    #[test]
+    fn an_unproved_program_of_a_taken_chat_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
+            "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
+        std::fs::write(crate::mux::taken::path(dir.path()), chat.to_string()).unwrap();
+        let env = |_: u32, key: &str| (key == "T3CODE_THREAD_ID").then(|| "c".to_string());
+        let mut r = gather(Ok(scanned("h", 7, "/w")), None, "h", env);
+        say_maybe_taken(&mut r, dir.path(), "h", env);
+        assert!(r.found[0].reach.no.unwrap().contains("taken in already"));
     }
 
     #[test]

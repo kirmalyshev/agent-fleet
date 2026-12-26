@@ -33,6 +33,9 @@ pub(crate) struct Program {
     /// Whether it takes a prompt typed mid-turn and reads it at the next turn boundary. Any
     /// other program is never typed into while busy.
     pub queues_input: bool,
+    /// Whether a T3 Code chat of it may be taken in (#2193): the fleet's line was tried into
+    /// one. Any other is listed only.
+    pub takes_in: bool,
     /// The hook signal that proves a compaction of its context.
     pub compaction: Compaction,
     /// Its own directory in the user's cache dir, which no agent owns, whatever its name.
@@ -43,10 +46,15 @@ pub(crate) struct Program {
     /// The tell that was the prompt of the turn its `Stop` hook just ended, read from the
     /// session's transcript (#2160); `None`: it does not prove that, so the tell is rung again.
     pub turn_prompt: Option<fn(&std::path::Path) -> Option<String>>,
+    /// What Shift+Enter in its pane types (#2093): the bytes its input box takes for a new line;
+    /// `None`: not known, and the terminal's own Enter goes to it.
+    pub newline: Option<&'static str>,
     /// How its screen is read.
     pub screen: screen::ProgramScreen,
     /// How it is started, resumed and made the coordinator.
     pub start: start::Start,
+    /// Where it reads the person's own skills, for one that `setup` may give a skill (#2192).
+    pub skills: Option<PersonalSkills>,
     /// Where its quota is read, and whose sessions it leaves.
     pub account: account::Account,
     /// The version of the program whose executable is `path`, for an installation that keeps one
@@ -56,6 +64,26 @@ pub(crate) struct Program {
     pub commands: Commands,
     /// How `setup --check` asks it whether it is signed in; `None`: the fleet cannot tell.
     pub sign_in: Option<SignIn>,
+    /// Where a host counts the tokens it spent (#1721).
+    pub token_log: TokenLog,
+}
+
+/// Where a program writes down what its answers cost.
+#[derive(Clone, Copy)]
+pub(crate) enum TokenLog {
+    /// Nowhere the fleet reads: the totals its work is in say they are partial.
+    No,
+    /// Claude Code's transcripts, under each config dir's `projects`.
+    Transcripts,
+    /// Codex's rollout files, under the folder this gives for the user's home.
+    Rollouts(fn(&std::path::Path) -> std::path::PathBuf),
+}
+
+/// `$var` when the program reads it, else `dot` under the home directory; `skills/` is in it.
+#[derive(Clone, Copy)]
+pub(crate) struct PersonalSkills {
+    pub var: Option<&'static str>,
+    pub dot: &'static str,
 }
 
 /// A run of the program that only says whether it is signed in.

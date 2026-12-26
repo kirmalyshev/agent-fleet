@@ -1,7 +1,10 @@
 //! macOS: `ps`, `lsof`, `launchctl` and the kernel's own calls.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::{CStr, OsStr};
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use chrono::{DateTime, Utc};
 
@@ -10,6 +13,11 @@ use super::tools::{
     parse_vm_stat, pressure_is_high, ps_argv, ps_argvs,
 };
 use super::{BootStart, Facts, Glance, Memory, Proc, Services};
+
+/// Not told here.
+pub(crate) fn peer_user(_: std::net::SocketAddr, _: std::net::SocketAddr) -> Option<u32> {
+    None
+}
 
 pub(super) const FACTS: Facts = Facts {
     expr: "/bin/expr",
@@ -23,7 +31,29 @@ pub(super) const FACTS: Facts = Facts {
     published_only: true,
     maxrss_unit: 1,
     oom_score: None,
+    lower_shell: Some(super::REPLACE_SHELL),
+    lower_replaces_shell: true,
+    // The priority of an unclamped shell is 31.
+    lower_check: "[ \"$(($(ps -o pri= -p $$)))\" -le 20 ] && echo low",
 };
+
+/// The QoS clamp every child inherits. `taskpolicy` becomes `program`, by the same pid. A
+/// program that is not there is started as it is, so that it fails as it always did.
+pub fn lower_command(program: &OsStr) -> Command {
+    let path = Path::new(program);
+    let found = if path.components().count() > 1 || path.is_absolute() {
+        path.is_file()
+    } else {
+        std::env::var_os("PATH")
+            .is_some_and(|dirs| std::env::split_paths(&dirs).any(|d| d.join(path).is_file()))
+    };
+    if !found {
+        return Command::new(program);
+    }
+    let mut c = Command::new("/usr/sbin/taskpolicy");
+    c.args(["-c", "utility"]).arg(program);
+    c
+}
 
 /// One `ps` call for the whole table; `comm` gives no cwd, so `cwd`/`deleted` stay empty.
 /// `launchctl list` names the launchd jobs their pids belong to.
@@ -117,11 +147,13 @@ pub fn cwd(pid: u32) -> Option<String> {
 /// read it is. A shell that starts a read again without input looks typed into, which keeps
 /// what a caller would delete.
 pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
-    let tty = lsof_stdin(pid)?;
-    if !tty.starts_with("/dev/tty") {
-        return None;
-    }
-    std::fs::metadata(tty).ok()?.accessed().ok()
+    std::fs::metadata(terminal_of(pid)?).ok()?.accessed().ok()
+}
+
+/// The terminal on the stdin of `pid`, `None` when it has none or that cannot be told.
+pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
+    let tty = std::path::PathBuf::from(lsof_stdin(pid)?);
+    tty.to_str()?.starts_with("/dev/tty").then_some(tty)
 }
 
 /// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the
@@ -186,6 +218,10 @@ pub fn program_path(pid: u32) -> Option<PathBuf> {
 
 pub fn program_files() -> Vec<PathBuf> {
     Vec::new()
+}
+
+pub(crate) fn user_services() -> super::UserServices {
+    super::UserServices::NotYet
 }
 
 pub fn service_files(home: &Path, _config: Option<PathBuf>, role: &str) -> Vec<(PathBuf, String)> {
@@ -262,6 +298,80 @@ pub fn in_memory(_: &Path) -> bool {
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
     Some(Path::new(&home).join("Library/Application Support/agent-fleet"))
+}
+
+pub(crate) mod groups {
+    use anyhow::{Result, bail};
+
+    use crate::platform::{GroupLimits, SliceMemory};
+
+    const NONE: &str = "macOS has no limits for groups of processes";
+
+    /// No groups here: the line is never written.
+    pub(crate) fn shell_view() -> (&'static str, &'static str) {
+        ("", "")
+    }
+
+    pub(crate) fn slice_memory(_slice: &str) -> Option<SliceMemory> {
+        None
+    }
+
+    pub(crate) fn unavailable() -> Option<String> {
+        Some(NONE.into())
+    }
+
+    pub(crate) fn limit(_group: &str, _limits: &GroupLimits) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn in_command_scope() -> bool {
+        false
+    }
+
+    pub(crate) fn leave_command_scope(_scope: &str) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn scope_outside(_policy: bool) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn scope_in(_group: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn limited(_group: &str) -> bool {
+        false
+    }
+
+    pub(crate) fn ended_for_memory(_group: &str) -> u64 {
+        0
+    }
+
+    pub(crate) fn list(_prefix: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn drop_if_empty(_group: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+/// macOS opens no folder without the right to read it, so the change is by name inside the open
+/// parent, which follows no link.
+pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode};
+    let s = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if s.st_uid != owner || !FileType::from_raw_mode(s.st_mode).is_dir() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mode = Mode::from_raw_mode(s.st_mode & 0o7777 | 0o700);
+    Ok(rustix::fs::chmodat(
+        parent,
+        name,
+        mode,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?)
 }
 
 #[cfg(test)]

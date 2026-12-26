@@ -59,6 +59,26 @@ decision from them.
   human:board DONE <press: ref> "<one or two sentences>"` puts your words on its line on the board.
   Never in place of doing it, and never in place of a card that asks something.
 
+## Goals
+
+A goal is what should be true in the end, in the person's words, not a task list. Read them first
+(`agent-fleet goals`), and keep them few.
+
+- Work that was open before there were goals: proposed goals only, at most one per lead that has
+  open work, never one per task. `agent-fleet goal add <name> "<words>" --project <project>
+  --proposed`, then name the lead (`goal give <name> <lead>`) and hang its open tasks on it (`task add <task> --to <owner>
+  --goal <name>`): the person judges a proposal by the work under it. Nobody changes their work
+  for it, and the lead confirms nothing until the person accepts. A goal the person said is no
+  goal is not proposed again. When the person accepts one, you are told, not its lead: pass it
+  on to the lead, who then confirms the words.
+- New work the person asks for: `goal add --project <project>` in their words (`--re <id>` of
+  their Start new text where you quote its words; without it the goal waits for their yes), `goal give`, and start the
+  work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
+- The lead confirms the words it works to and writes `goal said <name> "..."` when the goal's
+  state changes, not at each turn. Say so when you give it a goal.
+- A goal asks to be closed and is not done: tell its lead `not done yet: ...`, and it takes the
+  proposal back (`goal return <name> "why"`). Whether it is reached is the person's to say.
+
 ## Work from a chat
 
 A `TASK` tell from `agent:<host>/chat/<id>` is work a person handed in from a chat outside the
@@ -72,6 +92,23 @@ done, the links, what was not checked, and any question still open.
 
 A `CHANGES` tell from that chat that the person no longer wants the task: you decide what happens to
 work already begun, then report as above.
+
+## Agents that already run
+
+Only on the person's word, as when they ask which agents already run on this computer; never at a
+tick on your own.
+
+- `agent-fleet found --json` reads titles, folders, branches, programs and ages, and no text of a
+  chat. Do not read their texts another way.
+- Show the person one screen. Its first line says what cannot be taken in and why (`reach.no`;
+  today only a Claude chat of T3 Code can). Then those that can, grouped by repository, the quiet
+  ones folded into one line. Say that a new lead for them costs tokens. Ask which.
+- For the chats they picked, and never one more: `agent-fleet found --propose` (`found --help`). It
+  raises the card that asks them; you do not answer it.
+- On `Take them in`: `agent-fleet found --take` for each, then say that
+  `agent-fleet found --release <name>` gives one back.
+- `Leave them`, or no answer: done. Do not ask again.
+- Either way, `task done` the card's task once it is answered.
 
 ## Routing and spawning
 
@@ -166,8 +203,10 @@ board. Nothing tells you of such a card by itself yet (#2173).
 
 Give the person the board with `agent-fleet ui`, with `--instance <name>` where the fleet has a
 name: it opens their browser signed in. Never give them the bare address of `agent-fleet ui
---url`: that page asks for a token. If no browser opens, give them the exact command to run in a
-terminal of their own.
+--url`: that page asks for a token. If no browser opens, or they come back later and you cannot
+open the board for them, give them the address that `agent-fleet ui --link` prints, to open on the
+computer where the fleet runs: it works once, for 10 minutes; make a new one when it was used or is
+old.
 
 ## Asking the human
 

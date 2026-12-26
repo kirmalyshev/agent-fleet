@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::mux::NotTaken;
+use crate::mux::Question;
 use crate::mux::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted};
 use crate::program::{self, Program};
 
@@ -51,7 +52,7 @@ const REASON_CHARS: usize = 500;
 /// The mark on a call T3 Code never answered (not reached, or timed out), apart from one it
 /// answered with a refusal: the next call of a pass would only wait as long again.
 #[derive(Debug)]
-struct Unanswered;
+pub(super) struct Unanswered;
 
 impl std::fmt::Display for Unanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -300,6 +301,8 @@ pub(crate) struct Chat {
     pub status: &'static str,
     pub since: Option<chrono::DateTime<chrono::Utc>>,
     pub active: Option<chrono::DateTime<chrono::Utc>>,
+    /// Its `runtimeMode`, when T3 Code says one: what it asks the person before doing.
+    pub mode: Option<String>,
 }
 
 /// What `T3Code::chats` found.
@@ -415,6 +418,9 @@ impl T3Code {
         if let Some(s) = sid {
             req = req.header("mcp-session-id", s);
         }
+        // The text this post sends: the server's words must not give it back.
+        let sent = body["params"]["arguments"]["message"].as_str();
+        let sent: Vec<&str> = sent.into_iter().collect();
         let resp = req.send().await.map_err(|e| {
             let err = if e.is_connect() {
                 anyhow::Error::from(NotTaken(format!(
@@ -440,7 +446,7 @@ impl T3Code {
         if !status.is_success() {
             let e = anyhow::anyhow!(
                 "t3code: HTTP {status}: {}",
-                text.chars().take(200).collect::<String>()
+                crate::cmdline::foreign(&text, &sent)
             );
             return Err(if status.as_u16() == 401 || status.as_u16() == 403 {
                 NotTaken(format!("{e:#}")).into()
@@ -473,7 +479,9 @@ impl T3Code {
             )
             .await?;
         if v.get("error").is_some() {
-            return Err(NotTaken(format!("t3code initialize: {}", v["error"])).into());
+            let e = &v["error"];
+            let why = crate::cmdline::foreign(e["message"].as_str().unwrap_or("error"), &[]);
+            return Err(NotTaken(format!("t3code initialize: {}: {why}", e["code"])).into());
         }
         let sid = sid.context("t3code: initialize gave no mcp-session-id")?;
         let _ = self
@@ -490,6 +498,8 @@ impl T3Code {
     /// JSON-RPC error) is `NotTaken`: the tool refused. One more try with a fresh session when
     /// the server no longer knows ours.
     async fn tool(&self, name: &str, args: Value) -> Result<Value> {
+        let message = args["message"].as_str().map(str::to_string);
+        let typed: Vec<&str> = message.as_deref().into_iter().collect();
         let mut retried = false;
         loop {
             let sid = self.session().await?;
@@ -512,7 +522,7 @@ impl T3Code {
                 return Err(refused(
                     name,
                     "invalid_params",
-                    err["message"].as_str().unwrap_or("error"),
+                    &crate::cmdline::foreign(err["message"].as_str().unwrap_or("error"), &typed),
                 ));
             }
             let r = &v["result"];
@@ -521,8 +531,8 @@ impl T3Code {
                 let f: Value = serde_json::from_str(text).unwrap_or_default();
                 return Err(refused(
                     name,
-                    f["code"].as_str().unwrap_or("failed"),
-                    f["message"].as_str().unwrap_or(text),
+                    &crate::cmdline::foreign(f["code"].as_str().unwrap_or("failed"), &[]),
+                    &crate::cmdline::foreign(f["message"].as_str().unwrap_or(text), &typed),
                 ));
             }
             return Ok(r["structuredContent"].clone());
@@ -551,9 +561,12 @@ impl T3Code {
             match &page["nextCursor"] {
                 Value::Null => return Ok(out),
                 c => {
-                    at = c
+                    let next = c
                         .as_u64()
                         .with_context(|| format!("{tool}: nextCursor {c} is not a number"))?;
+                    // Else the same page is read for ever.
+                    anyhow::ensure!(next > at, "{tool}: nextCursor {next} does not grow");
+                    at = next;
                 }
             }
         }
@@ -623,6 +636,7 @@ impl T3Code {
                 ),
                 since: time(&t["createdAt"]),
                 active: time(&t["updatedAt"]),
+                mode: text(&now["runtimeMode"]),
             });
         }
         Ok(Chats {
@@ -649,6 +663,17 @@ impl T3Code {
             Err(e) if crate::mux::mux_gone(&e, &["pane_not_found"]) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// herdr's word for the state of one thread, ledger or not (the coordinator's seat,
+    /// `mux/joined.rs`); `None` only on proof the thread is gone.
+    pub(super) async fn thread_status(&self, thread: &str) -> Result<Option<&'static str>> {
+        Ok(self.thread_now(thread, &[]).await?.map(|t| {
+            status_of(
+                t["status"].as_str().unwrap_or_default(),
+                t["waitingForInput"] == json!(true) || t["pendingRequestCount"].as_u64() > Some(0),
+            )
+        }))
     }
 
     /// The MCP session the server holds for us: a restarted one knows none, and gives another.
@@ -702,6 +727,68 @@ impl T3Code {
             .ok_or_else(|| NotTaken(format!("pane_not_found: thread {thread} is gone")))?;
         let status = t["status"].as_str().unwrap_or_default().to_string();
         Ok((pane_of(&e, &t).status, status))
+    }
+
+    /// Whether the thread of `key` has a question open, read now: what is sent into one with a
+    /// question answers it (#2227). The list says `waitingForInput` and a read says
+    /// `pendingRequestCount` (seen on 0.1.17): one of them must say there is none.
+    pub(crate) async fn question(&self, key: &str) -> Question {
+        let Ok((_, thread)) = self.open(key) else {
+            return Question::Unread;
+        };
+        let Ok(listed) = self.threads().await else {
+            return Question::Unread;
+        };
+        let Ok(Some(t)) = self.thread_now(&thread, &listed).await else {
+            return Question::Unread;
+        };
+        let waiting = t["waitingForInput"].as_bool();
+        let pending = t["pendingRequestCount"].as_u64();
+        if waiting == Some(true) || pending > Some(0) || t["status"] == "waiting" {
+            Question::Open
+        } else if waiting == Some(false) || pending == Some(0) {
+            Question::Clear
+        } else {
+            Question::Unread
+        }
+    }
+
+    /// Whether a text sent to `thread` now would start its next turn and nothing else (the
+    /// coordinator's seat, `mux/joined.rs`): proved only when the list says no question is
+    /// waiting, the thread itself says no request is pending, and neither says it is at work.
+    /// 0.1.17 gives each field in one of the two only; a missing one proves nothing.
+    pub(super) async fn idle_proved(&self, thread: &str) -> Question {
+        // Every project: the chat is in one of its own, and this reader was given none.
+        let all = json!({"allProjects": true, "includeSubagents": false});
+        let Ok(listed) = self.pages("t3_thread_list", all, "threads").await else {
+            return Question::Unread;
+        };
+        let Some(listed) = listed.iter().find(|t| t["threadId"] == json!(thread)) else {
+            return Question::Unread;
+        };
+        let Ok(read) = self
+            .tool("t3_thread_read", json!({"threadId": thread, "limit": 1}))
+            .await
+        else {
+            return Question::Unread;
+        };
+        let read = &read["thread"];
+        let waiting = listed["waitingForInput"].as_bool();
+        let pending = read["pendingRequestCount"].as_u64();
+        if waiting == Some(true) || pending > Some(0) {
+            return Question::Open;
+        }
+        let at_rest = |t: &Value| {
+            matches!(
+                status_of(t["status"].as_str().unwrap_or_default(), false),
+                "idle" | "done"
+            )
+        };
+        if waiting == Some(false) && pending == Some(0) && at_rest(listed) && at_rest(read) {
+            Question::Clear
+        } else {
+            Question::Unread
+        }
     }
 
     /// Why the latest run of `thread` failed: the text of its `error` item, which only the
@@ -814,7 +901,7 @@ impl T3Code {
         }
     }
 
-    async fn transcript(&self, thread: &str) -> Result<String> {
+    pub(super) async fn transcript(&self, thread: &str) -> Result<String> {
         let r = self
             .tool(
                 "t3_thread_read",
@@ -1440,7 +1527,7 @@ pub(crate) mod tests {
     type Answer = dyn Fn(&str, &Value) -> Option<Value> + Send + Sync;
 
     /// `stub` with each answer made when it is asked for.
-    async fn serve(
+    pub(crate) async fn serve(
         answer: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static,
     ) -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
         use axum::{Router, extract::State, http::HeaderMap, routing::post};
@@ -1543,6 +1630,15 @@ pub(crate) mod tests {
                 other => panic!("{other} called: found only reads"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_list_whose_cursor_does_not_grow_ends_with_an_error() {
+        let page = json!({"nextCursor": 0, "projects": []});
+        let (url, _) = stub(vec![("t3_project_list", page)]).await;
+        let d = tempfile::tempdir().unwrap();
+        let e = t3(d.path(), &url).chats().await.unwrap_err();
+        assert!(e.to_string().contains("does not grow"), "{e:#}");
     }
 
     fn t3(dir: &Path, url: &str) -> Arc<T3Code> {
@@ -1714,8 +1810,13 @@ pub(crate) mod tests {
         let (url, seen) = serve(move |name, args| {
             use std::sync::atomic::Ordering::SeqCst;
             let now = if sent.load(SeqCst) { *status.lock().unwrap() } else { "idle" };
-            let thread = json!({"threadId": "mcp:launch:aaa", "status": now, "latestRunId": "run:2",
-                "archived": false, "waitingForInput": false});
+            // "unsaid": a finished thread that says nothing of a question.
+            let thread = if now == "unsaid" {
+                json!({"threadId": "mcp:launch:aaa", "status": "completed", "archived": false})
+            } else {
+                json!({"threadId": "mcp:launch:aaa", "status": now, "latestRunId": "run:2",
+                    "archived": false, "waitingForInput": false})
+            };
             let item = |position: u64, run: &str, kind: &str, text: &str| {
                 json!({"position": position, "runId": run, "type": kind, "text": text})
             };
@@ -1742,6 +1843,49 @@ pub(crate) mod tests {
         })
         .await;
         (t3(dir, &url), after, seen)
+    }
+
+    /// The two answers as T3 Code 0.1.17 gave them: a list entry has `waitingForInput` and no
+    /// `pendingRequestCount`, a read the other way round. A thread the list leaves out is known
+    /// by its read alone.
+    #[tokio::test]
+    async fn a_thread_the_list_leaves_out_is_judged_by_its_pending_requests() {
+        use crate::mux::Question::{Clear, Open};
+        for (status, pending, want) in [("completed", 0, Clear), ("running", 1, Open)] {
+            let read = json!({"thread": {"threadId": "mcp:launch:aaa", "status": status,
+                "pendingRequestCount": pending, "archived": false}, "items": []});
+            let list = json!({"nextCursor": null, "threads": []});
+            let (url, _) = stub(vec![("t3_thread_list", list), ("t3_thread_read", read)]).await;
+            let d = tempfile::tempdir().unwrap();
+            let m = t3(d.path(), &url);
+            opened(&m, "k", "mcp:launch:aaa");
+            assert_eq!(m.question("k").await, want, "{status} {pending}");
+        }
+    }
+
+    /// #2173: only a thread that says it has no question open is one to send into.
+    #[tokio::test]
+    async fn a_question_that_is_open_or_cannot_be_read_counts_as_open() {
+        use crate::mux::Question::{Clear, Open, Unread};
+        for (waiting, pending, want) in [
+            // As 0.1.17 answers: the list has the first, a read the second.
+            (json!(false), Value::Null, Clear),
+            (Value::Null, json!(0), Clear),
+            (Value::Null, json!(1), Open),
+            (json!(true), json!(0), Open),
+            (json!(false), json!(1), Open),
+            (Value::Null, Value::Null, Unread),
+        ] {
+            let thread = json!({"threadId": "mcp:launch:aaa", "status": "completed",
+                "waitingForInput": waiting, "pendingRequestCount": pending});
+            let list = json!({"nextCursor": null, "threads": [thread]});
+            let (url, _) = stub(vec![("t3_thread_list", list)]).await;
+            let d = tempfile::tempdir().unwrap();
+            let m = t3(d.path(), &url);
+            opened(&m, "k", "mcp:launch:aaa");
+            assert_eq!(m.question("k").await, want, "{waiting} {pending}");
+            assert_eq!(m.question("other").await, Unread, "not a thread of ours");
+        }
     }
 
     /// A launched thread of `signed_out` in the pane `k`, its first message sent.

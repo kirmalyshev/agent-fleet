@@ -25,7 +25,10 @@ use crate::event::RetireOutcome;
 use crate::lock::Held;
 use crate::sweep::{Keep, Phrase};
 
+mod kept;
 mod serve;
+
+pub(crate) use kept::DIR as KEPT_DIR;
 
 pub(crate) use serve::retire_in;
 #[cfg(test)]
@@ -205,11 +208,12 @@ fn head_advertised(inner: &Path) -> bool {
                     eprintln!(
                         "agent-fleet: retire: {} could not ask its remote {r} for {head}: {}",
                         inner.display(),
-                        String::from_utf8_lossy(&o.stderr).trim()
+                        crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
                     );
                     false
                 }
                 Err(e) => {
+                    let e = crate::cmdline::without_userinfo(&e.to_string());
                     eprintln!("agent-fleet: retire: git ls-remote {r}: {e}");
                     false
                 }
@@ -252,28 +256,122 @@ pub(crate) fn repos_pushed_in_pass(tree: &Path) -> Result<(), Keep> {
 /// The merged PR heads of a tree's repository, or why they are unknown.
 type MergedHeads<'a> = &'a dyn Fn(&Path) -> Result<Vec<String>, String>;
 
-fn repos_pushed_by(tree: &Path, reviewer: bool, merged: MergedHeads) -> Result<(), Keep> {
-    // "unreadable" marks what the sweep's ask keys on (#456), and the owner's uid
-    // names who can remove it — a container's dir is often another uid's.
-    let unproven = |p: &Path, e: std::io::Error| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            return Keep::unproven(format!("{}: {e}", p.display()));
-        }
-        let owner = std::fs::metadata(p)
-            .map(|m| {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    format!(" (owner uid {})", m.uid())
-                }
-                #[cfg(not(unix))]
-                {
-                    String::new()
-                }
-            })
-            .unwrap_or_else(|_| " (owner unproven)".to_string());
-        Keep::unreadable(&format!("{}{owner}: {e}", p.display()))
+// "unreadable" marks what the sweep's ask keys on (#456), and the owner's uid
+// names who can remove it — a container's dir is often another uid's.
+fn unproven_at(p: &Path, e: std::io::Error) -> Keep {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        return Keep::unproven(format!("{}: {e}", p.display()));
+    }
+    let owner = std::fs::metadata(p)
+        .map(|m| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                format!(" (owner uid {})", m.uid())
+            }
+            #[cfg(not(unix))]
+            {
+                String::new()
+            }
+        })
+        .unwrap_or_else(|_| " (owner unproven)".to_string());
+    Keep::unreadable(&format!("{}{owner}: {e}", p.display()))
+}
+
+/// What only a tree's own HEAD reflog and `refs/worktree` hold.
+struct OwnOnly {
+    left: u64,
+    /// The `rev-list --stdin` question that finds those commits.
+    input: String,
+    entries: Vec<String>,
+    own_refs: Vec<String>,
+    log: String,
+    asked: Result<(), String>,
+}
+
+fn own_only(tree: &Path, merged: MergedHeads) -> Result<Option<OwnOnly>, Keep> {
+    // The tree's own per-worktree data goes with it: its HEAD reflog and `refs/worktree/*`.
+    // A commit there that no remote, branch, tag, stash, branch reflog or current HEAD (its
+    // caller vets that) holds is lost by every removal (#525). A branch reflog holds what an
+    // amend or rebase left behind, which is garbage; a detached HEAD's commits are in none.
+    let lines = |a: &[&str]| {
+        git(tree, a)
+            .map(|o| o.lines().map(str::to_string).collect::<Vec<_>>())
+            .ok_or_else(|| Keep::unproven("git could not read the tree's own HEAD reflog or refs"))
     };
+    // `git reflog show` exits 0 on a log it cannot read: read it first.
+    let (log, read) =
+        head_log(tree).ok_or_else(|| Keep::unproven("git could not name its HEAD reflog"))?;
+    if let Err(e) = read {
+        return Err(unproven_at(&log, e));
+    }
+    let entries = lines(&["reflog", "show", "--format=%H", "HEAD"])?;
+    let own_refs = lines(&[
+        "for-each-ref",
+        "--format=%(refname) %(objectname) %(*objectname)",
+        "refs/worktree",
+    ])?;
+    let own: Vec<&str> = entries
+        .iter()
+        .map(String::as_str)
+        .chain(own_refs.iter().filter_map(|r| r.split(' ').nth(1)))
+        .collect();
+    if !own.is_empty() {
+        let mut input: String = own.iter().map(|sha| format!("{sha}\n")).collect();
+        let safe = lines(&[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/remotes",
+            "refs/heads",
+            "refs/tags",
+            "refs/stash",
+        ])?
+        .into_iter()
+        .chain(lines(&["log", "-g", "--branches", "--format=%H"])?)
+        .chain(lines(&["rev-parse", "HEAD"])?)
+        .chain(kept::held(tree));
+        for sha in safe {
+            input += &format!("^{sha}\n");
+        }
+        let lost = |input: &str| {
+            git_fed(
+                tree,
+                &["rev-list", "--count", "--missing=allow-any", "--stdin"],
+                input,
+            )
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .ok_or_else(|| Keep::unproven("git could not count the tree's own HEAD reflog"))
+        };
+        let mut left = lost(&input)?;
+        // The head of a merged PR and what is under it are on GitHub for good, whatever became
+        // of the branch (#1530). Only GitHub's own answer says so, asked only when it decides.
+        let mut asked = Ok(());
+        if left > 0 {
+            match merged(tree).and_then(|heads| here(tree, &heads)) {
+                Ok(heads) => {
+                    for sha in heads {
+                        input += &format!("^{sha}\n");
+                    }
+                    left = lost(&input)?;
+                }
+                Err(e) => asked = Err(e),
+            }
+        }
+        if left > 0 {
+            return Ok(Some(OwnOnly {
+                left,
+                input,
+                entries,
+                own_refs,
+                log: read.unwrap_or_default(),
+                asked,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn repos_pushed_by(tree: &Path, reviewer: bool, merged: MergedHeads) -> Result<(), Keep> {
     let at = [
         "rev-parse",
         "--path-format=absolute",
@@ -289,10 +387,10 @@ fn repos_pushed_by(tree: &Path, reviewer: bool, merged: MergedHeads) -> Result<(
     // are not followed; a found `.git/` directory is not entered.
     let mut walk = vec![tree.to_path_buf()];
     while let Some(d) = walk.pop() {
-        for e in std::fs::read_dir(&d).map_err(|e| unproven(&d, e))? {
-            let e = e.map_err(|e| unproven(&d, e))?;
+        for e in std::fs::read_dir(&d).map_err(|e| unproven_at(&d, e))? {
+            let e = e.map_err(|e| unproven_at(&d, e))?;
             let p = e.path();
-            let ft = e.file_type().map_err(|err| unproven(&p, err))?;
+            let ft = e.file_type().map_err(|err| unproven_at(&p, err))?;
             // A bare repository (`HEAD` + `objects/` + `refs/`, any name) is a repo too (#525).
             if ft.is_dir()
                 && !e.file_name().eq_ignore_ascii_case(".git")
@@ -339,7 +437,7 @@ fn repos_pushed_by(tree: &Path, reviewer: bool, merged: MergedHeads) -> Result<(
     while let Some(d) = dirs.pop() {
         let rd = match std::fs::read_dir(&d) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            r => r.map_err(|e| unproven(&d, e))?,
+            r => r.map_err(|e| unproven_at(&d, e))?,
         };
         if d.join("HEAD").is_file() && d.join("objects").is_dir() {
             gitdirs.entry(d.clone()).or_insert(None);
@@ -349,84 +447,22 @@ fn repos_pushed_by(tree: &Path, reviewer: bool, merged: MergedHeads) -> Result<(
         }
         // A submodule name with `/` nests plain directories.
         for e in rd {
-            let e = e.map_err(|e| unproven(&d, e))?;
+            let e = e.map_err(|e| unproven_at(&d, e))?;
             if e.file_type().is_ok_and(|t| t.is_dir()) {
                 dirs.push(e.path());
             }
         }
     }
-    // The tree's own per-worktree data goes with it: its HEAD reflog and `refs/worktree/*`.
-    // A commit there that no remote, branch, tag, stash, branch reflog or current HEAD (its
-    // caller vets that) holds is lost by every removal (#525). A branch reflog holds what an
-    // amend or rebase left behind, which is garbage; a detached HEAD's commits are in none.
-    let lines = |a: &[&str]| {
-        git(tree, a)
-            .map(|o| o.lines().map(str::to_string).collect::<Vec<_>>())
-            .ok_or_else(|| Keep::unproven("git could not read the tree's own HEAD reflog or refs"))
-    };
-    // `git reflog show` exits 0 on a log it cannot read: read it first.
-    let (log, read) =
-        head_log(tree).ok_or_else(|| Keep::unproven("git could not name its HEAD reflog"))?;
-    if let Err(e) = read {
-        return Err(unproven(&log, e));
-    }
-    let entries = lines(&["reflog", "show", "--format=%H", "HEAD"])?;
-    let own_refs = lines(&[
-        "for-each-ref",
-        "--format=%(refname) %(objectname) %(*objectname)",
-        "refs/worktree",
-    ])?;
-    let own: Vec<&str> = entries
-        .iter()
-        .map(String::as_str)
-        .chain(own_refs.iter().filter_map(|r| r.split(' ').nth(1)))
-        .collect();
-    if !own.is_empty() {
-        let mut input: String = own.iter().map(|sha| format!("{sha}\n")).collect();
-        let safe = lines(&[
-            "for-each-ref",
-            "--format=%(objectname)",
-            "refs/remotes",
-            "refs/heads",
-            "refs/tags",
-            "refs/stash",
-        ])?
-        .into_iter()
-        .chain(lines(&["log", "-g", "--branches", "--format=%H"])?)
-        .chain(lines(&["rev-parse", "HEAD"])?);
-        for sha in safe {
-            input += &format!("^{sha}\n");
-        }
-        let lost = |input: &str| {
-            git_fed(
-                tree,
-                &["rev-list", "--count", "--missing=allow-any", "--stdin"],
-                input,
-            )
-            .and_then(|n| n.trim().parse::<u64>().ok())
-            .ok_or_else(|| Keep::unproven("git could not count the tree's own HEAD reflog"))
-        };
-        let mut left = lost(&input)?;
-        // The head of a merged PR and what is under it are on GitHub for good, whatever became
-        // of the branch (#1530). Only GitHub's own answer says so, asked only when it decides.
-        let mut asked = Ok(());
-        if left > 0 {
-            match merged(tree).and_then(|heads| here(tree, &heads)) {
-                Ok(heads) => {
-                    for sha in heads {
-                        input += &format!("^{sha}\n");
-                    }
-                    left = lost(&input)?;
-                }
-                Err(e) => asked = Err(e),
-            }
-        }
-        if left > 0 {
-            let log = read.unwrap_or_default();
-            return Err(lost_commits(
-                tree, left, &input, &entries, &own_refs, &log, asked,
-            ));
-        }
+    if let Some(own) = own_only(tree, merged)? {
+        return Err(lost_commits(
+            tree,
+            own.left,
+            &own.input,
+            &own.entries,
+            &own.own_refs,
+            &own.log,
+            own.asked,
+        ));
     }
     let count = |g: &Path, args: &[&str]| {
         git(g, args)
@@ -1462,6 +1498,23 @@ async fn take_extra(
         .ok_or("`git worktree remove --force` refused it")?;
     let _ = git(&main, &["worktree", "prune"]);
     Ok((size, repo, stashed))
+}
+
+/// Writes what only `tree`'s own reflog holds to a bundle, before the retire judges it. Where
+/// that fails, the judging refuses as before.
+fn keep_reflog(tree: &Path, data_dir: &Path, agent: &str) {
+    match kept::keep(tree, data_dir, agent) {
+        Ok(Some(to)) => eprintln!(
+            "agent-fleet: retire: the commits only the reflog of {} held are in {}",
+            tree.display(),
+            to.display()
+        ),
+        Ok(None) => {}
+        Err(why) => eprintln!(
+            "agent-fleet: retire: the reflog commits of {} are not kept: {why}",
+            tree.display()
+        ),
+    }
 }
 
 /// Under the locks, before anything irreversible: may this retire go on?
@@ -2965,7 +3018,7 @@ pub async fn guarded(
     decide: Option<Decide>,
     wait: Duration,
 ) -> Result<(Outcome, Clean)> {
-    guarded_leaving(plan, wt, decide, wait, &[]).await
+    guarded_leaving(plan, wt, decide, wait, &[], None).await
 }
 
 /// `guarded`, with the pids in `leave` neither stopped nor a reason to keep the tree (#1830).
@@ -2975,12 +3028,18 @@ async fn guarded_leaving(
     decide: Option<Decide>,
     wait: Duration,
     leave: &[u32],
+    before: Option<Before<'_>>,
 ) -> Result<(Outcome, Clean)> {
     let tree = Path::new(wt);
     if !tree.exists() {
         return Ok((Outcome::Gone, Clean::default()));
     }
     let (_a, b) = locks(plan.checkout, tree, wait).await?;
+    if let Some(first) = before
+        && let Err(why) = first()
+    {
+        return Ok((Outcome::Refused(Keep::work(why)), Clean::default()));
+    }
     match assess(plan, wt, decide) {
         Ready::Gone => Ok((Outcome::Gone, Clean::default())),
         Ready::Kept => Ok((Outcome::Kept, Clean::default())),
@@ -3478,7 +3537,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                         given_up: None,
                         prs: &gh_prs,
                     };
-                    try_path(&args, Some((&u, h.sock.as_ref())), h.recheck, h.names).await?
+                    try_path(&args, Some((&u, h.sock.as_ref())), h.recheck, h.names, None).await?
                 }
                 None => {
                     close_then_leave(&Leave {
@@ -3620,6 +3679,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     // host retire; the host's retire of the close that does follow waits on these locks and finds
     // the tree gone.
     let (_a, b) = locks(&checkout, Path::new(&wt), WAIT).await?;
+    keep_reflog(Path::new(&wt), h.data_dir, &sp.request.agent);
     let (outcome, clean) = match assess(&plan, &wt, h.decide) {
         Ready::Gone => return gone(h, &wt).await,
         Ready::Kept => (Outcome::Kept, Clean::default()),
@@ -3823,7 +3883,15 @@ fn blocked(
 /// step nothing recorded; the safety gates are that the path is a real linked worktree (its
 /// own checkout answers `worktree list`), not a main checkout, and nobody up claims it.
 pub async fn run_path(h: &PathArgs<'_>) -> Done {
-    match try_path(h, None, None, None).await {
+    run_path_after(h, None).await
+}
+
+/// What a removal writes first, past the refusals and under the retire's locks.
+pub type Before<'a> = &'a (dyn Fn() -> Result<(), String> + Sync);
+
+/// `run_path` with `before` run between the two.
+pub async fn run_path_after(h: &PathArgs<'_>, before: Option<Before<'_>>) -> Done {
+    match try_path(h, None, None, None, before).await {
         Ok(d) => d,
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
@@ -4094,7 +4162,7 @@ async fn run_unrecorded_rechecked(
             Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
         };
     }
-    match try_path(h, Some((u, sock)), recheck, names).await {
+    match try_path(h, Some((u, sock)), recheck, names, None).await {
         Ok(d) => d,
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
@@ -4454,6 +4522,7 @@ async fn try_path(
     up: Option<(&Unrecorded, Option<&Mux>)>,
     recheck: Option<Recheck<'_>>,
     names: Option<Names<'_>>,
+    before: Option<Before<'_>>,
 ) -> Result<Done> {
     let me = up.map(|(u, _)| u.agent.as_str());
     if h.wt.trim().is_empty() {
@@ -4755,6 +4824,7 @@ async fn try_path(
             agent: retiring,
             devin: &[],
         };
+        keep_reflog(Path::new(&wt), h.data_dir, retiring.unwrap_or("unknown"));
         if assess(&plan, &wt, h.decide) == Ready::Go
             && let Err(why) = clear_to_close(&plan, &wt, &closing).await
         {
@@ -4789,10 +4859,11 @@ async fn try_path(
         protect: Some(protect_for(h.state, h.host, retiring)),
         agent: retiring,
     };
+    keep_reflog(Path::new(&wt), h.data_dir, retiring.unwrap_or("unknown"));
     let (outcome, clean) = match up {
         None => {
             let leave = h.given_up.unwrap_or_default();
-            guarded_leaving(&plan, &wt, h.decide, WAIT, leave).await?
+            guarded_leaving(&plan, &wt, h.decide, WAIT, leave, before).await?
         }
         // As `try_here`: locked and read before the pane closes, so a refusal leaves it up.
         Some((u, sock)) => {
@@ -7624,23 +7695,84 @@ profile = "p"
     /// #1444: what `git worktree remove` would refuse on refuses before the close too.
     #[tokio::test]
     async fn a_tree_the_removal_would_refuse_keeps_the_pane_up() {
-        for locked in [true, false] {
-            let f = fx();
-            let (s, sp) = no_hook_spawn(&f);
-            if locked {
-                sh(&f.co, &["worktree", "lock", f.wt()]);
-            } else {
-                // A commit only the tree's own HEAD reflog holds.
-                sh(&f.wt, &["switch", "-q", "--detach"]);
-                sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "only here"]);
-                sh(&f.wt, &["switch", "-q", "feat"]);
-            }
-            let (sock, calls) = herdr(f.co.parent().unwrap());
-            let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
-            assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
-            assert!(calls.lock().unwrap().is_empty(), "{locked}: {calls:?}");
-            assert!(f.wt.exists());
-        }
+        let f = fx();
+        let (s, sp) = no_hook_spawn(&f);
+        sh(&f.co, &["worktree", "lock", f.wt()]);
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert!(calls.lock().unwrap().is_empty(), "{calls:?}");
+        assert!(f.wt.exists());
+    }
+
+    /// A commit on a detached HEAD, left for the branch again: only the reflog holds it.
+    fn detached_commit(f: &Fx, message: &str) -> String {
+        sh(&f.wt, &["switch", "-q", "--detach"]);
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", message]);
+        let sha = git(&f.wt, &["rev-parse", "HEAD"]).unwrap();
+        sh(&f.wt, &["switch", "-q", "feat"]);
+        sha.trim().to_string()
+    }
+
+    fn bundles(f: &Fx) -> Vec<PathBuf> {
+        let dir = f.co.parent().unwrap().join(KEPT_DIR);
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map(|d| d.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        files.sort();
+        files
+    }
+
+    /// #1891: the retire keeps them in a file that opens once the tree and its reflog are gone.
+    #[tokio::test]
+    async fn commits_only_the_reflog_holds_are_bundled_and_the_tree_goes() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx();
+        let (s, sp) = no_hook_spawn(&f);
+        sh(&f.co, &["update-ref", "refs/remotes/origin/main", "main"]);
+        let sha = detached_commit(&f, "only here");
+        let (sock, _) = herdr(f.co.parent().unwrap());
+        let d = run_here(&here_with(&f, &s, &sp, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(!f.wt.exists());
+        let kept = bundles(&f);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let mode = std::fs::metadata(&kept[0]).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        sh(&f.co, &["gc", "-q", "--prune=now"]);
+        assert!(
+            git(&f.co, &["cat-file", "-e", &sha]).is_none(),
+            "really gone"
+        );
+        let file = kept[0].to_str().unwrap();
+        sh(&f.co, &["fetch", "-q", file, "refs/kept/*:refs/back/*"]);
+        assert!(git(&f.co, &["cat-file", "-e", &sha]).is_some());
+    }
+
+    /// #1891: a bundle holds what it lists, while the file is there, and no more.
+    #[test]
+    fn a_bundle_holds_only_what_it_lists() {
+        let f = fx();
+        let data = f.co.parent().unwrap();
+        let first = detached_commit(&f, "one");
+        assert!(repos_pushed(&f.wt, false).is_err());
+        let one = kept::keep(&f.wt, data, "agent:h/s/t-1").unwrap().unwrap();
+        assert_eq!(repos_pushed(&f.wt, false), Ok(()));
+        assert_eq!(kept::keep(&f.wt, data, "agent:h/s/t-1").unwrap(), None);
+        detached_commit(&f, "two");
+        assert!(repos_pushed(&f.wt, false).is_err(), "made since");
+        let two = kept::keep(&f.wt, data, "agent:h/s/t-1").unwrap().unwrap();
+        assert_ne!(one, two, "the first is never replaced");
+        assert_eq!(repos_pushed(&f.wt, false), Ok(()));
+        // Cut short, its head still lists the commit: the noted size says it is not that file.
+        let bytes = std::fs::read(&one).unwrap();
+        std::fs::write(&one, &bytes[..bytes.len() - 30]).unwrap();
+        assert!(repos_pushed(&f.wt, false).is_err(), "cut");
+        std::fs::write(&one, &bytes).unwrap();
+        assert_eq!(repos_pushed(&f.wt, false), Ok(()));
+        std::fs::remove_file(&one).unwrap();
+        let why = repos_pushed(&f.wt, false).unwrap_err().to_string();
+        assert!(why.contains(&first[..7]), "{why}");
     }
 
     #[test]
@@ -8444,15 +8576,7 @@ profile = "p"
         assert_eq!(outcome, Outcome::Retired);
         assert!(!f.wt.exists());
         assert!(clean.stopped.contains(&stray.to_string()), "{clean:?}");
-        // The signalled leftover is a zombie for a breath before init reaps it.
-        for _ in 0..50 {
-            // SAFETY: kill(0) sends no signal, it only probes.
-            if unsafe { libc::kill(stray, 0) } == -1 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("the leftover outlived the retire");
+        crate::wait_gone(stray.try_into().unwrap());
     }
 
     /// The retire's stop honors the protection proof it is handed: another agent's live keep
@@ -11849,5 +11973,36 @@ pub(crate) mod dev_service_tests {
             "{clean:?}"
         );
         assert!(!s.up());
+    }
+
+    /// #2193: an adopted agent's retire closes its pane. A taken chat's refuses, so the retire
+    /// fails and the chat stays as it was.
+    #[tokio::test]
+    async fn retiring_a_taken_chat_closes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = crate::mux::serve(|_, _| {
+            Some(serde_json::json!({"thread": {"status": "completed", "archived": false}}))
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let chats = serde_json::json!({"version": 1, "chats": [{"name": "mine", "session": "s",
+            "program": "claude", "url": url, "token_file": dir.path().join("tok"),
+            "thread": "mcp:mine"}]});
+        std::fs::write(dir.path().join("taken-chats.json"), chats.to_string()).unwrap();
+        let port = Mux::herdr(dir.path().join("none")).with_seat(dir.path(), "s", "i");
+        // The list is read first, as a host does before it knows the pane.
+        let get = serde_json::json!({ "target": "t3chat-mine" });
+        crate::mux::herdr_call(&port, "agent.get", get)
+            .await
+            .unwrap();
+
+        let closed = close_leftover("agent:h/s/mine", "t3chat-mine", &port, false).await;
+        assert!(closed.is_err(), "{closed:?}");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(tool, _)| tool == "t3_thread_read")
+        );
     }
 }
