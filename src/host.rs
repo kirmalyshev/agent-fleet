@@ -3375,7 +3375,7 @@ where
     if let Err(why) = warm_up(&host, FOLD_STALL).await {
         // As the health watchdog: no `bail!`, which waits for the blocking fold (#1246).
         eprintln!("Error: {why}");
-        std::process::exit(1)
+        crate::daemon_log::exit(1)
     }
     tokio::select! {
         r = tokio::spawn(host.clone().sync_loop()) => bail!("replica sync stopped: {r:?}"),
@@ -3392,7 +3392,7 @@ where
             // Not `bail!`: returning drops the runtime, which waits for a thread stuck in a
             // blocking call (a `statvfs` that never returns), so the host would not end (#1246).
             eprintln!("Error: {why}");
-            std::process::exit(1)
+            crate::daemon_log::exit(1)
         }
     }
 }

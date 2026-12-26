@@ -182,6 +182,7 @@ installers goes there.
 | `src/comeback.rs` | #2215: who comes back after the multiplexer's server ended, how and in what order: one table over what is known of each agent; no I/O. |
 | `src/right.rs` | #2215: where one bare program's recovery is (its stages and table) and the arguments it is started with again; no I/O. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
+| `src/daemon_log.rs` | The hub's and the host's own log file: fd 1 and 2 on it, the thread that shows new lines on the old output, the one that keeps it at its limit, and the hand-back before an exec. |
 | `src/said.rs` | The program's own `eprintln!`: one that loses a line it cannot write, where std's panics. |
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
 | `src/scan/leftbehind.rs` | What a gone agent left running: its origin from the environment, scratch or a remembered worktree, and whether the fleet may stop it. |
