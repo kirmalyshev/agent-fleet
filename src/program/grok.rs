@@ -40,6 +40,7 @@ pub(super) const PROGRAM: Program = Program {
         resume_word: "--resume",
         command_env: None,
         coordinator: Coordinator::No,
+        strongest: &[],
         t3code: None,
     },
     account: Account {

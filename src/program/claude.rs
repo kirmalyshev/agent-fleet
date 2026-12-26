@@ -40,6 +40,7 @@ pub(super) const CLAUDE: Program = Program {
         resume_word: "--resume",
         command_env: Some("CLAUDE_ENV_FILE"),
         coordinator: Coordinator::PromptFile,
+        strongest: &["fable", "opus", "sonnet", "haiku"],
         t3code: Some("claudeAgent"),
     },
     account: Account {

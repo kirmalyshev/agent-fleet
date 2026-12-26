@@ -137,6 +137,8 @@ struct Made {
     branch: String,
     /// The worktree was created for this spawn (vs. `worktree` set on the request).
     fresh: bool,
+    /// How the agent was started is recorded (`starts`).
+    recorded: bool,
 }
 
 /// A spawn's yield: the pane and the directory the agent works in.
@@ -532,6 +534,9 @@ async fn run_spawn(
     if let Some(why) = crate::program::unknown(&prof.kind) {
         bail!("profile {:?} on host {}: {why}", r.profile, host.cfg.host);
     }
+    // What the profile gave: everything added to `args` after this is the fleet's.
+    let profile_args = prof.args.len();
+    let profile_project = prof.env.contains_key("AGENT_FLEET_PROJECT");
     log_arg(host, &r.name, &mut prof)?;
     check_wire_fields(&checkout, r).await?;
     let mut grok_program = None;
@@ -986,6 +991,7 @@ async fn run_spawn(
     // (`Host::agent_down`) or a failed spawn removes it.
     // Best effort: a pane that refuses the line costs the isolation, not the spawn.
     crate::tmpdir::release(&r.agent);
+    let scratch = crate::tmpdir::dir(&r.agent).filter(|_| shell);
     match crate::tmpdir::dir(&r.agent) {
         _ if !shell => {}
         Some(d) => {
@@ -1122,7 +1128,40 @@ async fn run_spawn(
         );
         shellless_brief(&brief, &vars)
     };
+    // Before the start: a host that dies during it still knows what it started.
+    let mut fleet_env = identity.clone();
+    if !profile_project && let Some(p) = prof.env.get("AGENT_FLEET_PROJECT") {
+        fleet_env.insert("AGENT_FLEET_PROJECT".into(), p.clone());
+    }
+    if let Some(d) = &scratch {
+        for name in ["TMPDIR", "TMP", "TEMP"] {
+            fleet_env.insert(name.into(), d.to_string_lossy().into_owned());
+        }
+    }
+    crate::starts::save(
+        &host.cfg.data_dir,
+        &crate::starts::Record {
+            agent: r.agent.clone(),
+            kind: prof.kind.clone(),
+            args: Some(prof.args[profile_args..].to_vec()),
+            model: crate::starts::model_of(&prof.args),
+            lost: Vec::new(),
+            folder: answer_wt.clone(),
+            scratch,
+            mux: host.cfg.mux.kind().into(),
+            source: crate::starts::Source::Profile {
+                profile: r.profile.clone(),
+                repo: r.repo.clone(),
+            },
+            env: fleet_env,
+            origin: crate::starts::Origin::Fleet,
+            fleet_session: None,
+            at: Some(Utc::now()),
+        },
+    );
+    made.recorded = true;
     let mut tries = 0;
+    let started = Utc::now();
     let sent = loop {
         agent_start(host, &r.name, &prof, pane).await?;
         let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
@@ -1139,6 +1178,12 @@ async fn run_spawn(
             continue;
         }
         break sent;
+    };
+    // The screen is a guess at what the agent did; a role it declared since is its own word.
+    let sent = match sent {
+        Ok(Brief::Taken { .. } | Brief::Blocked { .. }) => sent,
+        _ if declared_role(host, &r.agent, started).await => Ok(Brief::Taken { n: 1 }),
+        _ => sent,
     };
     // Read after the brief either way: an agent the brief reached may still sit on a startup
     // screen that never lets it run.
@@ -1169,6 +1214,17 @@ async fn run_spawn(
         pane: made.pane.clone().unwrap_or_default(),
         worktree: answer_wt,
         branch: other_branch,
+    })
+}
+
+/// Whether `agent` has declared a role of its own since `since`: the host writes one only after
+/// a spawn's success.
+async fn declared_role(host: &Host, agent: &str, since: DateTime<Utc>) -> bool {
+    host.client.state().await.is_ok_and(|state| {
+        state
+            .roles
+            .get(agent)
+            .is_some_and(|role| role.by == agent && role.since >= since)
     })
 }
 
@@ -1232,6 +1288,13 @@ async fn undo_cutoff(
         // The dead run did start the agent: it is adoption's or the operator's, and undo
         // never closes anything of a live agent's.
         return None;
+    }
+    // Only the dead run's own record, not one an earlier agent of the name left.
+    if let crate::starts::Read::Found(rec) = crate::starts::read(&host.cfg.data_dir, &r.agent)
+        && rec.at >= since
+        && since.is_some()
+    {
+        crate::starts::remove(&host.cfg.data_dir, &r.agent);
     }
     // The pane the attempt named and left at its shell.
     if let Ok(g) = &got {
@@ -1331,6 +1394,9 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
     let sock = &host.cfg.mux;
     if let Some(p) = &made.pane {
         let _ = herdr_call(sock, "pane.close", json!({ "pane_id": p })).await;
+    }
+    if made.recorded {
+        crate::starts::remove(&host.cfg.data_dir, &r.agent);
     }
     if made.fresh {
         // The failed agent never ran, so nothing uses its scratch dir.
@@ -3103,7 +3169,7 @@ pub(crate) mod tests {
             homebrew: false,
             ts: Utc::now(),
             started: None,
-            programs: None,
+            programs: Vec::new(),
         }
     }
 
@@ -6362,6 +6428,46 @@ profile = "devin"
         )
         .await;
         result(&host).unwrap().error.unwrap()
+    }
+
+    /// The screen showed no sign of the brief, and the agent has already said what it is.
+    #[tokio::test]
+    async fn a_role_the_agent_declared_counts_as_the_brief_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run_hubbed(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                (
+                    "pane.read",
+                    vec![json!({"result": {"read": {"text": "?"}}})],
+                ),
+            ],
+        )
+        .await;
+        let r = req(None);
+        let role = Known::AgentRole(AgentRole {
+            agent: r.agent.clone(),
+            level: Some(Level::Implementer),
+            lead: None,
+            domain: None,
+        });
+        let own = Actor {
+            id: r.agent.clone(),
+            ..actor()
+        };
+        // Stamped after the attempt began, which is all the host compares.
+        let mut said = Envelope::new(own, "p", role);
+        said.ts = Utc::now() + chrono::Duration::minutes(1);
+        host.client.write(&said).await.unwrap();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let done = result(&host).unwrap();
+        assert!(done.ok, "{:?}", done.error);
     }
 
     #[tokio::test]
@@ -10587,6 +10693,131 @@ profile = "devin"
             assert!(Some(at) < start, "{calls:?}");
         }
         assert!(result(&host).unwrap().ok);
+    }
+
+    /// Every file below `dir` but the checkout, which is where the made-up keys were written.
+    fn files_below(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() && e.file_name() != "co" => files_below(&e.path(), out),
+                Ok(t) if t.is_file() => out.push(e.path()),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spawn_records_the_fleets_part_and_no_key_of_the_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let fleet = HOST_CFG.replace(
+            r#"args = ["--model", "sonnet"]"#,
+            r#"args = ["--model", "sonnet", "--settings", '{"env":{"K":"sk-made-up-args"}}']
+env = { API_KEY = "sk-made-up-env" }"#,
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), fleet).unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "sonnet".into();
+        r.name = "s-8".into();
+        r.agent = "agent:h/s/s-8".into();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r.clone()),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+
+        let crate::starts::Read::Found(got) = crate::starts::read(dir.path(), &r.agent) else {
+            panic!("no record");
+        };
+        let scratch = crate::tmpdir::dir(&r.agent).unwrap();
+        assert_eq!(got.kind, "claude");
+        assert_eq!(got.model.as_deref(), Some("sonnet"));
+        assert_eq!(got.folder, crate::scan::real(wt.to_str().unwrap()));
+        assert_eq!(got.scratch.as_deref(), Some(scratch.as_path()));
+        assert_eq!(got.mux, "herdr");
+        assert_eq!(got.origin, crate::starts::Origin::Fleet);
+        assert_eq!(
+            got.source,
+            crate::starts::Source::Profile {
+                profile: "sonnet".into(),
+                repo: "o/r".into()
+            }
+        );
+        let args = got.args.unwrap();
+        // What was started is the profile's arguments and then the recorded ones.
+        let launched: Vec<String> = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "agent.start")
+            .map(|(_, p)| serde_json::from_value(p["args"].clone()).unwrap())
+            .unwrap();
+        assert!(!args.is_empty());
+        assert_eq!(launched[4..], args);
+        // Read back from the running arguments, as for an agent already up.
+        let own = crate::starts::Own {
+            dirs: vec![scratch.clone()],
+            data: dir.path().to_path_buf(),
+        };
+        let (again, _, lost) =
+            crate::starts::from_running("claude", &launched, &launched[..4], &own);
+        assert_eq!((again, lost), (args, Vec::new()));
+        assert_eq!(got.env["TMPDIR"], scratch.to_string_lossy());
+        assert_eq!(got.env["AGENT_FLEET_PROJECT"], "r");
+        assert!(!got.env.contains_key("API_KEY"));
+
+        let mut files = Vec::new();
+        files_below(dir.path(), &mut files);
+        files_below(&crate::tmpdir::base().unwrap(), &mut files);
+        assert!(!files.is_empty());
+        for f in files {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("sk-made-up"), "{}", f.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_spawn_leaves_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("agent.start", vec![err("agent_broken")]),
+            ],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "sonnet".into();
+        execute(
+            &host,
+            "req1",
+            &spawn_of(r.clone()),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(stub.calls().contains(&"agent.start".to_string()));
+        assert!(!result(&host).unwrap().ok);
+        assert_eq!(
+            crate::starts::read(dir.path(), &r.agent),
+            crate::starts::Read::Missing
+        );
     }
 
     #[tokio::test]

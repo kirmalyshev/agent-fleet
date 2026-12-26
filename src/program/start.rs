@@ -33,6 +33,8 @@ pub(crate) struct Start {
     /// fleet can act on the command alone, not the program (`spawn::pane::goes_first`).
     /// `None`: it has no such thing, and its commands rank as the program does.
     pub command_env: Option<&'static str>,
+    /// Its models' names, the strongest first; empty where nothing needs to choose one.
+    pub strongest: &'static [&'static str],
     /// The provider T3 Code runs it as. `None`: T3 Code does not start it.
     pub t3code: Option<&'static str>,
 }

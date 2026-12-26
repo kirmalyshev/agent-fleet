@@ -81,6 +81,7 @@ fn the_guide_is_printed_with_no_settings_hub_or_terminal() {
         &["--program", "p"],
         &["--session", "s"],
         &["--port", "1"],
+        &["--agreed", "work-without-asking"],
     ] {
         let out = setup(&[&["--guide"], other].concat());
         let err = String::from_utf8_lossy(&out.stderr);
