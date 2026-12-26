@@ -51,7 +51,7 @@ const REASON_CHARS: usize = 500;
 /// The mark on a call T3 Code never answered (not reached, or timed out), apart from one it
 /// answered with a refusal: the next call of a pass would only wait as long again.
 #[derive(Debug)]
-struct Unanswered;
+pub(super) struct Unanswered;
 
 impl std::fmt::Display for Unanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

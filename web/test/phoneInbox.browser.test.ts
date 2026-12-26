@@ -373,8 +373,19 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
   test('with reduced motion Start new only fades in', () =>
     open(async page => {
       await page.emulateMedia({reducedMotion: 'reduce'});
+      // Noted by the page as the fade starts: a look from here may come after its 150 ms.
+      await page.evaluate(() => {
+        const note = ({target}: Event) => {
+          const el = target as Element;
+          if (!el.matches('dialog, [role=dialog]')) return;
+          const keys = el.getAnimations().flatMap(a => (a.effect as KeyframeEffect).getKeyframes().flatMap(k => Object.keys(k)));
+          ((window as unknown as {moves?: string[]}).moves ??= []).push(...keys);
+        };
+        document.addEventListener('animationstart', note, true);
+        document.addEventListener('transitionrun', note, true);
+      });
       await page.getByRole('button', {name: 'Start new'}).tap();
-      const moves = await page.getByRole('dialog').evaluate(el => el.getAnimations().flatMap(a => (a.effect as KeyframeEffect).getKeyframes().flatMap(k => Object.keys(k))));
+      const moves = await (await page.waitForFunction(() => (window as unknown as {moves?: string[]}).moves)).jsonValue() as string[];
       assert.ok(moves.includes('opacity'), `no fade: ${moves}`);
       assert.deepEqual(moves.filter(k => /transform|translate|scale|rotate/.test(k)), []);
     }));
