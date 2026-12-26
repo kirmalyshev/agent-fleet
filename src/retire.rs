@@ -522,6 +522,9 @@ fn merged_heads(tree: &Path, age: std::time::Duration) -> Result<Vec<String>, St
     let slug = git(tree, &["remote", "get-url", "origin"])
         .and_then(|url| crate::fleet_config::slug_from_url(&url))
         .ok_or("its origin names no GitHub repository")?;
+    if crate::forge::for_proof(&slug, tree) != crate::forge::Forge::GitHub {
+        return Err("fleet.toml says it is not on GitHub".into());
+    }
     static ANSWERS: std::sync::Mutex<Answers> = std::sync::Mutex::new(Answers::new());
     let mut answers = ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
     asked_within(&mut answers, &slug, age, &|slug| {
@@ -2772,7 +2775,20 @@ fn leaks_in(
 /// (`gh pr list`), or behind the head of one of its branch's (`worktree::in_merged_pr`); false
 /// when gh cannot answer.
 pub fn merged_head(tree: &Path, repo: &str, sha: &str) -> bool {
-    crate::worktree::prs(repo).is_ok_and(|prs| {
+    merged_head_by(tree, repo, sha, crate::worktree::prs)
+}
+
+/// `merged_head` with the PR list to ask. It is not asked of a tree that is not on GitHub.
+fn merged_head_by(
+    tree: &Path,
+    repo: &str,
+    sha: &str,
+    ask: impl Fn(&str) -> Result<Vec<crate::worktree::Pr>>,
+) -> bool {
+    if crate::forge::for_proof(repo, tree) != crate::forge::Forge::GitHub {
+        return false;
+    }
+    ask(repo).is_ok_and(|prs| {
         prs.iter().any(|p| p.state == "MERGED" && p.tip == sha)
             || crate::worktree::in_merged_pr(tree, &branch_of(tree), sha, &prs) == Ok(true)
     })
@@ -4399,6 +4415,11 @@ pub(crate) fn attributed(
                 && crate::scan::real(&w.state.repo) != wt
                 && !given
                 && crate::fleet_config::slug_of(Path::new(&w.state.repo)).is_some_and(|slug| {
+                    if crate::forge::for_proof(&slug, Path::new(&w.state.repo))
+                        != crate::forge::Forge::GitHub
+                    {
+                        return false;
+                    }
                     let prefix = format!("{}#", slug.to_ascii_lowercase());
                     // `gh` must name the very PR the log ended on this head — its number,
                     // branch and tip. A tree with none, a detached HEAD's missing branch,
@@ -10621,6 +10642,44 @@ profile = "p"
             let ok = Command::new("bash").args(["-c", c]).status().unwrap();
             assert!(ok.success(), "{c}");
         }
+    }
+
+    /// #2141: a GitHub repository of the same name (a mirror) says the commit is merged; the
+    /// tree's origin is elsewhere, so it is not asked and the tree stays.
+    #[test]
+    fn a_mirror_of_the_same_name_proves_nothing_of_a_tree_with_no_forge() {
+        let f = fx();
+        let bare = f.co.parent().unwrap().join("bare");
+        std::fs::create_dir(&bare).unwrap();
+        sh(&bare, &["init", "-q", "--bare"]);
+        sh(&f.co, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        sh(&f.co, &["push", "-q", "origin", "main"]);
+        sh(&f.wt, &["commit", "-q", "--allow-empty", "-m", "unpushed"]);
+        let head = rev(&f.wt, "HEAD");
+        let gh = f.co.parent().unwrap().join("gh");
+        crate::write_script(
+            &gh,
+            &format!(
+                "#!/bin/sh\necho '[{{\"headRefName\":\"feat\",\"state\":\"MERGED\",\"headRefOid\":\"{head}\",\"number\":7}}]'\n"
+            ),
+        );
+        let ask = |slug: &str| {
+            crate::worktree::prs_with(gh.to_str().unwrap(), slug, Duration::from_secs(20))
+        };
+        assert!(
+            ask("o/r").unwrap().iter().any(|p| p.tip == head),
+            "the mirror does say merged"
+        );
+        let merged = |t: &Path, sha: &str| merged_head_by(t, "o/r", sha, ask);
+        let why = live_work(&f.wt, &merged).unwrap();
+        assert!(why.contains(crate::sweep::Phrase::NoRemote.text()), "{why}");
+
+        // The same answer counts once the tree's own origin is that GitHub repository.
+        sh(
+            &f.co,
+            &["remote", "set-url", "origin", "https://github.com/o/r"],
+        );
+        assert!(merged(&f.wt, &head));
     }
 
     /// #1530: also with the merge gate's ref on it, and a head this clone never had.

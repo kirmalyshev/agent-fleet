@@ -1283,7 +1283,7 @@ pub struct HostHealth {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub with_cleanup: Option<Vec<String>>,
     /// The agent programs the host knows, and where each comes from (#2007). Absent from an
-    /// older host; no writer sends it yet (wire phase 1).
+    /// older host: the list reported before stands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub programs: Option<Vec<HostProgram>>,
 }

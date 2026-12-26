@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
 use crate::client::{Client, Refused, Sent};
+use crate::event::HostProgram;
 use crate::event::*;
 use crate::mux::Mux;
 use crate::mux::herdr_subscribe;
@@ -36,6 +37,7 @@ mod presence;
 mod quota;
 mod restart;
 mod retire;
+mod starts;
 mod succession;
 mod tokens;
 
@@ -1209,7 +1211,7 @@ impl Host {
                 heavy_running: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: None,
-                programs: None,
+                programs: Some(programs()),
             }))))
             .await;
         if sent {
@@ -1363,7 +1365,7 @@ impl Host {
                     .and_then(crate::heavy::running_count),
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
-                programs: None,
+                programs: Some(programs()),
             })));
             let accepted = matches!(
                 self.publish_outcome(health).await,
@@ -1391,10 +1393,12 @@ impl Host {
         let mut qt = tokio::time::interval_at(start, QUOTA_EVERY);
         let mut vt = tokio::time::interval_at(start, VANISHED_EVERY);
         let mut vanished = HashSet::new();
+        let mut looked = Default::default();
         loop {
             tokio::select! {
                 _ = vt.tick() => self.watch_trees(&mut vanished).await,
                 _ = tick.tick() => {
+                    self.keep_starts(&mut looked).await;
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
                         eprintln!("agent-fleet host: {line}");
                     }
@@ -3470,6 +3474,17 @@ impl<T> Job<T> {
     }
 }
 
+/// The programs this host knows, for its report (#2007).
+fn programs() -> Vec<HostProgram> {
+    let listed = crate::program::listed().into_iter();
+    listed
+        .map(|(kind, source)| HostProgram {
+            kind: kind.into(),
+            source: source.into(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     #[test]
@@ -4854,7 +4869,7 @@ pub(crate) mod tests {
                 .find(|c| c.contains("agent-fleet hook"));
             let argv = call.expect(command).split_whitespace();
             assert!(
-                <crate::Cli as clap::Parser>::try_parse_from(argv).is_ok(),
+                crate::Cli::try_parse_from(argv).is_ok(),
                 "`{command}` does not parse"
             );
         }
