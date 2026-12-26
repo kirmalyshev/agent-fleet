@@ -203,8 +203,10 @@ board. Nothing tells you of such a card by itself yet (#2173).
 
 Give the person the board with `agent-fleet ui`, with `--instance <name>` where the fleet has a
 name: it opens their browser signed in. Never give them the bare address of `agent-fleet ui
---url`: that page asks for a token. If no browser opens, give them the exact command to run in a
-terminal of their own.
+--url`: that page asks for a token. If no browser opens, or they come back later and you cannot
+open the board for them, give them the address that `agent-fleet ui --link` prints, to open on the
+computer where the fleet runs: it works once, for 10 minutes; make a new one when it was used or is
+old.
 
 ## Asking the human
 
