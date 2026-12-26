@@ -330,6 +330,19 @@ jobs:
         fi
         exit 1
 
+    # A Mac on releases takes one only when its commit has a `build-` tag (`update.rs`), and
+    # `main`'s run publishes none when its Mac job was thrown out. A step of its own, so that a
+    # rerun makes it after a release that is out already.
+    - name: The mark a Mac host takes it by
+      timeout-minutes: 3
+      run: |
+        draft=$(gh release view "build-$GITHUB_SHA" --json isDraft --jq .isDraft 2>/dev/null || true)
+        if [ "$draft" = false ]; then exit 0; fi
+        if [ "$draft" = true ]; then gh release delete "build-$GITHUB_SHA" --yes; fi
+        gh release create "build-$GITHUB_SHA" agent-fleet-* --target "$GITHUB_SHA" \
+          --prerelease --latest=false --title "Build of main at ${GITHUB_SHA::8}" \
+          --notes "The programs of the release $VERSION, under the mark a Mac host updates by."
+
   # A tag made by the workflow's token starts no run; a dispatch on the tag does.
   after:
     needs: [guard, publish]
