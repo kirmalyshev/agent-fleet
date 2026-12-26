@@ -1,3 +1,4 @@
+import type {OnBoard} from './tokens.ts';
 import type {Tab} from './address.ts';
 import type {GivenGoal, GoalsBoard} from './goals.ts';
 import type {Item} from './inbox.ts';
@@ -37,6 +38,7 @@ export type Board = {
   worktree_of?: Record<string, string>;
   /** The coordinator or domain lead each other agent stands under (#1718). */
   under?: Record<string, string>;
+  tokens?: OnBoard;
   /** How many tasks the hub has and how many it sent: `/board?all=1` sends them all. */
   task_window?: {total: number; shipped: number};
 };

@@ -629,6 +629,12 @@ tasks included. A lead's row holds the rows of the leads under it. A reviewer's 
 row. A `*` marks a partial total, and the lines under the tables say why. Claude Code and Codex are the
 programs counted so far.
 
+The board shows the same counts, once there are any: on each task, its output and all input over
+the 90 days kept; under a lead's row on the Agents tab, the lead and its team over the last 7
+days; and on the Stats tab the card **Tokens**, over the period picked there (all time is the 90
+days kept). A paired phone and an older hub have no card. `unknown` stands where nothing could be
+counted, never 0.
+
 ### What the cleanups freed
 
 The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
