@@ -1275,6 +1275,13 @@ queued spawn waits (`spawn --queued` exits 69), and a fresh reviewer goes elsewh
 is otherwise up: its agents, tasks, leads and locks are judged as before. `ps` and `state` show
 the sentence, and `doctor` lists it as a `host` finding; nothing is told and no card is raised.
 
+A host whose coordinator sits in a T3 Code chat (#2227) adds `{kind: "away", subject:
+"coordinator"}` to a report while it has not read the chat for ten minutes. Its text says which of
+two: no answer (open T3 Code), or an answer that refuses, or no token to ask with (renew it). The hub folds it into
+the host's `away`; a report without it clears it. `ps` shows the sentence in the host's row,
+`doctor` and the board as an `away` finding. It changes nothing else: cards reach the board and
+no spawn is refused.
+
 - `agent.list` gives `agent.up` for every agent, or `agent.seen` for one this host process
   still holds in that pane and the hub's own state has up there with the same program (its
   session). Without the hub's word it is `agent.up`, so an agent the hub lost comes back. A host
