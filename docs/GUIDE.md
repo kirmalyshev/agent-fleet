@@ -889,6 +889,11 @@ lower = false
 It does not cover an agent that was already running, until it is spawned or restarted; a session
 the fleet did not start; T3 Code, whose panes have no shell; or a container an agent starts.
 
+A lower class does not free memory. While a job of the heavy queue (`[heavy]`) runs, the host
+also watches the machine: when the 1-minute load stays over 3 a core and swap over 10 GiB for a
+minute, it tells the job's owner and the root coordinator `HIGH LOAD`, with the job's processes,
+once per job. It stops nothing. macOS and Linux alike.
+
 ## When memory runs out
 
 On Linux, a spawned agent is the first the kernel ends when the machine runs out of memory, so

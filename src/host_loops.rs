@@ -53,6 +53,7 @@ async fn requests_loop(host: Arc<Host>) {
     let mut advice_seen = crate::lead_watch::Seen::default();
     let mut unblocked_told = HashSet::new();
     let mut profiles_told = HashSet::new();
+    let mut load_watch = crate::load_watch::Watch::default();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
         // A self-update restart is waiting for the work in flight: start none.
@@ -76,6 +77,7 @@ async fn requests_loop(host: Arc<Host>) {
         host.successions(state, &mut successions_failed).await;
         host.renamed(state, &mut rename_failed).await;
         crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
+        crate::load_watch::serve(&host, state, &mut load_watch).await;
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
         crate::stuck::devin_logs(&host, state, &mut devin_logs).await;
         host.run_failures(state).await;

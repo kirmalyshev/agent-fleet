@@ -603,21 +603,23 @@ fn tickets(root: &Path) -> Vec<Ticket> {
     out
 }
 
-struct Running {
-    pid: u32,
-    admitted: i64,
-    scope: Option<String>,
-    cwd: Option<String>,
+/// A job with a running mark.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Job {
+    pub pid: u32,
+    pub admitted: i64,
+    pub scope: Option<String>,
+    pub cwd: Option<String>,
 }
 
 /// The running marks — post-prune, every one a live job — with the admission stamp the oldest
 /// is picked by (its mtime stands in when it cannot say).
-fn running(root: &Path) -> Vec<Running> {
+fn running(root: &Path) -> Vec<Job> {
     entries(&dir(root).join("running"))
         .into_iter()
         .filter_map(|p| {
             let (pid, ..) = seat(&p)?;
-            Some(Running {
+            Some(Job {
                 pid,
                 admitted: line(&p, 4)
                     .and_then(|s| s.parse().ok())
@@ -654,6 +656,18 @@ pub fn running_count(root: &Path) -> Option<u32> {
         }
     }
     Some(n)
+}
+
+/// The jobs that run now, by the proof `running_count` goes by. It only reads.
+pub fn jobs(root: &Path) -> Vec<Job> {
+    let alive = |pid: &u32| {
+        let mark = dir(root).join("running").join(pid.to_string());
+        seat(&mark).is_some_and(|(pid, started, id)| !gone(pid, started, id.as_deref()))
+    };
+    running(root)
+        .into_iter()
+        .filter(|j| alive(&j.pid))
+        .collect()
 }
 
 /// `me`'s ticket in the standard waiter format: pid, scope, cwd on the first three lines —
