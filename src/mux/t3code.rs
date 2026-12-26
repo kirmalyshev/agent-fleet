@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::mux::NotTaken;
+use crate::mux::Question;
 use crate::mux::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted};
 use crate::program::{self, Program};
 
@@ -1782,6 +1783,24 @@ pub(crate) mod tests {
         })
         .await;
         (t3(dir, &url), after, seen)
+    }
+
+    /// The two answers as T3 Code 0.1.17 gave them: a list entry has `waitingForInput` and no
+    /// `pendingRequestCount`, a read the other way round. A thread the list leaves out is known
+    /// by its read alone.
+    #[tokio::test]
+    async fn a_thread_the_list_leaves_out_is_judged_by_its_pending_requests() {
+        use crate::mux::Question::{Clear, Open};
+        for (status, pending, want) in [("completed", 0, Clear), ("running", 1, Open)] {
+            let read = json!({"thread": {"threadId": "mcp:launch:aaa", "status": status,
+                "pendingRequestCount": pending, "archived": false}, "items": []});
+            let list = json!({"nextCursor": null, "threads": []});
+            let (url, _) = stub(vec![("t3_thread_list", list), ("t3_thread_read", read)]).await;
+            let d = tempfile::tempdir().unwrap();
+            let m = t3(d.path(), &url);
+            opened(&m, "k", "mcp:launch:aaa");
+            assert_eq!(m.question("k").await, want, "{status} {pending}");
+        }
     }
 
     /// #2173: only a thread that says it has no question open is one to send into.

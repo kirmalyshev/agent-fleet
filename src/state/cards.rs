@@ -291,7 +291,6 @@ mod tests {
 
     #[test]
     fn the_printed_command_is_one_the_program_takes() {
-        use clap::Parser;
         let (mut s, later) = fleet();
         raise(&mut s, DEV, "q?");
         let m = s.card_tell(later, "END_X").unwrap();
@@ -302,7 +301,7 @@ mod tests {
         let (command, mark) = lines.next().unwrap().split_once(" <<").unwrap();
         assert_eq!((mark, lines.nth(1)), ("'END_X'", Some("END_X")));
         let words = command.replace("<id>", "01ABC");
-        crate::cli::Cli::try_parse_from(words.split_whitespace()).unwrap();
+        <crate::cli::Cli as clap::Parser>::try_parse_from(words.split_whitespace()).unwrap();
     }
 
     #[test]

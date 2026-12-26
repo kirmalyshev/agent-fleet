@@ -182,7 +182,9 @@ impl Mux {
     pub(crate) async fn question(&self, pane: &str) -> Question {
         match self {
             Mux::T3Code(t) => t.question(pane).await,
-            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Question::Clear,
+            // The coordinator's chat beside another multiplexer is only read (#2227): a send
+            // into it is refused, so none answers anything. The build that sends reads it here.
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::Joined(_) => Question::Clear,
         }
     }
 

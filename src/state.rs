@@ -2705,7 +2705,7 @@ impl State {
                                         || from_coordinator && m.msg.expired(ts))
                                 // a host's status line drops unrung when it expires (#1162)
                                 || m.msg.silent() && m.msg.expired(ts) && (from_host || from_coordinator)
-                                || m.msg.kind == TellKind::Card.wire()
+                                || m.msg.kind == crate::event::TellKind::Card.wire()
                                     && m.msg.expired(ts)
                                     && (from_host || from_coordinator)
                         });

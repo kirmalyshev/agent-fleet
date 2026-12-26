@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::mux::Question;
+use crate::state::Msg;
 
 /// How long a ring waits for its program's `prompt` (`Host::took_turn`): the hook posts to the
 /// hub and the replica follows it.
