@@ -109,6 +109,7 @@ export function GoalsInbox({goals, token, now}: {goals: GoalsBoard; token: strin
           </Card>
         </VStack>
       )}
+      {goals.decisionsFailed && <Dim>{goals.decisionsFailed}</Dim>}
     </>
   );
 }

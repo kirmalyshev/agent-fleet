@@ -107,8 +107,15 @@ function Rows({decisions, token, isWhole}: {decisions: Decision[]; token: string
 export const decisionsAddress = (project: string) => `#goals/decisions/${encodeURIComponent(project)}`;
 
 /** On a goal's page: the newest, and the way to the rest. */
-export function GoalDecisions({project, decisions, all, token}: {project: string; decisions?: Decision[]; all?: number; token: string}) {
+export function GoalDecisions({project, decisions, all, failed, token}: {project: string; decisions?: Decision[]; all?: number; /** The hub's words where they cannot be read. */ failed?: string; token: string}) {
   const {isMobile} = useAppShellMobile();
+  if (failed) {
+    return (
+      <Section title="Decisions">
+        <Dim>{failed}</Dim>
+      </Section>
+    );
+  }
   // Left out while the hub still reads its book: neither a number nor "none".
   if (!decisions?.length) return null;
   return (

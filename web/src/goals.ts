@@ -31,6 +31,7 @@ export type GoalsBoard = {
   fresh: {id: string; project: string; text: string; known?: string; version: number; by: string; at: string}[];
   /** "Written down as said by you", until cleared or struck out. */
   noted: {id: string; words: string; project: string; goal?: GoalName; by: string; said: 'chat' | 'start'; at: string}[];
+  decisionsFailed?: string;
 };
 
 export type GoalName = {id: string; text: string};
@@ -136,6 +137,7 @@ export type GoalPage = {
    *  while the hub still reads its decision book. */
   decisions?: Decision[];
   decisionsAll?: number;
+  decisionsFailed?: string;
 };
 
 export type GoalTask = {

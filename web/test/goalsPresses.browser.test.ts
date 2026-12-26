@@ -466,6 +466,29 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
     }));
 }
 
+const UNREAD = 'the decisions cannot be read: expected ident at line 1 column 2';
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`decisions that cannot be read are said on the goal’s page, on ${name}`, () =>
+    at(goal, size, async tab => {
+      page = {...goalPage(), decisions: undefined, decisionsAll: undefined, decisionsFailed: UNREAD};
+      await tab.getByText(UNREAD).waitFor();
+      await tab.getByRole('heading', {name: 'Decisions'}).waitFor();
+      await fits(tab);
+    }));
+
+  test(`decisions that cannot be read are one quiet line of the Inbox, on ${name}`, () =>
+    at('inbox', size, async tab => {
+      // Nothing else in it: the line keeps the prompt away, and counts nowhere.
+      board = {...board, inbox: []};
+      board.goals = {...board.goals!, waiting: [], fresh: [], noted: [], inbox: 0, decisionsFailed: UNREAD};
+      await tab.getByText(UNREAD).waitFor();
+      await tab.getByRole('button', {name: /Start new/}).waitFor();
+      assert.equal(await tab.getByText('Nothing is waiting for you', {exact: false}).count(), 0);
+      assert.equal(await tab.getByText('No questions for you', {exact: false}).count(), 0);
+      await fits(tab);
+    }));
+}
+
 test('the Inbox counts no question where only a goal waits', () =>
   at('inbox', COMPUTER, async tab => {
     board = {...board, inbox: []};
