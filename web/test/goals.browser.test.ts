@@ -163,6 +163,29 @@ test('the Goals file is asked for when a goal can be shown, and a failure says s
   }, /500/);
 });
 
+test('after an update an open page says so, offers Reload and keeps what was typed', async () => {
+  board = {...withGoals(), given: {coordinator: agent('coordinator'), sent: []}};
+  await open('#tab=inbox&token=good', COMPUTER, async tab => {
+    // The hub has another build now: the other tabs are not found, nor is this page's own script.
+    await tab.route('**/board/app/*/tabs.js', route => route.fulfill({status: 404}));
+    await tab.route('**/board/app/*/main.js', route => (route.request().method() === 'HEAD' ? route.fulfill({status: 404}) : route.fallback()));
+    await tab.reload();
+    let loads = 0;
+    tab.on('load', () => loads++);
+    await tab.getByRole('button', {name: /^Start new/}).first().click();
+    await tab.locator('textarea').first().fill('half a sentence');
+    await tab.evaluate(() => void (location.hash = 'goals'));
+    await tab.getByText('The hub serves a newer or older page. Reload to see Goals.').waitFor();
+    await tab.clock.runFor(10_000);
+    assert.equal(loads, 0);
+    await tab.getByRole('button', {name: 'Reload'}).waitFor();
+    // The window closed with the tab: opened again on the Inbox, it has the words.
+    await tab.evaluate(() => void (location.hash = 'inbox'));
+    await tab.getByRole('button', {name: /^Start new/}).first().click();
+    assert.equal(await tab.locator('textarea').first().inputValue(), 'half a sentence');
+  }, /status of 404/);
+});
+
 // What the hub sends when every goal has ended, and for unlooked tasks under a goal with no lead.
 test('leads with no goal and no open goal: By project says so, and no filter is blamed', () => {
   board = {...board, goals: {...withGoals().goals!, rows: [], projects: [], byLead: [{lead: {agent: agent('stock-lead')}, goals: [], noGoalSince: new Date().toISOString()}]}};

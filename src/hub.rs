@@ -5535,9 +5535,9 @@ mod tests {
             let body = first.bytes().await.unwrap();
             if encoding == "gzip" {
                 assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
-                // 520 000 while the page was about 511 000. Astryx 0.7.36 brought it to about
-                // 730 000 (#2090): its own motion, gestures and CSS, inside the components used.
-                assert!(body.len() < 740_000, "{} bytes on the wire", body.len());
+                // About 47 000: the styles and one short script. The code is in files of its own,
+                // held by `the_pages_files_are_served_under_the_builds_hash_and_no_other` (#2090).
+                assert!(body.len() < 55_000, "{} bytes on the wire", body.len());
                 let mut plain = String::new();
                 std::io::Read::read_to_string(
                     &mut flate2::read::GzDecoder::new(&body[..]),
@@ -5595,6 +5595,14 @@ mod tests {
             got.headers()[header::CACHE_CONTROL],
             "public, max-age=31536000, immutable"
         );
+        // What the first drawing waits for, as the hub sends it: about 475 000 (#2090).
+        let wire = http
+            .get(format!("{base}{entry}"))
+            .header(header::ACCEPT_ENCODING, "gzip");
+        let wire = wire.send().await.unwrap();
+        assert_eq!(wire.headers()[header::CONTENT_ENCODING], "gzip");
+        let size = wire.bytes().await.unwrap().len();
+        assert!(size < 490_000, "main.js: {size} bytes on the wire");
         let other = format!("{base}/board/app/0000000000000000/main.js");
         assert_eq!(http.get(other).send().await.unwrap().status(), 404);
         for old in ["/board/late.js", "/board/term.js"] {

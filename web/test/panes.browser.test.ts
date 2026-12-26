@@ -10,7 +10,6 @@ import {arrived} from './fakeHub.ts';
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
 let board = BOARD;
 let panes = [seat];
-/** What a hub of another build sends as the terminal's code; `undefined`: this one's. */
 const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes} : undefined));
 
 const HISTORY = Array.from({length: 200}, (_, line) => `history line ${line + 1}`).join('\n');
@@ -280,7 +279,7 @@ test('the terminal’s code is asked for when a pane is first shown, and once', 
   });
 });
 
-test('a hub with another build has no code for the pane, which says so and offers Refresh, with no reload', () =>
+test('a hub with another build has no code for the pane, which says so and offers Reload, with no reload of its own', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {
     await page.route('**/board/app/*/term.js', route => route.fulfill({status: 404}));
     await live(page);
@@ -290,7 +289,7 @@ test('a hub with another build has no code for the pane, which says so and offer
     // Asked again meanwhile, and no reload of its own.
     await page.clock.runFor(10_000);
     assert.equal(loads, 0);
-    await page.getByRole('button', {name: 'Refresh'}).click();
+    await page.getByRole('button', {name: 'Reload'}).click();
     await page.getByText('The terminal did not load.').waitFor();
     assert.equal(loads, 1);
   }, /status of 404/));
