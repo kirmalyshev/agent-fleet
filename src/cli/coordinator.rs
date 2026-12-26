@@ -119,6 +119,32 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                     "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"
                 );
             }
+            // Only one in a herdr pane is an agent of the fleet.
+            let here = pane.clone().or_else(|| std::env::var("HERDR_PANE_ID").ok());
+            if here.is_some()
+                && let Some(session) = crate::agent_id::session_here(|k| std::env::var(k).ok())
+            {
+                let id = format!("agent:{}/{session}/{COORDINATOR}", host_name(cli));
+                let how = crate::program::Program::of(program).map(|p| p.start.coordinator);
+                let args = match how {
+                    Some(crate::program::start::Coordinator::PromptFile) => {
+                        // Past the program's name, or herdr's `agent start … --`.
+                        let skip = match pane {
+                            Some(_) => argv.iter().position(|a| a == "--").map_or(1, |i| i + 1),
+                            None => 1,
+                        };
+                        &argv[skip..]
+                    }
+                    // Its arguments are the prompt itself: built from the config again.
+                    _ => &[],
+                };
+                let cwd = std::env::current_dir().unwrap_or_default();
+                let at = folder.as_deref().unwrap_or(&cwd);
+                match crate::client::Paths::resolve(instance) {
+                    Ok(p) => starts::coordinator(&p.dir, &id, program, args, at),
+                    Err(e) => eprintln!("agent-fleet: no record of this start: {e:#}"),
+                }
+            }
             let Some(pane) = pane else {
                 use std::os::unix::process::CommandExt;
                 let mut start = std::process::Command::new(&argv[0]);
@@ -1098,6 +1124,12 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                 }
             }
         });
+        // Where the fresh session starts, for its start record.
+        let at = match &folder {
+            Some((path, _)) => path.clone(),
+            None => std::env::current_dir().unwrap_or_default(),
+        };
+        let start_args = argv.clone();
         let swap = async move {
             let done = rotate::finish_watched(
                 &sock,
@@ -1134,6 +1166,16 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         let (done, ()) = tokio::join!(swap, stalls);
         let e = match done {
             Ok((name, elsewhere)) => {
+                // Past herdr's `agent start … --`.
+                let skip = start_args
+                    .iter()
+                    .position(|a| a == "--")
+                    .map_or(0, |i| i + 1);
+                // The program is the one that was started: `--kind` of that command.
+                let mut words = start_args.iter().skip_while(|a| *a != "--kind");
+                if let Some(kind) = words.nth(1) {
+                    starts::coordinator(&ctx.paths.dir, &me.id, kind, &start_args[skip..], &at);
+                }
                 if let Some(said) = elsewhere {
                     eprintln!("agent-fleet: rotate: {said}");
                     let body = Known::MsgSent(MsgSent {

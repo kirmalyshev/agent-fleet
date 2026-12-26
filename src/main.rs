@@ -65,6 +65,7 @@ mod quota;
 mod recommend;
 mod red_main;
 mod rejects;
+mod release;
 mod replay;
 mod repo_scripts;
 mod restart;
@@ -86,6 +87,7 @@ mod spawn;
 mod stall;
 mod standin;
 mod standing;
+mod starts;
 mod state;
 mod stats;
 mod store;
@@ -371,6 +373,22 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Cmd::Release { notes, .. } = &cli.cmd {
+        let here = std::env::current_dir()?;
+        match release::plan(&here, &gh::bin()).await? {
+            Ok(r) => {
+                if let Some(path) = notes {
+                    std::fs::write(path, &r.notes)?;
+                }
+                println!("commit={}\nversion={}", r.commit, r.version);
+            }
+            Err(why) => {
+                eprintln!("no release: {why}");
+                println!("commit=");
+            }
+        }
+        return Ok(());
+    }
     if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
         return machine_config(&cli).await;
     }
@@ -473,6 +491,7 @@ async fn main() -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::Release { .. }
         | Cmd::Setup { .. }
         | Cmd::Coordinator { cmd: None, .. }
         | Cmd::Repo {

@@ -5,8 +5,6 @@ name: Desktop app
 on:
   push:
     branches: [ "main" ]
-    # A version tag (#1834) builds the installers of its commit; `paths` does not apply to tags.
-    tags: [ "[0-9]+.[0-9]+.[0-9]+" ]
     paths: &paths
       - 'desktop/**'
       - 'web/index.html'
@@ -20,6 +18,12 @@ on:
     paths: *paths
     # `labeled`: so that adding `mac` starts the run that has the macOS bundle.
     types: [opened, synchronize, reopened, labeled]
+  # On a release tag (#2003), by `release-build.yml`: the installers of its commit.
+  workflow_dispatch:
+
+env:
+  # On a release tag, the number of the carried agent-fleet (`build.rs`) and of the installers.
+  AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.sha) }}
@@ -59,8 +63,6 @@ jobs:
     timeout-minutes: 45
     env:
       TARGET: x86_64-unknown-linux-gnu
-      # On a release tag, the number the carried agent-fleet is built with (`build.rs`).
-      AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
       # linuxdeploy is an AppImage itself, and the runner has no FUSE for it.
       APPIMAGE_EXTRACT_AND_RUN: "1"
     defaults:
@@ -88,7 +90,8 @@ jobs:
         bun-version-file: web/package.json
     - name: Bundle
       timeout-minutes: 15
-      run: bunx @tauri-apps/cli@2.13.1 build --target "$TARGET" --bundles deb,appimage --config tauri.carry.conf.json
+      shell: bash
+      run: bunx @tauri-apps/cli@2.13.1 build --target "$TARGET" --bundles deb,appimage --config tauri.carry.conf.json ${AGENT_FLEET_RELEASE:+--config "{\"version\":\"$AGENT_FLEET_RELEASE\"}"}
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       timeout-minutes: 3
       with:
@@ -110,7 +113,6 @@ jobs:
     timeout-minutes: 50
     env:
       TARGET: aarch64-apple-darwin
-      AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
     defaults:
       run:
         working-directory: desktop
@@ -131,7 +133,8 @@ jobs:
         bun-version-file: web/package.json
     - name: Bundle
       timeout-minutes: 20
-      run: bunx @tauri-apps/cli@2.13.1 build --target "$TARGET" --bundles app,dmg --config tauri.carry.conf.json
+      shell: bash
+      run: bunx @tauri-apps/cli@2.13.1 build --target "$TARGET" --bundles app,dmg --config tauri.carry.conf.json ${AGENT_FLEET_RELEASE:+--config "{\"version\":\"$AGENT_FLEET_RELEASE\"}"}
     # The signing kit, as far as a self-made certificate takes it.
     - name: Sign it, as a dry run
       timeout-minutes: 10
@@ -163,7 +166,8 @@ jobs:
         bun-version-file: web/package.json
     - name: Bundle
       timeout-minutes: 20
-      run: bunx @tauri-apps/cli@2.13.1 build --bundles nsis
+      shell: bash
+      run: bunx @tauri-apps/cli@2.13.1 build --bundles nsis ${AGENT_FLEET_RELEASE:+--config "{\"version\":\"$AGENT_FLEET_RELEASE\"}"}
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       timeout-minutes: 3
       with:
