@@ -1991,13 +1991,18 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
     }
 }
 
-/// The lead a spawn gives its agent: the one the request names, else the agent that asked.
+/// The lead a spawn gives its agent: the one the request names, else the agent that asked. The
+/// root coordinator has none but a named one.
 fn spawned_lead(sp: &Spawn) -> Option<String> {
+    let asked_by = || {
+        let root = sp.request.level == Some(Level::RootCoordinator);
+        (!root && is_agent_id(&sp.by)).then(|| sp.by.clone())
+    };
     sp.request
         .lead
         .clone()
         .filter(|l| is_agent_id(l))
-        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
+        .or_else(asked_by)
 }
 
 /// The domain a handoff's replacement keeps: the replaced lead's (#1223).

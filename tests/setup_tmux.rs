@@ -20,6 +20,7 @@ box() { printf '%s\n' '───────────────────
 box
 while IFS= read -r line; do
   while IFS= read -r -t 0.2 more; do line=$more; done
+  [ "$line" = /exit ] && exit 0
   clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box; sleep 1; clear; printf '%s\n' "$line"; box
 done
 "#;
@@ -31,7 +32,14 @@ struct Home {
 
 impl Drop for Home {
     fn drop(&mut self) {
-        let _ = self.command("tmux").args(["kill-server"]).output();
+        // By the sockets' whole paths: with `-L`, tmux goes to `/tmp` when the folder is gone.
+        for server in ["agent-fleet-default", "person"] {
+            let _ = Command::new("sh")
+                .args(["-c", r#"tmux -S "$1/tmux-$(id -u)/$2" kill-server"#, "end"])
+                .arg(self.at("t"))
+                .arg(server)
+                .output();
+        }
     }
 }
 
@@ -67,6 +75,29 @@ impl Home {
             c.args(["-L", "agent-fleet-default"]);
         }
         c
+    }
+
+    fn tmux_of_a_person(&self, args: &[&str]) -> String {
+        // The last `-L` is the one tmux takes.
+        let out = self
+            .command("tmux")
+            .args(["-L", "person"])
+            .args(args)
+            .output();
+        String::from_utf8_lossy(&out.unwrap().stdout).into_owned()
+    }
+
+    fn agent_fleet(&self, args: &[&str]) -> (bool, String) {
+        let out = self
+            .command(env!("CARGO_BIN_EXE_agent-fleet"))
+            .args(args)
+            .output()
+            .unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&said).into_owned(),
+        )
     }
 
     fn setup(&self, more: &[&str]) -> Output {
@@ -199,4 +230,188 @@ fn an_untrusted_folder_stops_setup_on_tmux_before_the_coordinator() {
         .unwrap();
     let windows = String::from_utf8_lossy(&windows.stdout);
     assert!(!windows.lines().any(|w| w == "coordinator"), "{windows}");
+}
+
+/// Waits until `look` gives something.
+fn soon<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        if let Some(t) = look() {
+            return t;
+        }
+        assert!(std::time::Instant::now() < end, "never {what}");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+impl Home {
+    /// The server's `exit-empty`: whether it ends with its last window.
+    fn ends_when_empty(&self) -> String {
+        let out = self
+            .command("tmux")
+            .args(["show-options", "-s", "-v", "exit-empty"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// `setup --remove` typed in a terminal and answered with yes; what it said.
+    fn remove_in_a_terminal(&self) -> String {
+        let new = [
+            "new-session",
+            "-d",
+            "-s",
+            "person",
+            "-x",
+            "200",
+            "-y",
+            "2000",
+        ];
+        self.tmux_of_a_person(&[&new[..], &["/bin/bash", "--norc"]].concat());
+        let screen = || self.tmux_of_a_person(&["capture-pane", "-p", "-J", "-t", "person"]);
+        let type_ = |line: &str| {
+            self.tmux_of_a_person(&["send-keys", "-t", "person", "-l", line]);
+            self.tmux_of_a_person(&["send-keys", "-t", "person", "Enter"]);
+        };
+        let bin = env!("CARGO_BIN_EXE_agent-fleet");
+        type_(&format!("'{bin}' setup --remove; echo ended-$?"));
+        soon("asked", || {
+            screen().contains("Close it (yes/no)").then_some(())
+        });
+        type_("yes");
+        let said = soon("ended", || {
+            Some(screen()).filter(|s| s.contains("\nended-"))
+        });
+        assert!(said.contains("\nended-0"), "{said}");
+        assert!(said.contains("Kept: the settings"), "{said}");
+        said
+    }
+
+    /// The sessions of the fleet's tmux server, or `None` with no server.
+    fn sessions(&self) -> Option<String> {
+        let out = self
+            .command("tmux")
+            .args(["list-sessions", "-F", "#{session_name}"])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+}
+
+/// #2379: `--remove` takes the coordinator that setup started, and tmux ends its server.
+#[test]
+fn remove_takes_the_coordinator_that_setup_started_on_tmux() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let (ok, checked) = home.agent_fleet(&["setup", "--check"]);
+    assert!(ok && !checked.contains("its lead"), "{checked}");
+
+    let said = home.remove_in_a_terminal();
+    assert!(!said.contains("left "), "{said}");
+    soon("the server's end", || {
+        home.sessions().is_none().then_some(())
+    });
+}
+
+/// A `--remove` broken off after it closed the windows leaves an empty server: the next ends it.
+#[test]
+fn the_next_remove_ends_an_empty_server_that_was_left() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let listed = home
+        .command("tmux")
+        .args(["list-windows", "-a", "-F", "#{window_id}"])
+        .output()
+        .unwrap();
+    for window in String::from_utf8_lossy(&listed.stdout).lines() {
+        let closed = home
+            .command("tmux")
+            .args(["kill-window", "-t", window])
+            .output()
+            .unwrap();
+        assert!(closed.status.success(), "{closed:?}");
+    }
+    assert_eq!(home.sessions().as_deref(), Some(""), "the server stays");
+
+    soon("removed", || {
+        let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
+        (ok && said.contains("Kept: the settings")).then_some(())
+    });
+    soon("the server's end", || {
+        home.sessions().is_none().then_some(())
+    });
+}
+
+#[test]
+fn a_persons_own_window_on_the_fleets_server_outlives_remove() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let own = home
+        .command("tmux")
+        .args(["new-session", "-d", "-s", "theirs", "sleep 600"])
+        .output()
+        .unwrap();
+    assert!(own.status.success(), "{own:?}");
+
+    let said = home.remove_in_a_terminal();
+    assert!(!said.contains("left "), "{said}");
+    assert_eq!(home.sessions().as_deref(), Some("theirs"));
+}
+
+/// A fleet set up by 0.1.3 has no record of its coordinator: the refusal says a way that gets
+/// through, and never `retire`, which refuses a coordinator.
+#[test]
+fn a_coordinator_with_no_record_is_left_and_the_way_round_is_said() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let file = home.at("data/setup.json");
+    let mut made: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let panes = made["panes"].as_array_mut().unwrap();
+    panes.retain(|p| p["role"] != "coordinator");
+    std::fs::write(&file, made.to_string()).unwrap();
+
+    let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
+    assert!(!ok, "{said}");
+    for part in [
+        "nothing was taken away",
+        "tmux -L agent-fleet-default attach -t fleet",
+        "`/exit`",
+    ] {
+        assert!(said.contains(part), "no {part:?} in:\n{said}");
+    }
+    assert!(!said.contains("retire"), "{said}");
+    assert_eq!(home.ends_when_empty(), "off", "a refusal changes nothing");
+
+    for keys in [&["-l", "/exit"][..], &["Enter"]] {
+        let sent = home
+            .command("tmux")
+            .args(["send-keys", "-t", "fleet:coordinator"])
+            .args(keys)
+            .output()
+            .unwrap();
+        assert!(sent.status.success(), "{sent:?}");
+    }
+    soon("gone from ps", || {
+        let (ok, ps) = home.agent_fleet(&["ps"]);
+        (ok && !ps.contains("/fleet/coordinator")).then_some(())
+    });
+    let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
+    assert!(ok && said.contains("Kept: the settings"), "{said}");
+    // The window it ran in is not in the record, so it stays, and the command for it is said.
+    let command = said
+        .split('`')
+        .find(|c| c.starts_with("tmux -S ") && c.contains("kill-window"))
+        .unwrap_or_else(|| panic!("no command in:\n{said}"));
+    let ran = home.command("sh").args(["-c", command]).output().unwrap();
+    assert!(ran.status.success(), "{command}: {ran:?}");
+    soon("the server's end", || {
+        home.sessions().is_none().then_some(())
+    });
 }

@@ -10,7 +10,9 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use super::made::{Made, MadePane, Proven, Role, Stands, close, read, reusable, stands};
+use super::made::{
+    Made, MadePane, Proven, Role, Stands, close, read, reusable, stands, tmux_server,
+};
 use super::run::{self, Agreed, Journal, Step};
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
@@ -326,6 +328,7 @@ impl Panes {
             program: None,
             ..made
         });
+        self.note_server().await;
         self.made.save(&self.data_dir)?;
         for line in lines {
             herdr_call(
@@ -363,6 +366,39 @@ impl Panes {
         made.program = found;
         self.made.put(made);
         self.made.save(&self.data_dir)
+    }
+
+    /// Records which tmux server the panes are in: `--remove` lets only that one end.
+    async fn note_server(&mut self) {
+        if self.socket.is_none() {
+            self.made.tmux = tmux_server(&self.mux).await;
+        }
+    }
+
+    /// Records the pane the host opened for the coordinator `id`, which runs `name`. Without it
+    /// `--remove` would not know the coordinator for its own.
+    async fn note_opened(&mut self, ctx: &Ctx, id: &str, name: &str, wait: Duration) -> Result<()> {
+        let found = until(wait, async || {
+            let pane = state(ctx).await?.agents.get(id)?.pane.clone()?;
+            let now = read(&self.mux, &pane).await.ok()??;
+            let program = child_named(&now, name)?;
+            Some(MadePane {
+                role: Role::Coordinator,
+                pane,
+                workspace: now.window.clone().unwrap_or_default(),
+                shell: now.shell,
+                program: Some(program),
+            })
+        })
+        .await;
+        match found {
+            Some(made) => {
+                self.made.put(made);
+                self.note_server().await;
+                self.made.save(&self.data_dir)
+            }
+            None => Ok(()),
+        }
     }
 
     fn running(&self, role: Role) -> bool {
@@ -1036,6 +1072,13 @@ async fn coordinator(
             .chain(&named)
             .map(|(k, v)| format!("export {}", sh_quote(&format!("{k}={v}"))))
             .collect();
+        // A coordinator that was ended leaves its window behind.
+        if let Some(old) = panes.made.pane(Role::Coordinator).cloned()
+            && socket.is_none()
+            && stands(&old, read(&panes.mux, &old.pane).await?.as_ref()) == Stands::Idle
+        {
+            close(&panes.mux, &old).await?;
+        }
         match how {
             Some(Coordinator::PromptFile) if socket.is_some() => {
                 let pane = panes.start(Role::Coordinator, &folder, &env).await?;
@@ -1079,6 +1122,9 @@ async fn coordinator(
                     },
                 );
                 let me = format!("agent:{}/{session}/me", ctx.host_name());
+                let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
+                // Only one that was not there before this start is this start's.
+                let was = state(ctx).await.is_none_or(|s| s.agents.contains_key(&id));
                 let spawned = run_own(
                     ctx,
                     checkout,
@@ -1098,6 +1144,16 @@ async fn coordinator(
                         &me,
                     ],
                 );
+                if !was {
+                    let exe = Program::of(program).map_or(program, |p| p.process);
+                    // A start that failed may have left no agent to wait for.
+                    let wait = if spawned.is_ok() {
+                        PROGRAM_WAIT
+                    } else {
+                        Duration::ZERO
+                    };
+                    panes.note_opened(ctx, &id, exe, wait).await?;
+                }
                 if let Err(e) = spawned {
                     failed = Some(format!("{e:#}"));
                 }
@@ -1392,8 +1448,9 @@ fn after_restart(at_boot: Option<bool>, kind: MuxKind) -> &'static str {
     }
 }
 
-/// Ends the process while the hub names agents; the coordinator `setup` started is `ours`.
-async fn refuse_with_agents(ctx: &Ctx, ours: bool) -> Result<()> {
+/// Ends the process while the hub names agents. `ours`: the pane of the coordinator that `setup`
+/// started, which does not count. `attach`: the command that opens the multiplexer.
+async fn refuse_with_agents(ctx: &Ctx, ours: Option<&str>, attach: &str) -> Result<()> {
     let known = state(ctx).await;
     if known.is_none() {
         println!(
@@ -1403,22 +1460,41 @@ async fn refuse_with_agents(ctx: &Ctx, ours: bool) -> Result<()> {
     }
     if let Some(s) = known {
         let fleets = other_fleets(ctx).await?;
+        let host = ctx.host_name();
         let others: Vec<&str> = s
             .agents
-            .keys()
-            .map(String::as_str)
-            .filter(|id| !(ours && agent_id::short(id) == "coordinator"))
+            .iter()
+            .filter(|(_, a)| !(a.host == host && ours.is_some() && a.pane.as_deref() == ours))
+            .map(|(id, _)| id.as_str())
             .filter(|id| !session::another_fleets(id, &s, &fleets))
             .collect();
         if !others.is_empty() {
             println!("The fleet runs agents, so nothing was taken away:");
-            for id in others {
+            for id in &others {
                 println!("  {id}");
             }
-            println!(
-                "{}",
-                named("Retire them (`agent-fleet retire <name>`) and run this again.")
-            );
+            // `retire` refuses the coordinator, so it is never named for it.
+            let coordinator = s.coordinator().filter(|c| others.contains(c));
+            if others.len() > usize::from(coordinator.is_some()) {
+                let but = coordinator.map_or("them", |_| "the others");
+                println!(
+                    "{}",
+                    named(&format!(
+                        "Retire {but} (`agent-fleet retire <name>`) and run this again."
+                    ))
+                );
+            }
+            if coordinator.is_some() {
+                println!(
+                    "{}",
+                    named(&format!(
+                        "`setup` has no record that it started this coordinator, so end it \
+                         yourself: run `{attach}`, go to the coordinator and end its program \
+                         (`/exit` in Claude Code). When `agent-fleet ps` no longer names it, run \
+                         this again."
+                    ))
+                );
+            }
             std::process::exit(1);
         }
     }
@@ -1439,7 +1515,15 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         if run::services(&ctx.paths.dir)?.units.is_empty() {
             println!("setup made no pane or server here: nothing to take away.");
         } else {
-            refuse_with_agents(&ctx, false).await?;
+            let kind = match made.mux {
+                Some(kind) => kind,
+                None => multiplexer_of(dir)?,
+            };
+            let attach = match kind {
+                MuxKind::Tmux => format!("tmux -L agent-fleet-{} attach", ctx.cli.instance),
+                _ => "herdr".to_string(),
+            };
+            refuse_with_agents(&ctx, None, &attach).await?;
             units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
         }
         stays();
@@ -1473,11 +1557,15 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         })
     };
     let ours = match made.pane(Role::Coordinator) {
-        Some(pane) => at(pane).await? == Stands::Running,
-        None => false,
+        Some(pane) if at(pane).await? == Stands::Running => Some(pane.pane.clone()),
+        _ => None,
     };
-    refuse_with_agents(&ctx, ours).await?;
-    if ours {
+    let attach = match &mux {
+        Some(mux) => to_open(mux, &session).0,
+        None => herdr_command(&session),
+    };
+    refuse_with_agents(&ctx, ours.as_deref(), &attach).await?;
+    if ours.is_some() {
         if !remote_board::person_reads() {
             println!(
                 "The coordinator that setup started still runs. Closing it takes a yes typed in \
@@ -1491,6 +1579,18 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             std::process::exit(1);
         }
     }
+    // A record of an older `setup` names no tmux server: it is the one a proven pane is in.
+    if let Some(mux) = mux.as_ref().filter(|_| kind == MuxKind::Tmux)
+        && made.tmux.is_none()
+    {
+        for pane in &made.panes {
+            if matches!(at(pane).await?, Stands::Running | Stands::Idle) {
+                made.tmux = tmux_server(mux).await;
+                made.save(&ctx.paths.dir)?;
+                break;
+            }
+        }
+    }
     // The coordinator first and the hub last: each can still report its end.
     let mut panes = made.panes.clone();
     panes.sort_by_key(|p| match p.role {
@@ -1499,6 +1599,8 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         Role::Hub => 2,
     });
     let mut kept = Vec::new();
+    // Whether the multiplexer asked is the one the record is of.
+    let mut closed = false;
     for pane in &panes {
         let name = pane.role.name();
         // Read again right before it is closed: the question waits as long as the person does.
@@ -1519,6 +1621,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                         println!("{}", named(&text));
                         std::process::exit(1);
                     }
+                    closed = true;
                     say(good(format!("closed the {name}'s pane")));
                 }
             }
@@ -1557,6 +1660,40 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         }
     } else {
         made.server = None;
+    }
+    // What is left of the fleet's own on tmux: a window it opened that the record does not have,
+    // as that of a coordinator an older `setup` started.
+    if let Some(mux) = mux.as_ref().filter(|_| kind == MuxKind::Tmux && closed)
+        && let Ok(left) = herdr_call(mux, "server.fleet_windows", json!({})).await
+    {
+        for w in left["windows"].as_array().into_iter().flatten() {
+            let (Some(window), Some(socket)) = (w["window"].as_str(), w["socket"].as_str()) else {
+                continue;
+            };
+            say(note(format!(
+                "left a window that the fleet opened: `tmux -S {} kill-window -t {window}` \
+                 closes it",
+                sh_quote(socket)
+            )));
+        }
+    }
+    // The fleet keeps its tmux server open when empty, so that a live host never sees pane ids
+    // start again. With the host and the hub proved ended, the server that had setup's panes may
+    // end with its last window, at once if it has none. Never on a services' machine: there the
+    // unit's stop ends the server.
+    let ended = !panes
+        .iter()
+        .filter(|p| p.role != Role::Coordinator)
+        .any(|p| kept.contains(&p.role) || p.program.is_some_and(Proven::alive));
+    if let Some(mux) = mux.as_ref().filter(|_| kind == MuxKind::Tmux && ended)
+        && made.tmux.is_some()
+        && run::services(&ctx.paths.dir)?.units.is_empty()
+        && tmux_server(mux).await == made.tmux
+    {
+        herdr_call(mux, "server.end_when_empty", json!({})).await?;
+    }
+    if kept.is_empty() {
+        made.tmux = None;
     }
     made.save(&ctx.paths.dir)?;
     units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
