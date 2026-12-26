@@ -198,7 +198,17 @@ background. Any folder that stays will do; keep the clone, updates are built fro
 
 Tell the person first: if the program is Claude Code and the folder is new to it, it asks whether to
 trust the folder, and that answer is theirs. Then, with `<program>` the agent program they have and
-are signed in to (`claude`, `omp`, `codex`, `devin` or `agy`):
+are signed in to (`claude`, `omp`, `codex`, `devin` or `agy`), run the command below. Two things
+can change it, so settle them first:
+
+- **On Linux, a new fleet:** ask whether the fleet shall start with the computer. Say what becomes a
+  service (a program that starts by itself, also after a restart): the hub, the host and, with tmux,
+  tmux itself. And say that with it all of their services start with the computer too, not only the
+  fleet's. Wait for the yes: no answer is not a yes. After it, add `--service --agreed services`.
+  With herdr the agents do not come back whole yet.
+- **Not on GitHub:** the fleet then has no pull requests and no checks: the agents push branches, and
+  the work is merged with git. If the person agrees, add `--no-forge`; `OWNER/NAME` is then a
+  two-part name for the project, and `gh` is not needed.
 
 ```sh
 agent-fleet setup --repo OWNER/NAME --checkout <checkout of OWNER/NAME> --program <program>
@@ -210,10 +220,6 @@ to every `agent-fleet` command below. Without a herdr session of its own the sec
 coordinator.
 
 No checkout yet: `gh repo clone OWNER/NAME`, in a folder the person agrees to.
-
-Not on GitHub? Then the fleet has no pull requests and no checks: the agents push branches, and the
-work is merged with git. If the person agrees, add `--no-forge`; `OWNER/NAME` is then a two-part
-name for the project, and `gh` is not needed.
 
 `setup` writes the settings, starts the **hub** (it keeps the fleet's log) and the **host** (it
 watches this machine's agents) in herdr panes, connects the repository and starts the
@@ -234,10 +240,8 @@ no terminal of the person's own it asks nothing.
 - `agent-fleet setup --check` only looks, and changes nothing. If its last line is
   `Nothing to fix.`, the fleet is ready, also with `!` lines above it.
 
-After a restart of the machine, run `agent-fleet setup` again: it brings the fleet back. If the
-person wants that by itself, ask. A new fleet on Linux: add `--service --agreed services` to the
-command above, and the hub, the host and, with tmux, tmux itself start with the computer. With
-herdr the agents do not come back whole yet. A Mac, or a fleet that runs already: follow
+After a restart of the machine, run `agent-fleet setup` again: it brings the fleet back. A Mac, or
+a fleet that runs already, where the person wants that by itself: ask, then follow
 [Run the hub and host as services](GUIDE.md#run-the-hub-and-host-as-services). What `setup` started,
 `agent-fleet setup --remove` takes away.
 It asks before it closes the coordinator, and leaves it while other agents run. A fleet that
