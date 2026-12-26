@@ -16,9 +16,8 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import {ChevronDown, ChevronRight, ChevronUp, Plus} from 'lucide-react';
 import type {Board} from '../board.ts';
-import {ExtLink} from '../ExtLink.tsx';
 import {FirstSteps} from '../FirstSteps.tsx';
-import {GOAL_PATHS, type GoalMark, type GoalPage, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
+import {GOAL_PATHS, type GoalMark, type GoalPage, type GoalProject, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
 import {ago, brief, day, goalAddress, headed, matches, plural, route, short} from '../goalsView.ts';
 import {usePanes} from '../OpenPane.tsx';
 import {Page} from '../Page.tsx';
@@ -26,12 +25,17 @@ import {openStartNew, TitleStart} from '../StartNew.tsx';
 import {markOf} from '../StateMark.tsx';
 import {isSettled, useAsked} from '../useAsked.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Reword} from './GoalActs.tsx';
+import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Give, Reopen, Reword, TaskGoal} from './GoalActs.tsx';
+import {ProjectFoot} from './ProjectFoot.tsx';
+import {WorkWithNoGoal} from './NoGoal.tsx';
+import {OneHistory} from './History.tsx';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
 import {notGoal, sayNotAGoal} from '../goalNo.ts';
 import type {Item} from '../inbox.ts';
 import {Banner} from '@astryxdesign/core/Banner';
-import {agentsOf, Crumb, Dim, PullLink, Section, Shape, Tagged, TaskRow, Title, Words, Yellow, type Paneof} from './goalParts.tsx';
+import {useAnswers, useKept} from '../inboxStore.ts';
+import {AskCard, useActions, useBoardTruth, useCardGuards} from './Inbox.tsx';
+import {agentsOf, Crumb, Dim, Section, Shape, Tagged, TaskRow, Title, Words, Yellow, type Paneof} from './goalParts.tsx';
 import {Sheet, type Column} from './Sheet.tsx';
 import type {Mark} from '../StateMark.tsx';
 import type {TabProps} from './tab.ts';
@@ -152,25 +156,30 @@ function Grow<T>({items, row, isWhole}: {items: T[]; row: (item: T) => ReactNode
 }
 
 
-function ByProject({goals, filter, paneOf, now, skew}: ListProps) {
+function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token: string}) {
   const {isMobile} = useAppShellMobile();
   const leadOf = new Map(goals.byLead.flatMap(g => g.goals.map(id => [id, g.lead] as const)));
   const shown = goals.rows.filter(r => matches(filter, r.text, r.project, r.lead && short(r.lead.agent)));
+  // A project whose goals all ended still has its foot to show.
+  const hasFoot = (p: GoalProject) => !filter.trim() && (p.reached > 0 || p.noGoal.open > 0);
   // Every goal ended: leads with none still stand in "By lead".
-  if (!goals.rows.length) return <EmptyState headingLevel={2} isCompact title="No open goal" description="Say in your own words what should be true in the end." />;
-  if (!shown.length) return <EmptyState headingLevel={2} isCompact title="Nothing matches the filter" description="Clear the filter to see everything." />;
+  if (!goals.rows.length && !goals.projects.some(hasFoot)) return <EmptyState headingLevel={2} isCompact title="No open goal" description="Say in your own words what should be true in the end." />;
+  if (!shown.length && !goals.projects.some(hasFoot)) return <EmptyState headingLevel={2} isCompact title="Nothing matches the filter" description="Clear the filter to see everything." />;
   return (
     <>
-      {goals.projects.map(({name}) => {
+      {goals.projects.map(project => {
+        const {name} = project;
         const rows = shown.filter(r => r.project === name).map(r => ({...r, key: r.id}));
-        if (!rows.length) return null;
+        if (!rows.length && !hasFoot(project)) return null;
+        const foot = <ProjectFoot project={project} token={token} now={now} />;
         const isWhole = rows.some(r => r.id === opened);
         return (
           <VStack key={name} gap={2}>
             <Title>{name}</Title>
-            {isMobile ? (
+            {isMobile || !rows.length ? (
               <Card padding={0}>
                 <Grow items={rows} isWhole={isWhole} row={r => <PhoneGoal key={r.id} row={r} lead={r.lead ?? leadOf.get(r.id)} now={now} skew={skew} />} />
+                {foot}
               </Card>
             ) : (
               <Sheet
@@ -178,6 +187,7 @@ function ByProject({goals, filter, paneOf, now, skew}: ListProps) {
                 filter=""
                 isWhole={isWhole}
                 rows={rows}
+                foot={foot}
                 columns={[
                   {key: 'goal', header: 'Goal', width: 340, cell: r => <GoalLink row={r} skew={skew} />},
                   {key: 'lead', header: 'Lead', width: 244, isFixed: true, cell: r => <LeadCell lead={r.lead} noteLine={note(r)} paneOf={paneOf} now={now} isQuiet={isProposed(r)} />},
@@ -330,20 +340,38 @@ function Lists({board, goals, token, filter, onFilter, isByLead, now, skew}: {bo
           <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="leads" label="By lead" />
         </SegmentedControl>
       </HStack>
-      <List_ board={board} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />
+      <List_ board={board} token={token} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />
     </Page>
   );
 }
 
 // ---- One goal ----
 
-function WaitsForYou({goal, board, token, now}: {goal: GoalPage; board: Board; token: string; now: number}) {
+/** A goal's open questions, each with the Inbox's own card, on a computer. */
+function Asks({ids, board, token, skew, askedAt, paneOf}: {ids: string[]; board: Board; token: string; skew: number; askedAt: number; paneOf: Paneof}) {
+  const mine = useAnswers();
+  const kept = useKept();
+  const actions = useActions();
+  useBoardTruth(board, askedAt);
+  useCardGuards();
+  return ids.map(id => {
+    const item = board.inbox!.find(i => i.id === id)!;
+    return <AskCard key={id} item={item} board={board} token={token} skew={skew} kept={kept.cards[id] ?? {}} mine={mine[id]} isMarked={false} actions={actions} pane={paneOf(item.lead?.agent ?? item.ask.by)} />;
+  });
+}
+
+function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf}: {goal: GoalPage; board: Board; token: string; now: number; skew: number; askedAt: number; paneOf: Paneof}) {
   const {isMobile} = useAppShellMobile();
   const size = isMobile ? ('md' as const) : ('sm' as const);
   const asking = <Shape state="asking" label="waits for you" />;
   const rows: ReactNode[] = [];
   const by = (agent: string, at: string) => `${short(agent)} · ${ago(at, now)}`;
-  for (const {id, holds} of goal.asks) {
+  // Every question listed during this visit: the hub drops an answered one from the goal, and its
+  // card, with Undo, stays.
+  const listed = useRef(new Set<string>());
+  for (const {id} of goal.asks) if (board.inbox?.some(i => i.id === id && !i.answer)) listed.current.add(id);
+  const cards = isMobile ? [] : [...listed.current].filter(id => board.inbox?.some(i => i.id === id));
+  for (const {id, holds} of isMobile ? goal.asks : []) {
     const item = board.inbox?.find(i => i.id === id);
     if (!item || item.answer) continue;
     rows.push(
@@ -352,7 +380,7 @@ function WaitsForYou({goal, board, token, now}: {goal: GoalPage; board: Board; t
         align="first-line"
         startContent={asking}
         label={<Words>{item.ask.question}</Words>}
-        href={isMobile ? `#inbox/${encodeURIComponent(id)}` : undefined}
+        href={`#inbox/${encodeURIComponent(id)}`}
         description={
           <VStack gap={0.5}>
             <Dim>
@@ -363,13 +391,13 @@ function WaitsForYou({goal, board, token, now}: {goal: GoalPage; board: Board; t
               <Dim>
                 {`Holds up: ${holds.title}`}
                 {/* A phone's whole row is a link already: a link does not stand in a link. */}
-                {holds.url && holds.ref && <>{', '}{isMobile ? holds.ref.slice(holds.ref.indexOf('#')) : <ExtLink href={holds.url} type="supporting">{holds.ref.slice(holds.ref.indexOf('#'))}</ExtLink>}</>}
-                {holds.pr && <>{', '}{isMobile ? `PR #${holds.pr.number}` : <PullLink pr={holds.pr} />}{holds.pr.says ? `: ${holds.pr.says}` : ''}</>}
+                {holds.url && holds.ref && `, ${holds.ref.slice(holds.ref.indexOf('#'))}`}
+                {holds.pr && `, PR #${holds.pr.number}${holds.pr.says ? `: ${holds.pr.says}` : ''}`}
               </Dim>
             )}
           </VStack>
         }
-        endContent={isMobile ? <Icon icon={ChevronRight} color="secondary" size="sm" /> : <Button size="sm" variant="primary" label="Answer" href={`#inbox/${encodeURIComponent(id)}`} />}
+        endContent={<Icon icon={ChevronRight} color="secondary" size="sm" />}
       />,
     );
   }
@@ -392,11 +420,12 @@ function WaitsForYou({goal, board, token, now}: {goal: GoalPage; board: Board; t
     );
   }
   const {closing, change} = goal;
-  if (!rows.length && !closing && !change) return null;
+  if (!rows.length && !cards.length && !closing && !change) return null;
   return (
-    <Section title={`Waits for you ${goal.waits}`}>
+    <Section title={goal.waits ? `Waits for you ${goal.waits}` : 'Answered'}>
       {change && <ChangeAsked key={change.proposal} goal={goal} change={change} token={token} now={now} />}
       {closing && <CloseAsked key={closing.proposal} goal={goal} closing={closing} token={token} now={now} />}
+      {cards.length > 0 && <Asks ids={cards} board={board} token={token} skew={skew} askedAt={askedAt} paneOf={paneOf} />}
       {rows.map((row, at) => (
         <Card key={at} padding={0}>
           <List density="spacious">{row}</List>
@@ -406,12 +435,20 @@ function WaitsForYou({goal, board, token, now}: {goal: GoalPage; board: Board; t
   );
 }
 
-function LeadCard({goal, paneOf, now}: {goal: GoalPage; paneOf: Paneof; now: number}) {
+function LeadCard({goal, paneOf, now, leads, token}: {goal: GoalPage; paneOf: Paneof; now: number; leads: string[]; token: string}) {
   const {isMobile} = useAppShellMobile();
   const {lead, behind, said, words} = goal;
   const pane = lead && !lead.gone ? paneOf(lead.agent) : null;
-  if (goal.phase !== 'open' && goal.phase !== 'closing' && !lead) return null;
-  const acts = pane && <HStack><Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Open pane" href={pane} /></HStack>;
+  const [isGive, setGive] = useState(false);
+  const isRunning = goal.phase === 'open' || goal.phase === 'closing';
+  if (!isRunning && !lead) return null;
+  const size = isMobile ? 'md' : 'sm';
+  const acts = (pane || isRunning) && (
+    <HStack gap={2} wrap="wrap">
+      {pane && <Button size={size} variant="secondary" label="Open pane" href={pane} />}
+      {isRunning && <Button size={size} variant="secondary" label={lead ? 'Give to another' : 'Give to a lead'} onClick={() => setGive(true)} />}
+    </HStack>
+  );
   return (
     <Card padding={4}>
       <VStack gap={3}>
@@ -448,6 +485,7 @@ function LeadCard({goal, paneOf, now}: {goal: GoalPage; paneOf: Paneof; now: num
         )}
         {isMobile && acts}
       </VStack>
+      {isGive && <Give goal={goal} leads={leads} token={token} onClose={() => setGive(false)} />}
     </Card>
   );
 }
@@ -479,14 +517,38 @@ function Facts({goal, now}: {goal: GoalPage; now: number}) {
   );
 }
 
+/** What waits for somebody else than the person: shown, with nothing to press. */
+function WaitsForOthers({others}: {others: GoalPage['others']}) {
+  if (!others.length) return null;
+  return (
+    <Section title="Waits for others">
+      <Card padding={0}>
+        <List hasDividers density="balanced">
+          {others.map(o => (
+            <ListItem
+              key={o.id}
+              align="first-line"
+              startContent={<Shape state="idle" label="waits" />}
+              label={<Words>{o.what}</Words>}
+              description={<Dim>{`waits for ${o.on} since ${day(o.since)}${o.followed === false ? ', nobody follows it' : ''}`}</Dim>}
+            />
+          ))}
+        </List>
+      </Card>
+    </Section>
+  );
+}
+
 const KINDS = [['blocked', 'Blocked', 'stuck'], ['working', 'In work', 'working'], ['todo', 'Not started', 'idle'], ['done', 'Done', 'done']] as const;
 /** How many of a group show before "n more". */
 const CAP = 5;
 
-function Tasks({tasks, lead, board, paneOf, now}: {tasks: GoalTask[]; lead?: Lead; board: Board; paneOf: Paneof; now: number}) {
+/** `goal`: the one they are under, where it has not ended. */
+function Tasks({tasks, lead, board, paneOf, now, goal, token}: {tasks: GoalTask[]; lead?: Lead; board: Board; paneOf: Paneof; now: number; goal?: string; token: string}) {
   const {isMobile} = useAppShellMobile();
   const [hasAgents, setAgents] = useState(false);
   const [open, setOpen] = useState<Partial<Record<GoalTask['kind'], boolean>>>({});
+  const others = board.goals!.rows.filter(r => r.id !== goal);
   const agents = new Set(tasks.flatMap(t => t.agents?.map(a => a.agent) ?? [])).size;
   return (
     <Section
@@ -494,6 +556,7 @@ function Tasks({tasks, lead, board, paneOf, now}: {tasks: GoalTask[]; lead?: Lea
       end={agents > 0 && (
         <Button size={isMobile ? 'md' : 'sm'} variant="secondary" aria-pressed={hasAgents} label={hasAgents ? 'Hide agents' : `Show ${plural(agents, 'agent')}`} icon={<Icon icon={hasAgents ? ChevronUp : ChevronDown} />} onClick={() => setAgents(!hasAgents)} />
       )}>
+      <div data-tasks="" tabIndex={-1} style={{outline: 'none'}}>
       <Card padding={0}>
         {!tasks.length && <EmptyState headingLevel={3} isCompact title="No task yet" description={lead ? `${short(lead.agent)} makes the tasks.` : 'The coordinator is choosing a lead. The lead makes the tasks.'} />}
         {KINDS.map(([kind, title, mark]) => {
@@ -508,7 +571,7 @@ function Tasks({tasks, lead, board, paneOf, now}: {tasks: GoalTask[]; lead?: Lea
                   <Heading level={5} accessibilityLevel={3} color="secondary">{`${title} ${of.length}`}</Heading>
                 </div>
               )}
-              {shown.length > 0 && <Grow items={shown} row={t => <TaskRow key={t.id} t={t} mark={mark} says={title} agents={hasAgents ? board : undefined} paneOf={paneOf} now={now} />} />}
+              {shown.length > 0 && <Grow items={shown} row={t => <TaskRow key={t.id} t={t} mark={mark} says={title} agents={hasAgents ? board : undefined} paneOf={paneOf} now={now} act={goal && t.kind !== 'done' ? <TaskGoal task={t} goals={others} token={token} /> : undefined} />} />}
               {of.length > shown.length && (
                 <List density="spacious">
                   <ListItem label={<Text color="secondary">{kind === 'done' ? `Done ${of.length}` : `${of.length - shown.length} more`}</Text>} endContent={<Icon icon={ChevronDown} color="secondary" size="sm" />} onClick={() => setOpen({...open, [kind]: true})} />
@@ -518,6 +581,7 @@ function Tasks({tasks, lead, board, paneOf, now}: {tasks: GoalTask[]; lead?: Lea
           );
         })}
       </Card>
+      </div>
     </Section>
   );
 }
@@ -548,7 +612,7 @@ function ProposedLine({goal, row, token, now, skew, onReword}: {goal: GoalPage; 
 }
 
 /** "Goals / project", and on a phone a press back. */
-function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token: string; now: number; skew: number}) {
+function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Board; token: string; now: number; skew: number; askedAt: number}) {
   const {isMobile} = useAppShellMobile();
   const path = GOAL_PATHS.goal(id);
   const goal = useAsked<GoalPage>(path, token, 3000);
@@ -584,7 +648,7 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
   return (
     <VStack gap={6}>
       <VStack gap={3}>
-        <Crumb project={goal.project} end={<ChangeGoal goal={goal} token={token} onReword={() => setReword(true)} />} />
+        <Crumb project={goal.project} end={<ChangeGoal goal={goal} projects={board.goals!.projects.map(p => p.name)} token={token} onReword={() => setReword(true)} />} />
         <VStack gap={2}>
           <div ref={top} tabIndex={-1} style={{outline: 'none'}}>
             <Heading level={isMobile ? 2 : 1} accessibilityLevel={1} wordBreak="break-word">{head}</Heading>
@@ -603,15 +667,18 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
                 {`, ${words.version > 1 ? 'changed' : 'written'} by ${short(words.by)} ${ago(words.at, now)}${words.accepted ? ', you said yes' : words.canAccept ? ', not accepted by you yet' : ''}`}
               </Text>
               {words.canAccept && <Accept key={words.version} goal={goal} token={token} />}
+              {isEnded && <Reopen goal={goal} token={token} />}
+              {goal.versions > 1 && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="History" href={`${goalAddress(id)}/history`} />}
             </HStack>
           )}
         </VStack>
       </VStack>
-      <WaitsForYou goal={goal} board={board} token={token} now={now} />
-      <LeadCard goal={goal} paneOf={paneOf} now={now} />
+      <WaitsForYou goal={goal} board={board} token={token} now={now} skew={skew} askedAt={askedAt} paneOf={paneOf} />
+      <LeadCard goal={goal} paneOf={paneOf} now={now} leads={board.goals!.leads} token={token} />
       <Facts goal={goal} now={now} />
+      <WaitsForOthers others={goal.others} />
       {isReword && <Reword goal={goal} token={token} onClose={() => setReword(false)} />}
-      <Tasks tasks={goal.tasks} lead={goal.lead} board={board} paneOf={paneOf} now={now} />
+      <Tasks tasks={goal.tasks} lead={goal.lead} board={board} paneOf={paneOf} now={now} goal={isEnded ? undefined : goal.id} token={token} />
     </VStack>
   );
 }
@@ -637,6 +704,8 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
       </VStack>
     );
   }
-  if (to.page === 'goal') return <OneGoal key={to.id} id={to.id} board={board} token={token} now={now} skew={skew} />;
+  if (to.page === 'none') return <WorkWithNoGoal key={to.project} project={to.project} token={token} now={now} />;
+  if (to.page === 'history') return <OneHistory key={to.id} id={to.id} token={token} />;
+  if (to.page === 'goal') return <OneGoal key={to.id} id={to.id} board={board} token={token} now={now} skew={skew} askedAt={askedAt ?? 0} />;
   return <Lists board={board} goals={goals} token={token} filter={filter} onFilter={onFilter} isByLead={to.page === 'leads'} now={now} skew={skew} />;
 }

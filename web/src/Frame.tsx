@@ -47,7 +47,7 @@ import {HasStart, StartButton, StartNew} from './StartNew.tsx';
 import {folded} from './answers.ts';
 import {isEmptyInbox} from './inbox.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
-import {More, TabBar} from './Phone.tsx';
+import {More, TabBar, useGoalsBar, type GoalsBar} from './Phone.tsx';
 import {QuestionScreen} from './PhoneInbox.tsx';
 import {useTabScroll} from './scroll.ts';
 import {InboxTab} from './tabs/Inbox.tsx';
@@ -203,9 +203,11 @@ function Body({
   onAppearance,
   startNew,
   version,
+  goals,
   children,
 }: {
   tab: Tab;
+  goals: GoalsBar;
   /** The card the address names. */
   card: string | null;
   isReady: boolean;
@@ -259,7 +261,7 @@ function Body({
           isMobile ? (
             <>
               {line}
-              {card === null && <TabBar tab={tab} waiting={waiting} />}
+              {(card === null || goals?.isThere) && <TabBar tab={tab} waiting={waiting} goals={goals} />}
             </>
           ) : undefined
         }
@@ -286,7 +288,7 @@ function Body({
         isMobile ? (
           <>
             {line}
-            <TabBar tab={tab} waiting={waiting} />
+            <TabBar tab={tab} waiting={waiting} goals={goals} />
           </>
         ) : undefined
       }
@@ -332,8 +334,10 @@ export function Frame({
   if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
   const item = tab === 'inbox' && address.card ? live.data?.inbox?.find(i => i.id === address.card) : undefined;
   const {filter, cards} = useKept();
+  // What stands in the Inbox for goals fills it too: then there is no prompt, and Start new stays.
+  const goalsAsk = (live.data?.goals?.waiting.length ?? 0) + (live.data?.goals?.fresh.length ?? 0);
   const isPromptPage =
-    tab === 'inbox' && !!live.data && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
+    tab === 'inbox' && !!live.data && !goalsAsk && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
   const {label} = VIEWS[tab];
   // The menu stays as the person left it: one choice for every tab, kept over a reload.
   const [isFolded, setFolded] = useState(() => load(MENU) === 'folded');
@@ -343,6 +347,7 @@ export function Frame({
   };
   // How many wait, in the tab's title and on its icon: seen with another tab in front.
   const waiting = counts.inbox ?? 0;
+  const goalsBar = useGoalsBar(live.data, token, address.card, tab);
   useEffect(() => {
     document.title = `${waiting ? `(${waiting}) ` : ''}${label} · agent-fleet board`;
   }, [label, waiting]);
@@ -416,6 +421,7 @@ export function Frame({
           )
         }
         waiting={counts.inbox ?? 0}
+        goals={goalsBar}
         onAppearance={onAppearance}
         version={calm}
         startNew={live.data?.given && !isPromptPage && <StartButton />}
@@ -428,7 +434,7 @@ export function Frame({
           )
         }>
         {tab === 'more' ? (
-          <More views={VIEWS} counts={counts} status={<LiveStatus live={live} />} onSignOut={onSignOut} />
+          <More views={VIEWS} counts={counts} status={<LiveStatus live={live} />} onSignOut={onSignOut} goals={goalsBar} />
         ) : (
           <VStack gap={6} height={tab === 'panes' ? '100%' : undefined}>
             {/* A tab draws its own header, once there is a board to draw. */}

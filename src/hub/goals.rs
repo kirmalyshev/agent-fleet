@@ -1,7 +1,7 @@
 //! What the board shows of goals (#2130, #2191): `board.goals`, and one goal's page. The types
 //! are `web/src/goals.ts`. Every count, wait and mark is asked of `state/goals/marks.rs`; this
-//! file puts them in order and words them. It reads the state alone, so what only the log has
-//! (history, "you said yes", when the lead was told) and the decisions are not here yet.
+//! file puts them in order and words them. It reads the state, and the log only for the words of
+//! a goal's older versions, by the events the state names. The decisions are not here yet.
 
 use std::collections::BTreeMap;
 
@@ -12,8 +12,8 @@ use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{Scope, Shared, error, operator_only, reject};
-use crate::event::{BOARD_ACTOR, TaskState};
+use super::{Hub, Reject, Scope, Shared, error, operator_only, reject};
+use crate::event::{BOARD_ACTOR, Body, Known, TaskState};
 use crate::pr_lifecycle::PrLifecycle;
 use crate::state::{
     Answers, Asked, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, is_lead_level,
@@ -582,6 +582,8 @@ struct Words {
     known: Option<String>,
     by: String,
     at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    accepted: bool,
     #[serde(rename = "canAccept", skip_serializing_if = "std::ops::Not::not")]
     can_accept: bool,
 }
@@ -663,6 +665,8 @@ struct ForYou {
 struct PageBehind {
     #[serde(skip_serializing_if = "Option::is_none")]
     works: Option<u32>,
+    #[serde(rename = "toldAt", skip_serializing_if = "Option::is_none")]
+    told_at: Option<DateTime<Utc>>,
     #[serde(rename = "notLooked")]
     not_looked: usize,
 }
@@ -840,58 +844,26 @@ pub(super) fn page(state: &State, id: &str, now: DateTime<Utc>) -> Option<GoalPa
         still_days: row.still_days,
     };
     let mut left = Vec::new();
-    for (kind, task_id, task) in index.rows(id) {
+    for (row_kind, task_id, task) in index.rows(id) {
         counts.all += 1;
-        let kind = match kind {
-            TaskRow::Blocked => {
-                counts.blocked += 1;
-                "blocked"
-            }
-            TaskRow::InWork => {
-                counts.working += 1;
-                "working"
-            }
-            TaskRow::NotStarted => {
-                counts.todo += 1;
-                "todo"
-            }
-            TaskRow::Done => {
-                counts.done += 1;
-                "done"
-            }
-        };
+        match row_kind {
+            TaskRow::Blocked => counts.blocked += 1,
+            TaskRow::InWork => counts.working += 1,
+            TaskRow::NotStarted => counts.todo += 1,
+            TaskRow::Done => counts.done += 1,
+        }
         if !task.state().is_terminal() {
             left.push(link(state, task));
         }
-        let pr = open_pull(state, task);
-        let mut agents = Vec::new();
-        if let Some(owner) = task.owner() {
-            agents.push(TaskAgent {
-                agent: owner.into(),
-                does: "has the task",
-            });
-        }
-        tasks.push(PageTask {
-            id: task_id.into(),
-            kind,
-            title: task.title.clone(),
-            since: task.since,
-            url: task.url.clone(),
-            reference: task.url.as_deref().and_then(reference),
-            pr,
-            why: (kind == "blocked")
-                .then(|| why_blocked(state, task_id, task))
-                .flatten(),
-            not_looked: g.not_looked(task),
-            agents,
-        });
+        tasks.push(page_task(
+            state,
+            task_id,
+            task,
+            row_kind,
+            g.not_looked(task),
+        ));
     }
-    let order = |kind| {
-        ["blocked", "working", "todo", "done"]
-            .iter()
-            .position(|k| *k == kind)
-    };
-    tasks.sort_by(|a, b| (order(a.kind), b.since, &a.id).cmp(&(order(b.kind), a.since, &b.id)));
+    sort_tasks(&mut tasks);
     let ended = g.phase().ended();
     let asks = state.asks.iter().filter_map(|(ask_id, a)| {
         let ask = state.operators_open(a)?;
@@ -960,7 +932,11 @@ pub(super) fn page(state: &State, id: &str, now: DateTime<Utc>) -> Option<GoalPa
     let not_looked = state.goal_not_looked(id).len();
     let worked = matches!(g.phase(), GoalPhase::Open | GoalPhase::Closing(_));
     let unsaid = worked && g.answers().lead().is_some() && works != Some(g.words.version);
-    let behind = (unsaid || not_looked > 0).then_some(PageBehind { works, not_looked });
+    let behind = (unsaid || not_looked > 0).then(|| PageBehind {
+        works,
+        told_at: told_at(state, id, g),
+        not_looked,
+    });
     Some(GoalPage {
         id: id.into(),
         project: g.project.clone(),
@@ -971,6 +947,7 @@ pub(super) fn page(state: &State, id: &str, now: DateTime<Utc>) -> Option<GoalPa
             known: g.words.known.clone(),
             by: who(&g.words.by),
             at: g.words.at,
+            accepted: g.versions.last().is_some_and(|v| v.accepted),
             can_accept: !ended && (!g.words.persons || phase == "proposed"),
         },
         versions: g.words.version,
@@ -991,6 +968,43 @@ pub(super) fn page(state: &State, id: &str, now: DateTime<Utc>) -> Option<GoalPa
         decisions: [],
         decisions_all: 0,
     })
+}
+
+fn page_task(state: &State, id: &str, task: &Task, row: TaskRow, not_looked: bool) -> PageTask {
+    let kind = match row {
+        TaskRow::Blocked => "blocked",
+        TaskRow::InWork => "working",
+        TaskRow::NotStarted => "todo",
+        TaskRow::Done => "done",
+    };
+    let agents = task.owner().map(|owner| TaskAgent {
+        agent: owner.into(),
+        does: "has the task",
+    });
+    PageTask {
+        id: id.into(),
+        kind,
+        title: task.title.clone(),
+        since: task.since,
+        url: task.url.clone(),
+        reference: task.url.as_deref().and_then(reference),
+        pr: open_pull(state, task),
+        why: (kind == "blocked")
+            .then(|| why_blocked(state, id, task))
+            .flatten(),
+        not_looked,
+        agents: agents.into_iter().collect(),
+    }
+}
+
+/// Blocked, then in work, not started and done; in each the newest first.
+fn sort_tasks(tasks: &mut [PageTask]) {
+    let order = |kind| {
+        ["blocked", "working", "todo", "done"]
+            .iter()
+            .position(|k| *k == kind)
+    };
+    tasks.sort_by(|a, b| (order(a.kind), b.since, &a.id).cmp(&(order(b.kind), a.since, &b.id)));
 }
 
 /// What holds a blocked task up: its open blocker's words, the task it waits for, or that it
@@ -1032,6 +1046,237 @@ pub(super) async fn get_goal(
         Some(page) => axum::Json(page).into_response(),
         None => error(StatusCode::NOT_FOUND, &format!("no goal {}", q.id)),
     }
+}
+
+/// When the lead was last told of the goal since its words changed, as far as the tells the
+/// state still holds say.
+fn told_at(state: &State, id: &str, g: &Goal) -> Option<DateTime<Utc>> {
+    let lead = state.current(g.answers().lead()?);
+    let named =
+        |m: &crate::state::Msg| m.reference == id || m.text.split_whitespace().any(|w| w == id);
+    (state.mail.values())
+        .filter(|m| state.current(&m.msg.to) == lead && named(&m.msg))
+        .map(|m| m.msg.since)
+        .filter(|since| *since >= g.words.at)
+        .max()
+}
+
+#[derive(Serialize)]
+pub(super) struct History {
+    text: String,
+    versions: Vec<HistoryVersion>,
+}
+
+#[derive(Serialize)]
+struct HistoryVersion {
+    version: u32,
+    text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    known: Option<String>,
+    how: &'static str,
+    by: String,
+    at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    accepted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    why: Option<String>,
+    done: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diff: Option<Diff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    again: Option<Diff>,
+}
+
+impl Hub {
+    /// The text and `known` of each version of `g`, the first first, from the events that made
+    /// them.
+    pub(in crate::hub) fn goal_words(
+        &self,
+        g: &Goal,
+    ) -> Result<Vec<(String, Option<String>)>, Reject> {
+        let mut all: Vec<(String, Option<String>)> = Vec::new();
+        for v in &g.versions {
+            let lost = |why: &str| Reject::Internal(format!("{}: {why}", v.from));
+            let e = self
+                .store
+                .event(&v.from)
+                .map_err(|e| lost(&e.to_string()))?;
+            let (text, known) = match e.map(|e| e.body) {
+                Some(Body::Known(Known::GoalCreated(d))) => (Some(d.text), d.known),
+                Some(Body::Known(Known::GoalChanged(d))) => (d.text, d.known),
+                Some(Body::Known(Known::GoalChangeProposed(d))) => (d.text, d.known),
+                _ => return Err(lost("holds no words of a goal")),
+            };
+            let (was, had) = all.last().cloned().unwrap_or_default();
+            let known = match known {
+                Some(k) => Some(k).filter(|k| !k.trim().is_empty()),
+                None => had,
+            };
+            all.push((text.unwrap_or(was), known));
+        }
+        Ok(all)
+    }
+
+    fn goal_history(&self, id: &str) -> Result<Option<History>, Reject> {
+        let Some(g) = self.state.goals.get(id) else {
+            return Ok(None);
+        };
+        let words = self.goal_words(g)?;
+        let finished: Vec<DateTime<Utc>> = (self.state.tasks.values())
+            .filter(|t| self.state.goal_of(t) == Some(id) && t.state() == TaskState::Completed)
+            .map(|t| t.since)
+            .collect();
+        let change = |was: &(String, Option<String>), now: &(String, Option<String>)| Diff {
+            text: (was.0 != now.0).then(|| compare(&was.0, &now.0)),
+            known: (was.1 != now.1).then(|| {
+                compare(
+                    was.1.as_deref().unwrap_or(""),
+                    now.1.as_deref().unwrap_or(""),
+                )
+            }),
+        };
+        let current = (g.words.text.clone(), g.words.known.clone());
+        let mut versions = Vec::new();
+        for (i, (v, w)) in g.versions.iter().zip(&words).enumerate().rev() {
+            let next = g.versions.get(i + 1).map(|n| n.at);
+            let done = finished
+                .iter()
+                .filter(|at| **at >= v.at && next.is_none_or(|n| **at < n))
+                .count();
+            versions.push(HistoryVersion {
+                version: i as u32 + 1,
+                text: w.0.clone(),
+                known: w.1.clone(),
+                how: if i == 0 { "written" } else { "changed" },
+                by: who(&v.by),
+                at: v.at,
+                accepted: v.accepted,
+                why: v.why.clone(),
+                done,
+                diff: i.checked_sub(1).map(|p| change(&words[p], w)),
+                again: (*w != current).then(|| change(&current, w)),
+            });
+        }
+        Ok(Some(History {
+            text: g.words.text.clone(),
+            versions,
+        }))
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct NoGoal {
+    tasks: Vec<PageTask>,
+    goals: Vec<Choice>,
+}
+
+#[derive(Serialize)]
+struct Choice {
+    id: String,
+    text: String,
+    project: String,
+}
+
+/// The open work of `project` that is under no goal, and the goals it can be put under.
+fn no_goal(state: &State, project: &str) -> NoGoal {
+    let mut tasks: Vec<PageTask> = (state.tasks.iter())
+        .filter(|(_, t)| t.project == project && !t.state().is_terminal())
+        .filter(|(_, t)| state.goal_of(t).is_none())
+        .filter_map(|(id, t)| Some(page_task(state, id, t, state.task_row(id, t)?, false)))
+        .collect();
+    sort_tasks(&mut tasks);
+    let goals = (state.goals.iter())
+        .filter(|(_, g)| !g.phase().ended())
+        .map(|(id, g)| Choice {
+            id: id.clone(),
+            text: g.words.text.clone(),
+            project: g.project.clone(),
+        })
+        .collect();
+    NoGoal { tasks, goals }
+}
+
+#[derive(Serialize)]
+pub(super) struct Reached {
+    goals: Vec<Ended>,
+}
+
+#[derive(Serialize)]
+struct Ended {
+    id: String,
+    text: String,
+    outcome: &'static str,
+    at: DateTime<Utc>,
+}
+
+/// The ended goals of `project`, the latest first. An ended goal keeps no lead.
+fn reached(state: &State, project: &str) -> Reached {
+    let mut goals: Vec<Ended> = (state.goals.iter())
+        .filter(|(_, g)| g.project == project)
+        .filter_map(|(id, g)| {
+            let (outcome, at) = match g.phase() {
+                GoalPhase::Reached { at, .. } => ("reached", *at),
+                GoalPhase::Dropped { at, .. } => ("dropped", *at),
+                _ => return None,
+            };
+            Some(Ended {
+                id: id.clone(),
+                text: g.words.text.clone(),
+                outcome,
+                at,
+            })
+        })
+        .collect();
+    goals.sort_by(|a, b| (b.at, &a.id).cmp(&(a.at, &b.id)));
+    Reached { goals }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ProjectQuery {
+    project: String,
+}
+
+/// `GET /board/goals/history?id=`.
+pub(super) async fn get_history(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Query(q): Query<GoalQuery>,
+) -> Response {
+    if let Err(r) = operator_only(&scope) {
+        return reject(r);
+    }
+    let history = hub.lock().unwrap().goal_history(&q.id);
+    match history {
+        Ok(Some(history)) => axum::Json(history).into_response(),
+        Ok(None) => error(StatusCode::NOT_FOUND, &format!("no goal {}", q.id)),
+        Err(r) => reject(r),
+    }
+}
+
+/// `GET /board/goals/none?project=`.
+pub(super) async fn get_no_goal(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Query(q): Query<ProjectQuery>,
+) -> Response {
+    if let Err(r) = operator_only(&scope) {
+        return reject(r);
+    }
+    let out = no_goal(&hub.lock().unwrap().state, &q.project);
+    axum::Json(out).into_response()
+}
+
+/// `GET /board/goals/reached?project=`.
+pub(super) async fn get_reached(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    Query(q): Query<ProjectQuery>,
+) -> Response {
+    if let Err(r) = operator_only(&scope) {
+        return reject(r);
+    }
+    let out = reached(&hub.lock().unwrap().state, &q.project);
+    axum::Json(out).into_response()
 }
 
 #[cfg(test)]

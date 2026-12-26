@@ -35,6 +35,9 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
         .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
+        .route("/board/goals/history", get(goals::get_history))
+        .route("/board/goals/none", get(goals::get_no_goal))
+        .route("/board/goals/reached", get(goals::get_reached))
         .route("/board/panes", get(panes::get_panes))
         .route("/board/pane", get(panes::open_for_phone))
         .route(

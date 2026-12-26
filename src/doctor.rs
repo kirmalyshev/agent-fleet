@@ -73,12 +73,19 @@ pub const SPAWN_FAILED: Duration = Duration::hours(1);
 /// longer while the host still runs the commit it failed on (nothing will ask it again until
 /// `origin/main` moves); one a live host left unanswered is a finding from `UPDATE_UNANSWERED`
 /// after it.
-pub const UPDATE_FAILED: Duration = Duration::hours(2);
+pub const UPDATE_FAILED: Duration = Duration::seconds(UPDATE_UNANSWERED.num_seconds() + 45 * 60);
 /// A failed update is kept past `UPDATE_FAILED` only while its host reported this recently.
 pub const UPDATE_HOST_RECENT: Duration = Duration::hours(24);
-/// Above the longest an update can take to answer: the wait for another update's lock plus a
-/// build (`update::LOCK_WAIT` + `update::BUILD`, 65 min), with room for the git steps.
-pub const UPDATE_UNANSWERED: Duration = Duration::minutes(75);
+/// Above the longest an update can take to answer: the wait for another update's lock, one for
+/// a seat in the heavy queue, the lock again and the build, with 5 minutes for the git steps.
+pub const UPDATE_UNANSWERED: Duration = Duration::seconds(
+    (2 * crate::update::LOCK_WAIT.as_secs()
+        + crate::update::SEAT_WAIT.as_secs()
+        + crate::update::BUILD.as_secs()) as i64
+        + 5 * 60,
+);
+/// How long a host's updates may keep getting no seat in the heavy queue before it is a finding.
+pub const UPDATE_NO_SEAT: Duration = Duration::hours(1);
 /// A `proc.hung` report confirmed this recently is kill proof: three watch ticks.
 pub const HUNG_FRESH: Duration = Duration::minutes(6);
 /// A hot-group report this old is stale: the host scans every five minutes.
@@ -141,8 +148,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -2553,6 +2560,28 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             if age >= UPDATE_FAILED && !still_failed {
                 break;
             }
+            // A try that got no seat in the heavy queue is no failure by itself: said once
+            // such tries, unanswered ones among them, have gone on for `UPDATE_NO_SEAT`.
+            let no_seat = |u: &crate::state::Update| {
+                u.results.get(host).is_none_or(|r| {
+                    r.error()
+                        .is_some_and(|e| e.starts_with(crate::update::NO_SEAT))
+                })
+            };
+            let mut asked = u.since;
+            if r.is_some() && no_seat(u) {
+                let first = by_since
+                    .iter()
+                    .skip_while(|o| o.since > u.since)
+                    .filter(|o| o.host.as_deref().is_none_or(|t| t == host))
+                    .take_while(|o| no_seat(o))
+                    .last()
+                    .map_or(u.since, |o| o.since);
+                if now - first < UPDATE_NO_SEAT {
+                    break;
+                }
+                asked = first;
+            }
             let why = match r {
                 Some(r) if !r.ok() => {
                     format!("failed: {}", r.error().unwrap_or("no error reported"))
@@ -2566,7 +2595,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 format!("host:{host}"),
                 format!(
                     "self-update asked {} ago by {}: {why}",
-                    ago(now, u.since),
+                    ago(now, asked),
                     u.by
                 ),
             ));
@@ -4031,17 +4060,32 @@ mod tests {
         s.updates
             .insert("b".into(), up(5, None, vec![ans(true, None)]));
         assert!(findings(&s, now).is_empty());
+        // No seat in the heavy queue: said once such tries have gone on for an hour, with why.
+        let no_seat = format!("{} in 20 min: held by load", crate::update::NO_SEAT);
+        let try_at = |mins| up(mins, Some("mac"), vec![ans(false, Some(&no_seat))]);
+        s.updates.clear();
+        s.updates.insert("new".into(), try_at(5));
+        s.updates.insert("mid".into(), try_at(30));
+        assert!(findings(&s, now).is_empty(), "half an hour");
+        s.updates.insert("old".into(), try_at(65));
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
+        assert!(f[0].detail.contains("held by load"), "{f:#?}");
+        assert!(f[0].detail.contains("asked 1h"), "{f:#?}");
         // Never answered by a live host: a finding once old enough, not before.
         s.updates.clear();
         s.updates.insert("c".into(), up(3, Some("mac"), vec![]));
         assert!(findings(&s, now).is_empty(), "too soon");
-        s.updates.insert("c".into(), up(80, Some("mac"), vec![]));
+        let late = UPDATE_UNANSWERED.num_minutes() + 5;
+        s.updates.insert("c".into(), up(late, Some("mac"), vec![]));
         let f = findings(&s, now);
         assert!(f[0].detail.contains("not answered"), "{f:#?}");
         // Asked of another host, or an hour old: nothing.
-        s.updates.insert("c".into(), up(80, Some("other"), vec![]));
+        s.updates
+            .insert("c".into(), up(late, Some("other"), vec![]));
         assert!(findings(&s, now).is_empty());
-        s.updates.insert("c".into(), up(150, Some("mac"), vec![]));
+        let gone = UPDATE_FAILED.num_minutes() + 30;
+        s.updates.insert("c".into(), up(gone, Some("mac"), vec![]));
         assert!(findings(&s, now).is_empty());
     }
 
@@ -4120,7 +4164,8 @@ mod tests {
 
     #[test]
     fn the_unanswered_limit_is_above_the_longest_an_update_takes_to_answer() {
-        let longest = crate::update::LOCK_WAIT + crate::update::BUILD;
+        use crate::update::{BUILD, LOCK_WAIT, SEAT_WAIT};
+        let longest = LOCK_WAIT + SEAT_WAIT + LOCK_WAIT + BUILD;
         assert!(UPDATE_UNANSWERED > Duration::from_std(longest).unwrap());
         assert!(UPDATE_FAILED > UPDATE_UNANSWERED);
     }
@@ -4250,27 +4295,27 @@ mod tests {
         // request, so the request (newer than its start) is not the "ignored" kind.
         s.updates.clear();
         s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(600));
-        s.updates.insert("r".into(), up(65, vec![]));
+        s.updates.insert("r".into(), up(115, vec![]));
         assert!(
             findings(&s, now).is_empty(),
-            "65 min: a build can still be running"
+            "115 min: a build can still be waiting"
         );
-        s.updates.insert("r".into(), up(80, vec![]));
+        s.updates.insert("r".into(), up(130, vec![]));
         assert_eq!(findings(&s, now).len(), 1);
         // Exactly the request limit at host start: ignored; a minute less: not.
-        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(64));
-        s.updates.insert("r".into(), up(80, vec![]));
+        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(114));
+        s.updates.insert("r".into(), up(130, vec![]));
         assert!(findings(&s, now).is_empty(), "stale (16 min) at start");
-        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(65));
+        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(115));
         assert_eq!(
             findings(&s, now).len(),
             1,
             "15 min old at start: within the slack"
         );
         // A stale request that the host did answer still reports its result.
-        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(65));
+        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(115));
         s.updates
-            .insert("r".into(), up(80, vec![result(false, "aaa")]));
+            .insert("r".into(), up(130, vec![result(false, "aaa")]));
         assert_eq!(findings(&s, now).len(), 1);
     }
 
@@ -4370,17 +4415,17 @@ mod tests {
             "r".into(),
             crate::state::Update {
                 by: "host:ops".into(),
-                since: now - Duration::minutes(90),
+                since: now - Duration::minutes(140),
                 host: None,
                 target: None,
                 results: Default::default(),
             },
         );
-        // Started 60 min ago: the request was 30 min old then, past the limit: ignored.
-        s.hosts.insert("mac".into(), host(60));
+        // Started 110 min ago: the request was 30 min old then, past the limit: ignored.
+        s.hosts.insert("mac".into(), host(110));
         assert!(findings(&s, now).is_empty());
-        // Started 80 min ago: it was 10 min old, fresh: the host should have answered.
-        s.hosts.insert("mac".into(), host(80));
+        // Started 130 min ago: it was 10 min old, fresh: the host should have answered.
+        s.hosts.insert("mac".into(), host(130));
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
     }

@@ -1148,7 +1148,16 @@ impl Hub {
                 };
                 let work = self.state.given_work.get(id);
                 let text = m.map(|m| m.msg.text.as_str());
-                json!({
+                let goal = self.state.goal_of_given(id).and_then(|(goal, is_new)| {
+                    let g = self.state.goals.get(goal)?;
+                    let mut out = json!({ "id": goal, "text": g.words.text, "project": g.project,
+                        "isNew": is_new, "version": g.words.version });
+                    if let Some(known) = &g.words.known {
+                        out["known"] = json!(known);
+                    }
+                    Some(out)
+                });
+                let mut row = json!({
                     "id": id,
                     "press": m.and_then(|m| m.msg.reference.strip_prefix(PRESS_REF)),
                     "text": text.or_else(|| work.map(|w| w.text.as_str())),
@@ -1161,7 +1170,11 @@ impl Hub {
                         crate::state::GivenPhase::Open => None,
                     }),
                     "agents": work.map(|w| self.started_for(w)).unwrap_or_default(),
-                })
+                });
+                if let Some(goal) = goal {
+                    row["goal"] = goal;
+                }
+                row
             })
             .collect();
         let mut sent = sent;
@@ -2333,7 +2346,7 @@ pub async fn serve(
         shown.join(", ")
     );
     // A supervisor's short PATH has no gh, and every verdict is then refused (#634): say so at start.
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     if !crate::forge::no_connected_repo_on_github()
         && let Err(e) =
             crate::forge::github::command(&gh, &["--version"]).and_then(|mut c| Ok(c.output()?))
@@ -2396,8 +2409,8 @@ pub async fn serve(
     for l in listeners {
         let app = app.clone();
         set.spawn(async move {
-            let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-            axum::serve(at_once(l), app).await
+            let app = app.into_make_service_with_connect_info::<link::Ends>();
+            axum::serve(AtOnce(l), app).await
         });
     }
     for a in late {
@@ -2407,8 +2420,8 @@ pub async fn serve(
                 tokio::time::sleep(LATE_BIND_RETRY).await;
                 if let Ok(l) = tokio::net::TcpListener::bind(a).await {
                     eprintln!("agent-fleet hub: now also listening on http://{a}");
-                    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-                    return axum::serve(at_once(l), app).await;
+                    let app = app.into_make_service_with_connect_info::<link::Ends>();
+                    return axum::serve(AtOnce(l), app).await;
                 }
             }
         });
@@ -2419,17 +2432,25 @@ pub async fn serve(
     Ok(())
 }
 
-/// Each message leaves as it is written. A pane writes several small ones in a row, and held back
-/// for the reader's acknowledgement a frame would wait tens of milliseconds behind the word before
-/// it (#1855).
-fn at_once(
-    listener: tokio::net::TcpListener,
-) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
-    use axum::serve::ListenerExt;
-    listener.tap_io(|stream| {
+/// The hub's listener. Each message leaves as it is written. A pane writes several small ones in
+/// a row, and held back for the reader's acknowledgement a frame would wait tens of milliseconds
+/// behind the word before it (#1855). A type of its own, for `link::Ends` to be read from it.
+struct AtOnce(tokio::net::TcpListener);
+
+impl axum::serve::Listener for AtOnce {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, peer) = axum::serve::Listener::accept(&mut self.0).await;
         // A socket that refuses is only slower.
         let _ = stream.set_nodelay(true);
-    })
+        (stream, peer)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
 }
 
 /// Prints the board's Inbox address for every ask that lands there, and with `[hub] open_asks`
@@ -2518,6 +2539,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/disk", get(get_disk))
         .route("/did", get(get_did))
         .route("/kept", get(get_kept))
+        .route("/tokens", get(get_tokens))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
@@ -2526,6 +2548,9 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
+        .route("/board/goals/history", get(goals::get_history))
+        .route("/board/goals/none", get(goals::get_no_goal))
+        .route("/board/goals/reached", get(goals::get_reached))
         .route("/board/panes", get(panes::get_panes))
         .route(
             "/asks/{ask}/images",
@@ -2985,6 +3010,10 @@ fn board_json(
             "all": all_tasks,
         }),
     )?;
+    let today = now.date_naive();
+    if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks) {
+        put(&mut body, b",\"tokens\":", &tokens)?;
+    }
     put(&mut body, b",\"state\":", &projected)?;
     body.extend_from_slice(b"}");
     Ok(body)
@@ -3330,7 +3359,7 @@ async fn post_event(
     EventJson(raw): EventJson,
 ) -> Response {
     let started = Instant::now();
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     let result = take(&hub, &gh, raw, &scope).await;
     let mut h = hub.lock().unwrap();
     let outcome = match &result {
@@ -3536,6 +3565,19 @@ async fn get_did(AxState(hub): AxState<Shared>) -> Response {
 async fn get_kept(AxState(hub): AxState<Shared>) -> Response {
     let kept = hub.lock().unwrap().state.sweep_kept.clone();
     Json(kept).into_response()
+}
+
+#[derive(Deserialize)]
+struct OfDays {
+    days: Option<u64>,
+}
+
+/// `GET /tokens?days=<n>`: the Stats card, `null` when nothing is counted in those days.
+async fn get_tokens(AxState(hub): AxState<Shared>, Query(q): Query<OfDays>) -> Response {
+    let days = q.days.unwrap_or(crate::state::TOKEN_DAYS as u64);
+    let today = chrono::Utc::now().date_naive();
+    let card = crate::tokens::report::card(&hub.lock().unwrap().state, today, days);
+    Json(card).into_response()
 }
 
 /// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.

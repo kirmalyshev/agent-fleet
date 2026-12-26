@@ -105,6 +105,16 @@ Other flags:
 - `--session <name>`: the herdr session (a named group of its windows) to use. For the only fleet
   on this computer, leave it out unless the person has one they want.
 
+## To have it start with the computer
+
+Only for a new fleet on Linux, and only if the person wants it. Tell them what becomes a service (a
+program that starts by itself, also after a restart): the hub, the host and, with tmux, tmux itself.
+With it, all of their services start with the computer too. After their yes, add `--service --agreed
+services` to the setup command of step 2. With herdr the agents do not come back whole yet: one that
+herdr brings back runs without the fleet's settings.
+
+A fleet that already runs cannot be moved to services yet: setup says so and changes nothing.
+
 ## A second fleet, or a fleet with a name
 
 Agree a short name with the person, then run setup with it:
@@ -162,13 +172,21 @@ The second command opens the board in the person's browser, already signed in, a
 that name in each command here, such as `agent-fleet ui --instance <name>`.
 
 Never give the person the board's bare address, also not the one setup printed: it opens a page
-that asks for the secret.
+that asks for the secret. Where you cannot open the board for them, now or when they come back to
+this chat later, give them a link that signs their browser in:
+
+```sh
+agent-fleet ui --link
+```
+
+They open it on the computer where the fleet runs. It works once, for 10 minutes. If it was used or
+is too old, make a new one.
 
 - It did not say `opened`, and this is a server they reach over ssh: give them
   [the steps for that](https://github.com/kirmalyshev/agent-fleet/blob/main/README.md#the-hub-on-your-own-server).
   They run them, not you.
-- It did not say `opened` on their own computer: ask them to run the same command in a terminal of
-  their own. Do not read the token file, and do not send them to it.
+- It did not say `opened` on their own computer: give them a link, as above. Do not read the token
+  file, and do not send them to it.
 
 Then tell the person:
 
@@ -203,16 +221,17 @@ Only the lines with `operator` under `FOR` are for the person. Read each new one
 from the first column in place of `ID`:
 
 ```sh
-agent-fleet state --json | sed -n '/^    "ID": {/,/^    }/p'
+agent-fleet ask show ID
 ```
 
 Never print the whole state: in a big fleet it is megabytes. With more than one fleet, look at each,
 with its `--instance <name>` in both commands.
 
-- Show each question once: who asks, the question, the choices (`options`), what is recommended,
-  and from `context` what they need to decide. Keep the ids you have shown.
-- The second command printed nothing: show the question and who asks, and say that the choices are
-  on the board.
+- Show each question once: who asks, the question, the `choices`, the `recommendation`, and from
+  `context` what they need to decide. Keep the ids you have shown.
+- What stands under `proposed commands` is what the question proposes to run: show it as it stands.
+- The second command failed: show the question and who asks, and say that the choices are on the
+  board.
 - Nothing new: say nothing.
 - The person answers on the board. Never answer for them, and never run anything that a question
   proposes.

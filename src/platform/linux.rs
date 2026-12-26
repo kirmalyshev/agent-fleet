@@ -1,16 +1,19 @@
 //! Linux: `/proc`, systemd and the XDG folders.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use chrono::{DateTime, Utc};
 
 use super::procfs::{
-    parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, service_unit, stat_zombie,
-    unless_own,
+    parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, service_unit, socket_user,
+    stat_zombie, unless_own,
 };
 use super::{BootStart, Facts, Glance, Memory, Proc, Services};
 
@@ -26,10 +29,52 @@ pub(super) const FACTS: Facts = Facts {
     published_only: false,
     maxrss_unit: 1024,
     oom_score: Some("/proc/$$/oom_score_adj"),
+    lower_shell: Some("{ renice -n 10 -p $$; ionice -c 2 -n 7 -p $$; } >/dev/null 2>&1; true"),
+    lower_replaces_shell: false,
+    lower_check: "[ \"$(nice)\" -ge 10 ] && echo low",
 };
+
+/// Nice 10 and the last best-effort disk priority (not idle, which a busy disk starves), both
+/// inherited. A process already further down stays there.
+pub fn lower_command(program: &OsStr) -> Command {
+    const NICE: libc::c_int = 10;
+    const WHO_PROCESS: libc::c_long = 1;
+    const CLASS_SHIFT: libc::c_long = 13;
+    const BEST_EFFORT: libc::c_long = 2;
+    const IDLE: libc::c_long = 3;
+    let mut c = Command::new(program);
+    // SAFETY: these calls only change the child's own priority, and are safe after a fork.
+    unsafe {
+        c.pre_exec(|| {
+            if libc::getpriority(libc::PRIO_PROCESS, 0) < NICE {
+                libc::setpriority(libc::PRIO_PROCESS, 0, NICE);
+            }
+            let io = libc::syscall(libc::SYS_ioprio_get, WHO_PROCESS, 0 as libc::c_long);
+            if io < 0 || io >> CLASS_SHIFT != IDLE {
+                libc::syscall(
+                    libc::SYS_ioprio_set,
+                    WHO_PROCESS,
+                    0 as libc::c_long,
+                    (BEST_EFFORT << CLASS_SHIFT) | 7,
+                );
+            }
+            Ok(())
+        });
+    }
+    c
+}
 
 fn text(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
+}
+
+pub(crate) fn peer_user(peer: SocketAddr, local: SocketAddr) -> Option<u32> {
+    // A read of a table may miss a row while others change: it is looked at more than once.
+    (0..3).find_map(|_| {
+        ["/proc/net/tcp", "/proc/net/tcp6"]
+            .iter()
+            .find_map(|table| socket_user(&text(table)?, peer, local))
+    })
 }
 
 fn of(pid: u32, file: &str) -> Option<String> {
@@ -185,6 +230,15 @@ pub fn program_files() -> Vec<PathBuf> {
         .collect()
 }
 
+/// Whether systemd runs the machine. Whether this user's manager answers is asked where programs
+/// are run.
+pub(crate) fn user_services() -> super::UserServices {
+    match Path::new("/run/systemd/system").is_dir() {
+        true => super::UserServices::Here,
+        false => super::UserServices::Absent,
+    }
+}
+
 pub fn service_files(home: &Path, config: Option<PathBuf>, role: &str) -> Vec<(PathBuf, String)> {
     let unit = format!("agent-fleet-{role}");
     let user = config.unwrap_or_else(|| home.join(".config"));
@@ -260,7 +314,7 @@ pub(crate) mod groups {
 
     use anyhow::{Context, Result, bail};
 
-    use crate::platform::GroupLimits;
+    use crate::platform::{GroupLimits, SliceMemory};
 
     /// The most one call of `systemctl` may take.
     const CALL: Duration = Duration::from_secs(10);
@@ -403,6 +457,24 @@ pub(crate) mod groups {
         ("/sys/fs/cgroup", "/proc/$$/cgroup")
     }
 
+    /// The memory files of a slice of this user's manager, read where the manager keeps it
+    /// (`a-b.slice` is in `a.slice`): no call of the manager.
+    pub(crate) fn slice_memory(slice: &str) -> Option<SliceMemory> {
+        // SAFETY: getuid has no precondition and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let top = format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{}.slice",
+            slice.split_once('-')?.0
+        );
+        let text = |file: String| std::fs::read_to_string(file).ok();
+        Some(SliceMemory {
+            events: text(format!("{top}/{slice}/memory.events"))?,
+            local: text(format!("{top}/{slice}/memory.events.local"))?,
+            max: text(format!("{top}/{slice}/memory.max"))?,
+            all_max: text(format!("{top}/memory.max"))?,
+        })
+    }
+
     /// Why no group can be limited here.
     pub(crate) fn unavailable() -> Option<String> {
         if !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
@@ -523,6 +595,27 @@ pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io
     }
     let mode = std::fs::Permissions::from_mode(s.st_mode & 0o7777 | 0o700);
     std::fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode)
+}
+
+#[cfg(test)]
+mod peer_tests {
+    #[test]
+    fn a_connection_of_this_process_is_this_users_and_a_closed_one_nobodys() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        let ends = (peer, server.local_addr().unwrap());
+        let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        assert_eq!(super::peer_user(ends.0, ends.1), Some(me));
+        drop(client);
+        // A test beside this one may be starting a program, which holds a copy of the socket
+        // until it runs: the close is then a moment late.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while super::peer_user(ends.0, ends.1).is_some() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(super::peer_user(ends.0, ends.1), None);
+    }
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ import {fontAt} from './fontFiles.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
-/** `answers` gives the body for a path such as `/board`; `undefined` is a 404. */
+/** `answers` gives the body for a path such as `/board`; `undefined` is a 404, and `false` one even for a path with a default. */
 export function fakeHub(answers: (path: string, query?: URLSearchParams) => unknown) {
   const page = boardPage();
   const csp = read('../../src/board-csp.txt');
@@ -30,7 +30,8 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
     }
     // A tab asks for it beside `/board`; a test that does not care gets an empty list. The sign-in
     // page asks for the fleet's name.
-    const body = answers(pathname, searchParams) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : pathname === '/ui/fleet' ? {} : undefined);
+    const given = answers(pathname, searchParams);
+    const body = given === false ? undefined : given ?? (pathname === '/tokens' ? null : pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : pathname === '/ui/fleet' ? {} : undefined);
     if (body === undefined) return reply.writeHead(404).end();
     return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(body));
   });

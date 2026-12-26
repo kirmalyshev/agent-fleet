@@ -28,6 +28,19 @@ const RAN_FOR: Duration = Duration::from_secs(30);
 /// `RAN_FOR + LOOK_EVERY` after its program is up.
 const LOOK_EVERY: Duration = Duration::from_secs(10);
 
+/// What is in front of a pane's shell.
+#[derive(Debug, PartialEq)]
+pub(super) enum Front {
+    /// The shell itself: nothing runs.
+    Shell,
+    /// The agent's program, by its pid.
+    Program(u64),
+    /// The agent's program, behind another command that leads the group.
+    Behind,
+    /// No program of the agent's kind.
+    Other,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Under {
     agent: String,
@@ -83,6 +96,7 @@ impl Host {
         loop {
             tick.tick().await;
             self.note_who_runs(Instant::now()).await;
+            self.comeback_due(chrono::Utc::now()).await;
         }
     }
 
@@ -122,7 +136,10 @@ impl Host {
             }
             let kind = view.state.agents.get(&agent).and_then(|a| a.kind.clone());
             let pid = match kind {
-                Some(kind) => self.in_front(&pane, &kind).await,
+                Some(kind) => match self.front(&pane, &kind).await {
+                    Some(Front::Program(pid)) => Some(pid),
+                    _ => None,
+                },
                 None => None,
             };
             // Who answered may have changed while the pane was read.
@@ -156,17 +173,27 @@ impl Host {
         }
     }
 
-    /// The pid of `kind`'s program in front of `pane`'s shell. `None` when there is none, or
-    /// the pane's processes cannot be read.
-    async fn in_front(&self, pane: &str, kind: &str) -> Option<u64> {
+    /// What is in front in `pane`, for an agent of `kind`. `None` when the processes cannot be
+    /// read.
+    pub(super) async fn front(&self, pane: &str, kind: &str) -> Option<Front> {
         let target = json!({ "pane_id": pane });
         let got = herdr_call(&self.cfg.mux, "pane.process_info", target)
             .await
             .ok()?;
         let info = &got["process_info"];
-        let (proc, _) = super::restart::procs_of(info, kind).into_iter().next()?;
-        let pid = proc["pid"].as_u64()?;
-        (info["foreground_process_group_id"].as_u64() == Some(pid)).then_some(pid)
+        let group = info["foreground_process_group_id"].as_u64()?;
+        let procs = super::restart::procs_of(info, kind);
+        Some(
+            if procs.iter().any(|(p, _)| p["pid"].as_u64() == Some(group)) {
+                Front::Program(group)
+            } else if !procs.is_empty() {
+                Front::Behind
+            } else if info["shell_pid"].as_u64() == Some(group) {
+                Front::Shell
+            } else {
+                Front::Other
+            },
+        )
     }
 
     /// Whether another server answers now than the one `agent` was last seen running under in

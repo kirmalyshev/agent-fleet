@@ -22,8 +22,10 @@ mod board;
 mod made;
 mod run;
 mod session;
+mod skill;
 mod steps;
 mod stop;
+mod units;
 
 pub(crate) use run::Agreed;
 pub(crate) use steps::Answers;
@@ -333,15 +335,12 @@ fn signed_in(path: &std::ffi::OsStr, kind: &str) -> Option<bool> {
 }
 
 fn service(role: &str, instance: &str) -> Option<String> {
-    // The guide's service files are the default instance's.
-    if instance != DEFAULT_INSTANCE {
-        return None;
-    }
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
-    platform::service_files(&home, config, role)
+    let role = crate::service_unit::role_name(instance, role);
+    platform::service_files(&home, config, &role)
         .into_iter()
         .find_map(|(file, start)| file.is_file().then_some(start))
 }
@@ -434,6 +433,45 @@ fn machine(ctx: &Ctx) -> Result<(PathBuf, std::ffi::OsString, Vec<Found>)> {
     Ok((dir, path, agents))
 }
 
+/// `agent-fleet setup --chat-skill` (#2192), on trial: the skill and its record, nothing else of
+/// the fleet or the computer, so it works on a fleet `setup` did not make.
+pub(crate) fn chat_skill(instance: &str, remove: bool) -> Result<()> {
+    FLEET.get_or_init(|| instance.to_string());
+    let data_dir = crate::client::Paths::resolve(instance)?.dir;
+    let lines = match remove {
+        true => skill::take_away(&data_dir)?,
+        false => {
+            let files = skill::places(&setup::kinds_on_path(), |v| std::env::var_os(v));
+            if files.is_empty() {
+                anyhow::bail!(
+                    "no agent program here reads a skill of yours: install Claude Code or Codex"
+                );
+            }
+            std::fs::create_dir_all(&data_dir)?;
+            println!("The skill `fleet` is on trial: it may change or go away.");
+            skill::give(&data_dir, &files)?
+        }
+    };
+    for line in &lines {
+        println!("{line}");
+    }
+    if remove {
+        if lines.is_empty() {
+            println!("no skill of setup's here: nothing to take away");
+        }
+        return Ok(());
+    }
+    println!(
+        "Each new session of your agent reads one line about it, and while a task runs the chat \
+         takes one short turn about every two hours without news."
+    );
+    println!(
+        "{}",
+        named("Take it away: `agent-fleet setup --chat-skill --remove`")
+    );
+    Ok(())
+}
+
 /// `agent-fleet setup`, and with `--remove`.
 pub(crate) async fn setup_fleet(ctx: Ctx, remove: bool, answers: Answers) -> Result<()> {
     FLEET.get_or_init(|| ctx.cli.instance.clone());
@@ -478,6 +516,11 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
         ("Settings", settings(&dir)),
         ("Fleet", fleet(&looked)),
     ]);
+    let mut stopped = units::failed(&ctx.cli.instance);
+    stopped.extend(stray_server(&ctx.cli.instance).await);
+    if !stopped.is_empty() {
+        report.0.push(("Services", stopped));
+    }
     // A missing script is a fact and nothing to fix (#1902).
     let mut scripts = Vec::new();
     for (slug, co) in looked.repos.iter().filter(|(_, co)| co.is_dir()) {
@@ -503,6 +546,21 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// A tmux server that answers on the fleet's socket and is not its unit's: the unit cannot
+/// start one beside it, and nothing starts it with the computer.
+async fn stray_server(instance: &str) -> Option<Line> {
+    // Any session name does: the server is the instance's, whatever runs in it.
+    let tmux = crate::mux::Tmux::new(instance, "fleet").ok()?;
+    let pid = tmux.outside_its_unit().await?;
+    let unit = crate::service_unit::name(instance, "tmux");
+    let server = tmux.server_name();
+    Some(fix(format!(
+        "a tmux server (pid {pid}) runs outside {unit}, so the service cannot have the fleet's \
+         agents: when those in it have ended, run `tmux -L {server} kill-server`, then \
+         `systemctl --user reset-failed {unit}` and `systemctl --user start {unit}`"
+    )))
 }
 
 #[cfg(test)]
