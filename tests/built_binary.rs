@@ -405,6 +405,20 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
             .unwrap();
         assert_eq!(!out.status.success(), refused, "{thread}: {out:?}");
     }
+    // Through `run` its job is still the agent's thread's: no sign-in address either (#2227).
+    let through = link(&code);
+    let args: Vec<_> = through.get_args().map(ToOwned::to_owned).collect();
+    let mut run = Command::new(through.get_program());
+    run.args(["run", "--heavy", "--", env!("CARGO_BIN_EXE_agent-fleet")])
+        .args(args);
+    for (key, value) in through.get_envs() {
+        match value {
+            Some(v) => run.env(key, v),
+            None => run.env_remove(key),
+        };
+    }
+    let out = run.env("T3CODE_THREAD_ID", "th-1").output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
 
     for browser in [None, Some(std::path::Path::new("false"))] {
         let text = ui(&code, browser);
@@ -2699,4 +2713,26 @@ fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
     let out = command(&ask, None).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(senders(), ["agent:h/fleet/coordinator"]);
+
+    // A job the chat starts is the chat's own, in the foreground and detached.
+    let program = env!("CARGO_BIN_EXE_agent-fleet");
+    let mut run = vec!["run", "--heavy", "--", program];
+    run.extend(ask);
+    run[5] = "task:p/2";
+    let out = command(&run, None).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(senders(), ["agent:h/fleet/coordinator"; 2]);
+    run[1] = "--detach";
+    run[5] = "task:p/3";
+    let out = command(&run, None).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while senders().len() < 3 {
+        assert!(
+            std::time::Instant::now() < until,
+            "the detached job asked nothing"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(senders(), ["agent:h/fleet/coordinator"; 3]);
 }

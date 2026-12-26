@@ -1544,6 +1544,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 // Foreground: `exec` the command after admission — inherited stdio, the
                 // command's own exit code. The job's mark is this process's pid.
                 let mut c = std::process::Command::new(prog);
+                seat::hand_on(&mut c);
                 if let Some(rule) = &heavy_rule {
                     let scope = crate::heavy::scope(cmd);
                     let cwd = std::env::current_dir()?;
@@ -1574,6 +1575,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let out = std::fs::File::create(&tmp)?;
             let err = out.try_clone()?;
             let mut c = std::process::Command::new(prog);
+            seat::hand_on(&mut c);
             // Its own session, so its own process group too (pid == pgid == sid): the session
             // is the job's subtree alone, never the caller's terminal or pane (#470). No
             // stdin, output to the log. The job mark is `AGENT_FLEET_JOB` —

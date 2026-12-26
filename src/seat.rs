@@ -190,6 +190,15 @@ pub(crate) unsafe fn take_thread() {
     unsafe { std::env::remove_var(THREAD_VAR) };
 }
 
+/// Gives `cmd` the chat id this process was started with. Only for a command run **for the
+/// caller**, which is then the chat's own job; a daemon, a service, a multiplexer or an agent
+/// gets none. A terminal program started in such a job still marks its panes, and the mark wins.
+pub(crate) fn hand_on(cmd: &mut std::process::Command) {
+    if let Some(id) = THREAD.get() {
+        cmd.env(THREAD_VAR, id);
+    }
+}
+
 /// `std::env::var`, with the chat's id as `take_thread` kept it.
 pub(crate) fn var(key: &str) -> Option<String> {
     match THREAD.get() {
