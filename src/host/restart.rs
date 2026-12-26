@@ -1446,17 +1446,13 @@ mod tests {
         let f = fx(|_| {}).await;
         let agents = ["agent:h/s/one", "agent:h/s/two", "agent:h/s/three"];
         for (n, agent) in agents.into_iter().enumerate() {
-            never_came_up(&f, agent);
-            owns_a_task(&f, agent, &format!("task:p/{n}"), false);
             let lead = if n < 2 {
                 "agent:h/s/l1"
             } else {
                 "agent:h/s/l2"
             };
-            let raw = json!({ "id": ulid::Ulid::new().to_string(), "v": 1, "ts": Utc::now(),
-                "actor": { "kind": "agent", "id": lead }, "project": "p", "type": "agent.role",
-                "data": { "agent": agent, "lead": lead } });
-            f.append(serde_json::from_value(raw).unwrap());
+            never_came_up_asked(&f, agent, (ActorKind::Agent, lead));
+            owns_a_task(&f, agent, &format!("task:p/{n}"), false);
         }
         f.host.keep_starts(&mut Default::default()).await;
         let mut told = f.told("BLOCKED");
@@ -1704,9 +1700,14 @@ mod tests {
 
     /// The log says this host spawned `agent` an hour ago and it never came up.
     fn never_came_up(f: &Fx, agent: &str) {
+        never_came_up_asked(f, agent, (ActorKind::Host, "host:h"));
+    }
+
+    /// As `never_came_up`, asked for by `asker`: an agent that asked is its lead.
+    fn never_came_up_asked(f: &Fx, agent: &str, asker: (ActorKind, &str)) {
         let by = || Actor {
-            kind: ActorKind::Host,
-            id: "host:h".into(),
+            kind: asker.0,
+            id: asker.1.into(),
         };
         let request: SpawnRequested = serde_json::from_value(json!({
             "name": short(agent), "agent": agent, "host": "h", "session": "s", "repo": "o/r",
