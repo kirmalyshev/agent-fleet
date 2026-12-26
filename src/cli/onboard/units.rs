@@ -360,8 +360,11 @@ pub(super) fn retire(data_dir: &Path, instance: &str, role: &str) -> Result<()> 
     let file = wrote.file.clone();
     if file.exists() {
         if !wrote.unchanged() {
+            let now = if role == "tmux" { "" } else { " --now" };
             bail!(
-                "{} was changed since setup wrote it: it is left as it is",
+                "{} was changed since setup wrote it, so it is left as it is, and {name} still \
+                 runs as before: keep a copy of your change, then `systemctl --user disable{now} {name}`, \
+                 delete the file, run `systemctl --user daemon-reload` and `agent-fleet setup` again",
                 file.display()
             );
         }

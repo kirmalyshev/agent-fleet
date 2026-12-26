@@ -17,14 +17,15 @@ use super::super::shift::{At, Back, Consent};
 use super::super::stop::Halt;
 use super::super::units::{self, Unit};
 use super::{
-    Answers, Ctx, HUB_PORT, HUB_WAIT, Panes, REPORT_WAIT, ask, command_line, exe_name, good,
-    hub_says, lasting, local, multiplexer, named, note, own_unit, reported, say, services_possible,
-    state, tmux_unit, until,
+    Answers, Ctx, HUB_PORT, HUB_WAIT, Panes, REPORT_WAIT, ask, child_named, command_line, exe_name,
+    good, hub_says, lasting, local, multiplexer, named, note, own_unit, reported, say,
+    services_possible, state, tmux_unit, until,
 };
 use crate::batch::BatchPhase;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::fleet_config::{self, MuxKind};
 use crate::mux::herdr_call;
+use crate::program::Program;
 use crate::state::{HostUpdate, State};
 use crate::{fleet_config::host_runs, kill, platform, service_unit};
 
@@ -92,6 +93,7 @@ pub(super) async fn run(
             if answers.no_service =>
         {
             if at != At::Panes {
+                moving.no_open_work(at).await?;
                 moving.enter(At::GoingBack { why: Back::Failed })?;
                 moving.back(Back::Failed).await?;
             }
@@ -362,7 +364,14 @@ impl<'a> Move<'a> {
             self.move_host().await?;
             self.enter(At::HostMoved)?;
         }
-        self.close_panes().await?;
+        // Both services are proven: a pane that cannot be closed undoes nothing.
+        if let Err(e) = self.close_panes().await {
+            say(note(format!(
+                "the hub and the host are services; their panes are not closed yet ({e:#}): \
+                 run `agent-fleet setup` again"
+            )));
+            return Ok(());
+        }
         self.enter(At::Services)?;
         say(good("the hub and the host are services"));
         println!(
@@ -453,10 +462,35 @@ impl<'a> Move<'a> {
         here.map(|(id, _)| id.clone()).collect()
     }
 
+    /// The agents of this host, each with the process of its program.
+    async fn agents_running(&self) -> Result<Vec<(String, Proven)>> {
+        let Some(known) = state(self.ctx).await else {
+            return Ok(Vec::new());
+        };
+        let mut running = Vec::new();
+        for id in self.agents_here(&known) {
+            let Some(agent) = known.agents.get(&id) else {
+                continue;
+            };
+            let Some(pane) = &agent.pane else {
+                continue;
+            };
+            let Some(now) = read(&self.panes.mux, pane).await? else {
+                continue;
+            };
+            let kind = agent.kind.as_deref().and_then(Program::of);
+            let child = kind.and_then(|p| child_named(&now, p.process));
+            // A program the multiplexer runs as the pane itself has nothing under it.
+            let own = now.shell.filter(|_| now.under.is_empty());
+            if let Some(process) = child.or(own).or_else(|| now.under.first().copied()) {
+                running.push((id, process));
+            }
+        }
+        Ok(running)
+    }
+
     async fn move_host(&mut self) -> Result<()> {
-        let agents = state(self.ctx)
-            .await
-            .map_or_else(Vec::new, |s| self.agents_here(&s));
+        let agents = self.agents_running().await?;
         self.end_in_pane(Role::Host).await?;
         let name = service_unit::name(&self.ctx.cli.instance, "host");
         let data = &self.ctx.paths.dir;
@@ -476,7 +510,7 @@ impl<'a> Move<'a> {
     async fn prove_host(
         &self,
         since: Option<chrono::DateTime<Utc>>,
-        agents: &[String],
+        agents: &[(String, Proven)],
     ) -> Result<()> {
         let since = since.unwrap_or_else(|| Utc::now() - crate::state::HOST_DOWN_AFTER);
         let up = until(REPORT_WAIT, async || {
@@ -492,8 +526,8 @@ impl<'a> Move<'a> {
             bail!("the hub stopped answering");
         };
         let now = self.agents_here(&known);
-        if let Some(gone) = agents.iter().find(|a| !now.contains(a)) {
-            bail!("{gone} is gone since the host moved");
+        if let Some(gone) = lost(agents, &now) {
+            bail!("{gone} is gone since the host moved, and its program still runs");
         }
         Ok(())
     }
@@ -587,9 +621,17 @@ impl<'a> Move<'a> {
     }
 }
 
-/// Whether nothing is started from `at` without a hub to ask what is on its way.
+/// Whether nothing is started from `at` without a hub to ask what is on its way. Past `Panes`
+/// none is ever refused: after a restart, or a unit that failed, only going on or back brings one.
 fn needs_hub(at: At) -> bool {
-    matches!(at, At::Panes | At::Services)
+    at == At::Panes
+}
+
+/// An agent of `before` that is no longer listed although its program still runs: one that
+/// ended by itself meanwhile is not the move's doing.
+fn lost<'a>(before: &'a [(String, Proven)], now: &[String]) -> Option<&'a str> {
+    let gone = |(id, process): &&(String, Proven)| !now.contains(id) && process.alive();
+    before.iter().find(gone).map(|(id, _)| id.as_str())
 }
 
 /// A unit's command as a pane's line takes it: without the program and the instance, which the
@@ -794,8 +836,22 @@ mod tests {
 
     #[test]
     fn a_move_on_its_way_is_finished_with_no_hub() {
-        assert!(needs_hub(At::Panes) && needs_hub(At::Services));
-        assert!(!needs_hub(At::Written) && !needs_hub(At::HubMoved));
+        assert!(needs_hub(At::Panes));
+        for at in [At::Written, At::HubMoved, At::HostMoved, At::Services] {
+            assert!(!needs_hub(at), "{at:?}");
+        }
+    }
+
+    #[test]
+    fn only_an_agent_whose_program_still_runs_counts_as_lost() {
+        let here = Proven::of(std::process::id()).unwrap();
+        let ended = Proven {
+            started: chrono::DateTime::from_timestamp(1, 0).unwrap(),
+            ..here
+        };
+        let before = [("a".to_string(), ended), ("b".to_string(), here)];
+        assert_eq!(lost(&before, &["b".to_string()]), None);
+        assert_eq!(lost(&before, &[]), Some("b"));
     }
 
     #[test]
