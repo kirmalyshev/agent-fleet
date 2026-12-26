@@ -91,10 +91,10 @@ struct Run {
 /// Time-ordered `(read at, used percent)` samples.
 type Series = Vec<(DateTime<Utc>, f64)>;
 
-/// PR numbers a tell names: `#12`, `PR 12`, `pull/12`.
+/// PR numbers a tell names: `#12`, `#pr12`, `PR 12`, `pull/12`.
 fn pr_numbers(text: &str) -> Vec<u64> {
     let mut out = Vec::new();
-    for marker in ["#", "PR ", "pull/"] {
+    for marker in ["#", "#pr", "PR ", "pull/"] {
         for part in text.split(marker).skip(1) {
             let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
             if let Ok(n) = digits.parse() {
@@ -228,7 +228,8 @@ pub fn compute(events: &[Event], now: DateTime<Utc>, window: Duration, by: By) -
                     merges.insert(&e.id, i);
                 }
             }
-            Known::MergeResult(r) if !r.ok => {
+            // A gate ended for memory judged nothing.
+            Known::MergeResult(r) if !r.ok && !r.text.contains(crate::limits::UNFINISHED) => {
                 if let Some(i) = e.re.as_deref().and_then(|re| merges.get(re)) {
                     runs[*i].gate_reds += 1;
                 }
@@ -546,6 +547,11 @@ pub fn render(s: &Scorecard) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pr_form_of_a_forge_that_numbers_apart_names_its_number() {
+        assert_eq!(pr_numbers("merged team/app#pr2, see #pr3"), [2, 3]);
+    }
     use serde_json::{Value, json};
 
     const T0: &str = "2026-11-20T10:00:00Z";

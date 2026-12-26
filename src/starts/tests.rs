@@ -82,7 +82,7 @@ fn a_rename_moves_the_record_and_the_scratch_keeps_its_name() {
     save(d.path(), &r);
     let mut state = State::default();
     state.renamed.insert(A.into(), B.into());
-    reconcile(d.path(), &state, "h");
+    reconcile(d.path(), &state, "h", &BTreeMap::new());
     assert_eq!(read(d.path(), A), Read::Missing);
     let moved = found(d.path(), B);
     assert_eq!((moved.agent.as_str(), moved.scratch), (B, r.scratch));
@@ -111,24 +111,39 @@ fn a_retire_and_a_gone_folder_remove_it_and_a_down_agent_keeps_it() {
     let gone = d.path().join("gone");
 
     save(d.path(), &record(A, &there));
-    reconcile(d.path(), &State::default(), "h");
+    reconcile(d.path(), &State::default(), "h", &BTreeMap::new());
     found(d.path(), A);
-    reconcile(d.path(), &retired(RetireOutcome::Kept), "h");
+    reconcile(
+        d.path(),
+        &retired(RetireOutcome::Kept),
+        "h",
+        &BTreeMap::new(),
+    );
     found(d.path(), A);
-    reconcile(d.path(), &retired(RetireOutcome::Retired), "h");
+    reconcile(
+        d.path(),
+        &retired(RetireOutcome::Retired),
+        "h",
+        &BTreeMap::new(),
+    );
     assert_eq!(read(d.path(), A), Read::Missing);
 
     // A start after the retire was asked is another life's.
     let mut later = record(A, &there);
     later.at = Some(Utc::now() + chrono::Duration::minutes(1));
     save(d.path(), &later);
-    reconcile(d.path(), &retired(RetireOutcome::Retired), "h");
+    reconcile(
+        d.path(),
+        &retired(RetireOutcome::Retired),
+        "h",
+        &BTreeMap::new(),
+    );
     found(d.path(), A);
 
     save(d.path(), &record(A, &gone));
     let mut up = State::default();
     up.agents.insert_away(A.into(), Utc::now());
-    reconcile(d.path(), &up, "h");
+    reconcile(d.path(), &up, "h", &BTreeMap::new());
     assert_eq!(read(d.path(), A), Read::Missing, "its folder is gone");
 }
 
@@ -140,9 +155,9 @@ fn an_unreadable_record_stays_while_the_log_knows_the_agent() {
     std::fs::write(dir.join("a.json"), "{").unwrap();
     let mut known = State::default();
     known.agents.insert_away(A.into(), Utc::now());
-    reconcile(d.path(), &known, "h");
+    reconcile(d.path(), &known, "h", &BTreeMap::new());
     assert!(dir.join("a.json").exists());
-    reconcile(d.path(), &State::default(), "h");
+    reconcile(d.path(), &State::default(), "h", &BTreeMap::new());
     assert!(!dir.join("a.json").exists());
 }
 
@@ -251,7 +266,7 @@ fn a_handoff_leaves_no_record_of_the_replaced_agent() {
     save(d.path(), &record(A, d.path()));
     let mut state = State::default();
     state.successors.insert(A.into(), B.into());
-    reconcile(d.path(), &state, "h");
+    reconcile(d.path(), &state, "h", &BTreeMap::new());
     assert_eq!(read(d.path(), A), Read::Missing);
 }
 
@@ -289,7 +304,7 @@ fn a_rename_onto_a_name_with_an_earlier_record_replaces_it() {
     save(d.path(), &b);
     let mut state = State::default();
     state.renamed.insert(A.into(), B.into());
-    reconcile(d.path(), &state, "h");
+    reconcile(d.path(), &state, "h", &BTreeMap::new());
     assert_eq!(read(d.path(), A), Read::Missing);
     a.agent = B.into();
     assert_eq!(found(d.path(), B), a);
@@ -301,7 +316,40 @@ fn a_rename_onto_a_name_with_an_earlier_record_replaces_it() {
     save(d.path(), &later);
     a.agent = A.into();
     save(d.path(), &a);
-    reconcile(d.path(), &state, "h");
+    reconcile(d.path(), &state, "h", &BTreeMap::new());
     assert_eq!(read(d.path(), A), Read::Missing);
     assert_eq!(found(d.path(), B), later);
+}
+
+/// A disk not mounted yet: the folder is not there, and neither is what would prove it gone.
+#[test]
+fn a_folder_is_gone_only_when_its_parent_and_its_checkout_are_there() {
+    let d = tempfile::tempdir().unwrap();
+    let data = d.path().join("data");
+    let checkout = d.path().join("co");
+    let trees = d.path().join("trees");
+    std::fs::create_dir_all(&trees).unwrap();
+    // An empty folder where the disk is to be mounted.
+    std::fs::create_dir_all(&checkout).unwrap();
+    let checkouts = BTreeMap::from([("o/r".to_string(), checkout.clone())]);
+    let spawned = |folder: &Path| Record {
+        source: Source::Profile {
+            profile: "p".into(),
+            repo: "o/r".into(),
+        },
+        ..record(A, folder)
+    };
+    let kept = |r: &Record| {
+        save(&data, r);
+        reconcile(&data, &State::default(), "h", &checkouts);
+        matches!(read(&data, A), Read::Found(_))
+    };
+    assert!(
+        kept(&spawned(&trees.join("t"))),
+        "the checkout is not there"
+    );
+    std::fs::create_dir(checkout.join(".git")).unwrap();
+    let no_parent = d.path().join("unmounted/t");
+    assert!(kept(&spawned(&no_parent)), "its parent is not there");
+    assert!(!kept(&spawned(&trees.join("t"))), "gone");
 }

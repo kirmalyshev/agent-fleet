@@ -400,6 +400,28 @@ fn a_wait_ends_with_the_pull_request_its_ref_names() {
     }
 }
 
+/// The wait on issue 7 must not end when PR 7 does, where the two are numbered apart (#2141).
+#[test]
+fn a_wait_ends_with_the_pr_form_and_not_with_the_issue_of_the_same_number() {
+    for (reference, apart, ends) in [
+        ("o/r#pr7", false, true),
+        ("o/r#pr7", true, true),
+        ("o/r#7", true, false),
+    ] {
+        let merged = json!({"repo": "o/r", "pr": 7, "sha": "a".repeat(40)});
+        let mut s = team();
+        if apart {
+            s.numbers_apart.insert("o/r".into());
+        }
+        let ready = json!({"to": LEAD, "kind": "READY", "ref": reference, "text": "t"});
+        put(&mut s, 1, DV, "msg.sent", ready);
+        s.prs.clear();
+        assert!(!waiting(&s, 2).is_empty());
+        put(&mut s, 2, LEAD, "merge.done", merged);
+        assert_eq!(waiting(&s, 3).is_empty(), ends, "{reference} apart={apart}");
+    }
+}
+
 #[test]
 fn the_output_says_which_leads_have_no_domain() {
     let s = team();

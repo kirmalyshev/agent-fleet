@@ -139,9 +139,7 @@ pub fn rings(s: &State, now: DateTime<Utc>, spooled: &[MsgSent]) -> Vec<MsgSent>
             if !c.to_tell() || spooled.iter().any(|m| m.reference == reference) {
                 return None;
             }
-            let job = c.job.map_or(String::new(), |(j, more)| {
-                format!("; {j} grew most (+{more} s)")
-            });
+            let job = c.why.map_or(String::new(), |why| format!("; {why}"));
             Some(MsgSent {
                 to: lead(s, repo, now)?,
                 kind: TellKind::Info.wire().into(),
@@ -189,6 +187,19 @@ mod tests {
         assert!(!t.jobs.contains_key("never"));
         assert_eq!(crate::prs::times(&pr, &names(&[])).unwrap().secs, 1800);
         assert_eq!(crate::prs::times(&pr, &names(&["gone"])), None);
+    }
+
+    /// A docs-only head skips required checks and is done in seconds: counted, it would sit in the
+    /// baseline beside full runs.
+    #[test]
+    fn a_head_with_a_skipped_required_check_has_no_time() {
+        let pr = pr("h", GREEN);
+        assert_eq!(crate::prs::times(&pr, &names(&["test", "never"])), None);
+        // One name in two workflows: it ran if either did.
+        let twice = GREEN.replacen(r#""name":"slow extra""#, r#""name":"never""#, 1);
+        let pr = self::pr("h", &twice);
+        let t = crate::prs::times(&pr, &names(&["test", "never"])).unwrap();
+        assert_eq!(t.secs, 1800);
     }
 
     fn apply(s: &mut State, by: &str, k: Known) {

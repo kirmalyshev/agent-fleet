@@ -129,6 +129,23 @@ impl State {
         format!("{}\n{}", sp.request.why, title).to_ascii_lowercase()
     }
 
+    /// Whether an issue and a pull request of `repo` are numbered apart, as a host said: `#<n>`
+    /// is then the issue, and the pull request is `#pr<n>` (#2141).
+    pub fn numbers_apart(&self, repo: &str) -> bool {
+        self.numbers_apart.contains(&repo.to_ascii_lowercase())
+    }
+
+    /// The pull request free text names (`reference`, then `text`).
+    pub(crate) fn pr_in(&self, reference: &str, text: &str) -> Option<(String, u64)> {
+        pr_where(reference, text, |repo| !self.numbers_apart(repo))
+    }
+
+    /// Whether `reference` is the pull request `<repo>#<pr>`.
+    pub(crate) fn refers_to_pr(&self, reference: &str, repo: &str, pr: u64) -> bool {
+        reference.eq_ignore_ascii_case(&format!("{repo}#pr{pr}"))
+            || !self.numbers_apart(repo) && reference.eq_ignore_ascii_case(&format!("{repo}#{pr}"))
+    }
+
     /// Whether `sp` is a reviewer spawn for `<repo>#<pr>`: one a host made (`review::serve`),
     /// its text naming `<repo>#<pr>`; or one a lead or root (by level) asked for with the
     /// `reviewer` profile in the PR's repo and its host answered ok, its text naming `#<pr>`
@@ -141,7 +158,7 @@ impl State {
         }
         let text = self.spawn_text(sp);
         if crate::state::made(sp) {
-            return names_pr(&text, &Self::verdict_key(repo, pr));
+            return names_either(&text, &Self::verdict_key(repo, pr));
         }
         sp.request.profile == "reviewer"
             && sp.request.repo.eq_ignore_ascii_case(repo)
@@ -149,7 +166,8 @@ impl State {
                 || self.lead_or_root(&sp.by),
                 |at| self.lead_or_root_before(&sp.by, at),
             )
-            && names_pr(&text, &format!("#{pr}"))
+            && (names_pr(&text, &format!("#pr{pr}"))
+                || !self.numbers_apart(repo) && names_pr(&text, &format!("#{pr}")))
     }
 
     /// The newest reviewer spawn for `<repo>#<pr>` that made `agent` (`reviews_pr`).
@@ -158,6 +176,13 @@ impl State {
             .values()
             .filter(|sp| sp.request.agent == agent && self.reviews_pr(sp, repo, pr, None))
             .max_by_key(|sp| sp.since)
+    }
+
+    /// Whether the fold takes this observation: not a late older one, nor a move GitHub never
+    /// makes.
+    pub fn takes_pr_state(&self, d: &crate::event::PrState, at: DateTime<Utc>) -> bool {
+        (self.pr_states.get(&Self::verdict_key(&d.repo, d.pr)))
+            .is_none_or(|o| o.at <= at && o.state.state.may_become(d.state))
     }
 
     /// The `<repo>#<pr>` key `verdicts` keeps a verdict under: repo slugs are
@@ -210,7 +235,7 @@ impl State {
             let text = self.spawn_text(sp);
             sp.request.agent == writer
                 && made(sp)
-                && names_pr(&text, &Self::verdict_key(repo, pr))
+                && names_either(&text, &Self::verdict_key(repo, pr))
                 && text.contains(&sha8)
         })?;
         match (sp.result(), sp.answered()) {
@@ -260,6 +285,41 @@ impl State {
                 let named = open.named_reviewer.as_ref();
                 named.is_some_and(|n| n.reviewer == id)
             })
+    }
+
+    /// #2252: the worker whose READY on `<repo>#<pr>` at `sha` it is, when `teller`, a lead or
+    /// the root, would tell it in that worker's place and so become the PR's author: no
+    /// implementer is bound, exactly one agent up below the teller has a tree that `seen` reported
+    /// at `sha`, and the teller's own tree never was. Else `None`.
+    pub fn ready_owner(
+        &self,
+        repo: &str,
+        pr: u64,
+        teller: &str,
+        sha: &str,
+        seen: &[crate::event::WorktreeState],
+    ) -> Option<&str> {
+        if !self.lead_or_root(teller) || self.implementer_of(repo, pr).is_some() {
+            return None;
+        }
+        let had = |id: &str| {
+            let (Some(tree), Some(agent)) = (self.tree_path(id), self.agents.get(id)) else {
+                return false;
+            };
+            seen.iter().any(|w| {
+                w.host == agent.host
+                    && w.path == tree
+                    && crate::pr_lifecycle::same_sha(&w.head, sha)
+            })
+        };
+        if had(teller) {
+            return None;
+        }
+        let mut below = self.agents.keys().filter(|id| {
+            self.chain(id).contains(&teller) && self.tells_own_ready(repo, pr, id) && had(id)
+        });
+        let one = below.next()?;
+        below.next().is_none().then_some(one.as_str())
     }
 
     /// The move of `key` to a worker whose READY took it over, when there is one.
@@ -686,7 +746,7 @@ impl State {
             Known::MsgSent(d)
                 if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY") =>
             {
-                if let Some((slug, pr)) = crate::state::pr_of(&d.reference, &d.text) {
+                if let Some((slug, pr)) = self.pr_in(&d.reference, &d.text) {
                     // #1611: a task in place of the repository is the writer's own repository. A
                     // record under the task's name could never be found on GitHub, nor closed.
                     let own = self.ready_context(&e.actor.id).1;
@@ -779,7 +839,7 @@ impl State {
                 // The GENERIC brief's mismatch stop (#713): `HEAD is <x>, not <sha8>: not
                 // reviewed` keyed at the PR. Whether the writer is the attempt's reviewer is
                 // the lifecycle's judgment, not the reducer's.
-                if let Some((slug, pr)) = crate::state::pr_of(&d.reference, &d.text) {
+                if let Some((slug, pr)) = self.pr_in(&d.reference, &d.text) {
                     let key = Self::verdict_key(&slug, pr);
                     one.push((
                         key,
@@ -1416,9 +1476,10 @@ pub fn task_of(sp: &crate::state::Spawn) -> String {
 /// What a word in a tell may be wrapped in.
 pub(crate) const PUNCT: &[char] = &[',', '.', ';', ':', '(', ')', '[', ']', '`', '"', '\'', '*'];
 
-/// The first `<owner>/<repo>#<n>` word in `ref`, then in `text`: any repository's, since a
-/// worker may open its PR in another one (a submodule's, say).
-pub(crate) fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
+/// The first word of `ref`, then of `text`, that names a pull request: `<owner>/<repo>#pr<n>`,
+/// or `<owner>/<repo>#<n>` where `bare` takes it for one. Any repository's, since a worker may
+/// open its PR in another one (a submodule's, say).
+fn pr_where(reference: &str, text: &str, bare: impl Fn(&str) -> bool) -> Option<(String, u64)> {
     let part = |p: &str| {
         !p.is_empty()
             && p.chars()
@@ -1431,8 +1492,24 @@ pub(crate) fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
             let (slug, n) = w.trim_matches(PUNCT).split_once('#')?;
             let (owner, repo) = slug.split_once('/')?;
             (part(owner) && part(repo)).then_some(())?;
+            let n = match n.strip_prefix("pr") {
+                Some(n) => n,
+                None => bare(slug).then_some(n)?,
+            };
             Some((slug.to_string(), n.parse().ok()?))
         })
+}
+
+/// The pull request a key or a command's argument names, `#<n>` included: for what is known to
+/// name one. Free text is read by [`State::pr_in`].
+pub(crate) fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
+    pr_where(reference, text, |_| true)
+}
+
+/// Whether `text` names the pull request of `key` (`#<n>`, with or without a repository) in
+/// either form.
+fn names_either(text: &str, key: &str) -> bool {
+    names_pr(text, key) || names_pr(text, &key.replacen('#', "#pr", 1))
 }
 
 /// Whether `slug`, read as `<owner>/<repo>`, is a task of `repo` with its `task:` left out:
@@ -1454,6 +1531,50 @@ pub(crate) fn sha_of(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `<owner>/<repo>#pr<n>` is a pull request on every forge; where a repository numbers apart,
+    /// `#<n>` is the issue (#2141).
+    #[test]
+    fn the_pr_form_is_a_pull_request_and_a_bare_number_is_an_issue_where_numbered_apart() {
+        for word in ["team/app#pr2", "`team/app#pr2`", "(team/app#pr2)."] {
+            let named = Some(("team/app".to_string(), 2));
+            assert_eq!(pr_of(word, ""), named, "{word}");
+            assert!(names_either(word, "team/app#2"), "{word}");
+            assert!(names_either(word, "#2"), "{word}");
+        }
+        for word in ["#pr2", "app#PR2", "team/app#pr", "team/app#prx"] {
+            assert_eq!(pr_of(word, ""), None, "{word}");
+        }
+        assert!(!names_either("team/app#pr21", "team/app#2"));
+        assert!(!names_either("other-team/app#pr2", "team/app#2"));
+    }
+
+    #[test]
+    fn a_hosts_word_that_a_repository_numbers_apart_stands_until_a_host_says_otherwise() {
+        use crate::event::Known;
+        let mut s = State::default();
+        let mut say = |min: i64, apart: Option<&[&str]>| {
+            let mut data = serde_json::json!({"host": "h", "disk_free": 1, "disk_total": 2,
+                "agents": 0, "repos": ["Team/App"]});
+            if let Some(a) = apart {
+                data["numbers_apart"] = serde_json::json!(a);
+            }
+            let mut e = crate::state::tests::ev(
+                crate::event::ActorKind::Host,
+                Known::HostHealth(Box::new(serde_json::from_value(data).unwrap())),
+            );
+            e.ts += chrono::Duration::minutes(min);
+            s.apply(&e.into_event());
+            s.numbers_apart("team/app")
+        };
+        assert!(!say(0, None));
+        assert!(say(1, Some(&["team/app"])));
+        assert!(
+            say(2, None),
+            "a host that says nothing of it changes nothing"
+        );
+        assert!(!say(3, Some(&[])));
+    }
     use crate::event::*;
     use crate::state::tests::{
         agent_ev, ev, from, prior_spawn_req_ev, ready_by, role, role_led, spawn_req_ev,
@@ -2680,6 +2801,66 @@ mod tests {
             }),
         )
         .into_event()
+    }
+
+    /// What a host reported of the tree `path`: its HEAD.
+    fn tree_at(path: &str, head: &str) -> crate::event::WorktreeState {
+        serde_json::from_value(serde_json::json!({
+            "host": "h", "path": path, "repo": "/r", "head": head,
+            "unpushed": 0, "dirty": 0, "files": [], "last_commit": Utc::now()
+        }))
+        .unwrap()
+    }
+
+    /// #2252, as on #2243: the worker wrote the PR and never told READY, its tree had the head and
+    /// moved on, and its lead was about to tell it.
+    #[test]
+    fn a_leads_ready_is_the_workers_to_send_while_its_tree_had_the_head() {
+        const MOVED: &str = "ffffffffffffffffffffffffffffffffffffffff";
+        let (lead, dv, two) = ("agent:h/s/lead", "agent:h/s/dv", "agent:h/s/two");
+        let mut s = leads();
+        for id in [dv, two] {
+            s.apply(&role_led(id, Level::Implementer, Some(lead)));
+        }
+        for (id, tree) in [(lead, "/t/lead"), (dv, "/t/dv"), (two, "/t/two")] {
+            s.apply(&agent_up(id));
+            s.first_cwd.insert(id.into(), tree.into());
+        }
+        let had = [tree_at("/t/dv", PR_SHA), tree_at("/t/dv", MOVED)];
+        let asked = |s: &State, teller: &str, seen: &[crate::event::WorktreeState]| {
+            s.ready_owner("o/r", 7, teller, PR_SHA, seen)
+                .map(str::to_string)
+        };
+        assert_eq!(asked(&s, lead, &had).as_deref(), Some(dv));
+        assert_eq!(
+            asked(&s, "agent:h/s/root", &had).as_deref(),
+            Some(dv),
+            "the root is above it too"
+        );
+        // Everything else leaves the tell as it was: a lead with no such worker below, a worker's
+        // own tell, no tree at the sha, the teller's tree at it, two workers' trees.
+        assert_eq!(asked(&s, "agent:h/s/other", &had), None);
+        assert_eq!(asked(&s, dv, &had), None);
+        assert_eq!(asked(&s, lead, &had[1..]), None);
+        for also in ["/t/lead", "/t/two"] {
+            let seen = [had[0].clone(), tree_at(also, PR_SHA)];
+            assert_eq!(asked(&s, lead, &seen), None, "{also}");
+        }
+        // A worker that is down could not send it.
+        let mut down = s.clone();
+        down.agents.remove(dv);
+        assert_eq!(asked(&down, lead, &had), None);
+        // It sends it: it is the implementer, its lead may judge, and tell asks no more.
+        s.apply(&ready_by(dv, "o/r", 7, PR_SHA));
+        assert_eq!(asked(&s, lead, &had), None);
+        s.apply(&ready_by(lead, "o/r", 7, PR_SHA));
+        assert_eq!(s.implementer_of("o/r", 7), Some(dv));
+        assert_eq!(refusal(&s, lead), None);
+        assert!(refusal(&s, dv).is_some(), "never its own");
+        assert!(
+            crate::setup::BRIEF.contains("Your own READY is"),
+            "the brief says whose READY binds"
+        );
     }
 
     /// #1265: a lead that sent the READY tell of a PR with no implementer is its author, also

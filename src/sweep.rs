@@ -335,7 +335,9 @@ pub fn retired(s: &State, agent: &str) -> bool {
 
 fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     // Any request still open under the id, not only the latest, may bring it back (#534).
-    if crate::cache::in_use(s, agent) {
+    // Nor one that went with its multiplexer, for the day it may return (#2215): its scratch
+    // folder, with the settings its start line names, and its trees stay.
+    if crate::cache::in_use(s, agent) || s.agents.lost_until(agent, now).is_some() {
         return false;
     }
     match s.life(agent, now) {
@@ -1166,7 +1168,7 @@ pub fn real_pr_head<'a>(
     tree: &'a Path,
     sha: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     Box::pin(async move { pr_head_with(&gh, tree, sha).await })
 }
 
@@ -1186,8 +1188,9 @@ async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> 
     let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
     let path = format!("repos/{slug}/commits/{sha}/pulls");
     let args = ["api", &path, "--jq", &jq];
-    let c =
-        tokio::process::Command::from(crate::gh::command(gh, &args).map_err(|e| format!("{e:#}"))?);
+    let c = tokio::process::Command::from(
+        crate::forge::github::command(gh, &args).map_err(|e| format!("{e:#}"))?,
+    );
     let out = crate::kill::limited(c, GH_LIMIT)
         .await
         .map_err(|e| format!("gh: {e:#}"))?;
@@ -3526,14 +3529,36 @@ mod tests {
         assert!(rep.kept.is_empty(), "{:?}", rep.kept);
     }
 
-    fn tmp(tag: &str) -> PathBuf {
+    /// A test's own folder, gone when it is dropped, also by a failed assertion. Hold it as long
+    /// as anything in it is used: `tmp("x").join("y")` drops it at the end of the statement.
+    struct Tmp {
+        path: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for Tmp {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for Tmp {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn tmp(tag: &str) -> Tmp {
         // Test trees must not take the machine's umask: `private_dir` refuses group-writable dirs (#740).
         // SAFETY: umask only sets this process's file-creation mask.
         unsafe { libc::umask(0o022) };
-        let d = std::env::temp_dir().join(format!("af-sweep-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::canonicalize(&d).unwrap()
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("af-sweep-{tag}-"))
+            .tempdir()
+            .unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap();
+        Tmp { path, _dir: dir }
     }
 
     fn sh(dir: &Path, args: &[&str]) {
@@ -3680,7 +3705,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_orphan_sweep_leaves_a_tree_in_a_kept_scratchpad() {
-        let root = tmp("keepwt").join("scratchpad");
+        let dir = tmp("keepwt");
+        let root = dir.join("scratchpad");
         std::fs::create_dir_all(&root).unwrap();
         let (_, tree) = repo_with_tree(&root, "wt", true);
         std::fs::write(root.join("keep"), "").unwrap();
@@ -4847,7 +4873,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_proved_tree_with_clean_pushed_submodules_goes() {
-        let tree = tree_with_submodule(&tmp("sub-clean"));
+        let dir = tmp("sub-clean");
+        let tree = tree_with_submodule(&dir);
         old(&tree);
         let rep = sweep_orphans(
             std::slice::from_ref(&tree),
@@ -4869,13 +4896,15 @@ mod tests {
     #[tokio::test]
     async fn the_removal_rechecks_and_never_forces_past_submodule_work() {
         // Untracked work in the submodule.
-        let tree = tree_with_submodule(&tmp("sub-untracked"));
+        let dir = tmp("sub-untracked");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         std::fs::write(tree.join("s/new.txt"), "work").unwrap();
         assert!(remove_tree(&tree, &h).await.is_err());
         assert!(tree.join("s/new.txt").exists());
         // A commit only the submodule has, on a side branch: its status is clean.
-        let tree = tree_with_submodule(&tmp("sub-side"));
+        let dir = tmp("sub-side");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         let s = tree.join("s");
         sh(&s, &["checkout", "-qb", "side"]);
@@ -4885,14 +4914,16 @@ mod tests {
         assert!(e.contains("on no remote"), "{e}");
         assert!(tree.exists());
         // Hidden by `submodule.s.ignore = all`, still seen.
-        let tree = tree_with_submodule(&tmp("sub-ignored"));
+        let dir = tmp("sub-ignored");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         sh(&tree, &["config", "submodule.s.ignore", "all"]);
         std::fs::write(tree.join("s/new.txt"), "work").unwrap();
         assert!(remove_tree(&tree, &h).await.is_err());
         assert!(tree.join("s/new.txt").exists());
         // HEAD moved since the proof.
-        let tree = tree_with_submodule(&tmp("sub-moved"));
+        let dir = tmp("sub-moved");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         sh(&tree, &["commit", "-q", "--allow-empty", "-m", "since"]);
         let e = remove_tree(&tree, &h).await.unwrap_err();
@@ -4926,7 +4957,8 @@ mod tests {
             "{e}"
         );
         // A deinited submodule `b` whose git dir keeps a local commit, beside a clean `a`.
-        let tree = tree_with_submodules(&tmp("sub-deinit"), &["a", "b"]);
+        let dir = tmp("sub-deinit");
+        let tree = tree_with_submodules(&dir, &["a", "b"]);
         let h = head(&tree);
         let b = tree.join("b");
         sh(&b, &["checkout", "-qb", "side"]);
@@ -4937,7 +4969,8 @@ mod tests {
         assert!(e.contains("on no remote"), "{e}");
         assert!(tree.exists());
         // An untracked file hidden by `status.showUntrackedFiles = no`.
-        let tree = tree_with_submodule(&tmp("sub-hidden"));
+        let dir = tmp("sub-hidden");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         sh(&tree, &["config", "status.showUntrackedFiles", "no"]);
         std::fs::write(tree.join("new.txt"), "work").unwrap();
@@ -4945,7 +4978,8 @@ mod tests {
         assert!(tree.join("new.txt").exists());
         // A submodule commit only its reflog holds: made on a detached HEAD, then the gitlink's
         // commit checked out again.
-        let tree = tree_with_submodule(&tmp("sub-reflog"));
+        let dir = tmp("sub-reflog");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         let s = tree.join("s");
         sh(&s, &["checkout", "-q", "--detach"]);
@@ -4956,7 +4990,8 @@ mod tests {
         assert!(tree.exists());
         // An untracked file the submodule's own `status.showUntrackedFiles = no` hides from the
         // superproject's status: only the per-submodule check sees it.
-        let tree = tree_with_submodule(&tmp("sub-own-hidden"));
+        let dir = tmp("sub-own-hidden");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         sh(
             &tree.join("s"),
@@ -4985,7 +5020,8 @@ mod tests {
         assert!(e.contains("only a reflog"), "{e}");
         assert!(e2.join(".git").is_dir());
         // Clean, everything pushed: the walk proves it.
-        let tree = tree_with_submodules(&tmp("sub-walk-ok"), &["a", "b"]);
+        let dir = tmp("sub-walk-ok");
+        let tree = tree_with_submodules(&dir, &["a", "b"]);
         assert_eq!(crate::retire::repos_pushed(&tree, false), Ok(()));
     }
 
@@ -5197,7 +5233,8 @@ mod tests {
         );
         let missing = root.join("no-such-gh").to_string_lossy().into_owned();
         assert!(pr_head_with(&missing, &tree, sha).await.is_err());
-        let (_, bare) = repo_with_tree(&tmp("ghfake-noslug"), "t", false);
+        let dir = tmp("ghfake-noslug");
+        let (_, bare) = repo_with_tree(&dir, "t", false);
         assert_eq!(
             pr_head_with(&gh("one2", "echo 1"), &bare, sha).await,
             Err("no GitHub slug".into())
@@ -6502,6 +6539,44 @@ mod tests {
             Some(at),
         );
         sp
+    }
+
+    /// #2215: what a lost agent needs for its return is nobody's to sweep for a day.
+    #[test]
+    fn a_lost_agent_is_not_gone_for_good_for_a_day() {
+        let a = "agent:h/s/a";
+        let down = chrono::Utc::now();
+        let after = |hours| down + chrono::Duration::hours(hours);
+        let mut s = State::default();
+        s.spawns
+            .insert("p".into(), crate::cache::tests::spawn(a, "h", true));
+        s.spawns.get_mut("p").unwrap().since = down - chrono::Duration::minutes(1);
+        let owners = [a.to_string()];
+        s.agents.insert_away(a.into(), down);
+        assert!(retired_at(&s, a, after(2)), "closed: as before");
+        assert_eq!(
+            crate::tree::dead_after(&s, &owners, after(2)),
+            crate::tree::DEAD_AFTER
+        );
+        s.agents.insert_lost(a.into(), down);
+        assert!(!retired_at(&s, a, after(2)));
+        assert!(!retired_at(&s, a, after(23)));
+        assert_eq!(
+            crate::tree::dead_after(&s, &owners, after(23)),
+            crate::presence::AWAY_KEPT
+        );
+        assert!(retired_at(&s, a, after(25)), "then today's rules");
+        assert!(retired_at(&s, a, after(47)));
+        // A new spawn under the free name: the folder is the newcomer's, not to be swept.
+        let mut again = s.clone();
+        let mut sp = crate::cache::tests::spawn(a, "h", true);
+        sp.set_result_for_test(None);
+        again.spawns.insert("new".into(), sp);
+        assert!(!retired_at(&again, a, after(30)));
+        assert_eq!(
+            crate::tree::dead_after(&s, &owners, after(25)),
+            crate::tree::DEAD_AFTER
+        );
     }
 
     #[test]

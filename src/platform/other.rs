@@ -1,6 +1,8 @@
 //! Any other Unix: what `ps` and `lsof` say, and nothing else. To support one, copy this file.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -19,6 +21,7 @@ pub(super) const FACTS: Facts = Facts {
     unpacked_debuginfo: false,
     published_only: false,
     maxrss_unit: 1024,
+    oom_score: None,
 };
 
 pub fn processes() -> HashMap<u32, Proc> {
@@ -67,6 +70,10 @@ pub fn terminal_input(_: u32) -> Option<std::time::SystemTime> {
     None
 }
 
+pub fn terminal_of(_: u32) -> Option<PathBuf> {
+    None
+}
+
 pub fn environ(_: u32) -> Option<Vec<u8>> {
     None
 }
@@ -105,4 +112,61 @@ pub fn in_memory(_: &Path) -> bool {
 
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
+}
+
+pub(crate) mod groups {
+    use anyhow::{Result, bail};
+
+    use crate::platform::GroupLimits;
+
+    const NONE: &str = "this system has no limits for groups of processes";
+
+    /// No groups here: the line is never written.
+    pub(crate) fn shell_view() -> (&'static str, &'static str) {
+        ("", "")
+    }
+
+    pub(crate) fn unavailable() -> Option<String> {
+        Some(NONE.into())
+    }
+
+    pub(crate) fn limit(_group: &str, _limits: &GroupLimits) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn in_command_scope() -> bool {
+        false
+    }
+
+    pub(crate) fn leave_command_scope(_scope: &str) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn scope_outside(_policy: bool) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn scope_in(_group: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn limited(_group: &str) -> bool {
+        false
+    }
+
+    pub(crate) fn ended_for_memory(_group: &str) -> u64 {
+        0
+    }
+
+    pub(crate) fn list(_prefix: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn drop_if_empty(_group: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+pub fn open_to_owner(_: BorrowedFd<'_>, _: &CStr, _: u32) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::PermissionDenied.into())
 }

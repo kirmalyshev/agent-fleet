@@ -500,7 +500,7 @@ pub fn due(
     // what is wrong. They never prove a valid review is due; the lifecycle alone does that.
     for (id, report) in &s.reports {
         if !report.kind.eq_ignore_ascii_case("READY")
-            || pr_of(&report.reference, &report.text).is_some() && sha_of(&report.text).is_some()
+            || s.pr_in(&report.reference, &report.text).is_some() && sha_of(&report.text).is_some()
         {
             continue;
         }
@@ -1288,56 +1288,12 @@ fn missing_tasks(
     out
 }
 
-/// Whether GitHub still has `<owner/repo>#<pr>` open; an unreadable PR is no proof either way and
-/// is retried next tick.
-async fn pr_open(gh: &str, repo: &str, pr: u64) -> Result<bool> {
-    let n = pr.to_string();
-    let args = ["pr", "view", &n, "-R", repo, "--json", "state"];
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tokio::process::Command::from(crate::gh::command(gh, &args)?)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .with_context(|| format!("gh pr view {n} -R {repo}: timed out"))?
-    .with_context(|| format!("run gh pr view {n} -R {repo}"))?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "gh pr view {n} -R {repo}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let v: serde_json::Value =
-        serde_json::from_slice(&out.stdout).context("gh pr view: bad JSON")?;
-    Ok(v["state"].as_str() == Some("OPEN"))
-}
-
 /// The PR's head when `sha` is no commit of `<repo>#<pr>`, `None` when the PR holds it (#1316).
 async fn foreign_sha(gh: &str, repo: &str, pr: u64, sha: &str) -> Result<Option<String>> {
     use crate::pr_lifecycle::same_sha;
-    let n = pr.to_string();
-    let args = ["pr", "view", &n, "-R", repo, "--json", "headRefOid,commits"];
-    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args)?);
-    let out = crate::kill::limited(cmd, std::time::Duration::from_secs(10)).await?;
-    if !out.status.success() {
-        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let v: serde_json::Value =
-        serde_json::from_slice(&out.stdout).context("gh pr view: bad JSON")?;
-    let head = v["headRefOid"].as_str().unwrap_or_default();
-    let commits = v["commits"].as_array().map_or(&[][..], Vec::as_slice);
-    if head.is_empty() || commits.is_empty() {
-        anyhow::bail!("gh answered no head or no commits");
-    }
-    let held = same_sha(head, sha)
-        || commits
-            .iter()
-            .any(|c| c["oid"].as_str().is_some_and(|oid| same_sha(oid, sha)))
-        // GitHub lists the first 100 commits: past them a missing one proves nothing.
-        || commits.len() >= 100;
-    Ok((!held).then(|| head.to_string()))
+    let of = crate::forge::pr_commits(gh, repo, pr).await?;
+    let held = same_sha(&of.head, sha) || of.commits.iter().any(|oid| same_sha(oid, sha)) || of.cut;
+    Ok((!held).then_some(of.head))
 }
 
 /// Who is told that the READY of `<repo>#<pr>` names a commit the PR does not hold, and what: its
@@ -1466,7 +1422,7 @@ where
                 open
             }
             Err(e) => {
-                if crate::tick::no_such_repo(&format!("{e:#}")) {
+                if crate::forge::says_no_such_repo(&format!("{e:#}")) {
                     open_checks.insert(key, (false, now));
                 }
                 warn_once(
@@ -1494,7 +1450,7 @@ pub async fn serve(
     warned: &mut HashSet<String>,
     open_checks: &mut Checks,
 ) {
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     serve_with(host, state, warned, open_checks, (&gh, Utc::now())).await;
 }
 
@@ -1547,7 +1503,7 @@ async fn serve_with(
             open_checks,
             warned,
             now,
-            || pr_open(gh, &h.event.repo, h.event.pr),
+            || crate::forge::pr_open(gh, &h.event.repo, h.event.pr),
         )
         .await
         {
@@ -1606,7 +1562,7 @@ async fn serve_with(
         }
         if let Some(key) = key
             && !still_open(&key, open_checks, warned, now, || {
-                pr_open(gh, &key.0, key.1)
+                crate::forge::pr_open(gh, &key.0, key.1)
             })
             .await
         {
@@ -1834,7 +1790,9 @@ mod tests {
                 &format!("#!/bin/sh\nprintf '{{\"state\":\"{state}\"}}\\n'\n"),
             );
             assert_eq!(
-                pr_open(gh.to_str().unwrap(), "o/r", 7).await.unwrap(),
+                crate::forge::pr_open(gh.to_str().unwrap(), "o/r", 7)
+                    .await
+                    .unwrap(),
                 open,
                 "{state}"
             );
@@ -2307,6 +2265,48 @@ mod tests {
             "the lifecycle evidence must name the full sha, not only the collision-prone name prefix: {}",
             w.request.why
         );
+    }
+
+    /// #2215: a worker whose multiplexer went for over a day comes back with its repository
+    /// known, and its READY still starts a reviewer. A closed one's record is dropped as before.
+    #[test]
+    fn a_worker_back_after_its_multiplexer_went_still_gets_its_reviewer() {
+        let asked = |reason: &str| {
+            let mut s = worker("devin");
+            let ago = |hours| chrono::Utc::now() - chrono::Duration::hours(hours);
+            // Spawned long ago: its age alone keeps no record.
+            for sp in s.spawns.values_mut() {
+                sp.since = ago(72);
+                sp.set_answered_for_test(Some(ago(72)));
+            }
+            let mut down = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                Known::AgentDown(crate::event::AgentDown {
+                    agent: "agent:h/s/dv-7".into(),
+                    reason: Some(reason.into()),
+                    session: None,
+                }),
+            )
+            .into_event();
+            down.ts = ago(30);
+            s.apply(&down);
+            apply(
+                &mut s,
+                ActorKind::Host,
+                "host:h",
+                up("agent:h/s/dv-7", AgentState::Working),
+            );
+            tell(&mut s, "READY", "o/r#12", SHA);
+            due(&s, "h", "s", &repos(TOML, None))
+        };
+        let lost = asked("gone from herdr");
+        assert!(matches!(lost[..], [Ok(_)]), "{lost:?}");
+        let closed = asked("pane closed");
+        assert!(!closed.iter().any(Result::is_ok), "{closed:?}");
     }
 
     /// #569: no new worktree for review. The reviewer opens in the tree its author's spawn

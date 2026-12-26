@@ -429,7 +429,7 @@ export function Tick({item, kept}: {item: Item; kept: Kept}) {
 }
 
 /** The time left to Undo, by the hub's clock. It shows the deadline; the hub acts on it. */
-function TimeLeft({until, skew}: {until: string; skew: number}) {
+export function TimeLeft({until, skew}: {until: string; skew: number}) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 250);

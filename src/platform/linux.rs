@@ -1,6 +1,9 @@
 //! Linux: `/proc`, systemd and the XDG folders.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
+use std::os::fd::{AsRawFd as _, BorrowedFd};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -22,6 +25,7 @@ pub(super) const FACTS: Facts = Facts {
     unpacked_debuginfo: false,
     published_only: false,
     maxrss_unit: 1024,
+    oom_score: Some("/proc/$$/oom_score_adj"),
 };
 
 fn text(path: &str) -> Option<String> {
@@ -147,14 +151,15 @@ pub fn cwd(pid: u32) -> Option<String> {
     Some(cwd.to_string_lossy().into_owned())
 }
 
-/// When the terminal on the stdin of `pid` was last read from, which is when something was last
-/// typed into it; `None` when it has none or that cannot be told.
-pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
+/// The terminal on the stdin of `pid`, `None` when it has none or that cannot be told.
+pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
     let tty = std::fs::read_link(format!("/proc/{pid}/fd/0")).ok()?;
-    if !tty.starts_with("/dev/pts") {
-        return None;
-    }
-    std::fs::metadata(tty).ok()?.accessed().ok()
+    tty.starts_with("/dev/pts").then_some(tty)
+}
+
+/// When that terminal was last read from, which is when something was last typed into it.
+pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
+    std::fs::metadata(terminal_of(pid)?).ok()?.accessed().ok()
 }
 
 pub fn environ(pid: u32) -> Option<Vec<u8>> {
@@ -247,4 +252,293 @@ pub fn frees_its_blocks(p: &Path) -> bool {
 
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
+}
+
+pub(crate) mod groups {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result, bail};
+
+    use crate::platform::GroupLimits;
+
+    /// The most one call of `systemctl` may take.
+    const CALL: Duration = Duration::from_secs(10);
+
+    /// Where the user's bus is, for a process that was not told: `None` when it was.
+    fn runtime_dir() -> Option<String> {
+        if std::env::var_os("XDG_RUNTIME_DIR").is_some() {
+            return None;
+        }
+        // SAFETY: no arguments, no failure.
+        let uid = unsafe { libc::getuid() };
+        Some(format!("/run/user/{uid}"))
+    }
+
+    /// Whether this process is in the scope of an agent's command (`afc-…`, see `limits`).
+    pub(crate) fn in_command_scope() -> bool {
+        std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|c| command_scope(&c))
+    }
+
+    pub(super) fn command_scope(cgroup: &str) -> bool {
+        cgroup
+            .lines()
+            .flat_map(|l| l.split('/'))
+            .any(|part| part.starts_with("afc-") && part.ends_with(".scope"))
+    }
+
+    /// Move this process into a scope of its own with no limit, beside the slices of the agents,
+    /// and have the kernel take it no sooner than any program of the person's.
+    pub(crate) fn leave_command_scope(scope: &str) -> Result<()> {
+        let pid = std::process::id().to_string();
+        // `continue`: a child ended for memory ends that child. A manager older than 253 takes
+        // no `OOMPolicy` on a scope, and does nothing for such an end anyway. `TasksMax`: a
+        // scope's own default is a share of the machine's.
+        let start = |count: &str, policy: &[&str]| {
+            let mut args = vec![
+                "call",
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "StartTransientUnit",
+                "ssa(sv)a(sa(sv))",
+                scope,
+                "fail",
+                count,
+            ];
+            args.extend(policy);
+            args.extend(["PIDs", "au", "1", &pid]);
+            args.extend(["CollectMode", "s", "inactive-or-failed"]);
+            args.extend(["TasksMax", "t", "18446744073709551615", "0"]);
+            bounded("busctl", &args)
+        };
+        match start("4", &["OOMPolicy", "s", "continue"]) {
+            Err(e) if format!("{e:#}").contains("OOMPolicy") => start("3", &[])?,
+            other => other?,
+        };
+        let deadline = Instant::now() + CALL;
+        while in_command_scope() {
+            if Instant::now() >= deadline {
+                bail!("the manager took {scope} and this process did not move into it");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Lowering its own number needs no right.
+        let _ = std::fs::write("/proc/self/oom_score_adj", "0");
+        Ok(())
+    }
+
+    /// The command that runs what follows it where [`leave_command_scope`] would put it;
+    /// `policy` false for a manager older than 253, which takes no `OOMPolicy` on a scope.
+    pub(crate) fn scope_outside(policy: bool) -> Vec<String> {
+        let mut all = scope_run();
+        if policy {
+            all.extend(["-p", "OOMPolicy=continue"].map(String::from));
+        }
+        all.extend(["-p", "TasksMax=infinity", "--"].map(String::from));
+        let score = r#"echo 0 >|/proc/$$/oom_score_adj 2>/dev/null; exec "$@""#;
+        all.extend(["sh", "-c", score, "sh"].map(String::from));
+        all
+    }
+
+    /// `systemd-run` for a scope, as this process can reach the manager.
+    fn scope_run() -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        if let Some(dir) = runtime_dir() {
+            all = vec!["env".into(), format!("XDG_RUNTIME_DIR={dir}")];
+        }
+        let run = ["systemd-run", "--user", "--scope", "--quiet", "--collect"];
+        all.extend(run.map(String::from));
+        all
+    }
+
+    /// The command that runs what follows it in a scope of its own inside `slice`.
+    pub(crate) fn scope_in(slice: &str) -> Vec<String> {
+        let mut all = scope_run();
+        all.extend([format!("--slice={slice}"), "--".into()]);
+        all
+    }
+
+    fn systemctl(args: &[&str]) -> Result<String> {
+        bounded("systemctl", args)
+    }
+
+    /// `program --user args`, ended after [`CALL`].
+    fn bounded(program: &str, args: &[&str]) -> Result<String> {
+        let mut child = Command::new(program)
+            .arg("--user")
+            .args(args)
+            .envs(runtime_dir().map(|d| ("XDG_RUNTIME_DIR", d)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("run {program}"))?;
+        let deadline = Instant::now() + CALL;
+        while child
+            .try_wait()
+            .with_context(|| format!("wait for {program}"))?
+            .is_none()
+        {
+            if Instant::now() >= deadline {
+                // The child started above; its end is waited for below.
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("{program} did not answer in {CALL:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // What these calls print is far under a pipe's size, so none waits for a reader.
+        let out = child
+            .wait_with_output()
+            .with_context(|| format!("read {program}"))?;
+        if !out.status.success() {
+            bail!("{program}: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// For a shell's own lines: where the groups are, and the file that names its group.
+    pub(crate) fn shell_view() -> (&'static str, &'static str) {
+        ("/sys/fs/cgroup", "/proc/$$/cgroup")
+    }
+
+    /// Why no group can be limited here.
+    pub(crate) fn unavailable() -> Option<String> {
+        if !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+            return Some(
+                "this machine has the older layout of control groups (v1 or hybrid)".into(),
+            );
+        }
+        let e = systemctl(&["show", "-p", "Version"]).err()?;
+        Some(format!("no user service manager answers ({e:#})"))
+    }
+
+    fn property(limit: Option<u64>) -> String {
+        limit.map_or("infinity".into(), |n| n.to_string())
+    }
+
+    /// Give `group` these limits, whether or not it holds anything yet; nothing is written when
+    /// it has them.
+    pub(crate) fn limit(group: &str, l: &GroupLimits) -> Result<()> {
+        let want = [
+            format!("MemoryMax={}", l.memory),
+            format!("MemorySwapMax={}", property(l.swap)),
+            format!("TasksMax={}", property(l.tasks)),
+        ];
+        let has = systemctl(&[
+            "show",
+            group,
+            "-p",
+            "MemoryMax",
+            "-p",
+            "MemorySwapMax",
+            "-p",
+            "TasksMax",
+        ])?;
+        if want.iter().all(|w| has.lines().any(|h| h == w)) {
+            return Ok(());
+        }
+        let mut args = vec!["set-property", "--runtime", group];
+        args.extend(want.iter().map(String::as_str));
+        systemctl(&args).map(|_| ())
+    }
+
+    /// Whether `group` has a limit on memory now.
+    pub(crate) fn limited(group: &str) -> bool {
+        systemctl(&["show", group, "-p", "MemoryMax", "--value"])
+            .is_ok_and(|v| v.trim().parse::<u64>().is_ok())
+    }
+
+    /// Where the kernel keeps `group`; `None`: it holds no group of this name.
+    fn folder(group: &str) -> Result<Option<String>> {
+        let path = systemctl(&["show", group, "-p", "ControlGroup", "--value"])?;
+        let path = path.trim();
+        Ok((!path.is_empty()).then(|| format!("/sys/fs/cgroup{path}")))
+    }
+
+    /// How many processes of `group` the kernel has ended for memory since it was made.
+    pub(crate) fn ended_for_memory(group: &str) -> u64 {
+        let Ok(Some(dir)) = folder(group) else {
+            return 0;
+        };
+        std::fs::read_to_string(format!("{dir}/memory.events")).map_or(0, |t| {
+            t.lines()
+                .find_map(|l| l.strip_prefix("oom_kill "))
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0)
+        })
+    }
+
+    /// The slices whose name starts with `prefix`.
+    pub(crate) fn list(prefix: &str) -> Result<Vec<String>> {
+        let pattern = format!("{prefix}*.slice");
+        let out = systemctl(&[
+            "list-units",
+            "--all",
+            "--type=slice",
+            "--no-legend",
+            "--plain",
+            &pattern,
+        ])?;
+        Ok(out
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Stop `group` and forget its limits, only when the kernel says nothing runs in it:
+    /// stopping a slice ends every process in it. `None`: it was kept. Else the most memory it
+    /// ever held, in bytes (`memory.peak`; 0 where the kernel has none).
+    pub(crate) fn drop_if_empty(group: &str) -> Result<Option<u64>> {
+        let mut peak = 0;
+        if let Some(dir) = folder(group)? {
+            let events = format!("{dir}/cgroup.events");
+            let events =
+                std::fs::read_to_string(&events).with_context(|| format!("read {events}"))?;
+            if !events.lines().any(|l| l == "populated 0") {
+                return Ok(None);
+            }
+            peak = std::fs::read_to_string(format!("{dir}/memory.peak"))
+                .ok()
+                .and_then(|p| p.trim().parse().ok())
+                .unwrap_or(0);
+            systemctl(&["stop", group])?;
+        }
+        systemctl(&["revert", group])?;
+        Ok(Some(peak))
+    }
+}
+
+/// An `O_PATH` handle opens a folder with no rights on it, and its `/proc` entry changes what is
+/// open, not whatever the name leads to by then.
+pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(parent, name, flags, Mode::empty())?;
+    let s = rustix::fs::fstat(&fd)?;
+    if s.st_uid != owner {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mode = std::fs::Permissions::from_mode(s.st_mode & 0o7777 | 0o700);
+    std::fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode)
+}
+
+#[cfg(test)]
+mod group_tests {
+    #[test]
+    fn only_the_scope_of_a_command_is_one_to_leave() {
+        let of = |path: &str| super::groups::command_scope(&format!("0::{path}\n"));
+        let user = "/user.slice/user-1000.slice/user@1000.service";
+        assert!(of(&format!("{user}/af.slice/af-s_1.slice/afc-12-34.scope")));
+        for other in [
+            "/app.slice/run-r1.scope",
+            "/session.slice/session-2.scope",
+            "/app.slice/tmux-spawn-afc.scope",
+            "/af.slice/af-s_1.slice/afc-1.service",
+        ] {
+            assert!(!of(&format!("{user}{other}")), "{other}");
+        }
+    }
 }
