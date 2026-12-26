@@ -283,7 +283,7 @@ pub(crate) fn reconcile(
                         && !state.agents.returning(&agent);
                     retired || folder_gone
                 }
-                Read::Unreadable(_) => !state.agents.remembers(&agent),
+                Read::Unreadable(_) => !state.agents.may_be_remembered(&agent, chrono::Utc::now()),
                 Read::Missing => false,
             };
         if gone {
