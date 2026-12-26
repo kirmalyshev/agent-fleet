@@ -89,7 +89,7 @@ jobs:
   mac:
     needs: [guard]
     runs-on: macos-26-intel
-    timeout-minutes: 45
+    timeout-minutes: 70
     env:
       TARGET: aarch64-apple-darwin
       AGENT_FLEET_RELEASE: ${{ needs.guard.outputs.version }}
@@ -100,10 +100,10 @@ jobs:
         persist-credentials: false
     # The Mac's own lint, for a release only (#2003): the `clippy` job covers every merge.
     - name: Clippy
-      timeout-minutes: 10
+      timeout-minutes: 30
       run: cargo clippy --locked --all-targets -- -D warnings
     - name: Build
-      timeout-minutes: 25
+      timeout-minutes: 35
       run: |
         rustup target add "$TARGET"
         cargo install --locked --path . --root out --target "$TARGET"

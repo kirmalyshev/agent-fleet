@@ -254,6 +254,8 @@ impl Rig {
 async fn hello(socket: &mut Socket) {
     assert_eq!(next(socket).await, json!({"type": "answers"}));
     assert_eq!(next(socket).await, json!({"type": "composes"}));
+    // Every agent of the rig is Claude, which takes Ctrl+J for a new line (#2093).
+    assert_eq!(next(socket).await, json!({"type": "newline", "text": "\n"}));
 }
 
 /// The next message; `Null` once the hub closed the socket.
