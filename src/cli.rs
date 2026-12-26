@@ -62,6 +62,32 @@ pub(crate) struct Cli {
     pub(crate) cmd: Cmd,
 }
 
+impl Cli {
+    /// The global flags as given, for a command this one starts, but for `--as`: each caller
+    /// says whose that command is. A new global flag is added here.
+    pub(crate) fn passed_on(&self) -> Vec<String> {
+        let mut v = vec![
+            "--instance".into(),
+            self.instance.clone(),
+            "--project".into(),
+            self.project.clone(),
+        ];
+        for (flag, val) in [
+            ("--hub", self.hub.clone()),
+            (
+                "--token-file",
+                self.token_file.as_ref().map(|p| p.display().to_string()),
+            ),
+            ("--host-name", self.host_name.clone()),
+        ] {
+            if let Some(val) = val {
+                v.extend([flag.to_string(), val]);
+            }
+        }
+        v
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
     /// Run the hub: the log, the fold and the sequencer, over HTTP + SSE.
@@ -392,8 +418,13 @@ pub(crate) enum Cmd {
         /// heavy job may run in the foreground.
         #[arg(long, required_unless_present = "heavy")]
         detach: bool,
+        /// With `--heavy`: print the queue instead: what runs, who waits and what holds the
+        /// next one.
+        #[arg(long, requires = "heavy", conflicts_with_all = ["detach", "cmd"])]
+        list: bool,
         /// The command to run, after `--`.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        // No `allow_hyphen_values`: an unknown flag here would be queued as a command.
+        #[arg(required_unless_present = "list", trailing_var_arg = true)]
         cmd: Vec<String>,
     },
     /// Hooks for agent harnesses.
@@ -1855,5 +1886,28 @@ mod tests {
         assert!(
             Cli::try_parse_from(["agent-fleet", "hook", "signal", "--bogus", "x", "-f"]).is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod run_flags {
+    #[test]
+    fn an_unknown_flag_of_run_is_refused_and_the_commands_own_pass() {
+        let parse = |line: &str| super::Cli::try_parse_from(line.split(' '));
+        for ok in [
+            "agent-fleet run --heavy -- cargo test --release",
+            "agent-fleet run --heavy cargo test --release",
+            "agent-fleet run --heavy --list",
+        ] {
+            assert!(parse(ok).is_ok(), "{ok}");
+        }
+        for refused in [
+            "agent-fleet run --heavy --lsit",
+            "agent-fleet run --heavy --verbose cargo test",
+            "agent-fleet run --heavy --list cargo",
+            "agent-fleet run --detach --list",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
     }
 }

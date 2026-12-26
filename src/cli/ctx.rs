@@ -70,26 +70,10 @@ impl tui::Fleet for Ctx {
             |_| "agent-fleet".to_string(),
             |p| p.to_string_lossy().into_owned(),
         );
-        let c = &self.cli;
-        let mut v = vec![
-            exe,
-            "--instance".into(),
-            c.instance.clone(),
-            "--project".into(),
-            c.project.clone(),
-        ];
-        for (flag, val) in [
-            ("--hub", c.hub.clone()),
-            (
-                "--token-file",
-                c.token_file.as_ref().map(|p| p.display().to_string()),
-            ),
-            ("--as", c.me.clone()),
-            ("--host-name", c.host_name.clone()),
-        ] {
-            if let Some(val) = val {
-                v.extend([flag.to_string(), val]);
-            }
+        let mut v = vec![exe];
+        v.extend(self.cli.passed_on());
+        if let Some(me) = &self.cli.me {
+            v.extend(["--as".into(), me.clone()]);
         }
         v
     }
