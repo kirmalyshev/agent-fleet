@@ -292,6 +292,7 @@ installers goes there.
 | `src/recommend.rs` | RETIRE/KEEP per agent with reasons, and the profile seat an idle agent holds while a spawn queues behind its cap; `doctor`'s `stale` finding shows it. Pure; it only recommends. |
 | `src/lead_advice.rs` | `leads` (#2009): each lead's load and status by the `[lead_limits]`, which lead new work goes to, which is not needed, and the advice on one over its limits. Pure; it starts nobody. |
 | `src/lead_watch.rs` | The host's pass that tells the coordinator and an overloaded lead each new advice on it, once until it has been inside its limits for 6 h, from the root coordinator's host; `lead_advice.json` in the data dir says what was said. |
+| `src/load_watch.rs` | The host's pass for the HIGH LOAD warning (#2367): while a heavy job runs, a minute of high load with memory short (or of very high load) is told to the job's owner and the root coordinator, once per job, with its processes. |
 | `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. Also `idle_tree`, the one rule for removing a linked tree nobody owns (#1229), which the host's disk sweep shares. |
 | `src/prs.rs` | `dev agents` and `dev prs`: open PRs, their health, and the agents on them. |
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
