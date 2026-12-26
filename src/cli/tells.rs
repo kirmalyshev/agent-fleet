@@ -45,8 +45,102 @@ pub(crate) fn read_acks(
 ) -> Vec<Envelope<Known>> {
     s.unread_for(&me.id, now)
         .into_iter()
-        .map(|(id, _)| read_ack(me, project, id))
+        .map(|(id, _)| {
+            let mut ack = read_ack(me, project, id);
+            // One time for all of them: `read --again` shows a whole read by it (#2247).
+            ack.ts = now;
+            ack
+        })
         .collect()
+}
+
+/// How many read tells `read --again` shows, more when one read marked more.
+const AGAIN: usize = 30;
+
+/// The last line of `read`: every tell it has just marked, so that output cut to its end still
+/// names them (#2247). `None` when it marked none.
+fn marked_line(marked: &[String]) -> Option<String> {
+    let (tells, them) = match marked.len() {
+        0 => return None,
+        1 => ("tell", "it"),
+        _ => ("tells", "them"),
+    };
+    Some(format!(
+        "marked read: {} {tells}: {}. See {them} again: agent-fleet read --again",
+        marked.len(),
+        marked.join(", ")
+    ))
+}
+
+/// The tells `me` read, oldest first with when each was read: by the state, and by `spooled`,
+/// the reads the hub has not got (`(tell, when)`). The last [`AGAIN`], and every one read at the
+/// same time as the earliest of those, so one `read` is never shown in part.
+fn read_tells<'a>(
+    s: &'a State,
+    me: &str,
+    spooled: &[(String, chrono::DateTime<chrono::Utc>)],
+) -> Vec<(&'a String, &'a crate::state::Msg)> {
+    let me = s.current(me);
+    let mut read: Vec<_> = s
+        .mail
+        .iter()
+        .filter_map(|(id, mail)| {
+            let at = match mail.state() {
+                crate::tell::MailState::Read { by, at } if s.current(by) == me => *at,
+                _ => spooled.iter().find(|(tell, _)| tell == id)?.1,
+            };
+            Some((at, mail.msg.since, id, &mail.msg))
+        })
+        .collect();
+    read.sort_by_key(|r| (r.0, r.1, r.2));
+    if let Some(first) = read.len().checked_sub(AGAIN) {
+        let cut = read[first].0;
+        read.retain(|r| r.0 >= cut);
+    }
+    read.into_iter().map(|(_, _, id, m)| (id, m)).collect()
+}
+
+/// The `msg.read`s of `me` in the spool at `path`: `(tell, when)`.
+fn spooled_reads(path: &std::path::Path, me: &str) -> Vec<(String, chrono::DateTime<chrono::Utc>)> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<crate::event::Event>(l).ok())
+        .filter(|e| e.actor.id == me)
+        .filter_map(|e| match e.body {
+            crate::event::Body::Known(Known::MsgRead(_)) => Some((e.re?, e.ts)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `read --again`: it writes nothing.
+async fn read_again(ctx: &Ctx, me: &Actor) -> Result<()> {
+    let spooled = spooled_reads(&ctx.paths.spool(), &me.id);
+    // Said before the state is asked for: with the hub away there may be none to show.
+    if !spooled.is_empty() {
+        println!(
+            "the hub has not got {} msg.read yet (spooled, replays on the next write): {}",
+            spooled.len(),
+            spooled
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let state = ctx.state_to_show().await?;
+    let read = read_tells(&state, &me.id, &spooled);
+    if read.is_empty() && spooled.is_empty() {
+        println!("no read tells in the last 24 h");
+    }
+    let dir = files::received(&ctx.paths.dir);
+    for (id, m) in read {
+        let mut m = m.clone();
+        m.text = files::named(&dir, &m.text, chrono::Utc::now());
+        println!("{}", crate::tell::mail_line(id, &m));
+    }
+    Ok(())
 }
 
 /// `me`'s `msg.read` of tell `id`.
@@ -107,10 +201,13 @@ async fn answer_board(ctx: &Ctx, kind: &str, reference: &str, text: &str) -> Res
 }
 
 pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
-    let Cmd::Read = &ctx.cli.cmd else {
+    let Cmd::Read { again } = &ctx.cli.cmd else {
         unreachable!()
     };
     let me = ctx.me().await?;
+    if *again {
+        return read_again(ctx, &me).await;
+    }
     ack_shown(ctx, &me).await?;
     let mut state = ctx.state_to_show().await?;
     let now = chrono::Utc::now();
@@ -131,11 +228,23 @@ pub(crate) async fn read(ctx: &Ctx) -> Result<()> {
         println!("{}", crate::tell::mail_line(id, m));
     }
     // One whose file is still to come stays unread: its ring brings the path.
+    let mut marked = Vec::new();
     for ack in read_acks(&state, &me, &ctx.cli.project, now) {
         if ack.re.as_ref().is_some_and(|id| waiting.contains(id)) {
             continue;
         }
-        ctx.write(ack).await?;
+        let name = ack.re.as_ref().and_then(|id| state.mail.get(id)).map(|m| {
+            let m = &m.msg;
+            format!("{} {} {}", short(&m.from), m.kind, m.reference)
+        });
+        // A refused write ends the command: those marked before it are still named.
+        ctx.write(ack)
+            .await
+            .with_context(|| marked_line(&marked).unwrap_or_else(|| "msg.read".into()))?;
+        marked.extend(name);
+    }
+    if let Some(line) = marked_line(&marked) {
+        println!("{line}");
     }
     Ok(())
 }
@@ -312,6 +421,39 @@ fn ready_text(slug: &str, pr: u64, said: &str, head: Option<&str>) -> Result<Str
     ))
 }
 
+/// `State::ready_owner` over the trees reported in the last day, not the whole log. `None` also
+/// when the hub does not give them: the tell goes on.
+async fn owner_of_ready(
+    ctx: &Ctx,
+    state: &state::State,
+    slug: &str,
+    pr: u64,
+    me: &str,
+    said: &str,
+) -> Option<String> {
+    if !state.lead_or_root(me) {
+        return None;
+    }
+    let sha = state::sha_of(said)?;
+    let since = chrono::Utc::now() - chrono::Duration::days(1);
+    let events = ctx
+        .client()
+        .ok()?
+        .events_of(&["worktree.state"], crate::room::cursor(state, since))
+        .await
+        .ok()?;
+    let seen: Vec<_> = events
+        .into_iter()
+        .filter_map(|e| match e.body {
+            event::Body::Known(Known::WorktreeState(w)) => Some(w),
+            _ => None,
+        })
+        .collect();
+    state
+        .ready_owner(slug, pr, me, &sha, &seen)
+        .map(str::to_string)
+}
+
 pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     let Cmd::Tell {
         agent,
@@ -419,7 +561,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         let Some((slug, n)) = named else {
             anyhow::bail!("{}", ready_unmatched(reference, repo));
         };
-        let gh = crate::gh::bin();
+        let gh = crate::forge::github::bin();
         match crate::tick::not_a_pr(&gh, &slug, n).await {
             Some(crate::tick::NotAPr::Number) => {
                 anyhow::bail!("READY refused: {slug}#{n} is not a pull request; name the PR")
@@ -431,6 +573,15 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         }
         let head = crate::merge::live_head(&gh, &slug, n).await.ok();
         said = ready_text(&slug, n, &said, head.as_deref()).map_err(anyhow::Error::msg)?;
+        // #2252: a lead that tells a worker's READY before the worker did becomes the author.
+        if replica.is_none()
+            && let Some(owner) = owner_of_ready(ctx, &state, &slug, n, &me.id, &said).await
+        {
+            anyhow::bail!(
+                "READY refused: the head stands in {}'s tree: the READY is theirs to send; pass it on as INFO",
+                short(&owner)
+            );
+        }
         if replica.is_none() {
             note = state.ready_note(&slug, n, &me.id, chrono::Utc::now());
         }
@@ -568,6 +719,12 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ready_of_the_pr_form_is_refused_as_naming_no_pull_request() {
+        let why = ready_unmatched("team/app#pr2", Some("team/app"));
+        assert!(why.contains("<owner/repo>#<pr>"), "{why}");
+    }
 
     /// #1268: a READY whose reference lacks the owner started no review and nobody was told. Its
     /// refusal gives the right form, filled in only as far as the reference and the sender's own
@@ -729,6 +886,78 @@ mod tests {
         assert!(now - u.delivered >= host::retransmit_after(u.rings));
         // Another agent's read acks nothing of b's.
         assert!(read_acks(&s, &agent("agent:h/s/c"), "p", now).is_empty());
+    }
+
+    #[test]
+    fn read_again_shows_the_last_30_and_never_one_read_in_part() {
+        let t0 = Utc::now();
+        let at = |m: i64| t0 + chrono::Duration::minutes(m);
+        let agent = |id: &str| Actor {
+            kind: ActorKind::Agent,
+            id: id.into(),
+        };
+        let mut s = State::default();
+        let tell = |s: &mut State, n: usize, read: Option<i64>| {
+            let id = format!("t{n:02}");
+            let from = agent("agent:h/s/lead");
+            let sent = Known::MsgSent(MsgSent {
+                to: "agent:h/s/b".into(),
+                kind: "GO".into(),
+                reference: format!("o/r#{n}"),
+                text: "go".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            let mut e = Envelope::new(from, "p", sent);
+            e.id = id.clone();
+            s.apply(&e.into_event());
+            if let Some(m) = read {
+                let mut ack = read_ack(&agent("agent:h/s/b"), "p", &id);
+                ack.ts = at(m);
+                s.apply(&ack.into_event());
+            }
+        };
+        let ids = |s: &State, spooled: &[(String, chrono::DateTime<Utc>)]| -> Vec<String> {
+            let read = read_tells(s, "agent:h/s/b", spooled);
+            read.iter().map(|(id, _)| (*id).clone()).collect()
+        };
+        for n in 0..40 {
+            tell(&mut s, n, Some(n as i64));
+        }
+        assert_eq!(ids(&s, &[])[..2], ["t10", "t11"]);
+        assert_eq!(ids(&s, &[]).len(), 30);
+        // One read of 34, then one tell read by the hook: the 34 are all still shown.
+        for n in 40..74 {
+            tell(&mut s, n, Some(100));
+        }
+        assert_eq!(ids(&s, &[]).len(), 34);
+        tell(&mut s, 74, Some(101));
+        assert_eq!(ids(&s, &[]).len(), 35);
+        // Unread to the state, read by a `msg.read` still in the spool.
+        tell(&mut s, 75, None);
+        let spooled = [("t75".to_string(), at(102))];
+        assert_eq!(ids(&s, &spooled).last().unwrap(), "t75");
+        assert!(read_tells(&s, "agent:h/s/c", &[]).is_empty());
+    }
+
+    #[test]
+    fn the_marked_line_names_every_tell_and_how_to_see_it_again() {
+        assert_eq!(marked_line(&[]), None);
+        assert_eq!(
+            marked_line(&["lead GO o/r#1".into()]).unwrap(),
+            "marked read: 1 tell: lead GO o/r#1. See it again: agent-fleet read --again"
+        );
+        let thirty: Vec<String> = (0..30).map(|n| format!("lead GO o/r#{n}")).collect();
+        let line = marked_line(&thirty).unwrap();
+        assert!(
+            line.starts_with("marked read: 30 tells: lead GO o/r#0, "),
+            "{line}"
+        );
+        assert!(
+            line.ends_with("lead GO o/r#29. See them again: agent-fleet read --again"),
+            "{line}"
+        );
+        assert!(!line.contains('\n'));
     }
 
     #[test]

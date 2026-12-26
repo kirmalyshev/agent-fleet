@@ -3,6 +3,7 @@
 //! the pane is the restart's (`Phase::holds_pane`) nothing else types into it and its shell is
 //! no news: no `agent.down`, no at-shell report. The shell keeps the environment it exported.
 
+use crate::pane_shell::{not_started, pane_interrupt, program_missing};
 use std::collections::HashSet;
 
 use super::*;
@@ -360,18 +361,7 @@ impl Host {
             Ok(v) => v["process_info"].clone(),
             Err(e) => return refuse(format!("its processes cannot be read: {e:#}")),
         };
-        let mut procs: Vec<(Value, Vec<String>)> = info["foreground_processes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| {
-                let argv: Vec<String> = serde_json::from_value(p["argv"].clone()).ok()?;
-                let args = crate::restart::program_args(kind, &argv)?.to_vec();
-                Some((p.clone(), args))
-            })
-            .collect();
-        procs.sort_by_key(|(p, _)| p["pid"] != info["foreground_process_group_id"]);
-        Ok(procs)
+        Ok(procs_of(&info, kind))
     }
 
     pub(super) async fn restart_plan(
@@ -514,7 +504,9 @@ impl Host {
         self.restart_move(id, Move::Start);
         self.restart_start(agent, pane, &plan).await?;
         self.restart_move(id, Move::Started);
-        self.restart_prove(agent, pane, &plan).await
+        self.restart_prove(agent, pane, &plan).await?;
+        self.record_restart(agent, pane).await;
+        Ok(())
     }
 
     /// Records the way back, then sends `/exit`. The caller holds the typing lock.
@@ -577,7 +569,24 @@ impl Host {
         }
     }
 
+    /// The resume typed into the pane, with one new try when the program is not there (#2237).
     async fn restart_start(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
+        let mux = &self.cfg.mux;
+        self.restart_typed(agent, pane, plan).await?;
+        if !program_missing(mux, pane).await {
+            return Ok(());
+        }
+        pane_interrupt(mux, pane, short(agent))
+            .await
+            .map_err(|e| Stop::Fail(format!("the resume did not start: {e:#}")))?;
+        self.restart_typed(agent, pane, plan).await?;
+        if program_missing(mux, pane).await {
+            return Err(Stop::Fail(not_started(mux, pane).await));
+        }
+        Ok(())
+    }
+
+    async fn restart_typed(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
         let params = json!({
             "name": short(agent),
             "kind": plan.kind,
@@ -669,6 +678,23 @@ impl Host {
         }
         Ok(())
     }
+}
+
+/// The `kind` processes in the foreground of a pane's `process_info`, with the arguments each
+/// was given, the group's leader first.
+pub(super) fn procs_of(info: &Value, kind: &str) -> Vec<(Value, Vec<String>)> {
+    let mut procs: Vec<(Value, Vec<String>)> = info["foreground_processes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let argv: Vec<String> = serde_json::from_value(p["argv"].clone()).ok()?;
+            let args = crate::restart::program_args(kind, &argv)?.to_vec();
+            Some((p.clone(), args))
+        })
+        .collect();
+    procs.sort_by_key(|(p, _)| p["pid"] != info["foreground_process_group_id"]);
+    procs
 }
 
 /// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
@@ -769,6 +795,9 @@ mod tests {
         below: String,
         argv: bool,
         args: Vec<String>,
+        /// `agent.get` is never answered; `gets` counts them.
+        mute: bool,
+        gets: u32,
         /// `/exit` leaves the program there: with `dialog` it shows claude's exit dialog.
         stays: bool,
         dialog: bool,
@@ -881,7 +910,8 @@ mod tests {
                 }
                 "agent.rename" => json!({}),
                 "agent.list" => json!({ "agents": [self.agent()] }),
-                m => panic!("unexpected herdr call {m}"),
+                // Refused, not silence: a new call of the host fails its test at once.
+                _ => return Err("unknown_method"),
             })
         }
 
@@ -925,6 +955,13 @@ mod tests {
                 let start_ms = fake.lock().unwrap().start_ms;
                 if method == "agent.start" {
                     tokio::time::sleep(Duration::from_millis(start_ms)).await;
+                }
+                if method == "agent.get" {
+                    let mut f = fake.lock().unwrap();
+                    f.gets += 1;
+                    if f.mute {
+                        return;
+                    }
                 }
                 let answer = fake.lock().unwrap().answer(&method, &req["params"]);
                 let reply = match answer {
@@ -972,6 +1009,8 @@ mod tests {
             args: ["--model", "opus", "--resume", "old", "--", "go"]
                 .map(String::from)
                 .into(),
+            mute: false,
+            gets: 0,
             stays: false,
             dialog: false,
             start_fails: false,
@@ -1090,6 +1129,152 @@ mod tests {
             let down = |k: &Known| matches!(k, Known::AgentDown(_));
             self.events().iter().filter(|k| down(k)).count()
         }
+    }
+
+    fn settings_args() -> Vec<String> {
+        let file = crate::tmpdir::dir(AGENT)
+            .unwrap()
+            .join("fleet-settings.json");
+        let file = file.to_string_lossy();
+        ["--model", "opus", "--settings", &file, "--resume", "old"]
+            .map(String::from)
+            .into()
+    }
+
+    /// The log says this host spawned `a` into `pane`.
+    fn spawned_into(f: &Fx, pane: &str) {
+        let by = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let request: SpawnRequested = serde_json::from_value(json!({
+            "name": "a", "agent": AGENT, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let asked = Envelope::new(by(), "p", Known::SpawnRequested(Box::new(request)));
+        let id = asked.id.clone();
+        f.append(asked.into_event());
+        let answer = crate::event::SpawnResult {
+            agent: AGENT.into(),
+            ok: true,
+            pane: Some(pane.into()),
+            worktree: None,
+            error: None,
+            branch: None,
+        };
+        let mut answered = Envelope::new(by(), "p", Known::SpawnResult(answer));
+        answered.re = Some(id);
+        f.append(answered.into_event());
+    }
+
+    async fn kept_record(f: &Fx) -> crate::starts::Read {
+        f.host.keep_starts(&mut Default::default()).await;
+        crate::starts::read(&f.host.cfg.data_dir, AGENT)
+    }
+
+    #[tokio::test]
+    async fn an_agent_already_up_with_the_fleets_settings_is_recorded_from_its_arguments() {
+        let f = fx(|f| f.args = settings_args()).await;
+        let crate::starts::Read::Found(r) = kept_record(&f).await else {
+            panic!("no record");
+        };
+        assert_eq!(r.args, Some(settings_args()[2..4].to_vec()));
+        assert_eq!(r.model.as_deref(), Some("opus"));
+        assert_eq!(r.origin, crate::starts::Origin::Fleet);
+        assert_eq!(r.fleet_session.as_deref(), Some("s1"));
+        assert!(r.lost.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_agent_already_up_that_runs_bare_gets_no_record_and_is_read_once() {
+        let f = fx(|_| {}).await;
+        spawned_into(&f, "w:1");
+        let mut looked = Default::default();
+        let gets = || f.fake.lock().unwrap().gets;
+        let before = gets();
+        f.host.keep_starts(&mut looked).await;
+        let first = gets() - before;
+        f.host.keep_starts(&mut looked).await;
+        assert_eq!(
+            gets() - before - first,
+            1,
+            "only its session is asked again"
+        );
+        assert!(first > 1);
+        assert_eq!(
+            crate::starts::read(&f.host.cfg.data_dir, AGENT),
+            crate::starts::Read::Missing
+        );
+    }
+
+    #[tokio::test]
+    async fn a_herdr_that_does_not_answer_ends_the_pass_at_the_first_call() {
+        let f = fx(|_| {}).await;
+        let second = json!({ "name": "b", "pane_id": "w:2", "agent": "claude",
+            "agent_status": "idle", "agent_session": { "value": "s2" } });
+        f.host.agent_up("w:2", &second).await;
+        let before = {
+            let mut fake = f.fake.lock().unwrap();
+            fake.mute = true;
+            fake.gets
+        };
+        f.host.keep_starts(&mut Default::default()).await;
+        assert_eq!(f.fake.lock().unwrap().gets - before, 1);
+    }
+
+    #[tokio::test]
+    async fn the_proved_session_follows_clear_and_no_program_without_the_settings() {
+        let f = fx(|f| f.args = settings_args()).await;
+        let proved = |read: crate::starts::Read| match read {
+            crate::starts::Read::Found(r) => r.fleet_session,
+            other => panic!("{other:?}"),
+        };
+        let runs = |args: Vec<String>, session: &str| {
+            let mut fake = f.fake.lock().unwrap();
+            fake.args = args;
+            fake.session = Some(session.into());
+        };
+        let bare = |id: &str| vec!["--resume".to_string(), id.to_string()];
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s1"));
+
+        // `/clear` in the program the fleet runs.
+        runs(settings_args(), "s2");
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
+
+        // A person's own session in the pane, under the agent's name.
+        runs(bare("theirs"), "theirs");
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
+
+        // A bare resume, of the same id and then cleared.
+        runs(bare("s2"), "s2");
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
+        runs(bare("s2"), "s3");
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
+
+        // Arguments that cannot be read leave it.
+        runs(settings_args(), "s4");
+        f.fake.lock().unwrap().argv = false;
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
+    }
+
+    #[tokio::test]
+    async fn a_restart_is_a_start_and_is_recorded() {
+        let f = fx(|f| f.args = settings_args()).await;
+        let data = f.host.cfg.data_dir.clone();
+        let old = crate::starts::Record {
+            agent: AGENT.into(),
+            kind: "claude".into(),
+            origin: crate::starts::Origin::Fleet,
+            ..Default::default()
+        };
+        crate::starts::save(&data, &old);
+        let done = f.restart().await;
+        assert_eq!(done.outcome, RestartOutcome::Restarted, "{}", done.text);
+        let crate::starts::Read::Found(r) = crate::starts::read(&data, AGENT) else {
+            panic!("no record");
+        };
+        assert!(r.at.is_some());
     }
 
     #[tokio::test]
