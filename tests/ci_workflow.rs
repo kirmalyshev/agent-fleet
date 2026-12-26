@@ -453,6 +453,12 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
     // Killed in the middle of a line, as for want of memory.
     assert!(!run("printf 'test a::half'; exit 137", fine).0);
     assert!(!run(fine, "exit 101").0);
+    // #2306: what a test leaves in its TMPDIR is red, from either run, and is named.
+    let leaves = "mkdir \"$TMPDIR/left-by-a-test\"";
+    for (bins, others) in [(leaves, fine), (fine, leaves)] {
+        let (ok, said) = run(bins, others);
+        assert!(!ok && said.contains("left-by-a-test"), "{said}");
+    }
 }
 
 /// #1563: what a pull request built must never be what `main` restores.
