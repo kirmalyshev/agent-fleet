@@ -309,11 +309,13 @@ async fn store(
 
 /// The nearest agent program above this process: the one whose status line this is.
 fn program_above() -> Option<u32> {
-    let procs = crate::scan::Procs::read();
-    let mut pid = std::process::id();
+    nearest_program(&crate::scan::Procs::read(), std::process::id())
+}
+
+fn nearest_program(procs: &crate::scan::Procs, mut pid: u32) -> Option<u32> {
     for _ in 0..16 {
         pid = procs.0.get(&pid)?.ppid;
-        if crate::program::Program::of(&procs.0.get(&pid)?.name).is_some() {
+        if crate::program::Program::of_process(&procs.0.get(&pid)?.name).is_some() {
             return Some(pid);
         }
     }
@@ -361,6 +363,42 @@ fn store_limits(input: &[u8], file: &Path) {
 mod tests {
     use super::*;
     use crate::program::{Program, account::Quota};
+
+    #[test]
+    fn the_status_line_s_program_is_the_nearest_agent_above_it() {
+        let proc = |ppid, name: &str| crate::platform::Proc {
+            ppid,
+            name: name.into(),
+            cpu_ms: 0,
+            rss_kb: 0,
+            cwd: None,
+            deleted: false,
+            args: None,
+            started: None,
+            start: None,
+            pgid: None,
+            sid: None,
+            zombie: false,
+            service: None,
+        };
+        let claude = crate::program::claude::CLAUDE.process;
+        // The pane's program (2), a shell of its own, a second one it started (4), its hook.
+        let procs = crate::scan::Procs(
+            [
+                (2, proc(1, claude)),
+                (3, proc(2, "sh")),
+                (4, proc(3, claude)),
+                (5, proc(4, "sh")),
+                (6, proc(5, "agent-fleet")),
+                (7, proc(2, "agent-fleet")),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        assert_eq!(nearest_program(&procs, 6), Some(4));
+        assert_eq!(nearest_program(&procs, 7), Some(2));
+        assert_eq!(nearest_program(&procs, 2), None);
+    }
 
     #[test]
     fn codex_skips_a_big_file_to_its_tail() {
