@@ -12,6 +12,11 @@ use super::{Profile, blocking_screen, expand_tilde, input_box_shows, input_box_w
 use crate::event::*;
 use crate::host::Host;
 use crate::mux::{FirstRun, Mux, herdr_call};
+pub(super) use crate::pane_shell::{
+    CONFIRM_TRIES, INPUT_RETRY_WAIT, INPUT_SETTLE, arithmetic_confirmation, not_started,
+    pane_input, pane_interrupt, pane_wait_marker, permanent_pane_error, program_missing,
+    screen_tail, screen_text, shell_alone,
+};
 use crate::program::start::{BeforeBrief, before_brief};
 
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
@@ -137,24 +142,8 @@ const BUSY_TRIES: u32 = 10;
 const BUSY_WAIT: Duration = Duration::from_secs(2);
 const READY_PROBES: u32 = 30;
 const READY_WAIT: Duration = Duration::from_secs(60);
-const INPUT_SETTLE: Duration = Duration::from_millis(250);
-const INPUT_RETRY_WAIT: Duration = Duration::from_millis(100);
-const CONFIRM_TRIES: u32 = 5;
 /// The brief is sent only once an agent that never went `working` is re-sent to.
 const STARTED: [&str; 3] = ["working", "blocked", "done"];
-
-/// `line` typed into the pane's shell as one input submission. One submission keeps a terminal
-/// control reply from landing between the text and Enter. The caller retries: permanent herdr
-/// API errors must not hide inside a retry loop here.
-async fn pane_input(sock: &Mux, pane: &str, line: &str) -> Result<()> {
-    herdr_call(
-        sock,
-        "pane.send_input",
-        json!({ "pane_id": pane, "text": line, "keys": ["enter"] }),
-    )
-    .await
-    .map(|_| ())
-}
 
 /// #799: herdr typed the agent's command and a loaded pane lost the head of the bracketed-paste
 /// end, so the shell got the command with a stray `~` on its end (`claude … --flag~`). True when
@@ -164,99 +153,6 @@ pub(super) fn mangled_start(kind: &str, screen: &str) -> bool {
         .lines()
         .map(str::trim_end)
         .any(|l| l.ends_with('~') && l.contains(kind))
-}
-
-/// An error a retry cannot fix: the pane or method is gone, or herdr rejected the request shape.
-fn permanent_pane_error(e: &anyhow::Error) -> bool {
-    let s = e.to_string();
-    [
-        "pane_not_found",
-        "unknown_method",
-        "invalid_params",
-        "invalid_key",
-        "invalid_request",
-        // Orca's (`mux/orca.rs`): its terminal is gone.
-        "terminal_not_found",
-    ]
-    .iter()
-    .any(|code| s.contains(code))
-}
-
-async fn pane_ctrl_c(sock: &Mux, pane: &str) -> Result<()> {
-    herdr_call(
-        sock,
-        "pane.send_keys",
-        json!({ "pane_id": pane, "keys": ["ctrl+c"] }),
-    )
-    .await
-    .map(|_| ())
-}
-
-/// ctrl-c is load-bearing cleanup, so a transient submission failure is retried and a permanent
-/// one fails fast; its success is never silently ignored.
-pub(super) async fn pane_ctrl_c_retried(sock: &Mux, pane: &str) -> Result<()> {
-    let mut err = anyhow!("pane.send_keys never ran");
-    for _ in 0..CONFIRM_TRIES {
-        match pane_ctrl_c(sock, pane).await {
-            Ok(()) => return Ok(()),
-            Err(e) if permanent_pane_error(&e) => {
-                return Err(e.context("ctrl-c rejected permanently"));
-            }
-            Err(e) => {
-                err = e;
-                tokio::time::sleep(INPUT_RETRY_WAIT).await;
-            }
-        }
-    }
-    Err(err.context("ctrl-c never reached the pane"))
-}
-
-async fn pane_wait_marker(sock: &Mux, pane: &str, marker: &str) -> Result<()> {
-    herdr_call(
-        sock,
-        "pane.wait_for_output",
-        json!({
-            "pane_id": pane,
-            "source": "recent_unwrapped",
-            "lines": 80,
-            "match": { "type": "substring", "value": marker },
-            "timeout_ms": 2_000,
-        }),
-    )
-    .await
-    .map(|_| ())
-}
-
-/// A confirmation whose output is arithmetic the shell performs, never text the typed command
-/// already contains. Split-string output can survive exactly the corruption it is meant to catch
-/// (two quoted halves losing their separating space still print the same concatenation); the sum
-/// cannot: the echoed command holds only the operands, and losing or corrupting the operator or an
-/// operand yields a different number or no output. A setup may add parameter expansions that make
-/// the arithmetic invalid unless the required shell state really holds, so a command separator
-/// smuggled in by a terminal reply cannot detach the confirmation from that state. Markers depend
-/// on the agent, use and attempt, so an old line is vanishingly unlikely to satisfy a new wait.
-fn arithmetic_confirmation(
-    agent: &str,
-    use_: &str,
-    attempt: u32,
-    arithmetic_guard: &str,
-) -> (String, String) {
-    let mut hash = 0xcbf29ce484222325u64;
-    for b in agent
-        .bytes()
-        .chain(use_.bytes())
-        .chain(attempt.to_be_bytes())
-    {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let target = 1_000_000_000_000_000 + hash % 7_000_000_000_000_000;
-    let left = target / 2 + 123_457;
-    let right = target - left;
-    (
-        target.to_string(),
-        format!("command printf '%s\\n' \"$(({left} + {right}{arithmetic_guard}))\""),
-    )
 }
 
 fn readiness_probe(agent: &str, attempt: u32) -> (String, String) {
@@ -282,9 +178,8 @@ fn confirmed_line(
 /// Wait until the pane's shell has executed one complete disposable probe, then let it consume
 /// whatever startup input was already queued and ctrl-c the resulting partial line. No ctrl-c is
 /// sent before that first success: a shell still running its startup files may be slow, and
-/// interrupting startup can remove the very PATH/environment setup the agent needs. The ctrl-c's
-/// result is checked, and the next real line is submitted immediately after it — a sleep here
-/// would only widen the race for a late terminal reply to land between cleanup and use.
+/// interrupting startup can remove the very PATH/environment setup the agent needs. The ctrl-c
+/// is proved taken (`pane_interrupt`) before anything else is typed.
 pub(super) async fn pane_ready(sock: &Mux, pane: &str, agent: &str) -> Result<()> {
     let deadline = tokio::time::Instant::now() + READY_WAIT;
     let mut err = anyhow!("pane readiness probe never ran");
@@ -307,7 +202,7 @@ pub(super) async fn pane_ready(sock: &Mux, pane: &str, agent: &str) -> Result<()
         match pane_wait_marker(sock, pane, &marker).await {
             Ok(()) => {
                 tokio::time::sleep(INPUT_SETTLE).await;
-                pane_ctrl_c_retried(sock, pane)
+                pane_interrupt(sock, pane, agent)
                     .await
                     .context("ctrl-c after the readiness probe")?;
                 return Ok(());
@@ -338,9 +233,9 @@ pub(super) async fn pane_run_confirmed(
     let mut err = anyhow!("confirmed shell setup never ran");
     for attempt in 0..CONFIRM_TRIES {
         if attempt > 0 {
-            pane_ctrl_c_retried(sock, pane)
+            pane_interrupt(sock, pane, agent)
                 .await
-                .context("ctrl-c before shell setup retry")?;
+                .with_context(|| format!("ctrl-c before the retry of {use_}"))?;
         }
         let (marker, line) = confirmed_line(agent, use_, attempt, setup, arithmetic_guard);
         match pane_input(sock, pane, &line).await {
@@ -551,47 +446,6 @@ pub(super) async fn brief_send(
             }
         }
     }
-}
-
-/// The last non-blank lines of the pane's visible screen: a brief that never lands names its own
-/// cause (a dialog, a login, a crash) in `spawn.result`.
-/// At most `LINES` lines and `BYTES` bytes (its end kept), so the failure's 4 KiB `tail` still
-/// holds the cause in front of it: a 200-column rule of `─` is 600 bytes.
-pub(super) async fn screen_tail(sock: &Mux, pane: &str) -> String {
-    const LINES: usize = 15;
-    const BYTES: usize = 2048;
-    match screen_text(sock, pane).await {
-        Ok(text) => {
-            let lines: Vec<&str> = text
-                .lines()
-                .map(str::trim_end)
-                .filter(|l| !l.is_empty())
-                .collect();
-            if lines.is_empty() {
-                return "(the screen is blank)".into();
-            }
-            let screen = lines[lines.len().saturating_sub(LINES)..].join("\n");
-            if screen.len() <= BYTES {
-                return screen;
-            }
-            format!("…{}", crate::cmdline::tail_bytes(&screen, BYTES))
-        }
-        Err(e) => format!("(unreadable: {e:#})"),
-    }
-}
-
-/// The pane's whole visible screen, plain text; an error when herdr cannot read it.
-pub(super) async fn screen_text(sock: &Mux, pane: &str) -> Result<String> {
-    let v = herdr_call(
-        sock,
-        "pane.read",
-        json!({ "pane_id": pane, "source": "visible", "strip_ansi": true }),
-    )
-    .await?;
-    v["read"]["text"]
-        .as_str()
-        .map(str::to_string)
-        .context("no read.text in herdr's reply")
 }
 
 #[cfg(test)]

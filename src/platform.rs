@@ -270,6 +270,11 @@ pub(crate) mod pty {
             assert!(set, "something keeps reading the test's terminal");
         }
 
+        /// What the terminal shows, as it comes.
+        pub(crate) fn output(&self) -> File {
+            self.master.try_clone().unwrap()
+        }
+
         pub(crate) fn type_in(&mut self, text: &str) {
             self.master.write_all(text.as_bytes()).unwrap();
         }
