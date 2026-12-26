@@ -404,7 +404,6 @@ impl Host {
         pane: &str,
         run: InPane,
     ) -> Option<Record> {
-        let data = &self.cfg.data_dir;
         let names: Vec<&str> = state.scratch_names(agent).collect();
         let scratch_dirs: Vec<PathBuf> =
             names.iter().filter_map(|a| crate::tmpdir::dir(a)).collect();
