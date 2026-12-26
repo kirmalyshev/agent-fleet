@@ -309,10 +309,11 @@ fn can_be_news(e: &event::Event) -> bool {
 }
 
 /// Holds until the hub has an event after `after` that can be news, at most `limit`: the state is
-/// megabytes on a busy fleet, and is not read in between.
-async fn wait_for_news(ctx: &Ctx, after: Option<&str>, limit: Duration) {
+/// megabytes on a busy fleet, and is not read in between. `true`: such an event came.
+async fn wait_for_news(ctx: &Ctx, after: Option<&str>, limit: Duration) -> bool {
     let Ok(client) = ctx.client() else {
-        return tokio::time::sleep(RETRY).await;
+        tokio::time::sleep(RETRY).await;
+        return false;
     };
     // The error only ends the stream.
     let woken = client.follow(after, |e| match can_be_news(&e) {
@@ -328,6 +329,7 @@ async fn wait_for_news(ctx: &Ctx, after: Option<&str>, limit: Duration) {
         }
     });
     let _ = held.await;
+    news
 }
 
 pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
@@ -374,6 +376,7 @@ pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
             return Ok(());
         }
         let left = WAIT.saturating_sub(started.elapsed()).min(LOOK);
+        // Read after either end: a lost hub may have had news meanwhile.
         wait_for_news(ctx, state.last.as_deref(), left).await;
         // A hub that restarts is waited out.
         if let Ok(next) = ctx.state_to_show().await {
@@ -657,6 +660,105 @@ mod tests {
         let why = refuses_call_off(&s, CALL_OFF, &task).unwrap();
         assert!(why.contains("Done: added."), "{why}");
         assert_eq!(refuses_call_off(&s, "FYI", &task), None);
+    }
+
+    /// Forwards `listener`'s connections to `hub`; aborted, it cuts them all, as a hub that dies.
+    fn gate(
+        listener: tokio::net::TcpListener,
+        hub: std::net::SocketAddr,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut open = tokio::task::JoinSet::new();
+            while let Ok((mut from, _)) = listener.accept().await {
+                open.spawn(async move {
+                    let Ok(mut to) = tokio::net::TcpStream::connect(hub).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                });
+            }
+        })
+    }
+
+    /// The wait on the hub's events: it ends at news, not at another event, and neither hangs on a
+    /// hub that goes away nor misses what was written meanwhile.
+    #[tokio::test]
+    async fn the_wait_ends_at_news_and_outlives_a_hub_that_goes_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct = listener.local_addr().unwrap();
+        let store = crate::store::Store::open(&dir.path().join("hub.db")).unwrap();
+        let app = hub::router(hub::Hub::new(store).unwrap(), "tok".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let through = front.local_addr().unwrap();
+        let open = gate(front, direct);
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let ctx = |at: std::net::SocketAddr| {
+            let base = format!("http://{at}");
+            let args = ["agent-fleet", "--hub", &base, "--token-file"];
+            let mut args = args.to_vec();
+            args.extend([token.to_str().unwrap(), "follow", "x"]);
+            Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths {
+                    dir: dir.path().to_path_buf(),
+                },
+            }
+        };
+        let (waiter, writer) = (ctx(through), ctx(direct));
+        let write = async |body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: ROOT.into(),
+            };
+            let e = Envelope::new(actor, "s", body).task("task:s/q");
+            writer.client().unwrap().write_unspooled(&e).await.unwrap();
+            e.id
+        };
+        let other = || {
+            Known::AgentRole(event::AgentRole {
+                agent: ROOT.into(),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            })
+        };
+        let first = write(other()).await;
+        let soon = Duration::from_millis(300);
+        let limit = Duration::from_secs(30);
+
+        // Another event is no news: held to the limit.
+        let started = std::time::Instant::now();
+        let (news, _) = tokio::join!(wait_for_news(&waiter, Some(&first), 2 * soon), async {
+            write(other()).await
+        });
+        assert!(!news && started.elapsed() >= 2 * soon);
+
+        // News during the wait ends it.
+        let started = std::time::Instant::now();
+        let (news, asked) = tokio::join!(wait_for_news(&waiter, Some(&first), limit), async {
+            tokio::time::sleep(soon).await;
+            write(question("q?")).await
+        });
+        assert!(news && started.elapsed() < RETRY);
+
+        // The hub goes away during the wait: back to the caller after a pause, not held.
+        let started = std::time::Instant::now();
+        let (news, _) = tokio::join!(wait_for_news(&waiter, Some(&asked), limit), async {
+            tokio::time::sleep(soon).await;
+            open.abort();
+        });
+        assert!(!news && started.elapsed() < 2 * RETRY);
+
+        // What was written while it was away ends the first wait after it is back.
+        write(question("and?")).await;
+        let front = tokio::net::TcpListener::bind(through).await.unwrap();
+        let open = gate(front, direct);
+        assert!(wait_for_news(&waiter, Some(&asked), limit).await);
+        open.abort();
+        server.abort();
     }
 
     #[test]
