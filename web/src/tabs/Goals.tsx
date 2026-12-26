@@ -480,6 +480,28 @@ function Facts({goal, now}: {goal: GoalPage; now: number}) {
   );
 }
 
+/** What waits for somebody else than the person: shown, with nothing to press. */
+function WaitsForOthers({others}: {others: GoalPage['others']}) {
+  if (!others.length) return null;
+  return (
+    <Section title="Waits for others">
+      <Card padding={0}>
+        <List hasDividers density="balanced">
+          {others.map(o => (
+            <ListItem
+              key={o.id}
+              align="first-line"
+              startContent={<Shape state="idle" label="waits" />}
+              label={<Words>{o.what}</Words>}
+              description={<Dim>{`waits for ${o.on} since ${day(o.since)}${o.followed === false ? ', nobody follows it' : ''}`}</Dim>}
+            />
+          ))}
+        </List>
+      </Card>
+    </Section>
+  );
+}
+
 const KINDS = [['blocked', 'Blocked', 'stuck'], ['working', 'In work', 'working'], ['todo', 'Not started', 'idle'], ['done', 'Done', 'done']] as const;
 /** How many of a group show before "n more". */
 const CAP = 5;
@@ -612,6 +634,7 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
       <WaitsForYou goal={goal} board={board} token={token} now={now} />
       <LeadCard goal={goal} paneOf={paneOf} now={now} />
       <Facts goal={goal} now={now} />
+      <WaitsForOthers others={goal.others} />
       {isReword && <Reword goal={goal} token={token} onClose={() => setReword(false)} />}
       <Tasks tasks={goal.tasks} lead={goal.lead} board={board} paneOf={paneOf} now={now} />
     </VStack>

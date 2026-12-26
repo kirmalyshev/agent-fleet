@@ -70,8 +70,10 @@ for (const options of WIDTHS) {
       for (const words of ['Waits for you 2', 'What should the order button say?', 'Look at PR #221: Check addresses in Ireland', 'Works to version 2. Version 3 is current.', 'New in version 3: “two minutes” is now “a minute”.']) {
         await tab.getByText(words).first().waitFor();
       }
-      // Nothing that has no source yet: the hub sends both, and neither is drawn.
-      for (const later of ['Decisions', 'Waits for others', 'Give to another']) assert.equal(await tab.getByText(later, {exact: true}).count(), 0, later);
+      // What waits for others is shown, with nothing to press.
+      await tab.getByText('waits for the bank since', {exact: false}).waitFor();
+      // Not drawn yet: decisions come with the decision book.
+      for (const later of ['Decisions', 'Give to another']) assert.equal(await tab.getByText(later, {exact: true}).count(), 0, later);
       // The numbers and the groups say the same; the done ones are folded.
       for (const group of ['Blocked 1', 'In work 3', 'Not started 1']) await tab.getByRole('heading', {name: group}).waitFor();
       await tab.getByText('Done 9').click();
