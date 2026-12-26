@@ -13,7 +13,7 @@ const COLUMNS = [['Go to'], ['Anywhere', 'In a list', 'On a question', 'In a ter
 /** The title in the face of the text, not of the board's headings. */
 const FACE = {'--font-family-heading': 'var(--font-family-body)'} as CSSProperties;
 
-export function KeyList({isOpen, onOpenChange}: {isOpen: boolean; onOpenChange: (isOpen: boolean) => void}) {
+export function KeyList({isOpen, hasField, onOpenChange}: {isOpen: boolean; hasField: boolean; onOpenChange: (isOpen: boolean) => void}) {
   return (
     <Dialog isOpen={isOpen} aria-label="Keyboard shortcuts" onOpenChange={onOpenChange} width={720} maxHeight="85dvh" style={FACE}>
       {/* Drawn only while open, so no key sits on the page unseen. */}
@@ -32,7 +32,7 @@ export function KeyList({isOpen, onOpenChange}: {isOpen: boolean; onOpenChange: 
                       <Heading level={5} accessibilityLevel={3} color="secondary" style={{paddingBlockEnd: 'var(--spacing-1)'}}>
                         {group}
                       </Heading>
-                      {KEYS.filter(k => k.group === group).map(key => (
+                      {KEYS.filter(k => k.group === group && (hasField || !k.isOfField)).map(key => (
                         <HStack key={key.label} gap={3} hAlign="between" vAlign="center" style={{minHeight: 32}}>
                           <Text>{key.label}</Text>
                           <Quiet>

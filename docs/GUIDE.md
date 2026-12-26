@@ -1430,6 +1430,15 @@ fleet.toml it opens the page in that machine's browser. Add `[hub]` only after e
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
 
+`[hub] pane_message_field = true` puts a message field under the terminal of the Panes tab on a
+computer, with its shortcut Alt+I and its line in the `?` list. It is off by default, so the
+terminal has the height; a phone, and a touch screen without a mouse, have the field either way.
+The hub reads it when it starts: restart the hub, then reload the page. A binary from before this
+key refuses a `[hub]` that has it, so remove the line before you roll a machine back. With the field
+off, a message left unsent in it is offered once above its terminal, to paste or to drop.
+Shift+Enter in the terminal makes a new line in a program whose input box takes one (`newline` in
+[EXTENDING](EXTENDING.md#an-agent-program)).
+
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
 asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
 `human:board`, and the coordinator decides who does it. ⌘/Ctrl+Enter sends, Enter makes a new line.
