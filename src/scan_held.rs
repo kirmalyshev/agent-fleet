@@ -6,6 +6,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::cmdline::sh_quote;
 use crate::doctor::{Finding, SCAN_HELD};
 
 /// In the host's data dir; absent while nothing holds the scan time.
@@ -79,23 +80,28 @@ pub fn findings(
         .map(|h| {
             let since = h.since.format("%Y-%m-%d %H:%M UTC");
             let repo = &h.repo;
+            let (quoted, since) = (sh_quote(repo), since.to_string());
             let (at, what) = match &h.tree {
-                Some(tree) => (
-                    tree,
-                    format!(
-                        "git does not answer in this worktree of {repo}, which has no record, \
-                         since {since}: it holds the host's scan time still. Repair it so that \
-                         `git -C {tree} status` works, or end it with `git -C {repo} worktree \
-                         remove {tree}` (after its folder is deleted: `git -C {repo} worktree \
-                         prune`)"
-                    ),
-                ),
+                Some(tree) => {
+                    let path = sh_quote(tree);
+                    (
+                        tree,
+                        format!(
+                            "git does not answer in this worktree of {repo}, which has no \
+                             record, since {since}: it holds the host's scan time still. Look \
+                             whether it holds work you still need. Then repair it so that \
+                             `git -C {path} status` works, or end it with `git -C {quoted} \
+                             worktree remove {path}` (after its folder is deleted: \
+                             `git -C {quoted} worktree prune`)"
+                        ),
+                    )
+                }
                 None => (
                     repo,
                     format!(
-                        "this repository has not listed its worktrees since {since}: it holds the \
-                         host's scan time still. Repair it so that `git -C {repo} worktree list` \
-                         works"
+                        "this repository has not listed its worktrees since {since}: it holds \
+                         the host's scan time still. Repair it so that `git -C {quoted} worktree \
+                         list` works"
                     ),
                 ),
             };
@@ -118,7 +124,7 @@ mod tests {
     fn a_held_tree_is_named_after_the_limit_until_it_answers_or_is_gone() {
         let dir = tempfile::tempdir().unwrap();
         let at = dir.path();
-        let tree = at.join("w").display().to_string();
+        let tree = at.join("w x").display().to_string();
         std::fs::create_dir(&tree).unwrap();
         let repo = at.display().to_string();
         let found = || vec![(repo.clone(), Some(tree.clone()))];
@@ -130,7 +136,13 @@ mod tests {
         assert!(said(None, late - Duration::seconds(1)).is_empty());
         let f = said(Some(start - Duration::minutes(5)), late);
         assert_eq!(f[0].subject, format!("h:{tree}"));
-        assert!(f[0].detail.contains("worktree remove"), "{}", f[0].detail);
+        let said_of = &f[0].detail;
+        let remove = format!("worktree remove {}`", sh_quote(&tree));
+        assert!(remove.contains('\''), "{remove}");
+        let at_of = |part: &str| said_of.find(part).unwrap_or_else(|| panic!("{said_of}"));
+        assert!(at_of("work you still need") < at_of("repair it"));
+        assert!(at_of("repair it") < at_of(&remove));
+        assert!(!said_of.contains("  "), "{said_of}");
         // A scan passed since: an older binary's, which leaves the file.
         assert!(said(Some(start + Duration::minutes(1)), late).is_empty());
 
@@ -170,5 +182,6 @@ mod tests {
         let f = findings(dir.path(), "h", None, start + SCAN_HELD);
         assert_eq!(f[0].subject, format!("h:{repo}"));
         assert!(f[0].detail.contains("worktree list"), "{}", f[0].detail);
+        assert!(!f[0].detail.contains("  "), "{}", f[0].detail);
     }
 }

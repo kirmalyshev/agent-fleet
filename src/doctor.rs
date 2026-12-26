@@ -2199,7 +2199,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 "scan",
                 name,
                 format!(
-                    "no worktree scan that every repository answered since {}: a remote handoff                      onto this host cannot tell. `agent-fleet doctor` on it names what holds it",
+                    "no worktree scan that every repository answered since {}: a remote handoff \
+                     onto this host cannot tell. `agent-fleet doctor` on it names the worktree \
+                     or repository, if one holds it",
                     at(now, since)
                 ),
             ));
@@ -3016,8 +3018,6 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
 
 #[cfg(test)]
 mod tests {
-    /// `kill`'s attempt check: an explicit proof only through `may_kill`, legacy group
-    /// evidence only for a process started by its table read, and neither refuses.
     /// #2399: a scan time that stands still is a finding; a host that is down, silent or too old
     /// to send one is not.
     #[test]
@@ -3054,7 +3054,10 @@ mod tests {
             let mut s = State::default();
             s.hosts.insert("h".into(), h.clone());
             let f = findings(&s, now);
-            f.iter().filter(|f| f.kind == "scan").count()
+            let scans = f.iter().filter(|f| f.kind == "scan");
+            scans
+                .inspect(|f| assert!(!f.detail.contains("  "), "{}", f.detail))
+                .count()
         };
         let with = |change: &dyn Fn(&mut crate::state::Host)| {
             let mut h = host.clone();
@@ -3075,6 +3078,8 @@ mod tests {
         assert_eq!(with(&|h| h.away = Some("away".into())), 0);
     }
 
+    /// `kill`'s attempt check: an explicit proof only through `may_kill`, legacy group
+    /// evidence only for a process started by its table read, and neither refuses.
     #[test]
     fn a_kill_proof_names_only_its_own_process_attempt() {
         use super::*;
