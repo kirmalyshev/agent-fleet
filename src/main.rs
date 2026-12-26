@@ -1676,7 +1676,7 @@ async fn main() -> Result<()> {
         Cmd::Reviewer { .. } => return cli::merges::name_reviewer(&ctx).await,
         Cmd::ReviewPosted { .. } => return cli::merges::review_posted(&ctx).await,
         Cmd::Merge { .. } => return cli::merges::merge(&ctx).await,
-        Cmd::Read => return cli::tells::read(&ctx).await,
+        Cmd::Read { .. } => return cli::tells::read(&ctx).await,
         Cmd::Sent => return cli::tells::sent(&ctx).await,
         Cmd::Broadcast { .. } => return cli::tells::broadcast(&ctx).await,
         Cmd::Tell { .. } => return cli::tells::tell(&ctx).await,
