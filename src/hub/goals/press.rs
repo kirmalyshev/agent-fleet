@@ -38,6 +38,15 @@ const EVENTS_SEARCHED: u32 = 20_000;
 /// `MAX_CHARS.name` of `web/src/goals.ts`.
 const MAX_PROJECT: usize = 100;
 
+/// The project a press names.
+fn project_named(name: &str) -> Result<&str, Refused> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_PROJECT {
+        return Err(conflict("name a project"));
+    }
+    Ok(name)
+}
+
 /// The goal an event of a press is about.
 fn goal_named(k: &Known) -> Option<&str> {
     Some(match k {
@@ -508,12 +517,13 @@ impl Hub {
                 (events, said, "the goal cannot be given so")
             }
             Action::Move { project: to, .. } => {
-                if to.trim().is_empty() || *to == project {
+                let to = project_named(to)?;
+                if to == project {
                     return Err(conflict("name another project"));
                 }
                 let d = GoalMoved {
                     goal: id,
-                    project: to.clone(),
+                    project: to.into(),
                 };
                 let events = vec![at(Known::GoalMoved(d), None)];
                 let said = format!("moved it to {to}");
@@ -703,8 +713,18 @@ impl Hub {
             .collect();
         let current = self.state.goal_of_given(given);
         let own = current.and_then(|(goal, made)| made.then(|| goal.to_string()));
+        let reached = own.as_deref().filter(|g| {
+            let g = self.state.goals.get(*g);
+            g.is_some_and(|g| matches!(g.phase(), GoalPhase::Reached { .. }))
+        });
+        if let Some(goal) = reached {
+            return Err(conflict(&format!("{goal} is reached")));
+        }
         let made = match to {
-            To::New { new } => Some((self.free_goal_id(&work.text), new.trim().to_string())),
+            To::New { new } => Some((
+                self.free_goal_id(&work.text),
+                project_named(new)?.to_string(),
+            )),
             _ => None,
         };
         let to = match to {
@@ -720,9 +740,6 @@ impl Hub {
         }
         let mut events = Vec::new();
         if let Some((goal, project)) = &made {
-            if project.is_empty() || project.chars().count() > MAX_PROJECT {
-                return Err(conflict("name a project"));
-            }
             let d = GoalCreated {
                 goal: goal.clone(),
                 project: project.clone(),
