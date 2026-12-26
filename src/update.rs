@@ -16,6 +16,7 @@ use crate::cmdline::tail;
 use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
 use crate::fleet_config::Follows;
 use crate::follow::Refusal;
+use crate::heavy;
 use crate::host::Host;
 use crate::run_mode::{HOLD_MAX, OrderEvent};
 use crate::state::State;
@@ -428,7 +429,34 @@ async fn binary_change(clone: &Path, running: &str, target: &str) -> bool {
 /// `Current`: it never goes back.
 #[cfg(test)]
 async fn update(clone: &Path, exe: &Path, running: Option<&str>) -> Result<Outcome> {
-    update_waiting(clone, exe, running, LOCK_WAIT, Takes::Head).await
+    update_waiting(clone, exe, running, LOCK_WAIT, Takes::Head, None).await
+}
+
+/// The machine's heavy queue, where a build waits its turn like any other heavy job (#2374).
+struct Queue {
+    root: PathBuf,
+    rule: heavy::Rule,
+    measure: fn() -> heavy::Measure,
+    poll: Duration,
+}
+
+impl Queue {
+    /// Returns once the build may run. `waits` is told when it has to, and when that ends.
+    async fn seat(&self, clone: &Path, waits: &(dyn Fn(bool) + Sync)) -> Result<heavy::Seat> {
+        let mut seat = heavy::Seat::new(&self.root, self.rule, clone);
+        let mut waited = false;
+        while !seat.try_take(&self.measure)? {
+            if !std::mem::replace(&mut waited, true) {
+                eprintln!("agent-fleet: update: the build queues behind the machine's heavy jobs");
+                waits(true);
+            }
+            tokio::time::sleep(self.poll).await;
+        }
+        if waited {
+            waits(false);
+        }
+        Ok(seat)
+    }
 }
 
 async fn update_waiting(
@@ -437,6 +465,7 @@ async fn update_waiting(
     running: Option<&str>,
     wait: Duration,
     takes: Takes,
+    queue: Option<(&Queue, &(dyn Fn(bool) + Sync))>,
 ) -> Result<Outcome> {
     // First: the checks below must hold while this update pulls. Another host of this machine
     // may be building in the same clone: wait for it rather than fail, or this host would
@@ -546,14 +575,21 @@ async fn update_waiting(
     let cargo = Some(dir.join("cargo"))
         .filter(|c| c.exists())
         .unwrap_or_else(|| PathBuf::from("cargo"));
+    // Held for the compile alone.
+    let seat = match queue {
+        Some((queue, waits)) => Some(queue.seat(clone, waits).await?),
+        None => None,
+    };
     let built = build(
         &cargo,
         clone,
         &root,
         own.then_some(head.as_str()),
         release.as_deref(),
+        seat.as_ref().map(heavy::Seat::token),
     )
     .await;
+    drop(seat);
     let new = root.join("bin/agent-fleet");
     let built = match built {
         Ok(()) => reports(&new, &head).await,
@@ -582,8 +618,13 @@ async fn build(
     root: &Path,
     own: Option<&str>,
     release: Option<&str>,
+    token: Option<&str>,
 ) -> Result<()> {
     let mut build = tokio::process::Command::new(cargo);
+    // A `run --heavy` inside the build must not queue behind the build.
+    if let Some(token) = token {
+        build.env(heavy::ENV, token);
+    }
     match release {
         Some(version) => build.env("AGENT_FLEET_RELEASE", version),
         None => build.env_remove("AGENT_FLEET_RELEASE"),
@@ -808,6 +849,9 @@ trait Io {
     fn due_for(&self, _target: Option<&str>) {}
     /// Says whether a due update goes before new merge gates (#1468).
     async fn order(&self, event: OrderEvent);
+    /// The build started or stopped waiting in the heavy queue. While it waits no merge gate may
+    /// be held for it: one that has a seat would wait for the update, which waits for that seat.
+    fn build_waits(&self, waits: bool);
     /// The merge or gate running on this host now: a restart waits for it.
     async fn gate_running(&self) -> Option<String>;
     /// Why the machine is too loaded to build and restart now: `None` when it is not (#1245).
@@ -852,6 +896,19 @@ impl Io for HostIo {
 
     async fn order(&self, event: OrderEvent) {
         self.0.order(event).await;
+    }
+
+    fn build_waits(&self, waits: bool) {
+        // The host's `sync_gate_holds` loop lets the locks go, or takes them.
+        let event = match waits {
+            // Not while merges run freely: that would end their turn early.
+            true if self.0.holds_merges() => OrderEvent::Clear,
+            true => return,
+            false => OrderEvent::Due {
+                at: tokio::time::Instant::now(),
+            },
+        };
+        self.0.order_later(event);
     }
 
     async fn gate_running(&self) -> Option<String> {
@@ -1090,6 +1147,8 @@ struct Ctx<'a> {
     /// How often the timer looks at `origin/main`.
     check_every: Duration,
     takes: Takes,
+    /// The machine's heavy queue, when it has one.
+    queue: Option<Queue>,
 }
 
 impl Timer {
@@ -1226,6 +1285,7 @@ async fn follow_upgrades(host: Arc<Host>, stable: PathBuf) {
         check_every: CHECK_EVERY,
         // Nothing is taken from here on.
         takes: Takes::here(Follows::Main),
+        queue: None,
     };
     let_work_end(&io, &c, "a Homebrew upgrade".into(), None, false).await;
     restart(&host, exe)
@@ -1294,7 +1354,11 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             (Some(target), _) if Some(target) == c.running => {
                 Ok(Outcome::Current(target.to_string()))
             }
-            (_, Ok(exe)) => update_waiting(c.clone, exe, c.running, LOCK_WAIT, c.takes).await,
+            (_, Ok(exe)) => {
+                let waits = |w| io.build_waits(w);
+                let queue = c.queue.as_ref().map(|q| (q, &waits as _));
+                update_waiting(c.clone, exe, c.running, LOCK_WAIT, c.takes, queue).await
+            }
             (_, Err(err)) => Err(anyhow!("cannot tell this binary's path: {err:#}")),
         };
         let (outcome, replaced) = match done {
@@ -1699,11 +1763,29 @@ pub async fn update_loop(host: Arc<Host>) {
             gate_drain_max: GATE_DRAIN_MAX,
             check_every: CHECK_EVERY,
             takes,
+            queue: build_queue(&host),
         };
         tick(&io, &c, &mut updates).await;
         timer(&io, &c, &mut timer_state).await;
         host.set_behind(timer_state.reported(Utc::now()));
     }
+}
+
+/// The queue a build waits in: none on a machine with no `[heavy]`, read each time, as
+/// `run --heavy` does. The queue's place on disk is the one the host took at its start.
+fn build_queue(host: &Host) -> Option<Queue> {
+    let root = host.cfg.heavy_root.clone()?;
+    let dir = crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)?;
+    let rule = crate::fleet_config::heavy_config(&dir).unwrap_or_else(|e| {
+        eprintln!("agent-fleet host: update: builds outside the heavy queue: {e:#}");
+        None
+    })?;
+    Some(Queue {
+        root,
+        rule,
+        measure: heavy::measure,
+        poll: Duration::from_secs(5),
+    })
 }
 
 /// Follows the hub until each of `hosts` answered `update.result` and reports, in
@@ -1965,6 +2047,128 @@ chmod +x "$root/bin/agent-fleet"
         );
     }
 
+    fn queue(root: &Path) -> Queue {
+        Queue {
+            root: root.to_path_buf(),
+            rule: heavy::Rule {
+                // A ceiling that would let a second job beside the first.
+                max_load_per_core: 100.0,
+                min_memory_free: 0,
+            },
+            measure: || heavy::Measure {
+                load_per_core: 0.0,
+                memory_free: None,
+                memory_total: 0,
+                swap_used: 0,
+                swap_total: 0,
+                swap_counts: true,
+                pressed: false,
+            },
+            poll: Duration::from_millis(20),
+        }
+    }
+
+    /// The running marks of the queue at `root`, by the scope each names.
+    fn seated(root: &Path) -> Vec<String> {
+        let marks = std::fs::read_dir(heavy::dir(root).join("running"));
+        marks
+            .into_iter()
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.unwrap().path()).ok())
+            .filter_map(|m| m.lines().nth(1).map(str::to_string))
+            .collect()
+    }
+
+    /// #2374: the build is a heavy job, its seat given back whether it succeeds or not.
+    #[tokio::test]
+    async fn the_build_takes_a_heavy_seat_and_gives_it_back() {
+        let notes = r#"here=$(dirname "$0")
+cat "$here"/../queue/heavy/running/* > "$here/mark"
+echo "$AGENT_FLEET_HEAVY" > "$here/token"
+"#;
+        for fails in [false, true] {
+            let then = if fails {
+                "exit 1\n".to_string()
+            } else {
+                builds(r#""$(git -C "$src" rev-parse HEAD)""#)
+            };
+            let (t, origin, clone, exe) = fixture_with(&format!("{notes}{then}"));
+            newer(&origin);
+            let root = t.path().join("queue");
+            let q = queue(&root);
+            let waits = |_| panic!("an empty queue keeps nobody waiting");
+            let done = update_waiting(
+                &clone,
+                &exe,
+                None,
+                LOCK_WAIT,
+                Takes::Head,
+                Some((&q, &waits)),
+            )
+            .await;
+            assert_eq!(done.is_err(), fails, "{done:?}");
+            let mark = std::fs::read_to_string(exe.with_file_name("mark")).unwrap();
+            let token = std::fs::read_to_string(exe.with_file_name("token")).unwrap();
+            assert_eq!(mark.lines().nth(1), Some(heavy::ALONE), "{mark}");
+            assert_eq!(mark.lines().nth(5), Some(token.trim()), "{mark}");
+            assert!(seated(&root).is_empty());
+        }
+    }
+
+    /// Another job runs: the build waits for it although the load leaves room, and holds no
+    /// merge gate meanwhile. While the build runs, nothing joins it.
+    #[tokio::test]
+    async fn the_build_waits_for_a_running_heavy_job_and_runs_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let q = queue(t.path());
+        let other = |register: &mut dyn FnMut() -> Result<u32>| {
+            let me = heavy::Waiter {
+                pid: std::process::id(),
+                scope: "cargo test",
+                cwd: "/w",
+                token: "other",
+                passed: Default::default(),
+            };
+            heavy::take(&q.root, &q.rule, &me, &q.measure, register, &Utc::now).unwrap()
+        };
+        let mut sleeper = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let job = sleeper.id();
+        assert_eq!(other(&mut || Ok(job)), Some(job));
+        let said = std::sync::Mutex::new(Vec::new());
+        let waits = |w| said.lock().unwrap().push(w);
+        let seat = q.seat(t.path(), &waits);
+        let ends = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(*said.lock().unwrap(), [true], "queued");
+            assert_eq!(seated(&q.root), ["cargo test"]);
+            heavy::release(&q.root, job).unwrap();
+        };
+        let (seat, ()) = tokio::join!(seat, ends);
+        let seat = seat.unwrap();
+        assert_eq!(*said.lock().unwrap(), [true, false]);
+        assert_eq!(seated(&q.root), [heavy::ALONE]);
+        // The build's mark names this process, so the other asks as another: `sleeper`'s pid.
+        let me = heavy::Waiter {
+            pid: job,
+            scope: "cargo test",
+            cwd: "/w",
+            token: "other",
+            passed: Default::default(),
+        };
+        let later = || Utc::now() + chrono::Duration::minutes(2);
+        let mut register = || Ok(job);
+        let joined = heavy::take(&q.root, &q.rule, &me, &q.measure, &mut register, &later).unwrap();
+        assert_eq!(joined, None, "nothing runs beside the build");
+        drop(seat);
+        let joined = heavy::take(&q.root, &q.rule, &me, &q.measure, &mut register, &later).unwrap();
+        assert_eq!(joined, Some(job));
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    }
+
     #[tokio::test]
     async fn a_dirty_clone_or_one_off_main_is_refused_and_the_binary_untouched() {
         let (_t, _origin, clone, exe) = fixture();
@@ -2222,9 +2426,16 @@ chmod +x "$root/bin/agent-fleet"
         let (_t, origin, clone, exe) = fixture();
         newer(&origin);
         let held = lock(&clone).await.unwrap();
-        let err = update_waiting(&clone, &exe, None, Duration::from_millis(300), Takes::Head)
-            .await
-            .unwrap_err();
+        let err = update_waiting(
+            &clone,
+            &exe,
+            None,
+            Duration::from_millis(300),
+            Takes::Head,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains("another update is running"),
             "{err:#}"
@@ -2240,7 +2451,14 @@ chmod +x "$root/bin/agent-fleet"
         newer(&origin);
         let held = lock(&clone).await.unwrap();
         let (done, _) = tokio::join!(
-            update_waiting(&clone, &exe, None, Duration::from_secs(10), Takes::Head),
+            update_waiting(
+                &clone,
+                &exe,
+                None,
+                Duration::from_secs(10),
+                Takes::Head,
+                None
+            ),
             async {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 drop(held);
@@ -2331,6 +2549,10 @@ chmod +x "$root/bin/agent-fleet"
         }
         async fn merging(&self) -> Option<String> {
             self.merging.borrow().clone()
+        }
+        fn build_waits(&self, waits: bool) {
+            let said = if waits { "queued" } else { "admitted" };
+            self.order.borrow_mut().push(said);
         }
         async fn order(&self, event: OrderEvent) {
             self.order.borrow_mut().push(match event {
@@ -2447,6 +2669,7 @@ chmod +x "$root/bin/agent-fleet"
             gate_drain_max: Duration::from_secs(60),
             check_every: Duration::ZERO,
             takes: Takes::Head,
+            queue: None,
         }
     }
 
@@ -2472,7 +2695,7 @@ chmod +x "$root/bin/agent-fleet"
     }
 
     async fn mac_update(clone: &Path, exe: &Path, running: &str) -> Result<Outcome> {
-        update_waiting(clone, exe, Some(running), LOCK_WAIT, Takes::Published).await
+        update_waiting(clone, exe, Some(running), LOCK_WAIT, Takes::Published, None).await
     }
 
     #[tokio::test]
@@ -2484,7 +2707,8 @@ chmod +x "$root/bin/agent-fleet"
         sh(&origin, &["tag", &format!("build-{first}x")]);
         sh(&origin, &["tag", "v1"]);
         for running in [Some(first.as_str()), None] {
-            let done = update_waiting(&clone, &exe, running, LOCK_WAIT, Takes::Published).await;
+            let done =
+                update_waiting(&clone, &exe, running, LOCK_WAIT, Takes::Published, None).await;
             // A host that does not know its commit takes the newest published one.
             match (running, done) {
                 (Some(_), Err(e)) => {
@@ -2619,7 +2843,7 @@ chmod +x "$root/bin/agent-fleet"
         newer(&origin);
         let take = |running: String| {
             let (clone, exe) = (clone.clone(), exe.clone());
-            async move { update_waiting(&clone, &exe, Some(&running), LOCK_WAIT, RELEASE).await }
+            async move { update_waiting(&clone, &exe, Some(&running), LOCK_WAIT, RELEASE, None).await }
         };
         // A merge alone moves nothing.
         assert_eq!(take(a.clone()).await.unwrap(), Outcome::Current(a.clone()));
@@ -2757,7 +2981,7 @@ chmod +x "$root/bin/agent-fleet"
             &["push", "-q", "origin", &format!("{b}:refs/tags/v0.1.2")],
         );
         assert_eq!(
-            update_waiting(&clone, &exe, Some(&a), LOCK_WAIT, RELEASE)
+            update_waiting(&clone, &exe, Some(&a), LOCK_WAIT, RELEASE, None)
                 .await
                 .unwrap(),
             Outcome::Replaced(b)

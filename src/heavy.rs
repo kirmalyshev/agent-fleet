@@ -45,6 +45,10 @@ const PLACE_KEPT_S: i64 = 5 * 60;
 /// The ticket scope (the command line) is cut to this many chars.
 const SCOPE_MAX: usize = 200;
 
+/// The scope of a host's build of itself, which runs alone: no job is admitted beside it, nor it
+/// beside one, whatever the load ceiling says.
+pub(crate) const ALONE: &str = "agent-fleet self-update build";
+
 /// The rule `admit` runs: the `[heavy]` ceiling plus the memory floor — the same floor the
 /// machine report's `Limits::default` measures a host by.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -281,10 +285,13 @@ pub(crate) fn take(
     if !picked && oldest.is_none() {
         return Ok(None);
     }
-    let admit = if running(root).is_empty() {
+    let run = running(root);
+    let admit = if run.is_empty() {
         !low || now.timestamp() - mine.at >= RELEASE_AFTER_S
     } else {
-        !low && m.load_per_core < rule.max_load_per_core
+        !low && me.scope != ALONE
+            && !run.iter().any(alone)
+            && m.load_per_core < rule.max_load_per_core
             && last_admission(root).is_none_or(|t| {
                 // A `last` in the future — the clock stepped back — reads as spaced, never
                 // as a wall the queue sits behind until real time catches up.
@@ -352,6 +359,73 @@ pub(crate) fn take(
         let _ = std::fs::remove_file(turn);
     }
     Ok(Some(job))
+}
+
+fn alone(r: &Running) -> bool {
+    r.scope.as_deref() == Some(ALONE)
+}
+
+/// A place in the queue for a job this process runs as a child and outlives: the host, for its
+/// self-update's build. Dropped, with the job done or given up while it waited, it is given back.
+pub(crate) struct Seat {
+    root: PathBuf,
+    rule: Rule,
+    cwd: String,
+    token: String,
+    passed: Option<(i64, Option<i64>)>,
+}
+
+impl Seat {
+    pub fn new(root: &Path, rule: Rule, cwd: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            rule,
+            cwd: cwd.to_string_lossy().into_owned(),
+            token: ulid::Ulid::new().to_string(),
+            passed: None,
+        }
+    }
+
+    /// What the job's processes carry as `ENV`.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// One look at the queue (`take`): whether the job may run now.
+    pub fn try_take(&mut self, measure: &dyn Fn() -> Measure) -> Result<bool> {
+        let me = Waiter {
+            pid: std::process::id(),
+            scope: ALONE,
+            cwd: &self.cwd,
+            token: &self.token,
+            passed: std::cell::Cell::new(self.passed),
+        };
+        let mut register = || Ok(me.pid);
+        let job = take(
+            &self.root,
+            &self.rule,
+            &me,
+            measure,
+            &mut register,
+            &Utc::now,
+        )?;
+        self.passed = me.passed.get();
+        Ok(job.is_some())
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let pid = std::process::id();
+        let given = release(&self.root, pid).and_then(|()| {
+            let _lock = crate::lock::lock_blocking(&flock_path(&self.root))?;
+            unticket(&self.root, pid);
+            Ok(())
+        });
+        if let Err(e) = given {
+            eprintln!("agent-fleet: the heavy queue's seat was not given back: {e:#}");
+        }
+    }
 }
 
 /// Whether a ticket or a mark is the merge gate, by its command: `agent-fleet merge …`.
@@ -424,6 +498,10 @@ pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<Strin
         format!("{} running, nothing waits", run.len())
     } else if m.under_floor(rule) {
         format!("next is held by memory: {}", m.why(rule))
+    } else if run.iter().any(alone)
+        || (!run.is_empty() && waiting[0].scope.as_deref() == Some(ALONE))
+    {
+        "next is held: a self-update's build runs alone".to_string()
     } else if !run.is_empty() && m.load_per_core >= rule.max_load_per_core {
         format!(
             "next is held by load: {:.2} a core, ceiling {:.2}",

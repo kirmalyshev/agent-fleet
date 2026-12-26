@@ -241,7 +241,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/dev.rs` | `agent-fleet dev`: per-worktree slots and services from `.agent-fleet/dev.toml`. |
 | `src/kill.rs` | `agent-fleet kill`: the process table and the kill policy. `src/kill/hidden.rs`: a scratch host that hides its environment, proven by the database it holds open. |
 | `src/kill/hook.rs` | `hook bash`: reading a shell line, and the refusals of raw kills, agents started outside herdr, herdr writes into another agent's pane and HEAD moves in a repository's own checkout. |
-| `src/kill/queue.rs` | `hook bash`: the refusal of a heavy command outside the machine's queue (`run --heavy`): the built-in list and the pattern syntax of a repository's `[heavy] commands`. |
+| `src/kill/queue.rs` | `hook bash`: the refusal of a heavy command outside the machine's queue (`run --heavy`): the built-in list and the pattern syntax of the machine's and a repository's `[heavy] commands`. |
 | `src/kill/limited.rs` | `limited` — the process-group-timeout runner every timed hook and command goes through. |
 | `src/idle_state.rs` | One up agent's idle episode: the ring (quiet / idle / held n), asked-once, unmanaged; its transition table and old wire shape |
 | `src/retire.rs` | `agent-fleet retire`: the guarded retire of a worktree (uncommitted changes shown and decided, its two locks, the repo's `retire` hook), as a closed pane and a failed spawn take it too. |
@@ -269,7 +269,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. Also `idle_tree`, the one rule for removing a linked tree nobody owns (#1229), which the host's disk sweep shares. |
 | `src/prs.rs` | `dev agents` and `dev prs`: open PRs, their health, and the agents on them. |
 | `src/orphanpr.rs` | Open PRs no live agent owns, read off `gh`. |
-| `src/update.rs` | `self-update`: the host pulls its clone, rebuilds and restarts. |
+| `src/update.rs` | `self-update`: the host pulls its clone, rebuilds (as a job of the heavy queue) and restarts. |
 | `src/release.rs` | What the next release is: its commit, number and notes (`release --plan`). |
 | `src/version.rs` | The version a binary carries and how versions compare; `build.rs` compiles it too. |
 | `src/ui.rs` | Text views. |

@@ -777,6 +777,12 @@ impl Host {
         }
     }
 
+    /// `order` without moving the gate locks, for a caller that cannot wait: `sync_gate_holds`
+    /// does that within its 5 s.
+    pub(crate) fn order_later(&self, event: crate::run_mode::OrderEvent) {
+        self.run.lock().unwrap().order(event);
+    }
+
     pub(crate) fn holds_merges(&self) -> bool {
         let now = tokio::time::Instant::now();
         self.run.lock().unwrap().holds_merges(now)
