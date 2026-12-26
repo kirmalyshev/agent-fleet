@@ -199,6 +199,9 @@ async fn watch(data: &Path, mut printed: usize) -> Result<()> {
         if let Some(new) = said.get(printed..).filter(|s| !s.is_empty()) {
             print!("{new}");
             printed = said.len();
+            if new.contains(seat_move::GAVE_UP) {
+                bail!("the host gave up: see above");
+            }
         }
         match seat::read(data) {
             Read::Missing => return Ok(()),

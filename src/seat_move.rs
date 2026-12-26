@@ -36,6 +36,9 @@ pub(crate) fn noted(data_dir: &Path) -> Option<Notes> {
     serde_json::from_str(&text).ok()
 }
 
+/// In the line that says the host gave up on a step: a command that watches stops there.
+pub(crate) const GAVE_UP: &str = "no further try";
+
 /// A line of what the host did, for the person who waits at the command and for later.
 pub(crate) fn say(data_dir: &Path, line: &str) {
     use std::io::Write;

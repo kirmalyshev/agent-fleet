@@ -196,7 +196,9 @@ impl super::Host {
         self.move_to(seat, At::Returning { place, thread })?;
         say(
             &self.cfg.data_dir,
-            &format!("{why}: starting the coordinator where it was. Archive a chat the move made"),
+            &format!(
+                "{why}: starting the coordinator where it was; archive the move's chat, if it made one"
+            ),
         );
         Ok(())
     }
@@ -275,10 +277,12 @@ impl super::Host {
         let place = place(&seat.at).context("the seat names no chat server")?;
         if let Err(e) = self.start_in_pane(&place.program).await {
             let next = match tries + 1 < HOME_TRIES {
-                true => "trying again",
-                false => {
-                    "no further try until the host restarts: start it by hand with `agent-fleet coordinator claude` in a herdr pane"
-                }
+                true => "trying again".to_string(),
+                false => format!(
+                    "{} until the host restarts: start it by hand with `agent-fleet coordinator \
+                     claude` in a herdr pane",
+                    seat_move::GAVE_UP
+                ),
             };
             say(
                 data,
