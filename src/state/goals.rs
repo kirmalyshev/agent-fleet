@@ -1044,7 +1044,7 @@ impl State {
                 .map(|n| (repo.to_string(), n))
         };
         let Some((repo, n)) = pr.split_once('#').and_then(number) else {
-            return Some(format!("{pr} is no pull request: write owner/repo#n"));
+            return Some(format!("{pr:?} is no pull request: write owner/repo#n"));
         };
         let seen = self.pr_states.get(&Self::verdict_key(&repo, n))?;
         match seen.state.state {
