@@ -2621,10 +2621,13 @@ The stages are in `<data dir>/right.json`. After claude's exit dialog, which it 
 work, no new `/exit` is typed for 30 minutes.
 
 The host keeps in `<data dir>/mux-up.json` which run of the multiplexer's server listed who is up.
-When another one answers, its log says in one block who of them would come back, in which order
-(coordinator, leads, those with open work, the rest), how (runs already, same pane, new pane) or
-why not, each with its open tasks and blockers; nothing is started. A shell in a pane of another server is a lost agent (`gone from
-herdr`), not one that left its pane. `doctor` names the agents up that could not come back.
+When another one answers, it keeps those agents aside with their open tasks and blockers, and 90 s
+later its log says in one block who of them would come back, in which order (coordinator, leads,
+those with open work, the rest), how (runs already, same pane, new pane) or why not. Whether one
+runs is read from its pane's processes: yes, no, or not known with why. One booked lost at its
+shell is marked: a person may have ended it. Whether a session also runs outside its pane is not
+looked at here, and nothing is started. For 10 min after, one said not to run that runs after all
+gets a line of its own. `doctor` names the agents up that could not come back.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it

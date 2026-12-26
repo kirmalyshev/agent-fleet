@@ -142,14 +142,11 @@ impl Host {
         let Some(session) = &record.fleet_session else {
             return cannot("no session of it was ever proved the fleet's".into());
         };
-        // herdr may name none, as just after its server came back: the program's own line does.
-        let named = run.session.as_deref();
-        let named = named.or_else(|| crate::program::start::resumed(&run.kind, &run.args));
-        if named != Some(session.as_str()) {
+        if run.session.as_ref() != Some(session) {
             return cannot(format!(
                 "its pane runs a session ({}) that is not the one proved the fleet's; a \
                  person's is not touched",
-                named.unwrap_or("herdr names none")
+                run.session.as_deref().unwrap_or("herdr names none")
             ));
         }
         if crate::scan::real(&run.cwd) != crate::scan::real(&record.folder) {

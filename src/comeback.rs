@@ -2,6 +2,8 @@
 //! table over what is known of each agent. No I/O, no clock; `host/comeback.rs` gathers the
 //! facts and the log and `doctor` show the answer. Nothing here starts anything.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::seat::MayStart;
@@ -25,6 +27,15 @@ pub(crate) enum Spot {
     Taken,
 }
 
+/// Whether its session runs, somewhere, by the panes' processes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Runs {
+    Yes,
+    No,
+    /// Not known, with why. It never means "start it".
+    Unknown(String),
+}
+
 pub(crate) struct Facts<'a> {
     /// Why it is not one of those to come back: retired, ended before the server did.
     pub(crate) ended: Option<&'a str>,
@@ -35,8 +46,7 @@ pub(crate) struct Facts<'a> {
     pub(crate) resumes: bool,
     /// The coordinator's seat; asked for an agent started from `[coordinator]` only.
     pub(crate) seat: MayStart,
-    /// Its session runs already, somewhere.
-    pub(crate) running: bool,
+    pub(crate) runs: Runs,
     pub(crate) spot: Spot,
 }
 
@@ -80,8 +90,10 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
     if record.fleet_session.is_none() {
         return Cannot("no session of it was ever proved the fleet's".into());
     }
-    if f.running {
-        return Back(Way::Runs);
+    match &f.runs {
+        Runs::Yes => return Back(Way::Runs),
+        Runs::Unknown(why) => return Cannot(format!("whether it runs is not known: {why}")),
+        Runs::No => {}
     }
     match record.source {
         Source::Unknown => {
@@ -109,6 +121,15 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
     })
 }
 
+/// Who of the agents up now could come back, as the host last judged it for `doctor`.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Could {
+    pub(crate) of: usize,
+    /// Who could not, with why.
+    pub(crate) not: BTreeMap<String, String>,
+}
+
 /// One agent of the answer.
 pub(crate) struct Line {
     pub(crate) rank: Rank,
@@ -117,6 +138,8 @@ pub(crate) struct Line {
     /// Its open tasks, and what blocks them.
     pub(crate) tasks: Vec<String>,
     pub(crate) blockers: Vec<String>,
+    /// Booked lost at its shell after the server changed: it may have been ended by a person.
+    pub(crate) at_shell: bool,
 }
 
 /// The whole answer as one block of the log: those to come back first, in their order.
@@ -133,6 +156,9 @@ pub(crate) fn block(mut all: Vec<Line>) -> String {
             if !list.is_empty() {
                 with.push_str(&format!("; {name}: {}", list.join(", ")));
             }
+        }
+        if line.at_shell {
+            with.push_str("; booked lost at its shell, so a person may have ended it");
         }
         let rank = match line.rank {
             Rank::Coordinator => "coordinator",
@@ -190,7 +216,7 @@ mod tests {
             profile: None,
             resumes: true,
             seat: MayStart::Yes,
-            running: false,
+            runs: Runs::No,
             spot: Spot::Shell,
         }
     }
@@ -206,14 +232,22 @@ mod tests {
         };
         assert_eq!(decide(&taken), Back(Way::NewPane));
         let runs = Facts {
-            running: true,
+            runs: Runs::Yes,
             spot: Spot::Taken,
             ..facts(&ok)
         };
         assert_eq!(decide(&runs), Back(Way::Runs));
+        let unsure = Facts {
+            runs: Runs::Unknown("no list".into()),
+            ..facts(&ok)
+        };
+        assert_eq!(
+            decide(&unsure),
+            Verdict::Cannot("whether it runs is not known: no list".into())
+        );
         let ended = Facts {
             ended: Some("retired"),
-            running: true,
+            runs: Runs::Yes,
             ..facts(&ok)
         };
         assert_eq!(decide(&ended), Stays("retired".into()));
@@ -273,6 +307,7 @@ mod tests {
             verdict,
             tasks: Vec::new(),
             blockers: Vec::new(),
+            at_shell: false,
         };
         let mut all = vec![
             line(Rank::Other, "d", Verdict::Back(Way::Runs)),

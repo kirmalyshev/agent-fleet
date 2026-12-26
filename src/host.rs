@@ -287,6 +287,8 @@ pub(crate) struct Host {
     pane_servers: Mutex<HashMap<String, crate::mux::ServerId>>,
     /// The server each pane's agent was last seen running under (`ran.rs`).
     ran: Mutex<ran::Ran>,
+    /// Held over each read and write of `mux-up.json` (`comeback.rs`).
+    comeback_file: Mutex<()>,
     /// Test: how often the panes are re-read, when not `presence`'s own interval.
     #[cfg(test)]
     pub(crate) slow_reread: Mutex<Option<Duration>>,
@@ -709,6 +711,7 @@ impl Host {
             stream: Mutex::new(None),
             pane_servers: Mutex::default(),
             ran,
+            comeback_file: Mutex::default(),
             #[cfg(test)]
             slow_reread: Mutex::default(),
             folded: Default::default(),
@@ -4356,6 +4359,7 @@ pub(crate) mod tests {
                             let delay = *fake.delay.lock().unwrap();
                             tokio::time::sleep(Duration::from_millis(delay)).await;
                             let mut info = json!({ "shell_pid": pid });
+                            info["foreground_process_group_id"] = json!(pid);
                             if let Some(front) = *fake.front.lock().unwrap() {
                                 info["foreground_process_group_id"] = json!(front);
                                 info["foreground_processes"] =

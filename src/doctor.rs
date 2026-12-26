@@ -182,8 +182,7 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
 
 /// #2215: the agents up that could not come back were the multiplexer's server to end, as the
 /// host last judged it.
-pub fn comeback_findings(data_dir: &std::path::Path) -> Vec<Finding> {
-    let could = crate::host::could_come_back(data_dir);
+pub(crate) fn comeback_findings(could: &crate::comeback::Could) -> Vec<Finding> {
     if could.not.is_empty() {
         return Vec::new();
     }
@@ -2988,6 +2987,19 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_return_is_a_finding_only_when_someone_could_not_come_back() {
+        let mut could = crate::comeback::Could {
+            of: 2,
+            ..Default::default()
+        };
+        assert!(super::comeback_findings(&could).is_empty());
+        could.not.insert("a".into(), "no record".into());
+        let got = super::comeback_findings(&could);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].detail.contains("1 of 2"), "{}", got[0].detail);
+    }
+
     /// `kill`'s attempt check: an explicit proof only through `may_kill`, legacy group
     /// evidence only for a process started by its table read, and neither refuses.
     #[test]

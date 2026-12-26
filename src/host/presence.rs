@@ -894,10 +894,13 @@ impl Host {
             self.hand_over_ordered(&l, report, &mut write);
             return;
         }
+        let booked = if unsure { "gone from herdr" } else { reason };
         // Every attempt made on it is an older one now.
         self.ended(&l.agent);
-        if reason != "gone from herdr" {
+        if booked != "gone from herdr" {
             self.comeback_ended(&l.agent);
+        } else if unsure {
+            self.comeback_at_shell(&l.agent);
         }
         // Read before `agent.down` is applied: it drops the agent, and its spawn record with it
         // once that is 24 h old. Only a real close retires; a pane its agent merely left, or a
@@ -908,7 +911,7 @@ impl Host {
             .publish(self.presence(Known::AgentDown(AgentDown {
                 session: Some(l.session.clone()),
                 agent: l.agent.clone(),
-                reason: Some(if unsure { "gone from herdr" } else { reason }.into()),
+                reason: Some(booked.into()),
             })))
             .await;
         // A written down the fold did not take: a newer incarnation holds the name.
@@ -1034,7 +1037,7 @@ impl Host {
             .collect();
 
         if let Some(s) = &server {
-            self.comeback_look(&known, s, &entries).await;
+            self.comeback_look(&known, s);
         }
 
         // The whole reconciliation is one ordered report: absence, detections, downs and shell
