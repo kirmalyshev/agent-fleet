@@ -65,7 +65,7 @@ struct Struck {
 /// A line of the Inbox's "Written down as said by you".
 #[derive(Serialize)]
 pub(super) struct NotedLine {
-    id: String,
+    pub(super) id: String,
     words: String,
     project: String,
     #[serde(skip_serializing_if = "Option::is_none")]

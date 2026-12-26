@@ -1196,6 +1196,29 @@ impl Hub {
             .collect()
     }
 
+    /// The notes the operator took off the Inbox.
+    fn cleared_notes(&self) -> BTreeSet<String> {
+        let kept = self.store.meta(CLEARED).ok().flatten();
+        kept.and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn clear_note(&mut self, id: &str) -> Result<(), Reject> {
+        let mut cleared = self.cleared_notes();
+        if !cleared.insert(id.to_string()) {
+            return Ok(());
+        }
+        let internal = |e: String| Reject::Internal(e);
+        let note = serde_json::to_string(&cleared).map_err(|e| internal(e.to_string()))?;
+        self.store
+            .set_meta(CLEARED, &note)
+            .map_err(|e| internal(e.to_string()))?;
+        // No event says so: the board is built anew.
+        self.board_cache = [None, None];
+        self.waiters.changed();
+        Ok(())
+    }
+
     fn dismissed(&self) -> BTreeSet<String> {
         let kept = self.store.meta(DISMISSED).ok().flatten();
         kept.and_then(|t| serde_json::from_str(&t).ok())
@@ -1726,6 +1749,8 @@ const ANSWER_SHOWN: chrono::Duration = chrono::Duration::days(1);
 /// The store's note of the sent tasks the operator cleared from the list: a JSON list of ids.
 /// The hub's own, not an event: it changes nothing about the work.
 const DISMISSED: &str = "board.dismissed";
+/// The meta key of the notes cleared from the Inbox.
+const CLEARED: &str = "board.notes.cleared";
 
 /// How often the hub looks for held answers whose time is up, and how soon it tries again after
 /// one could not be written. Polled by the wall clock: a sleep to the deadline would stand still
@@ -2848,7 +2873,8 @@ fn board_json(
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
-    if let Some(goals) = goals::board(s, &hub.goal_presses.held, hub.book.as_ref(), now) {
+    if let Some(mut goals) = goals::board(s, &hub.goal_presses.held, hub.book.as_ref(), now) {
+        goals.without_noted(&hub.cleared_notes());
         put(&mut body, b",\"goals\":", &goals)?;
     }
     put(

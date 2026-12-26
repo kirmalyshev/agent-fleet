@@ -511,3 +511,48 @@ fn the_book_has_what_was_written_before_it_was_read_and_after() {
     let book = h.book.as_ref().unwrap();
     assert!(book.holds(&before) && book.holds(&after));
 }
+
+#[test]
+fn a_note_is_struck_taken_back_and_cleared_by_a_press() {
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    let note = lead_says(
+        &mut h,
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: "yes".into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: "chat".into(),
+            corrects: None,
+            changes: None,
+        }),
+    );
+    let strike = json!({"do": "strike", "note": note});
+    assert_eq!(
+        why(press(&mut h, "p0", now(), strike.clone())),
+        "reading the log"
+    );
+    h.take_book(state, Default::default(), None).unwrap();
+    press(&mut h, "p1", now(), strike.clone()).unwrap();
+    assert!(!h.book.as_ref().unwrap().holds(&note));
+    assert!(h.cleared_notes().contains(&note));
+    why(press(&mut h, "p2", now(), strike));
+    let entry = h.book.as_ref().unwrap().entries[&note].standing.clone();
+    let crate::state::decisions::Standing::Struck { strike, .. } = entry else {
+        panic!("{entry:?}");
+    };
+    let undo = json!({"do": "undo", "strike": strike});
+    press(&mut h, "p3", now(), undo.clone()).unwrap();
+    assert!(h.book.as_ref().unwrap().holds(&note));
+    why(press(&mut h, "p4", now(), undo));
+    let told: Vec<&str> = (h.state.mail.values()).map(|m| m.msg.to.as_str()).collect();
+    assert_eq!(told, [LEAD, LEAD]);
+    press(&mut h, "p5", now(), json!({"do": "clear", "note": note})).unwrap();
+    why(press(
+        &mut h,
+        "p6",
+        now(),
+        json!({"do": "clear", "note": "x"}),
+    ));
+}

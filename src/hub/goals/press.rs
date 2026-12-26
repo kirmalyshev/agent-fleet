@@ -23,10 +23,11 @@ use super::super::{
     checked, operator_only,
 };
 use crate::event::{
-    Body, Envelope, GoalAccepted, GoalChangeAccepted, GoalChangeRefused, GoalChanged, GoalClosed,
-    GoalCreated, GoalGiven, GoalMoved, GoalOutcome, GoalReopened, GoalReturned, Known, MsgSent,
-    TaskGoalSet, over_goal_limit,
+    Body, DecisionRestored, DecisionStruck, Envelope, GoalAccepted, GoalChangeAccepted,
+    GoalChangeRefused, GoalChanged, GoalClosed, GoalCreated, GoalGiven, GoalMoved, GoalOutcome,
+    GoalReopened, GoalReturned, Known, MsgSent, TaskGoalSet, over_goal_limit,
 };
+use crate::state::decisions::{Book, Entry, Kind, Standing};
 use crate::state::{Goal, GoalPhase, State};
 
 /// How many presses are remembered, so a retried one is taken once.
@@ -141,6 +142,18 @@ enum Action {
         given: String,
         to: To,
     },
+    /// "Strike out" on a note.
+    Strike {
+        note: String,
+    },
+    /// "Undo" of a strike.
+    Undo {
+        strike: String,
+    },
+    /// Takes a note off the Inbox. No event: a note in the hub's store, for every screen.
+    Clear {
+        note: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -177,7 +190,11 @@ impl Action {
             | Self::Give { goal, .. }
             | Self::Move { goal, .. }
             | Self::Reopen { goal } => Some(goal),
-            Self::Task { .. } | Self::Given { .. } => None,
+            Self::Task { .. }
+            | Self::Given { .. }
+            | Self::Strike { .. }
+            | Self::Undo { .. }
+            | Self::Clear { .. } => None,
         }
     }
 }
@@ -318,6 +335,9 @@ impl Hub {
                 return self.press_task(task, goal.as_deref(), &p.press, now);
             }
             Action::Given { given, to } => return self.press_given(given, to, &p.press, now),
+            Action::Strike { note } => return self.press_strike(note, &p.press, now),
+            Action::Undo { strike } => return self.press_undo(strike, &p.press, now),
+            Action::Clear { note } => return self.press_clear(note, now),
             _ => {}
         }
         let goal = p.action.goal().unwrap_or_default();
@@ -543,7 +563,12 @@ impl Hub {
                     "the goal cannot be reopened so",
                 )
             }
-            Action::TakeBack { .. } | Action::Task { .. } | Action::Given { .. } => {
+            Action::TakeBack { .. }
+            | Action::Task { .. }
+            | Action::Given { .. }
+            | Action::Strike { .. }
+            | Action::Undo { .. }
+            | Action::Clear { .. } => {
                 unreachable!("answered above")
             }
         };
@@ -671,6 +696,107 @@ impl Hub {
         let no = "no open goal to put it under";
         let coordinator = self.write_goals(press, &told, &said, events, false, now, no)?;
         Ok(answer(now, coordinator))
+    }
+
+    fn book(&self) -> Result<&Book, Refused> {
+        self.book
+            .as_ref()
+            .ok_or_else(|| conflict("reading the log"))
+    }
+
+    fn press_strike(
+        &mut self,
+        note: &str,
+        press: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Value, Refused> {
+        if !self.book()?.can_strike(note) {
+            return Err(conflict("only a note that holds can be struck out"));
+        }
+        let strike = Known::DecisionStruck(DecisionStruck {});
+        let coordinator = self.write_on_note(note, note, strike, "struck out", press, now)?;
+        // It does not come back to the Inbox with an Undo.
+        self.clear_note(note)?;
+        Ok(answer(now, coordinator))
+    }
+
+    fn press_undo(
+        &mut self,
+        strike: &str,
+        press: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Value, Refused> {
+        let book = self.book()?;
+        let struck =
+            |e: &Entry| matches!(&e.standing, Standing::Struck { strike: s, .. } if s == strike);
+        let Some((note, _)) = book.entries.iter().find(|(_, e)| struck(e)) else {
+            return Err(conflict("there is nothing to take back"));
+        };
+        let note = note.clone();
+        if !book.can_undo(&note) {
+            return Err(conflict("what it changed has been changed again since"));
+        }
+        let restored = Known::DecisionRestored(DecisionRestored {});
+        let coordinator = self.write_on_note(&note, strike, restored, "took back", press, now)?;
+        Ok(answer(now, coordinator))
+    }
+
+    fn press_clear(&mut self, note: &str, now: DateTime<Utc>) -> Result<Value, Refused> {
+        let is_note = (self.book()?.entries.get(note)).is_some_and(|e| e.kind != Kind::Answer);
+        if !is_note {
+            return Err(Reject::BadRequest(format!("no note {note}")).into());
+        }
+        self.clear_note(note)?;
+        Ok(json!({ "now": now }))
+    }
+
+    /// Writes `body` on the note `note`, and tells who wrote it down and its goal's lead, the
+    /// coordinator where neither can hear. Whether the coordinator alone was told.
+    fn write_on_note(
+        &mut self,
+        note: &str,
+        re: &str,
+        body: Known,
+        what: &str,
+        press: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, Refused> {
+        let book = self.book()?;
+        let Some(e) = book.entries.get(note) else {
+            return Err(Reject::BadRequest(format!("no note {note}")).into());
+        };
+        let project = book.project_of(&self.state, e).to_string();
+        let lead = (e.goal.as_ref())
+            .and_then(|g| self.state.goals.get(g))
+            .and_then(|g| g.answers().lead());
+        let mut to: BTreeSet<&str> = [Some(e.by.as_str()), lead]
+            .into_iter()
+            .flatten()
+            .map(|a| self.state.current(a))
+            .filter(|a| self.state.agent_gone(a, now).is_none())
+            .collect();
+        let coordinator = to.is_empty();
+        if coordinator {
+            to.insert(crate::event::COORDINATOR);
+        }
+        let said = format!(
+            "the operator {what} \"{}\", written down as said by them",
+            e.words
+        );
+        let mut events = vec![checked(event(&project, now, body, Some(re)))?];
+        for to in to {
+            let tell = Known::MsgSent(MsgSent {
+                to: to.into(),
+                kind: "FYI".into(),
+                reference: format!("{PRESS_REF}{press}"),
+                text: said.clone(),
+                closes: Vec::new(),
+                group: None,
+            });
+            events.push(checked(event(&project, now, tell, None))?);
+        }
+        self.append_all(events)?;
+        Ok(coordinator)
     }
 
     /// An unused `goal:<slug>` after the first words of `text`.

@@ -3,7 +3,7 @@
 //! file puts them in order and words them. It reads the state, and the log only for the words of
 //! a goal's older versions, by the events the state names. The decisions are read in `decisions`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Extension;
 use axum::extract::{Query, State as AxState};
@@ -331,6 +331,13 @@ fn pull(reference: &str) -> Option<Pull> {
     let number = n.parse().ok()?;
     let url = format!("https://github.com/{repo}/pull/{number}");
     Some(Pull { number, url })
+}
+
+impl GoalsBoard {
+    /// The Inbox without the notes the operator cleared.
+    pub(super) fn without_noted(&mut self, cleared: &BTreeSet<String>) {
+        self.noted.retain(|n| !cleared.contains(&n.id));
+    }
 }
 
 /// `board.goals`; `None` while there is no goal, so the board is as it was.
