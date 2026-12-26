@@ -1078,23 +1078,19 @@ async fn steps(
     coordinator(ctx, dir, &mut panes, choice.program, person, started).await?;
     journal.reached(Step::CoordinatorUp)?;
     show_board(ctx, &url, person).await?;
-    let skill = chat_skill(ctx, &found, &answers.agreed, person, journal);
     println!();
     let signed_out: Vec<&str> = agents
         .iter()
         .filter(|a| a.signed_in == Some(false))
         .map(|a| a.kind)
         .collect();
-    if !rest.is_empty() || !signed_out.is_empty() || !skill.is_empty() {
+    if !rest.is_empty() || !signed_out.is_empty() {
         println!("Still for you:");
         for (_, line) in &rest {
             println!("  {line}");
         }
         for kind in signed_out {
             println!("  sign in to {kind}");
-        }
-        for line in skill {
-            println!("  {}", named(&line));
         }
         println!();
     }
@@ -1110,24 +1106,6 @@ async fn steps(
         )
     );
     Ok(())
-}
-
-/// The skill for the person's own chats. The fleet runs without it, so a failure is said and
-/// stops nothing.
-fn chat_skill(
-    ctx: &Ctx,
-    found: &[&str],
-    agreed: &[Agreed],
-    person: bool,
-    journal: &Journal,
-) -> Vec<String> {
-    let files = skill::places(found, |v| std::env::var_os(v));
-    let flag = agreed.contains(&Agreed::ChatSkill);
-    let asks = |question: &str| ask(question, "no");
-    let asks = person.then_some(&asks as skill::Asks);
-    let record = || journal.agreed(&[Agreed::ChatSkill]);
-    let gave = skill::give(&ctx.paths.dir, &files, flag, asks, &record);
-    gave.unwrap_or_else(|e| vec![format!("the skill `fleet` was not written: {e:#}")])
 }
 
 fn take_skill_away(ctx: &Ctx) -> Result<()> {

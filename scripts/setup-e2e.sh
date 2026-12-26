@@ -182,14 +182,22 @@ exits 0
 opens 1
 [ "$(panes)" -eq "$before" ]
 
-# The skill for the person's own chats (#2192): not without a yes, then where Claude Code reads it.
+# The skill for the person's own chats (#2192), on trial: a normal setup says nothing of it, and
+# its own command writes it where Claude Code reads it, and takes away only it.
 skill="$t/home/.claude/skills/fleet/SKILL.md"
-said "agent-fleet setup --agreed chat-skill"
+if grep -qiF "chat-skill" "$t/out"; then echo "setup-e2e: a normal setup offers the skill" >&2; exit 1; fi
 [ ! -e "$skill" ]
-show --agreed chat-skill
+show --chat-skill
 exits 0
+said "on trial"
 grep -q '^name: fleet$' "$skill"
 grep -q '"chat-skill"' "$data/setup-record.json"
+show --chat-skill --remove
+exits 0
+[ ! -e "$skill" ]
+[ "$(panes)" -eq "$before" ]
+show --chat-skill
+exits 0
 
 show --check
 exits 0

@@ -18,16 +18,12 @@ use crate::lock;
 pub(crate) enum Agreed {
     /// The fleet's agents work without a question before each step.
     WorkWithoutAsking,
-    /// Add the skill `fleet` to the person's own agent programs, so that a chat of theirs can
-    /// give the fleet work.
-    ChatSkill,
 }
 
 impl Agreed {
     fn word(self) -> &'static str {
         match self {
             Agreed::WorkWithoutAsking => "work-without-asking",
-            Agreed::ChatSkill => "chat-skill",
         }
     }
 }
@@ -244,6 +240,21 @@ fn sum(file: &Path) -> Option<String> {
     Some(sum.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Writes down each yes that is not there yet, with when and which version.
+pub(super) fn note_yes(data_dir: &Path, words: &[&str]) -> Result<()> {
+    Record::change(data_dir, |r| {
+        for &what in words {
+            if !r.yes.iter().any(|y| y.what == what) {
+                r.yes.push(Yes {
+                    what: what.into(),
+                    at: Utc::now(),
+                    version: env!("AGENT_FLEET_VERSION").into(),
+                });
+            }
+        }
+    })
+}
+
 /// Whether the file is still as `setup` left it.
 pub(super) fn as_written(wrote: &Wrote) -> bool {
     sum(&wrote.file).is_some_and(|s| s == wrote.blake2s)
@@ -336,17 +347,8 @@ impl Journal {
         if yes.is_empty() {
             return Ok(());
         }
-        Record::change(&self.data_dir, |r| {
-            for what in yes.iter().map(|y| y.word()) {
-                if !r.yes.iter().any(|y| y.what == what) {
-                    r.yes.push(Yes {
-                        what: what.into(),
-                        at: Utc::now(),
-                        version: env!("AGENT_FLEET_VERSION").into(),
-                    });
-                }
-            }
-        })
+        let words: Vec<&str> = yes.iter().map(|y| y.word()).collect();
+        note_yes(&self.data_dir, &words)
     }
 
     /// The listed settings files that are still as `setup` left them.

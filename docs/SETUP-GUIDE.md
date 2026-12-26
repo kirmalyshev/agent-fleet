@@ -88,11 +88,6 @@ agent-fleet setup --repo OWNER/NAME --checkout <folder> --program <program> --ag
 without asking first. Pass it only when they really said yes to that: the program cannot check it.
 Without that yes, leave it out.
 
-Ask one more, apart from the first: do they want to give the fleet work from a chat of their own in
-Claude Code or Codex? A yes writes one skill file, `fleet`, in their own folder; each new session
-reads one line about it, and while such a task runs the chat takes one short turn about every two
-hours without news. Only after that yes, add `--agreed chat-skill`.
-
 `<program>` is the agent program they are signed in to, which will be the coordinator: `claude`,
 `omp`, `codex`, `devin` or `agy`.
 
@@ -226,7 +221,7 @@ Only when the person asks:
 agent-fleet setup --remove
 ```
 
-It closes what setup started, and removes the skill file it wrote if nobody changed it. Settings, records, the secret and the copies of the repository stay.
+It closes what setup started. Settings, records, the secret and the copies of the repository stay.
 The program itself stays installed, and so do services made by hand.
 
 - While agents run, it takes nothing away and names them. Ask the person before you end one with

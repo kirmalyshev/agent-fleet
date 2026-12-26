@@ -271,6 +271,11 @@ pub(crate) enum Cmd {
         /// The hub's port on this machine, when the usual one (7710) is taken.
         #[arg(long)]
         port: Option<u16>,
+        /// On trial, may change or go away: only give the person's own chats the skill `fleet`
+        /// (Claude Code, Codex), or with `--remove` take only it away. Works on any fleet and
+        /// touches nothing else.
+        #[arg(long, conflicts_with_all = ["guide", "check", "repo", "checkout", "program", "session", "port", "agreed"])]
+        chat_skill: bool,
         /// What the person said yes to; repeatable. Recorded with the time and version. setup
         /// knows it only from whoever passes this: it cannot prove that a person said it.
         #[arg(long, value_enum, conflicts_with_all = ["check", "remove"])]
@@ -1619,7 +1624,8 @@ mod tests {
             let known = global || flags.iter().any(|f| f == flag);
             assert!(known, "{flag} is no flag of setup");
         }
-        for flag in &flags {
+        // On trial (#2192): setting up does not offer it, so the guide says nothing of it.
+        for flag in flags.iter().filter(|f| *f != "--chat-skill") {
             assert!(guide.contains(flag.as_str()), "the guide leaves out {flag}");
         }
     }

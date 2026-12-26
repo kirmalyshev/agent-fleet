@@ -1,6 +1,6 @@
-//! The `fleet` skill `setup` gives the person's own agent programs, so that a chat of theirs can
-//! give the fleet work (#2192): only after a yes, never over a file it did not write, and taken
-//! away by `setup --remove` while it is as written.
+//! The `fleet` skill for the person's own agent programs, so that a chat of theirs can give the
+//! fleet work (#2192). On trial: only `setup --chat-skill` writes it, never over a file it did not
+//! write, and it is taken away while it is as written.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -29,84 +29,44 @@ pub(super) fn places(kinds: &[&str], env: impl Fn(&str) -> Option<OsString>) -> 
         .collect()
 }
 
-/// What the yes costs, said with the question.
-fn question(files: &[&PathBuf]) -> String {
-    let files: Vec<String> = files.iter().map(|f| format!("  {}", f.display())).collect();
-    format!(
-        "A chat of yours can give the fleet work through a skill, `fleet`. A yes writes a file in \
-         your own folder:\n{}\nEach new session reads one line about it, and while a task runs the \
-         chat takes one short turn about every two hours without news.\nAdd it (yes/no)",
-        files.join("\n")
-    )
-}
-
-/// The question put to a person, and their answer.
-pub(super) type Asks<'a> = &'a dyn Fn(&str) -> Result<String>;
-
-/// Writes the skill where it is wanted: asked with `ask` where a file is new, unless `agreed`.
-/// A yes given here is written down with `record` before the first file. Returns what is left to
-/// say to the person: nothing after their no.
-pub(super) fn give(
-    data_dir: &Path,
-    files: &[PathBuf],
-    agreed: bool,
-    ask: Option<Asks<'_>>,
-    record: &dyn Fn() -> Result<()>,
-) -> Result<Vec<String>> {
+/// Writes the skill into `files`: the command is the person's yes, written down before the first
+/// file. A file `setup` did not write, or one changed since, stays. Returns a line for each.
+pub(super) fn give(data_dir: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
     let written = run::skill_files(data_dir)?;
     let mut said = Vec::new();
-    let mut new = Vec::new();
     for file in files {
-        if file.symlink_metadata().is_err() {
-            new.push(file);
-            continue;
+        let shown = file.display();
+        let is_new = file.symlink_metadata().is_err();
+        if !is_new {
+            if std::fs::read(file).ok().as_deref() == Some(SKILL.as_bytes()) {
+                said.push(format!("already there: {shown}"));
+                continue;
+            }
+            let ours = written
+                .iter()
+                .any(|w| w.file == *file && run::as_written(w));
+            if !ours {
+                said.push(format!(
+                    "kept {shown}: it is not as this fleet's setup wrote it"
+                ));
+                continue;
+            }
         }
-        let now = std::fs::read(file).ok();
-        if now.as_deref() == Some(SKILL.as_bytes()) {
-            continue;
-        }
-        if written
-            .iter()
-            .any(|w| w.file == *file && run::as_written(w))
-        {
-            std::fs::write(file, SKILL).with_context(|| format!("write {}", file.display()))?;
-            run::note_skill(data_dir, file)?;
-        } else {
-            said.push(format!(
-                "kept {}: it is not as this fleet's setup wrote it",
-                file.display()
-            ));
-        }
-    }
-    if new.is_empty() {
-        return Ok(said);
-    }
-    if !agreed {
-        let Some(ask) = ask else {
-            said.push(
-                "for a chat of yours to give the fleet work (skill `fleet`): \
-                 `agent-fleet setup --agreed chat-skill`"
-                    .into(),
-            );
-            return Ok(said);
-        };
-        if ask(&question(&new))? != "yes" {
-            return Ok(said);
-        }
-        record()?;
-    }
-    for file in new {
+        run::note_yes(data_dir, &["chat-skill"])?;
         let dir = file.parent().context("a skill file has a folder")?;
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        std::fs::File::create_new(file)
-            .and_then(|mut f| f.write_all(SKILL.as_bytes()))
-            .with_context(|| format!("write {}", file.display()))?;
+        match is_new {
+            true => std::fs::File::create_new(file).and_then(|mut f| f.write_all(SKILL.as_bytes())),
+            false => std::fs::write(file, SKILL),
+        }
+        .with_context(|| format!("write {shown}"))?;
         run::note_skill(data_dir, file)?;
+        said.push(format!("wrote {shown}"));
     }
     Ok(said)
 }
 
-/// For `setup --remove`: the files `setup` wrote that are as it left them, and their empty folder.
+/// For `setup --chat-skill --remove`, and `setup --remove`: the files `setup` wrote that are as it left them, and their empty folder.
 pub(super) fn take_away(data_dir: &Path) -> Result<Vec<String>> {
     let mut said = Vec::new();
     for wrote in run::skill_files(data_dir)? {
@@ -157,47 +117,25 @@ mod tests {
     }
 
     #[test]
-    fn written_after_a_yes_only_and_taken_away_while_unchanged() {
+    fn written_updated_and_taken_away_while_unchanged() {
         let d = tempfile::tempdir().unwrap();
         let data = d.path().join("data");
         std::fs::create_dir(&data).unwrap();
         let files = places_in(d.path());
-        let no = |_: &str| Ok("no".to_string());
-        let yes = |q: &str| {
-            assert!(q.contains(".agents") && q.contains("two hours"), "{q}");
-            Ok("yes".to_string())
-        };
-        let recorded = std::cell::Cell::new(0);
-        let record = || {
-            assert!(
-                files.iter().all(|f| !f.exists()),
-                "the yes comes before a file"
-            );
-            recorded.set(recorded.get() + 1);
-            Ok(())
-        };
-        // No terminal and no flag: the way is said. A no: nothing more.
-        let said = give(&data, &files, false, None, &record).unwrap();
-        assert!(said[0].contains("--agreed chat-skill"), "{said:?}");
-        let said = give(&data, &files, false, Some(&no), &record).unwrap();
-        assert!(said.is_empty(), "{said:?}");
-        assert!(files.iter().all(|f| !f.exists()) && recorded.get() == 0);
-        let said = give(&data, &files, false, Some(&yes), &record).unwrap();
-        assert!(said.is_empty() && recorded.get() == 1, "{said:?}");
+        let said = give(&data, &files).unwrap();
+        assert!(said.iter().all(|l| l.starts_with("wrote ")), "{said:?}");
         assert!(
             files
                 .iter()
                 .all(|f| std::fs::read_to_string(f).unwrap() == SKILL)
         );
-        // Again: nothing to ask and nothing to say.
-        assert!(
-            give(&data, &files, false, None, &record)
-                .unwrap()
-                .is_empty()
-        );
+        let record = std::fs::read_to_string(data.join("setup-record.json")).unwrap();
+        assert!(record.contains("\"chat-skill\""), "the yes is written down");
+        let said = give(&data, &files).unwrap();
+        assert!(said[0].starts_with("already there: "), "{said:?}");
 
         std::fs::write(&files[0], "mine now").unwrap();
-        let said = give(&data, &files, true, None, &record).unwrap();
+        let said = give(&data, &files).unwrap();
         assert!(said[0].starts_with("kept "), "{said:?}");
         let said = take_away(&data).unwrap();
         assert!(said.iter().any(|l| l.contains("changed since")), "{said:?}");
@@ -212,7 +150,7 @@ mod tests {
         let files = places_in(d.path());
         std::fs::create_dir_all(files[0].parent().unwrap()).unwrap();
         std::fs::write(&files[0], "their own fleet skill").unwrap();
-        let said = give(d.path(), &files[..1], true, None, &|| Ok(())).unwrap();
+        let said = give(d.path(), &files[..1]).unwrap();
         assert!(said[0].starts_with("kept "), "{said:?}");
         assert_eq!(
             std::fs::read_to_string(&files[0]).unwrap(),

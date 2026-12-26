@@ -459,9 +459,18 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         cli::onboard::guide();
         return Ok(());
     }
+    if let Cmd::Setup {
+        chat_skill: true,
+        remove,
+        ..
+    } = &cli.cmd
+    {
+        return cli::onboard::chat_skill(&cli.instance, *remove);
+    }
     // Before the context: no data dir is made before `setup` changes something.
     if let Cmd::Setup {
         guide: _,
+        chat_skill: _,
         check,
         remove,
         repo,
