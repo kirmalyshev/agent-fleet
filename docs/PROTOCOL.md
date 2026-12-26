@@ -1554,15 +1554,16 @@ sha, over merges of the last 7 days); two lists of PRs, oldest first; and the se
 agents spawned for the project spent `done` or `idle` while up, since UTC midnight. The tui
 reads `/flow` only while its Flow tab is shown, at most every 5 minutes, and so does the board. The hub reads only the last 7 days of the log (an id range) and serves one fold for 60 s to every caller, so a PR whose first READY, or an agent whose spawn, is older than 7 days has no lead time or project. No split by release mode yet: no such mode exists in the config.
 
-The two lists are of open PRs that have a READY, judged at its newest sha (#2126). `waiting`
+The two lists are of open PRs that have a READY, judged at its newest sha (#2126): the bound
+implementer's, or with none bound the newest one of a lead or the root that wrote the PR (#2139). `waiting`
 (for a review): no kept verdict and no posted review there; each `Ready` (no reviewer; the reason
 when the lifecycle is `Gone`) or `InReview`. `to_merge`: the kept verdict there is `READY`, the
 one `merge` reads, or GitHub's decision is `approved` (`merge` itself still wants the verdict).
 A standing `CHANGES` and a draft are in neither. GitHub's draft mark and decision come from
 `pr.state` and count only when its head is the READY sha; `changes_requested` puts a PR in
 neither list unless a new READY answered a `CHANGES` of the log. Each row carries the title of the
-PR's task when the log has one, the author agent, and who reviews or approved. A PR whose only
-READY is a lead's or the root's binds no implementer and is in neither list.
+PR's task when the log has one, the author agent, and who reviews or approved. A READY that
+names no sha puts a PR in neither list.
 
 `agent-fleet stats [--since 14d] [--by profile|kind] [--json]` is the scorecard: one row per
 routing profile (or agent program, from `agent.up`), read off the log by `src/scorecard.rs`. Spawns
