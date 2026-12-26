@@ -5,14 +5,15 @@ import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {Icon} from '@astryxdesign/core/Icon';
+import {IconButton} from '@astryxdesign/core/IconButton';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Selector} from '@astryxdesign/core/Selector';
 import {Heading, Text} from '@astryxdesign/core/Text';
-import {ChevronRight, Target} from 'lucide-react';
+import {ChevronRight, Target, X} from 'lucide-react';
 import type {GivenGoal, GoalsBoard, InboxWait} from '../goals.ts';
-import {ago, brief, goalAddress, short} from '../goalsView.ts';
+import {ago, brief, dayTime, goalAddress, short} from '../goalsView.ts';
 import {Accept, Failed, Foot, Reword, usePress, Window, type Wording} from './GoalActs.tsx';
 import {Dim, Shape, Words} from './goalParts.tsx';
 
@@ -89,7 +90,45 @@ export function GoalsInbox({goals, token, now}: {goals: GoalsBoard; token: strin
           </Card>
         </VStack>
       )}
+      {goals.noted.length > 0 && (
+        <VStack gap={2}>
+          <Title>{`Written down as said by you ${goals.noted.length}`}</Title>
+          <Card padding={0}>
+            <List hasDividers density="balanced">
+              {goals.noted.map(note => <Noted key={note.id} note={note} token={token} />)}
+            </List>
+          </Card>
+        </VStack>
+      )}
     </>
+  );
+}
+
+function Noted({note, token}: {note: GoalsBoard['noted'][number]; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const strike = usePress(token);
+  const clear = usePress(token);
+  const presses = (
+    <HStack gap={2} vAlign="center">
+      <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Strike out" isDisabled={strike.isOff} isLoading={strike.isSending} onClick={() => void strike.send({do: 'strike', note: note.id})} />
+      <IconButton size={isMobile ? 'md' : 'sm'} variant="ghost" icon={<Icon icon={X} />} label={`Clear from the list: ${note.words}`} tooltip="Clear from the list; the decision stays" isDisabled={clear.isOff} onClick={() => void clear.send({do: 'clear', note: note.id})} />
+    </HStack>
+  );
+  return (
+    <ListItem
+      align="first-line"
+      label={<Words>{`“${note.words}”`}</Words>}
+      description={
+        <VStack gap={0.5}>
+          <Dim>{note.goal ? `For the goal: ${note.goal.text}` : `For all of ${note.project}`}</Dim>
+          <Dim>{`said in ${note.said === 'chat' ? 'chat' : 'Start new'}, written down by ${short(note.by)} · ${dayTime(note.at)}`}</Dim>
+          {isMobile && presses}
+          <Failed press={strike} />
+          <Failed press={clear} />
+        </VStack>
+      }
+      endContent={isMobile ? undefined : presses}
+    />
   );
 }
 
