@@ -4031,7 +4031,12 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    failed job in it. A finished run's jobs never change, so the tick keeps them in `ci-jobs.json`
    beside its snapshot, by run and attempt, and only what it last asked for. Jobs not read, and a
    list of 50 with no green run, are said: by the tick on stderr, by the merge in its output.
-   The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, and a
+   The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, or one that no
+   red workflow concerns (#2254): the workflow file of that name on the base has `paths` on both `push` and
+   `pull_request`, and neither matches a file of `base...head` (both names of a rename). Anything not known holds:
+   no filter, `paths-ignore`, a pattern other than a literal or `dir/**`, an unreadable or doubled file, no file or 300
+   and more listed, a change under `.github/`. The merge says each red it goes past. A refusal names a newer
+   unfinished run that may clear the red. A
    list that cannot be read refuses. Without a `gate` none of this applies. The coordinator tick
    (with `prs` on) reads the same of the default branch of each connected repository whose
    effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
@@ -4120,7 +4125,7 @@ dir).
   batch at this head. Each PR left out is printed with why. It needs a `[merge] gate` and no
   `up_to_date`. With `--only`, the PRs it names and no other, under the same rules.
 - **Order:** `Fixes-main` first, then as `--only` names them, else the oldest READY. While the base
-  is red only its fix, alone. The one PR that changes a built file goes last, under `--only` too
+  is red, one fix of it and the PRs no red workflow concerns (#2254). The one PR that changes a built file goes last, under `--only` too
   (the command says so): rebuilt, it waits for its new head's checks with nothing behind it. A
   batch's merge reads the base's CI right before `gh pr merge`, and earlier only before a push.
   A PR that changes `.github/`, `scripts/merge-gate*`, `scripts/lint-agents.sh` or
