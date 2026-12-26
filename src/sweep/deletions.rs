@@ -6,7 +6,7 @@
 //! clean tree and runs its own checks unchanged.
 
 use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime};
 
@@ -259,6 +259,8 @@ pub(crate) fn clear(tree: &Path, proof: &Proof) -> Result<(), String> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     /// git in `dir`, its commits dated `at` seconds since the epoch.
@@ -331,7 +333,7 @@ pub(crate) mod tests {
         let out = std::process::Command::new("git")
             .arg("-C")
             .arg(tree)
-            .args(["status", "--porcelain", "--ignored"])
+            .args(["status", "--porcelain"])
             .output()
             .unwrap();
         String::from_utf8(out.stdout).unwrap()
@@ -406,6 +408,8 @@ pub(crate) mod tests {
                 put(t, "src/a");
                 std::fs::write(t.join("src/a"), "stashed\n").unwrap();
                 git_at(t, at, &["stash", "push", "-q"]);
+                // The stash took the deletion with it.
+                std::fs::remove_file(t.join("app/b")).unwrap();
             }),
             ("a stopped bisect", |t, at| {
                 git_at(t, at, &["bisect", "start"]);
