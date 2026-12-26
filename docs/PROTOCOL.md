@@ -2580,7 +2580,8 @@ run the host stopped before `/exit` spends no try. A session herdr does not name
 a second scan. It holds the pane as a restart does, tries three starts, then
 gives up. The agent gets one `INFO`; its leads get one message a pass naming every agent that
 is not put right and why, once each. No `restart.requested` or `restart.result` is written.
-The stages are in `<data dir>/right.json`.
+The stages are in `<data dir>/right.json`. After claude's exit dialog, which it shows for background
+work, no new `/exit` is typed for 30 minutes.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it
@@ -2615,6 +2616,11 @@ Rollout of the machine fleet.toml keys `[coordinator] mcp`, `connectors` and `ru
 `CoordinatorConfig` refuses unknown keys, so a host rolled back to a binary without them fails to
 read a fleet.toml that sets them. Set them only once the new binary runs on every host that
 reads that file; absent, they change nothing.
+
+Rollout of the machine fleet.toml table `[limits]` (#2216, the limits on agents' memory and
+tasks; docs/GUIDE.md "Limits"): the key `limits` is new, so a binary from before refuses a
+fleet.toml with the table. Set it only once every `agent-fleet` on the machine knows it, and
+remove it before a rollback. Absent, nothing is limited. No event and no `State` field carries it.
 
 `[lead_limits."owner/repo"]` in the machine's fleet.toml (#2009) sets when `agent-fleet leads`
 calls a lead of the repository overloaded: `reports` (10), `waited_hours` (3.0), `oldest_min`
