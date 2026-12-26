@@ -2128,6 +2128,26 @@ agent's process only when the watch reported it hung and a sample confirms it is
 agent cannot kill itself or a neighbour's work. A process a live `keep` covers is not reported
 `HUNG`, and no hung report lets anyone but the keep's owner stop it.
 
+## After the multiplexer's server ends
+
+When the server of the multiplexer ends, the agents in it end with it. The host lists those that
+were up and says in its log who of them can be resumed, and `agent-fleet doctor --comeback` says
+the same before anything happens. By default it starts none of them. To have it start them:
+
+```toml
+# the machine's fleet.toml
+[comeback]
+start = true
+```
+
+It then resumes them one after the other, the coordinator first, then leads, then those with open
+work, in the folder and with the arguments they had. It waits while the machine is short of memory
+or too loaded, and it does not start an agent whose session may still run somewhere. Those it
+does not bring back are named to their leads, and on a card if no lead is up.
+
+Before a rollback to a build older than the one that reads `[comeback]`, remove the section: an
+older build refuses a fleet.toml with a key it does not know.
+
 ## Restarting agents after an update
 
 Claude Code says "Update installed · /restart to apply". `agent-fleet restart <agent>` restarts

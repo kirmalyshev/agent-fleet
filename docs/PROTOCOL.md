@@ -2652,8 +2652,10 @@ dir, keyed by the pane's agent id so a rotation under the same name replaces its
 The snapshot keeps `used_percentage` too, when the program says it.
 
 Beside it, `claude-context/<agent>.session` holds `session_id`, the pid of the nearest agent
-program above the hook, and when it was written (#2215): written with no tokens too, so a
-`/clear` moves it before the first answer, and again after a minute. Where herdr names no
+program above the hook, `transcript`, the `transcript_path` the program names, and when it was
+written (#2215): written with no tokens too, so a `/clear` moves it before the first answer, and
+again after a minute, or at once where the file has no such path yet. An agent whose proved
+session is the one named here, with no file at that path, is held: it cannot be resumed. Where herdr names no
 session, the start record takes this one, and only if that pid is the pane's program, the file
 was written after that program started and within 10 min. It is removed with the start record,
 and when the host starts a program for the agent.
@@ -2680,8 +2682,33 @@ those with open work, the rest), how (runs already, same pane, new pane) or why 
 runs is read from its pane's processes: yes, no, or not known with why. One booked lost at its
 shell is marked: a person may have ended it. Blockers are named by id in the log; their text stays in
 the file. Whether a session also runs outside its pane is not
-looked at here, and nothing is started. For 10 min after, one said not to run that runs after all
-gets a line of its own.
+looked at for the list. For 10 min after, one said not to run that runs after all gets a line of
+its own; after that the entries still open are looked at once a minute, so one ends when its
+agent runs again, also when a person started it. An agent lost longer ago than the log keeps one
+(`LOST_KEPT`) and not known to have ended is not brought back: it is said and held.
+
+With `[comeback] start = true` in the machine's fleet.toml (off without it) the host also starts
+them, after the list is logged: one per look, in the list's order, and the next one only after
+the machine's load and memory have had their gap and hold room (the `[heavy]` rule; what it waits
+for is in the host log and `doctor`). Before a start, and again right before its line is typed,
+it searches every process of this user for the session's id and the agent's own
+`fleet-settings.json` path, each as a word of its own or after `=`, and for the program its last
+status line named: a hit outside the pane
+holds the agent and it is not started. Processes that cannot be read hold it too. The coordinator
+is also held while another root coordinator is up in the folded state: on this host, or on a host
+heard of lately (a silent one holds nothing and is named in the log). While this host does not
+follow the hub, that is not known, and the coordinator waits 10 minutes from the list, then
+starts. A start takes the pane the agent had if only a shell stands there, else a new workspace
+in its folder (one herdr already had open is left alone and the agent held), and resumes the record's session with the record's arguments. A line is typed at
+most once per crash: a start the host died in is typed again only if its line never was. An agent
+is back on the pane's own proof (the right program, that session, the fleet's settings, in its
+pane), never on the search. A start that typed nothing is held for 5 minutes. After three starts of an agent that each ended before it had run 30 minutes, it is given up; a
+start that typed nothing is none of them. Once up, an agent gets its still unowned open tasks and its open blockers back (one the hub
+refuses is said once and not sent again), and one `INFO` if it has a task it can
+go on with and no unread tell; the others stand quietly. Leads get one message a pass naming who
+is not brought back and why, once each. If neither the coordinator nor a lead of those agents is
+up, the host raises one card for the crash, cause `comeback:<list time>@<host>`, and withdraws it once no entry
+of that list is open, the switch is off, or another crash has made another list.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it

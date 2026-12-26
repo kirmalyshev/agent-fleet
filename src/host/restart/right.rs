@@ -68,6 +68,45 @@ struct Start {
     coordinator: bool,
 }
 
+impl Start {
+    fn plan(&self) -> Plan {
+        Plan {
+            kind: self.kind.clone(),
+            session: self.session.clone(),
+            herdr: true,
+            mcp: None,
+            settings: None,
+            args: self.args.clone(),
+            cwd: self.cwd.clone(),
+        }
+    }
+}
+
+/// How a start from a record ended.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::host) enum Outcome {
+    /// The record's session runs in the pane, under the agent's name.
+    Up,
+    /// The program's line was not typed: why.
+    NotTyped(String),
+    /// It was typed, and the program is not proved up: why.
+    Failed(String),
+    /// The host is draining for a new binary; nothing was typed.
+    Later,
+}
+
+struct PaneHold<'a> {
+    host: &'a Host,
+    pane: &'a str,
+}
+
+impl Drop for PaneHold<'_> {
+    fn drop(&mut self) {
+        let mut r = self.host.restarts.lock().unwrap();
+        r.starting.remove(self.pane);
+    }
+}
+
 enum Look {
     /// It runs with what it was started with.
     Fine,
@@ -171,9 +210,9 @@ impl Host {
     /// Whether this one may be put right: the program in the pane is bare, its session is the
     /// one proved the fleet's, and what it was started from can still be read.
     fn may_put_right(&self, state: &State, record: &Record, run: &InPane) -> Look {
-        let Some(settings) = record.settings_file() else {
+        if record.settings_file().is_none() {
             return Look::Leave;
-        };
+        }
         if !claude_setup(&run.kind) || self.own(state, &record.agent).settings_in(&run.args) {
             return Look::Fine;
         }
@@ -195,10 +234,23 @@ impl Host {
         if crate::scan::real(&run.cwd) != crate::scan::real(&record.folder) {
             return cannot(format!("it does not run in its folder {}", record.folder));
         }
+        match self.start_of(record, session) {
+            Ok(Some(start)) => Look::Ready(Box::new(start)),
+            Ok(None) => Look::Leave,
+            Err(why) => cannot(why),
+        }
+    }
+
+    /// What a start of `session` with `record` is made from, its source read again. `Ok(None)`:
+    /// it is the coordinator's and the seat is someone's in a chat.
+    fn start_of(&self, record: &Record, session: &str) -> Result<Option<Start>, String> {
+        let Some(settings) = record.settings_file() else {
+            return Err("its record names no settings file of the fleet".into());
+        };
         let fleet = record.args.clone().unwrap_or_default();
         let mut start = Start {
             kind: record.kind.clone(),
-            session: session.clone(),
+            session: session.to_string(),
             args: Vec::new(),
             cwd: record.folder.clone(),
             settings: settings.into(),
@@ -212,18 +264,15 @@ impl Host {
         let mut theirs = Vec::new();
         match &record.source {
             Source::Unknown => {
-                return cannot("its record says not what it was started from".into());
+                return Err("its record says not what it was started from".into());
             }
             Source::Coordinator => match may_start_coordinator(&self.cfg.data_dir) {
                 MayStart::Yes => start.coordinator = true,
-                MayStart::No => return Look::Leave,
-                MayStart::Unreadable(why) => return cannot(why),
+                MayStart::No => return Ok(None),
+                MayStart::Unreadable(why) => return Err(why),
             },
             Source::Profile { profile, repo } => {
-                let prof = match self.profile_checked(&record.kind, profile, repo) {
-                    Ok(p) => p,
-                    Err(why) => return cannot(why),
-                };
+                let prof = self.profile_checked(&record.kind, profile, repo)?;
                 theirs = prof.args;
                 start.profile = profile.clone();
                 start.unset_env = prof.unset_env;
@@ -245,13 +294,109 @@ impl Host {
             .windows(2)
             .find(|w| files.contains(&w[0].as_str()) && !Path::new(&w[1]).is_file())
         {
-            return cannot(format!("{} is gone", gone[1]));
+            return Err(format!("{} is gone", gone[1]));
         }
         let Some(args) = crate::program::start::resume_args(&record.kind, session, &args) else {
-            return cannot(format!("a {} session cannot be resumed", record.kind));
+            return Err(format!("a {} session cannot be resumed", record.kind));
         };
         start.args = args;
-        Look::Ready(Box::new(start))
+        Ok(Some(start))
+    }
+
+    /// Starts the session `record` proved, in the shell of `pane`: the shell set up as at a
+    /// spawn, the program with what the record says, and proved there. `about_to_type` is asked
+    /// right before the program's line is typed; `false` types nothing. Who may be started is
+    /// the caller's to say.
+    pub(in crate::host) async fn start_recorded(
+        &self,
+        record: &Record,
+        pane: &str,
+        about_to_type: impl FnOnce() -> bool,
+    ) -> Outcome {
+        let not = |why: &str| Outcome::NotTyped(why.to_string());
+        let agent = record.agent.as_str();
+        if record.mux != "herdr" {
+            return not(&format!("a start on {} is not built yet", record.mux));
+        }
+        let Some(session) = &record.fleet_session else {
+            return not("no session of it was ever proved the fleet's");
+        };
+        let start = match self.start_of(record, session) {
+            Ok(Some(start)) => start,
+            Ok(None) => return not("the coordinator sits in a chat"),
+            Err(why) => return Outcome::NotTyped(why),
+        };
+        let Some(_busy) = self.busy_guard(format!("start of {agent}")) else {
+            return Outcome::Later;
+        };
+        if self.restart_holds(pane) || !self.restarts.lock().unwrap().starting.insert(pane.into()) {
+            return not("another start or restart holds its pane");
+        }
+        // Lets go also when the caller drops this start half-way.
+        let _hold = PaneHold { host: self, pane };
+        self.start_held(agent, pane, &start, about_to_type).await
+    }
+
+    /// The pane's shell alone in front, and standing in `folder`: `--resume` finds a session
+    /// from anywhere, so a start elsewhere would work in another tree.
+    async fn shell_ready(&self, pane: &str, folder: &str) -> Result<(), String> {
+        if !Path::new(folder).is_dir() {
+            return Err(format!("its folder {folder} is gone"));
+        }
+        if shell_alone(&self.cfg.mux, pane).await != Some(true) {
+            return Err("its pane has no shell alone in front".into());
+        }
+        let shell = self.shell_pid(pane).await;
+        let at = shell
+            .and_then(|p| crate::platform::cwd(u32::try_from(p).ok()?))
+            .ok_or("where its pane's shell stands cannot be read")?;
+        if crate::scan::real(&at) != crate::scan::real(folder) {
+            return Err(format!(
+                "its pane's shell stands in {at}, not in its folder {folder}"
+            ));
+        }
+        Ok(())
+    }
+
+    async fn start_held(
+        &self,
+        agent: &str,
+        pane: &str,
+        start: &Start,
+        about_to_type: impl FnOnce() -> bool,
+    ) -> Outcome {
+        // Nothing is typed into a program.
+        if let Err(why) = self.shell_ready(pane, &start.cwd).await {
+            return Outcome::NotTyped(why);
+        }
+        if let Err(e) = crate::lean::refresh_status_line(&start.settings) {
+            eprintln!("agent-fleet host: start of {agent}: status line: {e:#}");
+        }
+        if let Err(Stop::Fail(why) | Stop::Refuse(why)) = self.right_shell(agent, pane, start).await
+        {
+            return Outcome::NotTyped(why);
+        }
+        // Again, right before the line: the setup takes seconds, and the multiplexer or a
+        // person may have started the program meanwhile.
+        if let Err(why) = self.shell_ready(pane, &start.cwd).await {
+            return Outcome::NotTyped(why);
+        }
+        if !about_to_type() {
+            return Outcome::NotTyped(
+                "it could not be written down that it is about to be typed".into(),
+            );
+        }
+        let plan = start.plan();
+        if let Err(why) = self.right_start(agent, pane, &plan).await {
+            return Outcome::Failed(why);
+        }
+        if let Err(Stop::Fail(why) | Stop::Refuse(why)) = self.pane_proof(agent, pane, &plan).await
+        {
+            return Outcome::Failed(why);
+        }
+        self.program_started(agent);
+        self.record_restart(agent, pane).await;
+        Outcome::Up
     }
 
     /// One look of the scan at the program of an agent with a record. `Some(Some(why))`: bare
@@ -459,15 +604,7 @@ impl Host {
                     if let Err(e) = crate::lean::refresh_status_line(&start.settings) {
                         eprintln!("agent-fleet host: restart of {agent}: status line: {e:#}");
                     }
-                    let plan = Plan {
-                        kind: start.kind.clone(),
-                        session: start.session.clone(),
-                        herdr: true,
-                        mcp: None,
-                        settings: None,
-                        args: start.args.clone(),
-                        cwd: start.cwd.clone(),
-                    };
+                    let plan = start.plan();
                     self.restart_exit(id, agent, pane, &plan).await?;
                     break (start, plan, shell, busy, permit);
                 }
@@ -504,7 +641,9 @@ impl Host {
         }
         self.restart_move(id, Move::Start);
         self.right_shell(agent, pane, &start).await?;
-        self.right_start(agent, pane, &plan).await?;
+        self.right_start(agent, pane, &plan)
+            .await
+            .map_err(Stop::Fail)?;
         self.restart_move(id, Move::Started);
         self.restart_prove(agent, pane, &plan).await?;
         self.program_started(agent);
@@ -561,7 +700,7 @@ impl Host {
     }
 
     /// Up to [`TRIES`] starts, each only into a shell that answers.
-    async fn right_start(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
+    async fn right_start(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), String> {
         let mux = &self.cfg.mux;
         let mut why = String::new();
         for n in 0..TRIES {
@@ -572,15 +711,14 @@ impl Host {
                 }
                 pane_interrupt(mux, pane, short(agent))
                     .await
-                    .map_err(|e| Stop::Fail(format!("the resume did not start: {e:#}")))?;
+                    .map_err(|e| format!("the resume did not start: {e:#}"))?;
             }
             match self.restart_typed(agent, pane, plan).await {
                 Ok(()) if !program_missing(mux, pane).await => return Ok(()),
                 Ok(()) => why = crate::pane_shell::not_started(mux, pane).await,
-                Err(Stop::Fail(e) | Stop::Refuse(e)) => why = e,
-                Err(later) => return Err(later),
+                Err(e) => why = e,
             }
         }
-        Err(Stop::Fail(format!("{TRIES} starts failed: {why}")))
+        Err(format!("{TRIES} starts failed: {why}"))
     }
 }

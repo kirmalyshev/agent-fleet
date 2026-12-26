@@ -13,6 +13,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
+mod start;
+
 use super::Host;
 use super::presence::{Session, read_sessions};
 use super::ran::Front;
@@ -59,6 +61,12 @@ struct List {
     /// The first answer is given.
     said: bool,
     agents: BTreeMap<String, Entry>,
+    /// What the return waits for before its next start.
+    waiting: Option<start::Waiting>,
+    /// When the last start was made.
+    last_start: Option<DateTime<Utc>>,
+    /// The one card of this crash was raised.
+    carded: bool,
 }
 
 /// Whether the read that fails now was said.
@@ -135,11 +143,18 @@ fn in_panes(mux: &Mux, agents: &mut BTreeMap<String, String>) {
     agents.retain(|_, pane| mux.has_processes(pane));
 }
 
+/// After `LATE`, how often an entry that is still open is looked at: it ends when its agent
+/// runs again, also when a person started it.
+const LOOK_AGAIN: TimeDelta = TimeDelta::minutes(1);
+
+/// How long an entry of an agent the log has forgotten stays, to be said.
+const FORGOTTEN_KEPT: TimeDelta = TimeDelta::days(7);
+
 /// Why the log says `agent` is not one to come back, however it got onto a list.
 fn ended(state: &State, agent: &str, now: DateTime<Utc>) -> Option<&'static str> {
     if state.life(agent, now) == Life::Retired {
         Some("retired")
-    } else if !state.agents.contains_key(agent) && !state.agents.lost_kept(agent, now) {
+    } else if !state.agents.contains_key(agent) && state.agents.ended_otherwise(agent) {
         Some("it ended before the server did")
     } else {
         None
@@ -219,6 +234,7 @@ impl Host {
             server: Some(server.clone()),
             said: false,
             agents,
+            ..List::default()
         };
         // Not on disk: who is up stays as it was, and the next re-read makes the list.
         if !save(data, LIST, &list) {
@@ -262,7 +278,7 @@ impl Host {
             }
         }
         let first = !list.said && now - list.at >= WAIT;
-        let again = list.said && now - list.at < LATE;
+        let again = list.said && self.comeback_look_due(list.at, now);
         let mut all = Vec::new();
         let mut later = Vec::new();
         if first || again {
@@ -316,8 +332,23 @@ impl Host {
                     _ => self.would_come_back(&state, agent, runs, spot),
                 };
                 let to = match &verdict {
+                    // One this list started is back by its own pane's proof alone.
+                    Verdict::Back(Way::Runs)
+                        if e.typed && !self.comeback_proved(agent, &e.pane).await =>
+                    {
+                        Some(Return::Held(
+                            "its session runs outside the pane it was started in, or without \
+                             the fleet's settings"
+                                .into(),
+                        ))
+                    }
                     Verdict::Back(Way::Runs) => Some(Return::Back),
                     _ if given => None,
+                    Verdict::Back(_) if e.typed => Some(Return::GivenUp(
+                        "its line was typed and nothing runs; it is not typed again".into(),
+                    )),
+                    // A start that typed nothing waits its while, with its reason.
+                    Verdict::Back(_) if e.not_before.is_some_and(|t| t > now) => None,
                     Verdict::Back(_) => Some(Return::Wanted),
                     Verdict::Cannot(why) => Some(Return::Held(why.clone())),
                     Verdict::Stays(why) => Some(Return::Left(why.clone())),
@@ -345,6 +376,30 @@ impl Host {
             ));
         }
         (!later.is_empty()).then(|| later.join("; "))
+    }
+
+    /// Whether the open entries of the list made at `at` are to be looked at now.
+    fn comeback_look_due(&self, at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        let mut last = self.comeback_looked.lock().unwrap();
+        let due = now - at < LATE || last.is_none_or(|t| now - t >= LOOK_AGAIN);
+        if due {
+            *last = Some(now);
+        }
+        due
+    }
+
+    /// The pane's program resumes the record's session with the fleet's settings.
+    async fn comeback_proved(&self, agent: &str, pane: &str) -> bool {
+        let Read::Found(r) = crate::starts::read(&self.cfg.data_dir, agent) else {
+            return false;
+        };
+        let Ok(Some(run)) = self.in_pane(pane).await else {
+            return false;
+        };
+        r.fleet_session.is_some()
+            && run.session == r.fleet_session
+            && r.settings_file()
+                .is_some_and(|f| crate::starts::loads(&run.args, f))
     }
 
     fn comeback_line(&self, state: &State, agent: &str, e: &Entry, verdict: Verdict) -> Line {
@@ -392,7 +447,9 @@ impl Host {
         }
         list.agents.retain(|agent, e| {
             self.unresolved(&mut e.holds);
-            let kept = state.agents.contains_key(agent) || state.agents.lost_kept(agent, now);
+            let kept = state.agents.contains_key(agent)
+                || state.agents.lost_kept(agent, now)
+                || (!state.agents.ended_otherwise(agent) && now - e.since < FORGOTTEN_KEPT);
             !e.over(kept, now)
         });
         // A list made anew while this one was looked at is still to be answered.
@@ -602,6 +659,14 @@ impl Files<'_> {
             },
             _ => None,
         });
+        // Where its program said it keeps this very session; anything else is not known.
+        let transcript = found.and_then(|r| {
+            let seen = crate::context_snapshot::read_session(self.data, agent)?;
+            let kept = seen
+                .transcript
+                .filter(|_| Some(&seen.session) == r.fleet_session.as_ref())?;
+            kept.try_exists().ok()
+        });
         let seat = match found.map(|r| &r.source) {
             Some(Source::Coordinator) => may_start_coordinator(self.data),
             _ => MayStart::Yes,
@@ -611,6 +676,7 @@ impl Files<'_> {
             record: &record,
             profile,
             resumes: found.is_some_and(|r| crate::program::start::can_resume(&r.kind)),
+            transcript,
             seat,
             runs,
             moved: found.is_some_and(|r| self.moved_on(agent, r)),
@@ -619,12 +685,29 @@ impl Files<'_> {
         // An open retire is not an end: it can be refused or withdrawn. It holds meanwhile.
         match verdict {
             v @ (Verdict::Back(Way::Runs) | Verdict::Stays(_)) => v,
+            // As when the server comes back only after days: said, not started and not left.
+            _ if !state.agents.contains_key(agent)
+                && !state.agents.lost_kept(agent, Utc::now()) =>
+            {
+                Verdict::Cannot("it was lost too long ago for the log to say how it ended".into())
+            }
             _ if state.retires_of(agent).any(|r| r.open()) => {
                 Verdict::Cannot("a retire of it is open".into())
             }
             v => v,
         }
     }
+}
+
+/// What the return after a crash waits for, if it waits. Reads only.
+pub(crate) fn waits(data: &Path) -> Option<String> {
+    let list: List = serde_json::from_slice(&std::fs::read(data.join(LIST)).ok()?).ok()?;
+    let w = list.waiting?;
+    Some(format!(
+        "the return after a crash waits for {} since {}",
+        w.why,
+        w.since.format("%H:%M UTC")
+    ))
 }
 
 /// `doctor --comeback`: who of the agents up on `host` would come back if the multiplexer's
@@ -637,6 +720,9 @@ pub(crate) fn would_come_back_now(
     state: &State,
 ) -> String {
     let mut notes = Vec::new();
+    if let Some(waits) = waits(data) {
+        notes.push(waits);
+    }
     let checkouts = crate::fleet_config::served(data, config).map_err(|e| format!("{e:#}"));
     let sessions = read_sessions(data).unwrap_or_else(|e| {
         notes.push(format!(
@@ -1165,6 +1251,42 @@ mod tests {
             got.ends_with("sums: 0 come back, 1 held, 0 rightly left"),
             "{got}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_session_is_held_when_the_path_its_program_named_has_no_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        host.agent_up("w:1", &json!({ "name": "a", "agent": "claude" }))
+            .await;
+        crate::starts::save(
+            &data,
+            &Record {
+                agent: AGENT.into(),
+                kind: "claude".into(),
+                origin: Origin::Fleet,
+                fleet_session: Some("s".into()),
+                source: Source::Coordinator,
+                mux: "herdr".into(),
+                ..Default::default()
+            },
+        );
+        let state = host.view().unwrap().state.clone();
+        let file = dir.path().join("s.jsonl");
+        let said = |session: &str| {
+            let line = json!({ "session_id": session, "transcript_path": file });
+            crate::context_snapshot::store_session(&data, AGENT, &line, || Some(1));
+            host.would_come_back(&state, AGENT, Runs::No, Spot::Taken)
+        };
+        let none = Verdict::Cannot(
+            "its session has no transcript (one with no first message yet has none), so it cannot be resumed".into(),
+        );
+        assert_eq!(said("s"), none);
+        // A path said for another session says nothing of this one (the moved name holds it).
+        assert_ne!(said("other"), none);
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(said("s"), Verdict::Back(Way::NewPane));
     }
 
     #[test]

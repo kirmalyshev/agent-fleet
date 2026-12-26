@@ -125,6 +125,7 @@ impl Host {
             }
         }
         self.right_given_up(&view.state, &mut cannot);
+        self.comeback_unreturned(&view.state, &mut cannot).await;
         self.tell_unrecorded(&view.state, looked, cannot, &fine)
             .await;
     }
@@ -683,6 +684,7 @@ mod tests {
         let now = Utc::now();
         let min = chrono::Duration::minutes;
         let seen = |read_at| SessionSeen {
+            transcript: None,
             session: "s".into(),
             program: 7,
             read_at,

@@ -140,6 +140,12 @@ pub struct FleetConfig {
     #[allow(dead_code)]
     // lint-allow(wire): an old key; only the path of its type changed.
     pub heavy: Option<HeavyConfig>,
+    /// `[comeback]`: the switch of the return after a crash (#2215), in the machine's fleet.toml
+    /// (`fleet_config::comeback_start`). Untyped: a later key in it must not refuse the file.
+    #[serde(default)]
+    #[allow(dead_code)]
+    // lint-allow(wire): a table a person writes into the machine's file, read before it is used.
+    pub comeback: Option<toml::Value>,
     /// `[repos]`: `owner/repo` → this machine's checkout. Read only from the machine's own
     /// fleet.toml (`agent-fleet repo add`); ignored in a checkout's. The host reads it through
     /// `fleet_config::registered`, which needs no valid rules.
@@ -1700,6 +1706,13 @@ default_expect = 30
             assert_eq!(lower_priority(machine.path()), lower, "{src}");
             cfg(&src).unwrap();
         }
+    }
+
+    #[test]
+    fn a_comeback_table_does_not_refuse_the_file() {
+        let src = format!("{CFG}\n[comeback]\nenabled = true\nlater = 1\n");
+        assert!(cfg(&src).unwrap().comeback.is_some());
+        assert!(cfg(CFG).unwrap().comeback.is_none());
     }
 
     #[test]

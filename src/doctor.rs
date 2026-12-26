@@ -190,6 +190,14 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
     }
 }
 
+/// `comeback`: the return after a crash waits for room (#2215).
+pub fn comeback_findings(waits: Option<String>) -> Vec<Finding> {
+    waits
+        .into_iter()
+        .map(|why| finding("comeback", "return", why))
+        .collect()
+}
+
 /// #1469: this machine's `brief.md` or `coordinator.md` is behind the shipped text.
 pub fn shipped_findings(dir: &std::path::Path, instance: &str) -> Vec<Finding> {
     crate::shipped::stale(dir)

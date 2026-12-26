@@ -14,6 +14,10 @@ const DONE_FOR: TimeDelta = TimeDelta::days(1);
 /// brings the server down each time is not started for ever.
 const RAN_ENOUGH: TimeDelta = TimeDelta::minutes(30);
 
+/// The starts an agent gets, one to a crash, without running for `RAN_ENOUGH` between: after
+/// them it may be what brings the server down.
+const MAX_STARTS: u32 = 3;
+
 /// The longest a start is under way. Past it, or past a host's own start, it is looked at anew.
 pub(crate) const STARTING_AT_MOST: TimeDelta = TimeDelta::minutes(5);
 
@@ -76,7 +80,7 @@ impl From<State> for Raw {
 fn allowed(from: &State, to: &State) -> bool {
     use State::*;
     match from {
-        Wanted => matches!(to, Starting | Held(_) | Back | Left(_)),
+        Wanted => matches!(to, Starting | Held(_) | Back | Left(_) | GivenUp(_)),
         Held(_) => matches!(to, Wanted | Held(_) | Back | Left(_) | GivenUp(_)),
         Starting => matches!(to, Back | Wanted | Held(_) | GivenUp(_) | Left(_)),
         GivenUp(_) => matches!(to, Back | Left(_)),
@@ -113,7 +117,7 @@ pub(crate) struct Entry {
     pub(crate) since: DateTime<Utc>,
     /// Only grows; a move names the one it was made for.
     pub(crate) attempt: u32,
-    /// Starts since it last ran for `RAN_ENOUGH`.
+    /// Starts since it last ran for `RAN_ENOUGH`, save those that typed nothing.
     pub(crate) tries: u32,
     pub(crate) pane: String,
     pub(crate) holds: Holds,
@@ -121,6 +125,14 @@ pub(crate) struct Entry {
     pub(crate) at_shell: bool,
     /// The last look could not tell whether it runs.
     pub(crate) unknown: bool,
+    /// Its program's line was typed, or was about to be: it is not typed again in this list.
+    pub(crate) typed: bool,
+    /// A start that typed nothing is not tried again before this.
+    pub(crate) not_before: Option<DateTime<Utc>>,
+    /// It is back, and what it held was given back to it.
+    pub(crate) gave: bool,
+    /// Tasks and blockers of `holds` that are not written again: written, or refused by the hub.
+    pub(crate) settled: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -149,11 +161,21 @@ impl Entry {
             self.attempt += 1;
             self.tries += 1;
         }
+        // Nothing was typed, so it was no start.
+        if self.state == State::Starting && next != State::Starting && !self.typed {
+            self.tries = self.tries.saturating_sub(1);
+        }
         if self.state != next {
             self.since = now;
         }
         self.state = next;
         Ok(())
+    }
+
+    /// The tries, without a start still under way that has typed nothing.
+    fn counted(&self) -> u32 {
+        let untyped = self.state == State::Starting && !self.typed;
+        self.tries.saturating_sub(u32::from(untyped))
     }
 
     /// Whether this is a start whose end nobody will say: too old, or begun by an earlier host.
@@ -184,15 +206,12 @@ pub(crate) fn anew(
     for (agent, (pane, holds)) in up {
         let was = old.get(&agent);
         let ran = was.is_some_and(|e| e.state == State::Back && now - e.since >= RAN_ENOUGH);
-        let state = match was.map(|e| &e.state) {
-            Some(given @ State::GivenUp(_)) => given.clone(),
-            _ => State::Wanted,
-        };
+        let tries = was.filter(|_| !ran).map_or(0, Entry::counted);
         let entry = Entry {
-            state,
+            state: after_crash(was.map(|e| &e.state), tries),
             since: now,
             attempt: was.map_or(0, |e| e.attempt) + 1,
-            tries: was.filter(|_| !ran).map_or(0, |e| e.tries),
+            tries,
             pane,
             holds,
             ..Entry::default()
@@ -203,15 +222,38 @@ pub(crate) fn anew(
         if list.contains_key(&agent) || matches!(entry.state, State::Back | State::Left(_)) {
             continue;
         }
-        if !matches!(entry.state, State::GivenUp(_)) {
-            entry.state = State::Wanted;
+        // Asked before the state changes: it says whether a start was under way.
+        let tries = entry.counted();
+        let state = after_crash(Some(&entry.state), tries);
+        if entry.state != state {
             entry.since = now;
         }
-        entry.attempt += 1;
-        entry.at_shell = false;
-        list.insert(agent, entry);
+        // What was of the last crash's list goes: a line is typed once to each crash.
+        let next = Entry {
+            state,
+            since: entry.since,
+            attempt: entry.attempt + 1,
+            tries,
+            pane: entry.pane,
+            holds: entry.holds,
+            unknown: entry.unknown,
+            ..Entry::default()
+        };
+        list.insert(agent, next);
     }
     list
+}
+
+/// The state an entry starts the list of another crash in.
+fn after_crash(was: Option<&State>, tries: u32) -> State {
+    match was {
+        Some(given @ State::GivenUp(_)) => given.clone(),
+        _ if tries >= MAX_STARTS => State::GivenUp(format!(
+            "started {tries} times after a crash and never ran for {} minutes",
+            RAN_ENOUGH.num_minutes()
+        )),
+        _ => State::Wanted,
+    }
 }
 
 #[cfg(test)]
@@ -242,7 +284,7 @@ mod tests {
     fn the_whole_table() {
         // Rows from, columns to, in `all`'s order.
         let table = [
-            ".YYYY.", // wanted
+            ".YYYYY", // wanted
             "Y.YYYY", // starting
             "Y.YYYY", // held
             "......", // back
@@ -269,8 +311,52 @@ mod tests {
         assert_eq!((e.attempt, e.tries), (4, 1));
         assert_eq!(e.to(State::Back, 3, now), Err(Refused::Late));
         assert_eq!(e.state, State::Starting);
+        e.typed = true;
         e.to(State::Wanted, 4, now).unwrap();
         assert_eq!((e.attempt, e.tries), (4, 1));
+    }
+
+    #[test]
+    fn one_not_up_at_the_next_crash_keeps_nothing_of_the_last_list_but_its_tries() {
+        let now = Utc::now();
+        let starting = |tries, typed| Entry {
+            state: State::Starting,
+            attempt: 1,
+            tries,
+            typed,
+            gave: true,
+            not_before: Some(now),
+            settled: vec!["task:r/1".into()],
+            ..Entry::default()
+        };
+        let next = |e: Entry| {
+            let old = BTreeMap::from([("a".to_string(), e)]);
+            anew(old, BTreeMap::new(), now)["a"].clone()
+        };
+        // Its line may be typed again: it is once to a crash.
+        let e = next(starting(1, true));
+        assert_eq!((&e.state, e.tries, e.attempt), (&State::Wanted, 1, 2));
+        assert!(!e.typed && !e.gave && e.not_before.is_none() && e.settled.is_empty());
+        // A start under way that typed nothing is no try.
+        assert_eq!(next(starting(1, false)).tries, 0);
+        assert!(matches!(next(starting(3, true)).state, State::GivenUp(_)));
+    }
+
+    #[test]
+    fn a_start_that_typed_nothing_is_no_try() {
+        let now = Utc::now();
+        let up = || BTreeMap::from([("a".to_string(), Default::default())]);
+        let mut list = anew(BTreeMap::new(), up(), now);
+        let e = list.get_mut("a").unwrap();
+        for _ in 0..3 {
+            e.to(State::Starting, e.attempt, now).unwrap();
+            e.to(State::Held("why".into()), e.attempt, now).unwrap();
+            e.to(State::Wanted, e.attempt, now).unwrap();
+        }
+        assert_eq!(e.tries, 0);
+        // Nor one the next crash found under way.
+        e.to(State::Starting, e.attempt, now).unwrap();
+        assert_eq!(anew(list, up(), now)["a"].tries, 0);
     }
 
     #[test]
@@ -282,11 +368,30 @@ mod tests {
             let e = list.get_mut("a").unwrap();
             let attempt = e.attempt;
             e.to(State::Starting, attempt, now).unwrap();
+            e.typed = true;
             e.to(State::Back, e.attempt, now).unwrap();
             now += TimeDelta::minutes(5);
             list = anew(list, up(), now);
             assert_eq!(list["a"].tries, starts);
         }
+    }
+
+    #[test]
+    fn after_three_crashes_soon_after_its_start_it_is_given_up() {
+        let mut now = Utc::now();
+        let up = || BTreeMap::from([("a".to_string(), Default::default())]);
+        let mut list = anew(BTreeMap::new(), up(), now);
+        for _ in 0..3 {
+            let e = list.get_mut("a").unwrap();
+            assert_eq!(e.state, State::Wanted);
+            e.to(State::Starting, e.attempt, now).unwrap();
+            (e.typed, e.gave) = (true, true);
+            e.to(State::Back, e.attempt, now).unwrap();
+            now += TimeDelta::minutes(5);
+            list = anew(list, up(), now);
+            assert!(!list["a"].typed && !list["a"].gave);
+        }
+        assert!(matches!(list["a"].state, State::GivenUp(_)));
     }
 
     #[test]
@@ -321,6 +426,7 @@ mod tests {
                     since: then,
                     tries: 2,
                     at_shell: true,
+                    typed: true,
                     ..entry(state)
                 };
                 (format!("a{i}"), e)

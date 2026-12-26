@@ -30,7 +30,7 @@ use crate::store::{Standing, Store, UnknownCursor};
 
 mod behind_restart;
 mod comeback;
-pub(crate) use comeback::would_come_back_now;
+pub(crate) use comeback::{waits as comeback_waits, would_come_back_now};
 mod delivery;
 mod disk;
 mod failures;
@@ -302,6 +302,10 @@ pub(crate) struct Host {
     ran: Mutex<ran::Ran>,
     /// Held over each read and write of `mux-up.json` (`comeback.rs`).
     comeback_file: Mutex<()>,
+    /// Set while one look of the return is at work.
+    comeback_busy: std::sync::atomic::AtomicBool,
+    /// When the list's open entries were last looked at.
+    comeback_looked: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
     /// The ids of the blockers the log resolved: the list of those to come back drops them.
     resolved: Mutex<HashSet<String>>,
     /// When this host started: a start of a return begun before is looked at anew.
@@ -733,6 +737,8 @@ impl Host {
             pane_servers: Mutex::default(),
             ran,
             comeback_file: Mutex::default(),
+            comeback_busy: Default::default(),
+            comeback_looked: Default::default(),
             resolved: Mutex::default(),
             up_since: chrono::Utc::now(),
             #[cfg(test)]
@@ -902,6 +908,11 @@ impl Host {
         let coord = view.state.coordinator()?;
         let agent = view.state.agents.get(coord)?;
         (agent.host == self.cfg.host).then(|| view.state.session_of(coord))?
+    }
+
+    /// Whether this host is caught up with the hub and follows its log now.
+    pub(crate) fn following_hub(&self) -> bool {
+        self.stream.lock().unwrap().is_some()
     }
 
     /// The replica as one (events, state) snapshot. The first call folds the whole log; each
