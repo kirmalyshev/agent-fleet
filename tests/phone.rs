@@ -10,11 +10,11 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{HubSocket, write_script};
+use common::{HubSocket, Watch, write_script};
 use serde_json::{Value, json};
 use snow::{Builder, Keypair, StatelessTransportState};
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest as _};
@@ -41,16 +41,6 @@ fn fleet(home: &Path) -> Command {
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("AGENT_FLEET_CONFIG_DIR", home.join("machine"));
     cmd
-}
-
-/// Killed when the test ends, however it ends.
-struct Kill(Child);
-
-impl Drop for Kill {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// A terminal of 80 by 24: the master's end, and the one a program is given.
@@ -84,7 +74,7 @@ fn terminal() -> (std::fs::File, OwnedFd) {
 }
 
 /// What runs in the pane: the hub reads the pane's size off this process's terminal.
-fn shell_in(slave: &OwnedFd) -> Kill {
+fn shell_in(slave: &OwnedFd, watch: &Watch) -> u32 {
     let mut cmd = Command::new("sleep");
     cmd.arg("600")
         .stdin(slave.try_clone().unwrap())
@@ -99,7 +89,10 @@ fn shell_in(slave: &OwnedFd) -> Kill {
             Ok(())
         });
     }
-    Kill(cmd.spawn().unwrap())
+    let shell = cmd.spawn().unwrap();
+    let pid = shell.id();
+    watch.keep(shell);
+    pid
 }
 
 type Calls = Arc<Mutex<Vec<(String, Value)>>>;
@@ -339,6 +332,8 @@ fn until(ws: &mut tungstenite::WebSocket<Tunnel>, wanted: impl Fn(&Value) -> boo
 fn a_phone_pairs_reads_the_board_types_into_a_pane_and_is_removed() {
     let home = tempfile::tempdir().unwrap();
     let home = home.path();
+    let watch = Watch::new();
+    watch.folder(home);
 
     // A herdr with one session: its socket here, its command a script.
     let sock = home.join("herdr.sock");
@@ -354,13 +349,9 @@ fn a_phone_pairs_reads_the_board_types_into_a_pane_and_is_removed() {
         ),
     );
     let (_master, slave) = terminal();
-    let shell = shell_in(&slave);
+    let shell = shell_in(&slave, &watch);
     let calls = Calls::default();
-    serve_mux(
-        UnixListener::bind(&sock).unwrap(),
-        shell.0.id(),
-        calls.clone(),
-    );
+    serve_mux(UnixListener::bind(&sock).unwrap(), shell, calls.clone());
 
     // The scratch hub. The phones' port is one that was free a moment ago.
     let phones = TcpListener::bind("127.0.0.1:0")
@@ -380,7 +371,7 @@ fn a_phone_pairs_reads_the_board_types_into_a_pane_and_is_removed() {
     cmd.args(["--host-name", "h", "hub", "--listen", &addr])
         .env("AGENT_FLEET_HERDR", &herdr)
         .env("AGENT_FLEET_ORCA", "false");
-    let _hub = Kill(socket.spawn(&mut cmd));
+    watch.keep(socket.spawn(&mut cmd, &watch));
 
     // One domain lead up in that pane, as its host and itself would say.
     let token = find_token(home);
