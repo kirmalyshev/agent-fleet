@@ -238,7 +238,6 @@ pub fn tree_of(s: &State, owners: &[String], now: DateTime<Utc>) -> Tree {
     since.map_or(Tree::Foreign, |since| Tree::Dead { since })
 }
 
-/// Whether a retire may start on `tree` at `now` once it has been dead `after`: the table asked.
 /// How long `owners` must have been dead before a pass that deletes by itself takes what is
 /// theirs: `DEAD_AFTER`, and `AWAY_KEPT` while one of them is lost (#2215: gone with its
 /// multiplexer, it may return). Only the wait is longer: the tree is `Dead` since the down.
@@ -247,6 +246,7 @@ pub fn dead_after(s: &State, owners: &[String], now: DateTime<Utc>) -> Duration 
     if lost { AWAY_KEPT } else { DEAD_AFTER }
 }
 
+/// Whether a retire may start on `tree` at `now` once it has been dead `after`: the table asked.
 pub fn may_retire(tree: &Tree, now: DateTime<Utc>, after: Duration) -> bool {
     let start = Event::RetireStart {
         by: String::new(),

@@ -140,8 +140,8 @@ pub enum Move<'a> {
         went: Went,
         at: DateTime<Utc>,
     },
-    /// Something ends the wait for a lost agent: a retire that removed it, a spawn under its
-    /// name, a handoff that replaced it. (Up again is `Up`.)
+    /// Something ends the wait for a lost agent: a retire that removed it, a successful spawn
+    /// under its name, a handoff that replaced it. (Up again is `Up`.)
     Settle,
     Expire {
         now: DateTime<Utc>,

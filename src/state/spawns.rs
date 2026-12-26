@@ -860,6 +860,9 @@ impl State {
             && !(d.ok && retire_owns_landed(&self.retiring, &s.request, d.worktree.as_deref()))
         {
             if d.ok {
+                // The name is taken now, not at the request: a refused spawn ends no wait.
+                self.agents
+                    .apply(&s.request.agent, crate::presence::Move::Settle);
                 self.spawned.insert(s.request.agent.clone());
                 // A borrowed tree's canonical spelling too: the request may carry a
                 // symlink path written away from its host, and the answer's worktree

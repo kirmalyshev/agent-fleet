@@ -1585,6 +1585,17 @@ impl Host {
                 continue;
             }
             let (mut spawned, mut os) = owned.get(&t).cloned().unwrap_or_default();
+            eprintln!(
+                "DBG2 {t} spawned={spawned} os={os:?} marked={marked:?} tree={:?} down={:?}",
+                crate::tree::tree_of(&state, &os, now),
+                os.iter()
+                    .map(|o| (
+                        state.agents.away_since(o),
+                        state.agents.get(o).is_some(),
+                        crate::state::find_spawn(&state, o).map(|s| (s.since, s.answered()))
+                    ))
+                    .collect::<Vec<_>>()
+            );
             // A tree an unanswered create left (#1390): of the spawn's repo, on its branch,
             // made after it asked, open in a window of its label. No record or marker names
             // it, so all must agree.
@@ -1881,7 +1892,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::tests::{host_on_fake, logged, put, put_at, repo_tree, role_of};
+    use crate::host::tests::{fake_host_fs, host_on_fake, logged, put, put_at, repo_tree, role_of};
 
     /// A spawn of an agent that never came up, claiming `/w/a`, then `after` events of the host.
     fn stale_state(after: Vec<Known>) -> (State, DateTime<Utc>) {
@@ -4284,6 +4295,179 @@ mod tests {
             !wt.exists() || unproven,
             "the dwell over, the tree goes: {by_lead:?}"
         );
+    }
+
+    /// #2215: a disk that is full, one that has room, and one that has room again once the
+    /// tree named in `FULL_WHILE` is gone.
+    fn full_fs(p: &Path) -> Option<(u64, u64, u64)> {
+        let (dev, _, _) = crate::sweep::real_fs(p)?;
+        Some((dev, 0, u64::MAX / 2))
+    }
+    static FULL_WHILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    fn full_while_fs(p: &Path) -> Option<(u64, u64, u64)> {
+        let (dev, _, total) = crate::sweep::real_fs(p)?;
+        match FULL_WHILE.get().is_some_and(|t| t.exists()) {
+            true => full_fs(p),
+            false => Some((dev, total, total)),
+        }
+    }
+
+    /// An agent's clean, pushed tree, spawned 30 h ago, and the agent down `down_h` hours ago
+    /// with `reason`. `(co, wt)`.
+    fn down_agents_tree(
+        host: &Host,
+        root: &Path,
+        name: &str,
+        reason: &str,
+        down_h: i64,
+    ) -> (PathBuf, PathBuf) {
+        let (co, wt) = repo_tree(root, name);
+        let agent = format!("agent:h/s/{name}");
+        // As the host marks a tree it made: a closed agent's spawn record is not kept.
+        let gitdir = scan::worktree_gitdir(&wt.to_string_lossy()).unwrap();
+        std::fs::write(gitdir.join(scan::SPAWN_MARK), &agent).unwrap();
+        let by = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let put = |mut e: Envelope<Known>, hours| {
+            e.ts = chrono::Utc::now() - chrono::Duration::hours(hours);
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        };
+        let tree = wt.to_string_lossy().into_owned();
+        let req: SpawnRequested = serde_json::from_value(json!({
+            "name": name, "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "feat", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let ask = Envelope::new(by(), "p", Known::SpawnRequested(Box::new(req)));
+        let answer = Envelope::new(
+            by(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: agent.clone(),
+                ok: true,
+                pane: None,
+                worktree: Some(tree),
+                error: None,
+            }),
+        )
+        .re(&ask.id);
+        put(ask, 30);
+        put(answer, 30);
+        let up = AgentUp {
+            agent: agent.clone(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Idle,
+            pane: Some(format!("w:{name}")),
+        };
+        put(Envelope::new(by(), "p", Known::AgentUp(up)), 30);
+        let down = AgentDown {
+            agent,
+            reason: Some(reason.into()),
+            session: None,
+        };
+        put(Envelope::new(by(), "p", Known::AgentDown(down)), down_h);
+        (co, wt)
+    }
+
+    /// One dead-tree pass over `made`; what it said of each tree it kept.
+    async fn dead_pass(host: &Host, made: &[(PathBuf, PathBuf)], floor: bool) -> Vec<String> {
+        let made: Vec<(PathBuf, String)> = made
+            .iter()
+            .map(|(co, wt)| (wt.clone(), co.to_string_lossy().into_owned()))
+            .collect();
+        let mut by_lead = BTreeMap::new();
+        let after = Duration::from_secs(3600);
+        host.retire_dead(&mut by_lead, &made, after, floor, |_: &str| vec![])
+            .await;
+        by_lead
+            .values()
+            .flat_map(|r| r.kept.iter().map(|(_, _, why)| why.to_string()))
+            .collect()
+    }
+
+    /// Whether `tree` went, or this machine hid a process from the proof (#1121).
+    fn went(tree: &Path, kept: &[String]) -> bool {
+        let unproven = |w: &String| w.contains("unreadable") || w.starts_with(PROBE_FAILED);
+        !tree.exists() || kept.iter().any(unproven)
+    }
+
+    fn patches(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .flat_map(|p| match p.is_dir() && !p.is_symlink() {
+                true => patches(&p),
+                false if p.extension().is_some_and(|x| x == "patch") => vec![p],
+                false => vec![],
+            })
+            .collect()
+    }
+
+    async fn dead_host(dir: &Path, fs: crate::sweep::FsReader) -> Arc<Host> {
+        fake_host_fs(dir, "working", "claude", ("> ", true), None, fs)
+            .await
+            .0
+    }
+
+    #[tokio::test]
+    async fn a_lost_agents_clean_tree_waits_a_day_and_then_goes() {
+        for (down_h, goes) in [(2, false), (25, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let host = dead_host(dir.path(), crate::sweep::roomy_fs).await;
+            let t = down_agents_tree(&host, &root, "gone", "gone from herdr", down_h);
+            let kept = dead_pass(&host, std::slice::from_ref(&t), false).await;
+            match goes {
+                true => assert!(went(&t.1, &kept), "{down_h} h: {kept:?}"),
+                false => assert!(t.1.exists(), "{down_h} h: {kept:?}"),
+            }
+        }
+    }
+
+    /// Under the floor nothing of a lost agent is stashed: a dirty tree stays as it is. The
+    /// closed one is the control, whose work is written out.
+    #[tokio::test]
+    async fn under_the_floor_a_lost_agents_dirty_tree_stays_and_is_not_stashed() {
+        for (reason, lost) in [("gone from herdr", true), ("pane closed", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let host = dead_host(dir.path(), full_fs).await;
+            let t = down_agents_tree(&host, &root, "dirty", reason, 2);
+            std::fs::write(t.1.join("new.txt"), "uncommitted\n").unwrap();
+            let kept = dead_pass(&host, std::slice::from_ref(&t), true).await;
+            if lost {
+                assert!(t.1.join("new.txt").exists(), "{kept:?}");
+                assert_eq!(patches(&root), Vec::<PathBuf>::new(), "{kept:?}");
+            } else {
+                assert!(went(&t.1, &kept), "{kept:?}");
+                assert!(!t.1.exists() == !patches(&root).is_empty(), "{kept:?}");
+            }
+        }
+    }
+
+    /// The lost agent's tree goes last: once the others made room, it stays.
+    #[tokio::test]
+    async fn under_the_floor_a_lost_agents_tree_goes_after_all_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host = dead_host(dir.path(), full_while_fs).await;
+        // Listed first, and by name first: only the order of the pass puts it last.
+        let lost = down_agents_tree(&host, &root, "aaa", "gone from herdr", 2);
+        let closed = down_agents_tree(&host, &root, "zzz", "pane closed", 2);
+        FULL_WHILE.set(closed.1.clone()).unwrap();
+        let kept = dead_pass(&host, &[lost.clone(), closed.clone()], true).await;
+        assert!(went(&closed.1, &kept), "{kept:?}");
+        assert!(lost.1.exists(), "{kept:?}");
     }
 
     /// Under the floor the decision card needs a real size even for a keep time alone

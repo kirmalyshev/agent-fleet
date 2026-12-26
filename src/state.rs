@@ -1846,9 +1846,6 @@ impl State {
         if let Some(id) = holder {
             self.renamed.remove(id);
         }
-        if let Known::SpawnRequested(d) = k {
-            self.agents.apply(&d.agent, Move::Settle);
-        }
         match k {
             Known::AgentUp(d) => 'up: {
                 // A program that comes up under this id holds none of what was typed before.
@@ -4270,10 +4267,21 @@ mod tests {
 
         let closed = fold(&[at(30, host(up(A))), at(31, host(down("pane closed")))]);
         assert!(!waits(&closed, 31), "came back and closed: not lost");
-        assert!(
-            !waits(&fold(&[at(31, spawn_req_ev(A, None))]), 31),
-            "a new spawn"
-        );
+        let again = at(31, spawn_req_ev(A, None));
+        let answer = |ok| {
+            let result = SpawnResult {
+                branch: None,
+                agent: A.into(),
+                ok,
+                pane: None,
+                worktree: None,
+                error: (!ok).then(|| "no seat".into()),
+            };
+            fold(&[again.clone(), at(31, spawn_answer("h", &again.id, result))])
+        };
+        assert!(waits(&fold(std::slice::from_ref(&again)), 31), "only asked");
+        assert!(waits(&answer(false), 31), "a refused spawn ends nothing");
+        assert!(!waits(&answer(true), 31), "a new spawn took the name");
 
         let asked = at(
             31,
