@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use super::run::{self, Agreed, Journal, Step};
 use super::steps::{run_own_within, say, state, until};
@@ -182,6 +182,14 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     out.status.success().then_some(said)
 }
 
+/// Whether the report of `task` is older than the wait: a `setup` that was cut off and comes
+/// back later may find the test's agent with other work by now.
+fn reported_long_ago(state: &State, task: &str, now: DateTime<Utc>, limit: Duration) -> bool {
+    let phase = state.given_work.get(task).map(|w| &w.phase);
+    !matches!(phase, Some(GivenPhase::Answered { at, .. })
+        if (now - *at).to_std().unwrap_or_default() <= limit)
+}
+
 /// Retires each agent that was started for the test, and names each other one as staying.
 async fn clean_up(ctx: &Ctx, slug: &str, checkout: &Path, task: &str) {
     let Some(now) = state(ctx).await else {
@@ -189,11 +197,19 @@ async fn clean_up(ctx: &Ctx, slug: &str, checkout: &Path, task: &str) {
             "the hub does not answer, so the test's agent stays; `agent-fleet ps` names it",
         ));
     };
+    let late = reported_long_ago(&now, task, Utc::now(), wait());
     let mut linked = agents(&now, task);
     // The latest first: an agent it started itself goes before it.
     linked.sort_by_key(|(a, _)| std::cmp::Reverse(find_spawn(&now, a).map(|s| s.since)));
     for (agent, its_own) in linked {
-        if its_own {
+        if its_own && late {
+            if now.agents.contains_key(agent) {
+                say(noted(format!(
+                    "the test's agent {agent} stays: it reported a while ago and may have other \
+                     work since; `agent-fleet retire {agent}` if not"
+                )));
+            }
+        } else if its_own {
             retire(ctx, slug, checkout, task, agent).await;
         } else if now.agents.contains_key(agent) {
             say(noted(format!(
@@ -545,6 +561,17 @@ mod tests {
                 "{asker}"
             );
         }
+    }
+
+    #[test]
+    fn an_agent_of_a_report_older_than_the_wait_is_left() {
+        let (mut s, task) = handed_in();
+        let ten = Duration::from_secs(600);
+        assert!(reported_long_ago(&s, &task, Utc::now(), ten), "no report");
+        tell(&mut s, ROOT, "human:board", "DONE", &task, "done");
+        assert!(!reported_long_ago(&s, &task, Utc::now(), ten));
+        let later = Utc::now() + chrono::Duration::days(3);
+        assert!(reported_long_ago(&s, &task, later, ten));
     }
 
     fn up(s: &mut State, agent: &str) {
