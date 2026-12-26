@@ -117,11 +117,13 @@ pub fn cwd(pid: u32) -> Option<String> {
 /// read it is. A shell that starts a read again without input looks typed into, which keeps
 /// what a caller would delete.
 pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
-    let tty = lsof_stdin(pid)?;
-    if !tty.starts_with("/dev/tty") {
-        return None;
-    }
-    std::fs::metadata(tty).ok()?.accessed().ok()
+    std::fs::metadata(terminal_of(pid)?).ok()?.accessed().ok()
+}
+
+/// The terminal on the stdin of `pid`, `None` when it has none or that cannot be told.
+pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
+    let tty = std::path::PathBuf::from(lsof_stdin(pid)?);
+    tty.to_str()?.starts_with("/dev/tty").then_some(tty)
 }
 
 /// The environment of `pid` from `kern.procargs2`: `argc`, the exec path (NUL padded), the

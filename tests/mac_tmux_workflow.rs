@@ -85,6 +85,7 @@ fn the_script_runs_every_file_with_a_live_tmux_test() {
     assert!(out.status.success(), "{out:?}");
     // How the script names each; a new file takes a line here and a place in the script.
     let named = [
+        ("src/cli/found/windows.rs", " tmux "),
         ("src/host/delivery.rs", "a_turn_shorter_than_a_read"),
         ("src/host/presence.rs", " lost_server_tests::"),
         ("src/hub/panes/tests/tmux.rs", " tmux "),

@@ -802,6 +802,8 @@ mod tests {
         args: Vec<String>,
         /// `agent.get` is never answered; `gets` counts them.
         mute: bool,
+        /// The pid the pane's program is listed under.
+        pid: u32,
         gets: u32,
         /// `/exit` leaves the program there: with `dialog` it shows claude's exit dialog.
         stays: bool,
@@ -872,10 +874,10 @@ mod tests {
                         None => argv.extend(self.args.iter().cloned()),
                     }
                     let procs = match self.argv && self.running {
-                        true => json!([{ "pid": 7, "argv": argv, "cwd": self.cwd }]),
+                        true => json!([{ "pid": self.pid, "argv": argv, "cwd": self.cwd }]),
                         false => json!([]),
                     };
-                    let fg = if self.running { 7 } else { 1 };
+                    let fg = if self.running { self.pid } else { 1 };
                     json!({ "process_info": { "shell_pid": 1, "foreground_process_group_id": fg,
                         "foreground_processes": procs } })
                 }
@@ -1018,6 +1020,7 @@ mod tests {
                 .map(String::from)
                 .into(),
             mute: false,
+            pid: 7,
             gets: 0,
             stays: false,
             dialog: false,
@@ -1479,6 +1482,40 @@ mod tests {
         runs(settings_args(), "s4");
         f.fake.lock().unwrap().argv = false;
         assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
+    }
+
+    #[tokio::test]
+    async fn where_herdr_names_no_session_the_statusline_of_the_panes_own_program_does() {
+        // This process stands for the pane's program: it has a start to be set against.
+        let own = std::process::id();
+        let f = fx(|f| {
+            f.args = settings_args();
+            f.session = None;
+            f.pid = own;
+        })
+        .await;
+        let data = f.host.cfg.data_dir.clone();
+        let names = |session: &str, program: u32| {
+            let file = crate::context_snapshot::session_file(&data, AGENT);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let body = json!({ "session": session, "program": program, "read_at": Utc::now() });
+            std::fs::write(file, body.to_string()).unwrap();
+        };
+        let proved = |read: crate::starts::Read| match read {
+            crate::starts::Read::Found(r) => r.fleet_session,
+            other => panic!("{other:?}"),
+        };
+        // A `claude` under the agent's own names itself, not the pane's program.
+        names("child", own + 1);
+        assert_eq!(proved(kept_record(&f).await), None);
+        names("A", own);
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("A"));
+        // `/clear`, before any answer.
+        names("B", own);
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("B"));
+        // herdr's own word wins whenever there is one.
+        f.fake.lock().unwrap().session = Some("H".into());
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("H"));
     }
 
     #[tokio::test]

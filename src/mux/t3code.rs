@@ -51,7 +51,7 @@ const REASON_CHARS: usize = 500;
 /// The mark on a call T3 Code never answered (not reached, or timed out), apart from one it
 /// answered with a refusal: the next call of a pass would only wait as long again.
 #[derive(Debug)]
-struct Unanswered;
+pub(super) struct Unanswered;
 
 impl std::fmt::Display for Unanswered {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -551,9 +551,12 @@ impl T3Code {
             match &page["nextCursor"] {
                 Value::Null => return Ok(out),
                 c => {
-                    at = c
+                    let next = c
                         .as_u64()
                         .with_context(|| format!("{tool}: nextCursor {c} is not a number"))?;
+                    // Else the same page is read for ever.
+                    anyhow::ensure!(next > at, "{tool}: nextCursor {next} does not grow");
+                    at = next;
                 }
             }
         }
@@ -1554,6 +1557,15 @@ pub(crate) mod tests {
                 other => panic!("{other} called: found only reads"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_list_whose_cursor_does_not_grow_ends_with_an_error() {
+        let page = json!({"nextCursor": 0, "projects": []});
+        let (url, _) = stub(vec![("t3_project_list", page)]).await;
+        let d = tempfile::tempdir().unwrap();
+        let e = t3(d.path(), &url).chats().await.unwrap_err();
+        assert!(e.to_string().contains("does not grow"), "{e:#}");
     }
 
     fn t3(dir: &Path, url: &str) -> Arc<T3Code> {

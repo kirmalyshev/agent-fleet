@@ -951,6 +951,22 @@ impl Host {
     fn stats(&self) -> HostStats {
         let (max_rss_kb, cpu_ms) = crate::stats::self_usage();
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let mut recent = self.n.recent.lock().unwrap().clone();
+        // Made for each report, not kept: it is no failure of a call, and ten others must not
+        // push it out.
+        if let Some(why) = self.cfg.mux.coordinator_away() {
+            let text = match why {
+                crate::mux::Away::Silent => crate::state::AWAY,
+                crate::mux::Away::Refused => crate::state::AWAY_REFUSED,
+            };
+            recent.push(crate::event::HostError {
+                at: Utc::now(),
+                kind: crate::state::AWAY_KIND.into(),
+                subject: "coordinator".into(),
+                text: text.into(),
+                recovered_at: None,
+            });
+        }
         HostStats {
             uptime_s: self.started.elapsed().as_secs(),
             max_rss_kb,
@@ -960,7 +976,7 @@ impl Host {
             herdr_errors: get(&self.n.herdr_errors),
             write_failures: get(&self.n.write_failures),
             spooled: get(&self.n.spooled),
-            recent: self.n.recent.lock().unwrap().clone(),
+            recent,
         }
     }
 
@@ -4391,8 +4407,21 @@ pub(crate) mod tests {
         dir: &Path,
         status: &str,
         program: &str,
+        screen_echo: (&str, bool),
+        config_dir: Option<PathBuf>,
+    ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
+        let roomy = crate::sweep::roomy_fs;
+        fake_host_fs(dir, status, program, screen_echo, config_dir, roomy).await
+    }
+
+    /// As `fake_host_cfg`, reading free space with `fs`.
+    pub(super) async fn fake_host_fs(
+        dir: &Path,
+        status: &str,
+        program: &str,
         (screen, echo): (&str, bool),
         config_dir: Option<PathBuf>,
+        fs: crate::sweep::FsReader,
     ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
         let sock = dir.join("herdr.sock");
         let fake = Arc::new(FakeHerdr::default());
@@ -4418,11 +4447,9 @@ pub(crate) mod tests {
             scratch: None,
         };
         let client = Client::new("http://127.0.0.1:1", "t".into(), dir.join("spool.jsonl"));
-        let host = Arc::new(Host::new(
-            cfg,
-            client,
-            Store::open(&dir.join("replica.db")).unwrap(),
-        ));
+        let mut host = Host::new(cfg, client, Store::open(&dir.join("replica.db")).unwrap());
+        host.fs = fs;
+        let host = Arc::new(host);
         let info = json!({ "name": "a", "agent": program, "agent_status": status });
         let epoch = host.agent_up("w:1", &info).await;
         host.watch_pane("w:1".into(), epoch);

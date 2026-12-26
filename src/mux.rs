@@ -26,7 +26,7 @@ pub(crate) mod view;
 pub(crate) use herdr::{
     HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
 };
-pub(crate) use joined::Joined;
+pub(crate) use joined::{Away, Joined};
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
 #[cfg(test)]
 pub(crate) use t3code::tests::{SIGNED_OUT, serve, signed_out};
@@ -95,6 +95,23 @@ impl Mux {
 
     pub(crate) fn is_herdr(&self) -> bool {
         matches!(self.agents(), Mux::Herdr(_))
+    }
+
+    /// Whether the coordinator sits in a chat whose server has been silent for long: nobody
+    /// hands out work until it is open again.
+    pub(crate) fn coordinator_away(&self) -> Option<Away> {
+        match self {
+            Mux::Joined(j) => j.away(),
+            _ => None,
+        }
+    }
+
+    /// How long a seated chat's server is silent before `coordinator_away` says it.
+    #[cfg(test)]
+    pub(crate) fn set_away_after(&self, after: std::time::Duration) {
+        if let Mux::Joined(j) = self {
+            j.set_away_after(after);
+        }
     }
 
     /// This port with the coordinator's seat beside it, for a host of `session` that finds a
