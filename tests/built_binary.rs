@@ -1836,47 +1836,97 @@ fn run_heavy_without_a_section_runs_at_once() {
     assert!(!home.path().join("data/heavy.waiting").exists());
 }
 
+/// `run --heavy -- sh` of a scratch home whose fleet.toml says `lower`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn heavy_sh(home: &std::path::Path, lower: bool) -> Command {
+    let config = home.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = format!("brief = \"brief.md\"\n[priority]\nlower = {lower}\n");
+    std::fs::write(config.join("fleet.toml"), file).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    c.args(["run", "--heavy", "--", "sh"])
+        .env("HOME", home)
+        .env("AGENT_FLEET_HOME", home.join("data"))
+        .env("AGENT_FLEET_CONFIG_DIR", &config)
+        .env_remove("AGENT_FLEET_INSTANCE");
+    c
+}
+
 /// #2367: a heavy job and what it starts run below the person's own programs, unless the
 /// machine's fleet.toml switches that off.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn run_heavy_runs_below_unless_switched_off() {
-    // The priority where a clamp lowers it, the niceness elsewhere.
-    let probe = if cfg!(target_os = "macos") {
-        "ps -o pri= -p $$"
-    } else {
-        "nice"
-    };
-    let script = format!("sh -c '{probe}; true'; true");
+    let script = "sh -c 'nice; true'; true";
     let home = tempfile::tempdir().unwrap();
-    let config = home.path().join("config");
-    std::fs::create_dir_all(&config).unwrap();
     let said = |mut c: Command| -> i32 {
-        let out = c.args(["-c", &script]).output().unwrap();
+        let out = c.args(["-c", script]).output().unwrap();
         String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
     };
-    let heavy = || {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
-        c.args(["run", "--heavy", "--", "sh"])
-            .env("HOME", home.path())
-            .env("AGENT_FLEET_HOME", home.path().join("data"))
-            .env("AGENT_FLEET_CONFIG_DIR", &config)
-            .env_remove("AGENT_FLEET_INSTANCE");
-        c
-    };
-    let lowered = said(heavy());
-    if cfg!(target_os = "macos") {
-        assert!(lowered <= 20, "priority {lowered}");
-    } else {
-        assert!(lowered >= 10, "niceness {lowered}");
-    }
-    std::fs::write(
-        config.join("fleet.toml"),
-        "brief = \"brief.md\"\n[priority]\nlower = false\n",
-    )
-    .unwrap();
+    let lowered = said(heavy_sh(home.path(), true));
+    assert!(lowered >= 10, "niceness {lowered}");
     // As the test itself runs, which may be lowered already.
-    assert_eq!(said(heavy()), said(Command::new("sh")));
+    assert_eq!(said(heavy_sh(home.path(), false)), said(Command::new("sh")));
+}
+
+/// The base priority of `pid`: unlike `ps -o pri`, the processor time it used does not move it
+/// (#2481).
+#[cfg(target_os = "macos")]
+fn base_priority(pid: i32) -> i32 {
+    /// `PROC_PIDLISTTHREADS`, which `libc` does not name.
+    const THREADS: i32 = 6;
+    let mut ids = [0u64; 64];
+    let room = std::mem::size_of_val(&ids) as i32;
+    // SAFETY: the kernel writes at most `room` bytes into `ids`, plain integers.
+    let got = unsafe { libc::proc_pidinfo(pid, THREADS, 0, ids.as_mut_ptr().cast(), room) };
+    ids[..got.max(0) as usize / 8]
+        .iter()
+        .filter_map(|&id| {
+            // SAFETY: plain integers and bytes; the kernel writes at most `want` bytes.
+            unsafe {
+                let mut info: libc::proc_threadinfo = std::mem::zeroed();
+                let want = std::mem::size_of_val(&info) as i32;
+                let at = std::ptr::from_mut(&mut info).cast();
+                let got = libc::proc_pidinfo(pid, libc::PROC_PIDTHREADINFO, id, at, want);
+                (got == want).then_some(info.pth_priority)
+            }
+        })
+        .max()
+        .expect("a thread of the process")
+}
+
+/// The same on a Mac. CI's runner is itself lowered: the test process stands at base 20 and
+/// maximum 20, and so do a plain `sh`, a lowered job and one switched off, in 11 rounds, idle
+/// and loaded (run 52003287988, #2481). No priority shows the clamp there, so there only the job
+/// itself is checked; how it is started is checked in `src/platform/macos.rs`.
+#[cfg(target_os = "macos")]
+#[test]
+fn run_heavy_runs_below_unless_switched_off() {
+    use std::io::BufRead as _;
+    let home = tempfile::tempdir().unwrap();
+    // The base priority of the job's shell, which waits on its input meanwhile.
+    let base_of = |mut c: Command| {
+        let mut child = c
+            .args(["-c", "echo $$; read -r _; exit 41"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        let base = base_priority(said.trim().parse().unwrap());
+        drop(child.stdin.take());
+        assert_eq!(child.wait().unwrap().code(), Some(41));
+        base
+    };
+    let lowered = base_of(heavy_sh(home.path(), true));
+    let off = base_of(heavy_sh(home.path(), false));
+    if base_priority(std::process::id() as i32) > 20 {
+        assert!(lowered <= 20, "base priority {lowered}");
+        assert_eq!(off, base_of(Command::new("sh")));
+    }
 }
 
 /// `run --heavy` with `[heavy]` in the machine's fleet.toml queues on the machine-wide dir:
