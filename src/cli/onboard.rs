@@ -204,8 +204,8 @@ struct Fleet {
     host: String,
     /// How long ago this machine's host reported; `None`: never.
     reported: Option<chrono::Duration>,
-    /// Whether a host runs on this computer now.
-    host_runs: bool,
+    /// The last report is of a host that `setup --remove` has ended since.
+    host_ended: bool,
     /// The repositories of this machine's fleet.toml, with their checkout.
     repos: Vec<(String, PathBuf)>,
     /// The ones the host says it serves.
@@ -244,12 +244,10 @@ fn fleet(f: &Fleet) -> Vec<Line> {
     };
     out.push(match (up, f.reported) {
         (false, _) => note("the host: not known while the hub does not answer"),
-        (true, Some(_)) if recent && f.host_runs => {
-            good(format!("this machine's host ({host}) reports"))
-        }
-        (true, Some(_)) if !f.host_runs => fix(format!(
-            "no host runs on this computer ({host}): {run_host}"
+        (true, Some(_)) if f.host_ended => fix(format!(
+            "`setup --remove` ended this machine's host ({host}): {run_host}"
         )),
+        (true, Some(_)) if recent => good(format!("this machine's host ({host}) reports")),
         (true, Some(ago)) => fix(format!(
             "this machine's host ({host}) has not reported for {} min: {run_host}",
             ago.num_minutes()
@@ -407,7 +405,10 @@ async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
         hub_service: service("hub", &ctx.cli.instance),
         host_service: service("host", &ctx.cli.instance),
         reported: reported.map(|h| now - h.ts),
-        host_runs: fleet_config::host_runs(&ctx.paths.dir).unwrap_or(false),
+        host_ended: reported.is_some_and(|h| {
+            made::ended_since(&ctx.paths.dir, h.ts)
+                && !fleet_config::host_runs(&ctx.paths.dir).unwrap_or(false)
+        }),
         served: reported.map(|h| h.repos.clone()).unwrap_or_default(),
         host,
         repos: fleet_config::registered(dir)
@@ -548,7 +549,7 @@ mod tests {
             host_service: None,
             host: "h".into(),
             reported: Some(chrono::Duration::seconds(30)),
-            host_runs: true,
+            host_ended: false,
             repos: vec![("o/r".into(), std::env::temp_dir())],
             served: vec!["o/r".into()],
             coordinator: Some("agent:h/s/coordinator".into()),
@@ -603,12 +604,12 @@ mod tests {
         // A report a moment old of a host that has ended since.
         let gone = fleet(&Fleet {
             reported: Some(chrono::Duration::seconds(30)),
-            host_runs: false,
+            host_ended: true,
             ..f
         });
         assert!(
             gone.iter()
-                .any(|l| l.text.contains("no host runs on this computer")),
+                .any(|l| l.text.contains("ended this machine's host")),
             "{}",
             gone.iter().map(|l| &*l.text).collect::<Vec<_>>().join("\n")
         );

@@ -796,8 +796,9 @@ pub(crate) async fn note_flags(
     Ok(held)
 }
 
-/// Whether a host of this instance runs on this computer, however it was started: it holds the
-/// lock of its flags for as long as it runs. A report in the hub's log says only that one ran.
+/// Whether a host of this instance is proved to run on this computer: it holds the lock of its
+/// flags for as long as it runs. A free lock proves nothing: a host of 0.1.2 takes none, and one
+/// that could not note its flags goes on without it.
 pub(crate) fn host_runs(data_dir: &Path) -> Result<bool> {
     let lock = data_dir.join("served-repos.lock");
     Ok(lock.exists() && crate::lock::try_lock(&lock)?.is_none())

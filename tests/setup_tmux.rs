@@ -404,6 +404,7 @@ fn setup_at_once_after_remove_starts_a_host_again() {
         "{said}"
     );
     assert!(said.contains("the coordinator is up"), "{said}");
+    assert!(!said.contains("for its next report"), "{said}");
 }
 
 /// A host that `setup` has no record of, as one started by hand, is seen: none beside it.
@@ -428,13 +429,81 @@ fn a_host_that_setup_did_not_start_is_not_doubled() {
     };
     let before = windows();
 
+    // The second time as for a host that holds no lock, as one of 0.1.2: it waits for the
+    // host's next report.
+    for waits in [false, true] {
+        let out = home.setup(&[]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && !said.contains("started the host"),
+            "{said}"
+        );
+        assert_eq!(said.contains("for its next report"), waits, "{said}");
+        assert_eq!(windows(), before);
+        let _ = std::fs::remove_file(home.at("data/served-repos.lock"));
+    }
+}
+
+/// A `spawn` that `setup` gave up on stays with the hub: the next `setup` waits for that one.
+#[test]
+fn setup_waits_for_a_coordinator_already_asked_for_and_asks_no_second() {
+    let Some(home) = tmux_machine() else { return };
     let out = home.setup(&[]);
     let said = String::from_utf8_lossy(&out.stdout);
+    let id = said
+        .split("the coordinator is up (")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap_or_else(|| panic!("{said}"))
+        .to_string();
+    let tmux = |args: &[&str]| {
+        let out = home.command("tmux").args(args).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    tmux(&["kill-window", "-t", "fleet:coordinator"]);
+    let gone = (0..60).any(|_| {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        !home.agent_fleet(&["ps"]).1.contains(&id)
+    });
+    assert!(gone, "{}", home.agent_fleet(&["ps"]).1);
+    // The host is suspended in its pane: it runs, and answers nothing yet.
+    tmux(&["send-keys", "-t", "fleet:host", "C-z"]);
+    let me = id.replace("/coordinator", "/me");
+    let (ok, said) = home.agent_fleet(&[
+        "spawn",
+        "o/r",
+        "--title",
+        "coordinator",
+        "--name",
+        "coordinator",
+        "--level",
+        "root-coordinator",
+        "--as",
+        &me,
+        "--no-wait",
+    ]);
+    assert!(ok, "{said}");
+
+    let out = std::thread::scope(|scope| {
+        let again = scope.spawn(|| home.setup(&[]));
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        tmux(&["send-keys", "-t", "fleet:host", "fg", "Enter"]);
+        again.join().unwrap()
+    });
+    let said = String::from_utf8_lossy(&out.stdout);
     assert!(
-        out.status.success() && !said.contains("started the host"),
+        out.status.success() && said.contains("the coordinator is up"),
         "{said}"
     );
-    assert_eq!(windows(), before);
+    let windows = tmux(&["list-windows", "-a", "-F", "#{window_name}"]);
+    assert_eq!(windows.matches("coordinator").count(), 1, "{windows}");
+    let state: serde_json::Value =
+        serde_json::from_str(&home.agent_fleet(&["state", "--json"]).1).unwrap();
+    let asked = state["spawns"].as_object().unwrap().values();
+    let asked = asked
+        .filter(|s| s["request"]["agent"] == id.as_str())
+        .count();
+    assert_eq!(asked, 2, "the first start's and the pending one");
 }
 
 #[test]
@@ -505,4 +574,30 @@ fn a_coordinator_with_no_record_is_left_and_the_way_round_is_said() {
     soon("the server's end", || {
         home.sessions().is_none().then_some(())
     });
+}
+
+/// A host over its spawn limit queues the coordinator: `setup` says so with the host's reason,
+/// names no window to look at, and a second run asks for no second one.
+#[test]
+fn a_coordinator_queued_for_the_hosts_limit_is_said_with_its_reason() {
+    let Some(home) = tmux_machine() else { return };
+    let file = home.at("cfg/fleet.toml");
+    let machine = std::fs::read_to_string(&file).unwrap();
+    let low = machine.replace("max_load_per_core = 100000.0", "max_load_per_core = 0.000001");
+    assert_ne!(low, machine, "the fixture's limit");
+    std::fs::write(&file, low).unwrap();
+    for _ in 0..2 {
+        let out = home.setup(&[]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{said}");
+        assert!(
+            said.contains("the coordinator is not started yet: ") && said.contains("load"),
+            "{said}"
+        );
+        assert!(!said.contains("look at its pane"), "{said}");
+    }
+    let state: serde_json::Value =
+        serde_json::from_str(&home.agent_fleet(&["state", "--json"]).1).unwrap();
+    assert_eq!(state["queued"].as_object().unwrap().len(), 1, "{state}");
+    assert!(state["spawns"].as_object().unwrap().is_empty(), "{state}");
 }

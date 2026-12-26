@@ -90,7 +90,7 @@ fn here(dir: &Path, f: &Fleet, ended: &Ended) -> Vec<String> {
     };
     let host = match (ended.host, up) {
         (true, _) => "what setup started for it has ended".into(),
-        (false, true) if !f.host_runs => "not running".into(),
+        (false, true) if f.host_ended => "not running".into(),
         (false, true) => reported,
         (false, false) => unknown.into(),
     };
@@ -179,7 +179,7 @@ mod tests {
             host_service: None,
             host: "h".into(),
             reported: Some(chrono::Duration::minutes(2)),
-            host_runs: true,
+            host_ended: false,
             repos: vec![("o/r".into(), std::env::temp_dir())],
             served: Vec::new(),
             coordinator: Some("agent:h/s/coordinator".into()),

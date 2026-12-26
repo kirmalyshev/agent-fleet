@@ -219,6 +219,23 @@ pub(crate) async fn tmux_server(mux: &Mux) -> Option<Proven> {
     Proven::of(u32::try_from(got["pid"].as_u64()?).ok()?)
 }
 
+/// When `setup --remove` last proved this computer's host ended: a report no newer than that
+/// is of a host that is gone.
+const HOST_ENDED: &str = "host-ended";
+
+pub(crate) fn note_host_ended(data_dir: &Path) -> Result<()> {
+    crate::files::write_private(data_dir, HOST_ENDED, Utc::now().to_rfc3339().as_bytes())?;
+    Ok(())
+}
+
+/// Whether a report of `ts` is of a host that `setup --remove` has ended since.
+pub(crate) fn ended_since(data_dir: &Path, ts: DateTime<Utc>) -> bool {
+    let noted = std::fs::read_to_string(data_dir.join(HOST_ENDED)).ok();
+    noted
+        .and_then(|t| DateTime::parse_from_rfc3339(t.trim()).ok())
+        .is_some_and(|ended| ts <= ended)
+}
+
 /// Closes `made`'s pane, and waits for what ran in it to end; `slow` is told when that takes
 /// long, so that a person does not watch a silent terminal.
 pub(crate) async fn close(mux: &Mux, made: &MadePane, slow: impl FnOnce()) -> Result<()> {

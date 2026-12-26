@@ -11,7 +11,8 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use super::made::{
-    Made, MadePane, Proven, Role, Stands, close, read, reusable, stands, tmux_server,
+    Made, MadePane, Proven, Role, Stands, close, ended_since, note_host_ended, read, reusable,
+    stands, tmux_server,
 };
 use super::run::{self, Agreed, Journal, Step};
 use super::stop::{self, Halt};
@@ -51,6 +52,8 @@ const ROLE_WAIT: Duration = Duration::from_secs(90);
 /// Longer for a person who may first have to answer the program's own question.
 const ROLE_WAIT_PERSON: Duration = Duration::from_secs(300);
 const PROGRAM_WAIT: Duration = Duration::from_secs(20);
+/// One `host.health` interval and a little: a host that runs has reported within it.
+const REPORT_GAP: Duration = Duration::from_secs(crate::stats::HEALTH_EVERY_S as u64 + 15);
 /// How long the host gets to start the coordinator; `spawn` itself waits for as long as its
 /// request lives, a quarter of an hour.
 const SPAWN_WAIT: Duration = Duration::from_secs(180);
@@ -952,14 +955,82 @@ fn recent(ts: DateTime<Utc>) -> bool {
     Utc::now() - ts < crate::state::HOST_DOWN_AFTER
 }
 
+/// The request for the agent `id` that no host has answered yet, while it can still be.
+async fn pending_spawn(ctx: &Ctx, id: &str) -> Option<String> {
+    let state = state(ctx).await?;
+    let open = state.spawns.iter().find(|(_, s)| {
+        s.request.agent == id
+            && s.result().is_none()
+            && Utc::now() - s.since < crate::state::REQUEST_MAX_AGE
+    });
+    open.map(|(request, _)| request.clone())
+}
+
+/// Why the coordinator of `slug` waits in this host's spawn queue, when it does.
+async fn queued_coordinator(ctx: &Ctx, slug: &str) -> Option<String> {
+    let host = ctx.host_name();
+    let state = state(ctx).await?;
+    let mine = state.queued.values().find(|q| {
+        q.phase.open()
+            && q.request.host == host
+            && q.request.target == slug
+            && q.request.args.iter().any(|a| a == "root-coordinator")
+    });
+    mine.map(|q| q.request.reason.clone())
+}
+
+/// Waits for the answer to `request`, as long as for one asked now.
+async fn answered(ctx: &Ctx, request: &str) -> Result<()> {
+    let result = until(SPAWN_WAIT, async || {
+        let state = state(ctx).await?;
+        state.spawns.get(request).and_then(|s| s.result().cloned())
+    })
+    .await;
+    match result {
+        Some(r) if r.ok => Ok(()),
+        Some(r) => bail!("spawn failed: {}", r.error.unwrap_or_default()),
+        None => bail!("it gave no answer in {} s", SPAWN_WAIT.as_secs()),
+    }
+}
+
+/// The report of this computer's host that may be of one that runs now.
+async fn last_report(ctx: &Ctx) -> Option<DateTime<Utc>> {
+    let ts = reported(ctx).await;
+    ts.filter(|ts| recent(*ts) && !ended_since(&ctx.paths.dir, *ts))
+}
+
+/// Whether no host runs here: none holds its lock, and none has reported for longer than one
+/// report interval.
+async fn host_gone(ctx: &Ctx) -> Result<bool> {
+    let gap = chrono::Duration::from_std(REPORT_GAP)?;
+    let lately = last_report(ctx)
+        .await
+        .is_some_and(|ts| Utc::now() - ts < gap);
+    Ok(!host_runs(&ctx.paths.dir)? && !lately)
+}
+
 /// Whether a host was started here.
 async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
     let name = ctx.host_name();
-    // Never by a report's age alone: one that `--remove` ended reported a moment ago.
+    let reports = || say(good(format!("this machine's host ({name}) reports")));
     let runs = host_runs(&ctx.paths.dir)?;
-    if runs && reported(ctx).await.is_some_and(recent) {
-        say(good(format!("this machine's host ({name}) reports")));
+    let last = last_report(ctx).await;
+    if runs && last.is_some() {
+        reports();
         return Ok(false);
+    }
+    // Not known: a host may run that holds no lock. Its next report says.
+    if !runs && let Some(seen) = last {
+        say(note(format!(
+            "the hub heard this computer's host a moment ago, and whether it still runs is not \
+             known: waiting up to {} s for its next report before starting one",
+            REPORT_GAP.as_secs()
+        )));
+        let next = async || reported(ctx).await.filter(|ts| *ts > seen);
+        if until(REPORT_GAP, next).await.is_some() {
+            reports();
+            return Ok(false);
+        }
     }
     if !runs
         && panes.services.is_none()
@@ -971,7 +1042,8 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
         ));
     }
     let since = Utc::now() - chrono::Duration::seconds(1);
-    if !runs && (panes.services.is_some() || !panes.running(Role::Host)) {
+    let start = !runs && (panes.services.is_some() || !panes.running(Role::Host));
+    if start {
         let socket = panes.socket.as_ref();
         let socket = socket.map(|s| s.to_string_lossy().into_owned());
         let session = panes.session.clone();
@@ -993,7 +1065,8 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
     })
     .await;
     match up {
-        Some(_) => say(good(format!("started the host of this machine ({name})"))),
+        Some(_) if start => say(good(format!("started the host of this machine ({name})"))),
+        Some(_) => reports(),
         None => {
             return Err(Halt::failed(
                 "the host has not reported",
@@ -1007,7 +1080,7 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
             ));
         }
     }
-    Ok(true)
+    Ok(start)
 }
 
 /// Connected before the host starts, so that its first report has it.
@@ -1163,27 +1236,40 @@ async fn coordinator(
                     "waiting for this computer's host to start the coordinator, up to {} minutes",
                     SPAWN_WAIT.as_secs() / 60
                 )));
-                let spawned = run_own_within(
-                    SPAWN_WAIT,
-                    ctx,
-                    checkout,
-                    socket,
-                    &[
-                        "spawn",
-                        slug,
-                        "--title",
-                        "coordinator",
-                        "--name",
-                        "coordinator",
-                        "--level",
-                        "root-coordinator",
-                        "--profile",
-                        &profile,
-                        "--as",
-                        &me,
-                    ],
-                );
-                if !was {
+                // An earlier run's request that no host has answered is still carried out: a
+                // second one beside it would be refused for the name.
+                // One that waits in the queue for the spawn limits is not asked for again either.
+                let spawned = match pending_spawn(ctx, &id).await {
+                    Some(request) => answered(ctx, &request).await,
+                    None if queued_coordinator(ctx, slug).await.is_some() => Ok(()),
+                    None => run_own_within(
+                        SPAWN_WAIT,
+                        ctx,
+                        checkout,
+                        socket,
+                        &[
+                            "spawn",
+                            slug,
+                            "--title",
+                            "coordinator",
+                            "--name",
+                            "coordinator",
+                            "--level",
+                            "root-coordinator",
+                            "--profile",
+                            &profile,
+                            "--as",
+                            &me,
+                        ],
+                    ),
+                };
+                let queued = queued_coordinator(ctx, slug).await;
+                if let Some(reason) = &queued {
+                    say(note(format!(
+                        "the coordinator is not started yet: {reason}. It waits in the queue"
+                    )));
+                }
+                if !was && queued.is_none() {
                     let exe = Program::of(program).map_or(program, |p| p.process);
                     // A start that failed may have left no agent to wait for.
                     let wait = if spawned.is_ok() {
@@ -1199,21 +1285,34 @@ async fn coordinator(
             }
         }
     }
+    let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
+    let left = pending_spawn(ctx, &id).await.map(|_| {
+        "The request for it stays with the hub for up to 15 minutes, and the host may still \
+         start the coordinator: look with `agent-fleet setup --check` in a few minutes before \
+         you run `agent-fleet setup` again, which waits for that request and asks no second"
+    });
     let no_host = || {
         Halt::failed(
             "no host runs on this computer, so the coordinator is not coming up",
-            "run `agent-fleet setup` again",
+            left.unwrap_or("run `agent-fleet setup` again"),
         )
     };
-    if up().await.is_none() && !host_runs(&ctx.paths.dir)? {
+    if up().await.is_none() && host_gone(ctx).await? {
         return Err(no_host());
     }
+    let queued = queued_coordinator(ctx, slug).await.is_some();
     let wait = match failed.as_deref() {
         Some(e) if session::name_taken(e) => Duration::ZERO,
-        _ if person => ROLE_WAIT_PERSON,
+        // No pane asks anybody anything while the spawn waits in the queue.
+        _ if person && !queued => ROLE_WAIT_PERSON,
         _ => ROLE_WAIT,
     };
-    if !wait.is_zero() && up().await.is_none() {
+    if queued && up().await.is_none() {
+        say(note(format!(
+            "waiting up to {} s in case it can start",
+            wait.as_secs()
+        )));
+    } else if !wait.is_zero() && up().await.is_none() {
         say(note(format!(
             "waiting up to {} s for the coordinator to take its role (`{open}`, {place} \
              `coordinator` shows it)",
@@ -1227,8 +1326,15 @@ async fn coordinator(
                 "look at its pane (`{open}`, {place} `coordinator`). A sign-in or a question \
                  about the folder is yours to answer"
             );
+            if let Some(reason) = queued_coordinator(ctx, slug).await {
+                return Err(Halt::failed(
+                    format!("the coordinator is not started yet: {reason}"),
+                    "the host starts it by itself when that is over (it retries for up to 2 h): \
+                     look with `agent-fleet setup --check`",
+                ));
+            }
             // The host may have ended while this waited.
-            if !host_runs(&ctx.paths.dir)? {
+            if host_gone(ctx).await? {
                 return Err(no_host());
             }
             // What the start answered says more than whether its pane still runs.
@@ -1237,7 +1343,7 @@ async fn coordinator(
                     true => "end that agent, or move this fleet to another session: run \
                              `agent-fleet setup --remove`, then `agent-fleet setup --session <name>`"
                         .to_string(),
-                    false => look,
+                    false => left.map_or(look, str::to_string),
                 };
                 let why = session::why(&e, &panes.session);
                 return Err(Halt::failed(
@@ -1560,6 +1666,16 @@ async fn refuse_with_agents(ctx: &Ctx, ours: Option<&str>, attach: &str) -> Resu
     Ok(())
 }
 
+/// Removes the services, and notes the host ended when its unit's stop ended it.
+fn remove_services(ctx: &Ctx) -> Result<()> {
+    let had = !run::services(&ctx.paths.dir)?.units.is_empty();
+    units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
+    if had && !host_runs(&ctx.paths.dir)? {
+        note_host_ended(&ctx.paths.dir)?;
+    }
+    Ok(())
+}
+
 /// `agent-fleet setup --remove`.
 pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     let mut made = Made::load(&ctx.paths.dir)?;
@@ -1583,7 +1699,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                 _ => "herdr".to_string(),
             };
             refuse_with_agents(&ctx, None, &attach).await?;
-            units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
+            remove_services(&ctx)?;
         }
         stays();
         return Ok(());
@@ -1699,6 +1815,10 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                 kept.push(pane.role);
             }
         }
+        // Closed, or gone before: a host of 0.1.3 and older leaves no other proof.
+        if pane.role == Role::Host && pane.program.is_some_and(|p| !p.alive()) {
+            note_host_ended(&ctx.paths.dir)?;
+        }
     }
     made.panes.retain(|p| kept.contains(&p.role));
     if let Some(server) = made.server.filter(|p| p.alive()) {
@@ -1760,7 +1880,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         made.tmux = None;
     }
     made.save(&ctx.paths.dir)?;
-    units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
+    remove_services(&ctx)?;
     board::forget(&ctx.paths.dir);
     stays();
     Ok(())
