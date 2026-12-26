@@ -2,8 +2,10 @@
 //! their argument values.
 
 pub(crate) mod assess;
+pub(crate) mod chat;
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
+pub(crate) mod found;
 pub(crate) mod gate;
 pub(crate) mod kill;
 pub(crate) mod leads;
@@ -58,6 +60,32 @@ pub(crate) struct Cli {
     pub(crate) host_name: Option<String>,
     #[command(subcommand)]
     pub(crate) cmd: Cmd,
+}
+
+impl Cli {
+    /// The global flags as given, for a command this one starts, but for `--as`: each caller
+    /// says whose that command is. A new global flag is added here.
+    pub(crate) fn passed_on(&self) -> Vec<String> {
+        let mut v = vec![
+            "--instance".into(),
+            self.instance.clone(),
+            "--project".into(),
+            self.project.clone(),
+        ];
+        for (flag, val) in [
+            ("--hub", self.hub.clone()),
+            (
+                "--token-file",
+                self.token_file.as_ref().map(|p| p.display().to_string()),
+            ),
+            ("--host-name", self.host_name.clone()),
+        ] {
+            if let Some(val) = val {
+                v.extend([flag.to_string(), val]);
+            }
+        }
+        v
+    }
 }
 
 #[derive(Subcommand)]
@@ -156,6 +184,12 @@ pub(crate) enum Cmd {
     },
     /// What every agent is doing.
     Ps,
+    /// The agents that run already and the fleet does not know: T3 Code's chats and the programs
+    /// the hosts' scan sees. It only reads, and prints no text of a chat.
+    Found {
+        #[arg(long)]
+        json: bool,
+    },
     /// What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last.
     Top,
     /// Print what is on an agent's screen, without opening its window. It only reads, and for
@@ -403,6 +437,30 @@ pub(crate) enum Cmd {
         blocker: String,
         #[arg(long)]
         note: Option<String>,
+    },
+    /// From a chat outside the fleet: give the coordinator a task, in the person's own words
+    /// (#2192). Prints its id and how to hear of it with `follow`.
+    HandIn {
+        /// `owner/name`.
+        #[arg(long)]
+        repo: String,
+        /// What the chat's agent adds (files, guesses, a summary), kept apart from the words.
+        #[arg(long)]
+        note: Option<String>,
+        /// `-` reads them from the standard input.
+        #[arg(required = true)]
+        words: Vec<String>,
+    },
+    /// Wait for the next news of a task handed in with `hand-in`: a question, or the report.
+    /// Ends by itself after 110 minutes without any, and prints the command that waits on.
+    Follow {
+        task: String,
+        /// Questions shown already, not told again.
+        #[arg(long, value_delimiter = ',')]
+        seen: Vec<String>,
+        /// Do not wait: say where it stands.
+        #[arg(long)]
+        now: bool,
     },
     /// Raise a question for an operator (`ask <task> <question>`), or manage open asks:
     /// `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale
@@ -1196,7 +1254,7 @@ pub(crate) enum AskCmd {
         #[arg(long)]
         reason: String,
         /// What the operator answered in chat, when that is why. It is kept in the record and
-        /// decides nothing by itself.
+        /// decides nothing by itself. `-` reads it from the standard input.
         #[arg(long)]
         answer: Option<String>,
     },

@@ -116,6 +116,9 @@ export function hubFacts(stats: Stats | null): Fact[] {
   ];
 }
 
+/** `Waiting.state` of `src/flow.rs`, in words. */
+export const STATE_WORDS: Record<string, string> = {Ready: 'Ready', InReview: 'In review', Approved: 'Approved'};
+
 /** The two numbers that open a list of their PRs, by the word their address has. */
 export const LISTS = {
   review: {field: 'waiting', label: 'PRs waiting for review', summary: 'Open, not a draft, and no verdict or review at the newest READY.', none: 'No PR waits for a review.', who: 'reviewer'},

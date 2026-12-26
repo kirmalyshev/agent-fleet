@@ -1050,6 +1050,22 @@ async fn run_spawn(
             r.name
         );
     }
+    // Best effort as TMPDIR: a pane that refuses it costs the protection, not the spawn.
+    if shell
+        && let Err(e) = goes_first(
+            &host.cfg.mux,
+            made.pane.as_deref().unwrap_or_default(),
+            &r.name,
+            Program::of(&prof.kind),
+            &host.cfg.data_dir,
+        )
+        .await
+    {
+        eprintln!(
+            "agent-fleet host: spawn {}: not first to go when memory runs out: {e:#}",
+            r.name
+        );
+    }
     if shell {
         let pane = made.pane.as_deref().unwrap_or_default();
         pane_interrupt(&host.cfg.mux, pane, &r.name)
@@ -5370,6 +5386,20 @@ profile = "devin"
         assert!(!got.ok && got.error.as_deref() == Some("a retire owns the tree"));
     }
 
+    /// The pane calls of a spawn: `calls` names them without the out-of-memory line (#2216),
+    /// which a system with such a number types last, before the ctrl-c and the start.
+    fn ordered(calls: &[&str]) -> Vec<String> {
+        let mut calls: Vec<String> = calls.iter().map(|c| c.to_string()).collect();
+        if crate::platform::FACTS.oom_score.is_some() {
+            let start = calls.iter().position(|c| c == "agent.start").unwrap();
+            let ctrl_c = calls[..start].iter().rposition(|c| c == "pane.send_keys");
+            let at = ctrl_c.expect("a ctrl-c before the start");
+            let pair = ["pane.send_input", "pane.wait_for_output"].map(String::from);
+            calls.splice(at..at, pair);
+        }
+        calls
+    }
+
     #[tokio::test]
     async fn new_worktree_happy_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -5391,7 +5421,7 @@ profile = "devin"
         .await;
         assert_eq!(
             stub.calls(),
-            [
+            ordered(&[
                 "worktree.create",
                 "pane.send_input",
                 "pane.wait_for_output",
@@ -5410,7 +5440,7 @@ profile = "devin"
                 "agent.wait",
                 "agent.prompt",
                 "pane.read"
-            ]
+            ])
         );
         let r = result(&host).unwrap();
         let real = crate::scan::real(wt.to_str().unwrap());
@@ -5590,7 +5620,7 @@ profile = "devin"
         .await;
         assert_eq!(
             stub.calls(),
-            [
+            ordered(&[
                 "worktree.create",
                 "pane.send_input",
                 "pane.wait_for_output",
@@ -5611,7 +5641,7 @@ profile = "devin"
                 "agent.wait",
                 "agent.prompt",
                 "pane.read"
-            ]
+            ])
         );
         assert!(result(&host).unwrap().ok);
     }
@@ -5684,7 +5714,7 @@ profile = "devin"
         assert_eq!(scrubs, 2, "{got:?}");
         assert_eq!(
             stub.calls(),
-            [
+            ordered(&[
                 "worktree.create",
                 "pane.send_input",
                 "pane.wait_for_output",
@@ -5712,7 +5742,7 @@ profile = "devin"
                 "pane.read",
                 "agent.prompt",
                 "pane.read"
-            ]
+            ])
         );
         assert!(result(&host).unwrap().ok);
     }
@@ -5905,7 +5935,7 @@ profile = "devin"
         .await;
         assert_eq!(
             stub.calls(),
-            [
+            ordered(&[
                 "worktree.create",
                 "pane.send_input",
                 "pane.wait_for_output",
@@ -5928,7 +5958,7 @@ profile = "devin"
                 "agent.send_keys",
                 "agent.wait",
                 "pane.read"
-            ]
+            ])
         );
         let keys = stub
             .calls
@@ -10634,7 +10664,7 @@ profile = "devin"
         execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
         assert_eq!(
             stub.calls(),
-            [
+            ordered(&[
                 "worktree.create",
                 "pane.send_input",
                 "pane.wait_for_output",
@@ -10657,7 +10687,7 @@ profile = "devin"
                 "pane.read",
                 "agent.prompt",
                 "pane.read"
-            ]
+            ])
         );
         let got = stub.calls.lock().unwrap().clone();
         let texts: Vec<String> = got
@@ -10844,6 +10874,19 @@ profile = "devin"
                 && pos("export AGENT_FLEET_PROJECT=") < pos("mkdir -p "),
             "{lines:?}"
         );
+        // #2216: the pane is put ahead of the fleet before the program starts, and a claude is
+        // told what to run before each command.
+        if let Some(score) = crate::platform::FACTS.oom_score {
+            let calls = stub.calls.lock().unwrap().clone();
+            let at = calls
+                .iter()
+                .position(|(_, p)| p["text"].as_str().is_some_and(|t| t.contains(score)))
+                .expect("the out-of-memory line");
+            let line = calls[at].1["text"].as_str().unwrap();
+            assert!(line.contains("export CLAUDE_ENV_FILE="), "{line}");
+            let start = calls.iter().position(|(m, _)| m == "agent.start");
+            assert!(Some(at) < start, "{calls:?}");
+        }
         assert!(result(&host).unwrap().ok);
     }
 

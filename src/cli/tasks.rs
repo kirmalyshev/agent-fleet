@@ -529,7 +529,7 @@ pub(crate) async fn migrate(ctx: &Ctx) -> Result<()> {
     let Cmd::Migrate { apply } = &ctx.cli.cmd else {
         unreachable!()
     };
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     migrate_tasks(
         ctx,
         &gh,
@@ -909,11 +909,13 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             answer,
         }) => {
             let id = ctx.ask_id(ask).await?;
+            let answer = answer.clone();
+            let answer = answer.map(cli::chat::words_or_stdin).transpose()?;
             let e = Envelope::new(
                 ctx.me().await?,
                 &ctx.cli.project,
                 Known::AskWithdrawn(AskWithdrawn {
-                    answer: answer.clone(),
+                    answer,
                     reason: reason.clone(),
                 }),
             );

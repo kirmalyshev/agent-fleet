@@ -252,7 +252,7 @@ test390('a phone reads the output wrapped, brought up to date no more often than
   await send(page).tap();
   await emptied(page);
   assert.equal(pane.sent()[0].text, 'one');
-  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await page.getByRole('radio', {name: 'Screen', exact: true}).tap();
   await read.waitFor({state: 'detached'});
   await page.getByText('tick 19').waitFor();
 });
@@ -395,7 +395,7 @@ test390('a phone’s Read asks for a short history, none while the page is hidde
   await page.waitForTimeout(200);
   assert.equal(pane.asked(), from + 1);
   // The whole of it is the exact screen's, dragged back.
-  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await page.getByRole('radio', {name: 'Screen', exact: true}).tap();
   await page.clock.runFor(3000);
   await page.keyboard.press('Alt+u');
   await reading(page).waitFor();
@@ -407,7 +407,7 @@ test390('leaving Read with its next one on the way opens no read-back', async pa
   await page.getByText('history line 200').waitFor();
   pane.send(frame('tick'));
   await page.waitForTimeout(100);
-  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await page.getByRole('radio', {name: 'Screen', exact: true}).tap();
   await page.clock.runFor(3000);
   await page.waitForTimeout(200);
   assert.equal(await reading(page).count(), 0);
@@ -452,7 +452,7 @@ test390('a refused history read does not have the next answer taken for the wron
   await page.clock.runFor(2500);
   await page.getByText('herdr could not read the pane').waitFor();
   pane.isHistoryRefused = false;
-  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await page.getByRole('radio', {name: 'Screen', exact: true}).tap();
   await page.clock.runFor(2500);
   await page.keyboard.press('Alt+u');
   await reading(page).waitFor();
