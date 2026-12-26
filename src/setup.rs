@@ -625,10 +625,65 @@ fn replace(p: &Path, body: &str) -> Result<()> {
     std::fs::rename(&tmp, p).with_context(|| format!("replace {}", p.display()))
 }
 
+/// Whether `checkout` has an `origin` of no forge the fleet knows and no `[forge."<slug>"]` says
+/// yet what it is: only then is there something to ask (#2141).
+pub fn unknown_forge(cfg_dir: &Path, slug: &str, checkout: &Path) -> bool {
+    toplevel(checkout)
+        .is_some_and(|top| has_origin(&top) && crate::fleet_config::slug_of(&top).is_none())
+        && crate::fleet_config::forge_kinds(cfg_dir)
+            .is_ok_and(|k| !k.keys().any(|name| name.eq_ignore_ascii_case(slug)))
+}
+
+/// `src` with `[forge."<slug>"]` saying there is none.
+fn with_no_forge(src: &str, slug: &str) -> Result<String> {
+    let name = toml::Value::String(slug.into());
+    let new = format!("{}\n\n[forge.{name}]\nkind = \"none\"\n", src.trim_end());
+    toml::from_str::<toml::Table>(&new)
+        .with_context(|| format!("write `kind = \"none\"` for {slug} under [forge] by hand"))?;
+    Ok(new)
+}
+
+/// `src` without `slug`'s `[forge]` table: its header and the keys under it. Comments stay.
+fn without_forge(src: &str, slug: &str) -> Result<String> {
+    let named = |line: &str| {
+        let Ok(t) = toml::from_str::<toml::Table>(line) else {
+            return false;
+        };
+        t.get("forge")
+            .and_then(|f| f.as_table())
+            .is_some_and(|f| f.keys().any(|k| k.eq_ignore_ascii_case(slug)))
+    };
+    let mut lines: Vec<&str> = src.lines().collect();
+    if let Some(h) = lines
+        .iter()
+        .position(|l| is_header(l, None) && named(l.trim()))
+    {
+        let end = (h + 1..lines.len())
+            .find(|&i| is_header(lines[i], None))
+            .unwrap_or(lines.len());
+        let under = lines.split_off(end);
+        let table = lines.split_off(h);
+        lines.extend(table.into_iter().skip(1).filter(|l| key_of(l).is_none()));
+        lines.extend(under);
+    }
+    let new = format!("{}\n", lines.join("\n").trim_end());
+    // Written inline or as dotted keys, it cannot be edited by lines: refused, never mangled.
+    let left: toml::Table = toml::from_str(&new)?;
+    if left
+        .get("forge")
+        .and_then(|f| f.as_table())
+        .is_some_and(|f| f.keys().any(|k| k.eq_ignore_ascii_case(slug)))
+    {
+        bail!("remove {slug}'s entry under [forge] by hand first");
+    }
+    Ok(new)
+}
+
 /// Records `dir`'s checkout as `slug`'s. Refuses a directory outside a git checkout, and a
 /// checkout whose `origin` is not `slug`: the host would make that repository's worktrees and
-/// branches for `slug`'s issues. Returns the checkout and whether the file changed.
-pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
+/// branches for `slug`'s issues. `no_forge` connects an `origin` of no known forge and writes
+/// `[forge."<slug>"]` saying so. Returns the checkout and whether the file changed.
+pub fn add(cfg_dir: &Path, slug: &str, dir: &Path, no_forge: bool) -> Result<(PathBuf, bool)> {
     check_slug(slug)?;
     let Some(top) = toplevel(dir) else {
         bail!(
@@ -638,24 +693,38 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
     };
     // Where `[forge."<slug>"]` says it is not on GitHub, `slug` is a name the person chose: the
     // origin only has to be there, to fetch and push.
-    let elsewhere = crate::fleet_config::forge_kinds(cfg_dir)?
-        .iter()
-        .any(|(name, kind)| name.eq_ignore_ascii_case(slug) && kind != "github");
+    let said = crate::fleet_config::forge_kinds(cfg_dir)?
+        .into_iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(slug));
+    let elsewhere = said.as_ref().is_some_and(|(_, kind)| kind != "github");
+    let mut mark = false;
     match crate::fleet_config::slug_of(&top) {
         _ if elsewhere && has_origin(&top) => {}
-        Some(o) if o.eq_ignore_ascii_case(slug) => {}
+        Some(o) if o.eq_ignore_ascii_case(slug) && !no_forge => {}
+        Some(o) if o.eq_ignore_ascii_case(slug) => bail!(
+            "{}'s origin is on GitHub: connect it without --no-forge",
+            top.display()
+        ),
         Some(o) => bail!(
             "{}'s origin is {o}, not {slug}: the host would make {o}'s worktrees and branches for {slug}'s issues",
             top.display()
         ),
-        None => bail!(
+        None if !has_origin(&top) => bail!(
             "{} has no GitHub origin remote; spawn needs one to fetch and push",
+            top.display()
+        ),
+        None if no_forge && said.is_none() => mark = true,
+        None => bail!(
+            "{} has no GitHub origin remote. The fleet knows no other forge yet (GitHub Enterprise, OneDev, GitLab, Gitea and Forgejo are not built). `--no-forge` on `repo add` or `setup` connects it with none, only git: no pull requests, issues or checks",
             top.display()
         ),
     }
     let (p, src) = read_machine(cfg_dir)?;
     install_coordinator(cfg_dir)?;
-    let new = set_repo(&src, slug, Some(&top)).with_context(|| format!("{}", p.display()))?;
+    let mut new = set_repo(&src, slug, Some(&top)).with_context(|| format!("{}", p.display()))?;
+    if mark {
+        new = with_no_forge(&new, slug).with_context(|| format!("{}", p.display()))?;
+    }
     if new == src {
         return Ok((top, false));
     }
@@ -905,7 +974,9 @@ pub fn rm(cfg_dir: &Path, slug: &str) -> Result<()> {
     {
         bail!("{slug} is not connected (agent-fleet repo ls)");
     }
-    let new = set_repo(&src, slug, None).with_context(|| format!("{}", p.display()))?;
+    let new = set_repo(&src, slug, None)
+        .and_then(|new| without_forge(&new, slug))
+        .with_context(|| format!("{}", p.display()))?;
     if crate::fleet_config::FleetConfig::parse(&src).is_ok() {
         crate::fleet_config::FleetConfig::parse(&new)
             .with_context(|| format!("{slug} stays connected; fix {} first", p.display()))?;
@@ -1247,6 +1318,13 @@ mod tests {
         std::fs::write(dir.path().join("fleet.toml"), src).unwrap();
         assert!(hub_config(dir.path()).unwrap().open_asks);
         toml::from_str::<crate::fleet_config::FleetConfig>(src).unwrap();
+        assert!(!hub_config(dir.path()).unwrap().pane_message_field);
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[hub]\npane_message_field = true\n",
+        )
+        .unwrap();
+        assert!(hub_config(dir.path()).unwrap().pane_message_field);
         std::fs::write(dir.path().join("fleet.toml"), "[hub]\nopen = true\n").unwrap();
         assert!(hub_config(dir.path()).is_err(), "an unknown key is refused");
     }
@@ -1669,8 +1747,8 @@ digest_sec = 0
         std::fs::create_dir_all(a.path().join(".agent-fleet")).unwrap();
         std::fs::write(a.path().join(".agent-fleet/coordinator.md"), "A rules").unwrap();
         std::fs::write(a.path().join("AGENTS.md"), "A agents").unwrap();
-        add(cfg.path(), "o/a", a.path()).unwrap();
-        add(cfg.path(), "o/b", b.path()).unwrap();
+        add(cfg.path(), "o/a", a.path(), false).unwrap();
+        add(cfg.path(), "o/b", b.path(), false).unwrap();
 
         let out = coordinator_prompt(cfg.path()).unwrap();
         assert!(
@@ -1988,10 +2066,10 @@ digest_sec = 0
         init(cfg.path(), &["claude"]).unwrap();
         std::fs::remove_file(cfg.path().join("coordinator.md")).unwrap();
         let co = checkout("git@github.com:o/r.git");
-        add(cfg.path(), "o/r", co.path()).unwrap();
+        add(cfg.path(), "o/r", co.path(), false).unwrap();
         assert!(cfg.path().join("coordinator.md").is_file());
         std::fs::write(cfg.path().join("coordinator.md"), "mine").unwrap();
-        add(cfg.path(), "o/r", co.path()).unwrap();
+        add(cfg.path(), "o/r", co.path(), false).unwrap();
         assert_eq!(
             std::fs::read_to_string(cfg.path().join("coordinator.md")).unwrap(),
             "mine"
@@ -2007,7 +2085,7 @@ digest_sec = 0
         let before = std::fs::read_to_string(cfg.path().join("fleet.toml")).unwrap();
 
         // A subdirectory records its checkout's toplevel.
-        let (got, changed) = add(cfg.path(), "o/r", &co.path().join("sub")).unwrap();
+        let (got, changed) = add(cfg.path(), "o/r", &co.path().join("sub"), false).unwrap();
         assert!(changed);
         assert_eq!(got, top(&co));
         let after = std::fs::read_to_string(cfg.path().join("fleet.toml")).unwrap();
@@ -2019,7 +2097,7 @@ digest_sec = 0
         crate::fleet_config::FleetConfig::parse(&after).unwrap();
 
         assert!(
-            !add(cfg.path(), "o/r", co.path()).unwrap().1,
+            !add(cfg.path(), "o/r", co.path(), false).unwrap().1,
             "the same again: no change"
         );
         assert_eq!(
@@ -2028,7 +2106,7 @@ digest_sec = 0
         );
 
         let two = checkout("https://github.com/o/s");
-        add(cfg.path(), "o/s", two.path()).unwrap();
+        add(cfg.path(), "o/s", two.path(), false).unwrap();
         rm(cfg.path(), "o/r").unwrap();
         assert_eq!(
             registered(cfg.path()).unwrap(),
@@ -2061,24 +2139,26 @@ digest_sec = 0
     fn repo_add_refuses_a_non_checkout_a_wrong_origin_and_a_missing_init() {
         let cfg = tempfile::tempdir().unwrap();
         let co = checkout("https://github.com/o/r.git");
-        let e = add(cfg.path(), "o/r", co.path()).unwrap_err().to_string();
+        let e = add(cfg.path(), "o/r", co.path(), false)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("agent-fleet init"), "{e}");
         init(cfg.path(), &[]).unwrap();
 
         let plain = tempfile::tempdir().unwrap();
-        let e = add(cfg.path(), "o/r", plain.path())
+        let e = add(cfg.path(), "o/r", plain.path(), false)
             .unwrap_err()
             .to_string();
         assert!(e.contains("not a git checkout"), "{e}");
-        let e = add(cfg.path(), "o/other", co.path())
+        let e = add(cfg.path(), "o/other", co.path(), false)
             .unwrap_err()
             .to_string();
         assert!(e.contains("origin is o/r"), "{e}");
-        let e = add(cfg.path(), "o/r", checkout("").path())
+        let e = add(cfg.path(), "o/r", checkout("").path(), false)
             .unwrap_err()
             .to_string();
         assert!(e.contains("no GitHub origin"), "{e}");
-        assert!(add(cfg.path(), "nope", co.path()).is_err());
+        assert!(add(cfg.path(), "nope", co.path(), false).is_err());
         assert!(registered(cfg.path()).unwrap().is_empty());
     }
 
@@ -2089,18 +2169,64 @@ digest_sec = 0
         let cfg = tempfile::tempdir().unwrap();
         init(cfg.path(), &[]).unwrap();
         let co = checkout("/srv/git/app.git");
-        assert!(add(cfg.path(), "team/app", co.path()).is_err());
+        assert!(add(cfg.path(), "team/app", co.path(), false).is_err());
         let file = cfg.path().join("fleet.toml");
         let entry = "\n[forge.\"team/app\"]\nkind = \"none\"\n";
         let src = std::fs::read_to_string(&file).unwrap() + entry;
         std::fs::write(&file, src).unwrap();
-        let e = add(cfg.path(), "team/app", checkout("").path()).unwrap_err();
+        let e = add(cfg.path(), "team/app", checkout("").path(), false).unwrap_err();
         assert!(e.to_string().contains("no GitHub origin"), "{e}");
-        assert!(add(cfg.path(), "team/app", co.path()).unwrap().1);
+        assert!(add(cfg.path(), "team/app", co.path(), false).unwrap().1);
         let src = std::fs::read_to_string(&file).unwrap();
         assert!(src.contains(entry), "{src}");
         assert!(registered(cfg.path()).unwrap().contains_key("team/app"));
         crate::fleet_config::FleetConfig::parse(&src).unwrap();
+    }
+
+    /// #2141 PR 2: `--no-forge` writes the entry, only there; `repo rm` takes it away again.
+    #[test]
+    fn repo_add_no_forge_writes_the_entry_and_rm_takes_it() {
+        let cfg = tempfile::tempdir().unwrap();
+        init(cfg.path(), &[]).unwrap();
+        let file = cfg.path().join("fleet.toml");
+        let read = || std::fs::read_to_string(&file).unwrap();
+        let co = checkout("https://someone:hunter2x@git.example.org/team/app.git");
+        assert!(unknown_forge(cfg.path(), "team/app", co.path()));
+        let e = add(cfg.path(), "team/app", co.path(), false).unwrap_err();
+        assert!(e.to_string().contains("--no-forge"), "{e}");
+        assert!(add(cfg.path(), "team/app", co.path(), true).unwrap().1);
+        let src = read();
+        assert!(
+            src.ends_with("\n\n[forge.\"team/app\"]\nkind = \"none\"\n"),
+            "{src}"
+        );
+        assert!(!src.contains("hunter2x"), "{src}");
+        crate::fleet_config::FleetConfig::parse(&src).unwrap();
+        assert!(!unknown_forge(cfg.path(), "team/app", co.path()));
+        // Again, with and without the flag: nothing changes.
+        assert!(!add(cfg.path(), "team/app", co.path(), true).unwrap().1);
+        assert!(!add(cfg.path(), "team/app", co.path(), false).unwrap().1);
+        rm(cfg.path(), "team/app").unwrap();
+        assert!(!read().contains("forge."), "{}", read());
+        crate::fleet_config::FleetConfig::parse(&read()).unwrap();
+
+        // GitHub is known by its address: nothing is written, and the flag is refused.
+        let gh = checkout("git@github.com:o/r.git");
+        assert!(!unknown_forge(cfg.path(), "o/r", gh.path()));
+        assert!(add(cfg.path(), "o/r", gh.path(), true).is_err());
+        assert!(add(cfg.path(), "o/r", gh.path(), false).unwrap().1);
+        assert!(!read().contains("forge."), "{}", read());
+    }
+
+    #[test]
+    fn without_forge_keeps_comments_and_refuses_what_it_cannot_edit() {
+        let src = "[forge.\"o/r\"] # mine\nkind = \"none\"\n# next\n[other]\nb = 2\n";
+        assert_eq!(
+            without_forge(src, "O/R").unwrap(),
+            "# next\n[other]\nb = 2\n"
+        );
+        assert_eq!(without_forge(src, "o/s").unwrap(), src);
+        assert!(without_forge("[forge]\n\"o/r\".kind = \"none\"\n", "o/r").is_err());
     }
 
     #[test]
@@ -2241,7 +2367,7 @@ digest_sec = 0
         let machine = tempfile::tempdir().unwrap();
         init(machine.path(), &["claude"]).unwrap();
         let co = checkout("https://github.com/o/r");
-        add(machine.path(), "o/r", co.path()).unwrap();
+        add(machine.path(), "o/r", co.path(), false).unwrap();
         let c = crate::orphanpr::config_in(co.path(), Some(machine.path()))
             .unwrap()
             .unwrap();

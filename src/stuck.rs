@@ -1777,7 +1777,7 @@ fn merged(s: &State, events: &[Event], id: &str) -> bool {
         e.actor.id == id
             && matches!(&e.body, Body::Known(Known::MsgSent(m))
                 if m.kind == "READY"
-                    && crate::state::pr_of(&m.reference, &m.text)
+                    && s.pr_in(&m.reference, &m.text)
                         .is_some_and(|(slug, n)| s.pr_merged(&State::verdict_key(&slug, n))))
     })
 }

@@ -7,9 +7,7 @@ use chrono::{DateTime, Duration, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::event::{
-    ActorKind, AgentState, Body, DiskEntry, Event, HostStats, Known, MachineStats, MsgSent,
-};
+use crate::event::{ActorKind, AgentState, Body, DiskEntry, Event, HostStats, Known, MachineStats};
 use crate::state::{State, TELL_DIGEST};
 use crate::tell::MailState;
 
@@ -121,9 +119,6 @@ pub struct HostReport {
     pub last: Option<HostStats>,
 }
 
-/// One host's `host.health` reports: when, and the vitals if it sent them.
-type Reports<'a> = Vec<(DateTime<Utc>, Option<&'a HostStats>)>;
-
 fn ms(d: Duration) -> u64 {
     d.num_milliseconds().max(0) as u64
 }
@@ -144,72 +139,128 @@ fn why_lost(state: &State, mail: &MailState, to: &str) -> String {
     }
 }
 
-/// Stats over the events whose `ts` falls in the last `window` before `now`. `rows` are the log
-/// in arrival order, each with its hub arrival time (unix ms). `state` is the fold of that log:
-/// it says which tells it refused, and why one is still undelivered.
-pub fn compute(
-    rows: &[(Event, Option<i64>)],
-    state: &State,
+/// What a window's read takes from before it: who is down now.
+pub const BEFORE_WINDOW: [&str; 2] = ["agent.up", "agent.down"];
+/// How long before the window its read begins: an event stamped by a clock that runs ahead by
+/// less than this is still read, and `Window::add` keeps it by its `ts`.
+pub const CLOCK_MARGIN_S: i64 = 300;
+
+/// A `msg.sent` of the window that nothing has ended.
+struct Sent {
+    from: String,
+    to: String,
+    kind: String,
+    text: String,
+    since: DateTime<Utc>,
+}
+
+/// One host's `host.health` reports of the window, folded.
+struct Beats {
+    first: DateTime<Utc>,
+    newest: DateTime<Utc>,
+    report: HostReport,
+}
+
+/// Stats over the events whose `ts` falls in the last `window` before `now`, folded one event
+/// at a time in arrival order. It keeps only what the answer needs.
+pub struct Window {
     now: DateTime<Utc>,
-    window: Duration,
-) -> LogStats {
-    let from = now - window;
-    let mut s = LogStats {
-        window_s: window.num_seconds(),
-        ..Default::default()
-    };
-    let mut lag = Vec::new();
-    let mut sent: BTreeMap<&str, (&Event, &MsgSent)> = BTreeMap::new();
-    // The tells each host digest stands for: they are delivered and read with it.
-    let mut digests: BTreeMap<&str, &[String]> = BTreeMap::new();
-    let mut down = BTreeSet::new();
-    let (mut total, mut wait, mut react) = (Vec::new(), Vec::new(), Vec::new());
-    let mut last_change: BTreeMap<&str, DateTime<Utc>> = BTreeMap::new();
-    let mut agents = BTreeSet::new();
-    let mut health: BTreeMap<&str, Reports> = BTreeMap::new();
-    for (e, at) in rows {
+    from: DateTime<Utc>,
+    s: LogStats,
+    lag: Vec<u64>,
+    sent: BTreeMap<String, Sent>,
+    /// The tells each host digest stands for: they are delivered and read with it.
+    digests: BTreeMap<String, Vec<String>>,
+    down: BTreeSet<String>,
+    total: Vec<u64>,
+    wait: Vec<u64>,
+    react: Vec<u64>,
+    last_change: BTreeMap<String, DateTime<Utc>>,
+    agents: BTreeSet<String>,
+    health: BTreeMap<String, Beats>,
+}
+
+impl Window {
+    pub fn new(now: DateTime<Utc>, window: Duration) -> Self {
+        Self {
+            now,
+            from: now - window,
+            s: LogStats {
+                window_s: window.num_seconds(),
+                ..Default::default()
+            },
+            lag: Vec::new(),
+            sent: BTreeMap::new(),
+            digests: BTreeMap::new(),
+            down: BTreeSet::new(),
+            total: Vec::new(),
+            wait: Vec::new(),
+            react: Vec::new(),
+            last_change: BTreeMap::new(),
+            agents: BTreeSet::new(),
+            health: BTreeMap::new(),
+        }
+    }
+
+    /// Where `Store::arrived_from` starts for this window, unix ms.
+    pub fn read_from_ms(&self) -> i64 {
+        self.from.timestamp_millis() - CLOCK_MARGIN_S * 1000
+    }
+
+    /// One event of the log, with its hub arrival time (unix ms).
+    pub fn add(&mut self, e: Event, at: Option<i64>) {
         // Who is down now, whenever they went.
         match &e.body {
             Body::Known(Known::AgentUp(a)) => {
-                down.remove(a.agent.as_str());
+                self.down.remove(a.agent.as_str());
             }
             Body::Known(Known::AgentDown(a)) => {
-                down.insert(a.agent.as_str());
+                self.down.insert(a.agent.clone());
             }
             _ => {}
         }
-        if e.ts < from {
-            continue;
+        if e.ts < self.from {
+            return;
         }
+        let s = &mut self.s;
         s.events += 1;
         if let Some(at) = at {
-            lag.push((*at - e.ts.timestamp_millis()).max(0) as u64);
+            self.lag.push((at - e.ts.timestamp_millis()).max(0) as u64);
         }
-        let Body::Known(k) = &e.body else {
+        let Body::Known(k) = e.body else {
             *s.by_type.entry("unknown".into()).or_default() += 1;
-            continue;
+            return;
         };
         *s.by_type.entry(k.type_name().into()).or_default() += 1;
         match k {
             Known::MsgSent(m) => {
                 s.doorbells.sent += 1;
-                sent.insert(&e.id, (e, m));
                 if m.kind == TELL_DIGEST && e.actor.kind == ActorKind::Host {
-                    digests.insert(&e.id, &m.closes);
+                    self.digests.insert(e.id.clone(), m.closes);
                 }
+                self.sent.insert(
+                    e.id,
+                    Sent {
+                        from: e.actor.id,
+                        to: m.to,
+                        kind: m.kind,
+                        text: m.text,
+                        since: e.ts,
+                    },
+                );
             }
             Known::MsgDelivered(d) => {
                 let Some(re) = e.re.as_deref() else {
-                    continue;
+                    return;
                 };
                 // Closed unrung (a stale status report): no ring happened to time.
                 if d.attempts == Some(0) {
-                    sent.remove(re);
-                    continue;
+                    self.sent.remove(re);
+                    return;
                 }
-                let batched = digests.get(re).copied().unwrap_or_default();
+                let batched = self.digests.get(re).map(Vec::as_slice).unwrap_or_default();
                 for id in std::iter::once(re).chain(batched.iter().map(String::as_str)) {
-                    let Some((tell, _)) = sent.remove(id) else {
+                    let Some(tell) = self.sent.remove(id) else {
                         continue;
                     };
                     s.doorbells.delivered += 1;
@@ -217,104 +268,133 @@ pub fn compute(
                     if id != re {
                         continue;
                     }
-                    total.push(ms(e.ts - tell.ts));
+                    self.total.push(ms(e.ts - tell.since));
                     if let Some(rung) = d.rung {
-                        wait.push(ms(rung - tell.ts));
-                        react.push(ms(e.ts - rung));
+                        self.wait.push(ms(rung - tell.since));
+                        self.react.push(ms(e.ts - rung));
                     }
                     s.doorbells.retried += usize::from(d.attempts.is_some_and(|a| a > 1));
                 }
             }
             Known::MsgRead(_) => {
                 let Some(re) = e.re.as_deref() else {
-                    continue;
+                    return;
                 };
-                let batched = digests.get(re).copied().unwrap_or_default();
+                let batched = self.digests.get(re).map(Vec::as_slice).unwrap_or_default();
                 for id in std::iter::once(re).chain(batched.iter().map(String::as_str)) {
-                    if sent.remove(id).is_some() {
+                    if self.sent.remove(id).is_some() {
                         s.doorbells.read_unrung += 1;
                     }
                 }
             }
             Known::AgentUp(a) => {
                 s.presence.ups += 1;
-                agents.insert(a.agent.as_str());
-                last_change.insert(&a.agent, e.ts);
+                self.agents.insert(a.agent.clone());
+                self.last_change.insert(a.agent, e.ts);
             }
             Known::AgentDown(_) => s.presence.downs += 1,
             Known::AgentState(a) => {
                 s.presence.state_changes += 1;
-                agents.insert(a.agent.as_str());
+                self.agents.insert(a.agent.clone());
                 s.presence.unknown_states += usize::from(a.state == AgentState::Unknown);
-                if let Some(prev) = last_change.insert(&a.agent, e.ts) {
+                if let Some(prev) = self.last_change.insert(a.agent, e.ts) {
                     s.presence.flaps += usize::from(e.ts - prev < Duration::seconds(5));
                 }
             }
-            Known::HostHealth(h) => health
-                .entry(h.host.as_str())
-                .or_default()
-                .push((e.ts, h.stats.as_ref())),
+            Known::HostHealth(h) => {
+                let beats = self.health.entry(h.host).or_insert_with(|| Beats {
+                    first: e.ts,
+                    newest: e.ts,
+                    report: HostReport::default(),
+                });
+                let r = &mut beats.report;
+                if r.reports > 0 {
+                    r.max_gap_s = r.max_gap_s.max((e.ts - beats.newest).num_seconds());
+                }
+                if let (Some(a), Some(b)) = (&r.last, &h.stats) {
+                    r.restarts += usize::from(b.uptime_s < a.uptime_s);
+                }
+                r.reports += 1;
+                r.last = h.stats;
+                beats.newest = e.ts;
+            }
             _ => {}
         }
     }
-    for (id, (e, m)) in &sent {
-        // The fold refuses a late `agent.down` of an older session, so an agent it holds is up.
-        if state
-            .recipient(&m.to)
-            .is_some_and(|to| down.contains(to) && state.agents.get(to).is_none())
-        {
-            s.doorbells.closed += 1;
-        } else if now - e.ts <= Duration::seconds(LOST_AFTER_S) {
-            s.doorbells.pending += 1;
-        } else if let Some(mail) = state.mail.get(*id) {
-            // A digest still on its way is listed as the tells in it.
-            if digests
-                .get(id)
-                .is_some_and(|held| held.iter().any(|t| sent.contains_key(t.as_str())))
+
+    /// The answer. `state` is the fold of the whole log: it says which tells it refused, and why
+    /// one is still undelivered.
+    pub fn finish(self, state: &State) -> LogStats {
+        let Self {
+            now,
+            mut s,
+            sent,
+            digests,
+            down,
+            ..
+        } = self;
+        for (id, tell) in &sent {
+            // The fold refuses a late `agent.down` of an older session, so an agent it holds is up.
+            if state
+                .recipient(&tell.to)
+                .is_some_and(|to| down.contains(to) && state.agents.get(to).is_none())
             {
+                s.doorbells.closed += 1;
+            } else if now - tell.since <= Duration::seconds(LOST_AFTER_S) {
+                s.doorbells.pending += 1;
+            } else if let Some(mail) = state.mail.get(id) {
+                // A digest still on its way is listed as the tells in it.
+                if digests
+                    .get(id)
+                    .is_some_and(|held| held.iter().any(|t| sent.contains_key(t)))
+                {
+                    s.doorbells.sent -= 1;
+                    continue;
+                }
+                s.doorbells.lost_tells.push(LostTell {
+                    id: id.clone(),
+                    from: tell.from.clone(),
+                    to: tell.to.clone(),
+                    kind: tell.kind.clone(),
+                    text: tell.text.clone(),
+                    since: tell.since,
+                    why: why_lost(state, mail.state(), &tell.to),
+                });
+            } else {
+                // The fold refused it (a host's notice about a tell already read): no doorbell.
+                // One that ended and was pruned since was removed above, by the event that ended
+                // it.
                 s.doorbells.sent -= 1;
-                continue;
-            }
-            s.doorbells.lost_tells.push(LostTell {
-                id: (*id).into(),
-                from: e.actor.id.clone(),
-                to: m.to.clone(),
-                kind: m.kind.clone(),
-                text: m.text.clone(),
-                since: e.ts,
-                why: why_lost(state, mail.state(), &m.to),
-            });
-        } else {
-            // The fold refused it (a host's notice about a tell already read): no doorbell.
-            // One that ended and was pruned since was removed above, by the event that ended it.
-            s.doorbells.sent -= 1;
-        }
-    }
-    s.doorbells.lost_tells.sort_by_key(|t| t.since);
-    s.doorbells.lost = s.doorbells.lost_tells.len();
-    s.ingest_lag_ms = Dist::of(lag);
-    s.doorbells.total_ms = Dist::of(total);
-    s.doorbells.wait_ms = Dist::of(wait);
-    s.doorbells.react_ms = Dist::of(react);
-    s.presence.agents = agents.len();
-    for (host, reports) in health {
-        let first = reports[0].0;
-        let mut r = HostReport {
-            reports: reports.len(),
-            expected: ((now - first).num_seconds() / HEALTH_EVERY_S) as usize + 1,
-            max_gap_s: (now - reports[reports.len() - 1].0).num_seconds(),
-            last: reports[reports.len() - 1].1.cloned(),
-            ..Default::default()
-        };
-        for pair in reports.windows(2) {
-            r.max_gap_s = r.max_gap_s.max((pair[1].0 - pair[0].0).num_seconds());
-            if let (Some(a), Some(b)) = (pair[0].1, pair[1].1) {
-                r.restarts += usize::from(b.uptime_s < a.uptime_s);
             }
         }
-        s.hosts.insert(host.into(), r);
+        s.doorbells.lost_tells.sort_by_key(|t| t.since);
+        s.doorbells.lost = s.doorbells.lost_tells.len();
+        s.ingest_lag_ms = Dist::of(self.lag);
+        s.doorbells.total_ms = Dist::of(self.total);
+        s.doorbells.wait_ms = Dist::of(self.wait);
+        s.doorbells.react_ms = Dist::of(self.react);
+        s.presence.agents = self.agents.len();
+        for (host, beats) in self.health {
+            let mut r = beats.report;
+            r.expected = ((now - beats.first).num_seconds() / HEALTH_EVERY_S) as usize + 1;
+            r.max_gap_s = r.max_gap_s.max((now - beats.newest).num_seconds());
+            s.hosts.insert(host, r);
+        }
+        s
     }
-    s
+}
+
+/// `Window` over rows already in memory.
+#[cfg(test)]
+pub fn compute(
+    rows: &[(Event, Option<i64>)],
+    state: &State,
+    now: DateTime<Utc>,
+    window: Duration,
+) -> LogStats {
+    let mut w = Window::new(now, window);
+    rows.iter().for_each(|(e, at)| w.add(e.clone(), *at));
+    w.finish(state)
 }
 
 /// The machine's load average, online core count and memory use. A counter the platform cannot
@@ -427,6 +507,7 @@ pub fn self_usage() -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::MsgSent;
     use crate::event::*;
 
     fn at(e: Envelope<Known>, ts: DateTime<Utc>) -> Event {
@@ -449,6 +530,7 @@ mod tests {
     fn health(uptime_s: u64) -> Known {
         Known::HostHealth(Box::new(HostHealth {
             host: "h".into(),
+            numbers_apart: None,
             disk_free: 1,
             disk_total: 2,
             agents: 1,

@@ -190,10 +190,7 @@ pub fn records(events: &[Event]) -> Vec<Record> {
                     "CHANGES" | "MERGED" => d.to.as_str(),
                     _ => continue,
                 };
-                if let Some((repo, pr)) = d.reference.split_once('#')
-                    && repo.contains('/')
-                    && let Ok(pr) = pr.parse()
-                {
+                if let Some((repo, pr)) = crate::state::pr_of(&d.reference, "") {
                     let prs = named.entry(agent).or_default();
                     prs.push((e.ts, repo.to_lowercase(), pr));
                 }

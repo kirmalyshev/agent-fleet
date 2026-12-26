@@ -255,7 +255,21 @@ impl Ctx {
         self.pane_agent().await
     }
 
-    /// The agent this herdr pane holds, answered by herdr itself.
+    /// The coordinator, when this is the shell of the chat it sits in (`seat::coordinator_chat`).
+    fn chat_agent(&self) -> Option<Actor> {
+        let session = crate::seat::coordinator_chat(&self.paths.dir, crate::seat::var)?.session;
+        Some(Actor {
+            kind: ActorKind::Agent,
+            id: format!(
+                "agent:{}/{session}/{}",
+                self.host_name(),
+                crate::seat::COORDINATOR
+            ),
+        })
+    }
+
+    /// The agent this herdr pane holds, answered by herdr itself; in no pane, the coordinator
+    /// in its chat.
     async fn pane_agent(&self) -> Result<Actor> {
         if let (Ok("1"), Ok(pane), Ok(sock)) = (
             std::env::var("HERDR_ENV").as_deref(),
@@ -279,6 +293,9 @@ impl Ctx {
                 id: format!("agent:{}/{session}/{name}", self.host_name()),
             });
         }
+        if let Some(chat) = self.chat_agent() {
+            return Ok(chat);
+        }
         bail!("who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT")
     }
 
@@ -289,7 +306,7 @@ impl Ctx {
         let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"))
             && std::env::var("HERDR_PANE_ID").is_ok()
             && std::env::var("HERDR_SOCKET_PATH").is_ok();
-        if !in_pane {
+        if !in_pane && self.chat_agent().is_none() {
             return self.me().await;
         }
         let pane = self.pane_agent().await?;
@@ -541,8 +558,9 @@ impl Ctx {
             ) => {
                 return Ok(ask.to_string());
             }
-            Some(crate::state::AskState::Answered(_)) => bail!("{ask} is already answered"),
-            Some(crate::state::AskState::Withdrawn(_)) => bail!("{ask} is already withdrawn"),
+            Some(crate::state::AskState::Answered(_) | crate::state::AskState::Withdrawn(_)) => {
+                bail!("{ask} {}", s.closed_how(ask).unwrap_or_default())
+            }
             None => {}
         }
         let task = self.task_id(ask);

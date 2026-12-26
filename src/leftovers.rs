@@ -1589,6 +1589,7 @@ mod tests {
         }
         let mut s = State::default();
         let seen = crate::scan::worktrees("h", repo.to_str().unwrap(), None).await;
+        let seen = seen.map(|s| s.states);
         for (i, w) in seen.unwrap().into_iter().enumerate() {
             let body = Known::WorktreeState(w);
             s.apply(&event(&format!("t{i}"), 0, ActorKind::Host, body, None));

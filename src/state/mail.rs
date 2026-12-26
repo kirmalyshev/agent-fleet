@@ -1,6 +1,7 @@
 //! Tells and mail: the doorbells, their read model and the queries the host's delivery loop asks.
 
 use super::*;
+use crate::event::TellKind;
 use crate::program::Program;
 use chrono::Duration;
 
@@ -281,15 +282,17 @@ impl State {
             && self
                 .recipient(&m.to)
                 .is_some_and(|to| Some(to) == self.coordinator())
-            && crate::state::pr_of(&m.reference, &m.text).is_some_and(|(repo, pr)| {
+            && self.pr_in(&m.reference, &m.text).is_some_and(|(repo, pr)| {
                 let key = Self::verdict_key(&repo, pr);
                 let only = |w: &str| {
                     let w = w.trim_matches(crate::state::PUNCT);
                     w.is_empty()
                         || ["merged", "at", "pr"].contains(&w.to_ascii_lowercase().as_str())
                         || (w.len() >= 7 && w.chars().all(|c| c.is_ascii_hexdigit()))
-                        || w.strip_prefix('#') == Some(&pr.to_string())
-                        || w.to_ascii_lowercase() == key
+                        || w.strip_prefix("#pr") == Some(&pr.to_string())
+                        || !self.numbers_apart(&repo)
+                            && w.strip_prefix('#') == Some(&pr.to_string())
+                        || self.refers_to_pr(w, &repo, pr)
                 };
                 self.pr_merged(&key)
                     && [&m.reference, &m.text]
@@ -536,7 +539,11 @@ impl State {
     pub fn quiet_drops(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
         self.queued()
             .filter(|(_, m)| {
-                m.msg.kind != DEADLETTER && (quiet_kind(&m.msg.kind) || m.msg.silent())
+                m.msg.kind != DEADLETTER
+                    && (quiet_kind(&m.msg.kind)
+                        || m.msg.silent()
+                        // A card's tell dies without a letter: its cards come again (#2173).
+                        || m.msg.kind == TellKind::Card.wire() && m.msg.expired(now))
             })
             .filter_map(|(id, mail)| {
                 let m = &mail.msg;
@@ -566,7 +573,7 @@ impl State {
     /// recipient whose host is gone (both write the same event). A tell to a role nobody holds waits.
     pub fn dead_letters(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         self.queued()
-            .filter(|(_, m)| m.msg.kind != DEADLETTER)
+            .filter(|(_, m)| m.msg.kind != DEADLETTER && m.msg.kind != TellKind::Card.wire())
             // #456: a quiet tell dead anyway — moot, or expired — is the drop of
             // `quiet_drops`, never a relay.
             .filter(|(_, m)| {
@@ -822,9 +829,10 @@ impl State {
 
     /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK, the
     /// merge brake (STOP, HOLD: an unread one stops every merge, so it must not sit in a
-    /// digest) and a human's tell, which is rare and must not sit unseen.
+    /// digest), a card for the person (CARD, #2173) and a human's tell, which is rare and must not sit unseen.
     pub fn digest_bypass(from: &str, kind: &str) -> bool {
-        ["BLOCKED", "ASK", "STOP", "HOLD", "CHECKS"].contains(&kind) || from.starts_with("human:")
+        ["BLOCKED", "ASK", "STOP", "HOLD", "CHECKS", "CARD"].contains(&kind)
+            || from.starts_with("human:")
     }
 
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
@@ -1011,13 +1019,14 @@ impl State {
     /// An unread STOP or HOLD (the merge brake, #855) whose ref is `repo#pr`, to `me` or a role
     /// it holds (what `agent-fleet read` shows and releases): the oldest.
     pub fn unread_brake(&self, repo: &str, pr: u64, me: &str) -> Option<(&String, &Msg)> {
-        let target = format!("{repo}#{pr}");
+        // Either form, however the repository numbers: a brake too many only stops a merge.
+        let targets = [format!("{repo}#{pr}"), format!("{repo}#pr{pr}")];
         let me = self.current(me);
         self.queued()
             .map(|(id, m)| (id, &m.msg))
             .filter(|(_, m)| m.to == me || self.recipient(&m.to) == Some(me))
             .filter(|(_, m)| matches!(m.kind.as_str(), "STOP" | "HOLD"))
-            .filter(|(_, m)| m.reference.eq_ignore_ascii_case(&target))
+            .filter(|(_, m)| targets.iter().any(|t| m.reference.eq_ignore_ascii_case(t)))
             .min_by_key(|(id, m)| (m.since, *id))
     }
 

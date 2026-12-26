@@ -7,6 +7,7 @@ pub(crate) mod coordinator;
 pub(crate) mod ctx;
 pub(crate) mod found;
 pub(crate) mod gate;
+pub(crate) mod goals;
 pub(crate) mod kill;
 pub(crate) mod leads;
 pub(crate) mod merges;
@@ -260,6 +261,9 @@ pub(crate) enum Cmd {
         /// Its checkout [default: the folder you stand in].
         #[arg(long)]
         checkout: Option<PathBuf>,
+        /// The checkout's `origin` is on no forge: connect it with none, only git.
+        #[arg(long)]
+        no_forge: bool,
         /// The agent program that runs the coordinator.
         #[arg(long)]
         program: Option<String>,
@@ -322,6 +326,17 @@ pub(crate) enum Cmd {
     Task {
         #[command(subcommand)]
         cmd: TaskCmd,
+    },
+    /// Goals: what should be true in the end. A name is `x` or `goal:x` (a-z, 0-9, -).
+    Goal {
+        #[command(subcommand)]
+        cmd: GoalCmd,
+    },
+    /// The goals that are not closed: words, version, lead, state, what they wait for.
+    Goals {
+        /// Only those you lead.
+        #[arg(long)]
+        mine: bool,
     },
     /// Dependencies between tasks: <task> is blocked by <on>.
     Dep {
@@ -601,6 +616,10 @@ pub(crate) enum Cmd {
         /// Print the decision and the rendered brief; write nothing.
         #[arg(long)]
         dry_run: bool,
+        /// The goal the work is for [default: the one goal of your own open tasks]. Set once
+        /// the agent is up, so a queued spawn does not carry it.
+        #[arg(long, conflicts_with = "no_wait")]
+        goal: Option<String>,
         /// Write `spawn.requested` and return without waiting for the result.
         #[arg(long)]
         no_wait: bool,
@@ -849,6 +868,10 @@ pub(crate) enum Cmd {
         /// Put it before the text: after it, it is part of the text.
         #[arg(long)]
         force: bool,
+        /// With `GO`: the goal of the task REF names, else of the agent's one open task. Put it
+        /// before the text.
+        #[arg(long)]
+        goal: Option<String>,
     },
     /// Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it),
     /// `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other
@@ -929,6 +952,13 @@ pub(crate) enum Cmd {
         /// READY to merged, and the questions to the operator and to each lead.
         #[arg(long, conflicts_with_all = ["log", "flow", "disk", "wakes", "since"])]
         did: bool,
+        /// Tokens spent: per task, per lead with its team, and per day and model, output and
+        /// input apart. The last `--since` days, `14d` by default; 90 days are kept.
+        #[arg(long, conflicts_with_all = ["log", "flow", "disk", "did", "wakes"])]
+        tokens: bool,
+        /// With `--tokens`: input as new input, cache write and cache read.
+        #[arg(long, requires = "tokens")]
+        parts: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.
@@ -1120,6 +1150,10 @@ pub(crate) enum RepoCmd {
         /// `owner/repo`.
         repo: String,
         dir: Option<PathBuf>,
+        /// The `origin` is on no forge: connect it with none, only git (no pull requests,
+        /// issues or checks). Written to `[forge]` of fleet.toml.
+        #[arg(long)]
+        no_forge: bool,
     },
     /// The connected repositories, their checkouts and a word on their scripts.
     Ls,
@@ -1157,6 +1191,72 @@ pub(crate) enum RepoCmd {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum GoalCmd {
+    /// Write down a goal: a lead, the coordinator or the person.
+    Add {
+        name: String,
+        /// What should be true, in one or two sentences.
+        text: String,
+        /// How we will know it.
+        #[arg(long)]
+        known: Option<String>,
+        /// For work that was open already: the person accepts it or not. The coordinator only.
+        #[arg(long)]
+        proposed: bool,
+        /// The Start new text's event id, where the goal's words and --known are quoted from
+        /// it: without it the goal waits for the person's yes.
+        #[arg(long)]
+        re: Option<String>,
+    },
+    /// Give a goal to a lead.
+    Give { goal: String, agent: String },
+    /// Say you work to this version of the goal's words: its lead.
+    Confirm { goal: String, version: u32 },
+    /// One line on where the goal stands: its lead.
+    Said { goal: String, text: String },
+    /// New words for a goal, on the version you read. Where the words are the person's, this
+    /// asks them; else its lead changes them.
+    #[command(group = clap::ArgGroup::new("new").required(true).multiple(true))]
+    Change {
+        goal: String,
+        version: u32,
+        #[arg(long, group = "new")]
+        text: Option<String>,
+        /// How we will know it; empty takes it away.
+        #[arg(long, group = "new")]
+        known: Option<String>,
+        #[arg(long)]
+        why: String,
+    },
+    /// Ask the person whether the goal is reached: its lead, on the words it confirmed.
+    Close {
+        goal: String,
+        version: u32,
+        /// One thing that was reached; repeat for several.
+        #[arg(long, required = true)]
+        reached: Vec<String>,
+        /// What is left, if anything.
+        #[arg(long)]
+        left: Option<String>,
+    },
+    /// Take back your proposal to close: the goal is open again.
+    Return { goal: String, why: Option<String> },
+    /// Say the goal waits for something no agent is on: its lead.
+    Wait {
+        goal: String,
+        what: String,
+        /// `operator`, or a name in words.
+        #[arg(long)]
+        on: String,
+        /// `owner/repo#n`: the wait ends with the pull request.
+        #[arg(long)]
+        pr: Option<String>,
+    },
+    /// The wait is over (`agent-fleet goals` shows each one's id).
+    Waited { wait: String },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum TaskCmd {
     /// Create a task if new and assign it. Refused (409) if someone holds it; never spooled.
     /// `--queued` only records it, with no owner, as work that waits its turn; `--after`
@@ -1178,6 +1278,9 @@ pub(crate) enum TaskCmd {
         /// A task this one waits on; repeat for several.
         #[arg(long, value_name = "TASK")]
         after: Vec<String>,
+        /// The goal the task is for [default: the one goal of your own open tasks].
+        #[arg(long)]
+        goal: Option<String>,
     },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {
@@ -1306,6 +1409,13 @@ pub(crate) enum HookCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// PostToolUse hook of the coordinator's chat, for `AskUserQuestion`: says so when the
+    /// answer was a line of the fleet's and not the person's. Always exits 0.
+    Answered {
+        /// Ignored: a hook exits 0 on any error, argument errors included.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// PostToolUse hook for Claude Code and Devin CLI: hands the agent the tells its host left in
     /// its pane's mailbox while it was busy (`additionalContext`). Always exits 0.
     Mail {
@@ -1373,7 +1483,9 @@ fn parse_level(s: &str) -> Result<Level, String> {
 /// `owner/repo#n`, as an ask's card links it.
 fn parse_reference(s: &str) -> Result<String, String> {
     match crate::state::pr_of(s, "") {
-        Some((slug, n)) if format!("{slug}#{n}") == s => Ok(s.to_string()),
+        Some((slug, n)) if [format!("{slug}#{n}"), format!("{slug}#pr{n}")].contains(&s.into()) => {
+            Ok(s.to_string())
+        }
         _ => Err(format!("not <owner/repo>#<number>: {s}")),
     }
 }

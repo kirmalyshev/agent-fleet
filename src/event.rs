@@ -889,12 +889,14 @@ pub enum TellKind {
     OrphanPr,
     /// #848: the coordinator tick's word to a PR's agent that its checks ended.
     Checks,
+    /// #2173: a card that waits on the operator, brought to the coordinator's conversation.
+    Card,
     Other,
 }
 
 impl TellKind {
     /// Every named kind and its wire spelling.
-    pub const NAMED: [(TellKind, &'static str); 53] = [
+    pub const NAMED: [(TellKind, &'static str); 54] = [
         (Self::Ready, "READY"),
         (Self::Done, "DONE"),
         (Self::Merged, "MERGED"),
@@ -948,6 +950,7 @@ impl TellKind {
         (Self::Hold, "HOLD"),
         (Self::OrphanPr, "orphan-pr"),
         (Self::Checks, "CHECKS"),
+        (Self::Card, "CARD"),
     ];
 
     /// The wire spelling of a named kind; `Other` has none, so naming it fails the build.
@@ -1250,6 +1253,11 @@ pub struct HostHealth {
     /// nothing, so no reviewer is moved there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
+    /// Of `repos`, the ones whose forge numbers issues and pull requests apart, so `#<n>` is an
+    /// issue there and a pull request `#pr<n>`. Absent says nothing of any; no writer sets it
+    /// yet (wire rule, step 1, #2141).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numbers_apart: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<HostStats>,
     /// The commit the host's binary was built from; absent when built outside a git checkout.
@@ -2982,7 +2990,7 @@ pub struct ModelTokens {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum TokenGap {
-    /// A program that does not tell its counts did some of the work.
+    /// Some of the work is in no file the host counts.
     Program,
     /// Some session file could not be read, or was gone.
     Unread,

@@ -488,6 +488,9 @@ fn unmanaged_wire(
 
 /// How often the host samples agents' processes and the worktrees.
 pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(300);
+/// How often the limits are looked at, and how often they are set anew though nothing changed.
+const LIMITS_EVERY: Duration = Duration::from_secs(2);
+const LIMITS_AGAIN: Duration = Duration::from_secs(30);
 
 /// An agent up here whose tree is gone from disk (#1544).
 struct Vanished {
@@ -955,6 +958,8 @@ impl Host {
             let text = match why {
                 crate::mux::Away::Silent => crate::state::AWAY,
                 crate::mux::Away::Refused => crate::state::AWAY_REFUSED,
+                crate::mux::Away::Question => crate::state::AWAY_QUESTION,
+                crate::mux::Away::NoCommand => crate::state::AWAY_NO_T3,
             };
             recent.push(crate::event::HostError {
                 at: Utc::now(),
@@ -1220,6 +1225,7 @@ impl Host {
                 machine: Some(crate::stats::machine_usage()),
                 disk: None,
                 repos: Vec::new(),
+                numbers_apart: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: crate::cmdline::COMMIT.map(str::to_string),
@@ -1372,6 +1378,7 @@ impl Host {
                         .unwrap_or_default(),
                 }),
                 repos,
+                numbers_apart: None,
                 claude_untrusted,
                 stats: Some(self.stats()),
                 commit: crate::cmdline::COMMIT.map(str::to_string),
@@ -1766,6 +1773,84 @@ impl Host {
         Ok(())
     }
 
+    /// The limits on this host's agents (`limits::tick`, #2216), in a loop of its own: a new
+    /// agent, or a switch turned off, must not wait for a scan. A pass when the agents or the
+    /// machine's fleet.toml changed, and every [`LIMITS_AGAIN`] for what was lost since.
+    async fn limits_loop(self: Arc<Self>) {
+        // A test sets no limit on the machine that runs it.
+        if cfg!(test) {
+            std::future::pending::<()>().await;
+        }
+        let mut said = HashSet::new();
+        let (mut last, mut at) = (String::new(), Instant::now());
+        let mut every = tokio::time::interval(LIMITS_EVERY);
+        loop {
+            every.tick().await;
+            let view = match self.view() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("agent-fleet host: limits: {e:#}");
+                    continue;
+                }
+            };
+            let (agents, kept) = self.limited_agents(&view.state);
+            let file = self.cfg.config_dir.as_ref().map(|d| d.join("fleet.toml"));
+            let toml = file.and_then(|f| std::fs::read_to_string(f).ok());
+            let now = format!("{agents:?}{kept:?}{toml:?}");
+            if now == last && at.elapsed() < LIMITS_AGAIN {
+                continue;
+            }
+            (last, at) = (now, Instant::now());
+            let (config_dir, data_dir) = (self.cfg.config_dir.clone(), self.cfg.data_dir.clone());
+            let (session, scratch) = (self.cfg.session.clone(), self.cfg.scratch.is_some());
+            let lines = tokio::task::spawn_blocking(move || {
+                let host = crate::limits::Host {
+                    config_dir: config_dir.as_deref(),
+                    data_dir: &data_dir,
+                    session: &session,
+                    scratch,
+                };
+                crate::limits::tick(&host, &agents, &kept)
+            })
+            .await
+            .unwrap_or_default();
+            for (key, line) in lines {
+                if said.insert(key) {
+                    eprintln!("agent-fleet host: {line}");
+                }
+            }
+        }
+    }
+
+    /// This host's agents as the limits tell them apart, and the ids whose slices stay: those
+    /// up and those being spawned.
+    fn limited_agents(&self, state: &State) -> (Vec<crate::limits::Agent>, Vec<String>) {
+        let panes: HashMap<String, String> = self
+            .panes
+            .read()
+            .agents()
+            .map(|(pane, l)| (l.agent.clone(), pane.clone()))
+            .collect();
+        let here = |id: &str| crate::agent_id::agent_host(id) == Some(self.cfg.host.as_str());
+        let agents: Vec<crate::limits::Agent> = state
+            .agents
+            .keys()
+            .filter(|id| here(id))
+            .map(|id| crate::limits::Agent {
+                id: id.clone(),
+                pane: panes.get(id).cloned(),
+                profile: state.profile_of(id).map(str::to_string),
+            })
+            .collect();
+        let spawning = state.spawns.values().filter(|s| s.result().is_none());
+        let kept = agents
+            .iter()
+            .map(|a| a.id.clone())
+            .chain(spawning.map(|s| s.request.agent.clone()))
+            .collect();
+        (agents, kept)
+    }
+
     /// `scan_once`, in order: each herdr pane's agent: its process tree sampled and published, the
     /// repos its cwd names, its trees' git toplevels.
     async fn scan_agents(
@@ -1932,9 +2017,7 @@ impl Host {
                 .filter(mine)
                 .filter(|k| k.state.repo == repo)
                 .map(|k| k.state.path.as_str());
-            let listed: Option<Vec<&str>> = found
-                .as_ref()
-                .map(|f| f.iter().map(|w| w.path.as_str()).collect());
+            let listed: Option<Vec<&str>> = found.as_ref().map(|f| f.paths().collect());
             for path in scan::gone_trees(ours, listed.as_deref()) {
                 self.publish(self.presence(Known::WorktreeGone(WorktreeGone {
                     host: self.cfg.host.clone(),
@@ -1948,19 +2031,32 @@ impl Host {
                 unanswered.insert(repo);
                 continue;
             };
-            for w in &found {
+            for w in &found.states {
                 let key = crate::state::worktree_key(&w.host, &w.path);
                 if known.get(&key).map(|k| &k.state) != Some(w) {
                     self.publish(self.presence(Known::WorktreeState(w.clone())))
                         .await;
                 }
             }
-            all.extend(found.iter().map(worktree_ground));
-            for w in &found {
-                let (p, linked) = worktree_ground(w);
+            // A tree whose git did not answer is there all the same, for every proof below.
+            let states = found.states.iter();
+            let trees = states.map(|w| (worktree_ground(w), &w.branch)).chain(
+                found
+                    .stateless()
+                    .map(|(path, branch)| (tree_ground(path, &repo), branch)),
+            );
+            for ((path, linked), branch) in trees {
                 if linked {
-                    named.insert(p, w.branch.clone());
+                    named.insert(path.clone(), branch.clone());
                 }
+                all.push((path, linked));
+            }
+            // A silent tree nothing recorded is in no fold: this scan must not prove it gone.
+            let unrecorded = |(path, _): &(String, Option<String>)| {
+                !known.contains_key(&crate::state::worktree_key(&self.cfg.host, path))
+            };
+            if found.silent.iter().any(unrecorded) {
+                unanswered.insert(repo);
             }
         }
         (repo_list, all, named, unanswered, herdr)
@@ -3238,6 +3334,7 @@ where
         r = tokio::spawn(host.clone().delivery_loop()) => bail!("doorbell delivery stopped: {r:?}"),
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
+        r = tokio::spawn(host.clone().limits_loop()) => bail!("limits stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
         r = tokio::spawn(host.clone().tokens_loop()) => bail!("token counts stopped: {r:?}"),
         r = above(host.clone()) => r,
@@ -4625,6 +4722,122 @@ pub(crate) mod tests {
         )
     }
 
+    /// #2173: the coordinator in a T3 Code chat hears of a card once, and not while its thread
+    /// waits for an answer.
+    #[tokio::test]
+    async fn a_card_reaches_a_t3code_coordinator_once_and_never_over_an_open_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t3, status, seen) = crate::mux::signed_out(dir.path()).await;
+        let host = Arc::new(Host::new(
+            Config {
+                host: "h".into(),
+                session: "s".into(),
+                // As every host has it: behind the joined port.
+                mux: crate::mux::Mux::T3Code(t3.clone()).with_seat(dir.path(), "s", "i"),
+                replica: dir.path().join("replica.db"),
+                data_dir: dir.path().to_path_buf(),
+                repos: Vec::new(),
+                checkouts: Default::default(),
+                config_dir: None,
+                locks: Vec::new(),
+                heavy_root: None,
+                stall_min: 15,
+                waiting_min: 10,
+                stuck_act: false,
+                scratch: None,
+            },
+            Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let made = t3
+            .call("workspace.create", json!({"cwd": "/trees/a"}))
+            .await
+            .unwrap();
+        let pane = made["root_pane"]["pane_id"].as_str().unwrap().to_string();
+        let start =
+            json!({"pane_id": pane, "name": "a", "kind": "claude", "args": ["--model", "m"]});
+        t3.call("agent.start", start).await.unwrap();
+        t3.call("agent.prompt", json!({"target": "a", "text": "brief"}))
+            .await
+            .unwrap();
+        *status.lock().unwrap() = "waiting";
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "blocked" });
+        host.agent_up(&pane, &info).await;
+        let root = host
+            .view()
+            .unwrap()
+            .state
+            .agents
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let actor = |id: &str| Actor {
+            kind: ActorKind::Agent,
+            id: id.into(),
+        };
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: root.clone(),
+            level: Some(crate::event::Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        tests::put(&host, actor(&root), role);
+        let card = serde_json::from_value(json!({"question": "ship it?"})).unwrap();
+        let ago = chrono::Utc::now() - chrono::Duration::minutes(1);
+        tests::put_at(&host, actor("agent:h/s/dev"), Known::AskRaised(card), ago);
+        let sends = || {
+            let seen = seen.lock().unwrap();
+            let texts = seen.iter().filter(|(n, _)| n == "t3_thread_send");
+            texts
+                .map(|(_, a)| a["message"].as_str().unwrap_or_default().to_string())
+                .filter(|t| t.contains("ship it?"))
+                .count()
+        };
+        let cards = || host.view().unwrap().state.cards.len();
+        tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..3 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!((cards(), sends()), (1, 0), "held over the question");
+        let kinds = || {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            let kind = |e: &crate::event::Event| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m.kind.clone()),
+                _ => None,
+            };
+            all.iter().filter_map(kind).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(), ["CARD"], "an open question is nobody's alarm");
+
+        // A thread that does not say: held the same, and heard of once it lasts.
+        *status.lock().unwrap() = "unsaid";
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
+        host.agent_up(&pane, &info).await;
+        for _ in 0..8 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(sends(), 0);
+        assert_eq!(kinds(), ["CARD", "STALLED"]);
+
+        *status.lock().unwrap() = "completed";
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
+        host.agent_up(&pane, &info).await;
+        for _ in 0..20 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(sends(), 1, "{:?}", types(&host));
+        let cards = kinds().iter().filter(|k| *k == "CARD").count();
+        assert_eq!(cards, 1, "written once");
+    }
+
     /// #2157: a run that fails after the spawn leaves T3 Code's thread at rest with no screen.
     #[tokio::test]
     async fn a_t3code_run_that_fails_later_is_idle_with_an_error_that_says_why() {
@@ -5088,25 +5301,39 @@ pub(crate) mod tests {
         assert_eq!(usage.session.as_deref(), Some(session.as_str()));
     }
 
+    /// Moves agent `a` to a pane no other test and no other test run has, and names it.
+    /// `behind::look` reads every process of the machine and says nothing where two claim one
+    /// pane, so a program another test starts for the same pane takes the answer away (#2134).
+    async fn own_pane(host: &Arc<Host>) -> String {
+        static PANES: AtomicU64 = AtomicU64::new(0);
+        let n = PANES.fetch_add(1, Ordering::Relaxed);
+        let pane = format!("w:{}-{n}", std::process::id());
+        host.agent_down("w:1", "agent left the pane").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up(&pane, &info).await;
+        pane
+    }
+
     /// #1968: the sample says what the pane's program is behind.
     #[tokio::test]
     async fn a_usage_sample_says_what_the_panes_program_is_behind() {
         let root = tempfile::tempdir().unwrap();
         let (versions, bin) = crate::behind::tests::install(root.path(), &["2.0.0"], "2.0.0");
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        let pane = own_pane(&host).await;
         let env = [
             ("HERDR_SESSION", "s"),
-            ("HERDR_PANE_ID", "w:1"),
+            ("HERDR_PANE_ID", pane.as_str()),
             ("PATH", bin.as_str()),
         ];
         let program = crate::platform::running::Running::copy(&versions.join("1.0.0"), &env);
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
-        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": pane.as_str(), "agent": "claude",
             "agent_status": "idle", "cwd": "/w/old" })];
         fake.shell_pids
             .lock()
             .unwrap()
-            .insert("w:1".into(), u64::from(program.0.id()));
+            .insert(pane.clone(), u64::from(program.0.id()));
         host.scan_once(
             &mut HashMap::new(),
             &mut Default::default(),
@@ -5132,14 +5359,15 @@ pub(crate) mod tests {
     async fn a_scan_says_why_an_agent_behind_is_not_restarted() {
         let root = tempfile::tempdir().unwrap();
         let (versions, bin) = crate::behind::tests::install(root.path(), &["2.0.0"], "2.0.0");
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let pane = own_pane(&host).await;
         let env = [
             ("HERDR_SESSION", "s"),
-            ("HERDR_PANE_ID", "w:1"),
+            ("HERDR_PANE_ID", pane.as_str()),
             ("PATH", bin.as_str()),
         ];
         let program = crate::platform::running::Running::copy(&versions.join("1.0.0"), &env);
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
         let mut procs = scan::Procs::default();
         let p = crate::platform::Proc {
             ppid: 1,
@@ -5173,6 +5401,84 @@ pub(crate) mod tests {
         .unwrap();
         let at = host.scanned_at.lock().unwrap().expect("a scan time");
         assert!(at >= before && at <= Utc::now());
+    }
+
+    /// #2370: a listed tree whose git does not answer is there for every proof of the scan; one
+    /// with no record holds the scan time back, since the fold does not have it.
+    #[tokio::test]
+    async fn a_tree_whose_git_does_not_answer_counts_for_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().canonicalize().unwrap();
+        // A broken index: `git worktree list` names the tree, `git status` there fails.
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "git init -q -b main r && cd r && git -c user.name=t -c user.email=t@t commit -q \
+                 --allow-empty -m base && git worktree add -q ../w -b wip && cd ../w \
+                 && echo broken > ../r/.git/worktrees/w/index && git init -q -b main ../empty",
+            ])
+            .current_dir(&at)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let repo = at.join("r").display().to_string();
+        let tree = at.join("w").display().to_string();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let mut state = State::default();
+        for recorded in [false, true] {
+            if recorded {
+                let seen = WorktreeState {
+                    host: "h".into(),
+                    path: tree.clone(),
+                    repo: repo.clone(),
+                    branch: Some("wip".into()),
+                    head: "0".repeat(40),
+                    unpushed: 1,
+                    dirty: 1,
+                    dirty_submodules: 0,
+                    files: Vec::new(),
+                    last_commit: Utc::now(),
+                    herdr: false,
+                    in_main: false,
+                };
+                let by = Actor {
+                    kind: ActorKind::Host,
+                    id: "h".into(),
+                };
+                let event = Envelope::new(by, "p", Known::WorktreeState(seen));
+                state.apply(&event.into_event());
+            }
+            let repos = BTreeSet::from([repo.clone()]);
+            let mine = |k: &&crate::state::Worktree| k.state.host == "h";
+            let (_, all, named, unanswered, _) = host
+                .scan_worktrees(
+                    repos,
+                    &state,
+                    &state.worktrees,
+                    mine,
+                    &mut Default::default(),
+                )
+                .await;
+            assert!(all.contains(&(tree.clone(), true)), "{all:?}");
+            assert_eq!(named[&tree].as_deref(), Some("wip"));
+            assert_eq!(unanswered.contains(&repo), !recorded, "{recorded}");
+        }
+        // No commit yet is an answer: listed, and the scan time moves.
+        let empty = at.join("empty").display().to_string();
+        let repos = BTreeSet::from([empty.clone()]);
+        let mine = |_: &&crate::state::Worktree| true;
+        let (_, all, _, unanswered, _) = host
+            .scan_worktrees(
+                repos,
+                &State::default(),
+                &BTreeMap::new(),
+                mine,
+                &mut Default::default(),
+            )
+            .await;
+        assert!(all.contains(&(empty, false)), "{all:?}");
+        assert!(unanswered.is_empty(), "{unanswered:?}");
     }
 
     /// #262: a scan where herdr could not list a pane's processes judges no hog, so a stale
@@ -5538,6 +5844,7 @@ pub(crate) mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    numbers_apart: None,
                     claude_untrusted: None,
                     stats: None,
                     commit: None,

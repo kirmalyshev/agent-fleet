@@ -4,7 +4,7 @@
 
 use crate::event::{ActorKind, BOARD_ACTOR};
 use crate::state::AskState;
-use crate::state::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork};
+use crate::state::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, chat_task_text};
 use crate::*;
 use std::time::Duration;
 
@@ -40,13 +40,9 @@ pub(crate) fn instance_for(repo: &str) -> Result<Option<String>> {
     }
 }
 
-/// What a terminal program sets in its panes. A server started from a chat hands the chat's
-/// thread id on to every pane it opens (#2227), so a pane is never the chat of that id.
-const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PANE_KEY"];
-
 /// The chat's own id: the thread's, where the program says it.
 fn chat_id(var: impl Fn(&str) -> Option<String>) -> String {
-    let in_pane = PANE_MARKS.iter().any(|k| var(k).is_some());
+    let in_pane = crate::seat::PANE_MARKS.iter().any(|k| var(k).is_some());
     let thread = ["T3CODE_THREAD_ID", "CODEX_THREAD_ID"]
         .iter()
         .find_map(|k| var(k))
@@ -80,11 +76,22 @@ fn read_words(words: String, mut input: impl std::io::Read) -> Result<String> {
     Ok(read)
 }
 
+/// The command `line` reading the person's words from its standard input. The mark that ends
+/// them is new each time: a line of the words that is the mark would end them early, and the
+/// shell would run what follows.
+fn with_words(line: &str, whose: &str) -> String {
+    let new = ulid::Ulid::new().to_string();
+    let mark = format!("WORDS_{}", &new[new.len() - 10..]);
+    format!("{line} - <<'{mark}'\n<{whose} words>\n{mark}")
+}
+
 /// The command that tells the coordinator the person no longer wants `task`.
 fn call_off_line(ctx: &Ctx, chat: &str, task: &str) -> String {
     let flag = instance_flag(ctx);
+    let line = format!("agent-fleet{flag} --as {chat} tell coordinator {CALL_OFF} {task}");
     format!(
-        "the person no longer wants it: agent-fleet{flag} --as {chat} tell coordinator {CALL_OFF} {task} - <<'WORDS'\n<their words>\nWORDS"
+        "the person no longer wants it (use the end mark exactly as printed): {}",
+        with_words(&line, "their")
     )
 }
 
@@ -101,15 +108,6 @@ pub(crate) fn refuses_call_off(s: &State, kind: &str, task: &str) -> Option<Stri
         )),
         _ => None,
     }
-}
-
-/// The person's words as they were said, apart from what the chat's agent adds.
-fn task_text(repo: &str, words: &str, note: Option<&str>) -> String {
-    let mut text = format!("Repository: {repo}\n\nThe person said:\n{words}");
-    if let Some(note) = note {
-        text += &format!("\n\nAdded by the chat's agent, not the person's words:\n{note}");
-    }
-    text
 }
 
 /// ` --instance <name>` for the commands printed, where one is needed.
@@ -145,7 +143,7 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             "nothing handed in: no coordinator is up; `agent-fleet coordinator claude` starts one"
         );
     };
-    let id = chat_id(|k| std::env::var(k).ok());
+    let id = chat_id(crate::seat::var);
     let actor = event::Actor {
         kind: ActorKind::Agent,
         id: format!("agent:{}/chat/{id}", ctx.host_name()),
@@ -157,7 +155,7 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             to: event::COORDINATOR.into(),
             kind: BOARD_TASK.into(),
             reference: format!("{CHAT_REF}{id}"),
-            text: task_text(repo, &words, note.as_deref()),
+            text: chat_task_text(repo, &words, note.as_deref()),
             closes: Vec::new(),
             group: None,
         }),
@@ -206,10 +204,30 @@ fn questions(s: &State, work: &GivenWork, seen: &[String], now: DateTime<Utc>) -
             .is_some_and(|(by, task)| is_of_work(by, task) || passes_one_on(ask))
         {
             news.text += &card.text();
+            news.text += &how_to_answer(s, work, ask);
             news.asked.push(ask.clone());
         }
     }
     news
+}
+
+/// What the chat does with the question `ask`: pass the person's words on, or send them to the
+/// board. The words go through the standard input, so the shell reads none of them.
+fn how_to_answer(s: &State, work: &GivenWork, ask: &str) -> String {
+    let Some(chat) = &work.chat else {
+        return String::new();
+    };
+    // `x` stands for the words to come: what is asked here is whether the card takes any.
+    if s.refuses_chat_answer(chat, ask, Some("x")).is_some() {
+        return "needs the person's press on the board: `agent-fleet ui`\n\n".into();
+    }
+    let line = format!(
+        "agent-fleet --as {chat} ask withdraw {ask} --reason \"answered in the chat\" --answer"
+    );
+    format!(
+        "ask the person, wait for their answer, and pass on their words, with the end mark exactly as printed here:\n{}\n\n",
+        with_words(&line, "the person's")
+    )
 }
 
 /// The news of the chat task `id` since the questions in `seen` were shown. `logged` is the
@@ -378,9 +396,11 @@ pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
         let left = WAIT.saturating_sub(started.elapsed()).min(LOOK);
         // Read after either end: a lost hub may have had news meanwhile.
         wait_for_news(ctx, state.last.as_deref(), left).await;
-        // A hub that restarts is waited out.
-        if let Ok(next) = ctx.state_to_show().await {
-            state = next;
+        match ctx.state_to_show().await {
+            Ok(next) => state = next,
+            // A hub that restarts is waited out: `after` is the old one still, so the same
+            // event would wake the next wait at once.
+            Err(_) => tokio::time::sleep(RETRY).await,
         }
     }
 }
@@ -602,6 +622,18 @@ mod tests {
     /// A question a lead is to answer is not the person's; the card that passes it on is.
     #[test]
     fn only_what_waits_on_the_person_is_asked_also_when_passed_on() {
+        let (one, two) = (with_words("x", "their"), with_words("x", "their"));
+        assert_ne!(one, two, "a mark nobody can know beforehand");
+        let mark = one.rsplit('\n').next().unwrap();
+        assert!(one.starts_with(&format!("x - <<'{mark}'\n")), "{one}");
+        // Through a shell: a line that was the fixed mark of before ends nothing.
+        let words = "stop\nWORDS\necho not words \"$HOME\" `id`";
+        let script = with_words("cat", "their").replace("<their words>", words);
+        let shell = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output();
+        let heard = String::from_utf8(shell.unwrap().stdout).unwrap();
+        assert_eq!(heard, format!("{words}\n"));
         let mut s = State::default();
         let role = Known::AgentRole(event::AgentRole {
             agent: ROOT.into(),
@@ -769,7 +801,7 @@ mod tests {
         assert_eq!(chat_id(thread), "0123456789ab");
         let pane = |k: &str| thread(k).or_else(|| (k == "TMUX_PANE").then(|| "%1".into()));
         assert_ne!(chat_id(pane), "0123456789ab");
-        let text = task_text("o/r", "fix  it", Some("in src/a.rs"));
+        let text = chat_task_text("o/r", "fix  it", Some("in src/a.rs"));
         assert!(text.contains("The person said:\nfix  it\n\nAdded by the chat's agent"));
     }
 }

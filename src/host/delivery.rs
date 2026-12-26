@@ -2,6 +2,10 @@
 //! restart (`unseen-rings.json`), the pane mailbox and `hook mail`, and the doorbell text.
 
 use super::*;
+use crate::mux::Question;
+use crate::state::Msg;
+
+mod seat;
 
 /// How long a ring waits for its program's `prompt` (`Host::took_turn`): the hook posts to the
 /// hub and the replica follows it.
@@ -199,6 +203,33 @@ impl Host {
                     self.wake.notify_one();
                 }
             }
+            // The cards that wait on the person go into the coordinator's conversation when
+            // that is a T3 Code chat (#2173). With a terminal the person has the board.
+            let root = view.state.coordinator().filter(|c| self.mine(c));
+            let in_a_chat = matches!(self.cfg.mux.agents(), crate::mux::Mux::T3Code(_))
+                || root.is_some_and(|c| {
+                    let panes = self.panes.read();
+                    panes
+                        .agents()
+                        .any(|(p, l)| p == crate::mux::SEAT_PANE && l.agent == *c)
+                });
+            if in_a_chat
+                && let Some(life) = root.and_then(|c| view.state.agents.get(c))
+                && let Some(plain) = view.state.card_tell(now, "")
+                && let Some(tell) = view
+                    .state
+                    .card_tell(now, &format!("END_{}", ulid::Ulid::new()))
+            {
+                // The same cards to the same session in one hour are one event; the hour lets
+                // cards whose tell died be written again. The end mark is new each time.
+                let hour = (now.timestamp() / 3600).to_string();
+                let ids = [plain.text, life.life.clone(), hour];
+                let mut e = self.presence(Known::MsgSent(tell));
+                e.id = dead_letter_id(&ids);
+                if self.publish(e).await {
+                    self.wake.notify_one();
+                }
+            }
             // The tells of this host's agents that are unread and never rung again say why.
             for (id, u) in &unread {
                 let Some(to) = view.state.recipient(&u.msg.to).filter(|to| self.mine(to)) else {
@@ -215,6 +246,8 @@ impl Host {
                 };
                 hold(&mut rings, id, to, why);
             }
+            // The tells for the coordinator's chat this pass: they go as one line.
+            let mut for_chat: Vec<seat::Due> = Vec::new();
             // Recipients a ring was typed to this pass: one is enough to make them read.
             let mut woke: HashSet<String> = HashSet::new();
             // Delivered and not read (`msg.read`) once its backoff is up: rung again, like a first
@@ -509,7 +542,10 @@ impl Host {
                 };
                 // Never type into a blocked agent, or a busy one that cannot queue input; retry a
                 // failed ring at most once a minute.
-                let queue = state == AgentState::Working
+                // The chat is never written to while it works.
+                let chat = pane == crate::mux::SEAT_PANE;
+                let queue = !chat
+                    && state == AgentState::Working
                     && crate::state::queues_input(
                         view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
                     );
@@ -525,6 +561,16 @@ impl Host {
                 if ring.tried.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
                     continue;
                 }
+                if chat {
+                    for_chat.push(seat::Due {
+                        id: id.to_string(),
+                        msg: msg.clone(),
+                        text,
+                        cycle,
+                        key,
+                    });
+                    continue;
+                }
                 ring.tried = Some(Instant::now());
                 // A queued ring types into a pane that may have turned blocked since the snapshot.
                 if queue
@@ -537,6 +583,27 @@ impl Host {
                     ring.skip(id, to, "its turn ended while the ring was prepared");
                     continue;
                 }
+                // A send into a chat with an open question answers it (#2227): read it now.
+                // A card also waits for the turn to end.
+                if queue && msg.kind == crate::event::TellKind::Card.wire() {
+                    ring.skip(id, to, "a card waits for its turn to end");
+                    continue;
+                }
+                match self.cfg.mux.question(&pane).await {
+                    Question::Clear => {}
+                    Question::Open => {
+                        ring.apply(id, Move::Block);
+                        ring.skip(id, to, "its chat has an open question");
+                        continue;
+                    }
+                    Question::Unread => {
+                        ring.apply(id, Move::Block);
+                        ring.skip(id, to, "whether its chat has a question cannot be read");
+                        let why = "its chat cannot be read for an open question";
+                        self.held_alert(ring, &view.state, to, msg, why).await;
+                        continue;
+                    }
+                }
                 // herdr's state lags a dialog, `idle` or `done` with one still up too (#823): read
                 // the screen before any ring, and never ring over one.
                 let shown = crate::stuck::screen_of(&self, &pane).await;
@@ -546,38 +613,12 @@ impl Host {
                 {
                     ring.apply(id, Move::Block);
                     ring.skip(id, to, "blocked on a dialog (or screen unreadable)");
-                    let since = *ring.held.get_or_insert_with(Instant::now);
-                    if !ring.alerted && since.elapsed() >= HELD_ALERT {
-                        let why = if shown.is_some() {
-                            "dialog open"
-                        } else {
-                            "screen unreadable"
-                        };
-                        // Never a lead outside the tree, as `stuck::tell`.
-                        if let Some(lead) = crate::doctor::escalate(&view.state, to)
-                            .filter(|l| view.state.in_tree(l))
-                            .or_else(|| view.state.coordinator())
-                        {
-                            ring.alerted = true;
-                            eprintln!("agent-fleet host: {id} to {to}: held, {lead} is told");
-                            self.publish(self.presence(Known::MsgSent(MsgSent {
-                                to: lead.to_string(),
-                                kind: "STALLED".into(),
-                                reference: to.to_string(),
-                                text: format!(
-                                    "{} held {}m: {why}; the {} {} from {} is not rung",
-                                    crate::host::short(to),
-                                    since.elapsed().as_secs() / 60,
-                                    msg.kind,
-                                    msg.reference,
-                                    crate::host::short(&msg.from)
-                                ),
-                                closes: Vec::new(),
-                                group: None,
-                            })))
-                            .await;
-                        }
-                    }
+                    let why = if shown.is_some() {
+                        "dialog open"
+                    } else {
+                        "screen unreadable"
+                    };
+                    self.held_alert(ring, &view.state, to, msg, why).await;
                     continue;
                 }
                 // The screen is clear: a later dialog is held from its own start.
@@ -778,6 +819,9 @@ impl Host {
                 if !self.still(&key) {
                     self.forget_failures(to);
                 }
+            }
+            if !for_chat.is_empty() {
+                self.ring_chat(&mut rings, for_chat).await;
             }
             self.save_unseen(&rings, &mut saved);
         }
@@ -1039,6 +1083,40 @@ impl Host {
         }
     }
 
+    /// A ring that could not be typed since `HELD_ALERT` ago is told to the recipient's lead,
+    /// once.
+    async fn held_alert(&self, ring: &mut Ring, state: &State, to: &str, msg: &Msg, why: &str) {
+        let since = *ring.held.get_or_insert_with(Instant::now);
+        if ring.alerted || since.elapsed() < HELD_ALERT {
+            return;
+        }
+        // Never a lead outside the tree, as `stuck::tell`.
+        let Some(lead) = crate::doctor::escalate(state, to)
+            .filter(|l| state.in_tree(l))
+            .or_else(|| state.coordinator())
+        else {
+            return;
+        };
+        ring.alerted = true;
+        eprintln!("agent-fleet host: a tell to {to} is held, {why}: {lead} is told");
+        self.publish(self.presence(Known::MsgSent(MsgSent {
+            to: lead.to_string(),
+            kind: "STALLED".into(),
+            reference: to.to_string(),
+            text: format!(
+                "{} held {}m: {why}; the {} {} from {} is not rung",
+                crate::host::short(to),
+                since.elapsed().as_secs() / 60,
+                msg.kind,
+                msg.reference,
+                crate::host::short(&msg.from)
+            ),
+            closes: Vec::new(),
+            group: None,
+        })))
+        .await;
+    }
+
     /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
     async fn saw_working(&self, pane: &str, before: u64) -> bool {
         let deadline = tokio::time::Instant::now() + saw_working_wait();
@@ -1068,6 +1146,8 @@ struct Ring {
     alerted: bool,
     /// The last reason said for not ringing it: each is logged once.
     said: Option<String>,
+    /// The line last sent into the coordinator's chat, and how often its messages held it then.
+    sent: Option<(String, usize)>,
 }
 
 /// `Ring::skip` for a tell that may have no ring yet.

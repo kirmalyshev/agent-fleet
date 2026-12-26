@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::mux::NotTaken;
+use crate::mux::Question;
 use crate::mux::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted};
 use crate::program::{self, Program};
 
@@ -716,6 +717,68 @@ impl T3Code {
             .ok_or_else(|| NotTaken(format!("pane_not_found: thread {thread} is gone")))?;
         let status = t["status"].as_str().unwrap_or_default().to_string();
         Ok((pane_of(&e, &t).status, status))
+    }
+
+    /// Whether the thread of `key` has a question open, read now: what is sent into one with a
+    /// question answers it (#2227). The list says `waitingForInput` and a read says
+    /// `pendingRequestCount` (seen on 0.1.17): one of them must say there is none.
+    pub(crate) async fn question(&self, key: &str) -> Question {
+        let Ok((_, thread)) = self.open(key) else {
+            return Question::Unread;
+        };
+        let Ok(listed) = self.threads().await else {
+            return Question::Unread;
+        };
+        let Ok(Some(t)) = self.thread_now(&thread, &listed).await else {
+            return Question::Unread;
+        };
+        let waiting = t["waitingForInput"].as_bool();
+        let pending = t["pendingRequestCount"].as_u64();
+        if waiting == Some(true) || pending > Some(0) || t["status"] == "waiting" {
+            Question::Open
+        } else if waiting == Some(false) || pending == Some(0) {
+            Question::Clear
+        } else {
+            Question::Unread
+        }
+    }
+
+    /// Whether a text sent to `thread` now would start its next turn and nothing else (the
+    /// coordinator's seat, `mux/joined.rs`): proved only when the list says no question is
+    /// waiting, the thread itself says no request is pending, and neither says it is at work.
+    /// 0.1.17 gives each field in one of the two only; a missing one proves nothing.
+    pub(super) async fn idle_proved(&self, thread: &str) -> Question {
+        // Every project: the chat is in one of its own, and this reader was given none.
+        let all = json!({"allProjects": true, "includeSubagents": false});
+        let Ok(listed) = self.pages("t3_thread_list", all, "threads").await else {
+            return Question::Unread;
+        };
+        let Some(listed) = listed.iter().find(|t| t["threadId"] == json!(thread)) else {
+            return Question::Unread;
+        };
+        let Ok(read) = self
+            .tool("t3_thread_read", json!({"threadId": thread, "limit": 1}))
+            .await
+        else {
+            return Question::Unread;
+        };
+        let read = &read["thread"];
+        let waiting = listed["waitingForInput"].as_bool();
+        let pending = read["pendingRequestCount"].as_u64();
+        if waiting == Some(true) || pending > Some(0) {
+            return Question::Open;
+        }
+        let at_rest = |t: &Value| {
+            matches!(
+                status_of(t["status"].as_str().unwrap_or_default(), false),
+                "idle" | "done"
+            )
+        };
+        if waiting == Some(false) && pending == Some(0) && at_rest(listed) && at_rest(read) {
+            Question::Clear
+        } else {
+            Question::Unread
+        }
     }
 
     /// Why the latest run of `thread` failed: the text of its `error` item, which only the
@@ -1737,8 +1800,13 @@ pub(crate) mod tests {
         let (url, seen) = serve(move |name, args| {
             use std::sync::atomic::Ordering::SeqCst;
             let now = if sent.load(SeqCst) { *status.lock().unwrap() } else { "idle" };
-            let thread = json!({"threadId": "mcp:launch:aaa", "status": now, "latestRunId": "run:2",
-                "archived": false, "waitingForInput": false});
+            // "unsaid": a finished thread that says nothing of a question.
+            let thread = if now == "unsaid" {
+                json!({"threadId": "mcp:launch:aaa", "status": "completed", "archived": false})
+            } else {
+                json!({"threadId": "mcp:launch:aaa", "status": now, "latestRunId": "run:2",
+                    "archived": false, "waitingForInput": false})
+            };
             let item = |position: u64, run: &str, kind: &str, text: &str| {
                 json!({"position": position, "runId": run, "type": kind, "text": text})
             };
@@ -1765,6 +1833,49 @@ pub(crate) mod tests {
         })
         .await;
         (t3(dir, &url), after, seen)
+    }
+
+    /// The two answers as T3 Code 0.1.17 gave them: a list entry has `waitingForInput` and no
+    /// `pendingRequestCount`, a read the other way round. A thread the list leaves out is known
+    /// by its read alone.
+    #[tokio::test]
+    async fn a_thread_the_list_leaves_out_is_judged_by_its_pending_requests() {
+        use crate::mux::Question::{Clear, Open};
+        for (status, pending, want) in [("completed", 0, Clear), ("running", 1, Open)] {
+            let read = json!({"thread": {"threadId": "mcp:launch:aaa", "status": status,
+                "pendingRequestCount": pending, "archived": false}, "items": []});
+            let list = json!({"nextCursor": null, "threads": []});
+            let (url, _) = stub(vec![("t3_thread_list", list), ("t3_thread_read", read)]).await;
+            let d = tempfile::tempdir().unwrap();
+            let m = t3(d.path(), &url);
+            opened(&m, "k", "mcp:launch:aaa");
+            assert_eq!(m.question("k").await, want, "{status} {pending}");
+        }
+    }
+
+    /// #2173: only a thread that says it has no question open is one to send into.
+    #[tokio::test]
+    async fn a_question_that_is_open_or_cannot_be_read_counts_as_open() {
+        use crate::mux::Question::{Clear, Open, Unread};
+        for (waiting, pending, want) in [
+            // As 0.1.17 answers: the list has the first, a read the second.
+            (json!(false), Value::Null, Clear),
+            (Value::Null, json!(0), Clear),
+            (Value::Null, json!(1), Open),
+            (json!(true), json!(0), Open),
+            (json!(false), json!(1), Open),
+            (Value::Null, Value::Null, Unread),
+        ] {
+            let thread = json!({"threadId": "mcp:launch:aaa", "status": "completed",
+                "waitingForInput": waiting, "pendingRequestCount": pending});
+            let list = json!({"nextCursor": null, "threads": [thread]});
+            let (url, _) = stub(vec![("t3_thread_list", list)]).await;
+            let d = tempfile::tempdir().unwrap();
+            let m = t3(d.path(), &url);
+            opened(&m, "k", "mcp:launch:aaa");
+            assert_eq!(m.question("k").await, want, "{waiting} {pending}");
+            assert_eq!(m.question("other").await, Unread, "not a thread of ours");
+        }
     }
 
     /// A launched thread of `signed_out` in the pane `k`, its first message sent.

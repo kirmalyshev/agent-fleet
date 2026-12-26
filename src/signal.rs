@@ -102,7 +102,10 @@ pub(crate) async fn who(host: &str) -> Option<(String, String)> {
 /// `who`, with the environment `var` reads.
 async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
     if var("HERDR_ENV").as_deref() != Some("1") {
-        return None;
+        // The coordinator in its chat has no pane (#2227).
+        let chat = crate::seat::noted_chat()?;
+        let id = format!("agent:{host}/{}/{}", chat.session, crate::seat::COORDINATOR);
+        return Some((id, chat.program.clone()));
     }
     let (Some(pane), Some(sock)) = (var("HERDR_PANE_ID"), var("HERDR_SOCKET_PATH")) else {
         return None;
@@ -574,7 +577,9 @@ pub async fn unread_hook(
     if input.get("agent_id").is_some() {
         return None;
     }
-    let stamp = unread_stamp(paths, &var("HERDR_PANE_ID")?);
+    let pane = var("HERDR_PANE_ID")
+        .or_else(|| crate::seat::noted_chat().map(|_| crate::mux::SEAT_PANE.into()))?;
+    let stamp = unread_stamp(paths, &pane);
     if fresh(&stamp) {
         return None;
     }
