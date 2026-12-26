@@ -31,7 +31,7 @@ pub(super) async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> 
             "run", "list", "-R", repo, "--limit", &limit, "--event", event, "--branch", branch,
             "--json", fields,
         ];
-        let out = crate::gh::text(bin, &args).await?;
+        let out = crate::forge::github::text(bin, &args).await?;
         serde_json::from_str::<Vec<Value>>(&out).context("gh run list: bad JSON")
     };
     let scheduled = list("schedule").await?;
