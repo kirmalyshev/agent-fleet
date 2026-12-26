@@ -266,18 +266,26 @@ pub(crate) async fn can_survive() -> bool {
 /// Start `agent-fleet job-run <dir>` in its own process group and, where the service manager
 /// stops a whole cgroup, its own scope. A scope, unlike a service unit, keeps this process's
 /// environment without putting it on a command line.
-pub(crate) fn start(dir: &Path, survives: bool) -> Result<Child> {
-    start_with(&[], dir, survives)
+pub(crate) fn start(dir: &Path, survives: bool, group: Option<&str>) -> Result<Child> {
+    start_with(&[], dir, survives, group)
 }
 
 /// `start`, with what precedes `job-run` on its command line.
-fn start_with(lead: &[&str], dir: &Path, survives: bool) -> Result<Child> {
+fn start_with(lead: &[&str], dir: &Path, survives: bool, group: Option<&str>) -> Result<Child> {
     // The file at this binary's path, a self-update's new one too. Not `/proc/<pid>/exe`: a
     // host makes itself undumpable, so no child of it may follow that link.
     let exe = crate::cmdline::this_exe().context("the agent-fleet binary")?;
-    let mut cmd = if survives && crate::platform::FACTS.service_stops_all {
+    // `group`: the gate's limit group (`limits::gate`), which needs a scope too.
+    let apart = survives && crate::platform::FACTS.service_stops_all;
+    let mut cmd = if apart || group.is_some() {
         let mut c = Command::new("systemd-run");
-        c.args(["--user", "--scope", "--quiet", "--collect", "--"]);
+        c.args(["--user", "--scope", "--quiet", "--collect"]);
+        if let Some(group) = group {
+            c.arg(format!("--slice={group}"));
+            // One process ended for memory ends that process, not the gate's whole scope.
+            c.args(["-p", "OOMPolicy=continue"]);
+        }
+        c.arg("--");
         c.arg(&exe);
         c
     } else {
@@ -460,7 +468,7 @@ mod tests {
                 libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
             }
             let spec: Spec = read(&data.join(SPEC)).unwrap();
-            let start = |d: &Path| start_with(&[JOB, "--exact"], d, false);
+            let start = |d: &Path| start_with(&[JOB, "--exact"], d, false, None);
             let ran = run(&data, &spec, &start, &|_| {}, &|_| {}, POLL).await;
             println!("JOB {:?}", ran.map_err(|e| format!("{e:#}")));
             return;

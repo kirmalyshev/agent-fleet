@@ -834,7 +834,7 @@ inherits it. A Claude Code agent's commands get 800 (through `CLAUDE_ENV_FILE`, 
 that yourself), so its program outlives a command of its own that runs away. It needs no root and
 no service manager.
 
-This limits nothing: it only says who goes first. It does not cover:
+This order limits nothing by itself; the limits are below. It does not cover:
 
 - an agent that was already running, until it is spawned again;
 - a session the fleet did not spawn: one you started yourself, or the coordinator;
@@ -843,6 +843,35 @@ This limits nothing: it only says who goes first. It does not cover:
   number;
 - containers an agent starts, which the container daemon runs;
 - macOS, which has no such number.
+
+### Limits
+
+Where a user service manager answers (`systemctl --user`), the host puts each agent it spawns in
+a slice of its own, with a limit on memory, swap and tasks (processes and threads), and all of
+them in one slice with a limit on memory. An agent past its limit has a process of its own ended,
+or starts no new one; the other agents, the hub, the host and the multiplexer are not touched.
+The merge gate's job has a slice with the limits of one agent. The machine's `fleet.toml` sets
+them; these are the defaults:
+
+```toml
+[limits]
+agent_memory_gb = 24          # not set: 24, at most half the machine's memory
+agent_swap_gb = 2
+agent_tasks = 8192
+all_agents_memory_percent = 85
+```
+
+When all agents together reach their limit, the kernel ends the process that scores highest among
+all of them, so an agent's command before any agent program, and not necessarily one of the agent
+that used the most.
+
+An agent gets its slice when it is spawned; one that already runs is not moved. The host drops an
+empty slice of a gone agent within five minutes, and logs the most memory it held. Of a live
+agent, `systemctl --user show af-<session>_<name>.slice -p MemoryPeak` says it (every `-` of a
+name is a `_` there).
+
+With no user service manager (a container), and on macOS, there is no limit, and `setup` and
+`doctor` say so.
 
 ## Cursor agents
 

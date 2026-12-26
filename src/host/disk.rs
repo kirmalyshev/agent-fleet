@@ -379,6 +379,8 @@ pub(super) struct Sweeps {
     clean_job: Job<CleanDone>,
     /// `sweep.requested` ids this process answered, ahead of the hub's state (#226).
     sent: HashSet<String>,
+    /// When the empty limit groups were last dropped (`limits::sweep`).
+    groups_at: Option<std::time::Instant>,
 }
 
 /// Whether the `/tmp` pass runs (#1477): under the floor, or with a temp dir in memory filling.
@@ -525,6 +527,7 @@ impl Sweeps {
             job: Job::default(),
             clean_job: Job::default(),
             sent: HashSet::new(),
+            groups_at: None,
         }
     }
 
@@ -584,6 +587,28 @@ impl Host {
         true
     }
 
+    /// Drop the limit groups of agents that are gone and hold nothing, off the scan loop.
+    fn drop_empty_groups(&self, sw: &mut Sweeps, state: &crate::state::State) {
+        const EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+        if cfg!(test) || sw.groups_at.is_some_and(|at| at.elapsed() < EVERY) {
+            return;
+        }
+        sw.groups_at = Some(std::time::Instant::now());
+        let live: Vec<String> = state.agents.keys().cloned().collect();
+        let scratch = self.cfg.scratch.is_some();
+        tokio::task::spawn_blocking(move || {
+            // An error: no user manager, so there are no groups, and every spawn said so.
+            let Ok(dropped) = crate::limits::sweep(scratch, &live) else {
+                return;
+            };
+            // The peak is what the defaults are looked at by.
+            for (group, peak) in dropped {
+                let gb = peak as f64 / (1u64 << 30) as f64;
+                eprintln!("agent-fleet host: dropped {group}, peak memory {gb:.1} GB");
+            }
+        });
+    }
+
     /// Attribute extra trees to agents (inline: in memory plus one git call per cwd), then hand
     /// the removals to a spawned task, so `lsof`, git and `uv cache prune` never block the scan
     /// loop. At most one task runs at a time; its result is applied by a later scan.
@@ -595,6 +620,8 @@ impl Host {
         named: &BTreeMap<String, Option<String>>,
         state: &crate::state::State,
     ) {
+        // A scratch host too: its groups are its own.
+        self.drop_empty_groups(sw, state);
         // A scratch host sweeps nothing (#1559): an asked sweep is answered with why.
         if self.cfg.scratch.is_some() {
             let asked = crate::sweep::asked_of(state, &self.cfg.host, Utc::now(), &sw.sent);

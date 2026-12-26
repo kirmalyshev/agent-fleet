@@ -1667,11 +1667,20 @@ impl Detach<'_> {
         let _parked = survives.then(|| self.host.park(merge_work(a.repo, a.pr)));
         let update = update_lock(&spec.checkout).await?;
         // Asked only for a new job: a running one is followed over a due update.
+        let group = {
+            let (dir, scratch) = (
+                self.host.cfg.config_dir.clone(),
+                self.host.cfg.scratch.is_some(),
+            );
+            tokio::task::spawn_blocking(move || crate::limits::gate(dir.as_deref(), scratch))
+                .await
+                .context("the gate's limit group")?
+        };
         let start = |dir: &Path| {
             if crate::lock::is_held(&update) {
                 return Err(UpdateFirst(update.clone()).into());
             }
-            crate::job::start(dir, survives)
+            crate::job::start(dir, survives, group.as_deref())
         };
         crate::job::run(
             &self.host.cfg.data_dir,

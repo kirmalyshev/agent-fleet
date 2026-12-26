@@ -1066,6 +1066,22 @@ async fn run_spawn(
             r.name
         );
     }
+    // Best effort too, and said: an agent with no limit still works.
+    if shell
+        && let Err(e) = crate::limits::spawn(
+            &host.cfg.mux,
+            host.cfg.config_dir.as_deref(),
+            host.cfg.scratch.is_some(),
+            made.pane.as_deref().unwrap_or_default(),
+            &r.agent,
+        )
+        .await
+    {
+        eprintln!(
+            "agent-fleet host: spawn {}: no memory or process limit: {e:#}",
+            r.name
+        );
+    }
     if shell {
         pane_ctrl_c_retried(&host.cfg.mux, made.pane.as_deref().unwrap_or_default())
             .await

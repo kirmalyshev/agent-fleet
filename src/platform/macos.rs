@@ -264,6 +264,37 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(Path::new(&home).join("Library/Application Support/agent-fleet"))
 }
 
+/// No limit groups here.
+pub(crate) mod groups {
+    use anyhow::{Result, bail};
+
+    use crate::platform::GroupLimits;
+
+    pub(crate) fn unavailable() -> Option<(String, Option<String>)> {
+        Some(("macOS has no groups to limit".into(), None))
+    }
+
+    pub(crate) fn limit_memory(_group: &str, _bytes: u64) -> Result<()> {
+        bail!("macOS has no groups to limit")
+    }
+
+    pub(crate) fn limit(_group: &str, _limits: &GroupLimits) -> Result<()> {
+        bail!("macOS has no groups to limit")
+    }
+
+    pub(crate) fn enter(_pid: u32, _group: &str, _limits: &GroupLimits) -> Result<()> {
+        bail!("macOS has no groups to limit")
+    }
+
+    pub(crate) fn list(_prefix: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn drop_if_empty(_group: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// A level that cannot be read says nothing, so a name the system refused would go unseen.

@@ -107,3 +107,33 @@ pub fn in_memory(_: &Path) -> bool {
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
 }
+/// No limit groups here.
+pub(crate) mod groups {
+    use anyhow::{Result, bail};
+
+    use crate::platform::GroupLimits;
+
+    pub(crate) fn unavailable() -> Option<(String, Option<String>)> {
+        Some(("this system has no groups the fleet can limit".into(), None))
+    }
+
+    pub(crate) fn limit_memory(_group: &str, _bytes: u64) -> Result<()> {
+        bail!("this system has no groups the fleet can limit")
+    }
+
+    pub(crate) fn limit(_group: &str, _limits: &GroupLimits) -> Result<()> {
+        bail!("this system has no groups the fleet can limit")
+    }
+
+    pub(crate) fn enter(_pid: u32, _group: &str, _limits: &GroupLimits) -> Result<()> {
+        bail!("this system has no groups the fleet can limit")
+    }
+
+    pub(crate) fn list(_prefix: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn drop_if_empty(_group: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}

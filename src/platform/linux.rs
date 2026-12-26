@@ -249,3 +249,154 @@ pub fn frees_its_blocks(p: &Path) -> bool {
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
 }
+/// Limit groups are the user service manager's slices (cgroup v2).
+pub(crate) mod groups {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result, bail};
+
+    use crate::platform::GroupLimits;
+
+    /// A move into a group is a job the manager runs after it answers.
+    const MOVE_WAIT: Duration = Duration::from_secs(5);
+
+    fn run(program: &str, args: &[&str]) -> Result<String> {
+        let out = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("run {program}"))?;
+        if !out.status.success() {
+            bail!("{program}: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn systemctl(args: &[&str]) -> Result<String> {
+        let mut all = vec!["--user"];
+        all.extend(args);
+        run("systemctl", &all)
+    }
+
+    /// Why no group can be limited here, and the command that would bring it.
+    pub(crate) fn unavailable() -> Option<(String, Option<String>)> {
+        let e = systemctl(&["show", "-p", "Version"]).err()?;
+        // SAFETY: no arguments, no failure.
+        let uid = unsafe { libc::getuid() };
+        Some((
+            format!("no user service manager answers ({e:#})"),
+            Some(format!("sudo systemctl restart user@{uid}")),
+        ))
+    }
+
+    fn set(group: &str, settings: &[String]) -> Result<()> {
+        let mut args = vec!["set-property", "--runtime", group];
+        args.extend(settings.iter().map(String::as_str));
+        systemctl(&args).map(|_| ())
+    }
+
+    /// Limit the memory of all that `group` holds, whether or not it holds anything yet.
+    pub(crate) fn limit_memory(group: &str, bytes: u64) -> Result<()> {
+        set(group, &[format!("MemoryMax={bytes}")])
+    }
+
+    /// All of `limits` on `group`, whether or not it holds anything yet.
+    pub(crate) fn limit(group: &str, limits: &GroupLimits) -> Result<()> {
+        set(
+            group,
+            &[
+                format!("MemoryMax={}", limits.memory),
+                format!("MemorySwapMax={}", limits.swap),
+                format!("TasksMax={}", limits.tasks),
+            ],
+        )
+    }
+
+    /// Move `pid` into a scope of its own inside `group` and limit the group. The scope first:
+    /// a group is then never there and empty, where a sweep would drop it.
+    pub(crate) fn enter(pid: u32, group: &str, limits: &GroupLimits) -> Result<()> {
+        let scope = format!("{}-{pid}.scope", group.trim_end_matches(".slice"));
+        let pid_text = pid.to_string();
+        // `continue`: one process ended for memory ends that process, not the whole scope.
+        run(
+            "busctl",
+            &[
+                "--user",
+                "call",
+                "org.freedesktop.systemd1",
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "StartTransientUnit",
+                "ssa(sv)a(sa(sv))",
+                &scope,
+                "fail",
+                "3",
+                "PIDs",
+                "au",
+                "1",
+                &pid_text,
+                "Slice",
+                "s",
+                group,
+                "OOMPolicy",
+                "s",
+                "continue",
+                "0",
+            ],
+        )?;
+        let deadline = Instant::now() + MOVE_WAIT;
+        while !std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            .is_ok_and(|c| c.contains(&scope))
+        {
+            if Instant::now() >= deadline {
+                bail!("the manager took the scope and {pid} did not move into it");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        limit(group, limits)
+    }
+
+    /// The slices whose name starts with `prefix`.
+    pub(crate) fn list(prefix: &str) -> Result<Vec<String>> {
+        let pattern = format!("{prefix}*.slice");
+        let out = systemctl(&[
+            "list-units",
+            "--all",
+            "--type=slice",
+            "--no-legend",
+            "--plain",
+            &pattern,
+        ])?;
+        Ok(out
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Stop `group` and forget its limits, only when the kernel says nothing runs in it:
+    /// stopping a slice ends every process in it. `None`: it was kept. Else the most memory it
+    /// ever held, in bytes (`memory.peak`; 0 where the kernel has none).
+    pub(crate) fn drop_if_empty(group: &str) -> Result<Option<u64>> {
+        let path = systemctl(&["show", group, "-p", "ControlGroup", "--value"])?;
+        let path = path.trim();
+        let mut peak = 0;
+        // No path: the kernel holds no group of this name, so nothing runs in it.
+        if !path.is_empty() {
+            let events = format!("/sys/fs/cgroup{path}/cgroup.events");
+            let events =
+                std::fs::read_to_string(&events).with_context(|| format!("read {events}"))?;
+            if !events.lines().any(|l| l == "populated 0") {
+                return Ok(None);
+            }
+            peak = std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.peak"))
+                .ok()
+                .and_then(|p| p.trim().parse().ok())
+                .unwrap_or(0);
+            systemctl(&["stop", group])?;
+        }
+        systemctl(&["revert", group])?;
+        Ok(Some(peak))
+    }
+}
