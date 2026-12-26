@@ -3,7 +3,11 @@
 //! of the move. A state is entered before its work starts, so it says where a broken-off run
 //! was, never what runs now: each run looks first.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+
+use super::made::{Proven, Role};
 
 /// Why the hub and the host go back into panes: it says what else is undone.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,6 +49,23 @@ pub(super) struct Shift {
     pub attempt: u32,
     #[serde(flatten)]
     pub at: At,
+}
+
+/// What the person said yes to, for a run that goes on with a move another one began.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Consent {
+    /// The text of each unit, by its name.
+    pub units: BTreeMap<String, String>,
+    /// The processes to be ended.
+    pub processes: Vec<(Role, Proven)>,
+}
+
+impl Consent {
+    /// Whether the yes still holds for `now`: the same units, and no process to be ended that it
+    /// did not name. One that has ended since is no new question.
+    pub(super) fn holds(&self, now: &Consent) -> bool {
+        self.units == now.units && now.processes.iter().all(|p| self.processes.contains(p))
+    }
 }
 
 /// Where a fleet with no value recorded stands: one set up with services from the start has
@@ -141,6 +162,23 @@ mod tests {
             at: from,
         };
         next(shift, Event::Enter { attempt: 1, at: to }).is_some()
+    }
+
+    #[test]
+    fn a_yes_holds_for_the_same_units_and_no_new_process() {
+        let process = |pid| {
+            let started = chrono::DateTime::from_timestamp(1, 0).unwrap();
+            (Role::Hub, Proven { pid, started })
+        };
+        let of = |text: &str, pids: &[u32]| Consent {
+            units: [("hub".to_string(), text.to_string())].into(),
+            processes: pids.iter().copied().map(process).collect(),
+        };
+        let said = of("a", &[1, 2]);
+        assert!(said.holds(&of("a", &[1, 2])));
+        assert!(said.holds(&of("a", &[2])));
+        assert!(!said.holds(&of("a", &[2, 3])));
+        assert!(!said.holds(&of("b", &[1, 2])));
     }
 
     /// The whole table.

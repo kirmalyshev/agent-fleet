@@ -3,6 +3,8 @@
 
 use std::collections::BTreeSet;
 
+use super::super::made::Role;
+use super::super::shift::Consent;
 use crate::batch::BatchPhase;
 use crate::state::{HostUpdate, State};
 
@@ -56,8 +58,58 @@ fn differing(process: &[(String, String)], unit: &[(String, String)]) -> Vec<Str
     names.into_iter().cloned().collect()
 }
 
+/// What a move would do, as the one question before it says it.
+struct Ask<'a> {
+    consent: &'a Consent,
+    /// The panes that close.
+    panes: &'a [Role],
+    /// Lingering is off, and the move turns it on.
+    linger: bool,
+    /// Names only: [`differing`].
+    differs: &'a [String],
+    /// Repositories a service could not read.
+    unreadable: &'a [String],
+}
+
+impl Ask<'_> {
+    /// The lines above the yes or no.
+    fn lines(&self) -> Vec<String> {
+        let mut lines = vec!["The hub and the host move into services:".to_string()];
+        for name in self.consent.units.keys() {
+            lines.push(format!("  {name} is made, and starts with the computer"));
+        }
+        for (role, process) in &self.consent.processes {
+            let (role, pid) = (role.name(), process.pid);
+            lines.push(format!("  the {role} that runs now (pid {pid}) is stopped"));
+        }
+        for role in self.panes {
+            lines.push(format!("  the {}'s pane is closed", role.name()));
+        }
+        if self.linger {
+            lines.push(
+                "  lingering is turned on: your services, other ones too, start with the computer"
+                    .to_string(),
+            );
+        }
+        if !self.differs.is_empty() {
+            lines.push(format!(
+                "  these variables are other in a service than in the running programs: {}",
+                self.differs.join(", ")
+            ));
+        }
+        for repo in self.unreadable {
+            lines.push(format!(
+                "  a service cannot read {repo}: the host could then not fetch it"
+            ));
+        }
+        lines.push("No agent is ended or started again.".to_string());
+        lines
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::super::made::Proven;
     use super::*;
     use crate::event::RetireRequested;
     use crate::state::Retire;
@@ -89,6 +141,37 @@ mod tests {
         assert!(open_work(&state, "h").is_empty());
         state.retires.insert("3".into(), retire("h"));
         assert_eq!(open_work(&state, "h"), ["a retire of agent:h/s/a"]);
+    }
+
+    #[test]
+    fn the_question_names_everything_the_move_does() {
+        let started = chrono::DateTime::from_timestamp(1, 0).unwrap();
+        let consent = Consent {
+            units: [("agent-fleet-hub.service".to_string(), String::new())].into(),
+            processes: vec![(Role::Hub, Proven { pid: 7, started })],
+        };
+        let mut ask = Ask {
+            consent: &consent,
+            panes: &[Role::Hub],
+            linger: false,
+            differs: &[],
+            unreadable: &[],
+        };
+        let plain = ask.lines().join("\n");
+        assert!(plain.contains("agent-fleet-hub.service is made"), "{plain}");
+        assert!(plain.contains("(pid 7) is stopped"), "{plain}");
+        assert!(plain.contains("the hub's pane is closed"), "{plain}");
+        assert!(!plain.contains("lingering") && !plain.contains("variables"));
+        let (differs, unreadable) = (vec!["B".to_string()], vec!["o/r".to_string()]);
+        (ask.linger, ask.differs, ask.unreadable) = (true, &differs, &unreadable);
+        let all = ask.lines().join("\n");
+        for said in [
+            "lingering is turned on",
+            "running programs: B",
+            "cannot read o/r",
+        ] {
+            assert!(all.contains(said), "{said}: {all}");
+        }
     }
 
     #[test]
