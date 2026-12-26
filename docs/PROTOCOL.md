@@ -187,7 +187,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.confirmed` | goal, version — the goal's lead works to it |  | agent |
 |  | `goal.moved` | goal, project |  | agent, human |
 |  | `goal.said` | goal, text — the lead's own sentences on where it stands |  | agent |
-|  | `goal.wait_added` | goal, what, on (`operator`, or a name in words), pr? (`owner/repo#n`), since? — something the goal waits for with no agent on it; its event id names the wait |  | agent, human |
+|  | `goal.wait_added` | goal, what, on (`operator`, or a name in words), pr? (`owner/repo#n`), since? — something the goal waits for with no agent on it; its event id names the wait. The hub refuses a goal's 21st open wait, a `pr` that is not `owner/repo#n` and one it knows as merged or closed (409) |  | agent, human |
 |  | `goal.wait_ended` | (no fields) — the wait is over; the hub writes it for a merged or closed PR | re = the `goal.wait_added` | agent, human, hub |
 |  | `goal.close_proposed` | goal, version, reached[], left? — the goal's lead, once it has confirmed that version |  | agent |
 |  | `goal.returned` | goal, words? — "not yet", by the person or the proposal's writer | re = the `goal.close_proposed` | agent, human |
