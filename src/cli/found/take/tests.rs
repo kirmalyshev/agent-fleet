@@ -157,3 +157,38 @@ fn a_refusal_by_the_hub_takes_only_its_own_entry_out() {
     let names: Vec<&str> = left.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["other"]);
 }
+
+#[test]
+fn an_agents_answer_and_words_on_a_withdrawn_card_do_not_count() {
+    let text = LINE.text();
+    // A card for a lead, answered by that agent.
+    let mut s = State::default();
+    let body: AskRaised = serde_json::from_value(json!({
+        "question": "Take these chats in?",
+        "context": format!("- {text}"),
+        "options": [YES, "No"],
+        "addressee": "agent:h/s/lead",
+    }))
+    .unwrap();
+    let asker = "agent:h/s/setup";
+    let asked = put(&mut s, ActorKind::Agent, asker, Known::AskRaised(body));
+    answer(&mut s, &asked, ActorKind::Agent, "agent:h/s/lead", YES);
+    let why = format!("{:#}", said_yes(&s, &asked, &LINE).unwrap_err());
+    assert!(why.contains("not answered by the person"), "{why}");
+
+    let mut s = State::default();
+    let asked = card(&mut s, &format!("- {text}"));
+    let body: crate::event::AskWithdrawn =
+        serde_json::from_value(json!({ "reason": "answered in chat", "answer": YES })).unwrap();
+    let actor = Actor {
+        kind: ActorKind::Agent,
+        id: asker.into(),
+    };
+    s.apply(
+        &Envelope::new(actor, "p", Known::AskWithdrawn(body))
+            .re(&asked)
+            .into_event(),
+    );
+    let why = format!("{:#}", said_yes(&s, &asked, &LINE).unwrap_err());
+    assert!(why.contains("not answered"), "{why}");
+}
