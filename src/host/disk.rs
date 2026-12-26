@@ -996,7 +996,6 @@ impl Host {
         });
     }
 
-    /// The removals (see `sweep_once`): reap each retired agent, then sweep orphans when due.
     /// The scratch folders no other pass takes (#2288): listed, and removed only where the
     /// machine's `[sweep]` says so. An unreadable `[sweep]` or log removes nothing.
     async fn leftover_scratch(
@@ -1035,6 +1034,7 @@ impl Host {
         }
     }
 
+    /// The removals (see `sweep_once`): reap each retired agent, then sweep orphans when due.
     async fn run_sweep(&self, job: SweepJob) -> SweepDone {
         let cache = crate::cache::root();
         let probe = self.probe;
@@ -1120,8 +1120,6 @@ impl Host {
                 }
                 Err(e) => pads.keep("scratchpads", 0, Keep::problem(format!("unproven: {e}"))),
             }
-            self.leftover_scratch(&job.target_cfg, probe, &mut pads)
-                .await;
             // A tree removed by whatever road leaves its dev slot claimed; one with a service
             // still up is kept and named.
             match crate::dev::prune_gone() {
@@ -1369,6 +1367,9 @@ impl Host {
                     Keep::problem(format!("skipped, [retire]: {e}")),
                 ),
             }
+            // Last, after everything that frees: looking at every folder takes minutes.
+            self.leftover_scratch(&job.target_cfg, probe, &mut rep)
+                .await;
             // The whole report goes to sweep-last.json (an empty one clearing the last) and to
             // an ask's answer; selection shapes the one-line INFO and its asks (#456). The
             // floor decision reads the same full report, so a lead-owned tree is never

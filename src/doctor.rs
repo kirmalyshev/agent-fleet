@@ -747,8 +747,10 @@ pub fn say_what_keeps(found: &mut [Finding], kept: &std::collections::BTreeMap<S
         let why = path
             .and_then(|p| p.split("; ").next())
             .and_then(|p| kept.get(p));
-        if let Some(why) = why {
-            f.detail = format!("{}; kept: {why}", f.detail);
+        match why.map(String::as_str) {
+            Some(crate::sweep::leftover::WOULD_GO) => f.detail.push_str("; nothing keeps it"),
+            Some(why) => f.detail = format!("{}; kept: {why}", f.detail),
+            None => {}
         }
     }
 }
@@ -2959,6 +2961,29 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
 mod tests {
     /// `kill`'s attempt check: an explicit proof only through `may_kill`, legacy group
     /// evidence only for a process started by its table read, and neither refuses.
+    #[test]
+    fn a_tmp_line_says_what_the_list_says_keeps_the_folder() {
+        let kept = std::collections::BTreeMap::from([
+            ("/t/s/a".to_string(), "a standing agent".to_string()),
+            ("/t/s/b".to_string(), "would go".to_string()),
+        ]);
+        let line = |path: &str| {
+            let detail = format!("3 MB in {path}; no agent up");
+            finding("tmp", "agent:h/s/x", detail)
+        };
+        let mut found = [line("/t/s/a"), line("/t/s/b"), line("/t/s/ab")];
+        say_what_keeps(&mut found, &kept);
+        let said: Vec<&str> = found.iter().map(|f| f.detail.as_str()).collect();
+        assert_eq!(
+            said,
+            [
+                "3 MB in /t/s/a; no agent up; kept: a standing agent",
+                "3 MB in /t/s/b; no agent up; nothing keeps it",
+                "3 MB in /t/s/ab; no agent up",
+            ]
+        );
+    }
+
     #[test]
     fn a_kill_proof_names_only_its_own_process_attempt() {
         use super::*;

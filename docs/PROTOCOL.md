@@ -2367,7 +2367,9 @@ the host re-reads it each minute.
   goes only when the log knows the name; the agent is not up, not lost, no standing agent, has no
   start record, no open spawn and no open task; no worktree of the name is there; no retire holds
   it; no open question names a path in it; no repository in it has uncommitted changes, a stash
-  or commits on no remote; nothing in it was written for 4 days; no process is in it; and all of
+  or commits on no remote; every file in it
+  lies under a folder only a tool or a test makes, and none in a `scratchpad` counts as such (one
+  list, `a_tools_folder`; no file is opened); nothing in it was written for 4 days; no process is in it; and all of
   that could be read. A rename ties the old name's folder to the living agent.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are

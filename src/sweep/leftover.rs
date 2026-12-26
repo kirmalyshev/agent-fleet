@@ -21,6 +21,71 @@ const IDLE: Duration = Duration::from_secs(4 * 24 * 3600);
 /// The list, in the host's data dir: names and paths of this machine, for its owner only.
 pub(crate) const LIST: &str = "leftover-scratch.tsv";
 
+/// The list's word for a folder nothing keeps.
+pub(crate) const WOULD_GO: &str = "would go";
+
+/// Whether only a tool or a test makes a folder of this name: the one list of them. A name
+/// that is not here keeps what holds it, so add one only when no person or agent would choose it.
+fn a_tools_folder(name: &str) -> bool {
+    const NAMES: [&str; 9] = [
+        "node_modules",
+        "site-packages",
+        "__pycache__",
+        ".venv",
+        ".git",
+        "node-compile-cache",
+        "data-gym-cache",
+        "remember-detect-tools-cache",
+        "jest_rt",
+    ];
+    const PATTERNS: [&str; 6] = [
+        "v8-compile-cache-*",
+        "remember-config-cache-v*",
+        "pytest-of-*",
+        "sandbox-blocked-dir.*",
+        "af-sweep-*",
+        "agent-fleet-test-*",
+    ];
+    // `tsx-<uid>` and `yarn--<time>-<random>`.
+    let numbered = ["tsx-", "yarn--"].iter().any(|p| {
+        let rest = name.strip_prefix(p).unwrap_or_default();
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '.' || c == '-')
+    });
+    // `tempfile`'s default.
+    let temporary = name
+        .strip_prefix(".tmp")
+        .is_some_and(|r| r.len() == 6 && r.chars().all(|c| c.is_ascii_alphanumeric()));
+    numbered
+        || temporary
+        || NAMES.contains(&name)
+        || PATTERNS.iter().any(|p| super::glob_match(p, name))
+}
+
+/// How many files under `dir` are the agent's own, and their bytes: every one outside
+/// `a_tools_folder`, and every one in a `scratchpad`, whatever holds it there. No file is opened
+/// and no link followed. `None`: not all of it could be read.
+fn own_files(dir: &Path, in_scratchpad: bool) -> Option<(u64, u64)> {
+    let mut sum = (0, 0);
+    for e in std::fs::read_dir(dir).ok()? {
+        let e = e.ok()?;
+        let meta = e.metadata().ok()?;
+        if !meta.is_dir() {
+            sum = (sum.0 + 1, sum.1 + meta.len());
+            continue;
+        }
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if in_scratchpad || !a_tools_folder(&name) {
+            let below = own_files(&e.path(), in_scratchpad || name == "scratchpad")?;
+            sum = (sum.0 + below.0, sum.1 + below.1);
+        }
+    }
+    Some(sum)
+}
+
 /// The events `history` reads.
 pub(crate) const TYPES: [&str; 6] = [
     "agent.up",
@@ -235,6 +300,8 @@ pub(crate) struct Row {
     pub(crate) went: String,
     /// `None`: nothing keeps it.
     pub(crate) kept: Option<String>,
+    /// `own_files`: how many and their bytes.
+    pub(crate) own: Option<(u64, u64)>,
     pub(crate) repos: usize,
     /// Of `repos`, those with a name our tests give.
     pub(crate) test_repos: usize,
@@ -249,9 +316,10 @@ pub(crate) async fn judge(g: &Ground<'_>, s: &State, dir: &Path, id: &str) -> Ro
         // SAFETY: no arguments, never fails.
         let mut found = Found::new(unsafe { libc::geteuid() });
         let read = walk(&at, &mut found);
-        (found, read)
+        let own = own_files(&at, false);
+        (found, read, own)
     });
-    let (found, read) = walked.await.expect("walk panicked");
+    let (found, read, own) = walked.await.expect("walk panicked");
     let repos: Vec<&PathBuf> = found.clones.iter().chain(&found.trees).collect();
     let mut kept = owned(g, s, dir, id, now);
     if kept.is_none() {
@@ -273,6 +341,17 @@ pub(crate) async fn judge(g: &Ground<'_>, s: &State, dir: &Path, id: &str) -> Ro
         }
     }
     if kept.is_none() {
+        kept = match own {
+            None => Some("not known: not all of it could be read".into()),
+            Some((0, _)) => None,
+            Some((n, bytes)) => Some(format!(
+                "holds {n} file{} of its own ({:.1} MB)",
+                if n == 1 { "" } else { "s" },
+                bytes as f64 / 1e6
+            )),
+        };
+    }
+    if kept.is_none() {
         kept = match (g.probe)(dir).await {
             Err(e) => Some(format!("not known: {e}")),
             Ok(p) if !p.holders.is_empty() => Some("a process is in it".into()),
@@ -290,6 +369,7 @@ pub(crate) async fn judge(g: &Ground<'_>, s: &State, dir: &Path, id: &str) -> Ro
             .and_then(|n| n.went.clone())
             .unwrap_or_else(|| "no down on record".into()),
         kept,
+        own,
         test_repos: repos.iter().filter(|r| a_tests_name(r, dir)).count(),
         repos: repos.len(),
     }
@@ -327,7 +407,9 @@ fn line(r: &Row) -> String {
         r.bytes.to_string(),
         written,
         clean(&r.went),
-        clean(r.kept.as_deref().unwrap_or("would go")),
+        clean(r.kept.as_deref().unwrap_or(WOULD_GO)),
+        r.own.map_or_else(|| "unknown".into(), |o| o.0.to_string()),
+        r.own.map_or_else(|| "unknown".into(), |o| o.1.to_string()),
         clean(&r.path.to_string_lossy()),
     ]
     .join("\t")
@@ -338,7 +420,8 @@ fn write(data_dir: &Path, rows: &[Row]) -> std::io::Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(data_dir)?;
     writeln!(
         f,
-        "name\tbytes\tlast write (UTC)\thow it went\twhat keeps it\tpath"
+        "name\tbytes\tlast write (UTC)\thow it went\twhat keeps it\t\
+         files of its own\ttheir bytes\tpath"
     )?;
     for r in rows {
         writeln!(f, "{}", line(r))?;
@@ -362,8 +445,8 @@ pub(crate) fn listed(data_dir: &Path) -> BTreeMap<String, String> {
         .lines()
         .skip(1)
         .filter_map(|l| {
-            let mut f = l.split('\t').skip(4);
-            let (kept, path) = (f.next()?, f.next()?);
+            let cols: Vec<&str> = l.split('\t').collect();
+            let (kept, path) = (cols.get(4)?, cols.last()?);
             Some((path.to_string(), kept.to_string()))
         })
         .collect()
@@ -495,6 +578,12 @@ mod tests {
         }
     }
 
+    fn put(dir: &Path, file: &str) {
+        let at = dir.join(file);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, "x").unwrap();
+    }
+
     fn idle() -> Prober {
         |_| Box::pin(async { Ok(Probe::default()) })
     }
@@ -547,8 +636,7 @@ mod tests {
 
         fn folder(&self, name: &str) -> PathBuf {
             let dir = self.base.join("s").join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("file"), "x").unwrap();
+            put(&dir, "node-compile-cache/blob");
             dir
         }
 
@@ -633,6 +721,10 @@ mod tests {
         let mut down = up("newer");
         down.body = Body::Unknown(odd);
         f.events.push(down);
+        let pad = "claude-1001/s/x/scratchpad";
+        put(&f.closed("photo"), &format!("{pad}/photo.jpg"));
+        put(&f.closed("cloned"), &format!("{pad}/node_modules/dep"));
+        put(&f.closed("note"), "notes");
         age(&f.base);
         let fresh = f.closed("fresh");
         std::fs::write(fresh.join("now"), "x").unwrap();
@@ -643,6 +735,9 @@ mod tests {
 
         let want = [
             ("free", "would go"),
+            ("photo", "holds 1 file of its own"),
+            ("cloned", "holds 1 file of its own"),
+            ("note", "holds 1 file of its own"),
             ("newer", "cannot be read"),
             ("unknown", "does not know"),
             ("lost", "lost with"),
@@ -661,12 +756,17 @@ mod tests {
             ("fresh", "last 4 days"),
         ];
         for (name, why) in want {
-            assert!(kept[name].contains(why), "{name}: {}", kept[name]);
+            let said = kept.get(name).map(String::as_str).unwrap_or("not listed");
+            assert!(said.contains(why), "{name}: {said}");
         }
         assert!(!kept.contains_key("live") && !kept.contains_key("renamed"));
+        let list = std::fs::read_to_string(f.data.join(LIST)).unwrap();
+        let free = list.lines().find(|l| l.starts_with("free\t")).unwrap();
+        // Only a tool's files.
+        assert!(free.contains("\twould go\t0\t0\t"), "{free}");
         // Listing changes nothing, not even rights.
         assert_eq!(mode, 0);
-        assert!(f.base.join("s/free/file").exists());
+        assert!(f.base.join("s/free/node-compile-cache/blob").exists());
         let list = std::fs::read_to_string(f.data.join(LIST)).unwrap();
         assert!(
             list.ends_with(
@@ -676,6 +776,18 @@ mod tests {
         );
         let mode = std::fs::metadata(f.data.join(LIST)).unwrap().permissions();
         assert_eq!(mode.mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_name_a_person_could_choose_is_no_tools() {
+        let tools = ["node_modules", ".tmpAb12Cd", "tsx-1001", "yarn--1766-0.5"];
+        for name in tools {
+            assert!(a_tools_folder(name), "{name}");
+        }
+        let anyones = ["cache", "uv-x", "tsx-refactor", ".tmpnotes", "scratchpad"];
+        for name in anyones {
+            assert!(!a_tools_folder(name), "{name}");
+        }
     }
 
     #[tokio::test]
