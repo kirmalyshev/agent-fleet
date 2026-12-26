@@ -136,11 +136,6 @@ pub fn classify(
     out
 }
 
-async fn gh(bin: &str, args: &[&str]) -> Result<Value> {
-    let out = crate::forge::github::text(bin, args).await?;
-    serde_json::from_str(&out).with_context(|| format!("gh {}: bad JSON", args.join(" ")))
-}
-
 /// The issues in `repo` that `v` closes, and whether it closes any other.
 fn closes(v: &Value, repo: &str) -> (Vec<u64>, bool) {
     let (mut here, mut foreign) = (Vec::new(), false);
@@ -168,54 +163,9 @@ fn closes(v: &Value, repo: &str) -> (Vec<u64>, bool) {
 /// on a guess. Under `Watch::Ours` only the `gh` account's PRs are asked for: the rest of ours are
 /// on a live agent's branch, and such a PR is no orphan.
 pub async fn fetch(bin: &str, repo: &str, watch: Watch) -> Result<Snapshot> {
-    let mut args = vec![
-        "pr",
-        "list",
-        "-R",
-        repo,
-        "--state",
-        "open",
-        "--limit",
-        "100",
-        "--json",
-        "number,headRefName,headRefOid,isDraft,updatedAt,closingIssuesReferences,files",
-    ];
-    if watch == Watch::Ours {
-        args.extend(["--author", "@me"]);
-    }
-    let open = gh(bin, &args).await?;
-    let merged = gh(
-        bin,
-        &[
-            "pr",
-            "list",
-            "-R",
-            repo,
-            "--state",
-            "merged",
-            "--limit",
-            "100",
-            "--json",
-            "number,closingIssuesReferences",
-        ],
-    )
-    .await?;
-    let issues = gh(
-        bin,
-        &[
-            "issue",
-            "list",
-            "-R",
-            repo,
-            "--state",
-            "all",
-            "--limit",
-            "300",
-            "--json",
-            "number,state",
-        ],
-    )
-    .await?;
+    let open = crate::forge::orphan_open_prs(bin, repo, watch == Watch::Ours).await?;
+    let merged = crate::forge::orphan_merged_prs(bin, repo).await?;
+    let issues = crate::forge::orphan_issues(bin, repo).await?;
     let list = |what: &str, v: &Value| -> Result<Vec<Value>> {
         v.as_array()
             .cloned()
@@ -313,19 +263,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<crate::state::State>>,
 {
-    let v = gh(
-        bin,
-        &[
-            "pr",
-            "view",
-            &n.to_string(),
-            "-R",
-            repo,
-            "--json",
-            "headRefOid,headRefName,state",
-        ],
-    )
-    .await?;
+    let v = crate::forge::orphan_pr_now(bin, repo, n).await?;
     if v["state"].as_str() != Some("OPEN") {
         return Ok(CloseOut::Refused(format!(
             "it is {}",
@@ -350,9 +288,7 @@ where
     let comment = format!(
         "Closed by agent-fleet doctor: no live agent owns this branch, and {why}. The branch is kept."
     );
-    let nn = n.to_string();
-    let args = ["pr", "close", &nn, "-R", repo, "--comment", &comment];
-    crate::forge::github::text(bin, &args).await?;
+    crate::forge::close_orphan_pr(bin, repo, n, &comment).await?;
     Ok(CloseOut::Closed)
 }
 
@@ -637,13 +573,7 @@ async fn retire_note_inner(bin: &str, repo: &str, branch: &str) -> Result<Option
     if crate::forge::for_proof(&slug, std::path::Path::new(repo)) != crate::forge::Forge::GitHub {
         return Ok(None);
     }
-    let v = gh(
-        bin,
-        &[
-            "pr", "list", "-R", &slug, "--head", branch, "--state", "open", "--json", "number",
-        ],
-    )
-    .await?;
+    let v = crate::forge::open_prs_of_branch(bin, &slug, branch).await?;
     let Some(n) = v
         .as_array()
         .context("gh pr list: not a list")?
