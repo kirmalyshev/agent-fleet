@@ -1207,11 +1207,7 @@ mod tests {
                    [profiles.opus]\nkind = \"claude\"\nargs = [\"--model\", \"claude-opus-5\"]\n\
                    [profiles.sonnet]\nkind = \"claude\"\nargs = [\"--model\", \"sonnet\"]\n\
                    [[rules]]\nprofile = \"haiku\"\n";
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("fleet.toml"), src).unwrap();
-        std::fs::write(dir.path().join("b.md"), "x").unwrap();
-        let (mut fleet, _) = fleet_config::load(dir.path(), DEFAULT_INSTANCE).unwrap();
-        fleet.profiles.retain(|_, p| p.kind == "claude");
+        let mut fleet = FleetConfig::parse(src).unwrap();
         let pick = |f: &FleetConfig| strongest_profile(f, "claude");
         assert_eq!(pick(&fleet).as_deref(), Some("opus"));
         fleet.profiles.remove("opus");
