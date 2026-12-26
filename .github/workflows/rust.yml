@@ -3,9 +3,6 @@ name: Rust
 on:
   push:
     branches: [ "main" ]
-    # A version tag makes a release (#1834): the same jobs build its programs, `release` puts
-    # them out.
-    tags: [ "[0-9]+.[0-9]+.[0-9]+" ]
   pull_request:
     branches: [ "main" ]
     # `labeled`: so that adding `mac` starts the run that has the macOS job.
@@ -27,17 +24,22 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Every job but `publish` and `release` only reads, whatever the repository's default is.
+# Every job but `publish` only reads, whatever the repository's default is.
 permissions:
   contents: read
 
 jobs:
+  # Everything that only reads the code, in one job, so it takes one machine (#1563): format,
+  # clippy, clippy for the Mac target and, on a PR, the AGENTS.md lint. Each runs and reports
+  # even when an earlier one failed. The job is a required check.
   clippy:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+      with:
+        fetch-depth: 0
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
@@ -45,24 +47,21 @@ jobs:
       timeout-minutes: 3
       run: cargo fmt --check
     - name: Clippy
+      if: ${{ !cancelled() }}
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
-
-  # What a Mac compiles, checked without one (#1751). Not required; a red one stops the merge queue.
-  # On main too, only so that its cache is saved there: without one the job is the slowest (95 s
-  # against 40).
-  clippy-mac:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-    - uses: ./.github/actions/rust-cache
-      timeout-minutes: 5
-      continue-on-error: true
+    # What a Mac compiles, checked without one (#1751).
     - name: Clippy for the Mac target
+      if: ${{ !cancelled() }}
       timeout-minutes: 7
       run: scripts/clippy-mac.sh
+    - name: Lint the AGENTS.md rules
+      if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+      timeout-minutes: 3
+      env:
+        AGENTS_LINT_BASE: origin/${{ github.base_ref }}
+      run: scripts/lint-agents.sh
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -123,7 +122,10 @@ jobs:
   build-macos:
     # Every push to main, and a PR only when it asks with the label `mac` (#1751): a Mac host
     # takes only a published commit, and nothing is published unless this passed on it.
-    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')
+    # `!cancelled()`: GitHub asks a job's condition again when its run is cancelled, and lets the
+    # job run on while it holds. The label holds, so the newer run of a PR waited for the older
+    # one's whole Mac time (#1563).
+    if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) }}
     # Intel, while ARM runners cannot be had (#1433, as in #588). On `macos-26`, 8 of about 38
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
@@ -163,12 +165,6 @@ jobs:
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
-    # For a version tag only (#2003): it was 4 to 9 of the job's minutes on main, and
-    # `clippy-mac` lints the same target on Linux, on every PR and every merge.
-    - name: Clippy
-      if: startsWith(github.ref, 'refs/tags/')
-      timeout-minutes: 10
-      run: cargo clippy --all-targets -- -D warnings
     # 25 Dec, seven runs of this step: 885, 980, 1128, 1204 and 1289 s, then 1325 and 1333 s cut
     # off at 22 min with no test failed. Compile (449 to 729 s) and unit tests (343 to 491 s)
     # move together: the machine's speed. About 1.4 times the slowest.
@@ -249,7 +245,7 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
+    # The tests run on Bun. Node stays one line away (`ON_NODE` in web/test/shards.ts).
     - uses: actions/setup-node@v4
       if: steps.change.outputs.skip != 'true'
       timeout-minutes: 5
@@ -307,7 +303,7 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
+    # The tests run on Bun. Node stays one line away (`ON_NODE` in web/test/shards.ts).
     - uses: actions/setup-node@v4
       timeout-minutes: 5
       with:
@@ -366,7 +362,7 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
+    # The tests run on Bun. Node stays one line away (`ON_NODE` in web/test/shards.ts).
     - uses: actions/setup-node@v4
       timeout-minutes: 5
       with:
@@ -467,8 +463,6 @@ jobs:
       FILE: ${{ matrix.file }}
       # The binary the hosts run is not built incrementally.
       CARGO_INCREMENTAL: "0"
-      # On a release tag, the number it is built with (`build.rs`); empty elsewhere.
-      AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       timeout-minutes: 3
@@ -507,8 +501,6 @@ jobs:
       TARGET: aarch64-apple-darwin
       # The binary the hosts run is not built incrementally.
       CARGO_INCREMENTAL: "0"
-      # On a release tag, the number it is built with (`build.rs`); empty elsewhere.
-      AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       timeout-minutes: 3
@@ -606,164 +598,13 @@ jobs:
           | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[20:][].tagName' |
         while read -r tag; do gh release delete "$tag" --yes --cleanup-tag; done
 
-  # The release of a version tag (#1834): the programs the jobs above built of its commit, their
-  # SHA-256 and their attestation. Nothing deletes it: `publish` keeps the newest 20 of `build-*`
-  # only. Like `publish`, it may write and runs no code of the crate or its dependencies.
-  release:
-    if: >-
-      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&
-      needs.clippy.result == 'success' &&
-      needs.test.result == 'success' &&
-      needs.build-macos.result == 'success' &&
-      needs.web.result == 'success' &&
-      needs.host-install.result == 'success' &&
-      needs.binary.result == 'success' &&
-      needs.binary-macos.result == 'success'
-    needs: [clippy, test, build-macos, web, host-install, binary, binary-macos]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      id-token: write
-      attestations: write
-    defaults:
-      run:
-        shell: bash
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-    # A host follows a release by its version (src/follow.rs): a tag that says another than the
-    # programs do, or names a commit that was never merged, is not released.
-    - name: The tag is the crate's version, on main
-      timeout-minutes: 3
-      run: |
-        version=$(gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$GITHUB_SHA" |
-          sed -n '/^\[package\]/,/^$/s/^version = "\(.*\)"$/\1/p')
-        if [ "$GITHUB_REF_NAME" != "$version" ]; then
-          echo "::error::the tag is $GITHUB_REF_NAME and Cargo.toml says version $version"
-          exit 1
-        fi
-        # How the commit stands to main: `behind` it or `identical` is a commit of main.
-        status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
-        case $status in
-          behind | identical) ;;
-          *)
-            echo "::error::$GITHUB_REF_NAME is not on main ($status)"
-            exit 1
-            ;;
-        esac
-    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      timeout-minutes: 3
-      with:
-        pattern: agent-fleet-*
-        merge-multiple: true
-    - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-      timeout-minutes: 3
-      with:
-        subject-path: agent-fleet-*
-    - name: Release
-      timeout-minutes: 5
-      run: |
-        # A run cut off during the upload leaves a draft: made anew, the tag stays.
-        draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>/dev/null || true)
-        if [ "$draft" = false ]; then exit 0; fi
-        if [ "$draft" = true ]; then gh release delete "$GITHUB_REF_NAME" --yes; fi
-        sha256sum agent-fleet-* > SHA256SUMS
-        gh release create "$GITHUB_REF_NAME" agent-fleet-* SHA256SUMS --verify-tag --latest \
-          --title "agent-fleet $GITHUB_REF_NAME" \
-          --notes "Check a program with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
-
-  # The release reaches Homebrew by itself (#1834). The environment admits only `v*` tags, and its
-  # deploy key, which can write to the tap and nothing else, goes to the one step that pushes.
-  # Without the key the job says so and the hand steps in CONTRIBUTING.md stand.
-  homebrew:
-    if: >-
-      !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&
-      needs.release.result == 'success'
-    needs: [release]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment: homebrew-tap
-    concurrency:
-      group: homebrew-tap
-    outputs:
-      current: ${{ steps.commit.outputs.current }}
-    steps:
-    - name: Whether there is a key
-      id: key
-      timeout-minutes: 1
-      env:
-        HAS_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
-      run: |
-        echo "has=$HAS_KEY" >>"$GITHUB_OUTPUT"
-        if [ "$HAS_KEY" != true ]; then
-          echo "::notice::no HOMEBREW_TAP_DEPLOY_KEY: the tap is filled by hand (CONTRIBUTING.md, Releases)"
-        fi
-    - uses: actions/checkout@v4
-      if: steps.key.outputs.has == 'true'
-      timeout-minutes: 3
-      with:
-        persist-credentials: false
-    - name: Commit the release's formula
-      id: commit
-      if: steps.key.outputs.has == 'true'
-      timeout-minutes: 3
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        version=$GITHUB_REF_NAME
-        tap="$RUNNER_TEMP/tap"
-        gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -D "$RUNNER_TEMP/release"
-        git clone -q "https://github.com/$GITHUB_REPOSITORY_OWNER/homebrew-tap.git" "$tap"
-        git -C "$tap" config user.name 'github-actions[bot]'
-        git -C "$tap" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-        scripts/homebrew-tap-update.sh "$version" "$RUNNER_TEMP/release/SHA256SUMS" "$tap"
-        if grep -q "/releases/download/$version/" "$tap/Formula/agent-fleet.rb"; then
-          echo "current=true" >>"$GITHUB_OUTPUT"
-        fi
-    - name: Push it to the tap
-      if: steps.key.outputs.has == 'true'
-      timeout-minutes: 3
-      env:
-        KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
-      run: |
-        umask 077
-        trap 'rm -f "$RUNNER_TEMP/tap-key"' EXIT
-        printf '%s\n' "$KEY" >"$RUNNER_TEMP/tap-key"
-        # GitHub's published host key, so that the first connection is not trusted blindly.
-        echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"$RUNNER_TEMP/tap-hosts"
-        export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/tap-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/tap-hosts"
-        git -C "$RUNNER_TEMP/tap" push "git@github.com:$GITHUB_REPOSITORY_OWNER/homebrew-tap.git" HEAD:main
-
-  # What a person would type, on a clean machine of each system Homebrew serves. No secret here.
-  homebrew-proof:
-    if: >-
-      !cancelled() && needs.homebrew.result == 'success' && needs.homebrew.outputs.current == 'true'
-    needs: [homebrew]
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    steps:
-    - name: brew install by the full name, then the formula's test
-      timeout-minutes: 25
-      run: |
-        # A Linux runner has Homebrew, off its PATH.
-        if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"; fi
-        brew install kirmalyshev/tap/agent-fleet
-        brew test kirmalyshev/tap/agent-fleet
-        agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet $GITHUB_REF_NAME "
-
   # Each push to main saves a full set of Rust caches, so a few merges fill the 10 GB and the one
   # read least, the Mac's, is dropped (#1563). Only the newest 2 of each job stay. It may delete,
   # so it checks out nothing and runs no code of the crate; nothing waits for it, and it does not
   # fail main. The Mac's cache of this run may still be in the making: the next run counts it.
   prune-caches:
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [clippy, clippy-mac, test, host-install]
+    needs: [clippy, test, host-install]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
@@ -782,19 +623,3 @@ jobs:
           while read -r id; do
             gh api -X DELETE "$caches/$id" || echo "::warning::cache $id was not deleted"
           done || echo "::warning::the superseded caches were not listed"
-
-  # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
-  lint-agents:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-      with:
-        fetch-depth: 0
-    - name: Lint
-      timeout-minutes: 3
-      env:
-        AGENTS_LINT_BASE: origin/${{ github.base_ref }}
-      run: scripts/lint-agents.sh

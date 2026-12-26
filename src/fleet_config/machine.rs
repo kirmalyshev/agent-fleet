@@ -751,10 +751,20 @@ pub fn registered(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
 /// the host does: the flags are known to no other process.
 const SERVED: &str = "served-repos.json";
 
-/// Written at each start of the host, with no flags too: an older start's must not stay.
-pub(crate) fn note_flags(data_dir: &Path, flags: &BTreeMap<String, PathBuf>) -> Result<()> {
+/// Written at each start of the host, with no flags too: an older start's must not stay. Only
+/// the host that holds the lock writes, for as long as it keeps what this returns: a second
+/// host of the instance must not put its flags over the first one's.
+pub(crate) async fn note_flags(
+    data_dir: &Path,
+    flags: &BTreeMap<String, PathBuf>,
+) -> Result<crate::lock::Held> {
+    std::fs::create_dir_all(data_dir)?;
+    // Waited for a moment: at a self-update a child forked just before may hold it still.
+    let lock = data_dir.join("served-repos.lock");
+    let wait = std::time::Duration::from_secs(5);
+    let held = crate::lock::lock_file(&lock, wait, "another host of this instance").await?;
     crate::files::write_private(data_dir, SERVED, &serde_json::to_vec(flags)?)?;
-    Ok(())
+    Ok(held)
 }
 
 /// The checkouts the host of this instance serves, as another process reads them: `[repos]`
@@ -844,8 +854,8 @@ mod served_tests {
     use super::*;
 
     /// A flag wins over `[repos]`, and a start without flags takes the older ones back.
-    #[test]
-    fn what_a_host_notes_of_its_flags_is_served_over_repos() {
+    #[tokio::test]
+    async fn what_a_host_notes_of_its_flags_is_served_over_repos() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("fleet.toml"),
@@ -854,10 +864,14 @@ mod served_tests {
         .unwrap();
         let read = || served(dir.path(), Some(dir.path())).unwrap();
         let flags = [("o/r".to_string(), PathBuf::from("/flag"))].into();
-        note_flags(dir.path(), &flags).unwrap();
+        let first = note_flags(dir.path(), &flags).await.unwrap();
         assert_eq!(read()["o/r"], PathBuf::from("/flag"));
+        let second = note_flags(dir.path(), &BTreeMap::new()).await;
+        assert!(second.is_err(), "the first host still holds it");
+        assert_eq!(read()["o/r"], PathBuf::from("/flag"));
+        drop(first);
         assert_eq!(read()["o/t"], PathBuf::from("/t"));
-        note_flags(dir.path(), &BTreeMap::new()).unwrap();
+        note_flags(dir.path(), &BTreeMap::new()).await.unwrap();
         assert_eq!(read()["o/r"], PathBuf::from("/from-toml"));
     }
 }

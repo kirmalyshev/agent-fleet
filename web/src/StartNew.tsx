@@ -14,7 +14,6 @@ import {GiveTask} from './GiveTask.tsx';
 import {Caps} from './KeyHint.tsx';
 import {keyFor} from './keys.ts';
 import {openStartNew, setOpener} from './opener.ts';
-import {PANEL, useEntrance} from './overlay.ts';
 import {useSeen} from './seen.ts';
 
 const ASKS = 'What should the fleet do?';
@@ -53,7 +52,6 @@ export function TitleStart() {
 export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board['given']>; skew: number; isPromptPage: boolean}) {
   const {isMobile} = useAppShellMobile();
   const [isOpen, setOpen] = useState(false);
-  const ref = useEntrance(isOpen);
   const toast = useToast();
   // With a phone's keyboard up, the window has what is seen above it.
   const covered = useSeen();
@@ -81,7 +79,6 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
   if (!isOpen) return null;
   return (
     <Dialog
-      ref={ref}
       isOpen
       purpose="form"
       aria-label={ASKS}
@@ -90,8 +87,7 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
       padding={0}
       // In the upper third. A phone's keyboard covers the lower half: at the top, Send in reach.
       position={isMobile ? {top: (seen?.top ?? 0) + 8, start: 16} : {top: '18vh', start: 'max(16px, calc(50vw - 360px))'}}
-      maxHeight={seen ? seen.height - 16 : undefined}
-      style={PANEL}>
+      maxHeight={seen ? seen.height - 16 : undefined}>
       {/* On a phone the title row and the footer stay, and what is between them scrolls. */}
       <VStack gap={0} style={isMobile ? {minHeight: 0} : undefined}>
         <GiveTask

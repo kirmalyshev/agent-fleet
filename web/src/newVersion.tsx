@@ -6,6 +6,7 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
+import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {RefreshCw} from 'lucide-react';
 import {useAnswers, useKept} from './inboxStore.ts';
 import {uploads} from './upload.ts';
@@ -156,8 +157,8 @@ export function VersionInMenu({version, isFolded}: {version: NewVersion; isFolde
  */
 export function VersionSaid({version: {state}}: {version: NewVersion}) {
   return (
-    <div role="status" style={{position: 'absolute', width: 1, height: 1, overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap'}}>
+    <VisuallyHidden as="div" role="status">
       {state === 'old' ? OLD : state ? READY : ''}
-    </div>
+    </VisuallyHidden>
   );
 }
