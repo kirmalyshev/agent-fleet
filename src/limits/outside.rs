@@ -47,8 +47,13 @@ pub(crate) fn start_outside(dir: Option<&Path>) -> Vec<String> {
     if !here(dir) {
         return Vec::new();
     }
-    let wrap = groups::scope_outside();
-    match super::tries(&wrap) {
+    let mut wrap = groups::scope_outside(true);
+    let mut tried = super::tries(&wrap);
+    if tried.as_ref().is_err_and(|why| why.contains("OOMPolicy")) {
+        wrap = groups::scope_outside(false);
+        tried = super::tries(&wrap);
+    }
+    match tried {
         Ok(()) => wrap,
         Err(why) => {
             eprintln!(

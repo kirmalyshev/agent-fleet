@@ -291,11 +291,11 @@ pub(crate) mod groups {
     /// and have the kernel take it no sooner than any program of the person's.
     pub(crate) fn leave_command_scope(scope: &str) -> Result<()> {
         let pid = std::process::id().to_string();
-        // `continue`: a child ended for memory ends that child. `TasksMax`: a scope's own
-        // default is a share of the machine's.
-        bounded(
-            "busctl",
-            &[
+        // `continue`: a child ended for memory ends that child. A manager older than 253 takes
+        // no `OOMPolicy` on a scope, and does nothing for such an end anyway. `TasksMax`: a
+        // scope's own default is a share of the machine's.
+        let start = |count: &str, policy: &[&str]| {
+            let mut args = vec![
                 "call",
                 "org.freedesktop.systemd1",
                 "/org/freedesktop/systemd1",
@@ -304,23 +304,18 @@ pub(crate) mod groups {
                 "ssa(sv)a(sa(sv))",
                 scope,
                 "fail",
-                "4",
-                "PIDs",
-                "au",
-                "1",
-                &pid,
-                "OOMPolicy",
-                "s",
-                "continue",
-                "CollectMode",
-                "s",
-                "inactive-or-failed",
-                "TasksMax",
-                "t",
-                "18446744073709551615",
-                "0",
-            ],
-        )?;
+                count,
+            ];
+            args.extend(policy);
+            args.extend(["PIDs", "au", "1", &pid]);
+            args.extend(["CollectMode", "s", "inactive-or-failed"]);
+            args.extend(["TasksMax", "t", "18446744073709551615", "0"]);
+            bounded("busctl", &args)
+        };
+        match start("4", &["OOMPolicy", "s", "continue"]) {
+            Err(e) if format!("{e:#}").contains("OOMPolicy") => start("3", &[])?,
+            other => other?,
+        };
         let deadline = Instant::now() + CALL;
         while in_command_scope() {
             if Instant::now() >= deadline {
@@ -333,11 +328,14 @@ pub(crate) mod groups {
         Ok(())
     }
 
-    /// The command that runs what follows it where [`leave_command_scope`] would put it.
-    pub(crate) fn scope_outside() -> Vec<String> {
+    /// The command that runs what follows it where [`leave_command_scope`] would put it;
+    /// `policy` false for a manager older than 253, which takes no `OOMPolicy` on a scope.
+    pub(crate) fn scope_outside(policy: bool) -> Vec<String> {
         let mut all = scope_run();
-        let plain = ["-p", "OOMPolicy=continue", "-p", "TasksMax=infinity", "--"];
-        all.extend(plain.map(String::from));
+        if policy {
+            all.extend(["-p", "OOMPolicy=continue"].map(String::from));
+        }
+        all.extend(["-p", "TasksMax=infinity", "--"].map(String::from));
         let score = r#"echo 0 >|/proc/$$/oom_score_adj 2>/dev/null; exec "$@""#;
         all.extend(["sh", "-c", score, "sh"].map(String::from));
         all
@@ -402,6 +400,11 @@ pub(crate) mod groups {
 
     /// Why no group can be limited here.
     pub(crate) fn unavailable() -> Option<String> {
+        if !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+            return Some(
+                "this machine has the older layout of control groups (v1 or hybrid)".into(),
+            );
+        }
         let e = systemctl(&["show", "-p", "Version"]).err()?;
         Some(format!("no user service manager answers ({e:#})"))
     }

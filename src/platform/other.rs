@@ -137,7 +137,7 @@ pub(crate) mod groups {
         bail!(NONE)
     }
 
-    pub(crate) fn scope_outside() -> Vec<String> {
+    pub(crate) fn scope_outside(_policy: bool) -> Vec<String> {
         Vec::new()
     }
 

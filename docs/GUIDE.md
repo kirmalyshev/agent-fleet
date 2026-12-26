@@ -904,8 +904,10 @@ gate, named `gate`, gets the limits of one agent; a gate the kernel ended for me
 
 Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
 the command runs, with no limit; after two failures in a row an agent's commands do not try for a
-minute, and the host logs why. With no user service manager (a container), and on macOS, there is
-no limit, and `setup` and `doctor` say so.
+minute, and the host logs why. With no user service manager (a container), with the older layout
+of control groups (v1 or hybrid), and on macOS, there is no limit, and `setup` and `doctor` say
+so. A manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the
+kernel itself to end it whole (`memory.oom.group`).
 
 What is not covered:
 

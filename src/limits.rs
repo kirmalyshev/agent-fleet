@@ -159,17 +159,28 @@ fn top(scratch: bool) -> &'static str {
     if scratch { "afscratch" } else { "af" }
 }
 
-/// `name` as one part of a slice's name: a `-` there would nest it under another slice.
+/// `name` as one part of a slice's name, and no other name's: letters and digits stay, every
+/// other byte is `_` and its number. So there is no `-`, which would nest it under another
+/// slice, and no `:`, which ends the session's part.
 fn part(name: &str) -> String {
-    name.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+    name.bytes()
+        .map(|b| match b.is_ascii_alphanumeric() {
+            true => char::from(b).to_string(),
+            false => format!("_{b:02x}"),
+        })
         .collect()
+}
+
+/// What the slices of `session`'s agents start with, and no other session's.
+fn session_slices(scratch: bool, session: &str) -> String {
+    format!("{}-{}:", top(scratch), part(session))
 }
 
 /// The slice of `agent` (`agent:<host>/<session>/<name>`).
 fn agent_slice(scratch: bool, agent: &str) -> String {
     let own = agent.split_once('/').map_or(agent, |(_, rest)| rest);
-    format!("{}-{}.slice", top(scratch), part(own))
+    let (session, name) = own.split_once('/').unwrap_or(("", own));
+    format!("{}{}.slice", session_slices(scratch, session), part(name))
 }
 
 /// An agent of this host, as the file for its commands tells it from the others.
@@ -182,12 +193,35 @@ pub(crate) struct Agent {
     pub profile: Option<String>,
 }
 
+/// Where the line asks the kernel, each a word of the shell.
+struct Kernel {
+    /// Where the groups are.
+    groups: String,
+    /// The file that names the group of the shell that reads it.
+    own: String,
+}
+
+impl Kernel {
+    fn this() -> Self {
+        Self {
+            groups: "/sys/fs/cgroup".into(),
+            own: "/proc/$$/cgroup".into(),
+        }
+    }
+}
+
 /// The part of the file sourced before each command that puts the command's shell in a scope of
 /// its own in its agent's slice. `None`: no agent of `agents` is limited. It runs in bash, zsh
 /// and sh, says nothing, and whatever fails in it the command runs, with no limit: it is a
 /// subshell, so an error that ends a shell ends only it, and `$$` there still names the shell
 /// of the command.
-fn script(l: &Limits, scratch: bool, data_dir: &Path, agents: &[Agent]) -> Option<String> {
+fn script(
+    l: &Limits,
+    scratch: bool,
+    data_dir: &Path,
+    kernel: &Kernel,
+    agents: &[Agent],
+) -> Option<String> {
     let quote = |s: &str| crate::cmdline::sh_quote(s);
     let mut arms = String::new();
     for a in agents {
@@ -212,12 +246,15 @@ fn script(l: &Limits, scratch: bool, data_dir: &Path, agents: &[Agent]) -> Optio
     let data = quote(&data_dir.to_string_lossy());
     let c = &l.command;
     let (memory, swap, tasks) = (c.memory, c.swap.unwrap_or(0), c.tasks.unwrap_or(0));
+    let Kernel { groups, own } = kernel;
     Some(format!(
         r#"(
 af_a=
 case "${{AGENT_FLEET_AGENT:-}}|${{HERDR_PANE_ID:-}}" in
 {arms}esac
-if [ -n "$af_a" ]; then
+# Only the one tree of groups: with the older layout no line of a shell's own file is sure to
+# name the scope, and every command would wait the move out.
+if [ -n "$af_a" ] && [ -e {groups}/cgroup.controllers ]; then
     af_m={data}/{FAILED}$af_a
     af_n=0 af_then=0
     [ -r "$af_m" ] && read -r af_n af_then <"$af_m"
@@ -229,18 +266,40 @@ if [ -n "$af_a" ]; then
     # After two failures in a row, no try for a minute (the clock is in hundredths).
     if [ "$af_n" -lt 2 ] || [ $((af_t - af_then)) -ge 6000 ]; then
         af_s=afc-$$-$af_t.scope
-        if af_e=$(XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}" timeout 2 busctl --user --timeout=1 call \
-            org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
-            StartTransientUnit 'ssa(sv)a(sa(sv))' "$af_s" fail 8 PIDs au 1 $$ Slice s "$af_a" \
-            Description s "an agent's command" OOMPolicy s kill CollectMode s inactive-or-failed \
-            MemoryMax t {memory} MemorySwapMax t {swap} TasksMax t {tasks} 0 2>&1 >/dev/null); then
+        af_move() {{
+            XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}" timeout 2 busctl --user --timeout=1 call \
+                org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
+                StartTransientUnit 'ssa(sv)a(sa(sv))' "$af_s" fail "$@" PIDs au 1 $$ Slice s "$af_a" \
+                Description s "an agent's command" CollectMode s inactive-or-failed \
+                MemoryMax t {memory} MemorySwapMax t {swap} TasksMax t {tasks} 0 2>&1 >/dev/null
+        }}
+        af_ok= af_group=
+        if af_e=$(af_move 8 OOMPolicy s kill); then
+            af_ok=1
+        else
+            # A scope takes `OOMPolicy` from systemd 253 on. Before it, the shell asks the
+            # kernel itself to end the command whole.
+            case "$af_e" in
+            *OOMPolicy*) af_e=$(af_move 7) && af_ok=1 af_group=1 ;;
+            esac
+        fi
+        af_in=
+        if [ -n "$af_ok" ]; then
+            af_e='the manager took the scope and the shell did not move into it'
             af_i=0
             while [ "$af_i" -lt 100 ]; do
-                read -r af_c </proc/$$/cgroup
-                case "$af_c" in *"$af_s") break ;; esac
+                read -r af_c <{own}
+                case "$af_c" in *"$af_s")
+                    af_in=1
+                    break
+                    ;;
+                esac
                 sleep 0.01
                 af_i=$((af_i + 1))
             done
+        fi
+        if [ -n "$af_in" ]; then
+            [ -n "$af_group" ] && echo 1 >|{groups}"${{af_c#0::}}/memory.oom.group"
             [ -e "$af_m" ] && echo "0 0" >|"$af_m"
         else
             printf '%s %s\n%s\n' $((af_n + 1)) "$af_t" "$af_e" >|"$af_m"
@@ -326,7 +385,7 @@ fn pass(
     // The line goes by the switch and the agents alone: a manager that is slow to answer, as
     // when memory is short, takes no limit away. Where it is gone the line does nothing.
     let script = match l.off() {
-        false => script(&l, host.scratch, host.data_dir, agents),
+        false => script(&l, host.scratch, host.data_dir, &Kernel::this(), agents),
         true => None,
     };
     let limited: Vec<String> = agents
@@ -372,7 +431,7 @@ fn pass(
         }
     }
     // Slices of this host's session alone: another host of this machine has its own.
-    let own = format!("{}-{}_", top(host.scratch), part(host.session));
+    let own = session_slices(host.scratch, host.session);
     let kept: BTreeSet<String> = kept.iter().map(|a| agent_slice(host.scratch, a)).collect();
     let mut left = !limited.is_empty() || gate;
     // Switched off since: the gate's slice goes, unless a gate runs in it.
