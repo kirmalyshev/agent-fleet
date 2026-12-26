@@ -1580,8 +1580,9 @@ async fn serve_with(
                 let Some(text) = e.first(warned) else {
                     continue;
                 };
-                let unlogged = crate::cmdline::unlogged(&text);
-                eprintln!("agent-fleet host: review: a reviewer cannot start: {unlogged}");
+                // The fleet's own words, with git's or a path: nothing else may show them.
+                let shown = crate::cmdline::without_userinfo(&text);
+                eprintln!("agent-fleet host: review: {shown}");
                 let said = e.said();
                 if let Some(lead) = e.tell {
                     let reference = e

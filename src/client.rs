@@ -886,8 +886,8 @@ impl Client {
     }
 
     fn reject(&self, line: &str, why: &str) -> Result<()> {
-        // The hub's reason may quote the event; the rejected file beside the spool keeps both.
-        let why = crate::cmdline::unlogged(why);
+        // `why` holds no quoted value. The rejected file keeps the line alone; a hub's refusal
+        // has its id, status and reason in the verdicts file, an unreadable line nowhere else.
         eprintln!("agent-fleet: moving a spooled event to the rejected file: {why}");
         let mut rej = OpenOptions::new()
             .append(true)
@@ -1006,6 +1006,7 @@ impl Client {
                 }
                 match serde_json::from_str::<Value>(entry) {
                     Err(e) => {
+                        let e = crate::cmdline::without_quoted(&e.to_string());
                         self.reject(entry, &format!("unreadable line: {e}"))?;
                         out.rejected += 1;
                     }
@@ -1024,7 +1025,14 @@ impl Client {
                                         why: r.message.clone(),
                                     })?);
                                 }
-                                self.reject(entry, &format!("{} {r}", raw["id"]))?;
+                                let why = format!(
+                                    "{} refused ({}): {}; see {}",
+                                    raw["id"].as_str().unwrap_or("an event without an id"),
+                                    r.status,
+                                    crate::cmdline::without_quoted(&r.message),
+                                    self.spool.with_extension("verdicts.jsonl").display()
+                                );
+                                self.reject(entry, &why)?;
                                 out.rejected += 1;
                             }
                             Post::Transient(why) => {

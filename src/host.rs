@@ -1058,13 +1058,20 @@ impl Host {
                     .downcast_ref::<Refused>()
                     .is_some_and(|r| self.versions.host_is_newer(&r.message));
                 if !newer {
-                    let why = if refused {
-                        "the hub refused it"
-                    } else {
-                        "neither sent nor spooled"
+                    // A refused direct write is in no spool and no verdict file: this line is
+                    // all there is of its reason.
+                    let why = match err.downcast_ref::<Refused>() {
+                        Some(r) => format!(
+                            "the hub refused it ({}): {}",
+                            r.status,
+                            crate::cmdline::without_quoted(&r.message)
+                        ),
+                        None => format!(
+                            "neither sent nor spooled: {}",
+                            crate::cmdline::without_quoted(&text)
+                        ),
                     };
-                    let said = crate::cmdline::unlogged(&text);
-                    eprintln!("agent-fleet host: {ty} {} NOT written: {why}; {said}", e.id);
+                    eprintln!("agent-fleet host: {ty} {} NOT written: {why}", e.id);
                 }
                 return if refused {
                     PublishOutcome::Refused(text)
