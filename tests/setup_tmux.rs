@@ -33,7 +33,9 @@ const WATCH: &str = r#"
 running=0
 while read -r line; do running=$line; done
 if [ "$running" != 0 ]; then kill -KILL "$running"; sleep 1; fi
-tmux -L agent-fleet-default kill-server
+# By the socket's whole path: with `-L`, tmux goes to `/tmp` when the folder is gone, and would
+# end the server of a person's own fleet.
+tmux -S "$1/t/tmux-$(id -u)/agent-fleet-default" kill-server
 cd / && rm -rf -- "$1"
 "#;
 
