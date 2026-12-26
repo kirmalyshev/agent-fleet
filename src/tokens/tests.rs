@@ -262,7 +262,7 @@ fn a_folder_is_counted_before_it_is_removed_and_what_is_not_read_is_said() {
 #[test]
 fn a_program_that_tells_nothing_makes_its_task_partial() {
     let mut f = Fx::new();
-    let up = serde_json::json!({ "agent": A, "host": "h", "kind": "codex", "state": "working" });
+    let up = serde_json::json!({ "agent": A, "host": "h", "kind": "devin", "state": "working" });
     let up: AgentUp = serde_json::from_value(up).unwrap();
     f.event("08:00:00", None, Known::AgentUp(up));
     f.assign("09:00:00", "task:p/1", A);
@@ -456,4 +456,73 @@ fn a_locked_ledger_holds_a_delete_for_the_limit_and_no_longer() {
     );
     release.join().unwrap();
     assert_eq!(gaps(&f), 0);
+}
+
+/// One line of a rollout file, `ms` after 10:00.
+fn roll(ms: i64, kind: &str, payload: serde_json::Value) -> String {
+    let at = at("10:00:00") + chrono::Duration::milliseconds(ms);
+    serde_json::json!({"timestamp": at.to_rfc3339(), "type": kind, "payload": payload}).to_string()
+}
+
+fn counted(ms: i64, input: u64, cached: u64, output: u64) -> String {
+    let usage = serde_json::json!({"input_tokens": input, "cached_input_tokens": cached,
+        "output_tokens": output});
+    let info = serde_json::json!({"total_token_usage": usage, "last_token_usage": usage});
+    roll(
+        ms,
+        "event_msg",
+        serde_json::json!({"type": "token_count", "info": info}),
+    )
+}
+
+#[test]
+fn a_rollout_counts_what_each_total_grew_by_and_a_fork_not_its_parents() {
+    let mut f = Fx::new();
+    let dir = f.data.join("sessions/2026/12/24");
+    std::fs::create_dir_all(&dir).unwrap();
+    f.ledger.rollouts = vec![f.data.join("sessions")];
+    let meta = |forked: bool| {
+        let mut p = serde_json::json!({"cwd": "/w/a", "timestamp": "2026-12-24T10:00:00Z"});
+        if forked {
+            p["forked_from_id"] = "parent".into();
+        }
+        roll(0, "session_meta", p)
+    };
+    let turn = || {
+        let p = serde_json::json!({"model": "gpt-x", "effort": "high"});
+        roll(1, "turn_context", p)
+    };
+    let write = |name: &str, lines: &[String]| {
+        let path = dir.join(format!("rollout-2026-12-24T10-00-00-{name:0>36}.jsonl"));
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        lines.iter().for_each(|l| text += &format!("{l}\n"));
+        std::fs::write(path, text).unwrap();
+    };
+    let first = counted(20_000, 100, 40, 10);
+    let again = counted(21_000, 100, 40, 10);
+    write("1", &[meta(false), turn(), first, again]);
+    // The fork's copy of its parent's, then its own.
+    let copied = counted(100, 100, 40, 10);
+    write(
+        "2",
+        &[meta(true), turn(), copied, counted(12_000, 130, 60, 15)],
+    );
+    let read = |f: &mut Fx| f.ledger.read(&[], at("11:00:00"), u64::MAX).unwrap();
+    assert!(read(&mut f));
+    // A later look goes on from the total saved.
+    write("1", &[counted(30_000, 250, 100, 30)]);
+    assert!(read(&mut f));
+    let q = "SELECT SUM(input), SUM(cache_read), SUM(output), COUNT(*), MIN(model) FROM answers";
+    let got: (i64, i64, i64, i64, String) = f
+        .ledger
+        .db
+        .query_row(q, [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap();
+    // 60 and 90 new input of the first, 10 of the fork; output 10 and 20, and 5.
+    assert_eq!(got, (160, 120, 35, 3, "gpt-x".to_string()));
+    let q = "SELECT DISTINCT folder FROM folders";
+    let folder: String = f.ledger.db.query_row(q, [], |r| r.get(0)).unwrap();
+    assert_eq!(folder, "-w-a");
 }
