@@ -71,11 +71,19 @@ await inWeb();
 if (!isIos)
   await step('00-keyboard-is-told-no-suggestions', async () => {
     await onScreen('home');
-    await (await driver.$('#link')).click();
-    await sleep(3000);
-    const types = execFileSync('adb', ['shell', 'dumpsys', 'input_method'], {encoding: 'utf8'}).match(/inputType=0x[0-9a-f]+/g) ?? [];
+    const link = await driver.$('#link');
+    await link.click();
     // TEXT, VARIATION_VISIBLE_PASSWORD, FLAG_NO_SUGGESTIONS.
-    assert.ok(types.includes('inputType=0x80091'), `the keyboard was told ${types.join(' ')}`);
+    const wanted = 'inputType=0x80091';
+    // A slow emulator has no input connection for a while (#2236): ask until it has.
+    const end = Date.now() + 20000;
+    let types = [];
+    do {
+      await sleep(1000);
+      if (!(await driver.execute(() => document.activeElement?.id === 'link'))) await link.click();
+      types = execFileSync('adb', ['shell', 'dumpsys', 'input_method'], {encoding: 'utf8'}).match(/inputType=0x[0-9a-f]+/g) ?? [];
+    } while (!types.includes(wanted) && Date.now() < end);
+    assert.ok(types.includes(wanted), `the keyboard was told ${types.join(' ')}`);
   });
 await step('01-pairs-and-shows-the-board', async () => {
   await onScreen('home');
