@@ -52,6 +52,11 @@ pub struct HubConfig {
     /// Open the board's Inbox in this machine's browser when an ask lands there (#761).
     #[serde(default)]
     pub open_asks: bool,
+    /// The message field under a terminal of the board's Panes tab on a computer (#2093). A phone,
+    /// and a touch screen without a mouse, have it either way.
+    #[serde(default)]
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub pane_message_field: bool,
 }
 
 fn file(dir: &Path) -> PathBuf {
@@ -805,6 +810,16 @@ pub(crate) fn served(
         Err(e) => return Err(e).with_context(bad),
     }
     Ok(all)
+}
+
+/// The repositories `coordinator tick` reads CI of: `served`, or `[repos]` alone when the note
+/// of the host's flags cannot be read, which is said. A damaged note must not stop the tick, the
+/// fleet's alarm path (#2012).
+pub(crate) fn ci_repos(data_dir: &Path, config_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    served(data_dir, Some(config_dir)).or_else(|e| {
+        eprintln!("agent-fleet: tick: the host's repositories unknown: {e:#}");
+        registered(config_dir)
+    })
 }
 
 /// The multiplexer this machine's host runs its agents in: its fleet.toml's `mux`.

@@ -1435,6 +1435,7 @@ impl Host {
 mod tests {
     use super::*;
     use crate::host::tests::*;
+    use std::sync::atomic::AtomicBool;
 
     /// #504: a new session in place (`/clear`) is a new `agent.up`, so a report sent for the
     /// old one is refused.
@@ -1539,6 +1540,47 @@ mod tests {
         assert!(herdr_call(&host.cfg.mux, "agent.get", get).await.is_err());
     }
 
+    /// #2193: a taken chat is an agent with no processes, so `kill` and disk relief find
+    /// nothing of it, and nothing but reads reaches its server.
+    #[tokio::test]
+    async fn a_taken_chat_is_an_agent_with_no_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, seen) = crate::mux::serve(|_, _| {
+            Some(json!({"thread": {"status": "completed", "archived": false}}))
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let chats = json!({"version": 1, "chats": [{"name": "mine", "session": "s",
+            "program": "claude", "url": url, "token_file": dir.path().join("tok"),
+            "thread": "mcp:mine"}]});
+        std::fs::write(dir.path().join("taken-chats.json"), chats.to_string()).unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let mut row = agent_info("a", "idle", "1");
+        row["pane_id"] = json!("w:1");
+        *fake.list.lock().unwrap() = vec![row];
+
+        host.inventory().await.unwrap();
+        assert!(
+            host.view()
+                .unwrap()
+                .state
+                .agents
+                .contains_key("agent:h/s/mine")
+        );
+        assert!(!host.cfg.mux.has_processes("t3chat-mine"));
+        let shells = host.pane_shells().await.unwrap();
+        assert!(
+            shells.iter().all(|(a, _)| a != "agent:h/s/mine"),
+            "{shells:?}"
+        );
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(tool, _)| tool == "t3_thread_read")
+        );
+    }
+
     /// #2225, #2227: of the chat, only T3 Code's own word proves a close, and another server
     /// of the agents' multiplexer says nothing about it.
     #[tokio::test]
@@ -1582,6 +1624,70 @@ mod tests {
         // With no chat seated nobody says the last one is over.
         std::fs::remove_file(crate::seat::path(dir.path())).unwrap();
         assert!(mux.lists("t3seat").await.is_err());
+    }
+
+    /// #2227: a T3 Code that stays silent is said in the host's report, and from there by
+    /// `doctor` and `ps`; the first answer takes it back.
+    #[tokio::test]
+    async fn a_t3code_silent_for_long_is_said_and_taken_back_when_it_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let refuses = Arc::new(AtomicBool::new(false));
+        let now = refuses.clone();
+        // No answer to the stub is an error reply: T3 Code is up and refuses.
+        let (url, _) = crate::mux::serve(move |_, _| {
+            (!now.load(Ordering::Relaxed)).then(|| json!({"thread": {"status": "idle"}}))
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let seated_at = |url: &str| {
+            let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+                "program": "claude", "url": url, "token_file": dir.path().join("tok"),
+                "thread": "mcp:chat"});
+            std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        };
+        // Nothing listens there: T3 Code is closed.
+        seated_at("http://127.0.0.1:1");
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let report = || async {
+            host.inventory().await.unwrap();
+            let health = json!({"host": "h", "disk_free": 1, "disk_total": 2, "agents": 1,
+                "stats": host.stats()});
+            let health = serde_json::from_value(health).unwrap();
+            host.publish(host.presence(Known::HostHealth(health))).await;
+            let state = host.view().unwrap().state.clone();
+            let now = Utc::now();
+            let found = crate::doctor::findings(&state, now);
+            let said = found.into_iter().find(|f| f.kind == "away");
+            let said = said.map(|f| f.detail);
+            if let Some(words) = &said {
+                assert!(crate::ui::hosts(&state, now).contains(words.as_str()));
+            }
+            said
+        };
+        // The limit instead of a wait: silent for less than it, then for longer.
+        let not_long = || host.cfg.mux.set_away_after(Duration::MAX);
+        let long = || host.cfg.mux.set_away_after(Duration::ZERO);
+        not_long();
+        assert_eq!(report().await, None, "a restart of the app is not said");
+        long();
+        assert_eq!(report().await.as_deref(), Some(crate::state::AWAY));
+        seated_at(&url);
+        assert_eq!(report().await, None);
+
+        refuses.store(true, Ordering::Relaxed);
+        not_long();
+        assert_eq!(report().await, None);
+        long();
+        assert_eq!(report().await.as_deref(), Some(crate::state::AWAY_REFUSED));
+        refuses.store(false, Ordering::Relaxed);
+        assert_eq!(report().await, None);
+
+        // T3 Code is open, and the fleet has no token to ask it with.
+        std::fs::remove_file(dir.path().join("tok")).unwrap();
+        not_long();
+        assert_eq!(report().await, None);
+        long();
+        assert_eq!(report().await.as_deref(), Some(crate::state::AWAY_REFUSED));
     }
 
     /// #548: an `agent.up` that could not be written after a session change is written later.

@@ -385,7 +385,7 @@ fn the_required_rust_jobs_run_on_every_pr() {
             .unwrap();
     for part in [
         "cargo test --no-fail-fast --test '*' >\"$log\" 2>&1 &\n",
-        "cargo test --no-fail-fast --bins || failed=1\n",
+        "{ if cargo test --no-fail-fast --bins 2>&1; then echo ok >\"$passed\"; fi; } |",
         "wait \"$others\" || failed=1\n",
         "exit \"$failed\"\n",
     ] {
@@ -397,6 +397,81 @@ fn the_required_rust_jobs_run_on_every_pr() {
             !Path::new(env!("CARGO_MANIFEST_DIR")).join(other).exists(),
             "scripts/ci-test.sh does not run the tests of {other}"
         );
+    }
+}
+
+/// #1563: a test that waits a minute makes its pull request red, from either run; a failure of
+/// either run is red as before.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
+    // `cargo` says `bins` for the crate's tests and `others` for those of tests/.
+    // `chmod` is what the script's `chmod` does; none keeps the machine's.
+    let run_with = |event: &str, bins: &str, others: &str, chmod: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*--bins) {bins} ;;\n*\"--test *\") {others} ;;\nesac\n"
+        );
+        // A child writes it: a descriptor held here would be shared by another test's fork.
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &cargo,
+            ])
+            .arg(dir.path().join("cargo"))
+            .status()
+            .unwrap();
+        assert!(written.success());
+        if let Some(chmod) = chmod {
+            // A link to a program no test writes, so no held descriptor can refuse the exec.
+            std::os::unix::fs::symlink(chmod, dir.path().join("chmod")).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap();
+        let out = Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
+            .env("PATH", format!("{}:{path}", dir.path().display()))
+            .env("GITHUB_EVENT_NAME", event)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let run_on = |event: &str, bins: &str, others: &str| run_with(event, bins, others, None);
+    let run = |bins: &str, others: &str| run_on("pull_request", bins, others);
+    let fine = "echo 'test a::quick ... ok'";
+    let slow = "echo 'test a::waits has been running for over 60 seconds'";
+    assert!(run(fine, fine).0);
+    // A clean-up that fails, as when a process removes a file just then, is no red run.
+    let failing = run_with("pull_request", fine, fine, Some("/bin/false"));
+    assert!(failing.0, "{}", failing.1);
+    for (bins, others) in [(slow, fine), (fine, slow)] {
+        let (ok, said) = run(bins, others);
+        assert!(!ok, "{said}");
+        assert!(
+            said.contains("::error::a::waits ran for over 60 s. Find"),
+            "{said}"
+        );
+    }
+    assert!(run_on("push", slow, fine).0, "a push is not red for it");
+    assert!(!run_on("push", "exit 101", fine).0);
+    assert!(!run("exit 101", fine).0);
+    // Killed in the middle of a line, as for want of memory.
+    assert!(!run("printf 'test a::half'; exit 137", fine).0);
+    assert!(!run(fine, "exit 101").0);
+    // #2306: what a test leaves in its TMPDIR is red, from either run, and is named.
+    let leaves = "mkdir \"$TMPDIR/left-by-a-test\"";
+    for (bins, others) in [(leaves, fine), (fine, leaves)] {
+        let (ok, said) = run(bins, others);
+        assert!(!ok && said.contains("::error::the tests left"), "{said}");
+        assert!(said.contains("left-by-a-test"), "{said}");
+        // Named, and not red: a red `main` holds every merge.
+        let (ok, said) = run_on("push", bins, others);
+        assert!(ok && said.contains("::warning::the tests left"), "{said}");
+        assert!(said.contains("left-by-a-test"), "{said}");
     }
 }
 

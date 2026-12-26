@@ -4441,7 +4441,7 @@
           "oneOf": [
             {
               "const": "program",
-              "description": "A program that does not tell its counts did some of the work.",
+              "description": "Some of the work is in no file the host counts.",
               "type": "string"
             },
             {
@@ -8956,6 +8956,13 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "away": {
+              "description": "The coordinator there sits in a chat whose app is not open, as its last report said it\n(#2227): a sentence for the person.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "behind_since": {
               "description": "Since when that commit has been behind `origin/main`, as its last `host.health` said.",
@@ -14055,7 +14062,7 @@
           "oneOf": [
             {
               "const": "program",
-              "description": "A program that does not tell its counts did some of the work.",
+              "description": "Some of the work is in no file the host counts.",
               "type": "string"
             },
             {
@@ -14930,6 +14937,13 @@
           "type": "array",
           "uniqueItems": true
         },
+        "cards": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Which session of the coordinator (`Agent::life`) each card was shown to, by ask id\n(#2173): folded from `CARD` tells, which outlive neither their reading nor a rotation.",
+          "type": "object"
+        },
         "ci": {
           "additionalProperties": {
             "$ref": "#/$defs/CiHistory"
@@ -15237,6 +15251,14 @@
           "default": {},
           "description": "Capacity rules by `<host>:<name>`.",
           "type": "object"
+        },
+        "lost": {
+          "description": "Of `gone`, those no close was proved of (`agent.down` \"gone from herdr\"), until something\nends the wait for them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
         },
         "mail": {
           "additionalProperties": {
