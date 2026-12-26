@@ -391,7 +391,7 @@ compiles, or a change to how processes are found, stopped or files deleted there
 `mac`, and the merger waits for the job: it is not a required check. `agent-fleet merge` holds the
 merge for it where `[merge] label_checks` names the label (#1563).
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
-and by hand, on Apple Silicon. A failure there opens or updates one issue; a day
+by hand and at each release, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.
 A PR's `clippy-mac` job runs clippy for the Mac target on Linux (`scripts/clippy-mac.sh`): it
 finds what a Mac would not compile or lint, not what it would do differently.

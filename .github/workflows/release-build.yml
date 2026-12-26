@@ -277,7 +277,7 @@ jobs:
     needs: [guard, publish]
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     permissions:
       actions: write
     env:
@@ -291,6 +291,9 @@ jobs:
     - name: The desktop installers
       timeout-minutes: 2
       run: gh workflow run desktop.yml --ref "$VERSION"
+    - name: The tmux tests on a Mac
+      timeout-minutes: 2
+      run: gh workflow run tmux-mac.yml --ref "$VERSION"
 
   cleanup:
     needs: [guard, linux, mac, mac-start, mac-start-again, mac-started, publish, after]

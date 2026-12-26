@@ -306,6 +306,7 @@ fn the_jobs_that_write_run_no_code_and_the_branch_goes_at_the_end() {
     for dispatch in [
         "homebrew.yml --ref \"$VERSION\"",
         "desktop.yml --ref \"$VERSION\"",
+        "tmux-mac.yml --ref \"$VERSION\"",
     ] {
         assert!(after.contains(dispatch), "{dispatch}");
     }
