@@ -3051,6 +3051,10 @@ mod close_proof_tests {
 mod lost_server_tests {
     use super::*;
 
+    /// Only so that a test cannot hang: each wait here ends with what it waits for, in seconds at
+    /// most also on a loaded machine, and 10 of them were not always enough there (#2320).
+    const HANGS: Duration = Duration::from_secs(60);
+
     struct LiveTmux {
         host: Arc<Host>,
         socket: String,
@@ -3144,7 +3148,8 @@ mod lost_server_tests {
         }
 
         async fn until(&self, done: impl Fn(&Host) -> bool) {
-            for _ in 0..500 {
+            let from = Instant::now();
+            while from.elapsed() < HANGS {
                 if done(&self.host) {
                     return;
                 }
@@ -3152,7 +3157,7 @@ mod lost_server_tests {
             }
             let v = self.host.view().unwrap();
             panic!(
-                "not reached in 10 s: agents {:?}; panes: {}",
+                "not reached in {HANGS:?}: agents {:?}; panes: {}",
                 v.state.agents.iter().map(|(k, _)| k).collect::<Vec<_>>(),
                 self.tmux(&[
                     "list-panes",
@@ -3210,7 +3215,8 @@ mod lost_server_tests {
             "sleep 600",
         ];
         let mut again = fleet.tmux(&start);
-        for _ in 0..500 {
+        let from = Instant::now();
+        while from.elapsed() < HANGS {
             if !again.is_empty() {
                 break;
             }
