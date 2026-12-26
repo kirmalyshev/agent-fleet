@@ -693,13 +693,9 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         // CI is also read of what this machine's host serves by its `--repo` flag (#2012): the
         // coordinator hears of its red main and slow checks. Its PRs are nothing to wake for.
         let mine = crate::fleet_config::registered(&dir)?;
-        let slugs: Vec<String> = match crate::fleet_config::served(&ctx.paths.dir, Some(&dir)) {
-            Ok(served) => served.into_keys().collect(),
-            Err(e) => {
-                eprintln!("agent-fleet: tick: the host's repositories unknown: {e:#}");
-                mine.keys().cloned().collect()
-            }
-        };
+        let slugs: Vec<String> = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir)?
+            .into_keys()
+            .collect();
         let watch = crate::fleet_config::watch_prs(&dir);
         let mut listed = tick::list_watched(&gh, &state, slugs, &watch).await;
         let others = listed.split_off(|slug| !mine.contains_key(slug));
@@ -869,7 +865,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         // #2233: a cron job on another machine reads the same fleet: what its tick told lately
         // is taken into this machine's baseline, not told again.
         if !*dry_run && !*baseline {
-            let repos = crate::fleet_config::served(&ctx.paths.dir, Some(&dir))?.len();
+            let repos = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir)?.len();
             let window = 2 * tick::scheduled::every(repos);
             let told;
             (changes, told) = tick::scheduled::told_elsewhere(

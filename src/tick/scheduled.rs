@@ -172,7 +172,7 @@ async fn one(
         return Ok(());
     }
     // Those CI is read of count too: the reads of each are what the interval keeps in hand.
-    let repos = crate::fleet_config::served(data_dir, Some(dir))?.len();
+    let repos = crate::fleet_config::ci_repos(data_dir, dir)?.len();
     let completed = read_completed(&completed_path(dir))?;
     let now = Utc::now();
     if !due(completed, *tried, now, every(repos)) {
