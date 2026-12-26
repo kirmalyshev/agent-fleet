@@ -1,6 +1,8 @@
 //! macOS: `ps`, `lsof`, `launchctl` and the kernel's own calls.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -264,6 +266,23 @@ pub fn in_memory(_: &Path) -> bool {
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
     Some(Path::new(&home).join("Library/Application Support/agent-fleet"))
+}
+
+/// macOS opens no folder without the right to read it, so the change is by name inside the open
+/// parent, which follows no link.
+pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io::Result<()> {
+    use rustix::fs::{AtFlags, FileType, Mode};
+    let s = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    if s.st_uid != owner || !FileType::from_raw_mode(s.st_mode).is_dir() {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mode = Mode::from_raw_mode(s.st_mode & 0o7777 | 0o700);
+    Ok(rustix::fs::chmodat(
+        parent,
+        name,
+        mode,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?)
 }
 
 #[cfg(test)]
