@@ -45,6 +45,11 @@ fn holds(state: Option<&State>, task: &str, agent: &str) -> bool {
         .is_some_and(|t| t.owner() == Some(agent))
 }
 
+/// The `task.state` that closed `task`, which a claim of it names.
+fn finished_by(state: &State, task: &str) -> Option<String> {
+    state.tasks.get(task)?.terminal().map(str::to_string)
+}
+
 /// Whether the waiting spawn CLI may still assign `task` for a host older than #376. A finished
 /// task is not unowned work: assigning it would be an unintended reclaim.
 fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
@@ -657,6 +662,11 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         mcp: mcp.clone(),
         why: d.why.clone(),
     };
+    // An earlier run of this name may have left its task finished; this one opens it again.
+    let reopens = issue_n
+        .is_none()
+        .then(|| finished_by(&state, &task))
+        .flatten();
     let request = spawn_request(me.clone(), &ctx.cli.project, req, queued.as_deref());
     let id = ctx.write(request).await?;
     if let Some(note) = &handmade_review {
@@ -698,7 +708,17 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 .and_then(|t| t.owner().map(str::to_string))
         });
         let may_assign = spawn_fallback_may_assign(state.as_ref(), &task);
+        // Still closed as it was before the request: not one this agent has finished since.
+        let reopens = reopens
+            .filter(|t| state.as_ref().and_then(|s| finished_by(s, &task)).as_ref() == Some(t));
         match owner.as_deref() {
+            _ if reopens.is_some() => {
+                let claim = assign.clone().re(reopens.unwrap_or_default());
+                match ctx.client()?.write_exclusive(&claim).await {
+                    Ok(_) => println!("task.assigned {task} (opened again)"),
+                    Err(e) => eprintln!("warning: {task} is not assigned to {agent_id}: {e:#}"),
+                }
+            }
             Some(o) if o == agent_id => {}
             None if may_assign => match ctx.client()?.write_exclusive(&assign).await {
                 Ok(_) => println!("task.assigned {task}"),
@@ -1075,6 +1095,13 @@ mod tests {
             "task:p/2".into(),
             crate::state::task_for_test("p", "t", TaskState::Working, None, t0),
         );
+        // A claim of the finished one names what closed it.
+        assert_eq!(
+            finished_by(&s, "task:p/1"),
+            s.tasks["task:p/1"].terminal().map(str::to_string)
+        );
+        assert!(finished_by(&s, "task:p/1").is_some());
+        assert_eq!(finished_by(&s, "task:p/2"), None);
         assert!(!spawn_fallback_may_assign(Some(&s), "task:p/1"));
         assert!(spawn_fallback_may_assign(Some(&s), "task:p/2"));
         assert!(spawn_fallback_may_assign(Some(&s), "task:p/never-created"));
