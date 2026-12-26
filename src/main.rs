@@ -9,6 +9,7 @@ mod born;
 mod brief;
 mod broadcast;
 mod cache;
+mod chat_folder;
 mod checkpoint;
 mod chores;
 mod ci_time;
@@ -200,10 +201,11 @@ fn main() -> Result<()> {
     // The coordinator in its chat has no pane to name its session: the seat does, for every
     // command that asks the environment.
     if let Ok(paths) = Paths::resolve(&cli.instance)
-        && let Some(session) = seat::coordinator_chat(&paths.dir, seat::var)
+        && let Some(place) = seat::coordinator_chat(&paths.dir, seat::var)
     {
         // SAFETY: as above.
-        unsafe { std::env::set_var("HERDR_SESSION", session) };
+        unsafe { std::env::set_var("HERDR_SESSION", &place.session) };
+        seat::note_chat(place);
     }
     run(matches, cli)
 }
@@ -366,6 +368,17 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     )
                     .await
                 {
+                    let _ = std::io::Write::write_all(
+                        &mut std::io::stdout().lock(),
+                        format!("{out}\n").as_bytes(),
+                    );
+                }
+                std::process::exit(0);
+            }
+            HookCmd::Answered { .. } => {
+                let mut input = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+                if let Some(out) = chat_folder::answered(&input) {
                     let _ = std::io::Write::write_all(
                         &mut std::io::stdout().lock(),
                         format!("{out}\n").as_bytes(),
@@ -718,6 +731,14 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
                     )
                 });
+            // The chat's folder, for a seated coordinator (#2227). Written again at each
+            // start when the program's path or the hooks changed.
+            if matches!(cfg.mux, mux::Mux::Joined(_))
+                && let Err(e) = cmdline::this_exe()
+                    .and_then(|exe| chat_folder::write(&cfg.data_dir, &exe, &ctx.cli.instance))
+            {
+                eprintln!("agent-fleet host: the coordinator's chat folder: {e:#}");
+            }
             // Without `--as`: the tick writes as the host.
             let mut tick = ctx.cli.passed_on();
             tick.extend(["coordinator".into(), "tick".into()]);

@@ -1,0 +1,304 @@
+//! The tells of the coordinator in its chat (#2227): one line for all that wait, sent only while
+//! the chat is proved idle, and `delivered` only once the chat's own messages show it. While it
+//! works, its hooks read them (`hook unread`).
+
+use super::*;
+
+/// One tell that waits for the chat.
+pub(super) struct Due {
+    pub id: String,
+    pub msg: Msg,
+    /// Its text with its files here.
+    pub text: String,
+    pub cycle: Option<u32>,
+    pub key: Key,
+}
+
+/// The line for `due`: a single tell's own doorbell; more are named, not shown.
+fn line(due: &[Due]) -> String {
+    if let [one] = due {
+        let m = &one.msg;
+        return doorbell(
+            &m.from,
+            &m.to,
+            &m.kind,
+            &m.reference,
+            &one.text,
+            &one.id,
+            one.cycle.is_some(),
+        );
+    }
+    let ids: Vec<&str> = due.iter().map(|d| d.id.as_str()).collect();
+    format!(
+        "[fleet host→{}] {} tells wait for you: run `agent-fleet read`, never cut its output (ack {})",
+        crate::host::short(&due[0].key.to),
+        due.len(),
+        ids.join(" ")
+    )
+}
+
+impl Host {
+    pub(super) async fn ring_chat(&self, rings: &mut HashMap<String, Ring>, mut due: Vec<Due>) {
+        let pane = crate::mux::SEAT_PANE;
+        let why = match self.cfg.mux.question(pane).await {
+            Question::Clear => None,
+            Question::Open => Some("its chat has an open question"),
+            Question::Unread => Some("its chat is not proved idle"),
+        };
+        // Its messages, read before anything is sent.
+        let messages = match why {
+            None => crate::stuck::screen_of(self, pane).await,
+            Some(_) => None,
+        };
+        let Some(messages) = messages else {
+            let why = why.unwrap_or("its chat's messages cannot be read");
+            for d in &due {
+                if let Some(ring) = rings.get_mut(&d.id) {
+                    ring.apply(&d.id, Move::Block);
+                    ring.skip(&d.id, &d.key.to, why);
+                }
+            }
+            return;
+        };
+        // A line whose send gave no clear answer, or that was rung before this host started,
+        // may be there: then it is acknowledged, never sent twice.
+        let mut left = Vec::new();
+        for d in due.drain(..) {
+            let Some(ring) = rings.get_mut(&d.id) else {
+                continue;
+            };
+            let there = match &ring.sent {
+                Some((line, before)) => crate::mux::times_shown(&messages, line) > *before,
+                None => d.cycle.is_none() && has_id(&messages, &d.id),
+            };
+            if there && self.still(&d.key) {
+                ring.sent = None;
+                self.ack_seen(ring, &d.id, d.key.clone(), d.cycle, &d.msg.to)
+                    .await;
+            } else {
+                left.push(d);
+            }
+        }
+        left.retain(|d| self.still(&d.key));
+        let Some(first) = left.first() else {
+            return;
+        };
+        let to = first.key.to.clone();
+        let text = line(&left);
+        // A restart would cut the send and its record apart.
+        let Some(_busy) = self.ring_guard(format!("doorbell {}", first.id)) else {
+            return;
+        };
+        let before = crate::mux::times_shown(&messages, &text);
+        for d in &left {
+            if let Some(ring) = rings.get_mut(&d.id) {
+                ring.tried = Some(Instant::now());
+                ring.attempts += 1;
+                ring.sent = Some((text.clone(), before));
+            }
+        }
+        bump(&self.n.rings);
+        let rung = chrono::Utc::now();
+        let params = json!({ "target": pane, "text": text });
+        if let Err(err) = herdr_call(&self.cfg.mux, "agent.prompt", params).await {
+            // `NotTaken` says nothing went out, so nothing is to be looked for.
+            if err.downcast_ref::<NotTaken>().is_some() {
+                for d in &left {
+                    if let Some(ring) = rings.get_mut(&d.id) {
+                        ring.sent = None;
+                    }
+                }
+            }
+            let what = "The line could not be sent into the coordinator's chat.";
+            self.failed(Counted::Ring, crate::host::short(&to), what);
+            eprintln!("agent-fleet host: {} to {to}: {err:#}", first.id);
+            return;
+        }
+        self.recovered(Counted::Ring, crate::host::short(&to));
+        for d in left {
+            let Some(ring) = rings.get_mut(&d.id) else {
+                continue;
+            };
+            ring.sent = None;
+            let delivered = MsgDelivered {
+                to: to.clone(),
+                observed: AgentState::Working,
+                rung: Some(rung),
+                attempts: Some(ring.attempts),
+                ack: true,
+                session: None,
+                // T3 Code puts its own notice before the line: the hook still prints the tell.
+                taken: false,
+            };
+            let how = format!("{} to {} in its chat", how(d.cycle), d.msg.to);
+            self.deliver(ring, &d.id, d.key, d.cycle, delivered, &how)
+                .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use crate::host::tests::{fake_host, tell, types, until};
+    use std::os::unix::fs::PermissionsExt;
+
+    const TO: &str = "agent:h/s/coordinator";
+
+    /// What the stub's `t3_thread_list` and `t3_thread_read` say of the chat.
+    type Says = Arc<Mutex<(Value, Value)>>;
+
+    fn idle() -> (Value, Value) {
+        (
+            json!({"status": "completed", "waitingForInput": false}),
+            json!({"status": "completed", "pendingRequestCount": 0}),
+        )
+    }
+
+    /// A host with the coordinator seated in a chat of a stub T3 Code, whose messages are the
+    /// lines `t3` (a script, run by its full path) was given; `then` ends the script.
+    async fn seated(dir: &Path, says: (Value, Value), then: &str) -> (Arc<Host>, Says) {
+        let says: Says = Arc::new(Mutex::new(says));
+        let sent = dir.join("sent");
+        let (now, lines) = (says.clone(), sent.clone());
+        let (url, _) = crate::mux::serve(move |tool, _| {
+            let (listed, mut read) = now.lock().unwrap().clone();
+            let text = std::fs::read_to_string(&lines).unwrap_or_default();
+            Some(match tool {
+                "t3_thread_list" => {
+                    let mut t = listed;
+                    t["threadId"] = "mcp:chat".into();
+                    json!({"nextCursor": null, "threads": [t]})
+                }
+                _ => {
+                    read["threadId"] = "mcp:chat".into();
+                    let items: Vec<Value> = text
+                        .lines()
+                        .enumerate()
+                        .map(|(i, l)| json!({"type": "user_message", "position": i, "text": l}))
+                        .collect();
+                    json!({"thread": read, "items": items, "nextCursor": null})
+                }
+            })
+        })
+        .await;
+        std::fs::write(dir.join("tok"), "tok\n").unwrap();
+        let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+            "program": "claude", "url": url, "token_file": dir.join("tok"),
+            "thread": "mcp:chat"});
+        std::fs::write(crate::seat::path(dir), seat.to_string()).unwrap();
+        let t3 = dir.join("t3");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$4\" >> '{}'\n{then}\n",
+            sent.display()
+        );
+        std::fs::write(&t3, script).unwrap();
+        std::fs::set_permissions(&t3, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (host, _fake, _) = fake_host(dir, "idle", "claude", ("> ", true)).await;
+        host.cfg.mux.give_t3(t3);
+        host.inventory().await.unwrap();
+        (host, says)
+    }
+
+    fn send_tells(host: &Host, kinds: &[&str]) {
+        for kind in kinds {
+            let mut e = tell(kind);
+            let Known::MsgSent(m) = &mut e.body else {
+                unreachable!()
+            };
+            m.to = TO.into();
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        }
+    }
+
+    fn sent(dir: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(dir.join("sent")).unwrap_or_default();
+        text.lines().map(str::to_string).collect()
+    }
+
+    fn delivered(host: &Host) -> usize {
+        types(host).iter().filter(|t| *t == "msg.delivered").count()
+    }
+
+    #[tokio::test]
+    async fn all_waiting_tells_reach_an_idle_chat_as_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = seated(dir.path(), idle(), "").await;
+        send_tells(&host, &["OK", "GO"]);
+        let looping = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| delivered(&host) == 2).await, "{:?}", types(&host));
+        let lines = sent(dir.path());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("[fleet "), "{lines:?}");
+        assert!(lines[0].contains("2 tells wait"), "{lines:?}");
+        looping.abort();
+    }
+
+    /// Lead's condition: a line could answer a question, so nothing is sent unless the chat is
+    /// proved idle; a field T3 Code leaves out proves nothing.
+    #[tokio::test]
+    async fn nothing_is_sent_into_a_chat_that_is_not_proved_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listed, read) = idle();
+        let not_idle = [
+            (
+                json!({"status": "completed", "waitingForInput": true}),
+                read.clone(),
+            ),
+            (
+                listed.clone(),
+                json!({"status": "completed", "pendingRequestCount": 1}),
+            ),
+            (json!({"status": "completed"}), read.clone()),
+            (listed.clone(), json!({"status": "completed"})),
+            (
+                json!({"status": "queued", "waitingForInput": false}),
+                read.clone(),
+            ),
+            (
+                listed.clone(),
+                json!({"status": "running", "pendingRequestCount": 0}),
+            ),
+        ];
+        let (host, says) = seated(dir.path(), not_idle[0].clone(), "").await;
+        for case in not_idle {
+            *says.lock().unwrap() = case.clone();
+            let answer = host.cfg.mux.question(crate::mux::SEAT_PANE).await;
+            assert_ne!(answer, Question::Clear, "{case:?}");
+        }
+        *says.lock().unwrap() = idle();
+        assert_eq!(
+            host.cfg.mux.question(crate::mux::SEAT_PANE).await,
+            Question::Clear
+        );
+        *says.lock().unwrap() = (json!({"status": "completed"}), read);
+        send_tells(&host, &["OK"]);
+        let looping = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((sent(dir.path()).len(), delivered(&host)), (0, 0));
+        looping.abort();
+    }
+
+    /// A send that ends in an error may have arrived: the chat's messages say, before anything
+    /// is sent again.
+    #[tokio::test]
+    async fn a_line_that_arrived_despite_an_error_is_not_sent_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = seated(dir.path(), idle(), "exit 1").await;
+        send_tells(&host, &["OK"]);
+        let looping = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| sent(dir.path()).len() == 1).await);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        host.wake.notify_one();
+        assert!(until(|| delivered(&host) == 1).await, "{:?}", types(&host));
+        assert_eq!(sent(dir.path()).len(), 1);
+        looping.abort();
+    }
+}

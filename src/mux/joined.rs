@@ -7,7 +7,9 @@
 //! the chat is archived, or the file leaves `seated`. Its pane id stays the same from one chat
 //! to the next; the chat's id is its session.
 //!
-//! This build only reads the chat: every method that would change its pane is refused.
+//! The one thing done to the chat is to send it a line, with `t3 thread send` (the MCP token
+//! may not write to a chat with full access), and only while it is proved idle: a text sent
+//! into an open question answers it. Every other method that would change its pane is refused.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::t3code::Unanswered;
-use super::{Mux, NotTaken, Pane, Panes, Shot, T3Code, T3Settings};
+use super::{Mux, NotTaken, Pane, Panes, Question, Shot, T3Code, T3Settings};
 use crate::seat::{At, COORDINATOR, Place, Read};
 
 /// The chat's pane. No `:`, which would read as a herdr pane of a workspace.
@@ -30,6 +32,35 @@ const LIMIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2_000
 /// restart or an update of the app is over well inside it.
 const AWAY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 600_000 });
 
+/// The most `t3 thread send` may take, and the chat's messages may take to show its line.
+const SEND_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 20 });
+const SHOWN_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+
+/// The `t3` program, found once: a host run as a service has a short `PATH` (#1901).
+#[cfg(not(test))]
+fn find_t3() -> Option<PathBuf> {
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(found) = FOUND.get() {
+        return Some(found.clone());
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let found = std::env::split_paths(&path)
+        .chain(crate::tmpdir::home().map(|h| h.join(".local/bin")))
+        .chain(["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin"].map(PathBuf::from))
+        .map(|d| d.join("t3"))
+        .find(|p| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })?;
+    Some(FOUND.get_or_init(|| found).clone())
+}
+
+/// Whether `messages` hold `line`; spaces and breaks are dropped, a rendering wraps.
+pub(crate) fn times_shown(messages: &str, line: &str) -> usize {
+    let flat = |s: &str| s.split_whitespace().collect::<String>();
+    flat(messages).matches(&flat(line)).count()
+}
+
 /// Why the coordinator's chat could not be read: a person helps each in another way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Away {
@@ -37,6 +68,10 @@ pub(crate) enum Away {
     Silent,
     /// The server answered and refused, or there is no token to ask it with.
     Refused,
+    /// A question in the chat has been open for long: nothing is sent into it meanwhile.
+    Question,
+    /// The `t3` program was not found, so nothing can be sent.
+    NoCommand,
 }
 
 /// The server took no connection or gave nothing back in time.
@@ -68,6 +103,13 @@ struct SeatSide {
     last: Mutex<Option<(Place, String)>>,
     /// Since when the chat could not be read, and why at the last try.
     unread: Mutex<Option<(Instant, Away)>>,
+    /// Since when the chat has waited for the person.
+    asked: Mutex<Option<Instant>>,
+    /// A send was due and there was no `t3` to do it with.
+    no_t3: std::sync::atomic::AtomicBool,
+    /// The `t3` program a test gives, by its full path.
+    #[cfg(test)]
+    t3_program: Mutex<Option<PathBuf>>,
     feed: OnceLock<watch::Sender<Shot>>,
     /// What is wrong now with the file, the server, or a second coordinator: each is read every
     /// two seconds and said when it begins or changes, not each time.
@@ -106,6 +148,10 @@ impl Joined {
                 server: Mutex::new(None),
                 last: Mutex::new(None),
                 unread: Mutex::new(None),
+                asked: Mutex::new(None),
+                no_t3: Default::default(),
+                #[cfg(test)]
+                t3_program: Mutex::new(None),
                 feed: OnceLock::new(),
                 file_wrong: Said::default(),
                 server_wrong: Said::default(),
@@ -118,7 +164,7 @@ impl Joined {
     pub(super) async fn call(&self, method: &str, p: Value) -> Result<Value> {
         let target = p["target"].as_str().or_else(|| p["pane_id"].as_str());
         if target == Some(SEAT_PANE) {
-            return self.seat.call(method).await;
+            return self.seat.call(method, &p).await;
         }
         let mut answer = Box::pin(super::herdr_call(&self.agents, method, p)).await?;
         if method == "agent.list"
@@ -149,10 +195,28 @@ impl Joined {
     }
 
     pub(super) fn away(&self) -> Option<Away> {
+        let long = |since: Instant| since.elapsed() >= AWAY_AFTER;
         let unread = *self.seat.unread.lock().unwrap();
-        unread
-            .filter(|(since, _)| since.elapsed() >= AWAY_AFTER)
-            .map(|(_, why)| why)
+        if let Some((since, why)) = unread
+            && long(since)
+        {
+            return Some(why);
+        }
+        if self.seat.asked.lock().unwrap().is_some_and(long) {
+            return Some(Away::Question);
+        }
+        let no_t3 = self.seat.no_t3.load(std::sync::atomic::Ordering::Relaxed);
+        no_t3.then_some(Away::NoCommand)
+    }
+
+    #[cfg(test)]
+    pub(super) fn give_t3(&self, program: PathBuf) {
+        *self.seat.t3_program.lock().unwrap() = Some(program);
+    }
+
+    /// `Mux::question` of the chat: `Clear` only when it is proved idle.
+    pub(super) async fn question(&self) -> Question {
+        self.seat.question().await
     }
 
     pub(super) async fn subscribe(&self, subs: &Value) -> Result<super::herdr::Sub> {
@@ -241,6 +305,13 @@ impl SeatSide {
                 (unread.map_or_else(Instant::now, |(since, _)| since), why)
             });
         }
+        {
+            let mut asked = self.asked.lock().unwrap();
+            *asked = match status {
+                Ok(Some("blocked")) => asked.or_else(|| Some(Instant::now())),
+                _ => None,
+            };
+        }
         let status = match status {
             Ok(Some(status)) => status,
             // Archived, or not found: proof that the chat is over.
@@ -280,8 +351,93 @@ impl SeatSide {
         })
     }
 
-    async fn call(&self, method: &str) -> Result<Value> {
+    /// The seated chat with the attempt that seated it.
+    fn seated(&self) -> Option<(String, Place, String)> {
+        match crate::seat::read(&self.data_dir) {
+            Read::Seat(s) => match s.at {
+                At::Seated { place, thread } if place.session == self.session => {
+                    Some((s.attempt, place, thread))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    async fn question(&self) -> Question {
+        let Some((_, place, thread)) = self.seated() else {
+            return Question::Unread;
+        };
+        let Ok(t3) = self.server(&place) else {
+            return Question::Unread;
+        };
+        within_limit(async { Ok(t3.idle_proved(&thread).await) })
+            .await
+            .unwrap_or(Question::Unread)
+    }
+
+    fn t3_program(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        return self.t3_program.lock().unwrap().clone();
+        #[cfg(not(test))]
+        find_t3()
+    }
+
+    /// Sends `text` to the seated chat and waits until its messages show it. `NotTaken` says
+    /// nothing was sent; any other error leaves it unknown.
+    async fn send(&self, text: &str) -> Result<Value> {
+        let not_taken = |why: &str| anyhow::Error::from(NotTaken(why.to_string()));
+        let Some(t3) = self.t3_program() else {
+            self.no_t3.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(not_taken("no `t3` program found"));
+        };
+        self.no_t3
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let seated = self.seated();
+        if self.question().await != Question::Clear {
+            return Err(not_taken("the chat is not proved idle"));
+        }
+        // Read again, right before the send: after a move back nothing goes into the old chat.
+        let Some((attempt, place, thread)) = self.seated() else {
+            return Err(not_taken("no chat is seated"));
+        };
+        if seated.is_none_or(|(a, _, t)| a != attempt || t != thread) {
+            return Err(not_taken("the seat changed"));
+        }
+        let server = self.server(&place)?;
+        let before = times_shown(&within_limit(server.transcript(&thread)).await?, text);
+        let mut send = tokio::process::Command::new(&t3);
+        send.args(["thread", "send", &thread, text])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let out = tokio::time::timeout(SEND_LIMIT, send.output())
+            .await
+            .map_err(|_| anyhow::anyhow!("`t3 thread send` gave no answer"))??;
+        if !out.status.success() {
+            bail!(
+                "`t3 thread send` failed: {}",
+                crate::cmdline::tail_bytes(&String::from_utf8_lossy(&out.stderr), 400)
+            );
+        }
+        let until = Instant::now() + SHOWN_LIMIT;
+        loop {
+            if let Ok(messages) = within_limit(server.transcript(&thread)).await
+                && times_shown(&messages, text) > before
+            {
+                return Ok(json!({ "saw_state": "working" }));
+            }
+            if Instant::now() >= until {
+                bail!("sent, and the chat's messages do not show it");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    async fn call(&self, method: &str, p: &Value) -> Result<Value> {
         match method {
+            "agent.prompt" => {
+                self.send(p["text"].as_str().unwrap_or_default()).await
+            }
             "agent.get" => match self.panes().await.get(SEAT_PANE) {
                 Some(p) => Ok(json!({ "agent": self.info(p) })),
                 None => Err(NotTaken(format!("pane_not_found: {SEAT_PANE}")).into()),
@@ -296,7 +452,7 @@ impl SeatSide {
             }
             "pane.process_info" => bail!("unknown_method: a T3 Code chat has no process"),
             _ => Err(NotTaken(format!(
-                "unknown_method: {method} on the coordinator's chat, which is only read"
+                "unknown_method: {method} on the coordinator's chat, which is only read and written to"
             ))
             .into()),
         }

@@ -26,7 +26,7 @@ pub(crate) mod view;
 pub(crate) use herdr::{
     HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
 };
-pub(crate) use joined::{Away, Joined};
+pub(crate) use joined::{Away, Joined, SEAT_PANE, times_shown};
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
 #[cfg(test)]
 pub(crate) use t3code::tests::{SIGNED_OUT, serve, signed_out};
@@ -104,6 +104,14 @@ impl Mux {
 
     pub(crate) fn is_herdr(&self) -> bool {
         matches!(self.agents(), Mux::Herdr(_))
+    }
+
+    /// The `t3` program the coordinator's chat is written to with, by its full path.
+    #[cfg(test)]
+    pub(crate) fn give_t3(&self, program: PathBuf) {
+        if let Mux::Joined(j) = self {
+            j.give_t3(program);
+        }
     }
 
     /// Whether the coordinator sits in a chat whose server has been silent for long: nobody
@@ -191,8 +199,7 @@ impl Mux {
     pub(crate) async fn question(&self, pane: &str) -> Question {
         match self {
             Mux::T3Code(t) => t.question(pane).await,
-            // The coordinator's chat beside another multiplexer is only read (#2227): a send
-            // into it is refused, so none answers anything. The build that sends reads it here.
+            Mux::Joined(j) if pane == joined::SEAT_PANE => j.question().await,
             Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::Joined(_) => Question::Clear,
         }
     }

@@ -740,6 +740,42 @@ impl T3Code {
         }
     }
 
+    /// Whether a text sent to `thread` now would start its next turn and nothing else (the
+    /// coordinator's seat, `mux/joined.rs`): proved only when the list says no question is
+    /// waiting, the thread itself says no request is pending, and neither says it is at work.
+    /// 0.1.17 gives each field in one of the two only; a missing one proves nothing.
+    pub(super) async fn idle_proved(&self, thread: &str) -> Question {
+        let Ok(listed) = self.threads().await else {
+            return Question::Unread;
+        };
+        let Some(listed) = listed.iter().find(|t| t["threadId"] == json!(thread)) else {
+            return Question::Unread;
+        };
+        let Ok(read) = self
+            .tool("t3_thread_read", json!({"threadId": thread, "limit": 1}))
+            .await
+        else {
+            return Question::Unread;
+        };
+        let read = &read["thread"];
+        let waiting = listed["waitingForInput"].as_bool();
+        let pending = read["pendingRequestCount"].as_u64();
+        if waiting == Some(true) || pending > Some(0) {
+            return Question::Open;
+        }
+        let at_rest = |t: &Value| {
+            matches!(
+                status_of(t["status"].as_str().unwrap_or_default(), false),
+                "idle" | "done"
+            )
+        };
+        if waiting == Some(false) && pending == Some(0) && at_rest(listed) && at_rest(read) {
+            Question::Clear
+        } else {
+            Question::Unread
+        }
+    }
+
     /// Why the latest run of `thread` failed: the text of its `error` item, which only the
     /// `activity` view of a thread holds.
     async fn failure_reason(&self, thread: &str) -> Result<String> {
