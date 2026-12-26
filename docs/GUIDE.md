@@ -618,8 +618,8 @@ its team, and per day and model. It takes the last 14 days, or `--since`; the st
 newest 90 days that hold something. Output and all input stand apart and are never added;
 `--parts` shows input as new input, cache write and cache read, and `--json` gives everything, all
 tasks included. A lead's row holds the rows of the leads under it. A reviewer's task has its own
-row. A `*` marks a partial total, and the lines under the tables say why. Claude Code is the one
-program counted so far.
+row. A `*` marks a partial total, and the lines under the tables say why. Claude Code and Codex are the
+programs counted so far.
 
 ### What the cleanups freed
 
