@@ -58,6 +58,8 @@ pub struct Hub {
     images: Option<PathBuf>,
     /// Where the board's uploaded files are kept (#1713); `None`: nowhere.
     files: Option<PathBuf>,
+    /// `[hub] pane_message_field`, told to the board's page.
+    pane_message_field: bool,
     /// The phones this hub listens for (#1853); `None`: none.
     phones: Option<phones::Door>,
     /// The hosts that said they bring those files to their agents, and when.
@@ -371,6 +373,7 @@ impl Hub {
             stats_folds: 0,
             local: panes::Local::default(),
             instance: None,
+            pane_message_field: false,
         })
     }
 
@@ -614,6 +617,17 @@ impl Hub {
                 "no agent {}: it never came up or was asked for here",
                 m.to
             )));
+        }
+        // A `CARD` tell is the fleet's word that a card waits (#2173): no agent or person
+        // writes it.
+        if let Known::MsgSent(m) = &e.body
+            && m.kind
+                .eq_ignore_ascii_case(crate::event::TellKind::Card.wire())
+            && e.actor.kind != ActorKind::Host
+        {
+            return Err(Reject::Forbidden(
+                "a CARD tell is written by the fleet's hosts alone".into(),
+            ));
         }
         // An answer to a board task: refused here with the reason, not merely passed over (#1902).
         if let Some(why) = self.state.refuses_board_answer(&e.clone().into_event()) {
@@ -2034,7 +2048,7 @@ pub async fn serve(
     db: &Path,
     hub_file: Option<&Path>,
     tokens: Tokens,
-    open_asks: bool,
+    switches: crate::fleet_config::HubConfig,
     host: String,
     instance: String,
     phones: Option<crate::fleet_config::PhonesConfig>,
@@ -2081,6 +2095,7 @@ pub async fn serve(
         .with_images(images)
         .with_files(db.with_file_name("files"));
     hub.local.host = host;
+    hub.pane_message_field = switches.pane_message_field;
     hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
     hub.send_due(chrono::Utc::now());
@@ -2120,7 +2135,7 @@ pub async fn serve(
     let local = format!("http://{}", hub_file_addr(&bound)?);
     // No token in the URL: it would sit in the opener's argv, which every local user can read.
     // The browser has it from `agent-fleet ui`; without it the page asks for it.
-    let opener = open_asks.then(|| format!("{local}/#tab=inbox"));
+    let opener = switches.open_asks.then(|| format!("{local}/#tab=inbox"));
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
@@ -2746,6 +2761,9 @@ fn board_json(
     if let Some(goals) = goals::board(s, &hub.goal_presses.held, now) {
         put(&mut body, b",\"goals\":", &goals)?;
     }
+    if hub.pane_message_field {
+        put(&mut body, b",\"pane_message_field\":", &true)?;
+    }
     put(
         &mut body,
         b",\"task_window\":",
@@ -3172,7 +3190,7 @@ async fn get_stats(AxState(hub): AxState<Shared>, Query(q): Query<Window>) -> Re
     {
         return stats_response(&hub, (**log).clone());
     }
-    // The window fold deserializes every row of the log — seconds on a fleet's log. It runs on
+    // A long window deserializes much of the log — seconds on a fleet's log. It runs on
     // a blocking thread with the gate's guard riding in the closure, so a caller going away
     // never lets a second fold stack on; for a file-backed hub it reads a read-only twin of
     // the log, so it holds neither a worker nor the hub lock.
@@ -3199,35 +3217,23 @@ fn stats_response(hub: &Shared, log: Value) -> Response {
     }
 }
 
-/// The log's share of `GET /stats` — the window fold where the log is: on a read-only twin of
-/// a file-backed store, so it never sits inside the lock; a store with no file (tests) reads
-/// the live one under it.
+/// The log's share of `GET /stats`: the window's part of the log, on a read-only twin of a
+/// file-backed store, so it never sits inside the lock; a store with no file (tests) reads the
+/// live one under it.
 fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     let (db, state) = {
         let mut h = hub.lock().unwrap();
         h.stats_folds += 1;
         (h.db.clone(), h.state.clone())
     };
+    let mut fold = stats::Window::new(chrono::Utc::now(), window);
+    let from = fold.read_from_ms();
+    let mut read = |s: &Store| s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| fold.add(e, at));
     match db {
-        Some(db) => {
-            let store = Store::open_readonly(&db)?;
-            Ok(json!(stats::compute(
-                &store.all_with_arrival()?,
-                &state,
-                chrono::Utc::now(),
-                window,
-            )))
-        }
-        None => {
-            let h = hub.lock().unwrap();
-            Ok(json!(stats::compute(
-                &h.store.all_with_arrival()?,
-                &state,
-                chrono::Utc::now(),
-                window,
-            )))
-        }
+        Some(db) => read(&Store::open_readonly(&db)?)?,
+        None => read(&hub.lock().unwrap().store)?,
     }
+    Ok(json!(fold.finish(&state)))
 }
 
 /// The space retires and sweeps freed (#1715). The first answer reads every record of the log
@@ -5341,6 +5347,45 @@ mod tests {
         assert!(answer.contains("a title of o/b"), "{answer}");
     }
 
+    /// #2339: `/stats` parses what arrived since the window (and the margin before it), not the
+    /// whole log.
+    #[test]
+    fn stats_reads_the_window_and_not_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let store = Store::open(&db).unwrap();
+        store
+            .bulk(&(0..3).map(task_event).collect::<Vec<_>>())
+            .unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let now = chrono::Utc::now();
+        let ago = |s: i64| now.timestamp_millis() - s * 1000;
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        // An old row no reader of this window may parse; then one that a clock 2 minutes ahead
+        // stamped inside the window though it arrived before it.
+        raw.execute(
+            "UPDATE events SET at = ?1, json = 'no json' WHERE seq = 1",
+            [ago(7200)],
+        )
+        .unwrap();
+        let mut early = task_event(1);
+        early.ts = now - chrono::Duration::seconds(3500);
+        raw.execute(
+            "UPDATE events SET at = ?1, json = ?2 WHERE seq = 2",
+            rusqlite::params![ago(3720), serde_json::to_string(&early).unwrap()],
+        )
+        .unwrap();
+        let mut late = task_event(2);
+        late.ts = now;
+        raw.execute(
+            "UPDATE events SET json = ?1 WHERE seq = 3",
+            [serde_json::to_string(&late).unwrap()],
+        )
+        .unwrap();
+        let log = log_fold(&shared, chrono::Duration::seconds(3600)).unwrap();
+        assert_eq!(log["events"], 2, "{log}");
+    }
+
     /// #774: `/stats` folds the whole log; on a fleet's log that is seconds, all of it spent
     /// holding the hub lock if the fold reads the live store. A board poll must not wait on it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5792,6 +5837,19 @@ mod tests {
         let app = router(h, "tok".into());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, reqwest::Client::new())
+    }
+
+    /// #2093: the page reads the setting off `/board`, and an unset one is not sent.
+    #[tokio::test]
+    async fn the_board_says_when_the_fleet_sets_the_pane_message_field() {
+        for set in [false, true] {
+            let mut h = hub();
+            h.pane_message_field = set;
+            let (base, http) = board_server(h).await;
+            let board = http.get(format!("{base}/board")).bearer_auth("tok");
+            let body: Value = board.send().await.unwrap().json().await.unwrap();
+            assert_eq!(body.get("pane_message_field"), set.then_some(&json!(true)));
+        }
     }
 
     #[tokio::test]
@@ -7119,6 +7177,25 @@ console.log("ok");
         let stale = raise(&mut h, "stale?");
         close(&mut h, root, &stale, None);
         assert!(told(&h, &stale).is_empty());
+    }
+
+    /// #2173: only a host says that a card waits.
+    #[test]
+    fn a_card_tell_from_an_agent_is_refused() {
+        let mut h = hub();
+        for kind in ["CARD", "card"] {
+            let body = Known::MsgSent(event::MsgSent {
+                to: COORDINATOR.into(),
+                kind: kind.into(),
+                reference: "x".into(),
+                text: "press it".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            let e = Envelope::new(agent("agent:h/s/a"), "p", body);
+            let got = h.submit(&serde_json::to_value(e).unwrap());
+            assert!(matches!(got, Err(Reject::Forbidden(_))), "{kind}");
+        }
     }
 
     /// #2173: a chat answer the coordinator writes down closes no card that needs a press.
@@ -8664,7 +8741,7 @@ console.log("ok");
                 &db,
                 Some(&hf),
                 Tokens::new("t".into()),
-                false,
+                Default::default(),
                 "h".into(),
                 "i".into(),
                 None,
@@ -8773,6 +8850,19 @@ console.log("ok");
     /// Whether a hub with this `hub_file` and `[phones]` opened the phones' port, which makes
     /// its key before anything else is served.
     async fn phones_opened(own_db: bool, listen_for_phones: bool) -> bool {
+        // A free port is let go here and bound by the hub later: another test can take it in
+        // between (#2333), so a hub that ends early is said and started again on another.
+        for attempt in 1..=5 {
+            match phones_opened_once(own_db, listen_for_phones).await {
+                Ok(opened) => return opened,
+                Err(e) => eprintln!("hub ended early, attempt {attempt}: {e}"),
+            }
+        }
+        panic!("the hub ended early 5 times");
+    }
+
+    /// `Err`: what `serve` returned before it answered.
+    async fn phones_opened_once(own_db: bool, listen_for_phones: bool) -> Result<bool, String> {
         let dir = tempfile::tempdir().unwrap();
         let free = || {
             std::net::TcpListener::bind("127.0.0.1:0")
@@ -8787,30 +8877,38 @@ console.log("ok");
             name: None,
         });
         let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        // This hub's own, so that no other test's hub on the port is taken for it.
+        let token = dir.path().display().to_string();
+        let tokens = Tokens::new(token.clone());
         let task = tokio::spawn(async move {
             serve(
                 &[board],
                 &db,
                 own_db.then_some(hub_file.as_path()),
-                Tokens::new("t".into()),
-                false,
+                tokens,
+                Default::default(),
                 "h".into(),
                 "i".into(),
                 phones,
             )
             .await
         });
-        let page = format!("http://{board}/");
+        let state = reqwest::Client::new()
+            .get(format!("http://{board}/state"))
+            .bearer_auth(token);
         for _ in 0..500 {
-            if reqwest::get(&page).await.is_ok() {
-                break;
+            if task.is_finished() {
+                return Err(format!("{:?}", task.await));
+            }
+            let ours = state.try_clone().unwrap().send().await;
+            if ours.is_ok_and(|r| r.status().is_success()) {
+                let opened = dir.path().join("phone-key").exists();
+                task.abort();
+                return Ok(opened);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(reqwest::get(&page).await.is_ok(), "the hub serves");
-        let opened = dir.path().join("phone-key").exists();
-        task.abort();
-        opened
+        panic!("the hub runs and does not answer");
     }
 
     #[tokio::test]
@@ -8834,7 +8932,7 @@ console.log("ok");
                 &dir.path().join("h.db"),
                 Some(&dir.path().join("hub")),
                 Tokens::new("t".into()),
-                false,
+                Default::default(),
                 "h".into(),
                 "i".into(),
                 None,

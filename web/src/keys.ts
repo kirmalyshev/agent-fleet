@@ -15,6 +15,8 @@ export type Key = {
   to?: string;
   label: string;
   group: string;
+  /** The pane's message field has it, so where there is none it is not listed. */
+  isOfField?: true;
   /** Left out where the place's own component handles the key. */
   does?: Does;
 };
@@ -56,7 +58,7 @@ export const KEYS: Key[] = [
   {place: 'talk', press: ['alt+j'], label: 'Next agent that waits for you', group: 'In Panes'},
   {place: 'talk', press: ['alt+backquote'], label: 'Back to the previous agent', group: 'In Panes'},
   {place: 'talk', press: ['alt+t'], label: 'Focus the terminal', group: 'In Panes'},
-  {place: 'talk', press: ['alt+i'], label: 'Focus the composer', group: 'In Panes'},
+  {place: 'talk', press: ['alt+i'], label: 'Focus the composer', group: 'In Panes', isOfField: true},
   {place: 'talk', press: ['alt+u'], label: 'Read back, or jump to live', group: 'In Panes'},
   {place: 'reading', press: ['mod+f'], label: 'Find, while reading back', group: 'In Panes'},
   {place: 'talk', press: ['alt+/'], label: 'All keys, from the terminal too', group: 'In Panes'},
