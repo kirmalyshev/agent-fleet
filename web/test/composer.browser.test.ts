@@ -563,3 +563,89 @@ off('a pane that is only read has the button that attaches, with no message fiel
   await open(page, {isReadOnly: true});
   await page.locator('[data-pane-view]').getByRole('button', {name: 'Add files'}).waitFor();
 });
+
+/** A pane with a file on its way to the hub, which `land` answers. */
+async function uploadingA(page: Page) {
+  let land = (_: {status?: number; json: object}) => {};
+  const answer = new Promise<{status?: number; json: object}>(done => (land = done));
+  await page.route(/\/files\?name=/, async route => route.fulfill(await answer));
+  const pane = await open(page);
+  await page.locator('[data-pane-view] input[type=file]').setInputFiles({name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('a')});
+  await page.locator('[data-attached="uploading"]').waitFor();
+  await terminal(page);
+  const sent = () => pane.said.filter(m => m.type !== 'probe').map(m => (m.type === 'file' ? 'file' : m.text));
+  /** `x`, Enter, `y`: the Enter and what follows it wait. */
+  const enter = async () => {
+    await page.keyboard.type('x');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('y');
+    await page.locator('[data-held-enter]').waitFor();
+    assert.deepEqual(sent(), ['x']);
+  };
+  const uploaded = () => land({json: {file: 'f.txt', name: 'a.txt', marker: 'm'}});
+  return {pane, sent, enter, uploaded, fail: () => land({status: 400, json: {error: 'the disk is full'}})};
+}
+
+test1440('Enter waits for the file that uploads, then goes after its path, with what was typed behind it', async page => {
+  const {pane, sent, enter, uploaded} = await uploadingA(page);
+  await enter();
+  uploaded();
+  await arrived(pane.said, 4);
+  assert.deepEqual(sent(), ['x', 'file', '\r', 'y']);
+  await page.locator('[data-held-enter]').waitFor({state: 'detached'});
+});
+
+test1440('Escape takes the held Enter back, and the file still goes with no Enter', async page => {
+  const {pane, sent, enter, uploaded} = await uploadingA(page);
+  await enter();
+  await page.keyboard.press('Escape');
+  await arrived(pane.said, 3);
+  assert.deepEqual(sent(), ['x', 'y', '\x1b']);
+  uploaded();
+  await arrived(pane.said, 4);
+  await page.waitForTimeout(200);
+  assert.deepEqual(sent(), ['x', 'y', '\x1b', 'file']);
+});
+
+test1440('removing the file takes the held Enter back', async page => {
+  const {pane, sent, enter} = await uploadingA(page);
+  await enter();
+  await page.getByRole('button', {name: 'Remove a.txt'}).click();
+  await arrived(pane.said, 2);
+  await page.waitForTimeout(200);
+  assert.deepEqual(sent(), ['x', 'y']);
+  await page.locator('[data-held-enter]').waitFor({state: 'detached'});
+});
+
+test('an upload that fails sends no Enter, and the page says so', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const {pane, sent, enter, fail} = await uploadingA(page);
+    await enter();
+    fail();
+    await page.getByText('Enter was not sent: a.txt was not uploaded.').first().waitFor();
+    await arrived(pane.said, 2);
+    await page.waitForTimeout(200);
+    assert.deepEqual(sent(), ['x', 'y']);
+  }, /status of 400/));
+
+test1440('a connection lost under a held Enter says it as unsent, and the next one gets none of it', async page => {
+  const {pane, sent, enter, uploaded} = await uploadingA(page);
+  await enter();
+  pane.close();
+  await page.locator('[data-unsent]').getByText('[Enter]y', {exact: false}).waitFor();
+  await page.clock.runFor(2500);
+  await page.getByText('Typing goes to this pane').or(page.getByText('Watching')).first().waitFor();
+  uploaded();
+  await page.waitForTimeout(500);
+  assert.ok(!sent().includes('\r') && !sent().includes('y'), `${sent()}`);
+});
+
+test1440('leaving the pane under a held Enter sends none of it, and says so', async page => {
+  const {sent, enter, uploaded} = await uploadingA(page);
+  await enter();
+  await page.evaluate(() => void (location.hash = 'kanban'));
+  await page.getByText('Not sent to coordinator, left while a file was uploading: [Enter]y').first().waitFor();
+  uploaded();
+  await page.waitForTimeout(300);
+  assert.deepEqual(sent(), ['x']);
+});
