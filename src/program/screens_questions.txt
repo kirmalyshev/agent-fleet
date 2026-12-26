@@ -170,3 +170,16 @@
   ❯ 3. Type something else
 
   enter to submit · esc to cancel
+=====
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Pick
+
+  Which one?
+    1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+    3. [ ] Type something else
+  ❯    Submit
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel

@@ -679,7 +679,8 @@ mod tests {
     }
 
     /// Screens of Claude Code 2.1.358 (#2459): a question with several choices, the cursor on
-    /// each line, at 120, 60, 40 and 28 columns; one of two questions; and a single choice.
+    /// each line, at 120, 60, 40 and 28 columns; one of two questions; a single choice; and, last,
+    /// herdr's `agent.read` with a status line of three lines and auto mode, both hidden by it.
     const QUESTIONS: &str = include_str!("screens_questions.txt");
 
     #[test]
