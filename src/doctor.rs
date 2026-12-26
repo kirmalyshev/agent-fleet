@@ -165,9 +165,31 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .collect()
 }
 
-/// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for it.
+/// How long a move of the coordinator may stand in one state before it is said.
+const MOVE_STUCK: std::time::Duration = std::time::Duration::from_secs(45 * 60);
+
+/// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for
+/// it; or a move has stood still.
 pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
+    let since = || {
+        std::fs::metadata(crate::seat::path(data_dir))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+    };
     match crate::seat::read(data_dir) {
+        crate::seat::Read::Seat(s)
+            if !matches!(s.at, crate::seat::At::Seated { .. })
+                && since().is_some_and(|age| age > MOVE_STUCK) =>
+        {
+            vec![finding(
+                "coordinator-move",
+                "coordinator",
+                "a move of the coordinator stands still: see coordinator-move.log in the data \
+                 folder. `agent-fleet coordinator move --to herdr` takes it back"
+                    .to_string(),
+            )]
+        }
         crate::seat::Read::Unreadable(why) => vec![finding(
             "coordinator-seat",
             "coordinator",

@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
@@ -39,9 +39,15 @@ const AWAY_AFTER: Duration = Duration::from_secs(600);
 const SEND_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 20 });
 const SHOWN_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
+/// No test starts the `t3` of the machine it runs on.
+#[cfg(test)]
+pub(crate) fn find_t3() -> Option<PathBuf> {
+    None
+}
+
 /// The `t3` program, found once: a host run as a service has a short `PATH` (#1901).
 #[cfg(not(test))]
-fn find_t3() -> Option<PathBuf> {
+pub(crate) fn find_t3() -> Option<PathBuf> {
     static FOUND: OnceLock<PathBuf> = OnceLock::new();
     if let Some(found) = FOUND.get() {
         return Some(found.clone());
@@ -161,6 +167,8 @@ struct SeatSide {
     last: Mutex<Option<(Place, String)>>,
     /// Since when the chat could not be read, and why at the last try.
     unread: Mutex<Option<(Instant, Away)>>,
+    /// When a look last found the chat not proved idle, and what it found.
+    busy: Mutex<Option<(Instant, Question)>>,
     /// Since when the chat has waited for the person.
     asked: Mutex<Option<Instant>>,
     /// A send was due and there was no `t3` to do it with.
@@ -211,6 +219,7 @@ impl Joined {
                 server: Mutex::new(None),
                 last: Mutex::new(None),
                 unread: Mutex::new(None),
+                busy: Mutex::new(None),
                 asked: Mutex::new(None),
                 no_t3: Default::default(),
                 #[cfg(test)]
@@ -222,6 +231,31 @@ impl Joined {
                 twice: Said::default(),
             }),
         }
+    }
+
+    /// Whether a move to the chat server of `place` can be made from here: its `t3` program is
+    /// there, and its threads can be listed and read with the token.
+    pub(crate) async fn ready(&self, place: &Place) -> Result<()> {
+        if self.seat.t3_program().is_none() {
+            bail!("no `t3` program: T3 Code puts it in ~/.local/bin at its first start");
+        }
+        let t3 = self.seat.server(place)?;
+        within_limit(t3.thread_status("mcp:none"))
+            .await
+            .context("T3 Code did not answer")?;
+        Ok(())
+    }
+
+    /// Whether this host itself lists `thread` at the chat server of `place`.
+    pub(crate) async fn has_thread(&self, place: &Place, thread: &str) -> bool {
+        let Ok(t3) = self.seat.server(place) else {
+            return false;
+        };
+        matches!(within_limit(t3.thread_status(thread)).await, Ok(Some(_)))
+    }
+
+    pub(crate) fn t3_program(&self) -> Option<PathBuf> {
+        self.seat.t3_program()
     }
 
     /// The agents' multiplexer, and the files of chats that are there.
@@ -292,10 +326,9 @@ impl Joined {
         }
     }
 
-    /// `Mux::question`. A chat is never said to be clear unless its own side was asked, and
-    /// this build asks neither; every other pane is the agents' side's.
+    /// `Mux::question`. A chat is never said to be clear unless its own side was asked: the
+    /// seat's chat is, a taken one is only read here. Every other pane is the agents' side's.
     pub(super) async fn question(&self, pane: &str) -> Question {
-        // The seat's chat is asked; a taken one is only read here.
         if pane == SEAT_PANE {
             return self.seat.question().await;
         }
@@ -502,16 +535,26 @@ impl SeatSide {
         }
     }
 
+    /// Whether the chat can take a line. A look lists every thread, and every pass of the
+    /// delivery loop asks: an answer that sends nothing stands for some seconds. `Clear` is
+    /// never kept, as the send hangs on it.
     async fn question(&self) -> Question {
         let Some((_, place, thread)) = self.seated() else {
             return Question::Unread;
         };
+        if let Some((at, found)) = *self.busy.lock().unwrap()
+            && at.elapsed() < BUSY_HOLDS
+        {
+            return found;
+        }
         let Ok(t3) = self.server(&place) else {
             return Question::Unread;
         };
-        tokio::time::timeout(LOOK_LIMIT, t3.idle_proved(&thread))
+        let found = tokio::time::timeout(LOOK_LIMIT, t3.idle_proved(&thread))
             .await
-            .unwrap_or(Question::Unread)
+            .unwrap_or(Question::Unread);
+        *self.busy.lock().unwrap() = (found != Question::Clear).then(|| (Instant::now(), found));
+        found
     }
 
     fn t3_program(&self) -> Option<PathBuf> {
@@ -588,6 +631,12 @@ fn info(id: &str, pane: &Pane, thread: Option<String>) -> Value {
         "cwd": pane.cwd,
     })
 }
+
+/// How long a look that found the chat busy, or could not tell, is not made again.
+#[cfg(not(test))]
+const BUSY_HOLDS: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const BUSY_HOLDS: Duration = Duration::ZERO;
 
 /// The most the look before a send may take: it is two calls, and nothing is listed with it.
 const LOOK_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 4 });

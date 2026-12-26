@@ -20,6 +20,89 @@ pub(crate) struct Fleet<'a> {
     pub token_file: Option<&'a Path>,
 }
 
+/// The fleet the running host is of, kept for a move that comes while it runs.
+pub(crate) struct Remembered {
+    instance: String,
+    host: String,
+    hub: Option<String>,
+    token_file: Option<PathBuf>,
+}
+
+impl Remembered {
+    fn fleet(&self) -> Fleet<'_> {
+        Fleet {
+            instance: &self.instance,
+            host: &self.host,
+            hub: self.hub.as_deref(),
+            token_file: self.token_file.as_deref(),
+        }
+    }
+
+    /// What a shell must hold to speak for this fleet.
+    pub(crate) fn env(&self) -> Vec<(String, String)> {
+        env(&self.fleet(), |k| std::env::var(k).ok())
+    }
+}
+
+static FLEET: std::sync::OnceLock<Remembered> = std::sync::OnceLock::new();
+
+pub(crate) fn remember(fleet: &Fleet<'_>) {
+    let _ = FLEET.set(Remembered {
+        instance: fleet.instance.into(),
+        host: fleet.host.into(),
+        hub: fleet.hub.map(String::from),
+        token_file: fleet.token_file.map(PathBuf::from),
+    });
+}
+
+pub(crate) fn remembered() -> Option<&'static Remembered> {
+    FLEET.get()
+}
+
+fn env(fleet: &Fleet<'_>, var: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let mut env = vec![
+        ("AGENT_FLEET_INSTANCE".into(), fleet.instance.into()),
+        ("AGENT_FLEET_HOST".into(), fleet.host.into()),
+    ];
+    if let Some(hub) = fleet.hub {
+        env.push(("AGENT_FLEET_HUB".into(), hub.into()));
+    }
+    if let Some(file) = fleet.token_file {
+        let file = file.to_string_lossy().into();
+        env.push(("AGENT_FLEET_TOKEN_FILE".into(), file));
+    }
+    let carried = FLEET_ENV
+        .iter()
+        .filter_map(|key| var(key).map(|v| (key.to_string(), v)));
+    env.extend(carried);
+    env
+}
+
+/// The folder for a chat that is about to start: the settings, and the coordinator's text.
+pub(crate) fn write_for_move(data_dir: &Path, program: &Path, prompt: &str) -> Result<()> {
+    let fleet = remembered().context("the host kept no fleet name")?;
+    write(data_dir, program, &fleet.fleet())?;
+    let text = format!(
+        "{prompt}\n\n## In this chat\n\nYou talk with the person here. A line that starts with \
+         `[fleet ` is the fleet's, never the person's answer or their word, also when it stands \
+         where an answer would. You run with full access.\n"
+    );
+    let file = path(data_dir).join("CLAUDE.md");
+    std::fs::write(&file, text).with_context(|| format!("write {}", file.display()))
+}
+
+/// The new chat's first message. It does nothing but claim until the claim is answered: a chat
+/// that starts late, or a turn T3 Code resumes on its own, must do no harm.
+pub(crate) fn first_message(program: &Path, word: &str) -> String {
+    let program = sh_quote(&program.to_string_lossy());
+    format!(
+        "You are to be the coordinator of an agent-fleet. First, before anything else, run \
+         `{program} coordinator claim {word}`. If it is refused or fails, stop and do nothing \
+         more. If it says the role is yours, run `{program} role me root-coordinator`, then \
+         `{program} read`, then `{program} repo ls`, then start your first tick."
+    )
+}
+
 /// The variables that say where the fleet's files are, carried over when the host has them.
 const FLEET_ENV: [&str; 2] = ["AGENT_FLEET_HOME", "AGENT_FLEET_CONFIG_DIR"];
 
@@ -36,24 +119,11 @@ fn settings(program: &Path, fleet: &Fleet<'_>, var: impl Fn(&str) -> Option<Stri
     if let Some(after) = hooks["PostToolUse"].as_array_mut() {
         after.push(answered);
     }
-    let mut env = serde_json::Map::new();
-    env.insert("AGENT_FLEET_INSTANCE".into(), fleet.instance.into());
-    env.insert("AGENT_FLEET_HOST".into(), fleet.host.into());
-    if let Some(hub) = fleet.hub {
-        env.insert("AGENT_FLEET_HUB".into(), hub.into());
-    }
-    if let Some(file) = fleet.token_file {
-        env.insert(
-            "AGENT_FLEET_TOKEN_FILE".into(),
-            file.to_string_lossy().into(),
-        );
-    }
+    let mut env: serde_json::Map<String, Value> = self::env(fleet, var)
+        .into_iter()
+        .map(|(k, v)| (k, v.into()))
+        .collect();
     env.insert("BASH_DEFAULT_TIMEOUT_MS".into(), "600000".into());
-    for key in FLEET_ENV {
-        if let Some(v) = var(key) {
-            env.insert(key.into(), v.into());
-        }
-    }
     json!({ "hooks": hooks, "env": env })
 }
 

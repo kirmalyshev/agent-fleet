@@ -1187,6 +1187,24 @@ pub fn failure_recipients(s: &State, at_shell: bool) -> Vec<String> {
     out
 }
 
+/// Ends the session at rest in `pane` for good, as the first half of a swap: `/exit`, its
+/// dialog answered, and nothing left to wait for past the exit wait.
+pub(crate) async fn end_session(sock: &Mux, pane: &str) -> Result<()> {
+    let w = Waits {
+        exit: Duration::from_secs(5 * 60),
+        gone: Duration::ZERO,
+        ..WAITS
+    };
+    herdr_call(
+        sock,
+        "agent.prompt",
+        json!({ "target": pane, "text": "/exit" }),
+    )
+    .await
+    .context("ask it to /exit")?;
+    leave(sock, pane, &w, None, None).await
+}
+
 async fn swap(
     sock: &Mux,
     pane: &str,

@@ -37,6 +37,7 @@ mod presence;
 mod quota;
 mod restart;
 mod retire;
+mod seat_move;
 mod starts;
 mod succession;
 mod tokens;
@@ -215,6 +216,8 @@ pub(crate) struct Host {
     /// The retires this process runs now, by `<host>:<path>` and attempt: one not here is
     /// nobody's (`LiveRetire`).
     retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
+    /// The step of a coordinator's move that runs (#2227).
+    moving: seat_move::Moving,
     /// When the last worktree scan that every repository answered began, set once that scan's
     /// `worktree.state` and `worktree.gone` events are published: `host.health` sends it, so
     /// a reader finds a tree missing from the fold gone (#801).
@@ -645,6 +648,7 @@ impl Host {
             replica: Mutex::new(replica),
             view: Mutex::default(),
             retiring_live: Mutex::default(),
+            moving: Default::default(),
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
             sessions,

@@ -2500,6 +2500,24 @@ the `|| true` keeps an old binary from blocking the program it hooks.
   "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ] } }
 ```
 
+**Moving the coordinator (#2227).** `agent-fleet coordinator move --to t3code` is a person's
+command at a terminal: it checks, asks for a `yes` that names full access, and writes the seat
+`agreed`. It is refused unless the hub (the `x-agent-fleet-build` header of `/state`) and every
+live host run the command's build, the agents are in herdr, no rotation or crash return is under
+way, and the T3 Code app runs, started outside a terminal pane. The running host does the rest and
+is the only writer of the seat from then on:
+
+| Seat | The host does | Next |
+| --- | --- | --- |
+| `agreed` | checks T3 Code answers, waits for rest, `/exit` | `old_ended`; `home` if it cannot |
+| `old_ended` | pane closed; writes the chat's folder, a one-time word, `t3 thread start` | `starting`; `returning` |
+| `starting` | waits for `coordinator claim <word>` from the chat, and lists the chat itself | `seated`; `returning` after 10 min |
+| `returning` | starts the coordinator in herdr, as a person does | the file is removed |
+
+`coordinator move --to herdr` is the way back and asks no build. `coordinator-move.log` in the
+data dir says what the host did; a state that stands for 45 min is a `coordinator-move` finding
+of `doctor`. Before a rollback to an older agent-fleet, move back first.
+
 **Tells into the coordinator's chat (#2227).** While the seat file says `seated`, the host makes
 `coordinator-chat/.claude/settings.json` in its data dir (the T3 Code project of the chat): the
 coordinator's hooks, calling the program by the path that outlives an update, the instance's

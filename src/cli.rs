@@ -4,6 +4,7 @@
 pub(crate) mod assess;
 pub(crate) mod chat;
 pub(crate) mod coordinator;
+pub(crate) mod coordinator_move;
 pub(crate) mod ctx;
 pub(crate) mod found;
 pub(crate) mod gate;
@@ -1087,6 +1088,16 @@ pub(crate) enum CoordinatorCmd {
         #[arg(long, conflicts_with = "dry_run")]
         baseline: bool,
     },
+    /// Move the coordinator into a T3 Code chat, or back. A person types it at a terminal: the
+    /// chat runs with full access. The other agents stay where they are.
+    Move {
+        /// Where to: `t3code`, or `herdr` to come back.
+        #[arg(long, value_parser = ["t3code", "herdr"])]
+        to: String,
+    },
+    /// What the new coordinator chat runs first.
+    #[command(hide = true)]
+    Claim { word: String },
 }
 
 #[derive(Subcommand)]

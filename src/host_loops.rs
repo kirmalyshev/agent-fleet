@@ -71,6 +71,7 @@ async fn requests_loop(host: Arc<Host>) {
         crate::retire::serve(&host, &mut retire_served).await;
         crate::leftovers::serve_giveups(&host, &mut giveups_taken).await;
         host.restarts_serve().await;
+        host.seat_move_serve();
         crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
         host.successions(state, &mut successions_failed).await;

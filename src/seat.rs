@@ -3,11 +3,12 @@
 //! file means it sits where it always did. A key of `fleet.toml` would not do: an older binary
 //! refuses a key it does not know.
 //!
-//! This build only reads the file. The command that moves the coordinator writes it, by the one
-//! table of [`At::can_become`], and removes it once the coordinator holds the role at home
-//! again: no file and `home` read the same. What each state means for a host that starts in it:
+//! `coordinator move` writes the first state after the person's yes; the running host writes
+//! every later one (`crate::seat_move`), by the one table of [`At::can_become`], and removes
+//! the file once the coordinator holds the role at home again: no file and `home` read the
+//! same. What is due in each state, also for a host that starts in it:
 //!
-//! | state | the chat in the host's list | what is due, by the move (not built yet) |
+//! | state | the chat in the host's list | what is due |
 //! | --- | --- | --- |
 //! | `home` | no | nothing |
 //! | `agreed` | no | old coordinator still up: `home`; proved ended: `old_ended` |
@@ -21,7 +22,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 const FILE: &str = "coordinator-seat.json";
@@ -68,7 +69,6 @@ pub(crate) enum At {
     },
 }
 
-#[allow(dead_code, reason = "the move (#2227) writes; this build reads")]
 impl At {
     /// The moves a writer may make.
     fn can_become(&self, to: &At) -> bool {
@@ -96,7 +96,6 @@ pub(crate) struct Seat {
     pub at: At,
 }
 
-#[allow(dead_code, reason = "the move (#2227) writes; this build reads")]
 impl Seat {
     /// The first write of a move: the person said yes, under a new attempt.
     pub(crate) fn begin(place: Place) -> Seat {
@@ -162,6 +161,83 @@ pub(crate) fn read(data_dir: &Path) -> Read {
         Ok(seat) => Read::Seat(seat),
         Err(e) => unreadable(e.to_string()),
     }
+}
+
+const LOCK: &str = "coordinator-seat.lock";
+const CLAIM: &str = "coordinator-claim.json";
+
+/// Taken by whoever writes the first state of a move, and by whoever starts a coordinator after
+/// a crash (#2215): each reads what the other wrote before it writes its own.
+pub(crate) fn lock(data_dir: &Path) -> Result<crate::lock::Held> {
+    crate::lock::lock_blocking(&data_dir.join(LOCK))
+}
+
+fn replace(data_dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
+    let tmp = data_dir.join(format!(".{name}.tmp"));
+    let file = data_dir.join(name);
+    std::fs::write(&tmp, serde_json::to_vec(value)?)
+        .and_then(|()| std::fs::rename(&tmp, &file))
+        .with_context(|| format!("write {}", file.display()))
+}
+
+fn gone(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(crate) fn write(data_dir: &Path, seat: &Seat) -> Result<()> {
+    replace(data_dir, FILE, seat)
+}
+
+/// The end of a move that ends at home.
+pub(crate) fn remove(data_dir: &Path) -> Result<()> {
+    gone(&data_dir.join(CLAIM))?;
+    gone(&path(data_dir))
+}
+
+/// What the new chat says of itself, from its own shell. The host reads it and writes the seat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Claim {
+    pub attempt: String,
+    pub thread: String,
+}
+
+/// Takes `word` for the chat this process runs in. Refused for a chat of an earlier move, and
+/// for every shell that has a pane's mark.
+pub(crate) fn claim(
+    data_dir: &Path,
+    word: &str,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    let _held = lock(data_dir)?;
+    if PANE_MARKS
+        .iter()
+        .any(|k| var(k).is_some_and(|v| !v.is_empty()))
+    {
+        bail!("this shell is a terminal program's pane, not a T3 Code chat's");
+    }
+    let Some(thread) = var(THREAD_VAR).filter(|v| !v.is_empty()) else {
+        bail!("this is no T3 Code chat: {THREAD_VAR} is not set");
+    };
+    match read(data_dir) {
+        Read::Seat(Seat {
+            attempt,
+            at: At::Starting { word: want, .. },
+            ..
+        }) if want == word => replace(data_dir, CLAIM, &Claim { attempt, thread }),
+        _ => bail!("no move waits for this word"),
+    }
+}
+
+/// The claim of the move `attempt`, if its chat made one.
+pub(crate) fn claimed(data_dir: &Path, attempt: &str) -> Option<String> {
+    let text = std::fs::read_to_string(data_dir.join(CLAIM)).ok()?;
+    let claim: Claim = serde_json::from_str(&text).ok()?;
+    (claim.attempt == attempt).then_some(claim.thread)
 }
 
 /// The coordinator's name, in the chat as in a pane.
@@ -253,12 +329,67 @@ pub(crate) enum MayStart {
     Unreadable(String),
 }
 
-#[allow(dead_code, reason = "#2215's starter is the caller")]
 pub(crate) fn may_start_coordinator(data_dir: &Path) -> MayStart {
     match read(data_dir) {
         Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => MayStart::Yes,
         Read::Seat(_) => MayStart::No,
         Read::Unreadable(why) => MayStart::Unreadable(why),
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    #[test]
+    fn a_word_is_claimed_once_by_a_chat_of_this_move_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let place = Place {
+            session: "s".into(),
+            program: "claude".into(),
+            url: "u".into(),
+            token_file: "t".into(),
+        };
+        let chat = |k: &str| (k == THREAD_VAR).then(|| "th".to_string());
+        assert!(claim(data, "w", chat).is_err(), "no file");
+        let agreed = Seat::begin(place.clone());
+        let old = agreed
+            .advance(&agreed.attempt, At::OldEnded(place.clone()))
+            .unwrap();
+        let starting = old
+            .advance(
+                &old.attempt,
+                At::Starting {
+                    place: place.clone(),
+                    word: "w".into(),
+                },
+            )
+            .unwrap();
+        write(data, &starting).unwrap();
+        assert!(claim(data, "old-word", chat).is_err());
+        let in_pane = |k: &str| (k == THREAD_VAR || k == "TMUX_PANE").then(|| "th".to_string());
+        assert!(claim(data, "w", in_pane).is_err());
+        assert!(claim(data, "w", |_| None).is_err());
+        assert_eq!(claimed(data, &starting.attempt), None);
+        claim(data, "w", chat).unwrap();
+        assert_eq!(claimed(data, &starting.attempt).as_deref(), Some("th"));
+        assert_eq!(claimed(data, "another"), None);
+        // Returned meanwhile: a chat that comes late is refused.
+        let returning = starting
+            .advance(
+                &starting.attempt,
+                At::Returning {
+                    place,
+                    thread: None,
+                },
+            )
+            .unwrap();
+        write(data, &returning).unwrap();
+        assert!(claim(data, "w", chat).is_err());
+        remove(data).unwrap();
+        assert_eq!(read(data), Read::Missing);
+        assert_eq!(claimed(data, &starting.attempt), None);
     }
 }
 

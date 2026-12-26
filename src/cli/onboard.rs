@@ -26,7 +26,7 @@ mod steps;
 mod stop;
 
 pub(crate) use run::Agreed;
-pub(crate) use steps::Answers;
+pub(crate) use steps::{Answers, strongest_model};
 
 /// What `setup --guide` prints: built in, so it is as old as the program that prints it.
 pub(crate) const GUIDE: &str = include_str!("../../docs/SETUP-GUIDE.md");

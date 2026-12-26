@@ -82,6 +82,7 @@ mod scan;
 mod scorecard;
 mod scratch_host;
 mod seat;
+mod seat_move;
 mod setup;
 mod shipped;
 mod shown;
@@ -544,6 +545,19 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             cmd: Some(CoordinatorCmd::Tick { .. }),
             ..
         } => return cli::coordinator::tick(&ctx).await,
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Move { to }),
+            ..
+        } => {
+            return match to.as_str() {
+                "t3code" => cli::coordinator_move::into_chat(&ctx).await,
+                _ => cli::coordinator_move::back(&ctx).await,
+            };
+        }
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Claim { word }),
+            ..
+        } => return cli::coordinator_move::claim(&ctx, word).await,
         Cmd::Hub { listen, db, check } => {
             if *check {
                 let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
@@ -742,6 +756,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     hub: ctx.cli.hub.as_deref(),
                     token_file: ctx.cli.token_file.as_deref(),
                 };
+                chat_folder::remember(&fleet);
+                cmdline::note_running_build(&cfg.data_dir);
                 chat_folder::write_if_seated(&cfg.data_dir, &exe, &fleet)
             }) {
                 eprintln!("agent-fleet host: the coordinator's chat folder: {e:#}");
