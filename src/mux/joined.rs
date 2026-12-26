@@ -19,11 +19,10 @@ use tokio::sync::watch;
 
 use super::t3code::Unanswered;
 use super::{Mux, NotTaken, Pane, Panes, Shot, T3Code, T3Settings};
-use crate::seat::{At, Place, Read};
+use crate::seat::{At, COORDINATOR, Place, Read};
 
 /// The chat's pane. No `:`, which would read as a herdr pane of a workspace.
 pub(crate) const SEAT_PANE: &str = "t3seat";
-const COORDINATOR: &str = "coordinator";
 /// The most one question to the chat's server may hold up the list: a server that hangs, unlike
 /// one that is closed, never refuses, and the agents' multiplexer is listed in the same call.
 const LIMIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2_000 });
