@@ -1077,7 +1077,7 @@ async fn coordinator(
             && socket.is_none()
             && stands(&old, read(&panes.mux, &old.pane).await?.as_ref()) == Stands::Idle
         {
-            close(&panes.mux, &old).await?;
+            close(&panes.mux, &old, || ()).await?;
         }
         match how {
             Some(Coordinator::PromptFile) if socket.is_some() => {
@@ -1607,7 +1607,12 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         match at(pane).await? {
             Stands::Running | Stands::Idle => {
                 if let Some(mux) = &mux {
-                    if let Err(e) = close(mux, pane).await {
+                    let slow = || {
+                        say(note(format!(
+                            "the {name} takes a while to end: waiting up to a minute"
+                        )));
+                    };
+                    if let Err(e) = close(mux, pane, slow).await {
                         // Agents' worktrees stand grouped under the coordinator's workspace.
                         if !format!("{e:#}").contains("confirmation_required") {
                             return Err(e);

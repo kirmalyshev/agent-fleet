@@ -219,14 +219,21 @@ pub(crate) async fn tmux_server(mux: &Mux) -> Option<Proven> {
     Proven::of(u32::try_from(got["pid"].as_u64()?).ok()?)
 }
 
-/// Closes `made`'s pane, and waits for what ran in it to end.
-pub(crate) async fn close(mux: &Mux, made: &MadePane) -> Result<()> {
+/// Closes `made`'s pane, and waits for what ran in it to end; `slow` is told when that takes
+/// long, so that a person does not watch a silent terminal.
+pub(crate) async fn close(mux: &Mux, made: &MadePane, slow: impl FnOnce()) -> Result<()> {
     herdr_call(mux, "pane.close", json!({ "pane_id": made.pane })).await?;
-    if made.program.is_some_and(|p| p.alive()) && !ends(made.program, END_WAIT).await {
-        anyhow::bail!("the {} still runs after its pane closed", made.role.name())
+    if !ends(made.program, SLOW).await {
+        slow();
+        if !ends(made.program, END_WAIT - SLOW).await {
+            anyhow::bail!("the {} still runs after its pane closed", made.role.name())
+        }
     }
     Ok(())
 }
+
+/// After this a wait is said.
+const SLOW: Duration = Duration::from_secs(5);
 
 /// How long a program gets to end after its pane closed: a hub or a host of a busy machine
 /// takes some seconds.
