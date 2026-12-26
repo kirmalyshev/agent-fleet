@@ -162,6 +162,14 @@ impl Mux {
         }
     }
 
+    /// [`Tmux::away`]: only tmux has a server that a unit starts.
+    pub(crate) async fn server_away(&self) -> Option<(String, crate::service_unit::Away)> {
+        match self {
+            Mux::Tmux(t) => t.away().await,
+            _ => None,
+        }
+    }
+
     /// Whether a pane is a terminal with a shell the host can type setup lines into (env exports,
     /// a readiness probe). T3 Code's is a thread: such a line would reach the agent as a prompt.
     pub fn has_shell(&self) -> bool {

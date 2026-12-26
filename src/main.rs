@@ -79,6 +79,7 @@ mod scan;
 mod scorecard;
 mod scratch_host;
 mod seat;
+mod service_unit;
 mod setup;
 mod shipped;
 mod shown;

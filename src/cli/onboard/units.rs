@@ -10,37 +10,13 @@ use anyhow::{Context, Result, bail};
 
 use super::run::{self, Wrote};
 use super::{Line, fix, good, note};
-use crate::client::DEFAULT_INSTANCE;
-use crate::{kill, platform, setup};
+use crate::{kill, platform, service_unit, setup};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
 /// The services, in the order `--remove` takes them: the host reports its end to the hub, and
 /// tmux's end takes its panes.
 const ROLES: [&str; 3] = ["host", "hub", "tmux"];
-
-/// `hub` for the default fleet, `tea-hub` for the fleet `tea`: the unit is `agent-fleet-<this>`.
-pub(super) fn role_name(instance: &str, role: &str) -> String {
-    match instance {
-        DEFAULT_INSTANCE => role.into(),
-        name => format!("{name}-{role}"),
-    }
-}
-
-fn unit(instance: &str, role: &str) -> String {
-    format!("agent-fleet-{}.service", role_name(instance, role))
-}
-
-fn units_dir() -> Result<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute());
-    let config = match config {
-        Some(c) => c,
-        None => PathBuf::from(std::env::var_os("HOME").context("no HOME")?).join(".config"),
-    };
-    Ok(config.join("systemd/user"))
-}
 
 /// `text` as one word of a unit file. `exec`: in a command line `$` is a variable's start.
 fn word(text: &str, exec: bool) -> Result<String> {
@@ -72,7 +48,10 @@ fn text(instance: &str, u: &Unit) -> Result<String> {
     let mut after = String::new();
     if u.role == "host" {
         // tmux's is not there on a herdr fleet, where the line says nothing.
-        let (hub, tmux) = (unit(instance, "hub"), unit(instance, "tmux"));
+        let (hub, tmux) = (
+            service_unit::name(instance, "hub"),
+            service_unit::name(instance, "tmux"),
+        );
         after = format!("After={hub} {tmux}\nWants={tmux}\n");
     }
     let mut service = format!("ExecStart={}\n", words(&u.command)?);
@@ -95,11 +74,12 @@ fn text(instance: &str, u: &Unit) -> Result<String> {
         _ => {}
     }
     Ok(format!(
-        "# Made by `agent-fleet setup --service`.\n[Unit]\nDescription=agent-fleet {role}\n\
+        "{mark}\n[Unit]\nDescription=agent-fleet {role}\n\
          {after}StartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\n{service}\
          Restart=on-failure\nRestartSec=5\nOOMPolicy=continue\n\n[Install]\n\
          WantedBy=default.target\n",
         role = u.role,
+        mark = service_unit::MARK,
     ))
 }
 
@@ -118,8 +98,8 @@ fn systemctl(args: &[&str]) -> Result<()> {
 /// so `--remove` finds it whatever happens next. A file `setup` did not write is never written
 /// over, and one changed since is left as it is.
 pub(super) fn start(data_dir: &Path, instance: &str, u: &Unit) -> Result<()> {
-    let name = unit(instance, u.role);
-    let file = units_dir()?.join(&name);
+    let name = service_unit::name(instance, u.role);
+    let file = service_unit::dir()?.join(&name);
     let recorded = run::services(data_dir)?.units;
     let ours = recorded.iter().find(|w| w.file == file);
     let there = file.exists();
@@ -148,12 +128,12 @@ pub(super) fn start(data_dir: &Path, instance: &str, u: &Unit) -> Result<()> {
 
 /// A line for each of `instance`'s services that stopped after repeated faults.
 pub(super) fn failed(instance: &str) -> Vec<Line> {
-    let Ok(dir) = units_dir() else {
+    let Ok(dir) = service_unit::dir() else {
         return Vec::new();
     };
     ROLES
         .iter()
-        .map(|role| unit(instance, role))
+        .map(|role| service_unit::name(instance, role))
         .filter(|name| dir.join(name).is_file() && systemctl(&["is-failed", "-q", name]).is_ok())
         .map(|name| {
             fix(format!(
@@ -256,7 +236,7 @@ pub(super) fn remove(data_dir: &Path, instance: &str, say: impl Fn(Line)) -> Res
     let made = run::services(data_dir)?;
     let mut gone = Vec::new();
     for role in ROLES {
-        let name = unit(instance, role);
+        let name = service_unit::name(instance, role);
         let named = |w: &&Wrote| w.file.file_name().is_some_and(|f| f == name.as_str());
         let Some(wrote) = made.units.iter().find(named) else {
             continue;
@@ -446,6 +426,7 @@ pub(super) fn here() -> platform::UserServices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::DEFAULT_INSTANCE;
 
     fn of(role: &'static str, command: &[&str]) -> String {
         let u = Unit {
@@ -490,7 +471,7 @@ mod tests {
             .unwrap();
         assert!(post.contains("until \\\"$$0\\\""), "{post}");
         assert!(post.ends_with("\"/bin/tmux\" \"-L\" \"s\""), "{post}");
-        assert_eq!(role_name(DEFAULT_INSTANCE, "hub"), "hub");
+        assert_eq!(service_unit::role_name(DEFAULT_INSTANCE, "hub"), "hub");
     }
 
     #[test]

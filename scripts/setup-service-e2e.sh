@@ -138,6 +138,9 @@ set_to() { user "tmux -L agent-fleet-default show -gv $1"; }
 [ "$(set_to exit-empty) $(set_to base-index) $(set_to default-command)" = "off 0 " ] ||
   fail "tmux's service loaded ~/.tmux.conf"
 
+coordinator=$(grep -o 'agent:[^ )]*/coordinator' "$out" | head -1)
+[ -n "$coordinator" ] || fail "setup did not name the coordinator"
+
 echo "== the host's service restarts"
 user 'systemctl --user restart agent-fleet-host'
 sleep 15
@@ -158,6 +161,23 @@ for unit in agent-fleet-hub agent-fleet-host; do
   answers
   [ "$(panes)" = "$before" ] || fail "$unit ended for memory changed the panes: $(panes)"
 done
+
+echo "== the tmux server dies; a spawn asked for at once waits for the unit's server"
+server() { user 'tmux -L agent-fleet-default display -p "#{pid}"'; }
+user "kill -9 $(server)"
+user "cd repo && agent-fleet spawn o/r --title 'After the crash' --as $coordinator </dev/null" >"$out" ||
+  { cat "$out"; fail "the spawn was not taken"; }
+crashed() { user 'tmux -L agent-fleet-default list-windows -a -F "#{window_name}"' 2>/dev/null | grep -qi crash; }
+for _ in $(seq 120); do
+  crashed && break
+  sleep 1
+done
+crashed || { user 'agent-fleet status' || true; fail "the agent did not come up"; }
+[ "$(server)" = "$(main_pid agent-fleet-tmux)" ] || fail "the server is not the unit's"
+servers=$(root ps -u u -o args= | grep -c '^[^ ]*tmux .*-D$\|^tmux: server')
+[ "$servers" = 1 ] || { root ps -u u -o pid,cgroup,args; fail "$servers servers, not one"; }
+user 'journalctl --user -u agent-fleet-host --no-pager' | grep -q "waits for agent-fleet-tmux" ||
+  fail "the host did not say that it waits"
 
 echo "== a restart of the whole system, nobody signed in"
 docker restart "$name" >/dev/null

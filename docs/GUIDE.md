@@ -742,7 +742,9 @@ server is not a service yet, and an agent that herdr brings back after a restart
 fleet's settings. A fleet that already runs is not moved. Where `systemd-oomd` runs, it can still
 end a whole service at once. All of them, and so every agent, end when your user's service manager
 (`user@<uid>.service`) ends, and systemd does not start that one again by itself: a new sign-in, a
-restart of the computer or `sudo systemctl start user@<uid>.service` does.
+restart of the computer or `sudo systemctl start user@<uid>.service` does. With tmux only its unit
+starts the server: the host waits for it, a spawn asked meanwhile waits too and is refused, with the
+command, while the unit is down.
 
 **By hand, systemd `--user`.** `Restart=on-failure` restarts on any non-zero exit, 75 included.
 Put both files in `~/.config/systemd/user/`. `%h` is your home directory; take the socket and

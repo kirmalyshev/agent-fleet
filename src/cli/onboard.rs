@@ -338,7 +338,7 @@ fn service(role: &str, instance: &str) -> Option<String> {
     let config = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
-    let role = units::role_name(instance, role);
+    let role = crate::service_unit::role_name(instance, role);
     platform::service_files(&home, config, &role)
         .into_iter()
         .find_map(|(file, start)| file.is_file().then_some(start))
@@ -471,7 +471,8 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
         ("Settings", settings(&dir)),
         ("Fleet", fleet(&looked)),
     ]);
-    let stopped = units::failed(&ctx.cli.instance);
+    let mut stopped = units::failed(&ctx.cli.instance);
+    stopped.extend(stray_server(&ctx.cli.instance).await);
     if !stopped.is_empty() {
         report.0.push(("Services", stopped));
     }
@@ -495,6 +496,21 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// A tmux server that answers on the fleet's socket and is not its unit's: the unit cannot
+/// start one beside it, and nothing starts it with the computer.
+async fn stray_server(instance: &str) -> Option<Line> {
+    // Any session name does: the server is the instance's, whatever runs in it.
+    let tmux = crate::mux::Tmux::new(instance, "fleet").ok()?;
+    let pid = tmux.outside_its_unit().await?;
+    let unit = crate::service_unit::name(instance, "tmux");
+    let server = tmux.server_name();
+    Some(fix(format!(
+        "a tmux server (pid {pid}) runs outside {unit}, so the service cannot have the fleet's \
+         agents: when those in it have ended, run `tmux -L {server} kill-server`, then \
+         `systemctl --user reset-failed {unit}` and `systemctl --user start {unit}`"
+    )))
 }
 
 #[cfg(test)]
