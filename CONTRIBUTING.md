@@ -35,6 +35,9 @@ A fleet spawn gets this from `.agent-fleet/ready.sh` (`target-dir = "target"` in
 `.cargo/config.toml`, which also keeps it small); `CARGO_TARGET_DIR` in the environment still wins.
 
 `scripts/lint-agents.sh [head]` flags the mechanical cases of the AGENTS.md rules in your diff against `origin/main` (a new event field without `serde(default, skip_serializing_if)`, a new `Known` variant without its PROTOCOL row, a new signal or delete call site outside the modules that own the proofs, #902); CI runs it on both platforms. Silence a false positive with `// lint-allow(wire|event|proof): <reason>` on or above the line.
+On a PR it also asks for the label `mac` when `src/platform/macos.rs` changes: without the label
+nothing of that file runs on a Mac before it is on `main`. A test elsewhere that behaves
+differently on a Mac (an empty folder's size, say) is not caught.
 
 Try a change against a throwaway fleet, never against one you depend on. `./dev` gives each
 worktree its own, from `.agent-fleet/dev.toml` (details in [docs/DEV.md](docs/DEV.md#this-repositorys-own-devtoml)):
@@ -87,7 +90,7 @@ installers goes there.
 | `src/cli/chat.rs` | `hand-in` and `follow` (#2192): a task from a chat outside the fleet, and waiting for its questions and report. |
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
 | `src/cli/peek.rs` | `peek`: the visible screen of an agent of this machine, read through the multiplexer and printed with no control characters. Nothing on the wire (#1884). |
-| `src/cli/found.rs` | `found` (#2193): the agents the fleet does not know, from T3 Code's chats and the hosts' scan, reading only. `found/windows.rs` says which tmux pane or Orca terminal a process of this machine sits in, by proof. |
+| `src/cli/found.rs` | `found` (#2193): the agents the fleet does not know, from T3 Code's chats and the hosts' scan. `found/windows.rs` says which tmux pane or Orca terminal a process of this machine sits in, by proof; `found/take.rs` takes a chat in on the person's yes and gives it back. |
 | `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `scripts/setup-e2e.sh` runs it all on a clean HOME. `onboard/units.rs` makes and takes away the systemd user services of `setup --service`. |
 | `src/cli/phones.rs` | `pair` (the QR code and link, only for a person's terminal) and `devices` (#1853). |
 | `src/cli/remote_board.rs` | `ui` over ssh: who is at the other end (`SSH_CONNECTION`, tmux's current one), whether a person reads the output, the `ssh -N -L` line, and the steps `init`, README and GUIDE share. |

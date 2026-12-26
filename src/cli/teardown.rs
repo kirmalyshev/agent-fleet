@@ -3,6 +3,21 @@
 
 use crate::*;
 
+/// Who asks for a sweep or a restart: any agent, and a person outside a pane as this machine's
+/// host. In a pane, and in a chat that is nobody (#2193), a failed identity lookup is an error:
+/// the ask must not be written as the host (#527).
+async fn asker(ctx: &Ctx) -> Result<Actor> {
+    let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"));
+    match ctx.me().await {
+        Ok(a) => Ok(a),
+        Err(e) if in_pane || crate::seat::marked() => Err(e),
+        Err(_) => Ok(Actor {
+            kind: ActorKind::Host,
+            id: format!("host:{}", ctx.host_name()),
+        }),
+    }
+}
+
 pub(crate) async fn sweep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let Cmd::Sweep { host } = &ctx.cli.cmd else {
         unreachable!()
@@ -21,17 +36,7 @@ pub(crate) async fn sweep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         None if up.is_empty() => bail!("no host has reported in the last 3 minutes"),
         None => up,
     };
-    // Any agent may ask; a shell outside a pane asks as this machine's host. In a pane a failed
-    // identity lookup is an error: the ask must not be written as the host (#527).
-    let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"));
-    let by = match ctx.me().await {
-        Ok(a) => a,
-        Err(e) if in_pane => return Err(e),
-        Err(_) => Actor {
-            kind: ActorKind::Host,
-            id: format!("host:{}", ctx.host_name()),
-        },
-    };
+    let by = asker(ctx).await?;
     if let Some(wait) = crate::sweep::ask_floor_left(&s, host.as_deref(), now) {
         bail!(
             "a sweep was asked {} s ago; ask again in {} s (the floor is {} min)",
@@ -322,16 +327,7 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
         unreachable!()
     };
     let state = ctx.state().await?;
-    // Outside a pane a person asks, written as this machine's host, as `sweep` does.
-    let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"));
-    let by = match ctx.me().await {
-        Ok(a) => a,
-        Err(e) if in_pane => return Err(e),
-        Err(_) => Actor {
-            kind: ActorKind::Host,
-            id: format!("host:{}", ctx.host_name()),
-        },
-    };
+    let by = asker(ctx).await?;
     let here = ctx.host_name();
     let ids: Vec<String> = match agent {
         Some(a) => vec![ctx.resolve_agent(a).await?],

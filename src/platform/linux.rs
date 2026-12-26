@@ -1,10 +1,12 @@
 //! Linux: `/proc`, systemd and the XDG folders.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use chrono::{DateTime, Utc};
 
@@ -26,7 +28,40 @@ pub(super) const FACTS: Facts = Facts {
     published_only: false,
     maxrss_unit: 1024,
     oom_score: Some("/proc/$$/oom_score_adj"),
+    lower_shell: Some("{ renice -n 10 -p $$; ionice -c 2 -n 7 -p $$; } >/dev/null 2>&1; true"),
+    lower_replaces_shell: false,
+    lower_check: "[ \"$(nice)\" -ge 10 ] && echo low",
 };
+
+/// Nice 10 and the last best-effort disk priority (not idle, which a busy disk starves), both
+/// inherited. A process already further down stays there.
+pub fn lower_command(program: &OsStr) -> Command {
+    const NICE: libc::c_int = 10;
+    const WHO_PROCESS: libc::c_long = 1;
+    const CLASS_SHIFT: libc::c_long = 13;
+    const BEST_EFFORT: libc::c_long = 2;
+    const IDLE: libc::c_long = 3;
+    let mut c = Command::new(program);
+    // SAFETY: these calls only change the child's own priority, and are safe after a fork.
+    unsafe {
+        c.pre_exec(|| {
+            if libc::getpriority(libc::PRIO_PROCESS, 0) < NICE {
+                libc::setpriority(libc::PRIO_PROCESS, 0, NICE);
+            }
+            let io = libc::syscall(libc::SYS_ioprio_get, WHO_PROCESS, 0 as libc::c_long);
+            if io < 0 || io >> CLASS_SHIFT != IDLE {
+                libc::syscall(
+                    libc::SYS_ioprio_set,
+                    WHO_PROCESS,
+                    0 as libc::c_long,
+                    (BEST_EFFORT << CLASS_SHIFT) | 7,
+                );
+            }
+            Ok(())
+        });
+    }
+    c
+}
 
 fn text(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()

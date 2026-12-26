@@ -13,7 +13,7 @@ use crate::mux::{FirstRun, herdr_call};
 pub(super) use crate::pane_setup::env_arithmetic_guard;
 pub(crate) use crate::pane_setup::env_export_line;
 pub(super) use crate::pane_setup::{
-    ProfileEnv, check_env_files, goes_first, pane_identity, pane_ready, pane_run_confirmed,
+    ProfileEnv, check_env_files, goes_first, lower, pane_identity, pane_ready, pane_run_confirmed,
     path_first_line, profile_env, resolves_guard,
 };
 #[cfg(test)]
@@ -270,10 +270,10 @@ mod tests {
 
     #[test]
     fn the_readiness_probe_never_echoes_its_own_marker() {
-        let (marker, line) = readiness_probe("dv-7", 0);
+        let (marker, line) = readiness_probe("dv-7", "ready", 0);
         assert!(!line.contains(&marker), "{line}");
         assert!(line.contains("printf"), "{line}");
-        assert_ne!(readiness_probe("dv-7", 1).0, marker);
+        assert_ne!(readiness_probe("dv-7", "ready", 1).0, marker);
 
         let out = std::process::Command::new("sh")
             .arg("-c")
