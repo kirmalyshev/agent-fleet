@@ -38,6 +38,10 @@ pub(in crate::host) struct Looked {
     told: BTreeSet<String>,
 }
 
+/// How often a seen session that its agent's record does not name is taken again: the record
+/// was written since, the program was not in front yet, or herdr did not answer.
+const PROVE_AGAIN: Duration = Duration::from_secs(30);
+
 /// The sessions to prove at once (#2215): a crash within seconds of a start, or after `/clear`,
 /// must not find a record that waits for the next scan. The scan stays as the net.
 #[derive(Default)]
@@ -48,10 +52,10 @@ pub(in crate::host) struct Proofs {
 
 #[derive(Default)]
 struct Due {
-    /// Agent → the session last queued for it.
-    last: HashMap<String, String>,
-    /// Agent → the pane its new session was seen in.
-    waiting: BTreeMap<String, String>,
+    /// Agent → the session last seen for it, and the pane.
+    last: HashMap<String, (String, String)>,
+    /// Agent → its pane, and whether the session is new.
+    waiting: BTreeMap<String, (String, bool)>,
 }
 
 /// The agents whose lead was told they cannot be put right, kept over a restart of the host.
@@ -319,32 +323,76 @@ impl Host {
     /// `agent` was seen in `pane` with `session`. Only queued, as the caller holds the panes.
     pub(super) fn session_seen(&self, agent: &str, pane: &str, session: &str) {
         let mut due = self.proofs.due.lock().unwrap();
-        if due.last.get(agent).is_some_and(|s| s == session) {
+        if due.last.get(agent).is_some_and(|(s, _)| s == session) {
             return;
         }
-        due.last.insert(agent.into(), session.into());
-        due.waiting.insert(agent.into(), pane.into());
+        due.last.insert(agent.into(), (session.into(), pane.into()));
+        due.waiting.insert(agent.into(), (pane.into(), true));
         self.proofs.bell.notify_one();
     }
 
     /// Proves what is queued, as it comes: a herdr that does not answer holds up only this.
     pub(super) async fn prove_loop(self: Arc<Self>) {
         let mut looked = Looked::default();
+        let mut again = tokio::time::interval(PROVE_AGAIN);
+        again.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            self.proofs.bell.notified().await;
+            tokio::select! {
+                _ = self.proofs.bell.notified() => {}
+                _ = again.tick() => self.queue_unproved(),
+            }
             self.prove_waiting(&mut looked).await;
+        }
+    }
+
+    /// Queues again each agent up whose record does not name the last session seen for it.
+    pub(super) fn queue_unproved(&self) {
+        let seen = self.proofs.due.lock().unwrap().last.clone();
+        for (agent, (session, pane)) in seen {
+            let up = self
+                .panes
+                .read()
+                .running(&pane)
+                .is_some_and(|l| l.agent == agent);
+            if !up {
+                continue;
+            }
+            // A status line may have proved a later one than herdr ever named.
+            let latest = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&agent)
+                .map(|s| s.id.clone());
+            let latest = latest.unwrap_or(session);
+            let wanting = match crate::starts::read(&self.cfg.data_dir, &agent) {
+                Read::Found(r) => {
+                    r.settings_file().is_some() && r.fleet_session.as_ref() != Some(&latest)
+                }
+                Read::Missing => true,
+                Read::Unreadable(_) => false,
+            };
+            if wanting {
+                let mut due = self.proofs.due.lock().unwrap();
+                due.waiting.entry(agent).or_insert((pane, false));
+            }
         }
     }
 
     pub(super) async fn prove_waiting(&self, looked: &mut Looked) {
         let waiting = std::mem::take(&mut self.proofs.due.lock().unwrap().waiting);
         let data = &self.cfg.data_dir;
-        for (agent, pane) in waiting {
+        for (agent, (pane, new)) in waiting {
             if !self.cfg.mux.has_processes(&pane) {
                 continue;
             }
-            looked.others.remove(&agent);
-            let done = match crate::starts::read(data, &agent) {
+            if new {
+                looked.others.remove(&agent);
+            }
+            // That there is no record is the scan's to say, once.
+            looked.said.insert(agent.clone());
+            // What herdr did not answer is taken again by `queue_unproved`.
+            let _ = match crate::starts::read(data, &agent) {
                 Read::Found(r) => self.follow_session(&r, &pane, looked).await,
                 Read::Missing => match self.view() {
                     Ok(view) => self.record_up(&view.state, &agent, &pane, looked).await,
@@ -353,10 +401,6 @@ impl Host {
                 // Left as it is: a newer version may have written it.
                 Read::Unreadable(_) => Ok(()),
             };
-            // Queued again when it is next seen.
-            if let Err(Silent) = done {
-                self.proofs.due.lock().unwrap().last.remove(&agent);
-            }
         }
     }
 
@@ -497,8 +541,16 @@ impl Host {
         // Where herdr names none, the status line may have named another.
         let new = match &seen {
             Some(_) => seen != record.fleet_session,
+            // Also where the record is right and `sessions.json`, which only herdr's word
+            // moves, still holds an older one: the agent would be held for ever.
             None => crate::context_snapshot::read_session(&self.cfg.data_dir, &record.agent)
-                .is_some_and(|s| Some(s.session) != record.fleet_session),
+                .is_some_and(|line| {
+                    let named = self.sessions.lock().unwrap();
+                    Some(&line.session) != record.fleet_session.as_ref()
+                        || named
+                            .get(&record.agent)
+                            .is_some_and(|s| s.id != line.session)
+                }),
         };
         if !new || looked.others.get(&record.agent) == Some(&seen) {
             return Ok(());
@@ -516,11 +568,14 @@ impl Host {
             .session
             .clone()
             .or_else(|| self.named_session(&record.agent, run.pid));
-        if session.is_some()
+        if let Some(session) = session
             && let Read::Found(mut now) = crate::starts::read(data, &record.agent)
             && now.settings_file() == Some(file)
         {
-            now.fleet_session = session;
+            if run.session.is_none() {
+                self.remember_session(&record.agent, &run.kind, &session);
+            }
+            now.fleet_session = Some(session);
             crate::starts::update(data, &now);
         }
         Ok(())

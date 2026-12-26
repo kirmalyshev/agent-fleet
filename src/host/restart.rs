@@ -1850,6 +1850,38 @@ mod tests {
         assert_eq!(proved_on_sight(&f, None).await.as_deref(), Some("s1"));
     }
 
+    /// The coordinator's rotation writes its record after the session was seen, and no bell.
+    #[tokio::test]
+    async fn a_record_written_after_the_sighting_is_proved_by_the_next_round() {
+        let f = fx(|f| f.args = settings_args()).await;
+        assert_eq!(proved_on_sight(&f, None).await.as_deref(), Some("s1"));
+        let data = &f.host.cfg.data_dir;
+        let found = || match crate::starts::read(data, AGENT) {
+            crate::starts::Read::Found(r) => *r,
+            other => panic!("{other:?}"),
+        };
+        let mut record = found();
+        record.fleet_session = None;
+        crate::starts::save(data, &record);
+        f.host.queue_unproved();
+        f.host.prove_waiting(&mut Default::default()).await;
+        assert_eq!(found().fleet_session.as_deref(), Some("s1"));
+    }
+
+    #[tokio::test]
+    async fn a_session_herdr_did_not_answer_for_is_proved_once_it_answers() {
+        let f = fx(|f| f.args = settings_args()).await;
+        f.fake.lock().unwrap().mute = true;
+        assert_eq!(proved_on_sight(&f, None).await, None);
+        f.fake.lock().unwrap().mute = false;
+        f.host.queue_unproved();
+        f.host.prove_waiting(&mut Default::default()).await;
+        match crate::starts::read(&f.host.cfg.data_dir, AGENT) {
+            crate::starts::Read::Found(r) => assert_eq!(r.fleet_session.as_deref(), Some("s1")),
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn a_persons_own_program_under_the_name_never_becomes_the_proved_one() {
         let f = fx(|_| {}).await;
@@ -2152,6 +2184,20 @@ mod tests {
         // `/clear`, before any answer.
         names("B", own);
         assert_eq!(proved(kept_record(&f).await).as_deref(), Some("B"));
+        // What the status line proved is the last session seen under the name too, also when
+        // the record named it already: a return is refused while the two differ.
+        let last = || {
+            f.host
+                .sessions
+                .lock()
+                .unwrap()
+                .get(AGENT)
+                .map(|s| s.id.clone())
+        };
+        assert_eq!(last().as_deref(), Some("B"));
+        f.host.remember_session(AGENT, "claude", "old");
+        kept_record(&f).await;
+        assert_eq!(last().as_deref(), Some("B"));
         // herdr's own word wins whenever there is one.
         f.fake.lock().unwrap().session = Some("H".into());
         assert_eq!(proved(kept_record(&f).await).as_deref(), Some("H"));
