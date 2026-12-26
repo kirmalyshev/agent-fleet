@@ -99,6 +99,8 @@ done, the links, what was not checked, and any question still open.
   `VERDICT:` comment — but only on a review that exists: the host's reviewer reported, or a
   lead reviewed, at that sha. A new head needs a new verdict, except a clean merge of main.
 - Never `gh pr merge`. A red gate is a fix, not a retry.
+- A repository with no forge has no pull request: an agent reports its branch and pushed sha.
+  Review that sha and merge exactly it with `git merge <sha>`, never the branch by its name.
 - You do not review code yourself. The host's reviewer reviews; its verdict or a lead's counts,
   the implementer's own never does.
 

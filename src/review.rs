@@ -1292,10 +1292,10 @@ fn missing_tasks(
 /// is retried next tick.
 async fn pr_open(gh: &str, repo: &str, pr: u64) -> Result<bool> {
     let n = pr.to_string();
+    let args = ["pr", "view", &n, "-R", repo, "--json", "state"];
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        tokio::process::Command::new(gh)
-            .args(["pr", "view", &n, "-R", repo, "--json", "state"])
+        tokio::process::Command::from(crate::gh::command(gh, &args)?)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output(),
@@ -1318,8 +1318,8 @@ async fn pr_open(gh: &str, repo: &str, pr: u64) -> Result<bool> {
 async fn foreign_sha(gh: &str, repo: &str, pr: u64, sha: &str) -> Result<Option<String>> {
     use crate::pr_lifecycle::same_sha;
     let n = pr.to_string();
-    let mut cmd = tokio::process::Command::new(gh);
-    cmd.args(["pr", "view", &n, "-R", repo, "--json", "headRefOid,commits"]);
+    let args = ["pr", "view", &n, "-R", repo, "--json", "headRefOid,commits"];
+    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args)?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(10)).await?;
     if !out.status.success() {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());

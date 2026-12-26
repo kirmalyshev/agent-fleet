@@ -2019,7 +2019,7 @@
               "description": "The machine's load, core count and memory. Absent in reports from before host-load\nheartbeats, or when the platform cannot read them."
             },
             "programs": {
-              "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host; no writer sends it yet (wire phase 1).",
+              "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host: the list reported before stands.",
               "items": {
                 "$ref": "#/$defs/HostProgram"
               },
@@ -8929,14 +8929,11 @@
               ]
             },
             "programs": {
-              "description": "The agent programs it knows, as its last `host.health` said; absent from a host that does\nnot say.",
+              "description": "The agent programs it knows, as the last `host.health` that listed them said; empty for a\nhost that does not say.",
               "items": {
-                "$ref": "#/$defs/HostProgram"
+                "$ref": "#/$defs/KnownProgram"
               },
-              "type": [
-                "array",
-                "null"
-              ]
+              "type": "array"
             },
             "renames": {
               "description": "Its last `host.health` said it follows `agent-fleet rename` (#711).",
@@ -8990,23 +8987,6 @@
             "disk_total",
             "agents",
             "ts"
-          ],
-          "type": "object"
-        },
-        "HostProgram": {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "type": "string"
-            },
-            "source": {
-              "description": "`built-in`, `shipped` or `local`.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "source"
           ],
           "type": "object"
         },
@@ -9279,6 +9259,23 @@
             "agent",
             "started",
             "since"
+          ],
+          "type": "object"
+        },
+        "KnownProgram": {
+          "description": "One program of a host. The state's own type, not the event's: an older binary loads a newer\nsnapshot, so this one takes fields it does not know.",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },

@@ -11,7 +11,7 @@ import {widen} from './harness.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const page = read('../../src/board-next.html');
-const csp = /const BOARD_CSP: &str = "([^"]+)"/.exec(read('../../src/hub.rs'))![1];
+const csp = read('../../src/board-csp.txt');
 const LABELS = ['Inbox', 'Kanban', 'Tree', 'Agents', 'Worktrees', 'Tasks', 'Resources', 'Findings', 'Flow', 'Doorbells', 'Hosts'];
 
 let isDown = false;

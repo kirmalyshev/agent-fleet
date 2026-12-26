@@ -396,6 +396,87 @@ mod tests {
         assert!(later.text.contains("Still open:") && later.text.contains("red or blue?"));
     }
 
+    /// The commands against a hub in this process: handed in, followed for its task, the report
+    /// refused in words when too long, then taken and followed to its end.
+    #[tokio::test]
+    async fn a_task_goes_to_the_hub_and_its_report_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let store = crate::store::Store::open(&dir.path().join("hub.db")).unwrap();
+        let app = hub::router(hub::Hub::new(store).unwrap(), "tok".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let ctx = |command: &[&str]| {
+            let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+            args.push(token.to_str().unwrap());
+            args.extend(command);
+            Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths {
+                    dir: dir.path().to_path_buf(),
+                },
+            }
+        };
+        let hand_in_args = ["hand-in", "--repo", "o/shop", "add", "dark mode"];
+        let cli = ctx(&hand_in_args);
+        let write = async |kind: ActorKind, by: &str, body: Known| {
+            let actor = Actor {
+                kind,
+                id: by.into(),
+            };
+            let e = Envelope::new(actor, "s", body);
+            cli.client().unwrap().write_unspooled(&e).await
+        };
+        let now = Utc::now();
+        assert!(
+            hand_in(&cli, now).await.is_err(),
+            "no host has the repository"
+        );
+        let up = Known::AgentUp(event::AgentUp {
+            agent: ROOT.into(),
+            host: "h".into(),
+            kind: None,
+            state: event::AgentState::Idle,
+            pane: None,
+        });
+        write(ActorKind::Host, "host:h", up).await.unwrap();
+        let role = Known::AgentRole(event::AgentRole {
+            agent: ROOT.into(),
+            level: Some(Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        write(ActorKind::Agent, ROOT, role).await.unwrap();
+        let health = serde_json::from_value(serde_json::json!({
+            "host": "h", "disk_free": 1, "disk_total": 1, "agents": 1, "repos": ["o/shop"] }))
+        .unwrap();
+        write(ActorKind::Host, "host:h", Known::HostHealth(health))
+            .await
+            .unwrap();
+        hand_in(&cli, now).await.unwrap();
+        let state = cli.state_to_show().await.unwrap();
+        let (task, work) = state.given_work.iter().next().expect("a chat task");
+        assert!(work.chat.is_some() && work.text.contains("The person said:\nadd dark mode"));
+        follow(&ctx(&["follow", task, "--now"])).await.unwrap();
+
+        let report = |words: String| tell(BOARD_ACTOR, ANSWERS, task, &words);
+        let long = write(ActorKind::Agent, ROOT, report("x".repeat(2001))).await;
+        let why = format!("{:#}", long.unwrap_err());
+        assert!(why.contains("1 to 2000 characters, not 2001"), "{why}");
+        write(ActorKind::Agent, ROOT, report("Done.".into()))
+            .await
+            .unwrap();
+        // Ends at once: nothing is waited for once the report is in.
+        follow(&ctx(&["follow", task])).await.unwrap();
+        assert_eq!(
+            logged_report(&cli, task).await.unwrap().as_deref(),
+            Some("Done.")
+        );
+        server.abort();
+    }
+
     /// `hand-in` asks the hub's schema for this before it writes: the path must stay.
     #[test]
     fn the_schema_says_that_a_hub_follows_chats() {
