@@ -814,8 +814,14 @@ pub(crate) enum Cmd {
     },
     /// Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered
     /// or not, oldest first with its original sender and time; each is then acked (`msg.read`),
-    /// so it stops being rung again. Run it at every turn start.
-    Read,
+    /// so it stops being rung again. Run it at every turn start, and never cut its output: what
+    /// you cut away counts as read.
+    Read {
+        /// Show tells already read, whole, and change nothing: the last 30, or more when the last
+        /// `read` marked more. A tell read over 24 hours ago is gone.
+        #[arg(long)]
+        again: bool,
+    },
     /// Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not
     /// read yet), `read`, `dead-lettered` or `dropped`.
     Sent,

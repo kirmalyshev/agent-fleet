@@ -1226,7 +1226,7 @@ pub(crate) fn take_mail(mailbox: &Path) -> Option<String> {
         .collect();
     (!rings.is_empty()).then(|| {
         format!(
-            "agent-fleet: tells sent to you while you worked. Run `agent-fleet read` now and act on them:\n{}",
+            "agent-fleet: tells sent to you while you worked. Run `agent-fleet read` now, never cut its output, and act on them:\n{}",
             rings.join("\n")
         )
     })
