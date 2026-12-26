@@ -3,7 +3,11 @@
 //! closes or the spawn fails; doctor sizes it.
 //! Outside the worktree so a tool that walks the repository never meets the agent's mktemps.
 
+use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+use std::ffi::{CStr, CString, OsStr};
 use std::io::Write as _;
+use std::os::fd::{AsFd, BorrowedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -76,12 +80,85 @@ pub fn export_line(dir: &Path) -> String {
     format!("mkdir -p {q} && export TMPDIR={q} TMP={q} TEMP={q}")
 }
 
-/// Removes `dir` and everything in it; a missing one is already removed.
+/// Removes `dir` and everything in it; a missing one is already removed. A folder inside that
+/// this user locked (a tool's sandbox does) is given its owner's rights back and goes too (#2288).
 pub fn remove(dir: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        // SAFETY: no arguments, never fails.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            remove_as(dir, unsafe { libc::geteuid() })
+        }
         r => r,
     }
+}
+
+/// `remove`, changing the rights of `owner`'s folders only. The error names the folder that
+/// stopped it.
+fn remove_as(dir: &Path, owner: u32) -> std::io::Result<()> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let parent = rustix::fs::open(parent, flags, Mode::empty())?;
+    let name = CString::new(name.as_bytes())?;
+    clear(parent.as_fd(), &name, dir, None, owner)
+}
+
+/// Removes the folder `name` of the open folder `parent`, at `path`. Everything is done on open
+/// folders and follows no link, so nothing outside is reached whatever is swapped meanwhile.
+/// `above` is the parent's stat below the folder first asked for: no mount is entered.
+fn clear(
+    parent: BorrowedFd<'_>,
+    name: &CStr,
+    path: &Path,
+    above: Option<&rustix::fs::Stat>,
+    owner: u32,
+) -> std::io::Result<()> {
+    let at = |e: std::io::Error| std::io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let os = |e: rustix::io::Errno| at(e.into());
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let open = || rustix::fs::openat(parent, name, flags, Mode::empty());
+    let fd = match open() {
+        Err(rustix::io::Errno::ACCESS) => {
+            crate::platform::open_to_owner(parent, name, owner).map_err(at)?;
+            open()
+        }
+        r => r,
+    }
+    .map_err(os)?;
+    let stat = rustix::fs::fstat(&fd).map_err(os)?;
+    if above.is_some_and(|a| a.st_dev != stat.st_dev) {
+        return Err(at(std::io::Error::other(
+            "another filesystem is mounted here",
+        )));
+    }
+    if stat.st_uid == owner && stat.st_mode & 0o700 != 0o700 {
+        let mode = Mode::from_raw_mode(stat.st_mode & 0o7777 | 0o700);
+        rustix::fs::fchmod(&fd, mode).map_err(os)?;
+    }
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(&fd).map_err(os)? {
+        let entry = entry.map_err(os)?;
+        if !matches!(entry.file_name().to_bytes(), b"." | b"..") {
+            names.push(entry.file_name().to_owned());
+        }
+    }
+    // What can go goes, past a folder that cannot.
+    let mut done = Ok(());
+    for n in names {
+        let child = match rustix::fs::statat(&fd, &n, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(c) if FileType::from_raw_mode(c.st_mode).is_dir() => {
+                let child = path.join(OsStr::from_bytes(n.to_bytes()));
+                clear(fd.as_fd(), &n, &child, Some(&stat), owner)
+            }
+            Ok(_) => rustix::fs::unlinkat(&fd, &n, AtFlags::empty()).map_err(os),
+            Err(e) => Err(os(e)),
+        };
+        done = done.and(child);
+    }
+    done?;
+    rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(os)
 }
 
 /// `remove`, a failure logged: the caller's step (a retire, a closed pane) is done regardless.
@@ -330,6 +407,71 @@ pub fn sizes(d: &Path) -> Sizes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::symlink_metadata(p).unwrap().mode() & 0o777
+    }
+
+    fn set(p: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A scratch dir with a folder of `mode` holding a file and a locked folder of its own.
+    fn scratch_with_a_locked_folder(root: &Path, mode: u32) -> (PathBuf, PathBuf) {
+        let dir = root.join("scratch");
+        let locked = dir.join("a/locked");
+        std::fs::create_dir_all(locked.join("deeper")).unwrap();
+        std::fs::write(locked.join("file"), "x").unwrap();
+        std::fs::write(locked.join("deeper/file"), "x").unwrap();
+        set(&locked.join("deeper"), 0);
+        set(&locked, mode);
+        (dir, locked)
+    }
+
+    #[test]
+    fn a_locked_folder_inside_goes_with_the_scratch_dir() {
+        // No rights at all, and readable but not writable.
+        for locked in [0o000, 0o500] {
+            let t = tempfile::tempdir().unwrap();
+            let (dir, _) = scratch_with_a_locked_folder(t.path(), locked);
+            remove(&dir).unwrap();
+            assert!(!dir.exists(), "{locked:o}");
+        }
+    }
+
+    #[test]
+    fn a_link_out_of_the_scratch_dir_goes_and_its_target_stays_as_it_is() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, _) = scratch_with_a_locked_folder(t.path(), 0);
+        let outside = t.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "x").unwrap();
+        set(&outside, 0);
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("a/link")).unwrap();
+        let done = remove(&dir);
+        let kept_mode = mode(&outside);
+        set(&outside, 0o700);
+        done.unwrap();
+        assert!(!dir.exists());
+        assert_eq!(kept_mode, 0);
+        assert_eq!(std::fs::read_to_string(outside.join("kept")).unwrap(), "x");
+    }
+
+    #[test]
+    fn another_owners_folder_keeps_its_mode_and_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let (dir, locked) = scratch_with_a_locked_folder(t.path(), 0);
+        // Every folder here is another's to someone who is not this user.
+        let other = std::fs::metadata(t.path()).unwrap().uid() + 1;
+        let why = remove_as(&dir, other).unwrap_err().to_string();
+        let kept_mode = mode(&locked);
+        set(&locked, 0o700);
+        set(&locked.join("deeper"), 0o700);
+        assert!(why.contains("a/locked"), "{why}");
+        assert_eq!(kept_mode, 0);
+    }
 
     /// #1343: a package cache's hard link keeps the file, so removing the tree frees none of it;
     /// a file linked twice inside the tree goes, and counts once.
