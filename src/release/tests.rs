@@ -135,3 +135,34 @@ async fn the_newest_green_commit_with_mains_workflows_is_released() {
     let why = f.plan(&[(&docs, "success")], &[]).await.unwrap_err();
     assert!(why.contains("nothing the program is built from"), "{why}");
 }
+
+#[tokio::test]
+async fn the_approved_commit_is_released_and_no_other_until_a_release_holds_it() {
+    let f = Fleet {
+        dir: tempfile::tempdir().unwrap(),
+    };
+    f.git(&["init", "-q"]);
+    std::fs::write(f.dir.path().join("Cargo.toml"), manifest("0.1.1")).unwrap();
+    f.commit(".github/workflows/a.yml", "1");
+    f.git(&["tag", "v0.1.1"]);
+    let approved = f.commit("src/a.rs", "1");
+    let newer = f.commit("src/a.rs", "2");
+    f.commit(APPROVED, &format!("# said yes to\n{approved}\n"));
+    let both = [(newer.as_str(), "success"), (approved.as_str(), "success")];
+
+    let r = f.plan(&both, &[]).await.unwrap();
+    assert_eq!(r.commit, approved, "not the newer green one");
+    // Not green: none, and why.
+    for conclusion in ["failure", ""] {
+        let why = f.plan(&both, &[(&approved, conclusion)]).await.unwrap_err();
+        assert!(why.contains("checks have not all passed"), "{why}");
+    }
+    f.commit(APPROVED, &"0".repeat(40));
+    let why = f.plan(&both, &[]).await.unwrap_err();
+    assert!(why.contains("no commit of main"), "{why}");
+    f.commit(APPROVED, &approved);
+    // Released: the line counts for nothing, and the newest green one is next.
+    f.git(&["tag", "0.1.2", &approved]);
+    let r = f.plan(&both, &[]).await.unwrap();
+    assert_eq!((r.commit, r.version.as_str()), (newer, "0.1.3"));
+}

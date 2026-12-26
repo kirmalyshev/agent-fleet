@@ -13,6 +13,10 @@ type Number = (u64, u64, u64);
 const SEEN: &str = "200";
 const MERGED: &str = "500";
 
+/// Names the one commit a person approved, as a whole sha; lines of `#` are comments. Until a
+/// release holds that commit, no other is taken.
+const APPROVED: &str = ".agent-fleet/release-commit";
+
 #[derive(Debug)]
 pub(crate) struct Release {
     pub commit: String,
@@ -35,33 +39,43 @@ pub(crate) async fn plan(dir: &Path, gh: &str) -> Result<std::result::Result<Rel
     };
     let newest_first = git::text(dir, &["rev-list", "--first-parent", &range]).await?;
     let passed = green(gh).await?;
-    let mut chosen = None;
-    for c in newest_first.lines().filter(|c| passed.contains(*c)) {
-        if let Some((_, tag)) = last
-            && !holds(dir, &["merge-base", "--is-ancestor", tag, c]).await
-        {
-            continue;
-        }
-        // GitHub lets the workflow's token tag no commit whose workflows differ from `main`'s.
-        let same = [
-            "diff",
-            "--quiet",
-            c,
-            "origin/main",
-            "--",
-            ".github/workflows",
-        ];
-        if holds(dir, &same).await {
-            chosen = Some(c.to_string());
-            break;
-        }
+    let mut named = approved(dir).await?;
+    if let (Some(n), Some((_, tag))) = (&named, last)
+        && holds(dir, &["merge-base", "--is-ancestor", n, tag]).await
+    {
+        named = None;
     }
-    let Some(commit) = chosen else {
-        return Ok(Err(
-            "no commit of main after the last release has all its checks passed with main's \
-             workflow files"
-                .into(),
-        ));
+    let commit = match named {
+        Some(n) => {
+            let why = if !newest_first.lines().any(|c| c == n) {
+                Some("it is no commit of main after the last release")
+            } else {
+                unfit(dir, &n, last, &passed).await
+            };
+            if let Some(why) = why {
+                return Ok(Err(format!(
+                    "{APPROVED} names {n}, and {why}; no other commit is taken"
+                )));
+            }
+            n
+        }
+        None => {
+            let mut chosen = None;
+            for c in newest_first.lines() {
+                if unfit(dir, c, last, &passed).await.is_none() {
+                    chosen = Some(c.to_string());
+                    break;
+                }
+            }
+            let Some(commit) = chosen else {
+                return Ok(Err(
+                    "no commit of main after the last release has all its checks passed with \
+                     main's workflow files"
+                        .into(),
+                ));
+            };
+            commit
+        }
     };
     if let Some((_, tag)) = last {
         let diff = git::text(dir, &["diff", "--name-only", "-z", tag, &commit]).await?;
@@ -88,6 +102,59 @@ pub(crate) async fn plan(dir: &Path, gh: &str) -> Result<std::result::Result<Rel
         version,
         notes,
     }))
+}
+
+/// Why the commit `c` of `main` cannot be released; `None` when it can.
+async fn unfit(
+    dir: &Path,
+    c: &str,
+    last: Option<&(Number, String)>,
+    passed: &HashSet<String>,
+) -> Option<&'static str> {
+    if !passed.contains(c) {
+        return Some("its checks have not all passed");
+    }
+    if let Some((_, tag)) = last
+        && !holds(dir, &["merge-base", "--is-ancestor", tag, c]).await
+    {
+        return Some("the last release is not before it");
+    }
+    // GitHub lets the workflow's token tag no commit whose workflows differ from `main`'s.
+    let same = [
+        "diff",
+        "--quiet",
+        c,
+        "origin/main",
+        "--",
+        ".github/workflows",
+    ];
+    if !holds(dir, &same).await {
+        return Some("its workflow files differ from main's");
+    }
+    None
+}
+
+/// What `origin/main`'s [`APPROVED`] names; `None` when there is no such file or it names nothing.
+async fn approved(dir: &Path) -> Result<Option<String>> {
+    if git::text(dir, &["ls-tree", "origin/main", "--", APPROVED])
+        .await?
+        .trim()
+        .is_empty()
+    {
+        return Ok(None);
+    }
+    let text = git::text(dir, &["show", &format!("origin/main:{APPROVED}")]).await?;
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    match (lines.next(), lines.next()) {
+        (None, _) => Ok(None),
+        (Some(sha), None) if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Ok(Some(sha.to_ascii_lowercase()))
+        }
+        _ => bail!("{APPROVED} must name one commit by its whole sha"),
+    }
 }
 
 async fn holds(dir: &Path, args: &[&str]) -> bool {

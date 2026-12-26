@@ -374,6 +374,9 @@ halves in one.
 
 1. `pick` takes the newest commit of `main` after the last release whose push runs passed and whose
    workflow files equal `main`'s. `agent-fleet release --plan` in a whole clone shows the same.
+   When a person approved one commit and `main` has moved on, name it in
+   `.agent-fleet/release-commit` (its whole sha): until a release holds it, `pick` takes that
+   commit or none, and says why.
    With nothing binary-affecting since the last release, the run ends green and says so.
 2. `start` makes the branch `release-candidate/<version>` at that commit and starts
    `release-build.yml` on it, so that the attestation names the commit. That run deletes the branch.
