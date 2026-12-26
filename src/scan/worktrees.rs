@@ -193,6 +193,14 @@ pub fn gone_trees<'a>(
         .collect()
 }
 
+/// What a branch changed and its base does not hold: of the files it changed since they parted
+/// (`diff --name-only base...HEAD`), those that still differ (`diff --name-only base HEAD`).
+/// None for a branch merged, or squashed, into the base.
+pub(crate) fn own_changes<'a>(changed: &'a str, differs: &'a str) -> impl Iterator<Item = &'a str> {
+    let differs: BTreeSet<&str> = differs.lines().collect();
+    changed.lines().filter(move |f| differs.contains(f))
+}
+
 /// Every worktree of `repo`, as `host` sees it now; `herdr` is herdr's worktree directory.
 /// `None` when the repo did not answer — the caller must not count its trees as gone on a
 /// transient git failure.
@@ -234,15 +242,11 @@ pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Option<V
             .collect();
         // Of what the branch changed, only what still differs from the default branch is its own
         // work: a merged or squashed branch differs in nothing it changed.
-        let differs: BTreeSet<String> = git(&path, &["diff", "--name-only", &base, "HEAD"])
+        let differs = git(&path, &["diff", "--name-only", &base, "HEAD"])
             .await
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        let own: BTreeSet<String> = changed
-            .lines()
-            .filter(|f| differs.contains(*f) && !submodules.iter().any(|s| s == f))
+            .unwrap_or_default();
+        let own: BTreeSet<String> = own_changes(&changed, &differs)
+            .filter(|f| !submodules.iter().any(|s| s == f))
             .map(str::to_string)
             .collect();
         let in_main = own.is_empty();
