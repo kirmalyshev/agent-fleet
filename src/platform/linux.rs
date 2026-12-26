@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsStr};
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd as _, BorrowedFd};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::CommandExt as _;
@@ -11,8 +12,8 @@ use std::process::Command;
 use chrono::{DateTime, Utc};
 
 use super::procfs::{
-    parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, service_unit, stat_zombie,
-    unless_own,
+    parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, service_unit, socket_user,
+    stat_zombie, unless_own,
 };
 use super::{BootStart, Facts, Glance, Memory, Proc, Services};
 
@@ -65,6 +66,15 @@ pub fn lower_command(program: &OsStr) -> Command {
 
 fn text(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
+}
+
+pub(crate) fn peer_user(peer: SocketAddr, local: SocketAddr) -> Option<u32> {
+    // A read of a table may miss a row while others change: it is looked at more than once.
+    (0..3).find_map(|_| {
+        ["/proc/net/tcp", "/proc/net/tcp6"]
+            .iter()
+            .find_map(|table| socket_user(&text(table)?, peer, local))
+    })
 }
 
 fn of(pid: u32, file: &str) -> Option<String> {
@@ -613,6 +623,27 @@ pub fn listener(port: u16) -> Option<u32> {
             .any(|to| to.to_str().is_some_and(|to| sockets.contains(to)))
             .then_some(pid)
     })
+}
+
+#[cfg(test)]
+mod peer_tests {
+    #[test]
+    fn a_connection_of_this_process_is_this_users_and_a_closed_one_nobodys() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        let ends = (peer, server.local_addr().unwrap());
+        let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        assert_eq!(super::peer_user(ends.0, ends.1), Some(me));
+        drop(client);
+        // A test beside this one may be starting a program, which holds a copy of the socket
+        // until it runs: the close is then a moment late.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while super::peer_user(ends.0, ends.1).is_some() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(super::peer_user(ends.0, ends.1), None);
+    }
 }
 
 #[cfg(test)]

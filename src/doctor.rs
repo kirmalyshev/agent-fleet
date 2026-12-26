@@ -90,6 +90,9 @@ pub const UPDATE_NO_SEAT: Duration = Duration::hours(1);
 pub const HUNG_FRESH: Duration = Duration::minutes(6);
 /// A hot-group report this old is stale: the host scans every five minutes.
 pub const HOG_FRESH: Duration = Duration::minutes(10);
+/// A scan time this old stands still, and a tree that has held it this long is named (#2399): a
+/// host scans every 5 minutes, longer on a loaded machine, so six scans are no false finding.
+pub const SCAN_HELD: Duration = Duration::minutes(30);
 /// A stopped hot group stays visible this long.
 pub const HOG_STOPPED: Duration = Duration::hours(1);
 /// A host whose last `host.health` is older than this is not live (`host_live`).
@@ -148,7 +151,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `bug`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -2204,6 +2207,27 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             }
             out.push(finding("host", name, detail));
         }
+        // A host whose multiplexer is down or away has its own finding. One with no scan yet
+        // counts from its start, and only if it lists its programs: an older one may never send
+        // a scan time.
+        let since = h
+            .scanned_at
+            .or_else(|| h.started.filter(|_| !h.programs.is_empty()));
+        if h.mux_down.is_none()
+            && h.away.is_none()
+            && let Some(since) = since.filter(|t| now - *t >= SCAN_HELD)
+        {
+            out.push(finding(
+                "scan",
+                name,
+                format!(
+                    "no worktree scan that every repository answered since {}: a remote handoff \
+                     onto this host cannot tell. `agent-fleet doctor` on it names the worktree \
+                     or repository, if one holds it",
+                    at(now, since)
+                ),
+            ));
+        }
     }
     // #458: a failed coordinator rotation, until a new session of it comes up.
     for (id, rotation) in &s.rotations {
@@ -3016,6 +3040,66 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
 
 #[cfg(test)]
 mod tests {
+    /// #2399: a scan time that stands still is a finding; a host that is down, silent or too old
+    /// to send one is not.
+    #[test]
+    fn a_scan_time_that_stands_still_is_a_finding() {
+        let now = DateTime::<Utc>::UNIX_EPOCH + Duration::days(100);
+        let old = now - SCAN_HELD;
+        let host = crate::state::Host {
+            disk_free: 50_000_000_000,
+            disk_total: 100_000_000_000,
+            agents: 0,
+            machine: None,
+            disk: None,
+            repos: Vec::new(),
+            mux_down: None,
+            away: None,
+            claude_untrusted: None,
+            commit: None,
+            behind_since: None,
+            renames: false,
+            succeeds: false,
+            scanned_at: Some(old),
+            heavy_running: None,
+            homebrew: false,
+            with_cleanup: Vec::new(),
+            session: String::new(),
+            ts: now,
+            started: Some(old),
+            programs: vec![crate::state::KnownProgram {
+                kind: "claude".into(),
+                source: "built-in".into(),
+            }],
+        };
+        let said = |h: &crate::state::Host| {
+            let mut s = State::default();
+            s.hosts.insert("h".into(), h.clone());
+            let f = findings(&s, now);
+            let scans = f.iter().filter(|f| f.kind == "scan");
+            scans
+                .inspect(|f| assert!(!f.detail.contains("  "), "{}", f.detail))
+                .count()
+        };
+        let with = |change: &dyn Fn(&mut crate::state::Host)| {
+            let mut h = host.clone();
+            change(&mut h);
+            said(&h)
+        };
+        assert_eq!(said(&host), 1);
+        assert_eq!(
+            with(&|h| h.scanned_at = Some(old + Duration::seconds(1))),
+            0
+        );
+        assert_eq!(with(&|h| h.scanned_at = None), 1, "none since its start");
+        assert_eq!(with(&|h| (h.scanned_at, h.started) = (None, Some(now))), 0);
+        let older = |h: &mut crate::state::Host| (h.scanned_at, h.programs) = (None, Vec::new());
+        assert_eq!(with(&older), 0, "too old to send one");
+        assert_eq!(with(&|h| h.ts = now - HOST_LIVE - Duration::seconds(1)), 0);
+        assert_eq!(with(&|h| h.mux_down = Some("down".into())), 0);
+        assert_eq!(with(&|h| h.away = Some("away".into())), 0);
+    }
+
     /// `kill`'s attempt check: an explicit proof only through `may_kill`, legacy group
     /// evidence only for a process started by its table read, and neither refuses.
     #[test]

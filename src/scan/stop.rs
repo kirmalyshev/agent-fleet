@@ -530,13 +530,7 @@ mod tests {
         assert_eq!(line, format!("stopped group {pid} KILL"), "{line}");
         let _ = child.wait();
         // The member is init's to reap now: dead is what matters, zombie or gone.
-        for _ in 0..20 {
-            if Procs::read().0.get(&member).is_none_or(|p| p.zombie) {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        panic!("member {member} ignored TERM and survived the group's KILL");
+        crate::wait_gone(member);
     }
 
     #[tokio::test]

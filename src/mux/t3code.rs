@@ -418,6 +418,9 @@ impl T3Code {
         if let Some(s) = sid {
             req = req.header("mcp-session-id", s);
         }
+        // The text this post sends: the server's words must not give it back.
+        let sent = body["params"]["arguments"]["message"].as_str();
+        let sent: Vec<&str> = sent.into_iter().collect();
         let resp = req.send().await.map_err(|e| {
             let err = if e.is_connect() {
                 anyhow::Error::from(NotTaken(format!(
@@ -443,7 +446,7 @@ impl T3Code {
         if !status.is_success() {
             let e = anyhow::anyhow!(
                 "t3code: HTTP {status}: {}",
-                text.chars().take(200).collect::<String>()
+                crate::cmdline::foreign(&text, &sent)
             );
             return Err(if status.as_u16() == 401 || status.as_u16() == 403 {
                 NotTaken(format!("{e:#}")).into()
@@ -476,7 +479,9 @@ impl T3Code {
             )
             .await?;
         if v.get("error").is_some() {
-            return Err(NotTaken(format!("t3code initialize: {}", v["error"])).into());
+            let e = &v["error"];
+            let why = crate::cmdline::foreign(e["message"].as_str().unwrap_or("error"), &[]);
+            return Err(NotTaken(format!("t3code initialize: {}: {why}", e["code"])).into());
         }
         let sid = sid.context("t3code: initialize gave no mcp-session-id")?;
         let _ = self
@@ -493,6 +498,8 @@ impl T3Code {
     /// JSON-RPC error) is `NotTaken`: the tool refused. One more try with a fresh session when
     /// the server no longer knows ours.
     async fn tool(&self, name: &str, args: Value) -> Result<Value> {
+        let message = args["message"].as_str().map(str::to_string);
+        let typed: Vec<&str> = message.as_deref().into_iter().collect();
         let mut retried = false;
         loop {
             let sid = self.session().await?;
@@ -515,7 +522,7 @@ impl T3Code {
                 return Err(refused(
                     name,
                     "invalid_params",
-                    err["message"].as_str().unwrap_or("error"),
+                    &crate::cmdline::foreign(err["message"].as_str().unwrap_or("error"), &typed),
                 ));
             }
             let r = &v["result"];
@@ -524,8 +531,8 @@ impl T3Code {
                 let f: Value = serde_json::from_str(text).unwrap_or_default();
                 return Err(refused(
                     name,
-                    f["code"].as_str().unwrap_or("failed"),
-                    f["message"].as_str().unwrap_or(text),
+                    &crate::cmdline::foreign(f["code"].as_str().unwrap_or("failed"), &[]),
+                    &crate::cmdline::foreign(f["message"].as_str().unwrap_or(text), &typed),
                 ));
             }
             return Ok(r["structuredContent"].clone());
