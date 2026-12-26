@@ -199,8 +199,9 @@ mod tests {
             "thread": "mcp:chat"});
         std::fs::write(crate::seat::path(dir), seat.to_string()).unwrap();
         let t3 = dir.join("t3");
+        // The line comes on stdin, `-` in its place: a command line is read by everyone.
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$4\" >> '{}'\n{then}\n",
+            "#!/bin/sh\n[ \"$4\" = - ] || exit 9\n/bin/cat >> '{0}'\nprintf '\\n' >> '{0}'\n{then}\n",
             sent.display()
         );
         std::fs::write(&t3, script).unwrap();
@@ -337,6 +338,29 @@ mod tests {
             Some(crate::mux::Away::Question)
         );
         *says.lock().unwrap() = idle();
+        host.inventory().await.unwrap();
+        assert_eq!(host.cfg.mux.coordinator_away(), None);
+    }
+
+    /// Moved back, nothing more is said of the chat.
+    #[tokio::test]
+    async fn what_is_said_of_the_chat_ends_when_the_coordinator_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listed, _) = idle();
+        let open = (
+            listed,
+            json!({"status": "running", "pendingRequestCount": 1}),
+        );
+        let (host, _) = seated(dir.path(), open, "").await;
+        host.cfg.mux.set_away_after(Duration::ZERO);
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::Question)
+        );
+        let file = crate::seat::path(dir.path());
+        let seat = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, seat.replace("seated", "returning")).unwrap();
         host.inventory().await.unwrap();
         assert_eq!(host.cfg.mux.coordinator_away(), None);
     }

@@ -57,6 +57,16 @@ fn settings(program: &Path, fleet: &Fleet<'_>, var: impl Fn(&str) -> Option<Stri
     json!({ "hooks": hooks, "env": env })
 }
 
+/// `write`, for a host that starts with a seat file: with none, nothing changes. A seat that
+/// comes while the host runs needs the folder before the chat starts, which is the move's work
+/// (#2227), not this function's caller's.
+pub(crate) fn write_if_seated(data_dir: &Path, program: &Path, fleet: &Fleet<'_>) -> Result<bool> {
+    if crate::seat::read(data_dir) == crate::seat::Read::Missing {
+        return Ok(false);
+    }
+    write(data_dir, program, fleet)
+}
+
 /// Writes the settings when they are missing or other than these: the program's path or the
 /// hooks may have changed with an update. Whether it wrote.
 pub(crate) fn write(data_dir: &Path, program: &Path, fleet: &Fleet<'_>) -> Result<bool> {
@@ -131,6 +141,9 @@ mod tests {
             hub: Some("http://hub:1"),
             token_file: None,
         };
+        // No seat file: no folder, whatever else the host has.
+        assert!(!write_if_seated(dir.path(), program, &fleet).unwrap());
+        assert!(!path(dir.path()).exists());
         assert!(write(dir.path(), program, &fleet).unwrap());
         assert!(!write(dir.path(), program, &fleet).unwrap());
         let file = path(dir.path()).join(".claude/settings.json");

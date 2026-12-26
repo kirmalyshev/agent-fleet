@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use super::t3code::Unanswered;
@@ -63,23 +64,38 @@ pub(crate) fn times_shown(messages: &str, line: &str) -> usize {
     flat(messages).matches(&flat(line)).count()
 }
 
-/// Sends `text` to the chat `thread` with the program `t3` and waits until its messages show it.
-/// Ask `T3Code::idle_proved` first: a text into an open question answers it. An error leaves it
-/// unknown whether the line arrived.
+/// Sends `text` to the chat `thread` with the program `t3` and waits until its messages show it
+/// once more than the `before` times they did. Count those first and ask `T3Code::idle_proved`
+/// last, at `looked`: a text into an open question answers it. The text goes in on stdin, as
+/// every user of the computer can read a command line. An error leaves it unknown whether the
+/// line arrived.
 pub(super) async fn send_line(
     t3: &std::path::Path,
     server: &T3Code,
     thread: &str,
     text: &str,
+    before: usize,
+    looked: Instant,
 ) -> Result<Value> {
-    let before = times_shown(&within_limit(server.transcript(thread)).await?, text);
     let mut send = tokio::process::Command::new(t3);
-    send.args(["thread", "send", thread, text])
-        .stdin(std::process::Stdio::null())
+    send.args(["thread", "send", thread, "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    let out = tokio::time::timeout(SEND_LIMIT, send.output())
-        .await
-        .map_err(|_| anyhow::anyhow!("`t3 thread send` gave no answer"))??;
+    let out = tokio::time::timeout(SEND_LIMIT, async {
+        let mut child = send.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes()).await?;
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("`t3 thread send` gave no answer"))??;
+    eprintln!(
+        "agent-fleet host: seat: `t3 thread send` ended {} ms after the look",
+        looked.elapsed().as_millis()
+    );
     if !out.status.success() {
         bail!(
             "`t3 thread send` failed: {}",
@@ -391,6 +407,9 @@ impl SeatSide {
     async fn panes(&self) -> Panes {
         let Some((place, thread)) = self.chat() else {
             *self.unread.lock().unwrap() = None;
+            *self.asked.lock().unwrap() = None;
+            self.no_t3
+                .store(false, std::sync::atomic::Ordering::Relaxed);
             return Panes::new();
         };
         let status = match self.server(&place) {
@@ -491,18 +510,24 @@ impl SeatSide {
         };
         self.no_t3
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        let seated = self.seated();
-        if self.question().await != Question::Clear {
-            return Err(not_taken("the chat is not proved idle"));
-        }
-        // Read again, right before the send: after a move back nothing goes into the old chat.
         let Some((attempt, place, thread)) = self.seated() else {
             return Err(not_taken("no chat is seated"));
         };
-        if seated.is_none_or(|(a, _, t)| a != attempt || t != thread) {
+        let server = self.server(&place)?;
+        let before = times_shown(&within_limit(server.transcript(&thread)).await?, text);
+        // The look comes last: only the send follows it.
+        if self.question().await != Question::Clear {
+            return Err(not_taken("the chat is not proved idle"));
+        }
+        let looked = Instant::now();
+        // Read again, right before the send: after a move back nothing goes into the old chat.
+        if self
+            .seated()
+            .is_none_or(|(a, _, t)| a != attempt || t != thread)
+        {
             return Err(not_taken("the seat changed"));
         }
-        send_line(&t3, &*self.server(&place)?, &thread, text).await
+        send_line(&t3, &server, &thread, text, before, looked).await
     }
 
     async fn call(&self, method: &str, p: &Value) -> Result<Value> {

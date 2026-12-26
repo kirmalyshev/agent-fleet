@@ -2507,7 +2507,8 @@ variables, and `hook answered`; written again at a host start when it differs. W
 works its `hook unread` hands it the tells. While it is **proved idle** (`t3_thread_list` says
 `waitingForInput: false`, `t3_thread_read` says `pendingRequestCount: 0`, both say it is at rest;
 a missing field proves nothing) the host sends one line for all waiting tells with
-`t3 thread send` (the MCP token may not write to a full-access chat), and writes `msg.delivered`
+`t3 thread send <thread> -`, the line on stdin (the MCP token may not write to a full-access
+chat), and writes `msg.delivered`
 only once the chat's messages show it. A send with no clear answer is looked for in the messages
 before anything is sent again. Nothing else is ever sent: a text into an open question answers
 it. A question that opens between the look and the send is answered by the line; `hook answered`
