@@ -12,8 +12,8 @@ use super::*;
 use crate::fleet_config::FleetConfig;
 use crate::host::starts::{InPane, Silent};
 use crate::pane_setup::{
-    ProfileEnv, cargo_debuginfo_line, check_env_files, goes_first, pane_identity, pane_ready,
-    pane_run_confirmed, profile_env,
+    ProfileEnv, cargo_debuginfo_line, check_env_files, goes_first, lower, pane_identity,
+    pane_ready, pane_run_confirmed, profile_env,
 };
 use crate::pane_shell::{program_missing, shell_alone};
 use crate::right::{Move as Step, TRIES, start_args};
@@ -471,6 +471,11 @@ impl Host {
         let (mux, name) = (&self.cfg.mux, short(agent));
         let fail = |e: anyhow::Error| Stop::Fail(format!("its shell was not set up: {e:#}"));
         pane_ready(mux, pane, name).await.map_err(fail)?;
+        if self.cfg.lower
+            && let Err(e) = lower(mux, pane, name).await
+        {
+            eprintln!("agent-fleet host: restart of {agent}: lower class: {e:#}");
+        }
         profile_env(
             mux,
             pane,

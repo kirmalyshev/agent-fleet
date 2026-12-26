@@ -441,6 +441,9 @@ struct Machine {
     sweep: SweepConfig,
     #[serde(default)]
     heavy: Option<HeavyConfig>,
+    /// Raw for the same reason as `watch_prs` (`lower_priority`).
+    #[serde(default)]
+    priority: Option<toml::Value>,
     #[serde(default)]
     locks: Vec<LockEntry>,
     #[serde(default)]
@@ -685,6 +688,25 @@ pub fn sweep_config(dir: &Path) -> Result<SweepConfig> {
     let c = machine(dir)?.map(|m| m.sweep).unwrap_or_default();
     c.check()?;
     Ok(c)
+}
+
+/// Whether agents' programs and heavy jobs run below the person's own programs (#2367): yes,
+/// unless the machine's fleet.toml says `[priority] lower = false`. A file that cannot be read,
+/// and any other value, leave it on.
+pub fn lower_priority(dir: &Path) -> bool {
+    let off = machine(dir)
+        .ok()
+        .flatten()
+        .and_then(|m| m.priority)
+        .and_then(|p| p.get("lower")?.as_bool())
+        == Some(false);
+    !off
+}
+
+/// [`lower_priority`] of this machine: one switch for every instance on it, as `[heavy]`.
+pub fn lowers() -> bool {
+    crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)
+        .is_none_or(|d| lower_priority(&d))
 }
 
 /// `[heavy]`. In the machine's fleet.toml (`fleet_config::heavy_config`) the section is the queue's

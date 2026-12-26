@@ -1259,7 +1259,11 @@ async fn gate_output(
     say: &(dyn Fn(String) + Sync),
     note: &Path,
 ) -> Result<std::process::Output> {
-    let mut cmd = tokio::process::Command::new(script);
+    // A gate builds and tests: below the person's own programs (#2367).
+    let mut cmd = match cfg!(test) || crate::fleet_config::lowers() {
+        true => tokio::process::Command::from(crate::platform::lower_command(script.as_os_str())),
+        false => tokio::process::Command::new(script),
+    };
     cmd.arg(head)
         .current_dir(cwd)
         .env("AGENT_FLEET_MERGE_PR", merge_pr)
