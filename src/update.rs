@@ -147,7 +147,8 @@ where
     loop {
         match fetch().await {
             Err(e) if tries < FETCH_TRIES && lost_ref_race(&format!("{e:#}")) => {
-                eprintln!("agent-fleet: fetch lost a ref race, trying again: {e:#}");
+                let why = crate::cmdline::without_userinfo(&format!("{e:#}"));
+                eprintln!("agent-fleet: fetch lost a ref race, trying again: {why}");
                 tokio::time::sleep(FETCH_PAUSE * tries).await;
                 tries += 1;
             }
@@ -1132,7 +1133,11 @@ async fn let_work_end<I: Io>(
                     c.me,
                     c.gate_drain_max.as_secs() / 60
                 );
-                eprintln!("agent-fleet host: {text}");
+                let said = crate::cmdline::unlogged(&text);
+                eprintln!(
+                    "agent-fleet host: {}: restarts although not idle: {said}",
+                    c.me
+                );
                 io.warn(text).await;
                 over = true;
                 continue;
@@ -1163,7 +1168,11 @@ async fn let_work_end<I: Io>(
                 c.drain_max.as_secs() / 60,
                 io.busy_work().join(", ")
             );
-            eprintln!("agent-fleet host: {text}");
+            let said = crate::cmdline::unlogged(&text);
+            eprintln!(
+                "agent-fleet host: {}: restarts with work running: {said}",
+                c.me
+            );
             io.warn(text).await;
             break;
         }

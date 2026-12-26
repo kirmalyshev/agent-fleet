@@ -133,7 +133,7 @@ fn save_sessions(dir: &Path, s: &BTreeMap<String, Session>) -> Result<()> {
 
 /// The session herdr reports for a pane's agent (`agent_session.value`); a pane back at its
 /// shell keeps its last one.
-fn session_of(info: &Value) -> Option<&str> {
+pub(super) fn session_of(info: &Value) -> Option<&str> {
     info["agent_session"]["value"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -556,7 +556,7 @@ impl Host {
         let text = format!(
             "{name} is back at its shell in {pane} after a herdr restart; nothing was started. Resume it with: herdr pane run {pane} '{resume}'"
         );
-        eprintln!("agent-fleet host: {text}");
+        eprintln!("agent-fleet host: {name} is back at its shell in {pane} after a herdr restart");
         let leads = self.at_shell_leads(&agent);
         if leads.is_empty() {
             eprintln!(
@@ -853,6 +853,13 @@ impl Host {
 
     /// As `agent_down`; with `epoch`, only while the pane still holds that generation.
     async fn agent_down_of(self: &Arc<Self>, pane: &str, epoch: Option<u64>, reason: &str) {
+        // A shell is what a crash leaves in a pane too. Where another server answers than the
+        // one the agent ran under, it is lost, and keeps what a return needs (#2215).
+        let agent = self.panes.read().running(pane).map(|l| l.agent.clone());
+        let unsure = match &agent {
+            Some(a) if reason == "agent left the pane" => self.ran_elsewhere(pane, a).await,
+            _ => false,
+        };
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
         let mut write = self.panes.write().await;
         if epoch.is_some_and(|e| !write.running(pane).is_some_and(|l| l.epoch == e)) {
@@ -881,13 +888,20 @@ impl Host {
         if !moved {
             return;
         }
+        self.forget_ran(pane);
         let Some(l) = ran else { return };
         if write.agents().iter().any(|(_, o)| o.agent == l.agent) {
             self.hand_over_ordered(&l, report, &mut write);
             return;
         }
+        let booked = if unsure { "gone from herdr" } else { reason };
         // Every attempt made on it is an older one now.
         self.ended(&l.agent);
+        if booked != "gone from herdr" {
+            self.comeback_ended(&l.agent);
+        } else if unsure {
+            self.comeback_at_shell(&l.agent);
+        }
         // Read before `agent.down` is applied: it drops the agent, and its spawn record with it
         // once that is 24 h old. Only a real close retires; a pane its agent merely left, or a
         // herdr listing gap, leaves a live shell in the tree.
@@ -897,7 +911,7 @@ impl Host {
             .publish(self.presence(Known::AgentDown(AgentDown {
                 session: Some(l.session.clone()),
                 agent: l.agent.clone(),
-                reason: Some(reason.into()),
+                reason: Some(booked.into()),
             })))
             .await;
         // A written down the fold did not take: a newer incarnation holds the name.
@@ -1022,6 +1036,10 @@ impl Host {
             .filter(|p| !self.restart_holds(p))
             .collect();
 
+        if let Some(s) = &server {
+            self.comeback_look(&known, s);
+        }
+
         // The whole reconciliation is one ordered report: absence, detections, downs and shell
         // reports are decided against one pane state, with no watcher or adoption in between.
         let mut write = self.panes.write().await;
@@ -1127,6 +1145,10 @@ impl Host {
             self.at_shell_ordered(pane, a, &was_up, report, &mut write)
                 .await;
         }
+        if let Some(server) = server {
+            let up = write.agents().into_iter();
+            self.comeback_listed(server, up.map(|(p, l)| (l.agent, p)).collect());
+        }
         Ok(watch)
     }
 
@@ -1152,7 +1174,7 @@ impl Host {
     }
 
     /// `Ok` when the watch is over for good (agent gone, or superseded); `Err` when it was lost.
-    async fn watch(self: &Arc<Self>, pane: &str, epoch: u64) -> Result<()> {
+    pub(super) async fn watch(self: &Arc<Self>, pane: &str, epoch: u64) -> Result<()> {
         let sub = json!([{ "type": "pane.agent_status_changed", "pane_id": pane }]);
         let mut sub = herdr_subscribe(&self.cfg.mux, sub).await?;
         // Catch up on whatever changed before the subscription existed.
@@ -1176,6 +1198,7 @@ impl Host {
                 return Ok(());
             }
             let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+                let line = crate::cmdline::unlogged(&line);
                 eprintln!("agent-fleet host: unreadable herdr event: {line}");
                 continue;
             };
@@ -1383,6 +1406,7 @@ impl Host {
                 }
             };
             let Ok(ev) = serde_json::from_str::<Value>(&line) else {
+                let line = crate::cmdline::unlogged(&line);
                 eprintln!("agent-fleet host: unreadable herdr event: {line}");
                 continue;
             };

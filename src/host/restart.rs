@@ -319,7 +319,8 @@ impl Host {
             _ => Vec::new(),
         };
         for (to, kind, text) in tells {
-            eprintln!("agent-fleet host: {text}");
+            let said = crate::cmdline::unlogged(&text);
+            eprintln!("agent-fleet host: tells {to} of a restart ({kind}): {said}");
             self.publish(self.presence(Known::MsgSent(MsgSent {
                 to,
                 kind: kind.into(),

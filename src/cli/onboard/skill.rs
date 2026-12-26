@@ -42,9 +42,7 @@ pub(super) fn give(data_dir: &Path, files: &[PathBuf]) -> Result<Vec<String>> {
                 said.push(format!("already there: {shown}"));
                 continue;
             }
-            let ours = written
-                .iter()
-                .any(|w| w.file == *file && run::as_written(w));
+            let ours = written.iter().any(|w| w.file == *file && w.unchanged());
             if !ours {
                 said.push(format!(
                     "kept {shown}: it is not as this fleet's setup wrote it"
@@ -71,7 +69,7 @@ pub(super) fn take_away(data_dir: &Path) -> Result<Vec<String>> {
     let mut said = Vec::new();
     for wrote in run::skill_files(data_dir)? {
         let file = &wrote.file;
-        if run::as_written(&wrote) {
+        if wrote.unchanged() {
             std::fs::remove_file(file).with_context(|| format!("delete {}", file.display()))?;
             if let Some(dir) = file.parent() {
                 // Refused while something else is in it.

@@ -208,11 +208,12 @@ fn head_advertised(inner: &Path) -> bool {
                     eprintln!(
                         "agent-fleet: retire: {} could not ask its remote {r} for {head}: {}",
                         inner.display(),
-                        String::from_utf8_lossy(&o.stderr).trim()
+                        crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
                     );
                     false
                 }
                 Err(e) => {
+                    let e = crate::cmdline::without_userinfo(&e.to_string());
                     eprintln!("agent-fleet: retire: git ls-remote {r}: {e}");
                     false
                 }
