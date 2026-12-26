@@ -29,7 +29,6 @@ mod flow;
 mod follow;
 mod forge;
 mod freed;
-mod gh;
 mod git;
 mod handoff;
 mod heavy;
@@ -52,6 +51,7 @@ mod merge;
 mod mux;
 mod orphanpr;
 mod pane;
+mod pane_shell;
 mod platform;
 mod pr_lifecycle;
 mod presence;
@@ -65,6 +65,7 @@ mod quota;
 mod recommend;
 mod red_main;
 mod rejects;
+mod release;
 mod replay;
 mod repo_scripts;
 mod restart;
@@ -86,6 +87,7 @@ mod spawn;
 mod stall;
 mod standin;
 mod standing;
+mod starts;
 mod state;
 mod stats;
 mod store;
@@ -197,6 +199,12 @@ async fn main() -> Result<()> {
         && let Some(session) = agent_id::session_here(|k| std::env::var(k).ok())
         && let Ok(base) = Paths::base()
         && let Some(name) = client::session_instance(&base, &session)
+    {
+        cli.instance = name;
+    }
+    if let Cmd::HandIn { repo, .. } = &cli.cmd
+        && matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
+        && let Some(name) = cli::chat::instance_for(repo)?
     {
         cli.instance = name;
     }
@@ -371,6 +379,22 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Cmd::Release { notes, .. } = &cli.cmd {
+        let here = std::env::current_dir()?;
+        match release::plan(&here, &forge::github::bin()).await? {
+            Ok(r) => {
+                if let Some(path) = notes {
+                    std::fs::write(path, &r.notes)?;
+                }
+                println!("commit={}\nversion={}", r.commit, r.version);
+            }
+            Err(why) => {
+                eprintln!("no release: {why}");
+                println!("commit=");
+            }
+        }
+        return Ok(());
+    }
     if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
         return machine_config(&cli).await;
     }
@@ -473,6 +497,7 @@ async fn main() -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::Release { .. }
         | Cmd::Setup { .. }
         | Cmd::Coordinator { cmd: None, .. }
         | Cmd::Repo {
@@ -677,7 +702,10 @@ async fn main() -> Result<()> {
                         "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
                     )
                 });
-            host_loops::run(cfg, ctx.client()?).await?;
+            // Without `--as`: the tick writes as the host.
+            let mut tick = ctx.cli.passed_on();
+            tick.extend(["coordinator".into(), "tick".into()]);
+            host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
@@ -818,6 +846,7 @@ async fn main() -> Result<()> {
             top::run(&ctx.state_to_show().await?, &ctx.host_name())
         ),
         Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
+        Cmd::Found { json } => return cli::found::run(&ctx, *json).await,
         Cmd::Pair => return cli::phones::pair(&ctx).await,
         Cmd::Devices { cmd } => return cli::phones::devices(&ctx, cmd.as_ref()).await,
         Cmd::SelfUpdate { host: only } => {
@@ -897,24 +926,7 @@ async fn main() -> Result<()> {
         Cmd::Leads { repo, work } => {
             return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
         }
-        Cmd::Assess {
-            issue,
-            title,
-            repo,
-            score,
-            db,
-            json,
-        } => {
-            let asked = cli::assess::Asked {
-                issue: issue.as_deref(),
-                title: title.as_deref(),
-                repo: repo.as_deref(),
-                score: *score,
-                db: db.as_deref(),
-                json: *json,
-            };
-            return cli::assess::run(&ctx, asked).await;
-        }
+        Cmd::Assess(args) => return cli::assess::run(&ctx, args).await,
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
             let digest = crate::slow::digest(&state, chrono::Utc::now(), &|_| {
@@ -1362,7 +1374,7 @@ async fn main() -> Result<()> {
                     Ok(c) => (c.unwrap_or_default(), None),
                     Err(e) => (Default::default(), Some(format!("{e:#}"))),
                 };
-            let gh = crate::gh::bin();
+            let gh = crate::forge::github::bin();
             let (orphans, errs) = orphanpr::scan(&gh, &state, &cfg, now).await;
             for o in &orphans {
                 let key = format!("{}#{}", o.repo, o.number);
@@ -1417,7 +1429,7 @@ async fn main() -> Result<()> {
         } => print!("{}", bench::run(*events, *concurrency).await?),
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
-        Cmd::Ui { url, .. } => {
+        Cmd::Ui { url, link, .. } => {
             let mut hub = tui::Fleet::hub(&ctx);
             // A browser takes one address: of a list, the one that answers.
             if hub.contains(',') {
@@ -1425,8 +1437,10 @@ async fn main() -> Result<()> {
             }
             if *url {
                 println!("{hub}/");
+            } else if *link {
+                cli::remote_board::link(&ctx, &hub).await?;
             } else {
-                cli::remote_board::show(&ctx, &hub)?;
+                cli::remote_board::show(&ctx, &hub).await?;
             }
         }
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
@@ -1619,6 +1633,8 @@ async fn main() -> Result<()> {
         Cmd::Unblock { .. } => return cli::tasks::unblock(&ctx).await,
         Cmd::Wait { .. } => return cli::tasks::wait(&ctx).await,
         Cmd::Ask { .. } => return cli::tasks::ask(&ctx, now).await,
+        Cmd::HandIn { .. } => return cli::chat::hand_in(&ctx, now).await,
+        Cmd::Follow { .. } => return cli::chat::follow(&ctx).await,
         Cmd::Role {
             agent,
             level,
@@ -1672,7 +1688,7 @@ async fn main() -> Result<()> {
         Cmd::Reviewer { .. } => return cli::merges::name_reviewer(&ctx).await,
         Cmd::ReviewPosted { .. } => return cli::merges::review_posted(&ctx).await,
         Cmd::Merge { .. } => return cli::merges::merge(&ctx).await,
-        Cmd::Read => return cli::tells::read(&ctx).await,
+        Cmd::Read { .. } => return cli::tells::read(&ctx).await,
         Cmd::Sent => return cli::tells::sent(&ctx).await,
         Cmd::Broadcast { .. } => return cli::tells::broadcast(&ctx).await,
         Cmd::Tell { .. } => return cli::tells::tell(&ctx).await,

@@ -142,6 +142,14 @@ function StaleBanner({loadedAt, error}: {loadedAt: number; error: string}) {
   );
 }
 
+/** Says beside the corner how wide it is, with the gap before it: with the start button or not. */
+function keepRoom(corner: HTMLDivElement | null) {
+  if (!corner) return;
+  const seen = new ResizeObserver(() => corner.parentElement?.style.setProperty('--corner-room', `${corner.offsetWidth + 8}px`));
+  seen.observe(corner);
+  return () => seen.disconnect();
+}
+
 function AppearanceToggle({onChoose, size = 'sm'}: {onChoose: (mode: 'light' | 'dark') => void; size?: 'sm' | 'md'}) {
   const next = useTheme().mode === 'dark' ? 'light' : 'dark';
   const label = `Switch to ${next} mode`;
@@ -230,9 +238,9 @@ function Body({
   if (isAlone) return question;
   // At the foot, above the bar where there is one.
   const line = isMobile && version && <VersionLine version={version} isTouch />;
-  // Centred on the title's line, over the corner no title reaches.
+  // Centred on the title's line. A tab's title keeps this width free and wraps before it.
   const corner = isMobile && (
-    <div style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
+    <div ref={keepRoom} style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
       <HStack gap={1} vAlign="center">
         {startNew}
         <AppearanceToggle onChoose={onAppearance} size="md" />

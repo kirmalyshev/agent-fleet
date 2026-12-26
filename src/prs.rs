@@ -207,11 +207,11 @@ pub fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
     if crate::forge::to_ask(slug) != crate::forge::Forge::GitHub {
         return Ok(Vec::new());
     }
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     let args = [
         "pr", "list", "-R", slug, "--state", "open", "--limit", "200",
     ];
-    let mut c = crate::gh::command(&gh, &args)?;
+    let mut c = crate::forge::github::command(&gh, &args)?;
     c.args([
         "--json",
         "number,title,headRefName,isDraft,url,mergeable,statusCheckRollup",
@@ -219,7 +219,8 @@ pub fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
     if mine {
         c.args(["--author", "@me"]);
     }
-    let out = crate::kill::limited_sync(c, crate::gh::LIMIT).context("run gh pr list")?;
+    let out =
+        crate::kill::limited_sync(c, crate::forge::github::LIMIT).context("run gh pr list")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }

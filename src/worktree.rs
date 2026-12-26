@@ -131,7 +131,7 @@ pub(crate) fn merged_prs_of(
     let args = [
         "pr", "list", "-R", slug, "--head", branch, "--state", "merged",
     ];
-    let mut c = crate::gh::command(gh, &args)?;
+    let mut c = crate::forge::github::command(gh, &args)?;
     c.args(["--json", "headRefName,state,headRefOid,number"]);
     let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
     if !out.status.success() {
@@ -463,7 +463,7 @@ const GH_LIST_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Your PRs in `slug`: one `gh pr list`, killed (with its process group) past `GH_LIST_LIMIT`.
 /// `AGENT_FLEET_GH` names the binary.
 pub fn prs(slug: &str) -> Result<Vec<Pr>> {
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     prs_with(&gh, slug, GH_LIST_LIMIT)
 }
 
@@ -471,7 +471,7 @@ pub(crate) fn prs_with(gh: &str, slug: &str, limit: std::time::Duration) -> Resu
     let args = [
         "pr", "list", "-R", slug, "--state", "all", "--author", "@me",
     ];
-    let mut c = crate::gh::command(gh, &args)?;
+    let mut c = crate::forge::github::command(gh, &args)?;
     c.args([
         "--limit",
         "1000",
@@ -504,18 +504,18 @@ const OPEN_HEADS_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// Every open PR of `slug`, anyone's, drafts included: one `gh pr list`. An Err is no answer.
 pub fn open_heads(slug: &str) -> Result<Vec<OpenHead>> {
     // It has no pull request to keep an agent for. One that is only not known to be on GitHub
-    // is refused by `gh::command`, which keeps.
+    // is refused by `github::command`, which keeps.
     if crate::forge::to_ask(slug) == crate::forge::Forge::None {
         return Ok(Vec::new());
     }
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     open_heads_with(&gh, slug, OPEN_HEADS_WAIT)
 }
 
 fn open_heads_with(gh: &str, slug: &str, limit: std::time::Duration) -> Result<Vec<OpenHead>> {
     let max = OPEN_HEADS_LIMIT.to_string();
     let args = ["pr", "list", "-R", slug, "--state", "open", "--limit", &max];
-    let mut c = crate::gh::command(gh, &args)?;
+    let mut c = crate::forge::github::command(gh, &args)?;
     c.args(["--json", "number,headRefName,isCrossRepository"]);
     let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
     if !out.status.success() {
@@ -1192,7 +1192,7 @@ pub async fn run(
 ) -> String {
     let here = std::env::current_dir().unwrap_or_default();
     let host = fleet.host();
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     let procs = crate::scan::table();
     // Process groups and start times, which every platform reports: what `dev` records.
     let groups = Procs::read();

@@ -763,6 +763,12 @@ export const fleetTheme = {
                 "height": "1.75rem"
               }
             },
+            "segmented-control-item": {
+              "base": {
+                "fontSize": "var(--text-label-size)",
+                "height": "44px"
+              }
+            },
             "text-area-control": {
               "base": {
                 "minHeight": "44px"
@@ -813,6 +819,12 @@ export const fleetTheme = {
               },
               "size:lg": {
                 "height": "1.75rem"
+              }
+            },
+            "segmented-control-item": {
+              "base": {
+                "fontSize": "var(--text-label-size)",
+                "height": "44px"
               }
             },
             "text-area-control": {

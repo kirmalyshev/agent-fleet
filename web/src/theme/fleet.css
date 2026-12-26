@@ -1020,6 +1020,11 @@
     height: 1.75rem;
   }
 
+    .astryx-segmented-control-item {
+    font-size: var(--text-label-size);
+    height: 44px;
+  }
+
     .astryx-text-area-control {
     min-height: 44px;
   }
@@ -1059,6 +1064,11 @@
 
     .astryx-token[data-size="lg"] {
     height: 1.75rem;
+  }
+
+    .astryx-segmented-control-item {
+    font-size: var(--text-label-size);
+    height: 44px;
   }
 
     .astryx-text-area-control {

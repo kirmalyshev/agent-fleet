@@ -1,0 +1,93 @@
+name: Homebrew
+
+# The formula of one release (#1834), dispatched on its tag by `release-build.yml` (#2003). A run
+# that failed is run again with `gh run rerun <run> --failed`.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  homebrew:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: homebrew-tap
+    concurrency:
+      group: homebrew-tap
+    outputs:
+      current: ${{ steps.commit.outputs.current }}
+    steps:
+    - name: Whether there is a key
+      id: key
+      timeout-minutes: 1
+      env:
+        HAS_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
+      run: |
+        echo "has=$HAS_KEY" >>"$GITHUB_OUTPUT"
+        if [ "$HAS_KEY" != true ]; then
+          echo "::notice::no HOMEBREW_TAP_DEPLOY_KEY: the tap is filled by hand (CONTRIBUTING.md, Releases)"
+        fi
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      if: steps.key.outputs.has == 'true'
+      timeout-minutes: 3
+      with:
+        persist-credentials: false
+    - name: Commit the release's formula
+      id: commit
+      if: steps.key.outputs.has == 'true'
+      timeout-minutes: 3
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        version=$GITHUB_REF_NAME
+        tap="$RUNNER_TEMP/tap"
+        gh release download "$GITHUB_REF_NAME" -p SHA256SUMS -D "$RUNNER_TEMP/release"
+        git clone -q "https://github.com/$GITHUB_REPOSITORY_OWNER/homebrew-tap.git" "$tap"
+        git -C "$tap" config user.name 'github-actions[bot]'
+        git -C "$tap" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+        scripts/homebrew-tap-update.sh "$version" "$RUNNER_TEMP/release/SHA256SUMS" "$tap"
+        if grep -q "/releases/download/$version/" "$tap/Formula/agent-fleet.rb"; then
+          echo "current=true" >>"$GITHUB_OUTPUT"
+        fi
+    - name: Push it to the tap
+      if: steps.key.outputs.has == 'true'
+      timeout-minutes: 3
+      env:
+        KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+      run: |
+        umask 077
+        trap 'rm -f "$RUNNER_TEMP/tap-key"' EXIT
+        printf '%s\n' "$KEY" >"$RUNNER_TEMP/tap-key"
+        # GitHub's published host key, so that the first connection is not trusted blindly.
+        echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' >"$RUNNER_TEMP/tap-hosts"
+        export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/tap-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/tap-hosts"
+        git -C "$RUNNER_TEMP/tap" push "git@github.com:$GITHUB_REPOSITORY_OWNER/homebrew-tap.git" HEAD:main
+
+  # The text new people's agents follow, against the program this release gave Homebrew (#2221).
+  start-commands:
+    if: ${{ !cancelled() && needs.homebrew.result == 'success' }}
+    needs: [homebrew]
+    uses: ./.github/workflows/start-commands.yml
+
+  # What a person would type, on a clean machine of each system Homebrew serves. No secret here.
+  homebrew-proof:
+    if: >-
+      !cancelled() && needs.homebrew.result == 'success' && needs.homebrew.outputs.current == 'true'
+    needs: [homebrew]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+    - name: brew install by the full name, then the formula's test
+      timeout-minutes: 25
+      run: |
+        # A Linux runner has Homebrew, off its PATH.
+        if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"; fi
+        brew install kirmalyshev/tap/agent-fleet
+        brew test kirmalyshev/tap/agent-fleet
+        agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet $GITHUB_REF_NAME "

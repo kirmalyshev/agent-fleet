@@ -400,6 +400,21 @@ fn a_wait_ends_with_the_pull_request_its_ref_names() {
     }
 }
 
+/// The wait on issue 2 must not end when PR 2 does (#2141): today no pull request is read in
+/// `o/r#pr7`, so merging PR 7 leaves the wait of that ref.
+#[test]
+fn a_wait_does_not_end_with_the_pr_form_of_a_forge_that_numbers_apart() {
+    let merged = json!({"repo": "o/r", "pr": 7, "sha": "a".repeat(40)});
+    let mut s = team();
+    let ready = json!({"to": LEAD, "kind": "READY", "ref": "o/r#pr7", "text": "t"});
+    put(&mut s, 1, DV, "msg.sent", ready);
+    s.prs.clear();
+    let before = waiting(&s, 2).len();
+    assert!(before > 0);
+    put(&mut s, 2, LEAD, "merge.done", merged);
+    assert_eq!(waiting(&s, 3).len(), before);
+}
+
 #[test]
 fn the_output_says_which_leads_have_no_domain() {
     let s = team();
