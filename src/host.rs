@@ -1232,7 +1232,13 @@ impl Host {
     }
 
     /// One tell from the host (#424): `to` is an agent id or the coordinator.
-    async fn tell_ref(&self, to: String, kind: &str, reference: &str, text: String) -> bool {
+    pub(crate) async fn tell_ref(
+        &self,
+        to: String,
+        kind: &str,
+        reference: &str,
+        text: String,
+    ) -> bool {
         let m = Known::MsgSent(crate::event::MsgSent {
             to,
             kind: kind.into(),
