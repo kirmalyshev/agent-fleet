@@ -854,5 +854,6 @@ fn count_within(data_dir: &Path, folder: &Path, now: DateTime<Utc>, limit: Durat
     }
 }
 
+pub mod report;
 #[cfg(test)]
 mod tests;
