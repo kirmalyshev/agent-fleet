@@ -164,8 +164,12 @@ done
 
 echo "== the tmux server dies; a spawn asked for at once waits for the unit's server"
 server() { user 'tmux -L agent-fleet-default display -p "#{pid}"'; }
-# What is left of the unit after its server is gone, and ignores being ended.
-user 'tmux -L agent-fleet-default new-window -d -t fleet "trap \"\" HUP TERM; exec sleep 20"'
+# What is left of the unit after its server is gone, and ignores being ended. Not a pane: this
+# tmux puts each pane in a scope of its own, and what it runs itself stays in the unit's group.
+user 'tmux -L agent-fleet-default run-shell -b "trap \"\" HUP TERM; exec sleep 20"'
+sleep 1
+root sh -c 'cat /proc/"$(pgrep -f "^sleep 20" | head -1)"/cgroup' | grep -q agent-fleet-tmux.service ||
+  fail "nothing is left in the unit's group to hold it"
 user "kill -9 $(server)"
 sleep 1
 state=$(user 'systemctl --user show agent-fleet-tmux -p ActiveState --value')
