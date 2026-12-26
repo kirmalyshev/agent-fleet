@@ -176,3 +176,93 @@ async fn doctor_asks_the_repositories_at_the_same_time() {
     let answered = found.iter().filter(|(broken, ..)| !broken).count();
     assert_eq!(answered, 2, "{found:?}");
 }
+
+/// The answers of a server with a passing, a failing and a conflicting pull request, shortened.
+fn pulls(at: &str) -> (u16, &'static str) {
+    if at == "/~api/users/me" {
+        (200, r#"{"id":1,"name":"robot"}"#)
+    } else if at.starts_with("/~api/pulls?") {
+        (
+            200,
+            r#"[{"id":7,"number":3,"title":"change conf","sourceBranch":"conf","targetBranch":"base","workInProgress":false},
+                {"id":6,"number":2,"title":"change bad","sourceBranch":"bad","targetBranch":"base","workInProgress":true},
+                {"id":5,"number":1,"title":"change feat","sourceBranch":"feat","targetBranch":"base","workInProgress":false}]"#,
+        )
+    } else if at == "/~api/pulls/7/merge-preview" {
+        (
+            200,
+            r#"{"headCommitHash":"c3","mergeCommitHash":null,"failure":{"cause":"MERGE_CONFLICT","paths":["same"]}}"#,
+        )
+    } else if at == "/~api/pulls/6/merge-preview" {
+        (
+            200,
+            r#"{"headCommitHash":"b2","mergeCommitHash":"m2","failure":null}"#,
+        )
+    } else if at == "/~api/pulls/5/merge-preview" {
+        (
+            200,
+            r#"{"headCommitHash":"a1","mergeCommitHash":"m1","failure":null}"#,
+        )
+    } else if at.starts_with("/~api/builds?") && at.contains("m1") {
+        // Run again: the newer of one job's builds is the check.
+        (
+            200,
+            r#"[{"number":3,"jobName":"check","status":"SUCCESSFUL"},
+                {"number":1,"jobName":"check","status":"FAILED"}]"#,
+        )
+    } else if at.starts_with("/~api/builds?") {
+        (
+            200,
+            r#"[{"number":4,"jobName":"check","status":"FAILED"},
+                {"number":5,"jobName":"lint","status":"WAITING"}]"#,
+        )
+    } else {
+        (404, "HTTP 404 Not Found")
+    }
+}
+
+#[tokio::test]
+async fn the_open_pull_requests_carry_conflicts_and_the_newest_build_of_each_job() {
+    let (url, asked) = serve(pulls).await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(&format!("{url}/team/app"), dir.path(), "t");
+    let prs = s.open_prs(true).await.unwrap();
+    let health: Vec<_> = prs
+        .iter()
+        .map(|p| (p.number, p.draft, crate::prs::health(p)))
+        .collect();
+    use crate::prs::Health;
+    assert_eq!(
+        health,
+        [
+            (3, false, Health::Conflict),
+            (2, true, Health::Failing),
+            (1, false, Health::Ok)
+        ]
+    );
+    assert_eq!(prs[2].url, format!("{url}/team/app/~pulls/1"));
+    assert_eq!(
+        (prs[2].head.as_str(), prs[2].branch.as_str()),
+        ("a1", "feat")
+    );
+    let asked = asked.lock().unwrap();
+    let list = &asked
+        .iter()
+        .find(|(a, _)| a.starts_with("/~api/pulls?"))
+        .unwrap()
+        .0;
+    assert!(list.contains("submitted+by+%22robot%22"), "{list}");
+    assert!(
+        !asked.iter().any(|(a, _)| a.contains("c3")),
+        "no builds of a conflict"
+    );
+}
+
+#[test]
+fn a_build_still_to_end_or_of_an_unknown_status_is_not_passed() {
+    for status in ["WAITING", "PENDING", "RUNNING", "SOMETHING_NEW"] {
+        let c = check("j", &serde_json::json!({ "status": status }));
+        assert_eq!(c.conclusion, None, "{status}");
+        assert_eq!(c.status.as_deref(), Some("IN_PROGRESS"), "{status}");
+    }
+}

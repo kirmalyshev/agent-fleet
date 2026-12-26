@@ -209,13 +209,15 @@ computer. Nothing is installed there, and no port is opened on the server.
 Over ssh (`SSH_CONNECTION` is set; inside tmux, the session's current value) `agent-fleet ui` still
 runs `$BROWSER` when it is set: Cursor and VS Code set it to a helper that opens the page on your
 computer and forwards the port. That helper takes an address with a one-time sign-in code on its
-command line, which other users of the server can see while it runs: whoever uses it first is
-signed in for good, and you are not.
+command line, which other users of the server can see while it runs. Where the hub runs on that
+server and it is Linux, the code is good only for you: their try is refused. On a shared Mac, or
+with the hub elsewhere, the short moment stays: whoever uses it first is signed in for good, and
+you are not.
 
 The same holds at your own computer's screen. Who is concerned is another user of the same
-computer, not people on the network: they can read the code in
-the opener's arguments and use it before your browser does. That is one race within minutes,
-where before the token could be read at any time: better, not closed. Without `$BROWSER`, or when it fails, `ui` opens no
+computer, not people on the network. With the hub on this computer and Linux (not WSL), the code is
+good only for you. On a Mac shared with others, or with the hub elsewhere, the short moment stays.
+Without `$BROWSER`, or when it fails, `ui` opens no
 browser and prints a line such as this and the board's address. It does the same on a Linux server
 with no screen (`DISPLAY`, `WAYLAND_DISPLAY` and `BROWSER` unset) and no `SSH_CONNECTION`, as under
 herdr run as a service, and leaves the address to you:
@@ -360,7 +362,8 @@ the hub and every host run one that knows it, and remove the table before you ro
 
 ### A repository on OneDev
 
-Not ready to work with: the fleet can only look. In the machine's `fleet.toml`:
+Not ready to work with: the fleet can only look (`doctor`, and `dev prs`, which lists the open pull
+requests with their conflicts and builds). In the machine's `fleet.toml`:
 
 ```toml
 [forge."team/app"]
@@ -372,7 +375,8 @@ token_file = "~/.config/agent-fleet/onedev-token"
 `token_file` holds one access token of the account the fleet acts as, and nothing else; keep it
 `chmod 600`. The token is sent to that server only, never over `http://` to another machine.
 `agent-fleet doctor` says whether the server answers, the token signs in and the project is there.
-It reads and writes nothing. No pull request is opened, reviewed or merged there yet. And when it
+`agent-fleet dev prs` lists your pull requests there once the checkout is in `[repos]` under the same
+name (`"team/app" = "/path/to/checkout"`). Both only read. No pull request is opened, reviewed or merged there yet. And when it
 is: OneDev does not tell which checks are required, has no merge queue, and a branch that requires
 a review is merged by a person.
 
