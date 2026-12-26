@@ -323,7 +323,6 @@ pub(crate) mod tests {
             "target/debug/bin",
             "app/.expo/s",
             "gen/out",
-            "app/build/o",
         ] {
             put(tree, f);
         }
