@@ -85,6 +85,19 @@ pub(crate) struct Memory {
     pub swap_total: u64,
 }
 
+/// What one group of processes may hold (`groups`, #2216). `None`: not limited.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GroupLimits {
+    /// Bytes of memory, past which the kernel ends a process of the group.
+    pub memory: u64,
+    pub swap: Option<u64>,
+    /// Processes and threads, past which none more starts.
+    pub tasks: Option<u64>,
+}
+
+/// Groups of processes the system limits, named as the system names them.
+pub(crate) use os::groups;
+
 /// What is so on a platform, whatever machine it is.
 pub(crate) struct Facts {
     /// `expr` by its full path.
@@ -148,6 +161,7 @@ pub(crate) use os::argvs;
 /// `pid`'s working directory.
 pub(crate) use os::cwd;
 pub(crate) use os::terminal_input;
+pub(crate) use os::terminal_of;
 
 /// `pid`'s environment, NUL-separated.
 pub(crate) use os::environ;
@@ -173,6 +187,10 @@ pub(crate) use os::services;
 pub(crate) use os::service_files;
 
 pub(crate) use os::memory;
+
+/// Gives `owner`'s rights on the folder `name` in the open folder `parent` back to it, also when
+/// it has none. Never through a link, and only on a folder `owner` owns.
+pub(crate) use os::open_to_owner;
 
 /// Every mount point on this machine but `/`, from the table the kernel keeps, without asking a
 /// filesystem anything; empty if it cannot be read.

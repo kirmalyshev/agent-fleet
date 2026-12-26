@@ -228,7 +228,8 @@ pub fn compute(events: &[Event], now: DateTime<Utc>, window: Duration, by: By) -
                     merges.insert(&e.id, i);
                 }
             }
-            Known::MergeResult(r) if !r.ok => {
+            // A gate ended for memory judged nothing.
+            Known::MergeResult(r) if !r.ok && !r.text.contains(crate::limits::UNFINISHED) => {
                 if let Some(i) = e.re.as_deref().and_then(|re| merges.get(re)) {
                     runs[*i].gate_reds += 1;
                 }

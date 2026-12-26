@@ -3,10 +3,10 @@
 import {HStack} from '@astryxdesign/core/Layout';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Text} from '@astryxdesign/core/Text';
-import {Circle, CircleCheck, CircleSlash, MessageCircleQuestion, Minus, TriangleAlert} from 'lucide-react';
+import {Circle, CircleCheck, CircleDashed, CircleSlash, MessageCircleQuestion, Minus, TriangleAlert} from 'lucide-react';
 
-/** `asking` needs a person; `read` is done and looked at; `none`, nothing is known. */
-export type Mark = 'asking' | 'working' | 'done' | 'read' | 'idle' | 'none' | 'stuck' | 'down';
+/** `proposed` is a goal nobody has accepted; `asking` needs a person; `read` is done and looked at; `none`, nothing is known. */
+export type Mark = 'asking' | 'working' | 'done' | 'read' | 'idle' | 'none' | 'stuck' | 'down' | 'proposed';
 
 const SHAPES: Record<Exclude<Mark, 'working'>, {icon: typeof Circle; hue: string}> = {
   asking: {icon: MessageCircleQuestion, hue: 'orange'},
@@ -16,6 +16,7 @@ const SHAPES: Record<Exclude<Mark, 'working'>, {icon: typeof Circle; hue: string
   none: {icon: Minus, hue: 'gray'},
   stuck: {icon: TriangleAlert, hue: 'red'},
   down: {icon: CircleSlash, hue: 'gray'},
+  proposed: {icon: CircleDashed, hue: 'gray'},
 };
 
 /** The mark of a state the hub or a host names. */

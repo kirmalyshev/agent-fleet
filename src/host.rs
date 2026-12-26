@@ -488,6 +488,9 @@ fn unmanaged_wire(
 
 /// How often the host samples agents' processes and the worktrees.
 pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(300);
+/// How often the limits are looked at, and how often they are set anew though nothing changed.
+const LIMITS_EVERY: Duration = Duration::from_secs(2);
+const LIMITS_AGAIN: Duration = Duration::from_secs(30);
 
 /// An agent up here whose tree is gone from disk (#1544).
 struct Vanished {
@@ -1764,6 +1767,84 @@ impl Host {
         self.sweep_once(sweeps, &tops, &repo_list, &named, state)
             .await;
         Ok(())
+    }
+
+    /// The limits on this host's agents (`limits::tick`, #2216), in a loop of its own: a new
+    /// agent, or a switch turned off, must not wait for a scan. A pass when the agents or the
+    /// machine's fleet.toml changed, and every [`LIMITS_AGAIN`] for what was lost since.
+    async fn limits_loop(self: Arc<Self>) {
+        // A test sets no limit on the machine that runs it.
+        if cfg!(test) {
+            std::future::pending::<()>().await;
+        }
+        let mut said = HashSet::new();
+        let (mut last, mut at) = (String::new(), Instant::now());
+        let mut every = tokio::time::interval(LIMITS_EVERY);
+        loop {
+            every.tick().await;
+            let view = match self.view() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("agent-fleet host: limits: {e:#}");
+                    continue;
+                }
+            };
+            let (agents, kept) = self.limited_agents(&view.state);
+            let file = self.cfg.config_dir.as_ref().map(|d| d.join("fleet.toml"));
+            let toml = file.and_then(|f| std::fs::read_to_string(f).ok());
+            let now = format!("{agents:?}{kept:?}{toml:?}");
+            if now == last && at.elapsed() < LIMITS_AGAIN {
+                continue;
+            }
+            (last, at) = (now, Instant::now());
+            let (config_dir, data_dir) = (self.cfg.config_dir.clone(), self.cfg.data_dir.clone());
+            let (session, scratch) = (self.cfg.session.clone(), self.cfg.scratch.is_some());
+            let lines = tokio::task::spawn_blocking(move || {
+                let host = crate::limits::Host {
+                    config_dir: config_dir.as_deref(),
+                    data_dir: &data_dir,
+                    session: &session,
+                    scratch,
+                };
+                crate::limits::tick(&host, &agents, &kept)
+            })
+            .await
+            .unwrap_or_default();
+            for (key, line) in lines {
+                if said.insert(key) {
+                    eprintln!("agent-fleet host: {line}");
+                }
+            }
+        }
+    }
+
+    /// This host's agents as the limits tell them apart, and the ids whose slices stay: those
+    /// up and those being spawned.
+    fn limited_agents(&self, state: &State) -> (Vec<crate::limits::Agent>, Vec<String>) {
+        let panes: HashMap<String, String> = self
+            .panes
+            .read()
+            .agents()
+            .map(|(pane, l)| (l.agent.clone(), pane.clone()))
+            .collect();
+        let here = |id: &str| crate::agent_id::agent_host(id) == Some(self.cfg.host.as_str());
+        let agents: Vec<crate::limits::Agent> = state
+            .agents
+            .keys()
+            .filter(|id| here(id))
+            .map(|id| crate::limits::Agent {
+                id: id.clone(),
+                pane: panes.get(id).cloned(),
+                profile: state.profile_of(id).map(str::to_string),
+            })
+            .collect();
+        let spawning = state.spawns.values().filter(|s| s.result().is_none());
+        let kept = agents
+            .iter()
+            .map(|a| a.id.clone())
+            .chain(spawning.map(|s| s.request.agent.clone()))
+            .collect();
+        (agents, kept)
     }
 
     /// `scan_once`, in order: each herdr pane's agent: its process tree sampled and published, the
@@ -3238,6 +3319,7 @@ where
         r = tokio::spawn(host.clone().delivery_loop()) => bail!("doorbell delivery stopped: {r:?}"),
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
+        r = tokio::spawn(host.clone().limits_loop()) => bail!("limits stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
         r = tokio::spawn(host.clone().tokens_loop()) => bail!("token counts stopped: {r:?}"),
         r = above(host.clone()) => r,
@@ -4623,6 +4705,122 @@ pub(crate) mod tests {
         format!(
             "{above}\n{r}\n❭ {input}\n{r}\nSWE-2.1 Medium · bypass   Context: 1k / 262k tokens (1%)\n"
         )
+    }
+
+    /// #2173: the coordinator in a T3 Code chat hears of a card once, and not while its thread
+    /// waits for an answer.
+    #[tokio::test]
+    async fn a_card_reaches_a_t3code_coordinator_once_and_never_over_an_open_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t3, status, seen) = crate::mux::signed_out(dir.path()).await;
+        let host = Arc::new(Host::new(
+            Config {
+                host: "h".into(),
+                session: "s".into(),
+                // As every host has it: behind the joined port.
+                mux: crate::mux::Mux::T3Code(t3.clone()).with_seat(dir.path(), "s", "i"),
+                replica: dir.path().join("replica.db"),
+                data_dir: dir.path().to_path_buf(),
+                repos: Vec::new(),
+                checkouts: Default::default(),
+                config_dir: None,
+                locks: Vec::new(),
+                heavy_root: None,
+                stall_min: 15,
+                waiting_min: 10,
+                stuck_act: false,
+                scratch: None,
+            },
+            Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let made = t3
+            .call("workspace.create", json!({"cwd": "/trees/a"}))
+            .await
+            .unwrap();
+        let pane = made["root_pane"]["pane_id"].as_str().unwrap().to_string();
+        let start =
+            json!({"pane_id": pane, "name": "a", "kind": "claude", "args": ["--model", "m"]});
+        t3.call("agent.start", start).await.unwrap();
+        t3.call("agent.prompt", json!({"target": "a", "text": "brief"}))
+            .await
+            .unwrap();
+        *status.lock().unwrap() = "waiting";
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "blocked" });
+        host.agent_up(&pane, &info).await;
+        let root = host
+            .view()
+            .unwrap()
+            .state
+            .agents
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let actor = |id: &str| Actor {
+            kind: ActorKind::Agent,
+            id: id.into(),
+        };
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: root.clone(),
+            level: Some(crate::event::Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        tests::put(&host, actor(&root), role);
+        let card = serde_json::from_value(json!({"question": "ship it?"})).unwrap();
+        let ago = chrono::Utc::now() - chrono::Duration::minutes(1);
+        tests::put_at(&host, actor("agent:h/s/dev"), Known::AskRaised(card), ago);
+        let sends = || {
+            let seen = seen.lock().unwrap();
+            let texts = seen.iter().filter(|(n, _)| n == "t3_thread_send");
+            texts
+                .map(|(_, a)| a["message"].as_str().unwrap_or_default().to_string())
+                .filter(|t| t.contains("ship it?"))
+                .count()
+        };
+        let cards = || host.view().unwrap().state.cards.len();
+        tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..3 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!((cards(), sends()), (1, 0), "held over the question");
+        let kinds = || {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            let kind = |e: &crate::event::Event| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m.kind.clone()),
+                _ => None,
+            };
+            all.iter().filter_map(kind).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(), ["CARD"], "an open question is nobody's alarm");
+
+        // A thread that does not say: held the same, and heard of once it lasts.
+        *status.lock().unwrap() = "unsaid";
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
+        host.agent_up(&pane, &info).await;
+        for _ in 0..8 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(sends(), 0);
+        assert_eq!(kinds(), ["CARD", "STALLED"]);
+
+        *status.lock().unwrap() = "completed";
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
+        host.agent_up(&pane, &info).await;
+        for _ in 0..20 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(sends(), 1, "{:?}", types(&host));
+        let cards = kinds().iter().filter(|k| *k == "CARD").count();
+        assert_eq!(cards, 1, "written once");
     }
 
     /// #2157: a run that fails after the spawn leaves T3 Code's thread at rest with no screen.

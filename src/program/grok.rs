@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 
 use super::screen::{Blocking, ProgramScreen, Screen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
-use super::{Commands, Compaction, Offer, OneShot, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentState, StuckCause};
 
 /// Its binary takes the name of the link it was started by (`grok`, `agent-host`, Cursor's
@@ -18,10 +18,12 @@ pub(super) const PROGRAM: Program = Program {
     process: GROK,
     offered: Offer::Alone,
     queues_input: false,
+    token_log: TokenLog::No,
     compaction: Compaction::Before,
     cache_dir: Some("grok"),
     ends_turn_with: Some(StuckCause::Quota),
     turn_prompt: None,
+    newline: Some("\x1b\r"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
         state: StateReader::LimitOnly(limit),
