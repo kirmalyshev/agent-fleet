@@ -34,7 +34,7 @@ pub(crate) use t3code::tests::{SIGNED_OUT, serve, signed_out};
 pub(crate) use t3code::{
     Chat, Chats, FirstRun, Ledger as T3Ledger, RunFailures, Settings as T3Settings, T3Code,
 };
-pub(crate) use tmux::Tmux;
+pub(crate) use tmux::{Tmux, server_gone as tmux_server_gone};
 
 /// What a thread with no screen says of a question to the person.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
