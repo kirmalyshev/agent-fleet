@@ -2,10 +2,11 @@
 //! scan, the session proved the fleet's is followed, and an agent that is up with none gets
 //! one if it runs with the fleet's settings.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::*;
 use crate::fleet_config::host_profile;
+use crate::mux::NotTaken;
 use crate::starts::{Origin, Own, Read, Record, Source};
 
 /// The program in a pane, with the session herdr reports for it.
@@ -16,10 +17,24 @@ struct InPane {
     session: Option<String>,
 }
 
+/// herdr gave no answer: the pass stops, so that a hung herdr holds the scan for one call's
+/// timeout and not for one of each agent. The next scan goes on.
+struct Silent;
+
+/// What this process has already looked at.
+#[derive(Default)]
+pub(super) struct Looked {
+    /// The agents with something said about them.
+    said: HashSet<String>,
+    /// Agent → the session whose program was read and loads no settings file of the fleet: it
+    /// is not read again.
+    others: HashMap<String, Option<String>>,
+}
+
 impl Host {
     /// Moves and drops records, then looks at each agent up here: its proved session, or a
-    /// record where it has none. `said` holds the agents already reported.
-    pub(super) async fn keep_starts(&self, said: &mut HashSet<String>) {
+    /// record where it has none.
+    pub(super) async fn keep_starts(&self, looked: &mut Looked) {
         let Ok(view) = self.view() else { return };
         let data = &self.cfg.data_dir;
         crate::starts::reconcile(data, &view.state, &self.cfg.host);
@@ -33,33 +48,57 @@ impl Host {
             if !view.state.agents.contains_key(&agent) {
                 continue;
             }
-            match crate::starts::read(data, &agent) {
-                Read::Found(r) => self.follow_session(&r, &pane).await,
+            let done = match crate::starts::read(data, &agent) {
+                Read::Found(r) => self.follow_session(&r, &pane, looked).await,
                 // Left as it is: a newer version may have written it.
                 Read::Unreadable(why) => {
-                    if said.insert(agent.clone()) {
+                    if looked.said.insert(agent.clone()) {
                         eprintln!("agent-fleet host: the start record of {agent}: {why}");
                     }
+                    Ok(())
                 }
-                Read::Missing => {
-                    let Some(run) = self.in_pane(&pane).await else {
-                        continue;
-                    };
-                    match self.running_record(&view.state, &agent, &pane, run) {
-                        Some(r) => crate::starts::save(data, &r),
-                        None if said.insert(agent.clone()) => eprintln!(
-                            "agent-fleet host: {agent} runs without the fleet's settings: no \
-                             record of how it was started"
-                        ),
-                        None => {}
-                    }
-                }
+                Read::Missing => self.record_up(&view.state, &agent, &pane, looked).await,
+            };
+            if let Err(Silent) = done {
+                eprintln!("agent-fleet host: start records: herdr did not answer; next scan");
+                break;
             }
         }
     }
 
-    /// A restart is a start: its time, and its model, are the record's from now on. With no
-    /// good record one is made as for any agent found running.
+    /// The record of an agent that is up with none.
+    async fn record_up(
+        &self,
+        state: &State,
+        agent: &str,
+        pane: &str,
+        looked: &mut Looked,
+    ) -> Result<(), Silent> {
+        if looked.others.contains_key(agent)
+            && looked.others.get(agent) == Some(&self.pane_session(pane).await?)
+        {
+            return Ok(());
+        }
+        let Some(run) = self.in_pane(pane).await? else {
+            return Ok(());
+        };
+        let session = run.session.clone();
+        match self.running_record(state, agent, pane, run) {
+            Some(r) => crate::starts::save(&self.cfg.data_dir, &r),
+            None => {
+                looked.others.insert(agent.into(), session);
+                if looked.said.insert(agent.into()) {
+                    eprintln!(
+                        "agent-fleet host: no record of how {agent} was started: the program in \
+                         its pane loads no settings file of the fleet"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A restart is a start: its time is the record's from now on. With no good record one is made as for any agent found running.
     pub(super) async fn record_restart(&self, agent: &str, pane: &str) {
         let data = &self.cfg.data_dir;
         let record = match crate::starts::read(data, agent) {
@@ -68,7 +107,7 @@ impl Host {
                 Some(*r)
             }
             _ => match (self.view(), self.in_pane(pane).await) {
-                (Ok(v), Some(run)) => self.running_record(&v.state, agent, pane, run),
+                (Ok(v), Ok(Some(run))) => self.running_record(&v.state, agent, pane, run),
                 _ => None,
             },
         };
@@ -77,67 +116,89 @@ impl Host {
         }
     }
 
+    /// `None` when herdr refused the call (the pane is gone).
+    async fn ask(&self, method: &str, params: Value) -> Result<Option<Value>, Silent> {
+        match herdr_call(&self.cfg.mux, method, params).await {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.is::<NotTaken>() => Ok(None),
+            Err(_) => Err(Silent),
+        }
+    }
+
     /// The session herdr reports for `pane`'s agent.
-    async fn pane_session(&self, pane: &str) -> Option<String> {
-        let got = herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane }))
-            .await
-            .ok()?;
-        let session = got["agent"]["agent_session"]["value"].as_str();
-        session.filter(|s| !s.is_empty()).map(str::to_string)
+    async fn pane_session(&self, pane: &str) -> Result<Option<String>, Silent> {
+        let got = self.ask("agent.get", json!({ "target": pane })).await?;
+        Ok(got.and_then(|g| session_of(&g["agent"])))
     }
 
     /// What runs in `pane`. `None` when it cannot be read, or its session changed between the
     /// two looks around the arguments: they would not be one program's.
-    async fn in_pane(&self, pane: &str) -> Option<InPane> {
+    async fn in_pane(&self, pane: &str) -> Result<Option<InPane>, Silent> {
         // Only herdr says how a program was started.
         if !matches!(self.cfg.mux, crate::mux::Mux::Herdr(_)) {
-            return None;
+            return Ok(None);
         }
-        let got = herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane }))
-            .await
-            .ok()?;
-        let kind = got["agent"]["agent"].as_str()?.to_string();
-        let session = got["agent"]["agent_session"]["value"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let procs = self.restart_procs(pane, &kind).await.ok()?;
-        let (proc, args) = procs.into_iter().next()?;
-        if self.pane_session(pane).await != session {
-            return None;
+        let Some(got) = self.ask("agent.get", json!({ "target": pane })).await? else {
+            return Ok(None);
+        };
+        let Some(kind) = got["agent"]["agent"].as_str().map(str::to_string) else {
+            return Ok(None);
+        };
+        let session = session_of(&got["agent"]);
+        let target = json!({ "pane_id": pane });
+        let Some(info) = self.ask("pane.process_info", target).await? else {
+            return Ok(None);
+        };
+        let procs = super::restart::procs_of(&info["process_info"], &kind);
+        let Some((proc, args)) = procs.into_iter().next() else {
+            return Ok(None);
+        };
+        if self.pane_session(pane).await? != session {
+            return Ok(None);
         }
-        Some(InPane {
+        Ok(Some(InPane {
             kind,
             cwd: proc["cwd"].as_str().unwrap_or_default().to_string(),
             args,
             session,
-        })
+        }))
     }
 
     /// Takes a new session id (`/clear`) into `record`, only from a program that runs with the
     /// record's settings file. Where nothing can be read the field stays.
-    async fn follow_session(&self, record: &Record, pane: &str) {
+    async fn follow_session(
+        &self,
+        record: &Record,
+        pane: &str,
+        looked: &mut Looked,
+    ) -> Result<(), Silent> {
         let Some(file) = record.settings_file() else {
-            return;
+            return Ok(());
         };
-        let seen = self.pane_session(pane).await;
-        if seen.is_none() || seen == record.fleet_session {
-            return;
+        let seen = self.pane_session(pane).await?;
+        if seen.is_none()
+            || seen == record.fleet_session
+            || looked.others.get(&record.agent) == Some(&seen)
+        {
+            return Ok(());
         }
-        let Some(run) = self.in_pane(pane).await else {
-            return;
+        let Some(run) = self.in_pane(pane).await? else {
+            return Ok(());
         };
-        if !crate::starts::loads(&run.args, file) || run.session.is_none() {
-            return;
+        if !crate::starts::loads(&run.args, file) {
+            looked.others.insert(record.agent.clone(), run.session);
+            return Ok(());
         }
         // Read again: a start meanwhile wrote a record of its own.
         let data = &self.cfg.data_dir;
-        if let Read::Found(mut now) = crate::starts::read(data, &record.agent)
+        if run.session.is_some()
+            && let Read::Found(mut now) = crate::starts::read(data, &record.agent)
             && now.settings_file() == Some(file)
         {
             now.fleet_session = run.session;
             crate::starts::update(data, &now);
         }
+        Ok(())
     }
 
     /// The record of `agent`, running `run` in `pane`, from what it runs with. `None` unless
@@ -187,7 +248,14 @@ impl Host {
         };
         let theirs = profile.as_ref().map(|p| p.args.clone()).unwrap_or_default();
         let (args, model, lost) = crate::starts::from_running(&run.kind, &run.args, &theirs, &own);
-        let scratch = scratch_dirs.into_iter().find(|d| d.is_dir());
+        // As really named: the folder of the settings file it loads, when that is a scratch.
+        let loaded = scratch_dirs.iter().find(|d| {
+            let file = d.join("fleet-settings.json");
+            crate::starts::loads(&run.args, &file.to_string_lossy())
+        });
+        let scratch = loaded
+            .or_else(|| scratch_dirs.iter().find(|d| d.is_dir()))
+            .cloned();
         let mut env = BTreeMap::new();
         if let Some(d) = &scratch {
             for name in ["TMPDIR", "TMP", "TEMP"] {
@@ -217,4 +285,10 @@ impl Host {
             kind: run.kind,
         })
     }
+}
+
+/// The session an `agent.get` answer's agent reports.
+fn session_of(agent: &Value) -> Option<String> {
+    let session = agent["agent_session"]["value"].as_str();
+    session.filter(|s| !s.is_empty()).map(str::to_string)
 }

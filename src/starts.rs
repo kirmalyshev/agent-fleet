@@ -171,26 +171,57 @@ pub(crate) fn remove(data: &Path, agent: &str) {
     }
 }
 
-/// `old` is now `new`: its record goes with it. The scratch folder keeps its name.
-fn rename(data: &Path, old: &str, new: &str) {
+/// `old` is now `new`: its record goes with it, over one an earlier agent of the name left.
+/// `tree` is where this agent's spawn put it: a record of another folder is not this agent's,
+/// and no record is better than that one.
+fn follow_rename(data: &Path, old: &str, new: &str, tree: Option<&str>) {
     let (Some(from), Some(to)) = (file(data, old), file(data, new)) else {
         return;
     };
-    match read(data, old) {
-        Read::Found(mut r) => {
-            r.agent = new.into();
-            match write(data, &r) {
-                Ok(()) => remove(data, old),
-                Err(e) => eprintln!("agent-fleet: record of {new}: {e}"),
-            }
+    let fits = |r: &Record| tree.is_none_or(|t| r.folder == t);
+    let drop_wrong = |agent: &str| {
+        eprintln!("agent-fleet: the start record of {agent} is another agent's: removed");
+        remove(data, agent);
+    };
+    let moved = match read(data, old) {
+        Read::Found(r) if fits(&r) => Some(*r),
+        Read::Found(_) => {
+            drop_wrong(old);
+            None
         }
         // Not ours to rewrite (a newer version's, maybe): moved as it is.
         Read::Unreadable(_) => {
             if let Err(e) = std::fs::rename(&from, &to) {
                 eprintln!("agent-fleet: {}: {e}", from.display());
             }
+            return;
         }
-        Read::Missing => {}
+        Read::Missing => None,
+    };
+    let there = match read(data, new) {
+        Read::Found(r) => Some(r),
+        _ => None,
+    };
+    let Some(mut r) = moved else {
+        if there.is_some_and(|t| !fits(&t)) {
+            drop_wrong(new);
+        }
+        return;
+    };
+    // A later start of this same agent, told by its scratch folder, is the newer record.
+    let newer = there.is_some_and(|t| t.scratch.is_some() && t.scratch == r.scratch && t.at > r.at);
+    if newer {
+        remove(data, old);
+        return;
+    }
+    r.agent = new.into();
+    match write(data, &r) {
+        Ok(()) => remove(data, old),
+        Err(e) => {
+            eprintln!("agent-fleet: record of {new}: {e}");
+            // What stands under the new name is not this start's.
+            remove(data, new);
+        }
     }
 }
 
@@ -225,9 +256,11 @@ pub(crate) fn reconcile(data: &Path, state: &State, host: &str) {
         }
         if let Some(new) = state.renamed.get(&agent)
             && !state.agents.contains_key(&agent)
-            && read(data, new) == Read::Missing
         {
-            rename(data, &agent, new);
+            // A rename moves the spawn record to the new name too.
+            let spawn = crate::state::find_spawn(state, new);
+            let tree = spawn.and_then(|s| s.result().filter(|r| r.ok)?.worktree.as_deref());
+            follow_rename(data, &agent, new, tree);
             continue;
         }
         let replaced = state.successors.contains_key(&agent) && !state.agents.contains_key(&agent);

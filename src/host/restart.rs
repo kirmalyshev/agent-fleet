@@ -350,7 +350,7 @@ impl Host {
 
     /// The `kind` processes in the pane's foreground with the arguments each was given, the
     /// group's leader first.
-    pub(super) async fn restart_procs(
+    async fn restart_procs(
         &self,
         pane: &str,
         kind: &str,
@@ -360,18 +360,7 @@ impl Host {
             Ok(v) => v["process_info"].clone(),
             Err(e) => return refuse(format!("its processes cannot be read: {e:#}")),
         };
-        let mut procs: Vec<(Value, Vec<String>)> = info["foreground_processes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|p| {
-                let argv: Vec<String> = serde_json::from_value(p["argv"].clone()).ok()?;
-                let args = crate::restart::program_args(kind, &argv)?.to_vec();
-                Some((p.clone(), args))
-            })
-            .collect();
-        procs.sort_by_key(|(p, _)| p["pid"] != info["foreground_process_group_id"]);
-        Ok(procs)
+        Ok(procs_of(&info, kind))
     }
 
     pub(super) async fn restart_plan(
@@ -673,6 +662,23 @@ impl Host {
     }
 }
 
+/// The `kind` processes in the foreground of a pane's `process_info`, with the arguments each
+/// was given, the group's leader first.
+pub(super) fn procs_of(info: &Value, kind: &str) -> Vec<(Value, Vec<String>)> {
+    let mut procs: Vec<(Value, Vec<String>)> = info["foreground_processes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| {
+            let argv: Vec<String> = serde_json::from_value(p["argv"].clone()).ok()?;
+            let args = crate::restart::program_args(kind, &argv)?.to_vec();
+            Some((p.clone(), args))
+        })
+        .collect();
+    procs.sort_by_key(|(p, _)| p["pid"] != info["foreground_process_group_id"]);
+    procs
+}
+
 /// The fleet's settings file `agent` runs with, by `args`: its scratch's, or the root's lean one.
 fn restart_settings(host: &Host, agent: &str, args: &[String]) -> Option<PathBuf> {
     let own = [
@@ -771,6 +777,9 @@ mod tests {
         below: String,
         argv: bool,
         args: Vec<String>,
+        /// `agent.get` is never answered; `gets` counts them.
+        mute: bool,
+        gets: u32,
         /// `/exit` leaves the program there: with `dialog` it shows claude's exit dialog.
         stays: bool,
         dialog: bool,
@@ -928,6 +937,13 @@ mod tests {
                 if method == "agent.start" {
                     tokio::time::sleep(Duration::from_millis(start_ms)).await;
                 }
+                if method == "agent.get" {
+                    let mut f = fake.lock().unwrap();
+                    f.gets += 1;
+                    if f.mute {
+                        return;
+                    }
+                }
                 let answer = fake.lock().unwrap().answer(&method, &req["params"]);
                 let reply = match answer {
                     Ok(result) => json!({ "id": "fleet", "result": result }),
@@ -974,6 +990,8 @@ mod tests {
             args: ["--model", "opus", "--resume", "old", "--", "go"]
                 .map(String::from)
                 .into(),
+            mute: false,
+            gets: 0,
             stays: false,
             dialog: false,
             start_fails: false,
@@ -1132,7 +1150,7 @@ mod tests {
     }
 
     async fn kept_record(f: &Fx) -> crate::starts::Read {
-        f.host.keep_starts(&mut HashSet::new()).await;
+        f.host.keep_starts(&mut Default::default()).await;
         crate::starts::read(&f.host.cfg.data_dir, AGENT)
     }
 
@@ -1150,10 +1168,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_agent_already_up_that_runs_bare_gets_no_record() {
+    async fn an_agent_already_up_that_runs_bare_gets_no_record_and_is_read_once() {
         let f = fx(|_| {}).await;
         spawned_into(&f, "w:1");
-        assert_eq!(kept_record(&f).await, crate::starts::Read::Missing);
+        let mut looked = Default::default();
+        let gets = || f.fake.lock().unwrap().gets;
+        let before = gets();
+        f.host.keep_starts(&mut looked).await;
+        let first = gets() - before;
+        f.host.keep_starts(&mut looked).await;
+        assert_eq!(
+            gets() - before - first,
+            1,
+            "only its session is asked again"
+        );
+        assert!(first > 1);
+        assert_eq!(
+            crate::starts::read(&f.host.cfg.data_dir, AGENT),
+            crate::starts::Read::Missing
+        );
+    }
+
+    #[tokio::test]
+    async fn a_herdr_that_does_not_answer_ends_the_pass_at_the_first_call() {
+        let f = fx(|_| {}).await;
+        let second = json!({ "name": "b", "pane_id": "w:2", "agent": "claude",
+            "agent_status": "idle", "agent_session": { "value": "s2" } });
+        f.host.agent_up("w:2", &second).await;
+        let before = {
+            let mut fake = f.fake.lock().unwrap();
+            fake.mute = true;
+            fake.gets
+        };
+        f.host.keep_starts(&mut Default::default()).await;
+        assert_eq!(f.fake.lock().unwrap().gets - before, 1);
     }
 
     #[tokio::test]

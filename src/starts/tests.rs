@@ -274,3 +274,34 @@ fn the_lean_starts_own_arguments_are_all_the_fleets() {
     let (fleet, _, lost) = from_running("claude", &args, &[], &own);
     assert_eq!((fleet, lost), (args, Vec::new()));
 }
+
+#[test]
+fn a_rename_onto_a_name_with_an_earlier_record_replaces_it() {
+    let d = tempfile::tempdir().unwrap();
+    let mut a = record(A, d.path());
+    a.scratch = Some("/x/tmp/s/a".into());
+    // `b` went down and was not retired; its start is even the later one.
+    let mut b = record(B, d.path());
+    b.scratch = Some("/x/tmp/s/b".into());
+    b.at = a.at.map(|t| t + chrono::Duration::minutes(1));
+    b.model = Some("another".into());
+    save(d.path(), &a);
+    save(d.path(), &b);
+    let mut state = State::default();
+    state.renamed.insert(A.into(), B.into());
+    reconcile(d.path(), &state, "h");
+    assert_eq!(read(d.path(), A), Read::Missing);
+    a.agent = B.into();
+    assert_eq!(found(d.path(), B), a);
+
+    // The agent's own later start under the new name stays.
+    let mut later = a.clone();
+    later.at = a.at.map(|t| t + chrono::Duration::minutes(1));
+    later.model = Some("newer".into());
+    save(d.path(), &later);
+    a.agent = A.into();
+    save(d.path(), &a);
+    reconcile(d.path(), &state, "h");
+    assert_eq!(read(d.path(), A), Read::Missing);
+    assert_eq!(found(d.path(), B), later);
+}

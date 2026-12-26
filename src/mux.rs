@@ -129,8 +129,6 @@ impl Mux {
         Mux::Orca(Arc::new(o))
     }
 
-    /// For the host's start line: `herdr=<socket>`, as it always read, `orca=<cli>`, or
-    /// `tmux=<server>/<session>`.
     /// Which multiplexer it is, as `[mux]` spells it.
     pub(crate) fn kind(&self) -> &'static str {
         match self {
@@ -141,6 +139,8 @@ impl Mux {
         }
     }
 
+    /// For the host's start line: `herdr=<socket>`, as it always read, `orca=<cli>`, or
+    /// `tmux=<server>/<session>`.
     pub fn describe(&self) -> String {
         match self {
             Mux::Herdr(s) => format!("herdr={}", s.display()),
