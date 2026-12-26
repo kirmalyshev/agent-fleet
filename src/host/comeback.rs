@@ -1220,7 +1220,7 @@ mod tests {
         let said = |more: &str| {
             let toml = format!(
                 "brief = \"b.md\"\n[repos]\n\"o/r\" = {checkout:?}\n\
-                 [profiles.p]\nkind = \"claude\"\n{more}"
+                 [profiles.p]\nkind = \"claude\"\n{more}[[rules]]\nprofile = \"p\"\n"
             );
             std::fs::write(config.join("fleet.toml"), toml).unwrap();
             would_come_back_now(&data, Some(&config), "h", &state)

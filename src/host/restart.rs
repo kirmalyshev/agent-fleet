@@ -1370,6 +1370,7 @@ mod tests {
             args: Some(vec!["--settings".into(), settings.to_string_lossy().into()]),
             model: Some("opus".into()),
             folder,
+            mux: "herdr".into(),
             source: crate::starts::Source::Profile {
                 profile: "p".into(),
                 repo: "o/r".into(),
