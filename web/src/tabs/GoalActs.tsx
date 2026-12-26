@@ -9,6 +9,7 @@ import {Dialog} from '@astryxdesign/core/Dialog';
 import {DropdownMenu} from '@astryxdesign/core/DropdownMenu';
 import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
+import {Selector} from '@astryxdesign/core/Selector';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {useToast} from '@astryxdesign/core/Toast';
@@ -37,7 +38,8 @@ export function usePress(token: string) {
     put(after);
     if (after.at !== 'done') return;
     // Said here, as the window that asked is gone with the press.
-    if (after.said === 'coordinator') toast({body: 'The coordinator was told'});
+    // With no lead named, a give asks the coordinator for one (`goals.ts`); else it is told.
+    if (after.said === 'coordinator') toast({body: body.do === 'give' ? 'The coordinator was asked' : 'The coordinator was told'});
     onDone?.();
   };
   return {
@@ -133,10 +135,40 @@ function End({goal, outcome, token, onClose}: WindowProps & {outcome: 'reached' 
   );
 }
 
-/** "Change" on a goal's page. An ended goal has none. */
-export function ChangeGoal({goal, token, onReword}: {goal: GoalPage; token: string; onReword: () => void}) {
+/** Not a lead's name: an agent id has a colon. */
+const ANY = '-';
+
+/** "Give to another": a lead that is up, or the coordinator's choice. */
+export function Give({goal, leads, token, onClose}: WindowProps & {leads: string[]}) {
+  const [lead, setLead] = useState(ANY);
+  const press = usePress(token);
+  const others = leads.filter(agent => agent !== goal.lead?.agent);
+  return (
+    <Window title="Who answers for this goal?" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Give" onPress={() => void press.send({do: 'give', goal: goal.id, lead: lead === ANY ? undefined : lead}, onClose)} /></>}>
+      <Words>{goal.words.text}</Words>
+      <Selector label="Lead" value={lead} onChange={setLead} options={[{value: ANY, label: 'The coordinator chooses'}, ...others.map(agent => ({value: agent, label: short(agent)}))]} />
+      <Note>{`The coordinator may also start a new lead. The new one gets the goal, its tasks and its decisions. The board says that this lead has not confirmed version ${goal.words.version} until it does.`}</Note>
+    </Window>
+  );
+}
+
+function Move({goal, projects, token, onClose}: WindowProps & {projects: string[]}) {
+  const [project, setProject] = useState(projects[0]);
+  const press = usePress(token);
+  return (
+    <Window title="Move to another project" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Move" onPress={() => void press.send({do: 'move', goal: goal.id, project}, onClose)} /></>}>
+      <Words>{goal.words.text}</Words>
+      <Selector label="Project" value={project} onChange={setProject} options={projects.map(name => ({value: name, label: name}))} />
+      <Note>Its tasks go with it. The words and the lead stay.</Note>
+    </Window>
+  );
+}
+
+/** "Change" on a goal's page. An ended goal has none. `projects`: the ones the board has. */
+export function ChangeGoal({goal, projects, token, onReword}: {goal: GoalPage; projects: string[]; token: string; onReword: () => void}) {
   const {isMobile} = useAppShellMobile();
-  const [open, setOpen] = useState<'reached' | 'dropped' | null>(null);
+  const [open, setOpen] = useState<'reached' | 'dropped' | 'move' | null>(null);
+  const others = projects.filter(name => name !== goal.project);
   // A proposed goal has its own buttons, in the version line's place.
   if (goal.phase !== 'open' && goal.phase !== 'closing') return null;
   const props = {goal, token, onClose: () => setOpen(null)};
@@ -147,11 +179,13 @@ export function ChangeGoal({goal, token, onReword}: {goal: GoalPage; token: stri
         alignment="end"
         items={[
           {label: 'Reword', onClick: onReword},
+          ...(others.length ? [{label: 'Move to another project', onClick: () => setOpen('move')}] : []),
           {label: 'Close it myself', onClick: () => setOpen('reached')},
           {label: 'Give it up', onClick: () => setOpen('dropped')},
         ]}
       />
-      {open && <End {...props} outcome={open} />}
+      {open === 'move' && <Move {...props} projects={others} />}
+      {(open === 'reached' || open === 'dropped') && <End {...props} outcome={open} />}
     </>
   );
 }

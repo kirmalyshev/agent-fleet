@@ -294,3 +294,29 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       await tab.getByRole('dialog').waitFor({state: 'hidden'});
     }));
 }
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`a goal given to another and moved to another project, on ${name}`, () =>
+    at(goal, size, async (tab, sent, answer) => {
+      await tab.getByRole('button', {name: 'Give to another'}).click();
+      await tab.getByRole('heading', {name: 'Who answers for this goal?'}).waitFor();
+      await fits(tab);
+      // Nobody chosen: the coordinator chooses, and the page says it was asked.
+      answer(200, {now: new Date().toISOString(), said: 'coordinator'});
+      await tab.getByRole('button', {name: 'Give', exact: true}).click();
+      await until(tab, () => sent.length === 1);
+      assert.deepEqual(without(sent[0]), {do: 'give', goal: CHECKOUT});
+      await tab.getByText('The coordinator was asked').waitFor();
+      await tab.getByRole('button', {name: 'Give to another'}).click();
+      await tab.getByRole('dialog').getByRole('combobox').click();
+      await tab.getByRole('option', {name: 'search-lead'}).click();
+      await tab.getByRole('button', {name: 'Give', exact: true}).click();
+      await until(tab, () => sent.length === 2);
+      assert.deepEqual(without(sent[1]), {do: 'give', goal: CHECKOUT, lead: 'agent:studio/acme/search-lead'});
+      await tab.getByRole('button', {name: 'Change'}).click();
+      await tab.getByRole('menuitem', {name: 'Move to another project'}).click();
+      await tab.getByRole('button', {name: 'Move', exact: true}).click();
+      await until(tab, () => sent.length === 3);
+      assert.deepEqual(without(sent[2]), {do: 'move', goal: CHECKOUT, project: 'search'});
+    }));
+}

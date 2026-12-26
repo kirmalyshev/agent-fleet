@@ -73,7 +73,7 @@ for (const options of WIDTHS) {
       // What waits for others is shown, with nothing to press.
       await tab.getByText('waits for the bank since', {exact: false}).waitFor();
       // Not drawn yet: decisions come with the decision book.
-      for (const later of ['Decisions', 'Give to another']) assert.equal(await tab.getByText(later, {exact: true}).count(), 0, later);
+      for (const later of ['Decisions']) assert.equal(await tab.getByText(later, {exact: true}).count(), 0, later);
       // The numbers and the groups say the same; the done ones are folded.
       for (const group of ['Blocked 1', 'In work 3', 'Not started 1']) await tab.getByRole('heading', {name: group}).waitFor();
       await tab.getByText('Done 9').click();

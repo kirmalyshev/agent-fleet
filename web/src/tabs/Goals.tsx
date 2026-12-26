@@ -26,7 +26,7 @@ import {openStartNew, TitleStart} from '../StartNew.tsx';
 import {markOf} from '../StateMark.tsx';
 import {isSettled, useAsked} from '../useAsked.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Reword} from './GoalActs.tsx';
+import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Give, Reword} from './GoalActs.tsx';
 import {OneHistory} from './History.tsx';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
 import {notGoal, sayNotAGoal} from '../goalNo.ts';
@@ -407,12 +407,20 @@ function WaitsForYou({goal, board, token, now}: {goal: GoalPage; board: Board; t
   );
 }
 
-function LeadCard({goal, paneOf, now}: {goal: GoalPage; paneOf: Paneof; now: number}) {
+function LeadCard({goal, paneOf, now, leads, token}: {goal: GoalPage; paneOf: Paneof; now: number; leads: string[]; token: string}) {
   const {isMobile} = useAppShellMobile();
   const {lead, behind, said, words} = goal;
   const pane = lead && !lead.gone ? paneOf(lead.agent) : null;
-  if (goal.phase !== 'open' && goal.phase !== 'closing' && !lead) return null;
-  const acts = pane && <HStack><Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Open pane" href={pane} /></HStack>;
+  const [isGive, setGive] = useState(false);
+  const isRunning = goal.phase === 'open' || goal.phase === 'closing';
+  if (!isRunning && !lead) return null;
+  const size = isMobile ? 'md' : 'sm';
+  const acts = (pane || isRunning) && (
+    <HStack gap={2} wrap="wrap">
+      {pane && <Button size={size} variant="secondary" label="Open pane" href={pane} />}
+      {isRunning && <Button size={size} variant="secondary" label={lead ? 'Give to another' : 'Give to a lead'} onClick={() => setGive(true)} />}
+    </HStack>
+  );
   return (
     <Card padding={4}>
       <VStack gap={3}>
@@ -449,6 +457,7 @@ function LeadCard({goal, paneOf, now}: {goal: GoalPage; paneOf: Paneof; now: num
         )}
         {isMobile && acts}
       </VStack>
+      {isGive && <Give goal={goal} leads={leads} token={token} onClose={() => setGive(false)} />}
     </Card>
   );
 }
@@ -607,7 +616,7 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
   return (
     <VStack gap={6}>
       <VStack gap={3}>
-        <Crumb project={goal.project} end={<ChangeGoal goal={goal} token={token} onReword={() => setReword(true)} />} />
+        <Crumb project={goal.project} end={<ChangeGoal goal={goal} projects={board.goals!.projects.map(p => p.name)} token={token} onReword={() => setReword(true)} />} />
         <VStack gap={2}>
           <div ref={top} tabIndex={-1} style={{outline: 'none'}}>
             <Heading level={isMobile ? 2 : 1} accessibilityLevel={1} wordBreak="break-word">{head}</Heading>
@@ -632,7 +641,7 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
         </VStack>
       </VStack>
       <WaitsForYou goal={goal} board={board} token={token} now={now} />
-      <LeadCard goal={goal} paneOf={paneOf} now={now} />
+      <LeadCard goal={goal} paneOf={paneOf} now={now} leads={board.goals!.leads} token={token} />
       <Facts goal={goal} now={now} />
       <WaitsForOthers others={goal.others} />
       {isReword && <Reword goal={goal} token={token} onClose={() => setReword(false)} />}
