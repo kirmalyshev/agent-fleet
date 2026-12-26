@@ -2,7 +2,7 @@
 //! table, are `super::super::shift`: each state is written before its work starts, and each run
 //! looks first at what runs. No agent is ended or started again.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -225,8 +225,8 @@ impl<'a> Move<'a> {
             let name = service_unit::name(instance, unit.role);
             consent.units.insert(name, units::text(instance, unit)?);
         }
-        let mut differs = BTreeSet::new();
-        let mut unseen = Vec::new();
+        let mut differs = Vec::new();
+        let mut terminal = Vec::new();
         for (role, unit) in [(Role::Hub, &self.hub), (Role::Host, &self.host)] {
             let process = match back {
                 true => {
@@ -249,15 +249,19 @@ impl<'a> Move<'a> {
             consent.processes.push((role, process));
             if !back {
                 panes.push(role);
-                let mut given = units::manager_env();
-                given.extend(unit.env.clone());
-                let theirs = environment(process.pid);
-                // A program may shut its variables to others: nothing to compare then, and an
-                // empty list would name every variable a service has.
-                if theirs.is_empty() {
-                    unseen.push(role);
-                } else {
-                    differs.extend(differing(&theirs, &given));
+                let service = service_env(units::manager_env(), &unit.env);
+                match role {
+                    // The host shuts its variables to others (hostseal) and stays unread. What
+                    // git, gh and the agents read is what this terminal has.
+                    Role::Host => {
+                        let here: Vec<(String, String)> = std::env::vars_os()
+                            .filter_map(|(k, v)| {
+                                Some((k.into_string().ok()?, v.into_string().ok()?))
+                            })
+                            .collect();
+                        terminal = differing(&here, &service);
+                    }
+                    _ => differs = differing(&environment(process.pid), &service),
                 }
             }
         }
@@ -268,7 +272,6 @@ impl<'a> Move<'a> {
         if run::consent(data)?.is_some_and(|said| said.holds(&consent)) {
             return Ok(());
         }
-        let differs: Vec<String> = differs.into_iter().collect();
         let lines = match back {
             true => way_back(&consent),
             false => Ask {
@@ -276,7 +279,7 @@ impl<'a> Move<'a> {
                 panes: &panes,
                 linger: !run::services(data)?.linger,
                 differs: &differs,
-                unseen: &unseen,
+                terminal: &terminal,
                 unreadable: &unreadable,
             }
             .lines(),
@@ -670,13 +673,45 @@ fn environment(pid: u32) -> Vec<(String, String)> {
     let all = platform::environ(pid).unwrap_or_default();
     all.split(|b| *b == 0)
         .filter_map(|v| std::str::from_utf8(v).ok()?.split_once('='))
-        // What a shell or a terminal sets for itself says nothing of what a service lacks.
-        .filter(|(k, _)| {
-            !matches!(*k, "_" | "PWD" | "OLDPWD" | "SHLVL" | "COLUMNS" | "LINES")
-                && !["TERM", "TMUX", "HERDR"].iter().any(|p| k.starts_with(p))
-        })
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
+}
+
+/// What a service gets: the manager's variables, then its unit's over them.
+fn service_env(
+    manager: Vec<(String, String)>,
+    unit: &[(String, String)],
+) -> BTreeMap<String, String> {
+    manager.into_iter().chain(unit.iter().cloned()).collect()
+}
+
+/// Whether a variable can change what the hub, the host, `git`, `gh` or an agent's program does.
+/// A person cannot judge every name of a shell, so only these are named.
+fn matters(name: &str) -> bool {
+    const NAMES: [&str; 8] = [
+        "PATH",
+        "HOME",
+        "SSH_AUTH_SOCK",
+        "XDG_CONFIG_HOME",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+    ];
+    const ENDS: [&str; 6] = [
+        "_TOKEN",
+        "_API_KEY",
+        "_BASE_URL",
+        "_CONFIG_DIR",
+        "_PROXY",
+        "_proxy",
+    ];
+    NAMES.contains(&name)
+        || name.starts_with("AGENT_FLEET_")
+        || ENDS.iter().any(|end| name.ends_with(end))
+        || crate::program::all()
+            .iter()
+            .any(|p| p.start.home.is_some_and(|(var, _)| var == name))
 }
 
 /// Until when an unanswered spawn is on its way, `None` once it no longer is. A start that a
@@ -736,13 +771,12 @@ fn open_work(state: &State, host: &str) -> Vec<String> {
     open
 }
 
-/// The names, and never a value, of the variables a running process has otherwise than a unit
-/// would give it: what the person is told before they say yes.
-fn differing(process: &[(String, String)], unit: &[(String, String)]) -> Vec<String> {
-    let process: BTreeSet<_> = process.iter().collect();
-    let unit: BTreeSet<_> = unit.iter().collect();
-    let names: BTreeSet<&String> = process
-        .symmetric_difference(&unit)
+/// The names, and never a value, of the variables [`matters`] that `has` sets and the service
+/// does not get, or gets otherwise.
+fn differing(has: &[(String, String)], service: &BTreeMap<String, String>) -> Vec<String> {
+    let names: BTreeSet<&String> = has
+        .iter()
+        .filter(|(k, v)| matters(k) && service.get(k) != Some(v))
         .map(|(k, _)| k)
         .collect();
     names.into_iter().cloned().collect()
@@ -755,10 +789,10 @@ struct Ask<'a> {
     panes: &'a [Role],
     /// Lingering is off, and the move turns it on.
     linger: bool,
-    /// Names only: [`differing`].
+    /// Names only, of what the running hub has: [`differing`].
     differs: &'a [String],
-    /// Whose variables could not be read.
-    unseen: &'a [Role],
+    /// The same of the terminal `setup` runs in.
+    terminal: &'a [String],
     /// Repositories a service could not read.
     unreadable: &'a [String],
 }
@@ -783,17 +817,16 @@ impl Ask<'_> {
                     .to_string(),
             );
         }
-        if !self.differs.is_empty() {
-            lines.push(format!(
-                "  these variables are other in a service than in the running programs: {}",
-                self.differs.join(", ")
-            ));
-        }
-        for role in self.unseen {
-            lines.push(format!(
-                "  the variables of the running {} cannot be read, and are not compared",
-                role.name()
-            ));
+        for (of, names) in [
+            ("the running hub", self.differs),
+            ("this terminal", self.terminal),
+        ] {
+            if !names.is_empty() {
+                lines.push(format!(
+                    "  set in {of}, not in the service: {}",
+                    names.join(", ")
+                ));
+            }
         }
         for repo in self.unreadable {
             lines.push(format!(
@@ -808,7 +841,7 @@ impl Ask<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::RetireRequested;
+    use crate::event::{Actor, ActorKind, Envelope, Known, RetireRequested, SpawnStarted};
     use crate::state::Retire;
 
     fn retire(host: &str) -> Retire {
@@ -852,23 +885,23 @@ mod tests {
             panes: &[Role::Hub],
             linger: false,
             differs: &[],
-            unseen: &[],
+            terminal: &[],
             unreadable: &[],
         };
         let plain = ask.lines().join("\n");
         assert!(plain.contains("agent-fleet-hub.service is made"), "{plain}");
         assert!(plain.contains("(pid 7) is stopped"), "{plain}");
         assert!(plain.contains("the hub's pane is closed"), "{plain}");
-        assert!(!plain.contains("lingering") && !plain.contains("variables"));
+        assert!(!plain.contains("lingering") && !plain.contains("set in"));
         let (differs, unreadable) = (vec!["B".to_string()], vec!["o/r".to_string()]);
         (ask.linger, ask.differs, ask.unreadable) = (true, &differs, &unreadable);
-        ask.unseen = &[Role::Host];
+        ask.terminal = &differs;
         let all = ask.lines().join("\n");
         for said in [
             "lingering is turned on",
-            "running programs: B",
+            "set in the running hub, not in the service: B",
             "cannot read o/r",
-            "running host cannot be read",
+            "set in this terminal, not in the service: B",
         ] {
             assert!(all.contains(said), "{said}: {all}");
         }
@@ -929,14 +962,63 @@ mod tests {
     }
 
     #[test]
-    fn the_variables_that_differ_are_named_and_their_values_are_not() {
+    fn only_variables_that_matter_are_named_and_their_values_are_not() {
         let of = |all: &[(&str, &str)]| -> Vec<(String, String)> {
             all.iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect()
         };
-        let process = of(&[("A", "1"), ("B", "secret"), ("C", "3")]);
-        let unit = of(&[("A", "1"), ("B", "other"), ("D", "4")]);
-        assert_eq!(differing(&process, &unit), ["B", "C", "D"]);
+        let here = of(&[
+            ("PATH", "/a"),
+            ("GH_TOKEN", "secret"),
+            ("https_proxy", "p"),
+            ("AGENT_FLEET_HOME", "d"),
+            ("HOME", "/h"),
+            ("TERM", "x"),
+            ("LS_COLORS", "y"),
+            ("TMUX", "z"),
+        ]);
+        let service = service_env(
+            of(&[("PATH", "/m"), ("HOME", "/h")]),
+            &of(&[("PATH", "/a")]),
+        );
+        assert_eq!(
+            differing(&here, &service),
+            ["AGENT_FLEET_HOME", "GH_TOKEN", "https_proxy"]
+        );
+    }
+
+    #[test]
+    fn a_started_spawn_holds_a_move_until_the_host_may_give_it_up() {
+        let request = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "a", "profile": "p", "brief": "b", "why": "w",
+        }))
+        .unwrap();
+        let actor = |kind, id: &str| Actor {
+            kind,
+            id: id.into(),
+        };
+        let asked = Envelope::new(
+            actor(ActorKind::Agent, "agent:h/s/me"),
+            "p",
+            Known::SpawnRequested(request),
+        );
+        let id = asked.id.clone();
+        let started = Envelope::new(
+            actor(ActorKind::Host, "host:h"),
+            "p",
+            Known::SpawnStarted(SpawnStarted {
+                agent: "agent:h/s/a".into(),
+                run: "r".into(),
+            }),
+        )
+        .re(id.clone());
+        let last = started.ts + CUTOFF_MIN_AGE;
+        let state = State::fold(&[asked.into_event(), started.into_event()]);
+        let spawn = &state.spawns[&id];
+        assert_eq!(spawn_holds_until(spawn, last), Some(last));
+        let after = last + chrono::TimeDelta::seconds(1);
+        assert_eq!(spawn_holds_until(spawn, after), None);
     }
 }
