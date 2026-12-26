@@ -2819,3 +2819,46 @@ fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
     }
     assert_eq!(senders(), ["agent:h/fleet/coordinator"; 3]);
 }
+
+/// #2272: std's `eprintln!` panics when the write fails, which ended a hub at its first line on a
+/// full disk or once its pane was gone. The line is lost and the hub serves.
+#[test]
+fn a_hub_whose_stderr_cannot_be_written_serves_all_the_same() {
+    let gone_pane = || {
+        let (read, write) = std::io::pipe().unwrap();
+        drop(read);
+        std::process::Stdio::from(write)
+    };
+    // /dev/full is Linux's: a full disk.
+    let full = std::fs::File::options().write(true).open("/dev/full");
+    let full = full.ok().map(|f| ("a full disk", f.into()));
+    assert_eq!(full.is_some(), std::path::Path::new("/dev/full").exists());
+    for (what, stderr) in [Some(("a gone pane", gone_pane())), full]
+        .into_iter()
+        .flatten()
+    {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let sock = HubSocket::new();
+        let addr = sock.addr.clone();
+        let db = h.join("hub.db");
+        let mut hub = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        hub.args(["--token-file", h.join("token").to_str().unwrap()])
+            .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("HERDR_ENV")
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr);
+        // `spawn` returns once the hub answers, and fails when it ends first.
+        let mut child = sock.spawn(&mut hub);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let ended = child.try_wait().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ended.is_none(), "{what}: the hub ended: {ended:?}");
+    }
+}

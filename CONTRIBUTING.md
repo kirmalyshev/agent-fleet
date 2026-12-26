@@ -176,6 +176,7 @@ installers goes there.
 | `src/restart.rs` | A restart's parts with no I/O: its phases and transition table, the arguments a session is resumed with. |
 | `src/right.rs` | #2215: where one bare program's recovery is (its stages and table) and the arguments it is started with again; no I/O. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
+| `src/said.rs` | The program's own `eprintln!`: one that loses a line it cannot write, where std's panics. |
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
 | `src/scan/leftbehind.rs` | What a gone agent left running: its origin from the environment, scratch or a remembered worktree, and whether the fleet may stop it. |
 | `src/scan/worktrees.rs` | The git worktrees on this machine: discovery, the spawn mark, each tree's state. |

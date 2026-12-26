@@ -1,3 +1,7 @@
+// First: its macro is for every module after it.
+#[macro_use]
+mod said;
+
 mod adopt;
 mod agent_id;
 mod asklog;
