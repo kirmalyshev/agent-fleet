@@ -696,7 +696,20 @@ async fn main() -> Result<()> {
                         "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
                     )
                 });
-            host_loops::run(cfg, ctx.client()?).await?;
+            let mut tick: Vec<std::ffi::OsString> = vec![
+                "--instance".into(),
+                ctx.cli.instance.clone().into(),
+                "--project".into(),
+                ctx.cli.project.clone().into(),
+            ];
+            if let Some(hub) = &ctx.cli.hub {
+                tick.extend(["--hub".into(), hub.into()]);
+            }
+            if let Some(file) = &ctx.cli.token_file {
+                tick.extend(["--token-file".into(), file.into()]);
+            }
+            tick.extend(["coordinator".into(), "tick".into()]);
+            host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),

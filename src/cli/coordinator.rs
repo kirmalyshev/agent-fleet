@@ -826,7 +826,29 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     let stale = crate::shipped::untold(&dir);
     let said: Vec<String> = stale.iter().map(|s| s.line(&ctx.cli.instance)).collect();
     let woke = async {
-        let changes = reported.diff(&before);
+        let mut changes = reported.diff(&before);
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: format!("host:{}", ctx.host_name()),
+        };
+        // #2233: a cron job on another machine reads the same fleet: what its tick told lately
+        // is taken into this machine's baseline, not told again.
+        if !*dry_run && !*baseline {
+            let repos = crate::fleet_config::registered(&dir)?.len();
+            let window = 2 * tick::scheduled::every(repos);
+            let told;
+            (changes, told) = tick::scheduled::told_elsewhere(
+                &state,
+                changes,
+                &by.id,
+                chrono::Utc::now(),
+                window,
+            );
+            if !told.is_empty() {
+                tick::write_snapshot(&path, &tick::scheduled::absorbed(&before, &told))?;
+                // A wake writes the whole reported copy, which holds these too.
+            }
+        }
         if *dry_run {
             for line in &said {
                 println!("{line}");
@@ -866,10 +888,6 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                 closes: Vec::new(),
                 group: None,
             });
-            let by = Actor {
-                kind: ActorKind::Host,
-                id: format!("host:{}", ctx.host_name()),
-            };
             ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
             if let Err(e) = crate::shipped::mark_told(&dir, &stale) {
                 eprintln!("agent-fleet: tick: what was told is not kept: {e}");
