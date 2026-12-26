@@ -246,7 +246,7 @@ pub(crate) struct Host {
     /// The restarts this host runs (`restart.rs`).
     pub(crate) restarts: Mutex<restart::Runs>,
     /// The agents a program was started for since the start records were last looked at.
-    started: Mutex<std::collections::BTreeSet<String>>,
+    programs_started: Mutex<std::collections::BTreeSet<String>>,
     /// Guarded work a restart does not stop (a detached gate being followed, #1412).
     parked: Mutex<std::collections::BTreeSet<String>>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
@@ -672,7 +672,7 @@ impl Host {
             fetches: Default::default(),
             wake: Notify::new(),
             restarts,
-            started: Mutex::default(),
+            programs_started: Mutex::default(),
             parked: Mutex::default(),
             typing: Default::default(),
             quiet: Default::default(),

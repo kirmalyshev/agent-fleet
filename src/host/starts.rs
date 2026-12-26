@@ -44,7 +44,7 @@ impl Host {
         let Ok(view) = self.view() else { return };
         let data = &self.cfg.data_dir;
         // What was read of a program says nothing of the one started since.
-        for agent in std::mem::take(&mut *self.started.lock().unwrap()) {
+        for agent in std::mem::take(&mut *self.programs_started.lock().unwrap()) {
             looked.others.remove(&agent);
             looked.bare.remove(&agent);
         }
@@ -121,7 +121,10 @@ impl Host {
     }
 
     /// The profile a spawn of this host asked for, as it reads now.
-    fn profile_of(&self, request: &crate::event::SpawnRequested) -> Option<crate::spawn::Profile> {
+    fn profile_of(
+        &self,
+        request: &crate::event::SpawnRequested,
+    ) -> Option<crate::fleet_config::Profile> {
         let checkout = self.cfg.checkouts_now().ok()?.remove(&request.repo)?;
         let config = self.cfg.config_dir.as_deref();
         Some(host_profile(&checkout, config, request).ok()?.1)
@@ -242,7 +245,7 @@ impl Host {
 
     /// A program was started for `agent`: what was read of its pane before is forgotten.
     pub(crate) fn program_started(&self, agent: &str) {
-        self.started.lock().unwrap().insert(agent.into());
+        self.programs_started.lock().unwrap().insert(agent.into());
     }
 
     /// The record of an agent that is up with none.
