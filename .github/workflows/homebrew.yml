@@ -65,6 +65,12 @@ jobs:
         export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/tap-key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/tap-hosts"
         git -C "$RUNNER_TEMP/tap" push "git@github.com:$GITHUB_REPOSITORY_OWNER/homebrew-tap.git" HEAD:main
 
+  # The text new people's agents follow, against the program this release gave Homebrew (#2221).
+  start-commands:
+    if: ${{ !cancelled() && needs.homebrew.result == 'success' }}
+    needs: [homebrew]
+    uses: ./.github/workflows/start-commands.yml
+
   # What a person would type, on a clean machine of each system Homebrew serves. No secret here.
   homebrew-proof:
     if: >-

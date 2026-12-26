@@ -81,8 +81,12 @@ Then ask the person for a yes. Tell them, in your own plain words:
 After the yes:
 
 ```sh
-agent-fleet setup --repo OWNER/NAME --checkout <folder> --program <program>
+agent-fleet setup --repo OWNER/NAME --checkout <folder> --program <program> --agreed work-without-asking
 ```
+
+`--agreed work-without-asking` writes down, with the time, their yes to agents running commands
+without asking first. Pass it only when they really said yes to that: the program cannot check it.
+Without that yes, leave it out.
 
 `<program>` is the agent program they are signed in to, which will be the coordinator: `claude`,
 `omp`, `codex`, `devin` or `agy`.
@@ -102,8 +106,10 @@ Other flags:
 Agree a short name with the person, then run setup with it:
 
 ```sh
-agent-fleet setup --instance <name> --session <name> --repo OWNER/NAME --checkout <folder> --program <program>
+agent-fleet setup --instance <name> --session <name> --repo OWNER/NAME --checkout <folder> --program <program> --agreed work-without-asking
 ```
+
+The yes is asked for this fleet too: `--agreed` only after it, as in step 2.
 
 - Give the herdr session too. Without a session of its own, a second fleet gets no coordinator.
 - When another program or fleet has port 7710, add `--port 7711`.
@@ -117,13 +123,21 @@ With more than one fleet on this computer, name the fleet in every sentence abou
 
 ## When a line has a ✗
 
-The line says what fixes it. Do that, keeping the rules above, then run the same command again:
-what is done stays. The same fix failing twice: stop, and tell the person in plain words what
+A line of `--check` with `✗` says what fixes it. Do that, keeping the rules above.
+
+Setup that cannot go on says `setup stopped.`, and then three parts:
+
+- **What failed**, or **What needs you**: something only the person can do;
+- **On this computer now**: what runs and what does not;
+- **What to do next**.
+
+Tell the person all three in plain words. Do the next step, keeping the rules above, then run the
+same command again: what is done stays. The same fix failing twice: stop, and tell the person what
 failed, what did work and what you tried.
 
 The coordinator has not started work: it is probably waiting for the person. Ask them to open a
-terminal, type `herdr`, open the workspace named `coordinator` and answer what it asks. Then run
-setup again.
+terminal, type the command that setup named, open `coordinator` there and answer what it asks. Then
+run setup again.
 
 ## Step 3. Check and hand over
 
@@ -133,6 +147,9 @@ agent-fleet ui
 ```
 
 `--check` should end with `Nothing to fix.`; if not, say what is left.
+
+If setup said that it opened the board in their browser, it is open: do not run `agent-fleet ui`
+again, which would open a second tab.
 
 The second command opens the board in the person's browser, already signed in, and answers
 `opened … in the browser`. It prints no secret. A fleet that has a name of its own needs

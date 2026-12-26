@@ -98,7 +98,7 @@ jobs:
       timeout-minutes: 3
       with:
         persist-credentials: false
-    # The Mac's own lint, for a release only (#2003): `clippy-mac` covers every merge.
+    # The Mac's own lint, for a release only (#2003): the `clippy` job covers every merge.
     - name: Clippy
       timeout-minutes: 10
       run: cargo clippy --locked --all-targets -- -D warnings

@@ -156,6 +156,7 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{sha:?} is not the head's full sha (40 hex digits)");
     }
+    crate::forge::require_github(&repo)?;
     let me = ctx.pane_pinned_me().await?;
     ctx.write_unspooled(&Envelope::new(
         me.clone(),
@@ -254,6 +255,7 @@ pub(crate) async fn name_reviewer(ctx: &Ctx) -> Result<()> {
     let (repo, Some(pr)) = spawn::parse_target(target)? else {
         bail!("not <owner/repo>#<pr>: {target}");
     };
+    crate::forge::require_github(&repo)?;
     let reviewer = ctx.role_agent(agent).await?;
     let me = ctx.pane_pinned_me().await?;
     write_naming(ctx, me, &repo, pr, reviewer).await
@@ -345,6 +347,7 @@ pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
     if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         bail!("{sha:?} is not the head's full sha (40 hex digits)");
     }
+    crate::forge::require_github(&repo)?;
     let me = ctx.pane_pinned_me().await?;
     ctx.write(Envelope::new(
         me.clone(),

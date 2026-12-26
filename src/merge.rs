@@ -1736,7 +1736,8 @@ async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Re
     )
 }
 
-/// The required checks, waited on while they run.
+/// The required checks, waited on while they run. All that `base` requires must be listed:
+/// GitHub lists a check once its job exists, and one that needs other jobs comes late.
 ///
 /// `gated`: a `[merge] gate` already proved the merge result, so a repository with no required
 /// checks merges on the gate alone; without a gate, none refuses.
@@ -1745,6 +1746,7 @@ async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Re
 /// from the start, so none yet is waited on and they get longer.
 async fn required_checks(
     a: &Ask<'_>,
+    base: &str,
     gated: bool,
     pushed: bool,
     say: &(dyn Fn(String) + Sync),
@@ -1764,6 +1766,9 @@ async fn required_checks(
     // the jobs re-run: a poll still showing one of those jobs is the old attempt, not news.
     let mut rerun = Rerun::default();
     let polls = if pushed { PUSHED_POLLS } else { 27 };
+    // Read once, and only when all that is listed passed.
+    let mut required = None;
+    let mut unlisted: Vec<String> = Vec::new();
     for poll in 0..polls {
         let out = match a.run_gh(&args, &[1, 8]).await {
             Ok(out) => out,
@@ -1782,11 +1787,12 @@ async fn required_checks(
             ),
         };
         let v: Value = serde_json::from_str(&out).context("gh pr checks: bad JSON")?;
+        let mut passed = false;
         match checks(&v) {
-            Ok(None) => return Ok(()),
+            Ok(None) => passed = true,
             Ok(Some(_)) => {}
             Err(f) if f.is_empty() && pushed && poll < 9 => {}
-            Err(f) if f.is_empty() && gated => return Ok(()),
+            Err(f) if f.is_empty() && gated => passed = true,
             Err(f) if f.is_empty() => bail!(
                 "#{}: no [merge] gate and no required checks: nothing proves the head",
                 a.pr
@@ -1801,10 +1807,37 @@ async fn required_checks(
                 }
             },
         }
+        if passed {
+            if required.is_none() {
+                let names = crate::red_main::required_names(a.gh, a.repo, base).await;
+                required =
+                    Some(names.with_context(|| {
+                        format!("#{}: what {base} requires is unreadable", a.pr)
+                    })?);
+            }
+            let listed = |name: &str| {
+                let all = v.as_array().into_iter().flatten();
+                all.into_iter().any(|c| c["name"] == name)
+            };
+            unlisted = required
+                .iter()
+                .flatten()
+                .filter(|n| !listed(n))
+                .cloned()
+                .collect();
+            if unlisted.is_empty() {
+                return Ok(());
+            }
+        }
         tokio::time::sleep(a.tick * 20).await;
     }
+    let never = if unlisted.is_empty() {
+        String::new()
+    } else {
+        format!(" (never listed: {})", unlisted.join(", "))
+    };
     bail!(
-        "#{}: required checks still running after {} min",
+        "#{}: required checks still running after {} min{never}",
         a.pr,
         polls / 3
     )
@@ -2135,7 +2168,7 @@ pub(crate) async fn run_detaching(
         }
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     }
-    required_checks(a, cfg.merge.gate.is_some(), pushed, say)
+    required_checks(a, &pr.base, cfg.merge.gate.is_some(), pushed, say)
         .await
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     // The head's CI proved the head, not its merge with the base as it is now: two PRs green on
@@ -2538,8 +2571,8 @@ case "$*" in
     [ -f $d/checks_err ] && cat $d/checks_err >&2
     cat $d/checks; exit $(cat $d/checks_rc 2>/dev/null || echo 0) ;;
   "api repos/o/r/actions/jobs/"*) cat $d/job ;;
-  "api repos/o/r/branches/main") cat $d/branch 2>/dev/null || echo '{{"protection":{{"required_status_checks":{{"enforcement_level":"everyone","contexts":["build"]}}}}}}' ;;
-  "api repos/o/r/rules/branches/main") echo '[]' ;;
+  "api repos/o/r/branches/"*) cat $d/branch 2>/dev/null || echo '{{"protection":{{"required_status_checks":{{"enforcement_level":"everyone","contexts":["build"]}}}}}}' ;;
+  "api repos/o/r/rules/branches/"*) echo '[]' ;;
   "run list -R o/r --limit 50 --event push "*) cat $d/push_runs 2>/dev/null || echo '[]' ;;
   "run list -R o/r --limit 50 --event pull_request "*) echo '[{{"workflowName":"ci"}}]' ;;
   "pr view 7 -R o/r --json body --jq .body") cat $d/body 2>/dev/null; true ;;
@@ -4603,6 +4636,34 @@ prefix = \"s-\"
         String::from_utf8(o.stdout).unwrap().trim().to_string()
     }
 
+    /// A required check that needs other jobs is listed only once they end: the ones listed
+    /// having passed is not all of them.
+    #[tokio::test]
+    async fn a_required_check_that_appears_late_is_waited_for_by_name() {
+        let branch = r#"{"protection":{"required_status_checks":{"enforcement_level":"everyone","contexts":["build","web"]}}}"#;
+        let early = r#"[{"name":"build","bucket":"pass","link":""}]"#;
+        let late = r#"[{"name":"build","bucket":"pass","link":""},{"name":"web","bucket":"pass","link":""}]"#;
+
+        let f = Fake::new();
+        f.put("branch", branch);
+        f.put("checks", early);
+        // The fake lists `checks2` from the second poll on, once `rerun` exists.
+        f.put("checks2", late);
+        f.put("rerun", "");
+        let (r, said) = f.run_review(H, None, None, Some(&verdict_state(H))).await;
+        assert!(r.is_ok(), "{r:?} {said:?}");
+        let calls = f.calls();
+        assert_eq!(calls.matches("pr checks").count(), 2, "{calls}");
+
+        let f = Fake::new();
+        f.put("branch", branch);
+        f.put("checks", early);
+        let (r, _) = f.run_review(H, None, None, Some(&verdict_state(H))).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("never listed: web"), "{e}");
+        assert!(!f.calls().contains("pr merge"));
+    }
+
     #[tokio::test]
     async fn a_ready_at_another_sha_carries_only_across_clean_merges_of_the_base() {
         // `checkout` is a working clone of the bare `origin`: `main` and the PR head
@@ -5138,12 +5199,14 @@ prefix = \"s-\"
         assert!(format!("{:#}", r.unwrap_err()).contains("REQUIRED CHECK FAILED"));
         // ...and a repository with none merges on the gate alone.
         let f = fx(0, None);
+        f.put("branch", "{}");
         f.put("checks", "[]");
         f.put("checks_rc", "1");
         let (r, _) = f.run(H, None).await;
         assert!(r.is_ok(), "{r:?}");
         // ...also when gh says so the way it really does: exit 1, empty stdout, words on stderr.
         let f = fx(0, None);
+        f.put("branch", "{}");
         f.put("checks", "");
         f.put("checks_rc", "1");
         f.put("checks_err", "no checks reported on the 'main' branch");

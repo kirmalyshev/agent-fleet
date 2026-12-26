@@ -354,6 +354,8 @@ fn every_action_of_the_release_is_githubs_own_at_a_full_commit() {
         for uses in workflow(file)
             .lines()
             .filter_map(|l| l.split_once("uses: "))
+            // A workflow of this repository is at the run's own commit.
+            .filter(|(_, u)| !u.starts_with("./"))
         {
             let (name, rev) = uses.1.split_once('@').expect("a pinned action");
             let rev = rev.split(' ').next().unwrap();
@@ -364,4 +366,21 @@ fn every_action_of_the_release_is_githubs_own_at_a_full_commit() {
             );
         }
     }
+}
+
+/// The call comes from a run dispatched on the tag: the text read is `main`'s all the same (#2221).
+#[test]
+fn a_release_reads_start_md_of_main_against_its_program() {
+    let call = job(&workflow("homebrew"), "start-commands");
+    for line in [
+        "if: ${{ !cancelled() && needs.homebrew.result == 'success' }}",
+        "needs: [homebrew]",
+        "uses: ./.github/workflows/start-commands.yml",
+    ] {
+        assert!(call.contains(line), "{line}");
+    }
+    assert!(
+        workflow("start-commands")
+            .contains("ref: ${{ github.event_name != 'pull_request' && 'main' || '' }}")
+    );
 }

@@ -190,6 +190,25 @@ pub fn program_findings(
     local.chain(refused).collect()
 }
 
+/// The programs each host said it knows (#2007).
+pub fn host_program_findings(s: &State) -> Vec<Finding> {
+    let listed = s.hosts.iter().filter(|(_, h)| !h.programs.is_empty());
+    listed
+        .map(|(name, h)| {
+            let of = |source: &str| {
+                let kinds = h.programs.iter().filter(|p| p.source == source);
+                let kinds: Vec<&str> = kinds.map(|p| p.kind.as_str()).collect();
+                (!kinds.is_empty()).then(|| format!("{source}: {}", kinds.join(", ")))
+            };
+            let said: Vec<String> = ["built-in", "shipped", "local"]
+                .into_iter()
+                .filter_map(of)
+                .collect();
+            finding("program", name.clone(), said.join("; "))
+        })
+        .collect()
+}
+
 /// The profiles of the connected repositories whose kind this machine does not know, so that
 /// its host refuses to spawn them.
 pub fn unknown_kind_findings(
@@ -3886,7 +3905,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
-                programs: None,
+                programs: Vec::new(),
             },
         );
         s.updates.insert(
@@ -3946,7 +3965,7 @@ mod tests {
             homebrew: false,
             ts: now - Duration::minutes(ago_min),
             started: None,
-            programs: None,
+            programs: Vec::new(),
         };
         let up = |mins: i64, results: Vec<(String, HostUpdate)>| crate::state::Update {
             by: "host:ops".into(),
@@ -4026,7 +4045,7 @@ mod tests {
             homebrew: false,
             ts: now,
             started: None,
-            programs: None,
+            programs: Vec::new(),
         };
         let failed = HostUpdate::Failed {
             commit: Some("aaa".into()),
@@ -4091,7 +4110,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
-                programs: None,
+                programs: Vec::new(),
             },
         );
         let result = |ok: bool, commit: &str| {
@@ -4173,7 +4192,7 @@ mod tests {
             homebrew: false,
             ts: now - reported_ago,
             started: None,
-            programs: None,
+            programs: Vec::new(),
         };
         s.updates.insert(
             "a".into(),
@@ -4236,7 +4255,7 @@ mod tests {
             homebrew: false,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
-            programs: None,
+            programs: Vec::new(),
         };
         s.updates.insert(
             "r".into(),
@@ -4854,7 +4873,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
-                programs: None,
+                programs: Vec::new(),
             };
             s.hosts.insert(name.into(), h);
         };
@@ -4934,7 +4953,7 @@ mod tests {
                 homebrew: false,
                 ts: now - Duration::minutes(age),
                 started: None,
-                programs: None,
+                programs: Vec::new(),
             };
             s.hosts.insert(name.into(), h);
         };
@@ -5020,7 +5039,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
-                programs: None,
+                programs: Vec::new(),
             };
             s.hosts.insert(name.into(), h);
         };
@@ -6714,7 +6733,7 @@ mod tests {
                 homebrew: false,
                 ts: now,
                 started: None,
-                programs: None,
+                programs: Vec::new(),
             },
         );
         let f = findings(&s, now);
@@ -7216,6 +7235,27 @@ profile = "devin"
         std::fs::create_dir(&path).unwrap();
         let bad = find(&s, "h").unwrap();
         assert!(bad.starts_with("unknown whether"), "{bad}");
+    }
+
+    #[test]
+    fn a_hosts_programs_are_listed_by_where_they_come_from() {
+        let report: Vec<_> = [serde_json::json!({
+            "id": ulid::Ulid::new().to_string(), "v": 1, "ts": "2026-01-01T00:00:00Z",
+            "project": "p", "actor": { "kind": "host", "id": "host:h" }, "type": "host.health",
+            "data": { "host": "h", "disk_free": 1, "disk_total": 2, "agents": 0, "programs": [
+                { "kind": "pi", "source": "local" },
+                { "kind": "claude", "source": "built-in" },
+                { "kind": "codex", "source": "built-in" },
+            ]},
+        })]
+        .iter()
+        .map(|v| crate::event::parse_strict(v).unwrap().into_event())
+        .collect();
+        let got = host_program_findings(&State::fold(&report));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].subject, "h");
+        assert_eq!(got[0].detail, "built-in: claude, codex; local: pi");
+        assert!(host_program_findings(&State::default()).is_empty());
     }
 
     #[test]

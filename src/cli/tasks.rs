@@ -2,6 +2,7 @@
 //! `migrate` (#785), and `repo rm`, which disconnects a repository and cancels its open tasks
 //! unless another live host still serves it.
 
+use crate::client::Refused;
 use crate::*;
 
 /// The one-shot backlog sweep: cancel every open task with no live owner and resolve the
@@ -851,6 +852,19 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     };
     match sub {
         Some(AskCmd::Ls) => print!("{}", ui::asks(&ctx.state_to_show().await?, now)),
+        Some(AskCmd::Show { ask, json }) => {
+            let state = ctx.state_to_show().await?;
+            let Some(card) = ui::Card::of(&state, ask, now) else {
+                bail!(
+                    "no question {}: the id is unknown, or it was closed too long ago to be kept",
+                    ui::visible(ask)
+                );
+            };
+            match json {
+                true => println!("{}", serde_json::to_string_pretty(&card)?),
+                false => print!("{}", card.text()),
+            }
+        }
         Some(AskCmd::Answer { ask, text }) => {
             let id = ctx.ask_id(ask).await?;
             let me = ctx.me().await?;
@@ -903,7 +917,14 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     reason: reason.clone(),
                 }),
             );
-            ctx.write(e.re(&id)).await?;
+            if let Err(err) = ctx.write(e.re(&id)).await {
+                return Err(match err.downcast_ref::<Refused>() {
+                    Some(r) if r.message.contains(hub::WAITS_FOR_PRESS) => {
+                        anyhow::anyhow!("{err:#}; {}", answer_on_board(&ctx.cli.instance))
+                    }
+                    _ => err,
+                });
+            }
         }
         None => {
             let (Some(task), Some(question)) = (task, question) else {
@@ -1069,6 +1090,16 @@ async fn ring_lead(
         .await?;
     println!("sent to {to}: it answers or passes it on");
     Ok(())
+}
+
+/// The way on from a card that waits for a press (#2173): the hub does not know the instance
+/// this command names it by.
+fn answer_on_board(instance: &str) -> String {
+    let flag = match instance {
+        crate::client::DEFAULT_INSTANCE => String::new(),
+        name => format!(" --instance {name}"),
+    };
+    format!("answer it on the board: agent-fleet{flag} ui")
 }
 
 /// The rules by which a question is the operator's, as `ask` names them when it gets none. A
@@ -1249,6 +1280,18 @@ fn wall_of_text(context: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_way_on_from_a_refused_chat_answer_names_a_named_fleet() {
+        assert_eq!(
+            answer_on_board("default"),
+            "answer it on the board: agent-fleet ui"
+        );
+        assert_eq!(
+            answer_on_board("work"),
+            "answer it on the board: agent-fleet --instance work ui"
+        );
+    }
+
     /// #1741: the command to run again is one the parser takes, whatever was given of the two
     /// flags.
     #[test]
@@ -1347,6 +1390,34 @@ mod tests {
         assert!(run(None, &[&"x".repeat(1001)]).is_err());
         assert!(run(None, &[&"я".repeat(1000)]).is_ok());
         assert!(with_commands(None, "my laptop", &[]).is_err());
+    }
+
+    /// `ask show` of an id the state does not hold: one line and a failure (exit code 1).
+    #[tokio::test]
+    async fn ask_show_of_an_unknown_id_fails_in_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+        args.push(token.to_str().unwrap());
+        args.extend(["ask", "show", "01NO\u{1b}SUCH"]);
+        let ctx = Ctx {
+            cli: Cli::try_parse_from(args).unwrap(),
+            paths: Paths {
+                dir: dir.path().to_path_buf(),
+            },
+        };
+        let e = ask(&ctx, Utc::now()).await.unwrap_err().to_string();
+        assert!(e.starts_with("no question 01NO⟨U+001B⟩SUCH:"), "{e}");
+        assert!(!e.contains('\n'), "{e}");
+        server.abort();
     }
 
     /// #1498: agents are shown the example the refusal shows.
