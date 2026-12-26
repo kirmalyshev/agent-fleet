@@ -2605,6 +2605,17 @@
           "additionalProperties": false,
           "description": "One model's share of a `tokens.used`, at one effort. An absent count is unknown: the program\ndoes not tell it.",
           "properties": {
+            "billing": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TokenBilling"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What a price needs beyond the four counts. Absent: whoever counted these did not say, so\ntheir price is unknown."
+            },
             "cache_read": {
               "format": "uint64",
               "minimum": 0,
@@ -4446,6 +4457,36 @@
           ],
           "type": "object"
         },
+        "TokenBilling": {
+          "additionalProperties": false,
+          "description": "How a provider bills the counts beside it. The counts less the parts in `off_list` are at\nlist price; `cache_write_long` and `above` speak of those alone, so nothing is taken off\ntwice.",
+          "properties": {
+            "above": {
+              "description": "For each prompt size the provider prices apart, the part of the list-price counts from\nrequests above it. A size with zero counts says that no request was above it.",
+              "items": {
+                "$ref": "#/$defs/TokensAbove"
+              },
+              "type": "array"
+            },
+            "cache_write_long": {
+              "description": "The part of the list-price `cache_write` kept for the longer of the provider's two\nlifetimes; absent when the program does not say.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "off_list": {
+              "description": "The part of the counts not at list price, one per reason.",
+              "items": {
+                "$ref": "#/$defs/TokensOffList"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
         "TokenGap": {
           "description": "Why a token count is partial.",
           "oneOf": [
@@ -4460,6 +4501,106 @@
               "type": "string"
             }
           ]
+        },
+        "TokensAbove": {
+          "additionalProperties": false,
+          "description": "The counts of the requests whose prompt (all input, cached or not) was above `prompt_over`\ntokens: part of the counts beside it, not more.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write_long": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "prompt_over": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "prompt_over"
+          ],
+          "type": "object"
+        },
+        "TokensOffList": {
+          "additionalProperties": false,
+          "description": "The counts of the answers not at list price for one reason: part of the counts beside it,\nnot more. An answer with two reasons is in one part only, the first of `batch`, `fast`,\n`region`. A reader prices none of them, whether it knows the word or not.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "why"
+          ],
+          "type": "object"
         },
         "TokensUsed": {
           "additionalProperties": false,
@@ -6935,6 +7076,60 @@
     },
     "state": {
       "$defs": {
+        "Above": {
+          "description": "`TokensAbove` as the state keeps it.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write_long": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "prompt_over": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "prompt_over"
+          ],
+          "type": "object"
+        },
         "ActorKind": {
           "enum": [
             "agent",
@@ -7546,6 +7741,32 @@
             "running",
             "installed"
           ],
+          "type": "object"
+        },
+        "Billing": {
+          "description": "`TokenBilling` as the state keeps it: it takes fields it does not know.",
+          "properties": {
+            "above": {
+              "items": {
+                "$ref": "#/$defs/Above"
+              },
+              "type": "array"
+            },
+            "cache_write_long": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "off_list": {
+              "items": {
+                "$ref": "#/$defs/OffList"
+              },
+              "type": "array"
+            }
+          },
           "type": "object"
         },
         "Blocker": {
@@ -8559,6 +8780,20 @@
                 }
               ],
               "description": "The lead's own sentences on where it stands."
+            },
+            "start": {
+              "description": "The Start new text it was written from (the `re` of its `goal.created`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "versions": {
+              "description": "One for each version of the words, the first first. The words of the old ones stay in the\nlog, under the event each names.",
+              "items": {
+                "$ref": "#/$defs/Version"
+              },
+              "type": "array"
             },
             "waits": {
               "additionalProperties": {
@@ -10702,6 +10937,50 @@
             "to",
             "at",
             "msg_id"
+          ],
+          "type": "object"
+        },
+        "OffList": {
+          "description": "`TokensOffList` as the state keeps it.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "why"
           ],
           "type": "object"
         },
@@ -13983,6 +14262,16 @@
         "TokenCount": {
           "description": "One model's counts at one effort. A count that is absent is unknown, never zero.",
           "properties": {
+            "billing": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Billing"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "cache_read": {
               "format": "uint64",
               "minimum": 0,
@@ -14479,6 +14768,38 @@
               "type": "object"
             }
           ]
+        },
+        "Version": {
+          "description": "What a version of a goal's words keeps once a newer one stands.",
+          "properties": {
+            "accepted": {
+              "description": "The person said yes to it.",
+              "type": "boolean"
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "from": {
+              "description": "The event that holds its words: `goal.created`, `goal.changed` or `goal.change_proposed`.",
+              "type": "string"
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "from",
+            "by",
+            "at"
+          ],
+          "type": "object"
         },
         "Wait": {
           "description": "One report waiting on its lead.",

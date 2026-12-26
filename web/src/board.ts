@@ -1,6 +1,6 @@
 import type {OnBoard} from './tokens.ts';
 import type {Tab} from './address.ts';
-import type {GoalsBoard} from './goals.ts';
+import type {GivenGoal, GoalsBoard} from './goals.ts';
 import type {Item} from './inbox.ts';
 import {kanbanCards, type Fleet} from './kanban.ts';
 
@@ -58,6 +58,8 @@ export type Given = {
   /** The coordinator's words on a task that needed no work (#1902). */
   answer?: string | null;
   agents?: Started[];
+  /** The goal it came to (#2130). */
+  goal?: GivenGoal;
 };
 
 /** Work handed in from a chat (#2192); absent from an older hub. `tasks`: open ones first. */
@@ -87,7 +89,8 @@ export function tabCounts({state: s, findings, inbox, under = {}, goals}: Board)
   const count = <T>(of: Record<string, T>, keep: (item: T) => unknown) => Object.values(of).filter(keep).length;
   return {
     ...(goals && {goals: goals.counts.goals}),
-    inbox: (inbox ?? []).filter(item => !item.answer).length,
+    // With goals the hub counts it: every question, and what else waits on them (`goals.ts`).
+    inbox: goals?.inbox ?? (inbox ?? []).filter(item => !item.answer).length,
     kanban: kanbanCards(s as unknown as Fleet, Date.now()).filter(card => card.col !== 'done' && card.col !== 'owner').length,
     tree: new Set(Object.values(s.worktrees).map(w => `${w.state.host}:${w.state.repo}`)).size,
     agents: Object.keys(s.agents).filter(id => !under[id]).length,

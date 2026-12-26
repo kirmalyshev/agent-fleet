@@ -6,10 +6,10 @@
 #[allow(dead_code)]
 mod common;
 
-use std::io::Write;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output, Stdio};
+
+use common::Watch;
 
 /// Shows a prompt box, and what is typed as work taken. Its shell is named `claude`: a host
 /// knows an agent by its process's name.
@@ -27,34 +27,11 @@ while IFS= read -r line; do
 done
 "#;
 
-/// Ends what a test started once this program is gone, however it ended: also by `SIGKILL`,
-/// where no `drop` runs (#1901). It reads a pipe that only this program holds, so the pipe ends
-/// when the program does. Each line is the `setup` running now, `0` for none.
-const WATCH: &str = r#"
-running=0
-while read -r line; do running=$line; done
-if [ "$running" != 0 ]; then kill -KILL "$running"; sleep 1; fi
-# By the socket's whole path: with `-L`, tmux goes to `/tmp` when the folder is gone, and would
-# end the server of a person's own fleet.
-tmux -S "$1/t/tmux-$(id -u)/agent-fleet-default" kill-server
-tmux -S "$1/t/tmux-$(id -u)/person" kill-server
-cd / && rm -rf -- "$1"
-"#;
-
 struct Home {
+    /// Before `dir`: it ends the server and removes the folder.
+    watch: Watch,
     dir: tempfile::TempDir,
     port: u16,
-    watch: Option<Child>,
-}
-
-impl Drop for Home {
-    /// The same end a stopped run gets: the pipe closes, and the watcher cleans up.
-    fn drop(&mut self) {
-        if let Some(mut watch) = self.watch.take() {
-            drop(watch.stdin.take());
-            let _ = watch.wait();
-        }
-    }
 }
 
 impl Home {
@@ -114,24 +91,6 @@ impl Home {
         )
     }
 
-    /// A group of its own: what stops the test's whole group leaves the watcher to work.
-    fn watch(&self) -> Child {
-        self.command("sh")
-            .args(["-c", WATCH, "watch"])
-            .arg(self.dir.path())
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    }
-
-    fn running(&self, pid: u32) {
-        let mut pipe = self.watch.as_ref().and_then(|w| w.stdin.as_ref()).unwrap();
-        writeln!(pipe, "{pid}").unwrap();
-    }
-
     fn setup(&self, more: &[&str]) -> Output {
         let setup = self
             .command(env!("CARGO_BIN_EXE_agent-fleet"))
@@ -147,10 +106,8 @@ impl Home {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        self.running(setup.id());
-        let out = setup.wait_with_output().unwrap();
-        self.running(0);
-        out
+        self.watch.process(setup.id());
+        setup.wait_with_output().unwrap()
     }
 }
 
@@ -176,15 +133,17 @@ fn tmux_machine() -> Option<Home> {
         .and_then(|l| l.local_addr())
         .unwrap()
         .port();
-    let mut home = Home {
-        dir,
-        port,
-        watch: None,
-    };
+    let watch = Watch::new();
+    watch.folder(dir.path());
+    let home = Home { watch, dir, port };
     for sub in ["bin", "sh", "h", "t", "cfg", "repo"] {
         std::fs::create_dir(home.at(sub)).unwrap();
     }
-    home.watch = Some(home.watch());
+    // SAFETY: getuid only reads.
+    let uid = unsafe { libc::getuid() };
+    home.watch
+        .tmux(&home.at(&format!("t/tmux-{uid}/agent-fleet-default")));
+    home.watch.tmux(&home.at(&format!("t/tmux-{uid}/person")));
     let shell = home.at("sh/claude");
     std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
     let claude = CLAUDE.replacen("SHELL", &shell.to_string_lossy(), 1);
@@ -583,7 +542,10 @@ fn a_coordinator_queued_for_the_hosts_limit_is_said_with_its_reason() {
     let Some(home) = tmux_machine() else { return };
     let file = home.at("cfg/fleet.toml");
     let machine = std::fs::read_to_string(&file).unwrap();
-    let low = machine.replace("max_load_per_core = 100000.0", "max_load_per_core = 0.000001");
+    let low = machine.replace(
+        "max_load_per_core = 100000.0",
+        "max_load_per_core = 0.000001",
+    );
     assert_ne!(low, machine, "the fixture's limit");
     std::fs::write(&file, low).unwrap();
     for _ in 0..2 {

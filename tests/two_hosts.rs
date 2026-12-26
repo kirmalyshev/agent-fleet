@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{HubSocket, write_script};
+use common::{HubSocket, Watch, write_script};
 use serde_json::Value;
 
 /// What a host takes for Claude Code: its input box, and a moment of work after each prompt.
@@ -42,21 +42,11 @@ const BIN: &str = env!("CARGO_BIN_EXE_agent-fleet");
 const ROOT: &str = "agent:alpha/s/coordinator";
 
 struct Fleet {
+    /// Ends the hub, the hosts and their tmux servers, and removes the folder: before `dir`.
+    watch: Watch,
     dir: tempfile::TempDir,
     url: String,
-    children: Vec<(&'static str, Child)>,
-}
-
-impl Drop for Fleet {
-    fn drop(&mut self) {
-        for (_, child) in &mut self.children {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        for host in ["alpha", "beta"] {
-            let _ = self.tmux(host, &["kill-server"]);
-        }
-    }
+    hosts: Vec<(&'static str, Child)>,
 }
 
 impl Fleet {
@@ -73,18 +63,25 @@ impl Fleet {
         write_script(&dir.path().join("bin/claude"), &script);
         let socket = HubSocket::new();
         let url = format!("http://{}", socket.addr);
+        let watch = Watch::new();
+        watch.folder(dir.path());
         let mut fleet = Fleet {
+            watch,
             dir,
             url,
-            children: Vec::new(),
+            hosts: Vec::new(),
         };
         let mut hub = fleet.command("hub");
         hub.args(["hub", "--listen", &socket.addr]);
         let log = fleet.log("hub");
         hub.stdout(Stdio::null()).stderr(log);
-        let child = socket.spawn(&mut hub);
-        fleet.children.push(("hub", child));
+        let hub = socket.spawn(&mut hub, &fleet.watch);
+        fleet.watch.keep(hub);
+        // SAFETY: getuid only reads.
+        let uid = unsafe { libc::getuid() };
         for host in ["alpha", "beta"] {
+            let socket = format!("t/tmux-{uid}/agent-fleet-{}", fleet.instance(host));
+            fleet.watch.tmux(&fleet.path(&socket));
             fleet.host(host);
         }
         // A spawn onto a host the hub has not heard from is refused as another instance's.
@@ -196,7 +193,9 @@ impl Fleet {
             .arg(token)
             .stdout(Stdio::null())
             .stderr(self.log(host));
-        self.children.push((host, cmd.spawn().unwrap()));
+        let child = cmd.spawn().unwrap();
+        self.watch.process(child.id());
+        self.hosts.push((host, child));
     }
 
     fn token_file(&self) -> PathBuf {
@@ -516,12 +515,8 @@ fn a_board_task_is_followed_across_two_hosts() {
     fleet.until("both under the third task", |f| {
         (f.seen(&task).1 == [on("alpha", "search"), on("beta", "export")]).then_some(())
     });
-    let at = fleet
-        .children
-        .iter()
-        .position(|(n, _)| *n == "beta")
-        .unwrap();
-    let (_, mut beta) = fleet.children.remove(at);
+    let at = fleet.hosts.iter().position(|(n, _)| *n == "beta").unwrap();
+    let (_, mut beta) = fleet.hosts.remove(at);
     beta.kill().unwrap();
     beta.wait().unwrap();
     fleet.tmux("beta", &["kill-server"]).unwrap();
