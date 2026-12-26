@@ -1,0 +1,350 @@
+//! Two places behind one port (#2227): the agents' multiplexer as it is, and the coordinator's
+//! seat (`crate::seat`), a T3 Code chat, which is one more pane. Built only for a host that
+//! finds a seat file at its start; without one the port is the multiplexer itself.
+//!
+//! **A side that does not answer removes nothing.** While the file says `seated` the chat's pane
+//! is listed: with T3 Code closed its state is `unknown`, never gone. It goes when T3 Code says
+//! the chat is archived, or the file leaves `seated`. Its pane id stays the same from one chat
+//! to the next; the chat's id is its session.
+//!
+//! This build only reads the chat: every method that would change its pane is refused.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use super::t3code::Unanswered;
+use super::{Mux, NotTaken, Pane, Panes, Shot, T3Code, T3Settings};
+use crate::seat::{At, Place, Read};
+
+/// The chat's pane. No `:`, which would read as a herdr pane of a workspace.
+pub(crate) const SEAT_PANE: &str = "t3seat";
+const COORDINATOR: &str = "coordinator";
+/// The most one question to the chat's server may hold up the list: a server that hangs, unlike
+/// one that is closed, never refuses, and the agents' multiplexer is listed in the same call.
+const LIMIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2_000 });
+/// How long the chat's server may give no answer before the host says T3 Code is not open: a
+/// restart or an update of the app is over well inside it.
+const AWAY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 600_000 });
+
+/// Why the coordinator's chat could not be read: a person helps each in another way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Away {
+    /// No connection to its server, or no answer in time.
+    Silent,
+    /// The server answered and refused, or there is no token to ask it with.
+    Refused,
+}
+
+/// The server took no connection or gave nothing back in time.
+#[derive(Debug)]
+struct NoAnswer;
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no answer within {LIMIT:?}")
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+#[derive(Debug)]
+pub struct Joined {
+    pub(super) agents: Mux,
+    seat: Arc<SeatSide>,
+}
+
+#[derive(Debug)]
+struct SeatSide {
+    data_dir: PathBuf,
+    session: String,
+    instance: String,
+    /// The reader of the chat's server, made again when the file names another.
+    server: Mutex<Option<(Place, Arc<T3Code>)>>,
+    /// The last answer of a readable file: an unreadable one changes nothing.
+    last: Mutex<Option<(Place, String)>>,
+    /// Since when the chat could not be read, and why at the last try.
+    unread: Mutex<Option<(Instant, Away)>>,
+    feed: OnceLock<watch::Sender<Shot>>,
+    /// What is wrong now with the file, the server, or a second coordinator: each is read every
+    /// two seconds and said when it begins or changes, not each time.
+    file_wrong: Said,
+    server_wrong: Said,
+    twice: Said,
+}
+
+#[derive(Debug, Default)]
+struct Said(Mutex<Option<String>>);
+
+impl Said {
+    /// Writes `now` to the host's log unless it is what was last said; whether it did.
+    fn say(&self, now: Option<String>) -> bool {
+        let mut last = self.0.lock().unwrap();
+        if *last == now {
+            return false;
+        }
+        let new = now.is_some();
+        if let Some(line) = &now {
+            eprintln!("agent-fleet host: seat: {line}");
+        }
+        *last = now;
+        new
+    }
+}
+
+impl Joined {
+    pub(super) fn new(agents: Mux, data_dir: PathBuf, session: &str, instance: &str) -> Self {
+        Joined {
+            agents,
+            seat: Arc::new(SeatSide {
+                data_dir,
+                session: session.into(),
+                instance: instance.into(),
+                server: Mutex::new(None),
+                last: Mutex::new(None),
+                unread: Mutex::new(None),
+                feed: OnceLock::new(),
+                file_wrong: Said::default(),
+                server_wrong: Said::default(),
+                twice: Said::default(),
+            }),
+        }
+    }
+
+    /// The methods that name one pane go to the side that has it; the list is both.
+    pub(super) async fn call(&self, method: &str, p: Value) -> Result<Value> {
+        let target = p["target"].as_str().or_else(|| p["pane_id"].as_str());
+        if target == Some(SEAT_PANE) {
+            return self.seat.call(method).await;
+        }
+        let mut answer = Box::pin(super::herdr_call(&self.agents, method, p)).await?;
+        if method == "agent.list"
+            && let Some(agents) = answer["agents"].as_array_mut()
+            && let Some(chat) = self.seat.panes().await.get(SEAT_PANE)
+        {
+            // Two agents of one id would take turns in the log: the one with a pane stays.
+            let twice = agents.iter().any(|a| a["name"] == COORDINATOR);
+            self.seat.twice.say(twice.then(|| {
+                format!(
+                    "a `{COORDINATOR}` runs in a pane while the seat file says it sits in a \
+                     chat; the chat is left out"
+                )
+            }));
+            if !twice {
+                agents.push(self.seat.info(chat));
+            }
+        }
+        Ok(answer)
+    }
+
+    /// `Mux::lists`: of the chat, its own side's word.
+    pub(super) async fn lists(&self, pane: &str) -> Result<bool> {
+        if pane == SEAT_PANE {
+            return self.seat.lists().await;
+        }
+        Box::pin(self.agents.lists(pane)).await
+    }
+
+    pub(super) fn away(&self) -> Option<Away> {
+        let unread = *self.seat.unread.lock().unwrap();
+        unread
+            .filter(|(since, _)| since.elapsed() >= AWAY_AFTER)
+            .map(|(_, why)| why)
+    }
+
+    pub(super) async fn subscribe(&self, subs: &Value) -> Result<super::herdr::Sub> {
+        let of_seat = subs
+            .as_array()
+            .is_some_and(|s| s.iter().any(|s| s["pane_id"] == SEAT_PANE));
+        if !of_seat {
+            return Box::pin(super::herdr_subscribe(&self.agents, subs.clone())).await;
+        }
+        let seat = self.seat.clone();
+        let first = self.seat.panes().await;
+        Ok(super::herdr::Sub::Polled(super::feed(
+            &self.seat.feed,
+            first,
+            subs,
+            move || {
+                let seat = seat.clone();
+                async move { Ok(seat.panes().await) }
+            },
+        )))
+    }
+}
+
+impl SeatSide {
+    /// The chat the file seats here, with its server.
+    fn chat(&self) -> Option<(Place, String)> {
+        let now = match crate::seat::read(&self.data_dir) {
+            Read::Seat(s) => match s.at {
+                At::Seated { place, thread } if place.session == self.session => {
+                    Some((place, thread))
+                }
+                _ => None,
+            },
+            Read::Missing => None,
+            Read::Unreadable(why) => {
+                self.file_wrong.say(Some(format!("{why}; kept as it was")));
+                return self.last.lock().unwrap().clone();
+            }
+        };
+        self.file_wrong.say(None);
+        self.last.lock().unwrap().clone_from(&now);
+        now
+    }
+
+    fn server(&self, place: &Place) -> Result<Arc<T3Code>> {
+        let mut server = self.server.lock().unwrap();
+        if let Some((at, t3)) = &*server
+            && at == place
+        {
+            return Ok(t3.clone());
+        }
+        let t3 = Arc::new(T3Code::new(
+            T3Settings {
+                url: place.url.clone(),
+                token_file: place.token_file.clone(),
+                project: String::new(),
+                data_dir: self.data_dir.clone(),
+            },
+            &self.instance,
+        )?);
+        *server = Some((place.clone(), t3.clone()));
+        Ok(t3)
+    }
+
+    /// The chat's pane, or none. It never fails: a server that does not answer leaves the pane
+    /// with its state unknown.
+    async fn panes(&self) -> Panes {
+        let Some((place, thread)) = self.chat() else {
+            *self.unread.lock().unwrap() = None;
+            return Panes::new();
+        };
+        let status = match self.server(&place) {
+            Ok(t3) => within_limit(t3.thread_status(&thread)).await,
+            Err(e) => Err(e),
+        };
+        self.server_wrong
+            .say(status.as_ref().err().map(|e| format!("T3 Code: {e:#}")));
+        {
+            let mut unread = self.unread.lock().unwrap();
+            *unread = status.as_ref().err().map(|e| {
+                let why = if e.is::<NoAnswer>() || e.is::<Unanswered>() {
+                    Away::Silent
+                } else {
+                    Away::Refused
+                };
+                (unread.map_or_else(Instant::now, |(since, _)| since), why)
+            });
+        }
+        let status = match status {
+            Ok(Some(status)) => status,
+            // Archived, or not found: proof that the chat is over.
+            Ok(None) => return Panes::new(),
+            Err(_) => "unknown",
+        };
+        let pane = Pane {
+            name: Some(COORDINATOR.into()),
+            cwd: String::new(),
+            kind: Some(place.program.clone()),
+            status,
+            server: 0,
+        };
+        Panes::from([(SEAT_PANE.to_string(), pane)])
+    }
+
+    /// Whether the chat is there: `false` only when T3 Code itself says it is over, an error
+    /// when it does not answer or no chat is seated, which proves no close.
+    async fn lists(&self) -> Result<bool> {
+        let Some((place, thread)) = self.chat() else {
+            bail!("seat: no chat is seated, and nothing says the last one is over");
+        };
+        let t3 = self.server(&place)?;
+        Ok(within_limit(t3.thread_status(&thread)).await?.is_some())
+    }
+
+    /// herdr's record of the chat's pane. Its session is the chat's id.
+    fn info(&self, pane: &Pane) -> Value {
+        let thread = self.last.lock().unwrap().clone().map(|(_, t)| t);
+        json!({
+            "pane_id": SEAT_PANE,
+            "name": pane.name,
+            "agent": pane.kind,
+            "agent_status": pane.status,
+            "agent_session": { "value": thread, "agent": pane.kind },
+            "cwd": pane.cwd,
+        })
+    }
+
+    async fn call(&self, method: &str) -> Result<Value> {
+        match method {
+            "agent.get" => match self.panes().await.get(SEAT_PANE) {
+                Some(p) => Ok(json!({ "agent": self.info(p) })),
+                None => Err(NotTaken(format!("pane_not_found: {SEAT_PANE}")).into()),
+            },
+            "agent.read" | "pane.read" => {
+                let Some((place, thread)) = self.chat() else {
+                    return Err(NotTaken(format!("pane_not_found: {SEAT_PANE}")).into());
+                };
+                let t3 = self.server(&place)?;
+                let text = within_limit(t3.transcript(&thread)).await?;
+                Ok(json!({ "read": { "text": text } }))
+            }
+            "pane.process_info" => bail!("unknown_method: a T3 Code chat has no process"),
+            _ => Err(NotTaken(format!(
+                "unknown_method: {method} on the coordinator's chat, which is only read"
+            ))
+            .into()),
+        }
+    }
+}
+
+async fn within_limit<T>(asked: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(LIMIT, asked)
+        .await
+        .unwrap_or_else(|_| Err(NoAnswer.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_problem_is_said_when_it_begins_or_changes_and_not_again() {
+        let said = Said::default();
+        let say = |s: Option<&str>| said.say(s.map(str::to_string));
+        assert!(!say(None));
+        assert!(say(Some("a")) && !say(Some("a")) && say(Some("b")));
+        assert!(!say(None) && say(Some("b")), "back again is new");
+    }
+
+    /// A server that takes the request and never answers holds up the list only shortly.
+    #[tokio::test]
+    async fn a_hung_t3code_does_not_hold_up_the_list() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let held = tokio::spawn(async move {
+            let mut taken = Vec::new();
+            while let Ok((stream, _)) = server.accept().await {
+                taken.push(stream);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+            "program": "p", "url": url, "token_file": dir.path().join("tok"),
+            "thread": "mcp:chat"});
+        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        let joined = Joined::new(Mux::herdr("/unused"), dir.path().into(), "s", "i");
+        let asked = std::time::Instant::now();
+        let panes = joined.seat.panes().await;
+        assert_eq!(panes[SEAT_PANE].status, "unknown");
+        assert!(asked.elapsed() < LIMIT * 4, "{:?}", asked.elapsed());
+        held.abort();
+    }
+}

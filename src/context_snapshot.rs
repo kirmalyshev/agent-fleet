@@ -80,6 +80,66 @@ pub fn store_context(data_dir: &Path, agent: &str, input: &Value) {
     }
 }
 
+/// The session the status line last named, and the agent program above it (#2215).
+pub struct SessionSeen {
+    pub session: String,
+    /// The nearest agent program the hook runs under: a `claude` an agent started itself
+    /// names itself here, not the agent's.
+    pub program: u32,
+    pub read_at: DateTime<Utc>,
+}
+
+/// How often an unchanged session is written again, so that it stays fresh.
+const SESSION_AGAIN: chrono::Duration = chrono::Duration::minutes(1);
+
+pub(crate) fn session_file(data_dir: &Path, agent: &str) -> PathBuf {
+    context_file(data_dir, agent).with_extension("session")
+}
+
+pub fn read_session(data_dir: &Path, agent: &str) -> Option<SessionSeen> {
+    let text = std::fs::read_to_string(session_file(data_dir, agent)).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    Some(SessionSeen {
+        session: v["session"].as_str()?.to_string(),
+        program: v["program"].as_u64()?.try_into().ok()?,
+        read_at: serde_json::from_value(v["read_at"].clone()).ok()?,
+    })
+}
+
+/// Which session the status line names, written with no tokens too: after `/clear` the
+/// context snapshot holds the old one until the first answer. Best effort, whole or not at
+/// all. `program` is asked only when something is written: it reads the process table.
+pub fn store_session(
+    data_dir: &Path,
+    agent: &str,
+    input: &Value,
+    program: impl FnOnce() -> Option<u32>,
+) {
+    let Some(session) = input["session_id"].as_str() else {
+        return;
+    };
+    let now = Utc::now();
+    if read_session(data_dir, agent)
+        .is_some_and(|s| s.session == session && now - s.read_at < SESSION_AGAIN)
+    {
+        return;
+    }
+    let file = session_file(data_dir, agent);
+    let Some(dir) = file.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let body = match program() {
+        Some(program) => json!({ "read_at": now, "session": session, "program": program }),
+        // Nobody to name: an older word must not stand for this session.
+        None => json!({}),
+    };
+    let tmp = file.with_extension("session-tmp");
+    if std::fs::write(&tmp, body.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, file);
+    }
+}
+
 /// The session's latest snapshot, if the hook ever wrote one.
 pub fn read_context(data_dir: &Path, agent: &str) -> Option<ContextSnapshot> {
     let text = std::fs::read_to_string(context_file(data_dir, agent)).ok()?;
@@ -95,4 +155,29 @@ pub fn read_context(data_dir: &Path, agent: &str) -> Option<ContextSnapshot> {
 /// The session's snapshot if the hook wrote it in the last `SNAPSHOT_FRESH`.
 pub fn fresh_context(data_dir: &Path, agent: &str, now: DateTime<Utc>) -> Option<ContextSnapshot> {
     read_context(data_dir, agent).filter(|c| now - c.read_at <= SNAPSHOT_FRESH)
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn a_session_is_named_before_any_answer_so_a_clear_leaves_the_old_one_behind() {
+        let d = tempfile::tempdir().unwrap();
+        let answered = json!({ "session_id": "A",
+            "context_window": { "current_usage": { "input_tokens": 5 } } });
+        store_context(d.path(), "agent:h/s/a", &answered);
+        store_session(d.path(), "agent:h/s/a", &answered, || Some(7));
+        // `/clear`: another session, and no tokens yet.
+        let cleared = json!({ "session_id": "B" });
+        store_context(d.path(), "agent:h/s/a", &cleared);
+        store_session(d.path(), "agent:h/s/a", &cleared, || Some(7));
+        let seen = read_session(d.path(), "agent:h/s/a").unwrap();
+        assert_eq!((seen.session.as_str(), seen.program), ("B", 7));
+        // Unchanged and fresh: nothing is written and no table is read.
+        store_session(d.path(), "agent:h/s/a", &cleared, || unreachable!());
+        // A writer that cannot name its program leaves nothing to believe.
+        store_session(d.path(), "agent:h/s/a", &answered, || None);
+        assert!(read_session(d.path(), "agent:h/s/a").is_none());
+    }
 }

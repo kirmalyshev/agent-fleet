@@ -135,6 +135,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 
 # [vars]                         # extra brief tokens: @@ORG@@ renders "example"
 # ORG = "example"
+# host_tick = "off"              # the host does not run `coordinator tick` itself (machine's file)
 
 # Profiles: how to start one agent program. Keys:
 #   kind        the program: claude, codex, devin, agy, omp, cursor or grok (agent.start's kind)

@@ -34,8 +34,30 @@ const OPT_NAME: &str = "@fleet_name";
 const OPT_FLEET: &str = "@fleet";
 const OPT_WORKTREE: &str = "@fleet_worktree";
 
-/// One pane a line: the path last, since only it may hold a tab. `#{pid}` is the server's.
-const LIST_FMT: &str = "#{pane_id}\t#{window_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}\t#{pid}\t#{@fleet_name}\t#{pane_current_path}";
+/// What parts the fields of a `-F` line. Printable: a client without UTF-8 writes `_` for a tab
+/// or any other control character.
+const SEP: &str = "|~|";
+
+/// `display-message`'s "pid start_time" as an identity: anything else is none, as two empty
+/// answers would else be "the same server".
+fn server_id(out: &str) -> Result<String> {
+    let mut words = out.split_whitespace().map(str::parse::<u64>);
+    match (words.next(), words.next(), words.next()) {
+        (Some(Ok(pid)), Some(Ok(started)), None) => Ok(format!("{pid} {started}")),
+        _ => anyhow::bail!("tmux display-message: no pid and start time in {out:?}"),
+    }
+}
+
+/// How often a poll reads the list again for a pane that is ending.
+const ENDING_READS: u32 = 3;
+
+/// One pane a line: the path last, since it alone may hold `SEP`. `#{pid}` is the server's.
+const LIST_FMT: &str = "#{pane_id}|~|#{window_id}|~|#{pane_pid}|~|#{pane_current_command}|~|#{pane_dead}|~|#{pid}|~|#{@fleet_name}|~|#{pane_current_path}";
+
+/// A `-F` line that starts with `id` and is not of its shape.
+fn unreadable(line: &str) -> anyhow::Error {
+    anyhow::anyhow!("tmux listed a line this cannot read: {line:?}")
+}
 
 /// `pane_current_command` of a pane at its shell.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
@@ -63,7 +85,7 @@ struct Row {
 
 impl Row {
     fn parse(line: &str) -> Option<Row> {
-        let f: Vec<&str> = line.split('\t').collect();
+        let f: Vec<&str> = line.split(SEP).collect();
         if f.len() < 8 {
             return None;
         }
@@ -75,7 +97,7 @@ impl Row {
             dead: f[4] == "1",
             server: f[5].parse().ok()?,
             name: Some(f[6].to_string()).filter(|n| !n.is_empty()),
-            cwd: f[7..].join("\t"),
+            cwd: f[7..].join(SEP),
         })
     }
 }
@@ -248,6 +270,9 @@ fn refusal(what: &str, target: &str, err: &str) -> anyhow::Error {
 
 /// tmux, on the fleet's own server.
 pub struct Tmux {
+    /// Test: how long a poll waits between its pane list and the process table.
+    #[cfg(test)]
+    pub(crate) after_rows: AtomicU64,
     /// Test: how much longer a read of the process table takes.
     #[cfg(test)]
     pub(crate) slow_table: AtomicU64,
@@ -281,6 +306,8 @@ impl Tmux {
             session: session.to_string(),
             instance: instance.to_string(),
             server: AtomicU32::new(0),
+            #[cfg(test)]
+            after_rows: AtomicU64::new(0),
             #[cfg(test)]
             slow_table: AtomicU64::new(0),
             feed: OnceLock::new(),
@@ -327,7 +354,8 @@ impl Tmux {
         for k in scrubbed(std::env::vars_os().map(|(k, _)| k)) {
             cmd.env_remove(k);
         }
-        cmd.args(["-L", &self.socket, "-f", "/dev/null"])
+        // `-u`: without UTF-8 the screen read back has `_` for its boxes and prompts.
+        cmd.args(["-u", "-L", &self.socket, "-f", "/dev/null"])
             .args(args.iter().map(|a| arg(a)))
             .current_dir("/");
         cmd
@@ -395,7 +423,12 @@ impl Tmux {
             .run(&["list-panes", "-s", "-t", &self.target(), "-F", LIST_FMT])
             .await
         {
-            Ok(out) => out.lines().filter_map(Row::parse).collect(),
+            // A line with no pane id is the rest of a path with a newline in it.
+            Ok(out) => out
+                .lines()
+                .filter(|l| l.starts_with('%'))
+                .map(|l| Row::parse(l).ok_or_else(|| unreadable(l)))
+                .collect::<Result<_>>()?,
             Err(e) if crate::mux::mux_gone(&e, &["session_not_found"]) => Vec::new(),
             Err(e) => return Err(e),
         };
@@ -404,13 +437,31 @@ impl Tmux {
         Ok(rows)
     }
 
+    /// The server's pid and start time: it answers with no session left too.
+    pub(super) async fn server(&self) -> Result<String> {
+        let out = self
+            .run(&["display-message", "-p", "#{pid} #{start_time}"])
+            .await?;
+        server_id(&out)
+    }
+
+    /// Whether the session has `pane`.
+    pub(super) async fn lists(&self, pane: &str) -> Result<bool> {
+        Ok(self.rows().await?.iter().any(|r| r.id == pane))
+    }
+
     async fn screen(&self, pane: &str) -> Result<String> {
         self.run(&["capture-pane", "-p", "-t", pane]).await
     }
 
     /// Each row with its agent and that agent's state.
     async fn panes(&self) -> Result<Vec<(Row, Pane)>> {
-        let rows = self.rows().await?;
+        let mut rows = self.rows().await?;
+        #[cfg(test)]
+        tokio::time::sleep(Duration::from_millis(
+            self.after_rows.load(Ordering::Relaxed),
+        ))
+        .await;
         let t = tokio::task::spawn_blocking(crate::kill::table)
             .await
             .context("ps")??;
@@ -419,6 +470,17 @@ impl Tmux {
             self.slow_table.load(Ordering::Relaxed),
         ))
         .await;
+        // A row with a pid no process has is a pane on its way out, not one its agent left
+        // (a live shell is in the table): ask again until tmux drops it.
+        for _ in 0..ENDING_READS {
+            let ending = |r: &Row| !r.dead && !t.contains_key(&r.pid);
+            if !rows.iter().any(ending) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let now = self.rows().await?;
+            rows.retain(|r| !ending(r) || now.iter().any(|n| n.id == r.id));
+        }
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             // A dead pane's pid is stale: it proves no agent.
@@ -651,8 +713,9 @@ impl Tmux {
     /// `workspace_not_found`. From the session's own list: tmux answers a `-t` at a gone window
     /// with nothing, not an error.
     async fn fleet_window(&self, win: &str) -> Result<(String, String)> {
-        let fmt =
-            format!("#{{window_id}}\t#{{window_name}}\t#{{{OPT_FLEET}}}\t#{{{OPT_WORKTREE}}}");
+        let fmt = format!(
+            "#{{window_id}}{SEP}#{{window_name}}{SEP}#{{{OPT_FLEET}}}{SEP}#{{{OPT_WORKTREE}}}"
+        );
         let list = match self
             .run(&["list-windows", "-t", &self.target(), "-F", &fmt])
             .await
@@ -663,11 +726,16 @@ impl Tmux {
         };
         // The id, or the window's name: a spawn cut off before its pane was named still has
         // its window under the spawn's label, and a restarted host holds nothing else (#729).
-        let hits: Vec<Vec<&str>> = list
-            .lines()
-            .map(|l| l.splitn(4, '\t').collect::<Vec<_>>())
-            .filter(|f| f[0] == win || f[1] == win)
-            .collect();
+        let mut hits: Vec<Vec<&str>> = Vec::new();
+        for line in list.lines().filter(|l| l.starts_with('@')) {
+            let f: Vec<&str> = line.splitn(4, SEP).collect();
+            let [id, name, ..] = f[..] else {
+                return Err(unreadable(line));
+            };
+            if id == win || name == win {
+                hits.push(f);
+            }
+        }
         // Two windows of one exact name: which one a close would kill is a guess, and a
         // close that guesses is one that can kill the wrong agent's. Refuse instead (#729).
         if hits.len() > 1 {
@@ -1063,8 +1131,17 @@ mod tests {
     }
 
     #[test]
+    fn a_server_is_known_by_a_pid_and_a_start_time_only() {
+        assert_eq!(server_id("41 1700000000\n").unwrap(), "41 1700000000");
+        for out in ["", "\n", "41", "41 then", "41 17 3"] {
+            assert!(server_id(out).is_err(), "{out:?}");
+        }
+    }
+
+    #[test]
     fn a_list_panes_line_is_a_row_and_a_short_one_none() {
-        let r = Row::parse("%3\t@2\t4242\tzsh\t0\t77\tw-1\t/trees/w 1\twith a tab").unwrap();
+        let r =
+            Row::parse("%3|~|@2|~|4242|~|zsh|~|0|~|77|~|w-1|~|/trees/w 1|~|with a tab").unwrap();
         assert_eq!(
             (r.id.as_str(), r.window.as_str(), r.pid, r.server),
             ("%3", "@2", 4242, 77)
@@ -1072,14 +1149,14 @@ mod tests {
         assert_eq!((r.command.as_str(), r.dead), ("zsh", false));
         assert_eq!(r.name.as_deref(), Some("w-1"));
         assert_eq!(
-            r.cwd, "/trees/w 1\twith a tab",
+            r.cwd, "/trees/w 1|~|with a tab",
             "only the path, last, may hold a tab"
         );
-        let unnamed = Row::parse("%4\t@2\t1\tclaude\t1\t77\t\t/").unwrap();
+        let unnamed = Row::parse("%4|~|@2|~|1|~|claude|~|1|~|77|~||~|/").unwrap();
         assert_eq!(unnamed.name, None, "no @fleet_name: no fleet name");
         assert!(unnamed.dead);
-        assert!(Row::parse("%4\t@2\tnot-a-pid\tzsh\t0\t77\t\t/").is_none());
-        assert!(Row::parse("%4\t@2").is_none());
+        assert!(Row::parse("%4|~|@2|~|not-a-pid|~|zsh|~|0|~|77|~||~|/").is_none());
+        assert!(Row::parse("%4|~|@2").is_none());
     }
 
     #[test]
@@ -1316,6 +1393,27 @@ mod tests {
         let fake = dir.join("claude");
         std::fs::copy(sh, &fake).unwrap();
         fake.to_string_lossy().into_owned()
+    }
+
+    /// A pane that ends between the list and the process table is not one its agent left: that
+    /// would take the agent down before its close, which then cleans nothing.
+    #[tokio::test]
+    async fn a_pane_that_ends_during_a_poll_is_gone_not_left_by_its_agent() {
+        let Some(srv) = Server::start() else { return };
+        let t = srv.tmux.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let claude = format!("{} -c 'sleep 600 & wait'", fake_claude(dir.path()));
+        srv.tmux(&["new-session", "-d", "-s", "fleet", "sleep 600"]);
+        let pane = srv.tmux(&["new-window", "-d", "-P", "-F", "#{pane_id}", &claude]);
+        let pane = pane.trim().to_string();
+        t.after_rows.store(1000, Ordering::Relaxed);
+        let reading = t.clone();
+        let poll = tokio::spawn(async move { reading.poll().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        srv.tmux(&["kill-pane", "-t", &pane]);
+        let panes = poll.await.unwrap().unwrap();
+        assert!(!panes.contains_key(&pane), "it is gone");
+        assert_eq!(panes.len(), 1, "the other pane stays");
     }
 
     /// #729: two windows of one exact name — a close would have to guess which, so it is

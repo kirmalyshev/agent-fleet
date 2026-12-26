@@ -3,6 +3,7 @@
 //! presence loop that feed them.
 
 use super::*;
+use crate::mux::ServerId;
 use crate::state::MUX_SUBJECT;
 
 /// The workspace label a rename from `old` to `new` gives `label`, when the spawn made it: the
@@ -38,7 +39,7 @@ pub(crate) async fn label_move(
     old: &str,
     new: &str,
 ) -> Result<Option<LabelMove>> {
-    let (crate::mux::Mux::Herdr(_), Some((ws, _))) = (mux, pane.split_once(':')) else {
+    let (true, Some((ws, _))) = (mux.is_herdr(), pane.split_once(':')) else {
         return Ok(None);
     };
     let get = json!({ "workspace_id": ws });
@@ -806,6 +807,44 @@ impl Host {
         }
     }
 
+    /// Records `before` as the server that lists `pane`, if it still answers after its listing
+    /// did: then the listing was its own.
+    async fn note_server(&self, pane: &str, before: Option<ServerId>) {
+        if let Some(before) = before
+            && self.cfg.mux.server().await.is_ok_and(|now| now == before)
+        {
+            self.pane_servers
+                .lock()
+                .unwrap()
+                .insert(pane.into(), before);
+        }
+    }
+
+    /// The multiplexer told of a close of `pane`. It takes what the agent left (`closed`, the
+    /// reason) only when the server that listed it is still the one answering and says itself
+    /// the pane is gone. A server that ended, or came back with its pane ids handed out again,
+    /// proves nothing: the agent goes down as a listing gap does, and keeps everything (#2215).
+    async fn pane_close(self: &Arc<Self>, pane: &str, closed: &str) {
+        let seen = self.pane_servers.lock().unwrap().get(pane).cloned();
+        // The list first, then who serves: a server never comes back once it ended.
+        let proved = match seen {
+            Some(seen) => {
+                matches!(self.cfg.mux.lists(pane).await, Ok(false))
+                    && self.cfg.mux.server().await.is_ok_and(|now| now == seen)
+            }
+            None => false,
+        };
+        if !proved && self.panes.read().running(pane).is_some() {
+            eprintln!(
+                "agent-fleet host: the server {pane} ran on does not confirm its close: nothing of its agent is removed"
+            );
+        }
+        // Handled: the next agent listed in this pane id is noted anew.
+        self.pane_servers.lock().unwrap().remove(pane);
+        let reason = if proved { closed } else { "gone from herdr" };
+        self.agent_down(pane, reason).await;
+    }
+
     /// Forgets `pane`. `agent.down` is published only if that agent is not alive in another pane
     /// (a moved pane, or herdr restored with the agent elsewhere).
     pub(crate) async fn agent_down(self: &Arc<Self>, pane: &str, reason: &str) {
@@ -954,7 +993,12 @@ impl Host {
         // The hub's view, not the replica's: at start the replica may not have synced yet. Read
         // before the list so no session it names can be newer than the panes it is paired with.
         let hub = self.client.state().await.ok();
+        let server = self.cfg.mux.server().await.ok();
         let list = herdr_call(&self.cfg.mux, "agent.list", json!({})).await?;
+        let server = match server {
+            Some(s) if self.cfg.mux.server().await.is_ok_and(|now| now == s) => Some(s),
+            _ => None,
+        };
         // Absence is decided from a well-formed list only: no `agents` array decides nothing.
         let Some(agents) = list["agents"].as_array() else {
             bail!("agent.list answered without agents");
@@ -1003,6 +1047,12 @@ impl Host {
         let mut watch = Vec::new();
         for a in entries.iter().filter(|a| !a["agent"].is_null()) {
             let pane = a["pane_id"].as_str().unwrap_or_default().to_string();
+            if let Some(s) = &server {
+                self.pane_servers
+                    .lock()
+                    .unwrap()
+                    .insert(pane.clone(), s.clone());
+            }
             let epoch = self
                 .agent_listed_ordered(&pane, a, hub.as_ref(), asked, report, &mut write, keep)
                 .await;
@@ -1106,8 +1156,14 @@ impl Host {
         let sub = json!([{ "type": "pane.agent_status_changed", "pane_id": pane }]);
         let mut sub = herdr_subscribe(&self.cfg.mux, sub).await?;
         // Catch up on whatever changed before the subscription existed.
+        let server = self.cfg.mux.server().await.ok();
         let info = herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await?;
         self.answered(&self.subject_of(pane), WATCH_LOST);
+        // Only a blank is filled: a later server's agent in a reused pane id is the inventory's
+        // or a detection's to record, with the pane's record.
+        if running_agent(&info).is_some() && !self.pane_servers.lock().unwrap().contains_key(pane) {
+            self.note_server(pane, server).await;
+        }
         if running_agent(&info).is_none() && !self.restart_holds(pane) {
             self.agent_down_of(pane, Some(epoch), "agent left the pane")
                 .await;
@@ -1288,7 +1344,10 @@ impl Host {
         self.recovered(Counted::Herdr, "watch");
         // Pushed events wake the loop; the slow re-read below reconciles what none announced
         // (a rename, an agent leaving its pane), as Orca's and tmux's polls always did.
-        let mut slow = tokio::time::interval_at(tokio::time::Instant::now() + SLOW, SLOW);
+        let every = SLOW;
+        #[cfg(test)]
+        let every = self.slow_reread.lock().unwrap().unwrap_or(every);
+        let mut slow = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         // One bad line or one failed lookup is logged and skipped.
         loop {
             let line = tokio::select! {
@@ -1332,6 +1391,7 @@ impl Host {
             match ev["event"].as_str().unwrap_or_default() {
                 "pane_agent_detected" => {
                     let target = json!({ "target": pane });
+                    let server = self.cfg.mux.server().await.ok();
                     let got = herdr_call(&self.cfg.mux, "agent.get", target).await;
                     if got.is_ok() {
                         self.answered(&self.subject_of(&pane), PANE_UNREAD);
@@ -1341,6 +1401,7 @@ impl Host {
                         Ok(info) if running_agent(&info).is_none() => {}
                         Ok(info) => {
                             let epoch = self.agent_up(&pane, &info["agent"]).await;
+                            self.note_server(&pane, server).await;
                             self.watch_pane(pane, epoch);
                         }
                         Err(err) => {
@@ -1349,7 +1410,7 @@ impl Host {
                         }
                     }
                 }
-                "pane_closed" | "pane_exited" => self.agent_down(&pane, "pane closed").await,
+                "pane_closed" | "pane_exited" => self.pane_close(&pane, "pane closed").await,
                 "workspace_closed" => {
                     let ws = format!("{}:", data["workspace_id"].as_str().unwrap_or("?"));
                     let panes: Vec<String> = self
@@ -1360,7 +1421,7 @@ impl Host {
                         .cloned()
                         .collect();
                     for p in panes {
-                        self.agent_down(&p, "workspace closed").await;
+                        self.pane_close(&p, "workspace closed").await;
                     }
                 }
                 _ => {}
@@ -1374,6 +1435,7 @@ impl Host {
 mod tests {
     use super::*;
     use crate::host::tests::*;
+    use std::sync::atomic::AtomicBool;
 
     /// #504: a new session in place (`/clear`) is a new `agent.up`, so a report sent for the
     /// old one is refused.
@@ -1400,6 +1462,186 @@ mod tests {
         host.agent_down("w:1", "pane closed").await;
         let view = host.view().unwrap();
         assert!(!view.state.agents.contains_key("agent:h/s/a"));
+    }
+
+    /// #2227: the coordinator's chat in T3 Code is listed beside herdr's agents, stays while
+    /// T3 Code does not answer, and goes only when its chat is archived.
+    #[tokio::test]
+    async fn a_seated_chat_is_the_coordinator_beside_herdrs_agents_until_it_is_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = Arc::new(std::sync::Mutex::new("running"));
+        let now = answer.clone();
+        let (url, seen) = crate::mux::serve(move |_, _| match *now.lock().unwrap() {
+            "shut" => None,
+            status => Some(json!({"thread": {"status": status, "archived": status == "archived"}})),
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+            "program": "claude", "url": url, "token_file": dir.path().join("tok"), "thread": "mcp:chat"});
+        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let mut row = agent_info("a", "idle", "1");
+        row["pane_id"] = json!("w:1");
+        *fake.list.lock().unwrap() = vec![row];
+        let up = || {
+            let agents = host.view().unwrap().state.agents.clone();
+            let mut up: Vec<String> = agents.keys().cloned().collect();
+            up.sort();
+            up
+        };
+        let both = ["agent:h/s/a", "agent:h/s/coordinator"];
+
+        host.inventory().await.unwrap();
+        assert_eq!(up(), both);
+        // The chat is never asked for processes: that would be a failed read on every pass.
+        assert!(!host.cfg.mux.has_processes("t3seat") && host.cfg.mux.has_processes("w:1"));
+        let shells = host.pane_shells().await.unwrap();
+        assert!(shells.iter().all(|(a, _)| a != "agent:h/s/coordinator"));
+
+        *answer.lock().unwrap() = "shut";
+        host.inventory().await.unwrap();
+        assert_eq!(up(), both, "away is not gone");
+        let get = json!({ "target": "t3seat" });
+        let got = herdr_call(&host.cfg.mux, "agent.get", get.clone())
+            .await
+            .unwrap();
+        assert_eq!(got["agent"]["agent_status"], "unknown");
+
+        // An unreadable file changes nothing.
+        let file = std::fs::read(crate::seat::path(dir.path())).unwrap();
+        std::fs::write(crate::seat::path(dir.path()), "{").unwrap();
+        host.inventory().await.unwrap();
+        assert_eq!(up(), both);
+        std::fs::write(crate::seat::path(dir.path()), file).unwrap();
+
+        // The chat is only read.
+        for method in [
+            "agent.prompt",
+            "pane.send_input",
+            "pane.close",
+            "agent.rename",
+        ] {
+            let target = json!({ "target": "t3seat", "pane_id": "t3seat", "text": "x" });
+            let refused = herdr_call(&host.cfg.mux, method, target).await;
+            assert!(refused.is_err(), "{method}");
+        }
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(tool, _)| tool == "t3_thread_read"),
+            "nothing but reads reached T3 Code"
+        );
+
+        *answer.lock().unwrap() = "archived";
+        host.inventory().await.unwrap();
+        assert_eq!(up(), ["agent:h/s/a"]);
+        assert!(herdr_call(&host.cfg.mux, "agent.get", get).await.is_err());
+    }
+
+    /// #2225, #2227: of the chat, only T3 Code's own word proves a close, and another server
+    /// of the agents' multiplexer says nothing about it.
+    #[tokio::test]
+    async fn a_chat_is_listed_until_t3code_says_it_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = Arc::new(std::sync::Mutex::new("idle"));
+        let now = answer.clone();
+        let (url, _) = crate::mux::serve(move |_, _| match *now.lock().unwrap() {
+            "shut" => None,
+            status => Some(json!({"thread": {"status": status, "archived": status == "archived"}})),
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+            "program": "claude", "url": url, "token_file": dir.path().join("tok"),
+            "thread": "mcp:chat"});
+        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        fake.list.lock().unwrap().clear();
+        let up = || {
+            let state = host.view().unwrap().state.clone();
+            state.agents.contains_key("agent:h/s/coordinator")
+        };
+        let mux = &host.cfg.mux;
+        host.inventory().await.unwrap();
+        assert!(up());
+
+        // The agents' server is another one than the one noted: the chat goes on.
+        host.pane_servers
+            .lock()
+            .unwrap()
+            .insert("t3seat".into(), crate::mux::ServerId::other());
+        host.inventory().await.unwrap();
+        assert!(up());
+
+        assert!(mux.lists("t3seat").await.unwrap());
+        *answer.lock().unwrap() = "shut";
+        assert!(mux.lists("t3seat").await.is_err(), "silent proves nothing");
+        *answer.lock().unwrap() = "archived";
+        assert!(!mux.lists("t3seat").await.unwrap());
+        // With no chat seated nobody says the last one is over.
+        std::fs::remove_file(crate::seat::path(dir.path())).unwrap();
+        assert!(mux.lists("t3seat").await.is_err());
+    }
+
+    /// #2227: a T3 Code that stays silent is said in the host's report, and from there by
+    /// `doctor` and `ps`; the first answer takes it back.
+    #[tokio::test]
+    async fn a_t3code_silent_for_long_is_said_and_taken_back_when_it_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let refuses = Arc::new(AtomicBool::new(false));
+        let now = refuses.clone();
+        // No answer to the stub is an error reply: T3 Code is up and refuses.
+        let (url, _) = crate::mux::serve(move |_, _| {
+            (!now.load(Ordering::Relaxed)).then(|| json!({"thread": {"status": "idle"}}))
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let seated_at = |url: &str| {
+            let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+                "program": "claude", "url": url, "token_file": dir.path().join("tok"),
+                "thread": "mcp:chat"});
+            std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        };
+        // Nothing listens there: T3 Code is closed.
+        seated_at("http://127.0.0.1:1");
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let report = || async {
+            host.inventory().await.unwrap();
+            let health = json!({"host": "h", "disk_free": 1, "disk_total": 2, "agents": 1,
+                "stats": host.stats()});
+            let health = serde_json::from_value(health).unwrap();
+            host.publish(host.presence(Known::HostHealth(health))).await;
+            let state = host.view().unwrap().state.clone();
+            let now = Utc::now();
+            let found = crate::doctor::findings(&state, now);
+            let said = found.into_iter().find(|f| f.kind == "away");
+            let said = said.map(|f| f.detail);
+            if let Some(words) = &said {
+                assert!(crate::ui::hosts(&state, now).contains(words.as_str()));
+            }
+            said
+        };
+        let long = || tokio::time::sleep(Duration::from_millis(600));
+        assert_eq!(report().await, None, "a restart of the app is not said");
+        long().await;
+        assert_eq!(report().await.as_deref(), Some(crate::state::AWAY));
+        seated_at(&url);
+        assert_eq!(report().await, None);
+
+        refuses.store(true, Ordering::Relaxed);
+        assert_eq!(report().await, None);
+        long().await;
+        assert_eq!(report().await.as_deref(), Some(crate::state::AWAY_REFUSED));
+        refuses.store(false, Ordering::Relaxed);
+        assert_eq!(report().await, None);
+
+        // T3 Code is open, and the fleet has no token to ask it with.
+        std::fs::remove_file(dir.path().join("tok")).unwrap();
+        assert_eq!(report().await, None);
+        long().await;
+        assert_eq!(report().await.as_deref(), Some(crate::state::AWAY_REFUSED));
     }
 
     /// #548: an `agent.up` that could not be written after a session change is written later.
@@ -2703,5 +2945,248 @@ mod tests {
         host.agent_down("w:1", "pane closed").await;
         assert!(scratch.exists(), "a retire that has not removed its tree");
         crate::tmpdir::remove(&scratch).unwrap();
+    }
+}
+
+/// #2215: what herdr's own word decides of a close.
+#[cfg(test)]
+mod close_proof_tests {
+    use crate::host::tests::*;
+    use serde_json::json;
+
+    async fn note(host: &crate::host::Host) {
+        let server = host.cfg.mux.server().await.ok();
+        host.note_server("w:1", server).await;
+    }
+
+    #[tokio::test]
+    async fn only_a_pane_its_server_no_longer_has_takes_the_scratch_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let scratch = crate::tmpdir::dir("agent:h/s/a").unwrap();
+        let up = || {
+            host.view()
+                .unwrap()
+                .state
+                .agents
+                .contains_key("agent:h/s/a")
+        };
+        let again = || async {
+            host.agent_up("w:1", &json!({ "name": "a", "agent": "claude" }))
+                .await;
+            std::fs::create_dir_all(&scratch).unwrap();
+        };
+
+        // herdr still has the pane: whatever told of a close, it is none.
+        again().await;
+        note(&host).await;
+        host.pane_close("w:1", "pane closed").await;
+        assert!(!up() && scratch.exists());
+
+        // No server was heard to list it: nothing says this one ever had it.
+        again().await;
+        host.pane_servers.lock().unwrap().clear();
+        fake.closed_panes.lock().unwrap().insert("w:1".into());
+        host.pane_close("w:1", "pane closed").await;
+        assert!(!up() && scratch.exists());
+
+        // The same server, and it has the pane no more.
+        fake.closed_panes.lock().unwrap().clear();
+        again().await;
+        note(&host).await;
+        fake.closed_panes.lock().unwrap().insert("w:1".into());
+        host.pane_close("w:1", "pane closed").await;
+        assert!(!up() && !scratch.exists());
+    }
+}
+
+/// #2215: a lost multiplexer is not a closed pane, on a live tmux server of the test's own.
+#[cfg(test)]
+mod lost_server_tests {
+    use super::*;
+
+    struct LiveTmux {
+        host: Arc<Host>,
+        socket: String,
+        dir: tempfile::TempDir,
+    }
+
+    impl Drop for LiveTmux {
+        fn drop(&mut self) {
+            self.tmux(&["kill-server"]);
+        }
+    }
+
+    impl LiveTmux {
+        fn tmux(&self, args: &[&str]) -> String {
+            let out = std::process::Command::new("tmux")
+                .args(["-L", &self.socket, "-f", "/dev/null"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        /// A host on a fresh server, with one pane per name running a program named `claude`.
+        async fn start(tag: &str, names: &[&str]) -> Option<(LiveTmux, Vec<String>)> {
+            if std::process::Command::new("tmux")
+                .arg("-V")
+                .output()
+                .is_err()
+            {
+                assert!(std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none());
+                eprintln!("tmux unavailable: skipped");
+                return None;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let inst = format!("lost-{tag}-{}", std::process::id());
+            let mux =
+                crate::mux::Mux::Tmux(Arc::new(crate::mux::Tmux::new(&inst, "fleet").unwrap()));
+            let cfg = Config {
+                host: "h".into(),
+                session: "s".into(),
+                mux,
+                replica: dir.path().join("replica.db"),
+                data_dir: dir.path().to_path_buf(),
+                repos: Vec::new(),
+                checkouts: Default::default(),
+                config_dir: None,
+                locks: Vec::new(),
+                heavy_root: None,
+                stall_min: 15,
+                waiting_min: 10,
+                stuck_act: false,
+                scratch: None,
+            };
+            let client = Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            );
+            let store = Store::open(&dir.path().join("replica.db")).unwrap();
+            let host = Arc::new(Host::new(cfg, client, store));
+            // As in production, the close event comes long before the next re-read.
+            *host.slow_reread.lock().unwrap() = Some(Duration::from_secs(600));
+            let fleet = LiveTmux {
+                host,
+                socket: format!("agent-fleet-{inst}"),
+                dir,
+            };
+            let claude = fleet.dir.path().join("claude");
+            // Bash under the agent's name (`sleep` may be one binary for all of coreutils).
+            std::os::unix::fs::symlink("/bin/bash", &claude).unwrap();
+            let claude = format!("{} -c 'sleep 600 & wait'", claude.display());
+            let mut panes = Vec::new();
+            for (i, name) in names.iter().enumerate() {
+                let new: &[&str] = if i == 0 {
+                    &["new-session", "-d", "-s", "fleet", "-x", "120", "-y", "40"]
+                } else {
+                    &["new-window", "-d", "-t", "=fleet:"]
+                };
+                let mut args = new.to_vec();
+                args.extend(["-P", "-F", "#{pane_id}", &claude]);
+                let pane = fleet.tmux(&args);
+                fleet.tmux(&["set-option", "-p", "-t", &pane, "@fleet_name", name]);
+                panes.push(pane);
+            }
+            fleet.tmux(&["set-option", "-s", "exit-empty", "off"]);
+            tokio::spawn(fleet.host.clone().presence_loop());
+            for name in names {
+                fleet.until(|h| up(h, name)).await;
+            }
+            Some((fleet, panes))
+        }
+
+        async fn until(&self, done: impl Fn(&Host) -> bool) {
+            for _ in 0..500 {
+                if done(&self.host) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let v = self.host.view().unwrap();
+            panic!(
+                "not reached in 10 s: agents {:?}; panes: {}",
+                v.state.agents.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                self.tmux(&[
+                    "list-panes",
+                    "-a",
+                    "-F",
+                    "#{pane_id} #{pane_current_command} #{pane_dead} #{@fleet_name}"
+                ])
+            );
+        }
+    }
+
+    fn up(host: &Host, name: &str) -> bool {
+        let id = format!("agent:h/s/{name}");
+        host.view().unwrap().state.agents.contains_key(&id)
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = crate::tmpdir::dir(&format!("agent:h/s/{name}")).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("fleet-settings.json"), "{}").unwrap();
+        d
+    }
+
+    #[tokio::test]
+    async fn a_server_that_ends_takes_no_scratch_folder() {
+        let Some((fleet, _)) = LiveTmux::start("end", &["a", "b"]).await else {
+            return;
+        };
+        let dirs = [scratch("a"), scratch("b")];
+        fleet.tmux(&["kill-server"]);
+        fleet.until(|h| !up(h, "a") && !up(h, "b")).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for d in &dirs {
+            assert!(d.exists(), "{} was removed", d.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_back_with_the_same_pane_ids_takes_no_scratch_folder() {
+        let Some((fleet, panes)) = LiveTmux::start("back", &["a"]).await else {
+            return;
+        };
+        let dir = scratch("a");
+        fleet.tmux(&["kill-server"]);
+        // At once, so that one poll may see the old server's `%0` and then the new one's. The
+        // old server may still be on its way out: then there is no pane yet.
+        let start = [
+            "new-session",
+            "-d",
+            "-s",
+            "fleet",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "sleep 600",
+        ];
+        let mut again = fleet.tmux(&start);
+        for _ in 0..500 {
+            if !again.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            again = fleet.tmux(&start);
+        }
+        assert_eq!(again, panes[0], "a new server counts from the start again");
+        fleet.until(|h| !up(h, "a")).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(dir.exists(), "{} was removed", dir.display());
+    }
+
+    #[tokio::test]
+    async fn a_real_close_still_cleans_up_the_last_pane_included() {
+        let Some((fleet, panes)) = LiveTmux::start("close", &["a", "b"]).await else {
+            return;
+        };
+        for (name, pane) in ["a", "b"].into_iter().zip(&panes) {
+            let d = scratch(name);
+            fleet.tmux(&["kill-pane", "-t", pane]);
+            fleet.until(|h| !up(h, name)).await;
+            fleet.until(|_| !d.exists()).await;
+        }
     }
 }

@@ -4,9 +4,12 @@
 //! `ssh -N -L` line to run on that computer and the board's address. The same on a Linux server
 //! with no screen and no `SSH_CONNECTION` (herdr run as a service).
 
-use super::ctx::{Ctx, open_board, read_token};
-use crate::client::DEFAULT_INSTANCE;
-use anyhow::Result;
+use super::ctx::{Ctx, open_address, open_board, read_token, sign_in_code, signed_in_address};
+use crate::client::{DEFAULT_INSTANCE, Refused};
+use crate::event::Level;
+use crate::mux::T3Ledger;
+use crate::state::State;
+use anyhow::{Context, Result, bail};
 use std::net::IpAddr;
 
 /// What `init`, the README and the GUIDE tell a person whose hub is on a server.
@@ -22,7 +25,7 @@ pub(crate) const STEPS: &str = "\
 pub(crate) fn ssh_connection() -> Option<String> {
     let tmux = std::env::var_os("TMUX").and_then(|_| {
         let out = std::process::Command::new("tmux")
-            .args(["show-environment", "SSH_CONNECTION"])
+            .args(["-u", "show-environment", "SSH_CONNECTION"])
             .output()
             .ok()?;
         out.status
@@ -104,16 +107,18 @@ pub(crate) fn in_fleet(text: &str, instance: &str) -> String {
 }
 
 /// `ui` without `--url` or `--text`.
-pub(crate) fn show(ctx: &Ctx, hub: &str) -> Result<()> {
+pub(crate) async fn show(ctx: &Ctx, hub: &str) -> Result<()> {
     let connection = ssh_connection();
     let var = |name: &str| std::env::var(name).ok();
     if screen(connection.as_deref()) {
-        return open_board(hub, &read_token(ctx)?);
+        return open_board(hub, &read_token(ctx)?, &ctx.cli.instance).await;
     }
     // Only an ssh session gets here with `$BROWSER` set.
     if var("BROWSER").is_some_and(|b| !b.trim().is_empty()) {
         // An editor's helper left over from a closed window fails: then the line below.
-        match open_board(hub, &read_token(ctx)?) {
+        // A hub that gives no address fails the command; only the opener may be passed over.
+        let address = signed_in_address(hub, &read_token(ctx)?, &ctx.cli.instance).await?;
+        match open_address(hub, &address) {
             Ok(()) => return Ok(()),
             Err(_) => println!("$BROWSER could not open the board.\n"),
         }
@@ -133,6 +138,58 @@ pub(crate) fn show(ctx: &Ctx, hub: &str) -> Result<()> {
     );
     print!("{}", in_fleet(&text, &ctx.cli.instance));
     Ok(())
+}
+
+/// `ui --link`: an address that signs a browser in once, which may be shown in a chat.
+/// Refused for a fleet agent that is not the coordinator: a guard against accidents, not a
+/// boundary, for whoever holds the shared token can ask the hub itself.
+pub(crate) async fn link(ctx: &Ctx, hub: &str) -> Result<()> {
+    if fleet_agent_here(ctx).await? {
+        bail!(
+            "--link prints an address that signs in as the operator, and only the coordinator or \
+             a person's own chat may have it in its transcript: ask them"
+        );
+    }
+    let code = sign_in_code(hub, &read_token(ctx)?, &ctx.cli.instance)
+        .await?
+        .context("this hub is older than sign-in links: update it")?;
+    println!(
+        "{hub}/#code={code}\n\nOpen it in a browser: it signs that browser in to the board. It works \
+         once, for 10 minutes.\nWhoever opens it first is signed in: give it to nobody else."
+    );
+    Ok(())
+}
+
+/// Whether this command runs for an agent of the fleet that is not the coordinator. With no
+/// `--as` or `AGENT_FLEET_AGENT` and outside herdr, it is no agent the fleet knows.
+async fn fleet_agent_here(ctx: &Ctx) -> Result<bool> {
+    // T3 Code gives an agent no identity in its environment, only its thread.
+    if let Ok(thread) = std::env::var("T3CODE_THREAD_ID") {
+        let ledger = T3Ledger::load(&ctx.paths.dir.join("t3code-ledger.json"))?;
+        if let Some(name) = ledger.agent_in(&thread) {
+            let state = ctx.state().await?;
+            let root = state.coordinator().and_then(|id| id.rsplit('/').next());
+            return Ok(root != Some(name.as_str()));
+        }
+    }
+    if ctx.cli.me.is_none() && std::env::var_os("HERDR_ENV").is_none() {
+        return Ok(false);
+    }
+    let me = ctx.me().await?.id;
+    match ctx.state().await {
+        Ok(state) => Ok(refused_a_link(&state, &me)),
+        // A token the hub refuses gets no code either: asking for one says it in plain words.
+        Err(e) if e.downcast_ref::<Refused>().is_some_and(|r| r.status == 401) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// An agent with a role or a spawn record is the fleet's; a person's own session has neither.
+fn refused_a_link(state: &State, agent: &str) -> bool {
+    match state.roles.get(agent) {
+        Some(role) => role.level != Level::RootCoordinator,
+        None => state.spawn_of(agent).is_some(),
+    }
 }
 
 /// Nothing here can show a page: no display and no `$BROWSER`. WSL opens one on Windows.
@@ -208,6 +265,7 @@ pub(crate) fn instructions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::Role;
 
     const HUB: &str = "http://127.0.0.1:7710";
 
@@ -218,6 +276,36 @@ mod tests {
             .unwrap()
             .trim()
             .to_string()
+    }
+
+    #[test]
+    fn a_link_is_the_coordinators_and_a_persons_but_no_other_agents() {
+        let mut s = State::default();
+        for (id, level) in [
+            ("agent:h/s/root", Level::RootCoordinator),
+            ("agent:h/s/lead", Level::DomainLead),
+        ] {
+            let role = Role {
+                level,
+                lead: None,
+                domain: None,
+                by: id.into(),
+                since: chrono::Utc::now(),
+            };
+            s.roles.insert(id.into(), role);
+        }
+        assert!(!refused_a_link(&s, "agent:h/s/root"));
+        assert!(refused_a_link(&s, "agent:h/s/lead"));
+        assert!(!refused_a_link(&s, "agent:h/s/me"));
+    }
+
+    #[tokio::test]
+    async fn a_hub_older_than_the_codes_gives_none() {
+        let app = axum::Router::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        assert_eq!(sign_in_code(&hub, "t", "default").await.unwrap(), None);
     }
 
     #[test]

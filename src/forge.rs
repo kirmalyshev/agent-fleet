@@ -1,6 +1,6 @@
 //! Which forge a repository is on (#2141), and so whether `gh` may be asked about it. The
 //! machine's fleet.toml says it in `[forge."owner/repo"]` (`kind = "none"`: no forge, only git);
-//! with no entry the checkout's `origin` does. Every `gh` command is made by `gh::command`,
+//! with no entry the checkout's `origin` does. Every `gh` command is made by `github::command`,
 //! which asks here.
 //!
 //! Two questions, not one: [`for_proof`] before anything is deleted, [`to_ask`] for every other
@@ -12,6 +12,65 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
+
+pub mod github;
+
+/// What a forge says of an issue. A caller that needs one field leaves the others.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Issue {
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+}
+
+/// What of `<repo>#<n>` the forge does not know.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NotAPr {
+    /// The number is no pull request.
+    Number,
+    Repository,
+}
+
+/// The head of a pull request and the commits the forge lists for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrCommits {
+    pub head: String,
+    pub commits: Vec<String>,
+    /// The forge cut the list short: a commit missing from it may still be the PR's.
+    pub cut: bool,
+}
+
+/// Whether the forge says `<repo>#<n>` is not a pull request, and why. No answer is not a yes.
+pub async fn not_a_pr(gh: &str, repo: &str, n: u64) -> Option<NotAPr> {
+    github::not_a_pr(gh, repo, n).await
+}
+
+/// Whether `<repo>#<pr>` is still open, within 10 s; an unreadable one is no proof either way.
+pub async fn pr_open(gh: &str, repo: &str, pr: u64) -> Result<bool> {
+    github::pr_open(gh, repo, pr).await
+}
+
+/// The head and commits of `<repo>#<pr>`, within 10 s.
+pub async fn pr_commits(gh: &str, repo: &str, pr: u64) -> Result<PrCommits> {
+    github::pr_commits(gh, repo, pr).await
+}
+
+/// Whether `error`, of a call above, says there is no such repository, or none this account
+/// may see.
+pub fn says_no_such_repo(error: &str) -> bool {
+    github::no_such_repo(error)
+}
+
+/// The issue `n` of `repo`.
+pub async fn issue(repo: &str, n: u64) -> Result<Issue> {
+    github::issue(&github::bin(), repo, n).await
+}
+
+/// Whether the issue `n` of `repo` is closed, within 20 s; `None` when the forge says nothing
+/// usable. `gh` is the program to run for a repository on GitHub.
+pub async fn issue_closed(gh: &str, repo: &str, n: &str) -> Option<bool> {
+    github::issue_closed(gh, repo, n).await
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Forge {
