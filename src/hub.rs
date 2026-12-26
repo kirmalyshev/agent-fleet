@@ -8407,16 +8407,16 @@ console.log("ok");
             let mail = h.state.mail.len();
             h.retake(&card, chrono::Utc::now()).unwrap();
             assert_eq!(h.state.mail.len(), mail, "a second press writes nothing");
-            let line = format!(
-                "- asked again: you said the answer from the chat was not yours; the old card is {card}"
-            );
+            let line = "- Asked again: you said the answer from the chat was not yours.";
+            let owner = if asker == gone { root } else { lead };
             let new: Vec<_> = h
                 .state
                 .asks
                 .iter()
                 .filter_map(|(id, a)| match a {
                     crate::state::AskState::Open(a)
-                        if a.context.as_deref().is_some_and(|c| c.ends_with(&line)) =>
+                        if a.by == owner
+                            && a.context.as_deref().is_some_and(|c| c.ends_with(line)) =>
                     {
                         Some((id.clone(), a.clone()))
                     }
@@ -8426,7 +8426,6 @@ console.log("ok");
             let [(id, again)] = new.as_slice() else {
                 panic!("{} cards", new.len());
             };
-            assert_eq!(again.by, if asker == gone { root } else { lead });
             assert_eq!(again.rule, None);
             assert!(
                 h.state.needs_press("agent:h/s/other", id),
@@ -8436,7 +8435,11 @@ console.log("ok");
                 h.state.refuses_chat_answer(chat, id, Some("x")).is_some(),
                 "nor may the chat close it again"
             );
-            let heard = h.state.mail.values().filter(|m| m.msg.reference == *id);
+            let heard = h
+                .state
+                .mail
+                .values()
+                .filter(|m| m.msg.reference == card && m.msg.from == event::BOARD_ACTOR);
             let heard: Vec<_> = heard.map(|m| (&m.msg.kind, &m.msg.text)).collect();
             assert!(!heard.is_empty() && heard.iter().all(|(k, _)| *k == "CHANGES"));
             assert!(heard[0].1.contains("stop acting on it"), "{}", heard[0].1);

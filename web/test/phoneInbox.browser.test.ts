@@ -349,7 +349,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
     open(async (page, hub) => {
       hub.given(g => void g.sent.push({id: 't1', press: 'p', text: 'Fix the failing tests in my-repo and then open a pull request for review', since, state: 'sent'}));
       await polled(page);
-      const said = page.locator('[data-given]').getByText(/^Sent · /);
+      const said = page.locator('[data-given]').getByText(/^sent · /);
       await soon(page, said.waitFor());
       assert.ok((await box(said)).height < 30, `${(await box(said)).height} px high`);
       await noOverflow(page);

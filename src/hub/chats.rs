@@ -12,9 +12,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::state::{Ask, AskState, GivenPhase, GivenWork, Outcome, Withdrawn, chat_task_head};
 
-/// How the context line starts on a card raised again; the old card's id follows.
-const AGAIN: &str =
-    "- asked again: you said the answer from the chat was not yours; the old card is ";
+/// The context line of a card raised again.
+const AGAIN: &str = "- Asked again: you said the answer from the chat was not yours.";
 
 #[derive(Deserialize)]
 pub(super) struct RetakeBody {
@@ -114,20 +113,11 @@ impl Hub {
         w.answer.is_some() && self.state.writes_as_chat(&w.by)
     }
 
+    /// The tells of "This was not me" name the card whose answer does not hold, and are kept for
+    /// a day after they are read, as long as its answer is listed.
     fn is_raised_again(&self, id: &str) -> bool {
-        let line = format!("{AGAIN}{id}");
-        self.state.asks.values().any(|a| {
-            let ask = match a {
-                AskState::Open(a) => a,
-                AskState::Passed(p) => &p.ask,
-                AskState::Pending(p) => &p.ask,
-                AskState::Answered(a) => &a.ask,
-                AskState::Withdrawn(w) => &w.ask,
-            };
-            ask.context
-                .iter()
-                .flat_map(|c| c.lines())
-                .any(|l| l == line)
+        self.state.mail.values().any(|m| {
+            m.msg.from == event::BOARD_ACTOR && m.msg.kind == "CHANGES" && m.msg.reference == id
         })
     }
 
@@ -172,7 +162,7 @@ impl Hub {
                 "neither the asker, its lead nor a coordinator is up to ask again".into(),
             ));
         };
-        let raised = again(&ask, id, &owner, now);
+        let raised = again(&ask, &owner, now);
         let new = raised.id.clone();
         let mut hear: Vec<String> = asker.into_iter().chain(lead).collect();
         hear.dedup();
@@ -182,7 +172,7 @@ impl Hub {
                 "the person says the answer \"{answer}\" from a chat to the question \"{}\" was not theirs: it does not hold, stop acting on it. The question is open again as {new}. If work has gone on from that answer, stop what rests on it and ask your lead.",
                 ask.question
             );
-            let tell = board_event(&ask, now, answer_tell(&to, &new, "CHANGES", text));
+            let tell = board_event(&ask, now, answer_tell(&to, id, "CHANGES", text));
             events.push(checked(tell)?);
         }
         self.append_answer(events)?;
@@ -191,11 +181,10 @@ impl Hub {
 }
 
 /// The card of `ask` once more, by `owner`: what it asked, no rule.
-fn again(ask: &Ask, old: &str, owner: &str, now: DateTime<Utc>) -> event::Envelope<Known> {
-    let line = format!("{AGAIN}{old}");
+fn again(ask: &Ask, owner: &str, now: DateTime<Utc>) -> event::Envelope<Known> {
     let context = match &ask.context {
-        Some(c) => format!("{c}\n{line}"),
-        None => line,
+        Some(c) => format!("{c}\n{AGAIN}"),
+        None => AGAIN.into(),
     };
     let body = Known::AskRaised(event::AskRaised {
         question: ask.question.clone(),

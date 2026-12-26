@@ -3,6 +3,7 @@ import {useLayoutEffect, useRef, useState} from 'react';
 import {Button} from '@astryxdesign/core/Button';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {IconButton} from '@astryxdesign/core/IconButton';
+import {Link} from '@astryxdesign/core/Link';
 import {Icon} from '@astryxdesign/core/Icon';
 import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Text} from '@astryxdesign/core/Text';
@@ -10,7 +11,8 @@ import {X} from 'lucide-react';
 import {SentFiles} from './Attach.tsx';
 import {plain} from './attach.ts';
 import {age, type ChatTask, type Given, type Started} from './board.ts';
-import {startedTree, taskSays, type Says} from './started.ts';
+import {setFilter} from './inboxStore.ts';
+import {agentSays, startedTree, taskSays, type Says} from './started.ts';
 
 export type Line = {
   id: string;
@@ -42,6 +44,20 @@ export const ofChat = (t: ChatTask): Line => ({
   report: t.report ?? undefined,
 });
 
+/**
+ * The board's tasks and the chats' as one list, newest first. The board's stay in the order the
+ * hub sends them; each chat's goes in before the first of them that is older.
+ */
+export function oneList(board: Line[], chats: Line[]): Line[] {
+  const newer = (a: Line, b: Line) => Date.parse(a.since!) - Date.parse(b.since!);
+  const rest = [...chats].sort((a, b) => newer(b, a));
+  const list = board.flatMap(line => {
+    const before = rest.findIndex(chat => newer(chat, line) <= 0);
+    return [...rest.splice(0, before < 0 ? rest.length : before), line];
+  });
+  return [...list, ...rest];
+}
+
 /** The dot's column and the gap: what stands under the words starts where they do. */
 export const UNDER_WORDS = 'calc(8px + var(--spacing-2))';
 /** A ghost button's own padding taken off, so that its words start where the text does. */
@@ -68,14 +84,43 @@ function Report({text}: {text: string}) {
   );
 }
 
+/** An agent's short name, which leads to it on the Tree; one that is not up is not there. */
+function AgentName({agent}: {agent: Started}) {
+  const name = agent.id.split('/').pop()!;
+  if (!agent.state) return <>{name}</>;
+  return (
+    <Link type="supporting" href="#tree" onClick={() => setFilter(name)}>
+      {name}
+    </Link>
+  );
+}
+
+/** One agent of a task, under its row once '+N' is opened. */
+function AgentRow({agent, depth}: {agent: Started; depth: number}) {
+  const says = agentSays(agent);
+  return (
+    <HStack gap={2} vAlign="center" data-started={agent.id} style={{paddingInlineStart: `calc(${UNDER_WORDS} + ${depth * 16}px)`}}>
+      <StatusDot variant="neutral" label={says.word} style={{backgroundColor: `var(--color-icon-${says.hue})`, flexShrink: 0}} />
+      <StackItem size="fill" style={{minWidth: 0}}>
+        <Text type="supporting" display="block" maxLines={1} hasTruncateTooltip={false}>
+          <AgentName agent={agent} />
+        </Text>
+      </StackItem>
+      <Text type="supporting" color="secondary">
+        {[agent.host, says.word].filter(Boolean).join(' · ')}
+      </Text>
+    </HStack>
+  );
+}
+
 /** `hasHosts`: the fleet has more than one machine, so the line names the agent's. */
 export function TaskRow({line, skew, hasHosts, onClear}: {line: Line; skew: number; hasHosts: boolean; onClear?: (button: HTMLElement, isKeys: boolean) => void}) {
   const {says, text, agents} = line;
-  // The agent that does the work: the last of its tree; the others are counted.
+  // The agent that does the work: the last of its tree; '+N' opens the task's others.
   const tree = startedTree(agents);
-  const agent = tree.at(-1)?.agent;
-  const who = agent && [agent.id.split('/').pop() + (tree.length > 1 ? ` +${tree.length - 1}` : ''), ...(hasHosts && agent.host ? [agent.host] : [])];
-  const small = [...line.from, ...(line.said ? [line.said] : [...(who ?? []), says.word.toLowerCase(), ...(line.since ? [`${age(Date.now() + skew - Date.parse(line.since))} ago`] : [])])];
+  const agent = line.said ? undefined : tree.at(-1)?.agent;
+  const [isTree, setTree] = useState(false);
+  const came = line.said ?? [says.word.toLowerCase(), ...(line.since ? [`${age(Date.now() + skew - Date.parse(line.since))} ago`] : [])].join(' · ');
   return (
     <VStack gap={1} data-given={line.state} data-line={line.id}>
       <SentFiles text={text} />
@@ -86,11 +131,29 @@ export function TaskRow({line, skew, hasHosts, onClear}: {line: Line; skew: numb
             {plain(text)}
           </Text>
           <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
-            {small.join(' · ')}
+            {line.from.map(part => `${part} · `)}
+            {agent && (
+              <>
+                <AgentName agent={agent} />
+                {tree.length > 1 && (
+                  <>
+                    {' '}
+                    <Link type="supporting" href="#inbox" aria-expanded={isTree} onClick={event => (event.preventDefault(), setTree(!isTree))}>
+                      +{tree.length - 1}
+                    </Link>
+                  </>
+                )}
+                {hasHosts && agent.host && ` · ${agent.host}`}
+                {' · '}
+              </>
+            )}
+            {/* The state and its age wrap together. */}
+            <span style={{whiteSpace: 'nowrap'}}>{came}</span>
           </Text>
         </StackItem>
         {onClear && <IconButton label={`Clear from the list, the task goes on: ${plain(text)}`} tooltip="Clear from the list; the work goes on" size="sm" variant="ghost" icon={<Icon icon={X} />} data-clear="" onClick={event => onClear(event.currentTarget, event.detail === 0)} />}
       </HStack>
+      {isTree && tree.map(({agent, depth}) => <AgentRow key={agent.id} agent={agent} depth={depth} />)}
       {(line.note || line.report) && (
         <div style={{paddingInlineStart: UNDER_WORDS}}>
           {line.note && (

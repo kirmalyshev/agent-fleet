@@ -20,7 +20,7 @@ import {ArrowRight} from 'lucide-react';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {taskSays} from './started.ts';
 import {sendFromField} from './tabs/Inbox.tsx';
-import {FLUSH, ofChat, ofGiven, TaskRow, UNDER_WORDS} from './TaskRow.tsx';
+import {FLUSH, ofChat, ofGiven, oneList, TaskRow, UNDER_WORDS} from './TaskRow.tsx';
 
 /** How many rows of the list show before 'N more'. */
 const SHOWN = 3;
@@ -128,10 +128,8 @@ export function GiveTask({
   const mine = useAnswers()[NEW_TASK];
   // Cleared here: the line goes at the press. A reason: the hub did not take it, and it is back.
   const [cleared, setCleared] = useState<Readonly<Record<string, string | null>>>({});
-  // One list, however the work came in, newest first.
-  const listed = [...given.sent.map(ofGiven), ...(given.older ?? []).map(ofGiven), ...(given.chats?.tasks ?? []).map(ofChat)]
-    .filter(line => cleared[line.id] !== null)
-    .sort((a, b) => Date.parse(b.since!) - Date.parse(a.since!));
+  // One list, however the work came in.
+  const listed = oneList([...given.sent, ...(given.older ?? [])].map(ofGiven), (given.chats?.tasks ?? []).map(ofChat)).filter(line => cleared[line.id] !== null);
   const [isAll, setAll] = useState(false);
   const hidden = listed.slice(SHOWN);
   const failed = hidden.filter(line => line.says.word === 'Failed').length;
