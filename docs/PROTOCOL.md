@@ -4836,9 +4836,11 @@ included.
 **What a paired phone reaches** is a router of its own: `/`, `/board/late.js`, `/board/term.js`, `/board/font/<file>`, `GET /board`,
 `POST /board/answer`, `/board/undo`, `/board/task`, `/board/dismiss` and `/board/retake`, `POST /board/goals`, `GET /board/goals/goal`, `GET /board/goals/history`, `GET /board/goals/none`, `GET /board/goals/reached`, `GET /board/panes`, the WebSocket
 `/board/pane`, `POST` and `GET` of `/asks/<ask>/images`, `POST /files` and `GET /files/<file>`,
-each as under HTTP API. Every other path is `404`: no events, state, numbers (`/stats`, `/flow`,
-`/disk`, `/tokens`, `/kept`) or anything about pairing, so what the board draws from those is absent on a
-phone. The hub gives each request the operator's right itself: no token is asked, one sent is not
+and the board's read-only numbers `GET /stats`, `/flow`, `/disk`, `/did`, `/kept` and `/tokens`, each as under
+HTTP API. Every other path is `404`: no events, state, `/assess`, or anything about pairing. The
+numbers are the board's own answers, so the tabs that draw them work on a phone too; a test
+holds the router against a list of the hub's paths, each allowed to a phone or left out with a
+reason, so a new path fails it until the list says which. The hub gives each request the operator's right itself: no token is asked, one sent is not
 read, and the shared token never leaves the machine. The board's page keeps a token and sends it,
 so an app opens it with any placeholder (`/#token=phone`). The `Origin` checks of `/board/pane`
 and `POST /files` stand: it must name the request's own `Host`.
