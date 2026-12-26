@@ -866,6 +866,12 @@ fn the_rebuild_script_builds_with_the_pinned_bun_only() {
 /// What `scripts/web-shard-skip.sh` says of a pull request whose merge commit adds `change`
 /// (path, new content; `None` removes it) to its base: whether it skips, and what it printed.
 fn web_skip(event: &str, change: &[(&str, Option<&str>)]) -> (bool, String) {
+    let dir = merged(change);
+    web_skip_in(&dir.path().join("repo"), event)
+}
+
+/// `repo` in the returned directory: a merge commit that adds `change` to its base.
+fn merged(change: &[(&str, Option<&str>)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     std::fs::create_dir(&repo).unwrap();
@@ -900,7 +906,7 @@ fn web_skip(event: &str, change: &[(&str, Option<&str>)]) -> (bool, String) {
     git(&["commit", "-qm", "change", "--allow-empty"]);
     git(&["checkout", "-q", "main"]);
     git(&["merge", "-q", "--no-ff", "-m", "merge", "change"]);
-    web_skip_in(&repo, event)
+    dir
 }
 
 fn web_skip_in(at: &Path, event: &str) -> (bool, String) {
@@ -1019,4 +1025,148 @@ fn only_the_test_job_optimises_the_dependencies() {
     assert!(config.contains("[profile.dev.package.\"*\"]\nopt-level = 2\n"));
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(!manifest.contains("opt-level"), "not for every build");
+}
+
+const DESKTOP_JOBS: [&str; 3] = ["linux", "bundle-linux", "bundle-windows"];
+
+/// What `scripts/desktop-skip.sh <job>` says of a change: whether it skips, and the line it
+/// wrote to the run's summary.
+fn desktop_skip(job: &str, event: &str, paths: &[&str]) -> (bool, String) {
+    let change: Vec<(&str, Option<&str>)> = paths.iter().map(|p| (*p, Some("x\n"))).collect();
+    let dir = merged(&change);
+    let (output, summary) = (dir.path().join("output"), dir.path().join("summary"));
+    let out = Command::new("sh")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/desktop-skip.sh"))
+        .arg(job)
+        .current_dir(dir.path().join("repo"))
+        .env("GITHUB_EVENT_NAME", event)
+        .env("GITHUB_OUTPUT", &output)
+        .env("GITHUB_STEP_SUMMARY", &summary)
+        .env("GIT_CEILING_DIRECTORIES", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let skip = std::fs::read_to_string(&output).unwrap_or_default() == "skip=true\n";
+    (skip, std::fs::read_to_string(&summary).unwrap_or_default())
+}
+
+/// The jobs of `DESKTOP_JOBS` that do not skip a pull request changing `path` alone.
+fn desktop_jobs_for(path: &str) -> Vec<&'static str> {
+    DESKTOP_JOBS
+        .into_iter()
+        .filter(|job| !desktop_skip(job, "pull_request", &[path]).0)
+        .collect()
+}
+
+#[test]
+fn a_desktop_job_runs_only_for_what_it_reads_or_does_not_know() {
+    let all = DESKTOP_JOBS.to_vec();
+    for (path, jobs) in [
+        ("desktop/src/main.rs", all.clone()),
+        ("desktop/Cargo.lock", all.clone()),
+        ("rust-toolchain.toml", all.clone()),
+        (".github/workflows/desktop.yml", all.clone()),
+        ("scripts/desktop-skip.sh", all.clone()),
+        ("newdir/file", all.clone()),
+        (".cargo/config.toml", all.clone()),
+        (".gitattributes", all.clone()),
+        ("web/index.html", vec!["linux"]),
+        ("src/board-next.html", vec!["linux"]),
+        ("Cargo.toml", vec!["linux", "bundle-linux"]),
+        ("Cargo.lock", vec!["bundle-linux"]),
+        ("build.rs", vec!["bundle-linux"]),
+        ("src/version.rs", vec!["bundle-linux"]),
+        ("web/package.json", vec!["bundle-linux", "bundle-windows"]),
+        ("src/hub/phones.rs", vec![]),
+        ("web/src/a.tsx", vec![]),
+        ("desktop/README.md", vec![]),
+        ("README.md", vec![]),
+        ("scripts/sign/macos.sh", vec![]),
+        (".github/workflows/rust.yml", vec![]),
+        (".agent-fleet/rebuild.sh", vec![]),
+    ] {
+        assert_eq!(desktop_jobs_for(path), jobs, "{path}");
+    }
+    let (skip, said) = desktop_skip(
+        "bundle-windows",
+        "pull_request",
+        &["src/hub.rs", "docs/x.md"],
+    );
+    assert!(skip, "{said}");
+    assert_eq!(said.lines().count(), 1, "{said}");
+    assert!(
+        said.contains("skipped") && said.contains("docs/x.md"),
+        "{said}"
+    );
+}
+
+/// #1563: a push to `main` and a release's `workflow_dispatch` on its tag build everything.
+#[test]
+fn a_desktop_job_skips_nothing_but_a_pull_request() {
+    for event in ["push", "workflow_dispatch", ""] {
+        for job in DESKTOP_JOBS {
+            let (skip, said) = desktop_skip(job, event, &["docs/x.md"]);
+            assert!(!skip && said.contains("not a pull request"), "{said}");
+        }
+    }
+    let (skip, said) = desktop_skip("bundle-macos", "pull_request", &["docs/x.md"]);
+    assert!(!skip && said.contains("not a job"), "{said}");
+}
+
+/// Each rule against what its job reads: a file the app's code includes starts its tests, and
+/// one `build.rs` takes by path starts the build of the carried agent-fleet.
+#[test]
+fn a_desktop_rule_names_every_file_its_job_reads_outside_desktop() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut included = Vec::new();
+    for entry in std::fs::read_dir(root.join("desktop/src")).unwrap() {
+        let code = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        for part in code.split("include_str!(\"../../").skip(1) {
+            included.push(part.split_once('"').unwrap().0.to_string());
+        }
+    }
+    assert!(!included.is_empty());
+    for path in &included {
+        assert!(desktop_jobs_for(path).contains(&"linux"), "{path}");
+    }
+    let build = std::fs::read_to_string(root.join("build.rs")).unwrap();
+    for part in build.split("#[path = \"").skip(1) {
+        let path = part.split_once('"').unwrap().0;
+        assert!(desktop_jobs_for(path).contains(&"bundle-linux"), "{path}");
+    }
+}
+
+/// A skipping job runs no later step and still reports; the Mac bundle, which a label asks for,
+/// never asks; the board's page starts the workflow on a pull request alone.
+#[test]
+fn the_desktop_jobs_ask_before_they_work_and_the_mac_bundle_does_not() {
+    let text = include_str!("../.github/workflows/desktop.yml");
+    for name in DESKTOP_JOBS {
+        let job = job(text, name);
+        assert!(job.contains("\n        fetch-depth: 2\n"), "{name}");
+        assert!(
+            !job.contains("\n    if:"),
+            "{name}: the job itself is not skipped"
+        );
+        let (_, after) = job
+            .split_once(&format!("run: ../scripts/desktop-skip.sh {name}\n"))
+            .expect("the question");
+        for step in after
+            .split("\n    - ")
+            .filter(|s| s.contains("timeout-minutes"))
+        {
+            assert!(
+                step.contains("steps.change.outputs.skip != 'true'"),
+                "{name}: {step}"
+            );
+        }
+    }
+    assert!(!job(text, "bundle-macos").contains("desktop-skip"));
+    let (push, pull) = text.split_once("\n  pull_request:\n").unwrap();
+    let pull = pull.split_once("\n  workflow_dispatch:").unwrap().0;
+    assert!(!push.contains("- 'src/board-next.html'"));
+    for line in push.lines().filter(|l| l.starts_with("      - '")) {
+        assert!(pull.contains(line), "{line}");
+    }
+    assert!(pull.contains("- 'src/board-next.html'"));
 }

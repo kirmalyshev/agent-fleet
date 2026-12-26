@@ -75,6 +75,9 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 The desktop app is apart, in `desktop/` ([its README](desktop/README.md)): a Tauri window on the
 board, built and tested by `.github/workflows/desktop.yml`, not by the commands above. So is the
 phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobile.yml`).
+On a pull request each job of the desktop workflow asks `scripts/desktop-skip.sh` whether it reads
+anything the change touches, and leaves its steps out if not; a new input of the app or of its
+installers goes there.
 
 | File | What |
 |---|---|
