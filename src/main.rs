@@ -1465,8 +1465,29 @@ async fn main() -> Result<()> {
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,
-        Cmd::Run { heavy, detach, cmd } => {
+        Cmd::Run {
+            heavy,
+            detach,
+            list,
+            cmd,
+        } => {
             use std::os::unix::process::CommandExt;
+            if *list {
+                let rule = match crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE) {
+                    Some(d) => crate::fleet_config::heavy_config(&d)?,
+                    None => None,
+                };
+                let Some(rule) = rule else {
+                    println!("no [heavy] in the machine's fleet.toml: a heavy job runs at once");
+                    return Ok(());
+                };
+                let root = crate::heavy::data_root(&ctx.paths.dir, &ctx.cli.instance);
+                let now = chrono::Utc::now().timestamp();
+                for line in crate::heavy::list(&root, &rule, &crate::heavy::measure(), now)? {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
             let (prog, args) = cmd
                 .split_first()
                 .context("agent-fleet run -- <command> [args…]")?;

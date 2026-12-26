@@ -152,10 +152,11 @@ for (const [hash, width, names] of NAMES) {
 }
 
 for (const width of [390, 1440]) {
-  test(`Hosts: a line per machine names its agent programs and their source at ${width} px`, () =>
+  test(`Hosts: each machine's agent programs stand under their source at ${width} px`, () =>
     open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {
-      await tab.getByText('studio: agent programs built in: claude, codex · shipped with the fleet: opencode · added on this machine: house-reviewer').waitFor();
-      await tab.getByText('mini: sent no list of agent programs').waitFor();
+      assert.equal(await tab.getByRole('heading', {name: 'Agent programs'}).getAttribute('aria-level'), '2');
+      await tab.getByText('built in: claude, codex · shipped with the fleet: opencode · added on this machine: house-reviewer').waitFor();
+      await tab.getByText('sent no list').waitFor();
       assert.deepEqual(await overflow(tab), []);
     }));
 
