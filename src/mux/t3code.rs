@@ -704,6 +704,22 @@ impl T3Code {
         Ok((pane_of(&e, &t).status, status))
     }
 
+    /// Whether the thread of `key` is proven, read now, to have no question open: what is sent
+    /// into one with a question answers it (#2227). A thread that cannot be read, or whose
+    /// answer does not say, counts as open.
+    pub(crate) async fn no_open_question(&self, key: &str) -> bool {
+        let Ok((_, thread)) = self.open(key) else {
+            return false;
+        };
+        let Ok(listed) = self.threads().await else {
+            return false;
+        };
+        matches!(self.thread_now(&thread, &listed).await, Ok(Some(t))
+            if t["waitingForInput"] == json!(false)
+                && t["pendingRequestCount"].as_u64().unwrap_or(0) == 0
+                && t["status"] != "waiting")
+    }
+
     /// Why the latest run of `thread` failed: the text of its `error` item, which only the
     /// `activity` view of a thread holds.
     async fn failure_reason(&self, thread: &str) -> Result<String> {
@@ -1742,6 +1758,27 @@ pub(crate) mod tests {
         })
         .await;
         (t3(dir, &url), after, seen)
+    }
+
+    /// #2173: only a thread that says it has no question open is one to send into.
+    #[tokio::test]
+    async fn a_question_that_is_open_or_cannot_be_read_counts_as_open() {
+        for (waiting, pending, want) in [
+            (json!(false), json!(0), true),
+            (json!(true), json!(0), false),
+            (json!(false), json!(1), false),
+            (Value::Null, Value::Null, false),
+        ] {
+            let thread = json!({"threadId": "mcp:launch:aaa", "status": "completed",
+                "waitingForInput": waiting, "pendingRequestCount": pending});
+            let list = json!({"nextCursor": null, "threads": [thread]});
+            let (url, _) = stub(vec![("t3_thread_list", list)]).await;
+            let d = tempfile::tempdir().unwrap();
+            let m = t3(d.path(), &url);
+            opened(&m, "k", "mcp:launch:aaa");
+            assert_eq!(m.no_open_question("k").await, want, "{waiting} {pending}");
+            assert!(!m.no_open_question("other").await, "not a thread of ours");
+        }
     }
 
     /// A launched thread of `signed_out` in the pane `k`, its first message sent.

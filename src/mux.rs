@@ -116,6 +116,15 @@ impl Mux {
         !matches!(self, Mux::T3Code(_))
     }
 
+    /// Whether a send into `pane` cannot answer a question it has open. A terminal's dialog is
+    /// read from its screen instead.
+    pub(crate) async fn no_open_question(&self, pane: &str) -> bool {
+        match self {
+            Mux::T3Code(t) => t.no_open_question(pane).await,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => true,
+        }
+    }
+
     /// What became of the run the brief started, on a multiplexer that runs the agent itself and
     /// so can fail it with no screen to show it; a terminal's screen is read instead.
     pub(crate) async fn first_run(&self, target: &str) -> Result<FirstRun> {

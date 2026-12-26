@@ -822,9 +822,10 @@ impl State {
 
     /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK, the
     /// merge brake (STOP, HOLD: an unread one stops every merge, so it must not sit in a
-    /// digest) and a human's tell, which is rare and must not sit unseen.
+    /// digest), a card for the person (CARD, #2173) and a human's tell, which is rare and must not sit unseen.
     pub fn digest_bypass(from: &str, kind: &str) -> bool {
-        ["BLOCKED", "ASK", "STOP", "HOLD", "CHECKS"].contains(&kind) || from.starts_with("human:")
+        ["BLOCKED", "ASK", "STOP", "HOLD", "CHECKS", "CARD"].contains(&kind)
+            || from.starts_with("human:")
     }
 
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once

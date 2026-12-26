@@ -199,6 +199,21 @@ impl Host {
                     self.wake.notify_one();
                 }
             }
+            // The cards that wait on the person go into the coordinator's conversation when
+            // that is a T3 Code chat (#2173). With a terminal the person has the board.
+            let root = view.state.coordinator().filter(|c| self.mine(c));
+            if matches!(self.cfg.mux, crate::mux::Mux::T3Code(_))
+                && let Some(life) = root.and_then(|c| view.state.agents.get(c))
+                && let Some(tell) = view.state.card_tell(now)
+            {
+                // The same cards to the same session are the same event.
+                let ids = [tell.text.clone(), life.life.clone()];
+                let mut e = self.presence(Known::MsgSent(tell));
+                e.id = dead_letter_id(&ids);
+                if self.publish(e).await {
+                    self.wake.notify_one();
+                }
+            }
             // The tells of this host's agents that are unread and never rung again say why.
             for (id, u) in &unread {
                 let Some(to) = view.state.recipient(&u.msg.to).filter(|to| self.mine(to)) else {
@@ -535,6 +550,19 @@ impl Host {
                         .is_none_or(|l| l.state != AgentState::Working)
                 {
                     ring.skip(id, to, "its turn ended while the ring was prepared");
+                    continue;
+                }
+                // A send into a chat with an open question answers it (#2227): read it now.
+                // A card also waits for the turn to end.
+                if (queue && msg.kind == crate::event::TellKind::Card.wire())
+                    || !self.cfg.mux.no_open_question(&pane).await
+                {
+                    ring.apply(id, Move::Block);
+                    ring.skip(
+                        id,
+                        to,
+                        "its chat may have an open question, or is not at rest",
+                    );
                     continue;
                 }
                 // herdr's state lags a dialog, `idle` or `done` with one still up too (#823): read

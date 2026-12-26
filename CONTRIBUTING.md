@@ -99,6 +99,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
 | `src/batch.rs` | A batch merge (#2006): its phases, its PRs' states and the one table that moves them, pure. |
 | `src/agent_id.rs` | Agent ids, `agent:<host>/<session>/<name>`: `short` (the part after the last `/`, or the whole id when it has none), `agent_host` (the part between `agent:` and the first `/`; `None` without the `agent:` prefix) and `agent_prefix` (`agent:<host>/<session>/`, the prefix of one session's ids); `session_here`, the herdr session the environment puts us in. A leaf: pure fns that use no crate module. |
+| `src/state/cards.rs` | The operator's cards in the coordinator's conversation (#2173): the `CARD` tell and the mark that each was shown. |
 | `src/state/batches.rs` | The reducer's batch merges: opens one, gives each later step to `batch.rs`, and keeps each repository's last 10 ended ones. |
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table (a held answer and its Undo too), its wire maps, `may_withdraw`, and the lead-level inbox. |
 | `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports; and limits: the reset a limit line names (`retry_in`), when a limit stop lifts (`reset_of`), whether a limit holds an agent (`limited`). |

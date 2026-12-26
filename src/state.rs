@@ -43,6 +43,7 @@ pub use restarts::Restart;
 
 mod asks;
 mod batches;
+mod cards;
 mod ci;
 mod decisions;
 pub use ci::CI_TELL;
@@ -107,6 +108,10 @@ pub struct State {
     /// Undelivered doorbells by the id of their `msg.sent`.
     /// Required: an older hub's `/state` must fail to parse, not read as an empty inbox.
     pub mail: BTreeMap<String, Mail>,
+    /// Which session of the coordinator (`Agent::life`) each card was shown to, by ask id
+    /// (#2173): folded from `CARD` tells, which outlive neither their reading nor a rotation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cards: BTreeMap<String, String>,
     /// Spares the reducer a scan of `mail` after every event; no part of the state.
     #[serde(skip)]
     pub(crate) mail_due: MailDue,
@@ -2433,6 +2438,9 @@ impl State {
             | Known::AnswerHeld(_)
             | Known::AnswerUndone(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
+                if e.actor.kind == ActorKind::Host {
+                    self.note_cards(d);
+                }
                 if d.kind == "HANDOFF?"
                     && let Some((target, _)) = self.spawn_entry_of(&d.reference)
                 {
