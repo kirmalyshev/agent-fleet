@@ -869,7 +869,8 @@ const SERVED: &str = "served-repos.json";
 
 /// Written at each start of the host, with no flags too: an older start's must not stay. Only
 /// the host that holds the lock writes, for as long as it keeps what this returns: a second
-/// host of the instance must not put its flags over the first one's.
+/// host of the instance must not put its flags over the first one's. A write that fails leaves
+/// the lock held: it says that the host runs.
 pub(crate) async fn note_flags(
     data_dir: &Path,
     flags: &BTreeMap<String, PathBuf>,
@@ -879,16 +880,55 @@ pub(crate) async fn note_flags(
     let lock = data_dir.join("served-repos.lock");
     let wait = std::time::Duration::from_secs(5);
     let held = crate::lock::lock_file(&lock, wait, "another host of this instance").await?;
-    crate::files::write_private(data_dir, SERVED, &serde_json::to_vec(flags)?)?;
+    let noted = serde_json::to_vec(flags)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| Ok(crate::files::write_private(data_dir, SERVED, &b)?));
+    if let Err(e) = noted {
+        flags_not_noted(&e);
+    }
     Ok(held)
 }
 
+fn flags_not_noted(e: &anyhow::Error) {
+    eprintln!(
+        "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
+    );
+}
+
+/// [`note_flags`], and the lock kept for as long as the process runs. A host that could not take
+/// it asks again `every` so often: without it `setup` may take this host for gone and start a
+/// second.
+pub(crate) async fn hold_flags(
+    data_dir: &Path,
+    flags: &BTreeMap<String, PathBuf>,
+    every: std::time::Duration,
+) {
+    let first = note_flags(data_dir, flags).await;
+    if let Err(e) = &first {
+        flags_not_noted(e);
+    }
+    let (data_dir, flags) = (data_dir.to_owned(), flags.clone());
+    tokio::spawn(async move {
+        let mut held = first.ok();
+        while held.is_none() {
+            tokio::time::sleep(every).await;
+            held = note_flags(&data_dir, &flags).await.ok();
+        }
+        std::future::pending::<()>().await;
+    });
+}
+
 /// Whether a host of this instance is proved to run on this computer: it holds the lock of its
-/// flags for as long as it runs. A free lock proves nothing: a host of 0.1.2 takes none, and one
-/// that could not note its flags goes on without it.
+/// flags for as long as it runs. A free lock alone proves nothing: a host of 0.1.2 takes none.
 pub(crate) fn host_runs(data_dir: &Path) -> Result<bool> {
     let lock = data_dir.join("served-repos.lock");
     Ok(lock.exists() && crate::lock::try_lock(&lock)?.is_none())
+}
+
+/// Whether the lock's file is there and nobody holds it: of a host that takes it, none runs.
+pub(crate) fn host_lock_free(data_dir: &Path) -> Result<bool> {
+    let lock = data_dir.join("served-repos.lock");
+    Ok(lock.exists() && crate::lock::try_lock(&lock)?.is_some())
 }
 
 /// The checkouts the host of this instance serves, as another process reads them: `[repos]`
@@ -988,6 +1028,32 @@ mod served_tests {
     use super::*;
 
     /// A flag wins over `[repos]`, and a start without flags takes the older ones back.
+    /// A host that says it runs is never taken for gone: not when its flags cannot be written,
+    /// and not when another held the lock as it started.
+    #[tokio::test]
+    async fn a_host_holds_its_lock_whatever_its_flags_file_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let flags = BTreeMap::new();
+        std::fs::create_dir(dir.path().join(SERVED)).unwrap();
+        let held = note_flags(dir.path(), &flags).await.unwrap();
+        assert!(host_runs(dir.path()).unwrap() && !host_lock_free(dir.path()).unwrap());
+
+        let soon = std::time::Duration::from_millis(20);
+        // Let go only after the second host's first wait for it is over.
+        let second = async {
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            drop(held);
+        };
+        tokio::join!(hold_flags(dir.path(), &flags, soon), second);
+        for _ in 0..500 {
+            if host_runs(dir.path()).unwrap() {
+                return;
+            }
+            tokio::time::sleep(soon).await;
+        }
+        panic!("the second host never took the lock");
+    }
+
     #[tokio::test]
     async fn what_a_host_notes_of_its_flags_is_served_over_repos() {
         let dir = tempfile::tempdir().unwrap();

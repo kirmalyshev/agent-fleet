@@ -366,6 +366,16 @@ fn a_persons_window_outlives_remove_and_a_host_gone_before_is_not_noted() {
     assert!(!home.at("data/host-ended").exists());
     assert!(!said.contains("left "), "{said}");
     assert_eq!(home.sessions().as_deref(), Some("theirs"));
+
+    // Its last report is a moment old, of this very build, and its lock is free: it is gone,
+    // and `setup` starts one with no wait.
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("started the host"),
+        "{said}"
+    );
+    assert!(!said.contains("for its next report"), "{said}");
 }
 
 /// The host that `--remove` ended reported a moment ago: `setup` starts one all the same. A
