@@ -306,6 +306,16 @@ impl Store {
         Ok(self.seq_of(id)?.is_some())
     }
 
+    /// The logged event `id`.
+    pub fn event(&self, id: &str) -> Result<Option<Event>> {
+        let json: Option<String> = self
+            .conn
+            .prepare_cached("SELECT json FROM events WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    }
+
     /// Whether an event after position `after` (0: any) holds `value` as a whole JSON string
     /// (an id in any field). `ty`: only events of that type, found by the type index; `None`
     /// reads every row after `after`. Under the hub's lock only the rows appended since a
@@ -340,7 +350,7 @@ impl Store {
             .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
     }
 
-    /// As `mentions`, of the newest `newest` events only.
+    /// As `mentions_after`, of the newest `newest` events only.
     pub fn mentions_newest(&self, value: &str, newest: u32) -> Result<bool> {
         let quoted = serde_json::to_string(value)?;
         let sql = "SELECT 1 FROM (SELECT json FROM events ORDER BY seq DESC LIMIT ?2) \

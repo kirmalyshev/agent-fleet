@@ -434,3 +434,18 @@ async fn the_goal_page_is_the_operators_and_a_paired_phones() {
         }
     }
 }
+
+#[test]
+fn a_dropped_proposals_tasks_stay_as_work_with_no_goal() {
+    let mut l = Log::new();
+    l.goal(ROOT, "goal:a", "A", true);
+    l.task("task:p/1", Some("goal:a"));
+    assert_eq!(l.board()["projects"][0]["noGoal"]["open"], 0);
+    let closed = Known::GoalClosed(GoalClosed {
+        goal: "goal:a".into(),
+        outcome: GoalOutcome::Dropped,
+        why: None,
+    });
+    l.say(BOARD_ACTOR, closed, None);
+    assert_eq!(l.board()["projects"][0]["noGoal"]["open"], 1);
+}
