@@ -299,6 +299,16 @@ impl Store {
         Ok(self.seq_of(id)?.is_some())
     }
 
+    /// The logged event `id`.
+    pub fn event(&self, id: &str) -> Result<Option<Event>> {
+        let json: Option<String> = self
+            .conn
+            .prepare_cached("SELECT json FROM events WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    }
+
     /// Whether any logged event holds `value` as a whole JSON string (an id in any field).
     /// ponytail: a full scan (a quarter second on a 300k-event log); fine for the rare id the
     /// fold no longer knows, index the ids if that path ever turns hot.
