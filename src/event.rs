@@ -2985,7 +2985,7 @@ pub struct ModelTokens {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum TokenGap {
-    /// A program that does not tell its counts did some of the work.
+    /// Some of the work is in no file the host counts.
     Program,
     /// Some session file could not be read, or was gone.
     Unread,

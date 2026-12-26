@@ -7,7 +7,7 @@ use super::screen::{
     draft,
 };
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
-use super::{Commands, Compaction, Offer, OneShot, Program, SignIn};
+use super::{Commands, Compaction, Offer, OneShot, Program, SignIn, TokenLog};
 use crate::event::{AgentState, Level};
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -19,6 +19,7 @@ pub(super) const CLAUDE: Program = Program {
     offered: Offer::Rules,
     queues_input: true,
     takes_in: true,
+    token_log: TokenLog::Transcripts,
     compaction: Compaction::Before,
     cache_dir: Some("claude"),
     ends_turn_with: None,

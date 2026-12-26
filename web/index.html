@@ -32,6 +32,18 @@
       } catch {
         // No storage: the script below asks as usual.
       }
+      // An address that names the Goals tab asks for its file now, too (#2166): `loadLate` takes
+      // the answer.
+      try {
+        const raw = location.hash.slice(1);
+        const named = /(^|&)(token|tab)=/.test(raw) ? new URLSearchParams(raw).get('tab') : raw.split('/')[0];
+        if ((named || localStorage.getItem('agent-fleet-token-tab')) === 'goals') {
+          window.earlyLate = fetch('/board/late.js', {signal: AbortSignal.timeout(30000)});
+          window.earlyLate.catch(() => {});
+        }
+      } catch {
+        // No storage: the script below asks as usual.
+      }
     </script>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>agent-fleet board</title>

@@ -3,22 +3,9 @@
 //! merge is admitted and again right before it, so a label put on meanwhile counts.
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 
-use super::{Ask, enc, short};
+use super::{Ask, short};
 use crate::fleet_config::LabelCheck;
-
-#[derive(Deserialize)]
-struct Runs {
-    check_runs: Vec<Run>,
-}
-
-#[derive(Deserialize)]
-struct Run {
-    id: u64,
-    status: String,
-    conclusion: Option<String>,
-}
 
 /// Refuses unless every check the PR's labels ask for passed at `sha`, the head that merges:
 /// not an older one a verdict was carried from. What cannot be read refuses too. `pushed`: the
@@ -27,39 +14,20 @@ pub(super) async fn hold(a: &Ask<'_>, sha: &str, pushed: bool, rules: &[LabelChe
     if rules.is_empty() {
         return Ok(());
     }
-    let (n, pr) = (a.pr, a.pr.to_string());
-    let args = [
-        "pr",
-        "view",
-        &pr,
-        "-R",
-        a.repo,
-        "--json",
-        "labels",
-        "--jq",
-        ".labels[].name",
-    ];
-    let labels = a
-        .run_gh(&args, &[])
+    let n = a.pr;
+    let labels = crate::forge::pr_labels(a.via(), a.repo, n)
         .await
         .with_context(|| format!("#{n}: its labels are unreadable"))?;
     for rule in rules {
-        if !labels.lines().any(|l| l == rule.label) {
+        if !labels.contains(&rule.label) {
             continue;
         }
-        let path = format!(
-            "repos/{}/commits/{sha}/check-runs?per_page=100&check_name={}",
-            a.repo,
-            enc(&rule.check)
-        );
         let unreadable = || format!("#{n}: the check runs of {} are unreadable", short(sha));
-        let out = a
-            .run_gh(&["api", &path], &[])
+        let runs = crate::forge::check_runs(a.via(), a.repo, sha, &rule.check)
             .await
             .with_context(unreadable)?;
-        let runs: Runs = serde_json::from_str(&out).with_context(unreadable)?;
         // Run again, a check has one run for each: only the newest says how it stands.
-        let newest = runs.check_runs.into_iter().max_by_key(|r| r.id);
+        let newest = runs.into_iter().max_by_key(|r| r.id);
         // Adding the label again cancels a run that is under way, so only an ended one asks it.
         let again = "take the label off, add it again, and retry when the run is green";
         let (is, then) = match newest {
