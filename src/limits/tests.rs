@@ -84,22 +84,35 @@ fn agent(name: &str, profile: Option<&str>) -> Agent {
 }
 
 #[test]
-fn off_leaves_the_file_as_it_was_and_takes_the_limit_back() {
+fn the_text_a_shell_keeps_is_the_same_with_limits_on_and_off() {
     let dir = tempfile::tempdir().unwrap();
     let env = dir.path().join(COMMAND_ENV);
     command_env_file(dir.path(), "/s").unwrap();
-    let plain = std::fs::read_to_string(&env).unwrap();
-    write_line(dir.path(), "/s", None).unwrap();
-    assert_eq!(std::fs::read_to_string(&env).unwrap(), plain);
-    write_line(dir.path(), "/s", Some("limit-me\n".into())).unwrap();
-    // A spawn writes the file too, and keeps what the host switched on.
-    command_env_file(dir.path(), "/s").unwrap();
-    assert_eq!(
-        std::fs::read_to_string(&env).unwrap(),
-        format!("{plain}limit-me\n")
-    );
-    write_line(dir.path(), "/s", None).unwrap();
-    assert_eq!(std::fs::read_to_string(&env).unwrap(), plain);
+    let kept = std::fs::read_to_string(&env).unwrap();
+    for line in [None, Some("limit-me\n"), None] {
+        write_line(dir.path(), "/s", line.map(str::to_string)).unwrap();
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), kept);
+        assert_eq!(dir.path().join(COMMAND_LIMITS).exists(), line.is_some());
+    }
+}
+
+#[test]
+fn only_a_limited_agent_whose_group_stayed_empty_is_named() {
+    let l = of("[limits]\non = [\"s-1\", \"s-2\", \"s-3\"]\n", TOTAL).unwrap();
+    let agents = ["s-1", "s-2", "s-3", "s-4"].map(|n| agent(n, None));
+    let kernel = Kernel {
+        groups: "g".into(),
+        own: "o".into(),
+    };
+    let line = script(&l, false, Path::new("/d"), &kernel, &agents).unwrap();
+    let ids: Vec<&str> = agents.iter().map(|a| a.id.as_str()).collect();
+    // s-1 held nothing, s-2 held something, s-3 has no group yet, s-4 is not limited.
+    let peak = |slice: &str| match slice {
+        s if s == agent_slice(false, ids[1]) => Some(7),
+        s if s == agent_slice(false, ids[2]) => None,
+        _ => Some(0),
+    };
+    assert_eq!(empty_of(&line, &ids, peak), [ids[0]]);
 }
 
 #[test]
@@ -220,6 +233,65 @@ mod line {
             own = dir.join("own").display(),
             cg = dir.join("cg").display(),
         )
+    }
+
+    #[test]
+    fn a_shell_that_keeps_the_old_text_is_moved_while_limits_are_on_and_never_fails() {
+        for shell in &shells() {
+            let root = tempfile::tempdir().unwrap();
+            // Writes the stand-ins and the line, in a folder their own quoting can take.
+            let stands = root.path();
+            run(shell, stands, Some(&moves(stands)), 0);
+            let line = std::fs::read_to_string(stands.join("line.sh")).unwrap();
+            let dir = stands.join("a data folder, it's");
+            std::fs::create_dir_all(&dir).unwrap();
+            let score = stands.join("score").display().to_string();
+            command_env_file(&dir, &score).unwrap();
+            // Read once, before the limits are on, and pasted before each command.
+            let text = std::fs::read_to_string(dir.join(COMMAND_ENV)).unwrap();
+            // zsh reads the machine's own files first, so the command sets it.
+            let path = format!("PATH='{}'; ", stands.join("bin").display());
+            let calls = || std::fs::read_to_string(stands.join("calls")).unwrap_or_default();
+            let command = |limits: &str| {
+                let before = calls().lines().count();
+                let got = Command::new(shell)
+                    .arg("-c")
+                    .arg(format!("{path}true && {} && echo \"$$\"", text.trim()))
+                    .env_clear()
+                    .env("HERDR_PANE_ID", "ws-1:p1")
+                    .env("PATH", "/usr/bin:/bin")
+                    .output()
+                    .unwrap();
+                assert!(got.status.success(), "{shell:?} {limits}: {got:?}");
+                assert_eq!(
+                    String::from_utf8_lossy(&got.stderr),
+                    "",
+                    "{shell:?} {limits}"
+                );
+                let pid = String::from_utf8_lossy(&got.stdout).trim().to_string();
+                assert!(!pid.is_empty(), "{shell:?} {limits}");
+                let new: Vec<String> = calls().lines().skip(before).map(str::to_string).collect();
+                (pid, new)
+            };
+            assert_eq!(command("off").1.len(), 0, "{shell:?}");
+            write_line(&dir, &score, Some(line)).unwrap();
+            let (pid, moved) = command("on");
+            // The command's own shell, not the subshell that read the file.
+            assert!(
+                moved.len() == 1 && moved[0].contains(&format!(" PIDs au 1 {pid} ")),
+                "{shell:?} {pid} {moved:?}"
+            );
+            write_line(&dir, &score, None).unwrap();
+            assert_eq!(command("off again").1.len(), 0, "{shell:?}");
+            let file = dir.join(COMMAND_LIMITS);
+            for broken in ["", "(\n", "exit 3\n", "false\n"] {
+                std::fs::write(&file, broken).unwrap();
+                command(broken);
+            }
+            std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+                .unwrap();
+            command("unreadable");
+        }
     }
 
     #[test]

@@ -1063,7 +1063,11 @@ command's shell into a scope of its own, inside a slice of that agent, inside on
 agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A
 command past its tasks starts no new ones. The agent's program is not moved: it lives on, and so
 does it when the service manager restarts, which ends the commands then running. A change takes
-effect within about two seconds, for agents that already run too; no agent is restarted. The merge
+effect at an agent's next command, about two seconds after the change; no agent is restarted. The
+exception is an agent that was up when this build of the host arrived: Claude Code read the old
+text at its first command and pastes it before every one since, so neither switching on nor off
+reaches it until it is started again or told `/clear`. `doctor` names an agent the switch covers
+whose group no command has been in. The merge
 gate, named `gate`, gets the limits of one agent; a gate the kernel ended for memory answers
 `did not finish: memory limit`, which is not a failed gate, and the merge may be run again.
 

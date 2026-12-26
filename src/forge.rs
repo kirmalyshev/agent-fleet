@@ -98,6 +98,28 @@ pub fn program() -> String {
     github::bin()
 }
 
+/// What to say of `gh`'s sign-in; `None` when it is signed in.
+pub fn sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
+    github::sign_in(gh, limit)
+}
+
+/// Whether the `gh` program starts at all.
+pub fn runs(gh: &str) -> Result<()> {
+    github::command(gh, &["--version"])?.output()?;
+    Ok(())
+}
+
+/// How many closed PRs of `repo` have the commit `sha` as their head. No answer is an `Err`
+/// that says why, never a count.
+pub async fn closed_prs_headed(
+    gh: &str,
+    repo: &str,
+    sha: &str,
+    limit: std::time::Duration,
+) -> Result<u32, String> {
+    github::closed_prs_headed(gh, repo, sha, limit).await
+}
+
 /// Every PR of `repo` the fleet's account wrote, the last 1000: one that is missing may still
 /// exist, so a list proves only what it holds.
 pub fn own_prs(gh: &str, repo: &str, limit: std::time::Duration) -> Result<Vec<Pr>> {

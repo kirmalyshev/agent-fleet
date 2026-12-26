@@ -200,6 +200,10 @@ pub struct SweepConfig {
     /// image is gone for good.
     #[serde(default)]
     pub docker_prune: bool,
+    /// Remove the scratch folders of agents that are not up, which the host otherwise only
+    /// lists (`leftover-scratch.tsv` in its data dir, #2288). Off unless set.
+    #[serde(default)]
+    pub remove_leftover_scratch: bool,
     /// How often the regular disk sweep runs (#226): `<n>d` or `<n>h`, at least 1h. Every
     /// removal is proved however often it runs; the cost is a sweep's reads and its GitHub
     /// lookups, one per proven detached tree whose HEAD no remote branch holds.
@@ -237,6 +241,7 @@ impl Default for SweepConfig {
             dead_tree_after: default_dead_tree_after(),
             detached_tree_globs: Vec::new(),
             docker_prune: false,
+            remove_leftover_scratch: false,
             every: default_every(),
         }
     }
