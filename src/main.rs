@@ -211,6 +211,16 @@ fn main() -> Result<()> {
     unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    // Before all else: every new pane on macOS runs it (#2481).
+    if let Cmd::LowerCheck { pid } = cli.cmd {
+        let said = crate::platform::lower_answer(crate::platform::base_priority(pid));
+        println!("{said}");
+        if said != "low" {
+            // The pane's guard takes the output; this stays on its screen.
+            eprintln!("agent-fleet: lower check of process {pid}: {said}");
+        }
+        return Ok(());
+    }
     cli.project_given =
         matches.value_source("project") == Some(clap::parser::ValueSource::CommandLine);
     // An agent in a chat has no pane to name its session: the chat's file does, for every
@@ -1652,7 +1662,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
-        Cmd::Hook { .. } | Cmd::Worktree { .. } => unreachable!("handled before the context"),
+        Cmd::Hook { .. } | Cmd::Worktree { .. } | Cmd::LowerCheck { .. } => {
+            unreachable!("handled before the context")
+        }
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,

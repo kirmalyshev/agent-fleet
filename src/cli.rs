@@ -463,6 +463,10 @@ pub(crate) enum Cmd {
         #[arg(required_unless_present = "list", trailing_var_arg = true)]
         cmd: Vec<String>,
     },
+    /// What a lowered pane's shell asks of itself on macOS (#2481): `low`, `not low` or
+    /// `cannot read`. It reads no config and asks no hub.
+    #[command(hide = true)]
+    LowerCheck { pid: u32 },
     /// Hooks for agent harnesses.
     Hook {
         #[command(subcommand)]

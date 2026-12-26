@@ -1836,6 +1836,18 @@ fn run_heavy_without_a_section_runs_at_once() {
     assert!(!home.path().join("data/heavy.waiting").exists());
 }
 
+/// #2481: what the pane's shell asks on macOS. A process that is not there is never `low`.
+#[test]
+fn lower_check_says_when_it_cannot_read() {
+    let out = Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(["lower-check", "4294967295"])
+        .env("HOME", "/nonexistent")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"cannot read\n");
+}
+
 /// `run --heavy -- sh` of a scratch home whose fleet.toml says `lower`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn heavy_sh(home: &std::path::Path, lower: bool) -> Command {
