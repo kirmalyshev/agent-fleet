@@ -203,9 +203,10 @@ struct Kernel {
 
 impl Kernel {
     fn this() -> Self {
+        let (groups, own) = crate::platform::groups::shell_view();
         Self {
-            groups: "/sys/fs/cgroup".into(),
-            own: "/proc/$$/cgroup".into(),
+            groups: groups.into(),
+            own: own.into(),
         }
     }
 }

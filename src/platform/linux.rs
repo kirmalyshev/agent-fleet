@@ -399,6 +399,11 @@ pub(crate) mod groups {
     }
 
     /// Why no group can be limited here.
+    /// For a shell's own lines: where the groups are, and the file that names its group.
+    pub(crate) fn shell_view() -> (&'static str, &'static str) {
+        ("/sys/fs/cgroup", "/proc/$$/cgroup")
+    }
+
     pub(crate) fn unavailable() -> Option<String> {
         if !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
             return Some(

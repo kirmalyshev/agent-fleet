@@ -275,6 +275,11 @@ pub(crate) mod groups {
 
     const NONE: &str = "macOS has no limits for groups of processes";
 
+    /// No groups here: the line is never written.
+    pub(crate) fn shell_view() -> (&'static str, &'static str) {
+        ("", "")
+    }
+
     pub(crate) fn unavailable() -> Option<String> {
         Some(NONE.into())
     }
