@@ -1,0 +1,12 @@
+# What the board writes of its look itself, by file: raw controls, colours and corners (#2090).
+# test/look.test.ts refuses more, and asks for this list again when there is less. Why each of
+# these is our own stands at its place. PaneTerm.tsx and termColors.ts wait for Panes.
+Attach.tsx control 2
+PaneField.tsx control 1
+PaneTerm.tsx colour 2
+PaneTerm.tsx corner 1
+tabs/DidCard.tsx control 2
+tabs/DiskCard.tsx control 3
+tabs/chart.tsx colour 1
+tabs/marks.tsx control 1
+termColors.ts colour 17

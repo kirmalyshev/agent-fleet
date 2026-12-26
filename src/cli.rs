@@ -1,6 +1,7 @@
 //! The command line: the clap definitions of every command and subcommand, and the parsers of
 //! their argument values.
 
+pub(crate) mod assess;
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
 pub(crate) mod found;
@@ -206,7 +207,7 @@ pub(crate) enum Cmd {
     Setup {
         /// Only print the steps for the agent that sets the fleet up for a person, as this
         /// version does it. Looks at nothing and changes nothing.
-        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port"])]
+        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed"])]
         guide: bool,
         /// Only look: each thing in one line. Changes nothing; exits 1 while something is to fix.
         #[arg(long, conflicts_with_all = ["remove", "repo", "checkout", "program", "port"])]
@@ -224,13 +225,18 @@ pub(crate) enum Cmd {
         /// The agent program that runs the coordinator.
         #[arg(long)]
         program: Option<String>,
-        /// The herdr or tmux session [default: the one you are in, else `default`, or `fleet`
-        /// with tmux].
+        /// The herdr or tmux session [default: the one `setup` used before; else with herdr a
+        /// named fleet's own name; else the one you are in, else `default`, or `fleet` with
+        /// tmux].
         #[arg(long)]
         session: Option<String>,
         /// The hub's port on this machine, when the usual one (7710) is taken.
         #[arg(long)]
         port: Option<u16>,
+        /// What the person said yes to; repeatable. Recorded with the time and version. setup
+        /// knows it only from whoever passes this: it cannot prove that a person said it.
+        #[arg(long, value_enum, conflicts_with_all = ["check", "remove"])]
+        agreed: Vec<onboard::Agreed>,
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
@@ -395,7 +401,8 @@ pub(crate) enum Cmd {
         note: Option<String>,
     },
     /// Raise a question for an operator (`ask <task> <question>`), or manage open asks:
-    /// `ls` lists them, `withdraw` drops one that went stale without answering it.
+    /// `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale
+    /// without answering it.
     Ask {
         #[command(subcommand)]
         cmd: Option<AskCmd>,
@@ -821,6 +828,28 @@ pub(crate) enum Cmd {
         #[arg(long = "for", value_name = "WHAT")]
         work: Option<String>,
     },
+    /// How long a task may take, by rules from the record (#2198): the usual time and the slow
+    /// quarter of its repository, and of the tasks alike it.
+    Assess {
+        /// An issue: `owner/name#12`, or `12` with `--repo`.
+        #[arg(required_unless_present_any = ["title", "score"])]
+        issue: Option<String>,
+        /// What is to be done, in words, instead of an issue.
+        #[arg(long, requires = "repo", conflicts_with = "issue")]
+        title: Option<String>,
+        /// The repository, `owner/name`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// How good the advice is over the newest third of the finished tasks, each judged only
+        /// by what had ended before it began.
+        #[arg(long, conflicts_with_all = ["issue", "title", "repo"])]
+        score: bool,
+        /// Read this event log instead of asking the hub.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Scorecard per routing profile (or agent program): speed, quality and predictability,
     /// computed from the events the hub already logs. `--log` prints the fleet's own vitals
     /// instead: doorbell latency and loss, event lag, host and hub load.
@@ -1135,6 +1164,16 @@ pub(crate) enum TaskCmd {
 pub(crate) enum AskCmd {
     /// The open asks: id, age, task, asker and the head of each question.
     Ls,
+    /// One question for reading: who asks, the choices, the recommendation, the context, and
+    /// its answer once it has one. Changes nothing and marks nothing as read. Exit code 1 for
+    /// an id the state does not hold.
+    Show {
+        /// The `ask.raised` id, as `ask ls` prints it.
+        ask: String,
+        /// The same as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Answer a question that is for you: an implementer's to its lead, or any such question as
     /// the root coordinator. The asker is told it is yours, not the operator's.
     Answer { ask: String, text: String },

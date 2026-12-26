@@ -1203,6 +1203,12 @@ impl Client {
         Ok(self.get("/flow").await?.json().await?)
     }
 
+    /// `GET /assess` (#2198): the finished tasks as the log has them, of `repo` or of all.
+    pub async fn assess(&self, repo: Option<&str>) -> Result<Vec<crate::assess::Record>> {
+        let query = repo.map_or_else(String::new, |r| format!("?repo={r}"));
+        Ok(self.get(&format!("/assess{query}")).await?.json().await?)
+    }
+
     pub async fn disk(&self) -> Result<crate::freed::Report> {
         Ok(self.get("/disk").await?.json().await?)
     }
