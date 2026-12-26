@@ -3170,7 +3170,7 @@ async fn get_stats(AxState(hub): AxState<Shared>, Query(q): Query<Window>) -> Re
     {
         return stats_response(&hub, (**log).clone());
     }
-    // The window fold deserializes every row of the log — seconds on a fleet's log. It runs on
+    // A long window deserializes much of the log — seconds on a fleet's log. It runs on
     // a blocking thread with the gate's guard riding in the closure, so a caller going away
     // never lets a second fold stack on; for a file-backed hub it reads a read-only twin of
     // the log, so it holds neither a worker nor the hub lock.
@@ -3197,35 +3197,23 @@ fn stats_response(hub: &Shared, log: Value) -> Response {
     }
 }
 
-/// The log's share of `GET /stats` — the window fold where the log is: on a read-only twin of
-/// a file-backed store, so it never sits inside the lock; a store with no file (tests) reads
-/// the live one under it.
+/// The log's share of `GET /stats`: the window's part of the log, on a read-only twin of a
+/// file-backed store, so it never sits inside the lock; a store with no file (tests) reads the
+/// live one under it.
 fn log_fold(hub: &Shared, window: chrono::Duration) -> anyhow::Result<Value> {
     let (db, state) = {
         let mut h = hub.lock().unwrap();
         h.stats_folds += 1;
         (h.db.clone(), h.state.clone())
     };
+    let mut fold = stats::Window::new(chrono::Utc::now(), window);
+    let from = fold.read_from_ms();
+    let mut read = |s: &Store| s.arrived_from(from, &stats::BEFORE_WINDOW, |e, at| fold.add(e, at));
     match db {
-        Some(db) => {
-            let store = Store::open_readonly(&db)?;
-            Ok(json!(stats::compute(
-                &store.all_with_arrival()?,
-                &state,
-                chrono::Utc::now(),
-                window,
-            )))
-        }
-        None => {
-            let h = hub.lock().unwrap();
-            Ok(json!(stats::compute(
-                &h.store.all_with_arrival()?,
-                &state,
-                chrono::Utc::now(),
-                window,
-            )))
-        }
+        Some(db) => read(&Store::open_readonly(&db)?)?,
+        None => read(&hub.lock().unwrap().store)?,
     }
+    Ok(json!(fold.finish(&state)))
 }
 
 /// The space retires and sweeps freed (#1715). The first answer reads every record of the log
@@ -5300,6 +5288,45 @@ mod tests {
             answer = get("").await;
         }
         assert!(answer.contains("a title of o/b"), "{answer}");
+    }
+
+    /// #2339: `/stats` parses what arrived since the window (and the margin before it), not the
+    /// whole log.
+    #[test]
+    fn stats_reads_the_window_and_not_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let store = Store::open(&db).unwrap();
+        store
+            .bulk(&(0..3).map(task_event).collect::<Vec<_>>())
+            .unwrap();
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let now = chrono::Utc::now();
+        let ago = |s: i64| now.timestamp_millis() - s * 1000;
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        // An old row no reader of this window may parse; then one that a clock 2 minutes ahead
+        // stamped inside the window though it arrived before it.
+        raw.execute(
+            "UPDATE events SET at = ?1, json = 'no json' WHERE seq = 1",
+            [ago(7200)],
+        )
+        .unwrap();
+        let mut early = task_event(1);
+        early.ts = now - chrono::Duration::seconds(3500);
+        raw.execute(
+            "UPDATE events SET at = ?1, json = ?2 WHERE seq = 2",
+            rusqlite::params![ago(3720), serde_json::to_string(&early).unwrap()],
+        )
+        .unwrap();
+        let mut late = task_event(2);
+        late.ts = now;
+        raw.execute(
+            "UPDATE events SET json = ?1 WHERE seq = 3",
+            [serde_json::to_string(&late).unwrap()],
+        )
+        .unwrap();
+        let log = log_fold(&shared, chrono::Duration::seconds(3600)).unwrap();
+        assert_eq!(log["events"], 2, "{log}");
     }
 
     /// #774: `/stats` folds the whole log; on a fleet's log that is seconds, all of it spent
