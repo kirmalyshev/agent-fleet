@@ -2,6 +2,7 @@
 //! `migrate` (#785), and `repo rm`, which disconnects a repository and cancels its open tasks
 //! unless another live host still serves it.
 
+use crate::client::Refused;
 use crate::*;
 
 /// The one-shot backlog sweep: cancel every open task with no live owner and resolve the
@@ -903,7 +904,14 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     reason: reason.clone(),
                 }),
             );
-            ctx.write(e.re(&id)).await?;
+            if let Err(err) = ctx.write(e.re(&id)).await {
+                return Err(match err.downcast_ref::<Refused>() {
+                    Some(r) if r.message.contains(hub::WAITS_FOR_PRESS) => {
+                        anyhow::anyhow!("{err:#}; {}", answer_on_board(&ctx.cli.instance))
+                    }
+                    _ => err,
+                });
+            }
         }
         None => {
             let (Some(task), Some(question)) = (task, question) else {
@@ -1069,6 +1077,16 @@ async fn ring_lead(
         .await?;
     println!("sent to {to}: it answers or passes it on");
     Ok(())
+}
+
+/// The way on from a card that waits for a press (#2173): the hub does not know the instance
+/// this command names it by.
+fn answer_on_board(instance: &str) -> String {
+    let flag = match instance {
+        crate::client::DEFAULT_INSTANCE => String::new(),
+        name => format!(" --instance {name}"),
+    };
+    format!("answer it on the board: agent-fleet{flag} ui")
 }
 
 /// The rules by which a question is the operator's, as `ask` names them when it gets none. A
@@ -1248,6 +1266,18 @@ fn wall_of_text(context: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_way_on_from_a_refused_chat_answer_names_a_named_fleet() {
+        assert_eq!(
+            answer_on_board("default"),
+            "answer it on the board: agent-fleet ui"
+        );
+        assert_eq!(
+            answer_on_board("work"),
+            "answer it on the board: agent-fleet --instance work ui"
+        );
+    }
 
     /// #1741: the command to run again is one the parser takes, whatever was given of the two
     /// flags.
