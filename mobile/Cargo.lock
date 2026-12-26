@@ -41,6 +41,7 @@ name = "agent-fleet-phone-app"
 version = "0.1.1"
 dependencies = [
  "agent-fleet-phone",
+ "block2",
  "jni",
  "objc2",
  "serde",
