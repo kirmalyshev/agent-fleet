@@ -9,3 +9,58 @@ min = 3
 take = 5
 # The share of the two titles' word weight they have in common.
 similarity = 0.12
+
+# What kind of work a title says it is: the first rule below that matches, `starts` against its
+# first words, `words` against any of them. The order matters, so a kind that is never said
+# keeps its rule. `says` is how sure the rule is, as measured; without it nothing is said.
+# Measured on 2026-12-26 over 171 tasks sorted by another agent that had not seen the rules.
+
+[[kind]]
+name = "research"
+why = "a look without a change: a review, a measurement, an answer"
+says = "perhaps research or a check, right 1 time in 2"  # 6 of 12
+starts = ["review", "re-review", "independent review", "team review", "investigate", "research", "audit", "measure", "compare", "verify", "overview", "analyse", "analyze", "study", "check"]
+words = ["research", "audit", "findings"]
+
+[[kind]]
+name = "operation"
+why = "work on a running thing or on branches"  # right 0 of 2: not said
+starts = ["merge main", "deploy", "bump", "upgrade", "release", "rerun", "re-run", "run", "rotate", "restart", "publish", "install", "clean up", "finish pr"]
+words = ["deploy", "rollout"]
+
+[[kind]]
+name = "data"
+why = "a protocol or stored data changes"  # found 0 of 5: not said
+starts = ["wire", "schema", "migrate"]
+words = ["schema", "protocol", "migration", "backfill"]
+
+[[kind]]
+name = "text-look"
+why = "what a person reads or sees, and no behaviour"
+says = "text or look, right about 3 times in 4"  # 8 of 11
+starts = ["docs", "guide", "readme", "rename"]
+words = ["docs", "doc", "comments", "copy", "wording", "button", "colour", "color", "css", "icon", "style", "layout", "readme"]
+
+[[kind]]
+name = "fix"
+why = "the title says what goes wrong"
+says = "fix, right about 3 times in 4"  # 35 of 45
+starts = ["fix", "flaky", "hung", "stop", "bug"]
+words = ["fix", "fixes", "fails", "failed", "flaky", "bug", "cannot", "never", "not", "refused", "refuses", "false", "stale", "wrongly", "without", "silently", "still", "lose", "loses", "lost", "dead", "gone", "twice", "broke", "broken", "invisible", "stray"]
+
+# A title that names one of these is said to need a second look: a rule, not a guess.
+[[second_look]]
+names = "a secret"
+words = ["secret", "secrets", "token", "tokens", "credential", "credentials", "password"]
+
+[[second_look]]
+names = "a permission"
+words = ["permission", "permissions", "auth"]
+
+[[second_look]]
+names = "a deletion"
+words = ["delete", "deletes", "deleted", "deletion", "remove", "removes", "removed", "removal"]
+
+[[second_look]]
+names = "a migration"
+words = ["migrate", "migrates", "migration", "migrations"]
