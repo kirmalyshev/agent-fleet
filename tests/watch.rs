@@ -114,7 +114,7 @@ fn a_watcher_cleans_after_its_time_with_the_test_still_running() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = tmp.path().join("watched");
     std::fs::create_dir(&folder).unwrap();
-    let watch = Watch::for_at_most(2);
+    let watch = Watch::for_at_most(5);
     watch.folder(&folder);
     wait_for("the watcher waited past its time", || !folder.exists());
 }
