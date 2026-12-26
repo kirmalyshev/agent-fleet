@@ -7,7 +7,22 @@
     <script>
       // Asks for the board while the rest of the page still downloads; useBoard takes the answer (#1534).
       try {
-        const token = new URLSearchParams(location.hash.slice(1)).get('token') || localStorage.getItem('agent-fleet-token');
+        const hash = new URLSearchParams(location.hash.slice(1));
+        const code = hash.get('code');
+        const token = code ? null : hash.get('token') || localStorage.getItem('agent-fleet-token');
+        if (code) {
+          // A one-time sign-in code (#2170): out of the address before anything else, then swapped for
+          // the token. main.tsx draws once that is over; a code that fails leaves an old sign-in as it is.
+          history.replaceState(null, '', location.pathname + location.search);
+          window.signingIn = fetch('/ui/sign-in', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({code}), cache: 'no-store', signal: AbortSignal.timeout(30000)})
+            // What it resolves to is what the sign-in page says: nothing, a 403, a 410 (a dead link), or no answer.
+            .then(async reply => {
+              const answer = reply.ok ? await reply.json() : null;
+              if (!answer?.token) return reply.status === 410 ? 'dead' : reply.status === 403 ? 'refused' : 'unanswered';
+              localStorage.setItem('agent-fleet-token', answer.token);
+            })
+            .catch(() => 'unanswered');
+        }
         if (token) {
           const early = {token, askedAt: Date.now(), answeredAt: 0};
           early.reply = fetch('/board', {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(30000)});

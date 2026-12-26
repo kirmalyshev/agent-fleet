@@ -1606,7 +1606,7 @@ async fn keys(sock: &Mux, pane: &str, ks: &[&str]) -> Result<serde_json::Value> 
 
 #[cfg(test)]
 use crate::context_snapshot::context_file;
-pub use crate::context_snapshot::{context_tokens, fresh_context, read_context, store_context};
+pub use crate::context_snapshot::{fresh_context, read_context, store_context};
 pub(crate) use crate::state::SNAPSHOT_FRESH;
 
 /// The rotating session is done: its snapshot, which outlives it until the fresh session's
@@ -1881,6 +1881,7 @@ pub fn nudge_tell(due: &Due) -> MsgSent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context_snapshot::context_tokens;
     use crate::event::*;
     use crate::host::tests::AT_SHELL;
     use std::sync::{Arc, Mutex};

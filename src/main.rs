@@ -29,7 +29,6 @@ mod flow;
 mod follow;
 mod forge;
 mod freed;
-mod gh;
 mod git;
 mod handoff;
 mod heavy;
@@ -47,11 +46,14 @@ mod lead_advice;
 mod lead_watch;
 mod lean;
 mod leftovers;
+mod limits;
 mod lock;
 mod merge;
 mod mux;
 mod orphanpr;
 mod pane;
+mod pane_setup;
+mod pane_shell;
 mod platform;
 mod pr_lifecycle;
 mod presence;
@@ -72,12 +74,14 @@ mod restart;
 mod retire;
 mod retire_state;
 mod review;
+mod right;
 mod room;
 mod rotate;
 mod run_mode;
 mod scan;
 mod scorecard;
 mod scratch_host;
+mod seat;
 mod setup;
 mod shipped;
 mod shown;
@@ -191,14 +195,34 @@ fn every_instance(matches: &clap::ArgMatches, base: &std::path::Path) -> Result<
         .collect()
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // SAFETY: no thread has started yet, here and at the `set_var` below.
+    unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
-    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    // The coordinator in its chat has no pane to name its session: the seat does, for every
+    // command that asks the environment.
+    if let Ok(paths) = Paths::resolve(&cli.instance)
+        && let Some(session) = seat::coordinator_chat(&paths.dir, seat::var)
+    {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("HERDR_SESSION", session) };
+    }
+    run(matches, cli)
+}
+
+#[tokio::main]
+async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     if matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
         && let Some(session) = agent_id::session_here(|k| std::env::var(k).ok())
         && let Ok(base) = Paths::base()
         && let Some(name) = client::session_instance(&base, &session)
+    {
+        cli.instance = name;
+    }
+    if let Cmd::HandIn { repo, .. } = &cli.cmd
+        && matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
+        && let Some(name) = cli::chat::instance_for(repo)?
     {
         cli.instance = name;
     }
@@ -375,7 +399,7 @@ async fn main() -> Result<()> {
     }
     if let Cmd::Release { notes, .. } = &cli.cmd {
         let here = std::env::current_dir()?;
-        match release::plan(&here, &gh::bin()).await? {
+        match release::plan(&here, &forge::github::bin()).await? {
             Ok(r) => {
                 if let Some(path) = notes {
                     std::fs::write(path, &r.notes)?;
@@ -529,14 +553,14 @@ async fn main() -> Result<()> {
             }
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
             // A broken fleet.toml never keeps the hub down: the switch is off then.
-            let open_asks = match crate::fleet_config::machine_dir(&ctx.cli.instance)
+            let switches = match crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| crate::fleet_config::hub_config(&d))
                 .transpose()
             {
-                Ok(c) => c.is_some_and(|c| c.open_asks),
+                Ok(c) => c.unwrap_or_default(),
                 Err(e) => {
-                    eprintln!("agent-fleet hub: [hub]: {e:#}; not opening asks in the browser");
-                    false
+                    eprintln!("agent-fleet hub: [hub]: {e:#}; going by its defaults");
+                    Default::default()
                 }
             };
             let phones = match crate::fleet_config::machine_dir(&ctx.cli.instance)
@@ -557,7 +581,7 @@ async fn main() -> Result<()> {
                 &db,
                 hub_file.as_deref(),
                 tokens,
-                open_asks,
+                switches,
                 host,
                 ctx.cli.instance.clone(),
                 phones,
@@ -665,7 +689,8 @@ async fn main() -> Result<()> {
                         }
                         _ => None,
                     },
-                )?,
+                )?
+                .with_seat(&ctx.paths.dir, &session, &ctx.cli.instance),
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos
@@ -696,7 +721,10 @@ async fn main() -> Result<()> {
                         "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
                     )
                 });
-            host_loops::run(cfg, ctx.client()?).await?;
+            // Without `--as`: the tick writes as the host.
+            let mut tick = ctx.cli.passed_on();
+            tick.extend(["coordinator".into(), "tick".into()]);
+            host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
@@ -837,6 +865,7 @@ async fn main() -> Result<()> {
             top::run(&ctx.state_to_show().await?, &ctx.host_name())
         ),
         Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
+        Cmd::Found { json } => return cli::found::run(&ctx, *json).await,
         Cmd::Pair => return cli::phones::pair(&ctx).await,
         Cmd::Devices { cmd } => return cli::phones::devices(&ctx, cmd.as_ref()).await,
         Cmd::SelfUpdate { host: only } => {
@@ -954,11 +983,22 @@ async fn main() -> Result<()> {
             flow,
             disk,
             did,
+            tokens,
+            parts,
             json,
             ..
         } => {
             let client = ctx.client()?;
-            if *did {
+            if *tokens {
+                let state = client.state().await?;
+                let days = since.map_or(14, |s| s.unsigned_abs().div_ceil(86_400));
+                let v = tokens::report::report(&state, chrono::Utc::now().date_naive(), days);
+                if *json {
+                    println!("{}", serde_json::to_string_pretty(&v)?);
+                } else {
+                    print!("{}", tokens::report::render(&v, *parts));
+                }
+            } else if *did {
                 let v = client.did().await?;
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
@@ -1124,6 +1164,10 @@ async fn main() -> Result<()> {
                 missing.retain(|(program, _)| *program != "gh");
             }
             let missing = doctor::missing_findings(missing);
+            let config = fleet_config::machine_dir(&ctx.cli.instance);
+            if !*json && let Some(line) = limits::off_line(config.as_deref()) {
+                println!("{line}");
+            }
             let state = match ctx.state().await {
                 Ok(s) => s,
                 Err(e) => {
@@ -1148,7 +1192,21 @@ async fn main() -> Result<()> {
             let mut f = missing;
             f.extend(doctor::findings_with(&state, now, heavy));
             f.extend(doctor::behind_findings(&state, &looked));
+            f.extend(
+                starts::unrecorded(&ctx.paths.dir, &state, &ctx.host_name())
+                    .into_iter()
+                    .map(|(agent, why)| doctor::Finding {
+                        kind: "record",
+                        subject: agent,
+                        detail: format!(
+                            "no good record of how it was started ({why}): it cannot be put \
+                             right or brought back"
+                        ),
+                    }),
+            );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
+            let kept = ctx.paths.dir.join(retire::KEPT_DIR);
+            f.extend(doctor::bundle_findings(&ctx.host_name(), &kept));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 for checkout in crate::fleet_config::registered(&d)?.into_values() {
@@ -1189,6 +1247,7 @@ async fn main() -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
+            f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(
@@ -1364,7 +1423,7 @@ async fn main() -> Result<()> {
                     Ok(c) => (c.unwrap_or_default(), None),
                     Err(e) => (Default::default(), Some(format!("{e:#}"))),
                 };
-            let gh = crate::gh::bin();
+            let gh = crate::forge::github::bin();
             let (orphans, errs) = orphanpr::scan(&gh, &state, &cfg, now).await;
             for o in &orphans {
                 let key = format!("{}#{}", o.repo, o.number);
@@ -1419,7 +1478,7 @@ async fn main() -> Result<()> {
         } => print!("{}", bench::run(*events, *concurrency).await?),
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
-        Cmd::Ui { url, .. } => {
+        Cmd::Ui { url, link, .. } => {
             let mut hub = tui::Fleet::hub(&ctx);
             // A browser takes one address: of a list, the one that answers.
             if hub.contains(',') {
@@ -1427,8 +1486,10 @@ async fn main() -> Result<()> {
             }
             if *url {
                 println!("{hub}/");
+            } else if *link {
+                cli::remote_board::link(&ctx, &hub).await?;
             } else {
-                cli::remote_board::show(&ctx, &hub)?;
+                cli::remote_board::show(&ctx, &hub).await?;
             }
         }
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
@@ -1438,8 +1499,29 @@ async fn main() -> Result<()> {
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,
-        Cmd::Run { heavy, detach, cmd } => {
+        Cmd::Run {
+            heavy,
+            detach,
+            list,
+            cmd,
+        } => {
             use std::os::unix::process::CommandExt;
+            if *list {
+                let rule = match crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE) {
+                    Some(d) => crate::fleet_config::heavy_config(&d)?,
+                    None => None,
+                };
+                let Some(rule) = rule else {
+                    println!("no [heavy] in the machine's fleet.toml: a heavy job runs at once");
+                    return Ok(());
+                };
+                let root = crate::heavy::data_root(&ctx.paths.dir, &ctx.cli.instance);
+                let now = chrono::Utc::now().timestamp();
+                for line in crate::heavy::list(&root, &rule, &crate::heavy::measure(), now)? {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
             let (prog, args) = cmd
                 .split_first()
                 .context("agent-fleet run -- <command> [args…]")?;
@@ -1482,6 +1564,7 @@ async fn main() -> Result<()> {
                 // Foreground: `exec` the command after admission — inherited stdio, the
                 // command's own exit code. The job's mark is this process's pid.
                 let mut c = std::process::Command::new(prog);
+                seat::hand_on(&mut c);
                 if let Some(rule) = &heavy_rule {
                     let scope = crate::heavy::scope(cmd);
                     let cwd = std::env::current_dir()?;
@@ -1512,6 +1595,7 @@ async fn main() -> Result<()> {
             let out = std::fs::File::create(&tmp)?;
             let err = out.try_clone()?;
             let mut c = std::process::Command::new(prog);
+            seat::hand_on(&mut c);
             // Its own session, so its own process group too (pid == pgid == sid): the session
             // is the job's subtree alone, never the caller's terminal or pane (#470). No
             // stdin, output to the log. The job mark is `AGENT_FLEET_JOB` —
@@ -1621,6 +1705,8 @@ async fn main() -> Result<()> {
         Cmd::Unblock { .. } => return cli::tasks::unblock(&ctx).await,
         Cmd::Wait { .. } => return cli::tasks::wait(&ctx).await,
         Cmd::Ask { .. } => return cli::tasks::ask(&ctx, now).await,
+        Cmd::HandIn { .. } => return cli::chat::hand_in(&ctx, now).await,
+        Cmd::Follow { .. } => return cli::chat::follow(&ctx).await,
         Cmd::Role {
             agent,
             level,
@@ -1674,7 +1760,7 @@ async fn main() -> Result<()> {
         Cmd::Reviewer { .. } => return cli::merges::name_reviewer(&ctx).await,
         Cmd::ReviewPosted { .. } => return cli::merges::review_posted(&ctx).await,
         Cmd::Merge { .. } => return cli::merges::merge(&ctx).await,
-        Cmd::Read => return cli::tells::read(&ctx).await,
+        Cmd::Read { .. } => return cli::tells::read(&ctx).await,
         Cmd::Sent => return cli::tells::sent(&ctx).await,
         Cmd::Broadcast { .. } => return cli::tells::broadcast(&ctx).await,
         Cmd::Tell { .. } => return cli::tells::tell(&ctx).await,

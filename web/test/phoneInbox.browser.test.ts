@@ -373,8 +373,13 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
   test('with reduced motion Start new only fades in', () =>
     open(async page => {
       await page.emulateMedia({reducedMotion: 'reduce'});
+      // The fade is made to last: it takes 150 ms, a busy machine can be later than that, and then
+      // there is nothing to read (#2345). So it is still running whenever it is looked at.
+      await page.addStyleTag({content: 'dialog, [role=dialog] { animation-duration: 600s !important; transition-duration: 600s !important; }'});
       await page.getByRole('button', {name: 'Start new'}).tap();
-      const moves = await page.getByRole('dialog').evaluate(el => el.getAnimations().flatMap(a => (a.effect as KeyframeEffect).getKeyframes().flatMap(k => Object.keys(k))));
+      const dialog = page.getByRole('dialog');
+      await dialog.waitFor();
+      const moves = await dialog.evaluate(el => el.getAnimations().flatMap(a => (a.effect as KeyframeEffect).getKeyframes().flatMap(k => Object.keys(k))));
       assert.ok(moves.includes('opacity'), `no fade: ${moves}`);
       assert.deepEqual(moves.filter(k => /transform|translate|scale|rotate/.test(k)), []);
     }));

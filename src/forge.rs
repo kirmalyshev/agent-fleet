@@ -1,6 +1,6 @@
 //! Which forge a repository is on (#2141), and so whether `gh` may be asked about it. The
 //! machine's fleet.toml says it in `[forge."owner/repo"]` (`kind = "none"`: no forge, only git);
-//! with no entry the checkout's `origin` does. Every `gh` command is made by `gh::command`,
+//! with no entry the checkout's `origin` does. Every `gh` command is made by `github::command`,
 //! which asks here.
 //!
 //! Two questions, not one: [`for_proof`] before anything is deleted, [`to_ask`] for every other
@@ -12,6 +12,147 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
+use serde::Deserialize;
+
+pub mod github;
+mod open;
+
+pub use open::{Check, OpenPr, Pr};
+
+/// As many open PRs as [`open_prs`] lists: a list this long may be cut short.
+pub const OPEN_PRS_LIMIT: usize = 200;
+
+/// An open PR by its head branch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Head {
+    pub number: u64,
+    #[serde(rename = "headRefName")]
+    pub branch: String,
+    #[serde(rename = "isCrossRepository")]
+    pub fork: bool,
+}
+
+/// How a PR ended, and its checks as they then stood: a merge before a tick saw it green.
+pub struct Ended {
+    pub state: crate::event::PrState,
+    pub pr: OpenPr,
+}
+
+/// The open PRs of `repo`, at most [`OPEN_PRS_LIMIT`], only the fleet's account's when `mine`.
+pub async fn open_prs(gh: &str, repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    github::open_prs(gh, repo, mine).await
+}
+
+/// [`open_prs`] for a command that waits: what `dev prs` shows, so without the head, the review
+/// and the base.
+pub fn open_prs_now(repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    github::open_prs_now(&github::bin(), repo, mine)
+}
+
+/// The open PR `n` of `repo`.
+pub async fn open_pr(gh: &str, repo: &str, n: u64) -> Result<OpenPr> {
+    github::open_pr(gh, repo, n).await
+}
+
+/// The head branches of the open PRs of `repo`, anyone's, at most `limit`.
+pub async fn open_heads(gh: &str, repo: &str, limit: usize) -> Result<Vec<Head>> {
+    github::open_heads(gh, repo, limit).await
+}
+
+/// The program a repository's forge is asked through, for a caller that hands it on:
+/// `AGENT_FLEET_GH`, else `gh`.
+pub fn program() -> String {
+    github::bin()
+}
+
+/// Every PR of `repo` the fleet's account wrote, the last 1000: one that is missing may still
+/// exist, so a list proves only what it holds.
+pub fn own_prs(gh: &str, repo: &str, limit: std::time::Duration) -> Result<Vec<Pr>> {
+    github::own_prs(gh, repo, limit)
+}
+
+/// The merged PRs of `repo` whose head branch is `branch`, anyone's.
+pub fn merged_prs_of(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    limit: std::time::Duration,
+) -> Result<Vec<Pr>> {
+    github::merged_prs_of(gh, repo, branch, limit)
+}
+
+/// [`open_heads`] for a command that waits, within `limit`.
+pub fn open_heads_now(
+    gh: &str,
+    repo: &str,
+    max: usize,
+    limit: std::time::Duration,
+) -> Result<Vec<Head>> {
+    github::open_heads_now(gh, repo, max, limit)
+}
+
+/// How a PR that left the open list ended: `None` while it is still open. A number that is no
+/// pull request reads as closed, which ends a lifecycle opened under an issue number.
+pub async fn ended_pr(gh: &str, repo: &str, pr: u64) -> Result<Option<Ended>> {
+    github::ended_pr(gh, repo, pr).await
+}
+
+/// What a forge says of an issue. A caller that needs one field leaves the others.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Issue {
+    pub title: String,
+    pub body: String,
+    pub labels: Vec<String>,
+}
+
+/// What of `<repo>#<n>` the forge does not know.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NotAPr {
+    /// The number is no pull request.
+    Number,
+    Repository,
+}
+
+/// The head of a pull request and the commits the forge lists for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PrCommits {
+    pub head: String,
+    pub commits: Vec<String>,
+    /// The forge cut the list short: a commit missing from it may still be the PR's.
+    pub cut: bool,
+}
+
+/// Whether the forge says `<repo>#<n>` is not a pull request, and why. No answer is not a yes.
+pub async fn not_a_pr(gh: &str, repo: &str, n: u64) -> Option<NotAPr> {
+    github::not_a_pr(gh, repo, n).await
+}
+
+/// Whether `<repo>#<pr>` is still open, within 10 s; an unreadable one is no proof either way.
+pub async fn pr_open(gh: &str, repo: &str, pr: u64) -> Result<bool> {
+    github::pr_open(gh, repo, pr).await
+}
+
+/// The head and commits of `<repo>#<pr>`, within 10 s.
+pub async fn pr_commits(gh: &str, repo: &str, pr: u64) -> Result<PrCommits> {
+    github::pr_commits(gh, repo, pr).await
+}
+
+/// Whether `error`, of a call above, says there is no such repository, or none this account
+/// may see.
+pub fn says_no_such_repo(error: &str) -> bool {
+    github::no_such_repo(error)
+}
+
+/// The issue `n` of `repo`.
+pub async fn issue(repo: &str, n: u64) -> Result<Issue> {
+    github::issue(&github::bin(), repo, n).await
+}
+
+/// Whether the issue `n` of `repo` is closed, within 20 s; `None` when the forge says nothing
+/// usable. `gh` is the program to run for a repository on GitHub.
+pub async fn issue_closed(gh: &str, repo: &str, n: &str) -> Option<bool> {
+    github::issue_closed(gh, repo, n).await
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Forge {

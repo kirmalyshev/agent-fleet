@@ -53,6 +53,32 @@ fn status_of(state: &str) -> &'static str {
     }
 }
 
+/// `diagnostics memory`'s sessions, titled from `terminal list` on the pane key.
+fn shells_of(memory: &Value, list: &Value) -> Result<Vec<(u32, String, Option<String>)>> {
+    let (Some(trees), Some(terminals)) =
+        (memory["worktrees"].as_array(), list["terminals"].as_array())
+    else {
+        bail!("orca answered diagnostics memory or terminal list without its array");
+    };
+    let title = |key: &str| {
+        let t = terminals.iter().find(|t| {
+            let tab = t["tabId"].as_str().unwrap_or_default();
+            let leaf = t["leafId"].as_str().unwrap_or_default();
+            format!("{tab}:{leaf}") == key
+        })?;
+        t["title"].as_str().map(str::to_string)
+    };
+    Ok(trees
+        .iter()
+        .flat_map(|w| w["sessions"].as_array().into_iter().flatten())
+        .filter_map(|s| {
+            let pid = u32::try_from(s["pid"].as_u64()?).ok()?;
+            let key = s["paneKey"].as_str()?;
+            Some((pid, key.to_string(), title(key)))
+        })
+        .collect())
+}
+
 /// `terminal list` joined to `agent list` on the pane key (`tabId:leafId`).
 pub(crate) fn join(terminals: &Value, agents: &Value) -> Panes {
     let mut by_key: HashMap<&str, &Value> = HashMap::new();
@@ -164,6 +190,21 @@ impl Orca {
     /// `orca <args> --json`'s `result`. A refusal (`ok: false`) or a CLI that never ran is
     /// `NotTaken`: Orca did not act on it.
     async fn run(&self, args: &[&str]) -> Result<Value> {
+        Ok(self.envelope(args).await?["result"].take())
+    }
+
+    /// The id of the Orca runtime that answers, from the envelope of its `status`.
+    pub(super) async fn server(&self) -> Result<String> {
+        let v = self.envelope(&["status"]).await?;
+        v["_meta"]["runtimeId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .context("orca status: no runtime id")
+    }
+
+    /// `run`, with the whole answer.
+    async fn envelope(&self, args: &[&str]) -> Result<Value> {
         let what = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         let out = tokio::time::timeout(
             CALL_TIMEOUT,
@@ -208,7 +249,7 @@ impl Orca {
                 anyhow::anyhow!(why)
             });
         }
-        Ok(v["result"].clone())
+        Ok(v)
     }
 
     /// Orca's terminals and their agents. A name this host gave wins over the title, which a
@@ -226,6 +267,14 @@ impl Orca {
             }
         }
         Ok(panes)
+    }
+
+    /// Each terminal's shell pid, `paneKey` and title, for `agent-fleet found` (#2193): no
+    /// screen or draft of one.
+    pub(crate) async fn shells(&self) -> Result<Vec<(u32, String, Option<String>)>> {
+        let memory = self.run(&["diagnostics", "memory"]).await?;
+        let list = self.run(&["terminal", "list", "--limit", "1000"]).await?;
+        shells_of(&memory, &list)
     }
 
     async fn pane(&self, target: &str) -> Result<(String, Pane)> {
@@ -594,6 +643,17 @@ impl Orca {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// The shapes as Orca 1.4.312 answered them.
+    #[test]
+    fn a_terminals_shell_pane_key_and_title_and_nothing_of_its_screen() {
+        let memory = json!({"worktrees": [{"sessions": [{"paneKey": "t:l", "pid": 7}]}]});
+        let list = json!({"terminals": [
+            {"tabId": "t", "leafId": "l", "title": "fix", "preview": "SECRET"}]});
+        let got = super::shells_of(&memory, &list).unwrap();
+        assert_eq!(got, [(7, "t:l".to_string(), Some("fix".to_string()))]);
+        assert!(super::shells_of(&json!({}), &list).is_err());
+    }
+
     use std::path::Path;
 
     use crate::mux::Mux;

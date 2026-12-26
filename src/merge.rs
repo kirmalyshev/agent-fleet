@@ -286,7 +286,7 @@ pub struct Ask<'a> {
     /// The unit of every wait (1 s; the tests use 0): `mergeable` 5 × 6, checks 27 × 20, the
     /// merge's landing 5 × 3.
     pub tick: Duration,
-    /// How long one `gh` of the merge may run (`crate::gh::LIMIT`; a test uses less). One that
+    /// How long one `gh` of the merge may run (`crate::forge::github::LIMIT`; a test uses less). One that
     /// gives no answer refuses the merge.
     pub gh_limit: Duration,
 }
@@ -327,11 +327,11 @@ fn not_found(e: &anyhow::Error) -> bool {
 /// `gh args`' stdout; Err carries its stderr. `ok_codes` are exit codes that still answer
 /// (`gh pr checks` exits 8 while checks are pending).
 async fn gh(bin: &str, args: &[&str], ok_codes: &[i32]) -> Result<String> {
-    gh_within(bin, args, ok_codes, crate::gh::LIMIT).await
+    gh_within(bin, args, ok_codes, crate::forge::github::LIMIT).await
 }
 
 async fn gh_within(bin: &str, args: &[&str], ok_codes: &[i32], limit: Duration) -> Result<String> {
-    let out = crate::gh::output(bin, args, limit).await?;
+    let out = crate::forge::github::output(bin, args, limit).await?;
     let code = out.status.code().unwrap_or(-1);
     // An allowed failure still has to answer: empty stdout is the plain failure it looks like.
     if !out.status.success() && (!ok_codes.contains(&code) || out.stdout.is_empty()) {
@@ -978,7 +978,7 @@ async fn carried(
 }
 
 /// `s` safe in a URL query value.
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
@@ -1258,8 +1258,16 @@ async fn gate_output(
     pr: u64,
     say: &(dyn Fn(String) + Sync),
     note: &Path,
+    limit: Option<&crate::limits::Gate>,
 ) -> Result<std::process::Output> {
-    let mut cmd = tokio::process::Command::new(script);
+    let mut cmd = match limit.and_then(|l| l.wrap.split_first()) {
+        Some((first, rest)) => {
+            let mut c = tokio::process::Command::new(first);
+            c.args(rest).arg(script);
+            c
+        }
+        None => tokio::process::Command::new(script),
+    };
     cmd.arg(head)
         .current_dir(cwd)
         .env("AGENT_FLEET_MERGE_PR", merge_pr)
@@ -1272,7 +1280,16 @@ async fn gate_output(
         None => cmd.env_remove("AGENT_FLEET_MERGE_STACK"),
     };
     scrub_git_env(&mut cmd);
-    grouped(cmd, &format!("the merge gate {gate}"), pr, say, Some(note)).await
+    let before = limit.map(|l| (l.ended)());
+    let out = grouped(cmd, &format!("the merge gate {gate}"), pr, say, Some(note)).await?;
+    // A gate the kernel ended part of for memory has said nothing about the PR.
+    if !out.status.success() && limit.map(|l| (l.ended)()) > before {
+        bail!(
+            "#{pr}: merge gate {gate} {}: the kernel ended a process of it; run the merge again",
+            crate::limits::UNFINISHED
+        );
+    }
+    Ok(out)
 }
 
 /// `cmd` in a process group of its own, which is killed after `GATE_MAX`. Its end is the answer:
@@ -1570,6 +1587,7 @@ async fn run_gate(
                 a.pr,
                 say,
                 &note,
+                crate::limits::gate().as_ref(),
             )
             .await
         }
@@ -1607,7 +1625,7 @@ async fn run_gate(
 
 /// The gate of one `agent-fleet job-run` (#1412).
 pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync)) -> Result<()> {
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     let checkout = || Ok(s.checkout.clone());
     let ask = Ask {
         gh: &gh,
@@ -1622,7 +1640,7 @@ pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync
         machine: &Config::default(),
         checkout: &checkout,
         tick: Duration::from_secs(1),
-        gh_limit: crate::gh::LIMIT,
+        gh_limit: crate::forge::github::LIMIT,
     };
     let say = |l| println!("{l}");
     run_gate(&ask, &s.gate, &s.base, &s.head, None, &say, on)
@@ -1746,10 +1764,16 @@ pub(crate) async fn gate_running(checkout: &Path) -> bool {
 /// How long a gate may run, and wait for another gate on this machine.
 pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 
-/// While `base` is red only its fix merges (#1433); CI that cannot be read proves nothing.
+/// While `base` is red only its fix merges (#1433), and a PR that the red workflows cannot
+/// concern (#2254, `red_main::holding`); CI that cannot be read proves nothing.
 /// Asked only for a repository with a `[merge] gate`: there a merge goes ahead on the gate and
 /// CI it did not wait for runs on the base after.
-async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
+async fn main_gate(
+    a: &Ask<'_>,
+    base: &str,
+    head: &str,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<()> {
     let n = a.pr;
     let ci = crate::red_main::read(a.gh, a.repo, base, &Default::default())
         .await
@@ -1758,7 +1782,14 @@ async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Re
         say(format!("#{n}: CI of {base}: {note}"));
     }
     let reds = ci.red;
-    let Some(red) = reds.first() else {
+    if reds.is_empty() {
+        return Ok(());
+    }
+    let (holds, past) = crate::red_main::holding(a.gh, a.repo, base, head, &reds).await;
+    for line in past {
+        say(format!("#{n}: {line}"));
+    }
+    let Some(red) = holds.first() else {
         return Ok(());
     };
     let pr = n.to_string();
@@ -1774,11 +1805,12 @@ async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Re
         return Ok(());
     }
     bail!(
-        "#{n}: {base} is red: {}; only its fix merges: add a line `Fixes-main: {}` to that PR's body, or, for a flake, `gh run rerun {} --failed -R {}`",
+        "#{n}: {base} is red: {}; only its fix merges, or a PR its paths cannot reach: add a line `Fixes-main: {}` to the fix's body, or, for a flake, `gh run rerun {} --failed -R {}`{}",
         red.says(),
         short(&red.failed[0]),
         red.run,
-        a.repo
+        a.repo,
+        red.awaits()
     )
 }
 
@@ -2195,7 +2227,7 @@ pub(crate) async fn run_detaching(
     // Early, so that a red base costs no gate and no push. A batch read it for its stack; it is
     // asked here only before a push, and always again right before the merge.
     if gated && (covered.is_none() || pushed) {
-        main_gate(a, &pr.base, say).await?;
+        main_gate(a, &pr.base, &head, say).await?;
     }
     if pushed {
         head = rebuild_head(a, &pr.base, &head, say).await?;
@@ -2261,7 +2293,7 @@ pub(crate) async fn run_detaching(
         .await
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     if gated {
-        main_gate(a, &pr.base, say).await?;
+        main_gate(a, &pr.base, &head, say).await?;
     }
     if let Some(c) = covered {
         c.holds(a, &pr.base, &head).await?;
@@ -2285,7 +2317,7 @@ pub(crate) async fn run_detaching(
     // One that gave no answer may still have merged it: only GitHub showing that counts.
     let unanswered = match issued {
         Ok(_) => None,
-        Err(e) if crate::gh::timed_out(&e) => {
+        Err(e) if crate::forge::github::timed_out(&e) => {
             say(format!("#{n}: {e:#}: reading whether GitHub merged it"));
             Some(e)
         }
@@ -2474,6 +2506,60 @@ pub fn checkout(repo: &str, machine: Option<&Path>, here: Option<PathBuf>) -> Re
 mod tests {
     use super::*;
 
+    /// #2216: a gate the kernel ended for memory is no red gate. Its refusal carries none of
+    /// the words that make one, so it rings nobody to change the PR and drops none from a batch.
+    #[tokio::test]
+    async fn a_gate_ended_for_memory_did_not_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = async |body: &str| {
+            let script = dir.path().join("gate.sh");
+            let _ = std::fs::remove_file(&script);
+            crate::write_script(&script, &format!("#!/bin/sh\n{body}\n"));
+            let count = dir.path().join("ended");
+            std::fs::write(&count, "0").unwrap();
+            let limit = crate::limits::Gate {
+                wrap: vec!["env".into()],
+                ended: Box::new(move || {
+                    std::fs::read_to_string(&count)
+                        .unwrap()
+                        .trim()
+                        .parse()
+                        .unwrap()
+                }),
+            };
+            let note = dir.path().join("note");
+            gate_output(
+                &script,
+                dir.path(),
+                "gate.sh",
+                "head",
+                "base",
+                "1",
+                None,
+                None,
+                1,
+                &|_| {},
+                &note,
+                Some(&limit),
+            )
+            .await
+        };
+        let red = ran("exit 1").await.unwrap();
+        assert!(!red.status.success());
+        let e = format!("{:#}", ran("echo 1 >ended; exit 1").await.unwrap_err());
+        assert!(e.contains(crate::limits::UNFINISHED), "{e}");
+        for word in [
+            "MERGE GATE FAILED",
+            "REQUIRED CHECK FAILED",
+            "CONFLICTS",
+            "on the merge result",
+        ] {
+            assert!(!e.contains(word), "{e}");
+        }
+        // A gate that passed although one process of it was ended has its own say.
+        assert!(ran("echo 1 >ended; exit 0").await.unwrap().status.success());
+    }
+
     /// #1607: a gate behind another names it, and only while the holder that noted it lives.
     #[tokio::test]
     async fn a_gate_behind_another_names_whose_it_is() {
@@ -2607,6 +2693,9 @@ case "$*" in
   "api --paginate repos/o/r/issues/7/comments"*) cat $d/comment ;;
   "api --paginate repos/o/r/pulls/7/files"*) cat $d/files 2>/dev/null; true ;;
   "api repos/o/r/contents/sub?ref="*) cat $d/sub ;;
+  "api repos/o/r/compare/"*.files*) cat $d/changed 2>/dev/null; true ;;
+  "api repos/o/r/contents/.github/workflows?ref="*) echo ci.yml ;;
+  "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.github/workflows/ci.yml?ref="*) cat $d/workflow ;;
   "api repos/o/r/compare/"*) cat $d/base_compare 2>/dev/null || echo ahead ;;
   "api repos/o/sub/compare/"*) [ -f $d/compare ] && cat $d/compare || {{ echo "gh: No commit found (HTTP 404)" >&2; exit 1; }} ;;
   "pr checks 7 -R o/r --required --json name,bucket,link")
@@ -2703,7 +2792,11 @@ esac
             let gh = self.dir.path().join("gh").display().to_string();
             // Only a call that hangs is waited out: no other test depends on the machine's speed.
             let hangs = self.dir.path().join("hang").exists();
-            let gh_limit = if hangs { HANG } else { crate::gh::LIMIT };
+            let gh_limit = if hangs {
+                HANG
+            } else {
+                crate::forge::github::LIMIT
+            };
             let checkout = self.dir.path().join("checkout");
             let said = std::sync::Mutex::new(vec![]);
             let co = move || Ok(checkout.clone());
@@ -3222,6 +3315,19 @@ esac
             said.iter().any(|l| l.contains("merging as its fix")),
             "{said:?}"
         );
+        // #2254: a red whose workflow would not run on these files lets the PR past, and the
+        // line is in what `merge.result` carries (`merge/serve.rs`).
+        f.put("body", "no fix\n");
+        f.put("changed", "[\"src/a.rs\",null]\n");
+        f.put(
+            "workflow",
+            "name: ci\non:\n  push:\n    paths: &p\n    - 'app/**'\n  pull_request:\n    paths: *p\n",
+        );
+        let (out, said) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(!e.contains("is red"), "{e}");
+        let text = crate::cmdline::tail(&said.join("\n"));
+        assert!(text.contains("goes past the red ci (run 9)"), "{text}");
     }
 
     #[tokio::test]
