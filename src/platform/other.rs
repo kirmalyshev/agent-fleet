@@ -32,6 +32,11 @@ pub(super) const FACTS: Facts = Facts {
     lower_check: "",
 };
 
+/// macOS only: Linux asks `nice`.
+pub fn base_priority(_: u32) -> Option<i32> {
+    None
+}
+
 pub fn lower_command(program: &std::ffi::OsStr) -> std::process::Command {
     std::process::Command::new(program)
 }

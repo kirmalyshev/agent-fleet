@@ -141,7 +141,8 @@ pub(crate) struct Facts {
     pub lower_shell: Option<&'static str>,
     /// Whether that line replaces the shell with a new one, which must be awaited.
     pub lower_replaces_shell: bool,
-    /// What a shell runs to say `low` when it is in that class.
+    /// What a shell runs to say `low` when it is in that class. `{exe}` stands for this
+    /// program's full path, quoted.
     pub lower_check: &'static str,
 }
 
@@ -228,6 +229,20 @@ pub(crate) use os::memory;
 /// programs: the agents' work must not freeze their windows (#2367). Lower, never stopped.
 pub(crate) use os::lower_command;
 
+/// The priority of `pid` that the processor time it used does not move (#2481). macOS only:
+/// `None` elsewhere, and where it cannot be read.
+pub(crate) use os::base_priority;
+
+/// The answer of `lower-check`: a clamped program stands at a base priority of 20 or less, an
+/// unclamped shell at 31. One that cannot be read is never `low`.
+pub(crate) fn lower_answer(base: Option<i32>) -> &'static str {
+    match base {
+        Some(..=20) => "low",
+        Some(_) => "not low",
+        None => "cannot read",
+    }
+}
+
 /// [`lower_command`] where `lower`, else `program` as it is.
 pub(crate) fn class_command(program: &std::ffi::OsStr, lower: bool) -> std::process::Command {
     match lower {
@@ -264,6 +279,19 @@ pub(crate) use os::frees_its_blocks;
 pub(crate) use os::data_dir;
 
 pub(crate) type Services = HashMap<u32, String>;
+
+#[cfg(test)]
+mod lower_answer_tests {
+    use super::lower_answer;
+
+    #[test]
+    fn a_priority_that_cannot_be_read_is_never_low() {
+        assert_eq!(lower_answer(Some(20)), "low");
+        assert_eq!(lower_answer(Some(4)), "low");
+        assert_eq!(lower_answer(Some(31)), "not low");
+        assert_eq!(lower_answer(None), "cannot read");
+    }
+}
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod lower_tests {

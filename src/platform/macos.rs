@@ -33,9 +33,33 @@ pub(super) const FACTS: Facts = Facts {
     oom_score: None,
     lower_shell: Some(super::REPLACE_SHELL),
     lower_replaces_shell: true,
-    // The priority of an unclamped shell is 31.
-    lower_check: "[ \"$(($(ps -o pri= -p $$)))\" -le 20 ] && echo low",
+    // Not `ps -o pri`: the processor time just used lowers that one (#2481).
+    lower_check: "{exe} lower-check $$",
 };
+
+/// The highest base priority among the threads of `pid`, a process of the same user.
+pub fn base_priority(pid: u32) -> Option<i32> {
+    /// `PROC_PIDLISTTHREADS`, which `libc` does not name.
+    const THREADS: i32 = 6;
+    let pid = i32::try_from(pid).ok()?;
+    let mut ids = [0u64; 64];
+    let room = std::mem::size_of_val(&ids) as i32;
+    // SAFETY: the kernel writes at most `room` bytes into `ids`, plain integers.
+    let got = unsafe { libc::proc_pidinfo(pid, THREADS, 0, ids.as_mut_ptr().cast(), room) };
+    ids[..usize::try_from(got).unwrap_or(0) / 8]
+        .iter()
+        .filter_map(|&id| {
+            // SAFETY: plain integers and bytes; the kernel writes at most `want` bytes.
+            unsafe {
+                let mut info: libc::proc_threadinfo = std::mem::zeroed();
+                let want = std::mem::size_of_val(&info) as i32;
+                let at = std::ptr::from_mut(&mut info).cast();
+                let got = libc::proc_pidinfo(pid, libc::PROC_PIDTHREADINFO, id, at, want);
+                (got == want).then_some(info.pth_priority)
+            }
+        })
+        .max()
+}
 
 /// The QoS clamp every child inherits. `taskpolicy` becomes `program`, by the same pid. A
 /// program that is not there is started as it is, so that it fails as it always did.
@@ -401,5 +425,12 @@ mod tests {
         let clamped = ["/usr/sbin/taskpolicy", "-c", "utility", "sh", "-c"];
         assert_eq!(start(true), clamped);
         assert_eq!(start(false), ["sh", "-c"]);
+    }
+
+    /// #2481: the answer is read off this process, and there is none for one that is not there.
+    #[test]
+    fn a_base_priority_is_read_only_of_a_process_that_is_there() {
+        assert!(super::base_priority(std::process::id()).is_some());
+        assert_eq!(super::base_priority(u32::MAX), None);
     }
 }
