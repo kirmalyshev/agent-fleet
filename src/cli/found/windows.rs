@@ -293,6 +293,12 @@ mod tests {
             assert!(ok.success(), "{args:?}");
         };
         let sockets = [d.path().join("a"), d.path().join("b")];
+        let empty = d.path().join("c");
+        let watch = crate::test_watch::Watch::new();
+        for s in sockets.iter().chain([&empty]) {
+            watch.tmux(s);
+        }
+        watch.folder(d.path());
         let mut shells = Vec::new();
         for s in &sockets {
             run(s, &["new-session", "-d", "sleep 30"]);
@@ -324,7 +330,6 @@ mod tests {
             assert_eq!(at, &socket.display().to_string());
             assert_eq!(pane, "%0");
         }
-        let empty = d.path().join("c");
         run(
             &empty,
             &["start-server", ";", "set", "-g", "exit-empty", "off"],

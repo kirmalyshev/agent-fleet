@@ -3342,12 +3342,8 @@ mod lost_server_tests {
         host: Arc<Host>,
         socket: String,
         dir: tempfile::TempDir,
-    }
-
-    impl Drop for LiveTmux {
-        fn drop(&mut self) {
-            self.tmux(&["kill-server"]);
-        }
+        /// Ends the server, however the test ends.
+        _watch: crate::test_watch::Watch,
     }
 
     impl LiveTmux {
@@ -3406,10 +3402,15 @@ mod lost_server_tests {
             let host = Arc::new(Host::new(cfg, client, store));
             // As in production, the close event comes long before the next re-read.
             *host.slow_reread.lock().unwrap() = Some(Duration::from_secs(600));
+            let socket = format!("agent-fleet-{inst}");
+            let watch = crate::test_watch::Watch::new();
+            watch.tmux_named(&socket);
+            watch.folder(dir.path());
             let fleet = LiveTmux {
                 host,
-                socket: format!("agent-fleet-{inst}"),
+                socket,
                 dir,
+                _watch: watch,
             };
             let claude = fleet.dir.path().join("claude");
             // Bash under the agent's name (`sleep` may be one binary for all of coreutils).

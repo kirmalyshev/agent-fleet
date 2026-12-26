@@ -1464,6 +1464,8 @@ mod tests {
     /// panic too — so no run leaves a server behind (#550's review).
     struct Server {
         tmux: std::sync::Arc<Tmux>,
+        /// Ends the server also when no `drop` runs.
+        _watch: crate::test_watch::Watch,
     }
 
     impl Server {
@@ -1487,8 +1489,12 @@ mod tests {
             static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let inst = format!("t{}-{}-{n}", std::process::id(), rand_suffix());
+            let tmux = std::sync::Arc::new(Tmux::new(&inst, "fleet").unwrap());
+            let watch = crate::test_watch::Watch::new();
+            watch.tmux_named(&tmux.socket);
             Some(Server {
-                tmux: std::sync::Arc::new(Tmux::new(&inst, "fleet").unwrap()),
+                tmux,
+                _watch: watch,
             })
         }
 
