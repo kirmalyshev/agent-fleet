@@ -571,8 +571,8 @@ const ALL_PRS_LIMIT: usize = 1000;
 /// One `gh pr` call with the tick's timeout discipline. `gh` is a network call; an unbounded one
 /// would make the cheap script the hang it exists to prevent.
 async fn gh_pr<T: serde::de::DeserializeOwned>(gh: &str, args: &[&str]) -> Result<T> {
-    let mut cmd = tokio::process::Command::new(gh);
-    cmd.arg("pr").args(args);
+    let args: Vec<&str> = ["pr"].iter().chain(args).copied().collect();
+    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args)?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
     if !out.status.success() {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -669,7 +669,11 @@ pub async fn list_watched(
     watch: &Result<crate::fleet_config::WatchPrs>,
 ) -> Listed {
     use crate::fleet_config::Watch;
-    let answers = futures_util::future::join_all(slugs.into_iter().map(|slug| async move {
+    // A repository that is not on GitHub has no list to read, and nothing to say each pass.
+    let slugs = slugs
+        .into_iter()
+        .filter(|s| crate::forge::to_ask(s) == crate::forge::Forge::GitHub);
+    let answers = futures_util::future::join_all(slugs.map(|slug| async move {
         let answer = match watch {
             Err(e) => Err(anyhow::anyhow!("{e:#}")),
             Ok(w) if w.of(&slug) == Watch::All => {
@@ -1102,8 +1106,9 @@ pub enum NotAPr {
 
 /// Whether GitHub says `<slug>#<n>` is not a pull request, and why. No answer is not a yes.
 pub async fn not_a_pr(gh: &str, slug: &str, n: u64) -> Option<NotAPr> {
-    let mut cmd = tokio::process::Command::new(gh);
-    cmd.args(["pr", "view", &n.to_string(), "-R", slug, "--json", "state"]);
+    let n = n.to_string();
+    let args = ["pr", "view", &n, "-R", slug, "--json", "state"];
+    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args).ok()?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15))
         .await
         .ok()
@@ -1126,10 +1131,10 @@ pub struct Ended {
 /// that is no pull request reads as closed, which ends a lifecycle opened under an issue number.
 pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<Ended>> {
     use crate::event::PrPhase;
-    let mut cmd = tokio::process::Command::new(gh);
     let n = pr.to_string();
-    cmd.args(["pr", "view", &n, "-R", slug, "--json"]);
-    cmd.arg("state,headRefOid,baseRefName,statusCheckRollup");
+    let fields = "state,headRefOid,baseRefName,statusCheckRollup";
+    let args = ["pr", "view", &n, "-R", slug, "--json", fields];
+    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args)?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
     let v: serde_json::Value = if out.status.success() {
         serde_json::from_slice(&out.stdout)?
@@ -1935,7 +1940,7 @@ mod tests {
                 homebrew: false,
                 ts: at(),
                 started: None,
-                programs: None,
+                programs: Vec::new(),
             },
         );
         s

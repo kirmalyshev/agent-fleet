@@ -114,9 +114,10 @@ fn missing_within(
 /// refused token and for no network, so "not signed in" is said only on proof: no account at
 /// all, or GitHub's own refusal. Nothing `gh` printed is repeated: it names accounts.
 fn gh_sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
-    let mut c = std::process::Command::new(gh);
-    c.args(["auth", "status"]);
     let unchecked = "could not check that `gh` is signed in: run `gh auth status`";
+    let Ok(c) = crate::gh::command(&gh.to_string_lossy(), &["auth", "status"]) else {
+        return Some(unchecked.into());
+    };
     let Ok(out) = crate::kill::limited_sync(c, limit) else {
         return Some(unchecked.into());
     };
@@ -584,6 +585,15 @@ fn check_slug(slug: &str) -> Result<()> {
     }
 }
 
+fn has_origin(dir: &Path) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
 /// The toplevel of the git checkout holding `dir`.
 pub fn toplevel(dir: &Path) -> Option<PathBuf> {
     let out = std::process::Command::new("git")
@@ -626,7 +636,13 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
             dir.display()
         );
     };
+    // Where `[forge."<slug>"]` says it is not on GitHub, `slug` is a name the person chose: the
+    // origin only has to be there, to fetch and push.
+    let elsewhere = crate::fleet_config::forge_kinds(cfg_dir)?
+        .iter()
+        .any(|(name, kind)| name.eq_ignore_ascii_case(slug) && kind != "github");
     match crate::fleet_config::slug_of(&top) {
+        _ if elsewhere && has_origin(&top) => {}
         Some(o) if o.eq_ignore_ascii_case(slug) => {}
         Some(o) => bail!(
             "{}'s origin is {o}, not {slug}: the host would make {o}'s worktrees and branches for {slug}'s issues",
@@ -647,14 +663,20 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
     Ok((top, true))
 }
 
-/// Writes `session` into the machine's fleet.toml when it names none. A spawn from a tmux window
+/// The session the machine's fleet.toml names.
+pub(crate) fn named_session(cfg_dir: &Path) -> Option<String> {
+    let table: toml::Table = toml::from_str(&read_machine(cfg_dir).ok()?.1).ok()?;
+    let named = table.get("session")?.as_str()?;
+    Some(named.to_string()).filter(|s| !s.is_empty())
+}
+
+/// Writes `session` into the machine's fleet.toml when it names none: a spawn from a tmux window
 /// has no other way to know it, as herdr's panes do.
 pub(crate) fn name_session(cfg_dir: &Path, session: &str) -> Result<()> {
-    let (p, src) = read_machine(cfg_dir)?;
-    let table: toml::Table = toml::from_str(&src).with_context(|| p.display().to_string())?;
-    if table.contains_key("session") {
+    if named_session(cfg_dir).is_some() {
         return Ok(());
     }
+    let (p, src) = read_machine(cfg_dir)?;
     let line = toml::Value::String(session.into());
     replace(&p, &format!("session = {line}\n{src}"))
 }
@@ -721,6 +743,12 @@ pub fn coordinator_prompt(cfg_dir: &Path) -> Result<String> {
         out.push_str("There are no connected repositories yet (`agent-fleet init`, then `agent-fleet repo add`).\n");
     }
     for (slug, co) in repos {
+        let slug = match crate::forge::to_ask(&slug) {
+            crate::forge::Forge::None => {
+                format!("{slug} [no forge: merge exactly the sha a worker reports, with git]")
+            }
+            _ => slug,
+        };
         let rules = project_rules(&co);
         if rules.is_empty() {
             out.push_str(&format!("- {slug} ({}): no project rules\n", co.display()));
@@ -2052,6 +2080,27 @@ digest_sec = 0
         assert!(e.contains("no GitHub origin"), "{e}");
         assert!(add(cfg.path(), "nope", co.path()).is_err());
         assert!(registered(cfg.path()).unwrap().is_empty());
+    }
+
+    /// #2141: with `[forge]` saying a repository is not on GitHub, a plain bare remote connects,
+    /// under the name the person gave it; the entry stays as written.
+    #[test]
+    fn repo_add_takes_a_bare_remote_that_the_forge_entry_names() {
+        let cfg = tempfile::tempdir().unwrap();
+        init(cfg.path(), &[]).unwrap();
+        let co = checkout("/srv/git/app.git");
+        assert!(add(cfg.path(), "team/app", co.path()).is_err());
+        let file = cfg.path().join("fleet.toml");
+        let entry = "\n[forge.\"team/app\"]\nkind = \"none\"\n";
+        let src = std::fs::read_to_string(&file).unwrap() + entry;
+        std::fs::write(&file, src).unwrap();
+        let e = add(cfg.path(), "team/app", checkout("").path()).unwrap_err();
+        assert!(e.to_string().contains("no GitHub origin"), "{e}");
+        assert!(add(cfg.path(), "team/app", co.path()).unwrap().1);
+        let src = std::fs::read_to_string(&file).unwrap();
+        assert!(src.contains(entry), "{src}");
+        assert!(registered(cfg.path()).unwrap().contains_key("team/app"));
+        crate::fleet_config::FleetConfig::parse(&src).unwrap();
     }
 
     #[test]
