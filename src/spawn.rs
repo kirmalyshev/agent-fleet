@@ -2795,7 +2795,7 @@ async fn grok_prepare(
     } else {
         std::env::var_os("PATH")
     };
-    if matches!(host.cfg.mux, crate::mux::Mux::Herdr(_)) {
+    if host.cfg.mux.is_herdr() {
         let herdr = crate::setup::on(&path.unwrap_or_default(), "herdr")
             .context("herdr is not on the host's PATH")?;
         grok::integration(&herdr, Path::new(&env["GROK_HOME"])).await?;

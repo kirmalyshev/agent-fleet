@@ -165,6 +165,21 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .collect()
 }
 
+/// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for it.
+pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
+    match crate::seat::read(data_dir) {
+        crate::seat::Read::Unreadable(why) => vec![finding(
+            "seat",
+            "coordinator",
+            format!(
+                "{why}. The fleet starts and ends nothing for the coordinator while this file \
+                 cannot be read; an older agent-fleet cannot read a newer file"
+            ),
+        )],
+        _ => Vec::new(),
+    }
+}
+
 /// #1469: this machine's `brief.md` or `coordinator.md` is behind the shipped text.
 pub fn shipped_findings(dir: &std::path::Path, instance: &str) -> Vec<Finding> {
     crate::shipped::stale(dir)

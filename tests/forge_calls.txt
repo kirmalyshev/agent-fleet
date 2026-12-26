@@ -12,6 +12,7 @@ merge/stack 1
 orphanpr 2
 prs 3
 red_main 8
+red_main/night 1
 release 2
 review 3
 setup 2
