@@ -47,6 +47,8 @@ pub(crate) struct Program {
     pub screen: screen::ProgramScreen,
     /// How it is started, resumed and made the coordinator.
     pub start: start::Start,
+    /// Where it reads the person's own skills, for one that `setup` may give a skill (#2192).
+    pub skills: Option<PersonalSkills>,
     /// Where its quota is read, and whose sessions it leaves.
     pub account: account::Account,
     /// The version of the program whose executable is `path`, for an installation that keeps one
@@ -56,6 +58,13 @@ pub(crate) struct Program {
     pub commands: Commands,
     /// How `setup --check` asks it whether it is signed in; `None`: the fleet cannot tell.
     pub sign_in: Option<SignIn>,
+}
+
+/// `$var` when the program reads it, else `dot` under the home directory; `skills/` is in it.
+#[derive(Clone, Copy)]
+pub(crate) struct PersonalSkills {
+    pub var: Option<&'static str>,
+    pub dot: &'static str,
 }
 
 /// A run of the program that only says whether it is signed in.

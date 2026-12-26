@@ -63,6 +63,7 @@ pub(super) const PROGRAM: Program = Program {
         strongest: &[],
         t3code: None,
     },
+    skills: None,
     account: Account {
         // A file it writes, or a run of it that prints its limits. Until then only its screen says
         // that it is out.
@@ -116,12 +117,14 @@ fn the_template_answers_as_an_unknown_program_does() {
         version_of,
         commands,
         sign_in,
+        skills,
     } = PROGRAM;
     assert!(Program::of(kind).is_none(), "the template is no program");
     assert!(offered == Offer::No && !queues_input);
     assert!(compaction == Compaction::of(none));
     assert!(turn_prompt.is_none());
     assert!(cache_dir.is_none() && ends_turn_with.is_none() && version_of.is_none());
+    assert!(skills.is_none());
 
     let ProgramScreen {
         blocking,

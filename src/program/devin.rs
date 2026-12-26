@@ -44,6 +44,7 @@ pub(super) const DEVIN: Program = Program {
         strongest: &[],
         t3code: None,
     },
+    skills: None,
     account: Account {
         quota: Quota::File(QuotaFile {
             dir: cache_dir,

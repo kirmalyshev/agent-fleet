@@ -43,6 +43,7 @@ pub(super) const PROGRAM: Program = Program {
         strongest: &[],
         t3code: None,
     },
+    skills: None,
     account: Account {
         quota: Quota::Unread,
         gate: Gate::Spent,

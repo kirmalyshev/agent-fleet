@@ -22,6 +22,7 @@ mod board;
 mod made;
 mod run;
 mod session;
+mod skill;
 mod steps;
 mod stop;
 

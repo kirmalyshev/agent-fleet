@@ -18,12 +18,16 @@ use crate::lock;
 pub(crate) enum Agreed {
     /// The fleet's agents work without a question before each step.
     WorkWithoutAsking,
+    /// Add the skill `fleet` to the person's own agent programs, so that a chat of theirs can
+    /// give the fleet work.
+    ChatSkill,
 }
 
 impl Agreed {
     fn word(self) -> &'static str {
         match self {
             Agreed::WorkWithoutAsking => "work-without-asking",
+            Agreed::ChatSkill => "chat-skill",
         }
     }
 }
@@ -181,6 +185,9 @@ pub(crate) struct Record {
     pub yes: Vec<Yes>,
     #[serde(default)]
     pub settings: Vec<Wrote>,
+    /// The skill files `setup` wrote into the person's own folders (#2192).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<Wrote>,
     /// What a later binary added: kept through a save.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
@@ -235,6 +242,28 @@ fn sum(file: &Path) -> Option<String> {
     let bytes = std::fs::read(file).ok()?;
     let sum = Blake2s256::digest(bytes);
     Some(sum.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Whether the file is still as `setup` left it.
+pub(super) fn as_written(wrote: &Wrote) -> bool {
+    sum(&wrote.file).is_some_and(|s| s == wrote.blake2s)
+}
+
+pub(super) fn skill_files(data_dir: &Path) -> Result<Vec<Wrote>> {
+    Ok(Record::load(data_dir)?.skills)
+}
+
+pub(super) fn note_skill(data_dir: &Path, file: &Path) -> Result<()> {
+    let blake2s = sum(file).with_context(|| format!("read {}", file.display()))?;
+    Record::change(data_dir, |r| {
+        r.skills.retain(|w| w.file != file);
+        let file = file.to_path_buf();
+        r.skills.push(Wrote { file, blake2s });
+    })
+}
+
+pub(super) fn drop_skill(data_dir: &Path, file: &Path) -> Result<()> {
+    Record::change(data_dir, |r| r.skills.retain(|w| w.file != file))
 }
 
 /// This process's run, as it writes it down.
@@ -323,11 +352,10 @@ impl Journal {
     /// The listed settings files that are still as `setup` left them.
     pub(crate) fn unchanged(&self) -> Result<Vec<PathBuf>> {
         let record = Record::load(&self.data_dir)?;
-        let same = |w: &Wrote| sum(&w.file).is_some_and(|s| s == w.blake2s);
         Ok(record
             .settings
             .into_iter()
-            .filter(same)
+            .filter(as_written)
             .map(|w| w.file)
             .collect())
     }
