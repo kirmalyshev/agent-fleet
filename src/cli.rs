@@ -218,8 +218,9 @@ pub(crate) enum Cmd {
         /// The agent program that runs the coordinator.
         #[arg(long)]
         program: Option<String>,
-        /// The herdr or tmux session [default: the one you are in, else `default`, or `fleet`
-        /// with tmux].
+        /// The herdr or tmux session [default: the one `setup` used before; else with herdr a
+        /// named fleet's own name; else the one you are in, else `default`, or `fleet` with
+        /// tmux].
         #[arg(long)]
         session: Option<String>,
         /// The hub's port on this machine, when the usual one (7710) is taken.

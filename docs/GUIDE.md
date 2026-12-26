@@ -121,7 +121,10 @@ into each other's panes. Edit the two files if you want other rules.
 `agent-fleet setup` does `init` and the rest
 ([step 3](START.md#step-3-set-the-fleet-up)): the hub and the host in panes of a `fleet hub` and a
 `fleet host` workspace, the repository, the coordinator, the board. Run by an agent on a machine
-with a screen and not over ssh, it opens the board signed in, once. Run it again after a restart of
+with a screen and not over ssh, it opens the board signed in, once. With herdr, a named fleet
+(`--instance`) gets a session of its own name unless `--session` says another: one session takes
+one `coordinator`, and `setup` stops before it starts anything in another fleet's. A fleet you
+built by hand: give `--session` the first time. Run it again after a restart of
 the machine: it starts what is down. `--check` only looks. `--remove` closes the panes `setup` made,
 each only while the process it started is proven to be in it (pid and start time), and the
 coordinator only after a yes typed in a terminal; the settings, log, token and worktrees stay.
