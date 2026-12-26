@@ -250,3 +250,7 @@ test('the tick is on until taken off, keeps what the answer says, and a host has
   assert.ok(takesTick(open.ask));
   assert.ok(!takesTick({...open.ask, by: 'host:h'}));
 });
+
+test('the PR form of a forge that numbers apart is text, not a link', () => {
+  assert.deepEqual(linkify('see team/app#pr2 and #pr2'), [{text: 'see team/app#pr2 and #pr2'}]);
+});
