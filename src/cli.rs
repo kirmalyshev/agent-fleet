@@ -14,6 +14,7 @@ pub(crate) mod merges;
 pub(crate) mod onboard;
 pub(crate) mod peek;
 pub(crate) mod phones;
+pub(crate) mod prs;
 pub(crate) mod remote_board;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
@@ -55,6 +56,9 @@ pub(crate) struct Cli {
         default_value = "default"
     )]
     pub(crate) project: String,
+    /// `--project` was typed: `default` and the variable are not the writer's word for one.
+    #[arg(skip)]
+    pub(crate) project_given: bool,
     /// This machine's name in agent and host ids; `agent-fleet host` and the CLI must agree on it
     /// [default: the system hostname].
     #[arg(long, global = true, env = "AGENT_FLEET_HOST")]
@@ -349,6 +353,11 @@ pub(crate) enum Cmd {
         /// Only those you lead.
         #[arg(long)]
         mine: bool,
+    },
+    /// Open a pull request, or comment on one, on a OneDev server. On GitHub use `gh`.
+    Pr {
+        #[command(subcommand)]
+        cmd: PrCmd,
     },
     /// Dependencies between tasks: <task> is blocked by <on>.
     Dep {
@@ -1001,6 +1010,10 @@ pub(crate) enum Cmd {
         /// root coordinator about the others (not again while its last tell is pending).
         #[arg(long)]
         apply: bool,
+        /// Only say who of the agents up on this machine would come back if the multiplexer's
+        /// server ended now, and why not. Reads this machine's files and the log; changes nothing.
+        #[arg(long, conflicts_with_all = ["json", "apply"])]
+        comeback: bool,
     },
     /// One-shot #785 migration: end every open task the record already decided — one whose
     /// GitHub record closed, a bare task whose owner is gone, or a task of a repository no
@@ -1055,6 +1068,9 @@ pub(crate) struct FoundChange {
     #[arg(long, value_name = "TASK", requires = "chat", conflicts_with_all = ["take", "release"])]
     pub propose: Option<String>,
     /// With `--propose`, once for each chat: `<id> <started> <name> <owner/repo> <profile> <lead>`.
+    /// `<id>` and `<started>` are `id` and `since` of `--json`; `<name>` a short new agent name
+    /// from the title; `<profile>` one of the repository's fleet.toml; `<lead>` a lead that is up,
+    /// or the coordinator. The task is one of yours (`task add` makes one).
     #[arg(long, value_name = "LINE", requires = "propose")]
     pub chat: Vec<String>,
     /// Take this chat in, by its id. It needs every option below, and the person's yes: the card
@@ -1240,13 +1256,42 @@ pub(crate) enum RepoCmd {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum PrCmd {
+    /// The pull request of the branch you stand on, made if none is open. The branch must be
+    /// pushed, with the server at your commit.
+    Open {
+        /// As in `[forge]`, e.g. team/app.
+        repo: String,
+        #[arg(long)]
+        title: String,
+        /// The description, from a file; `-` reads stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        /// The branch it goes into; the default branch unless said.
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Comment on a pull request, under your agent's name.
+    Comment {
+        repo: String,
+        number: u64,
+        /// The text, from a file; `-` or nothing reads stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum GoalCmd {
     /// Write down a goal: a lead, the coordinator or the person.
+    ///
+    /// Without --project: the project of your open work, else of this folder's repository. The
+    /// coordinator writes a goal for a lead, so only a connected repository's folder says it.
     Add {
         name: String,
-        /// What should be true, in one or two sentences.
+        /// What should be true, in one or two sentences (at most 500 characters).
         text: String,
-        /// How we will know it.
+        /// How we will know it (at most 500 characters).
         #[arg(long)]
         known: Option<String>,
         /// For work that was open already: the person accepts it or not. The coordinator only.
@@ -1256,24 +1301,42 @@ pub(crate) enum GoalCmd {
         /// it: without it the goal waits for the person's yes.
         #[arg(long)]
         re: Option<String>,
+        /// Take a typed --project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
     },
     /// Give a goal to a lead.
     Give { goal: String, agent: String },
+    /// Move a goal to another project: its lead or the coordinator.
+    Move {
+        goal: String,
+        /// At most 100 characters.
+        project: String,
+        /// Take a project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
+    },
     /// Say you work to this version of the goal's words: its lead.
     Confirm { goal: String, version: u32 },
     /// One line on where the goal stands: its lead.
-    Said { goal: String, text: String },
+    Said {
+        goal: String,
+        /// At most 300 characters.
+        text: String,
+    },
     /// New words for a goal, on the version you read. Where the words are the person's, this
     /// asks them; else its lead changes them.
     #[command(group = clap::ArgGroup::new("new").required(true).multiple(true))]
     Change {
         goal: String,
         version: u32,
+        /// At most 500 characters.
         #[arg(long, group = "new")]
         text: Option<String>,
-        /// How we will know it; empty takes it away.
+        /// How we will know it; empty takes it away (at most 500 characters).
         #[arg(long, group = "new")]
         known: Option<String>,
+        /// At most 500 characters.
         #[arg(long)]
         why: String,
     },
@@ -1281,23 +1344,29 @@ pub(crate) enum GoalCmd {
     Close {
         goal: String,
         version: u32,
-        /// One thing that was reached; repeat for several.
+        /// One thing that was reached; repeat for several (at most 10, each at most 200
+        /// characters).
         #[arg(long, required = true)]
         reached: Vec<String>,
-        /// What is left, if anything.
+        /// What is left, if anything (at most 500 characters).
         #[arg(long)]
         left: Option<String>,
     },
     /// Take back your proposal to close: the goal is open again.
-    Return { goal: String, why: Option<String> },
+    Return {
+        goal: String,
+        /// At most 500 characters.
+        why: Option<String>,
+    },
     /// Say the goal waits for something no agent is on: its lead.
     Wait {
         goal: String,
+        /// At most 500 characters.
         what: String,
-        /// `operator`, or a name in words.
+        /// `operator`, or a name in words (at most 100 characters).
         #[arg(long)]
         on: String,
-        /// `owner/repo#n`: the wait ends with the pull request.
+        /// `owner/repo#n`: the wait ends with the pull request (at most 100 characters).
         #[arg(long)]
         pr: Option<String>,
     },

@@ -371,7 +371,7 @@ async fn migrate_tasks(
     let mut closed: Vec<(String, TaskState)> = Vec::new();
     for (repo, want) in by_repo {
         let recs: Vec<u64> = want.iter().map(|(_, r, _)| r.n).collect();
-        match chores::record_states(gh, &repo, &recs).await {
+        match crate::forge::record_states(gh, &repo, &recs).await {
             Ok(got) => {
                 for (id, rec, gone) in want {
                     match got.get(&rec.n) {

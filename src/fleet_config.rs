@@ -95,6 +95,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub hub: HubConfig,
+    /// `[log]`: the daemons' own log file (`fleet_config::log_config`), of the machine's
+    /// fleet.toml alone; accepted and ignored in a checkout's.
+    #[serde(default)]
+    #[allow(dead_code)]
+    // lint-allow(wire): a table a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub log: LogConfig,
     /// `[phones]`: the port the hub opens for paired phones (`fleet_config::phones_config`).
     /// Read only from the machine's own fleet.toml. Untyped here: a later key inside it must not
     /// make this binary refuse the whole file.

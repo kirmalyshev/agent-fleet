@@ -16,6 +16,13 @@ pub const LOST_AFTER_S: i64 = 600;
 /// How often a host agent reports `host.health`.
 pub const HEALTH_EVERY_S: i64 = 60;
 
+/// [`HEALTH_EVERY_S`], or the shorter interval a test sets, so that it need not sit through one.
+pub(crate) fn health_every() -> std::time::Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_HEALTH_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    std::time::Duration::from_secs(set.unwrap_or(HEALTH_EVERY_S as u64))
+}
+
 /// Percentiles of a sample, in its unit.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Dist {

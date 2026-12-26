@@ -21,11 +21,13 @@ export function Loading({what, error}: {what: string; error: State['error']}) {
 export function useInboxGoals(board: Board, token: string, skew: number) {
   const {late, error} = useLate(!!board.goals);
   const {goals} = board;
-  const count = (goals?.waiting.length ?? 0) + (goals?.fresh.length ?? 0);
+  const proposed = goals?.counts.proposed ?? 0;
+  const count = (goals?.waiting.length ?? 0) + (goals?.fresh.length ?? 0) + proposed;
   return {
     count,
     /** Things on goals that wait for the person. */
     waiting: goals?.waiting.length ?? 0,
+    proposed,
     sections: !goals || !count ? null : late ? <late.GoalsInbox goals={goals} token={token} now={Date.now() + skew} /> : <Loading what="Goals" error={error} />,
     under: (given: Given) => (given.goal && late ? <late.GivenGoalLine given={given} goal={given.goal} goals={goals!} token={token} /> : null),
   };

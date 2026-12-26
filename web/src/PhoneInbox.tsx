@@ -168,7 +168,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
       {isEmpty ? (
         <Text type="supporting" color="secondary" display="block" justify="center">No questions for you right now.</Text>
       ) : (
-        !waiting && !onGoals.waiting && <Text color="secondary">Nothing is waiting for you.</Text>
+        !waiting && !onGoals.waiting && !onGoals.proposed && <Text color="secondary">Nothing is waiting for you.</Text>
       )}
       {groups.map(
         ([title, items, mark]) =>

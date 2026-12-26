@@ -99,13 +99,13 @@ function Task({task}: {task: TaskRef}) {
 }
 
 /** The agents behind the lead a row names (#1718). A filter that finds one opens this while it holds. */
-export function Members({id, names, where}: {id: string; names: string[]; where?: string | null}) {
+export function Members({id, names, where, more}: {id: string; names: string[]; where?: string | null; more?: string}) {
   const {open, filter} = useKept();
-  if (!names.length) return null;
+  if (!names.length && !more) return null;
   const key = `members:${id}`;
   return (
     <Collapsible isOpen={open[key] ?? (!!filter.trim() && matches(filter, ...names))} onOpenChange={next => setOpen(key, next)} trigger={<Text type="supporting" color="secondary">Details</Text>}>
-      <Text type="supporting" color="secondary" wordBreak="break-word">{[`${names.length > 1 ? 'agents' : 'agent'} ${names.join(', ')}`, where].filter(Boolean).join(' · ')}</Text>
+      <Text type="supporting" color="secondary" wordBreak="break-word">{[names.length && `${names.length > 1 ? 'agents' : 'agent'} ${names.join(', ')}`, where, more].filter(Boolean).join(' · ')}</Text>
     </Collapsible>
   );
 }

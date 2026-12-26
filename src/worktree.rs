@@ -450,6 +450,14 @@ fn leftovers(
     (stop, guarded.into_iter().collect())
 }
 
+/// The `[repos]` name of the checkout `dir`.
+pub fn name_of(registered: &BTreeMap<String, PathBuf>, dir: &Path) -> Option<String> {
+    let real = |d: &Path| std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+    let dir = real(dir);
+    let found = registered.iter().find(|(_, d)| real(d) == dir);
+    found.map(|(name, _)| name.clone())
+}
+
 /// The repositories to look at: the machine's `[repos]`, the main checkouts of the worktrees
 /// `host` reports (the `host --repo` ones and those agents work in) and `here`, the checkout you
 /// are in; or only `only` of them.
@@ -1393,6 +1401,17 @@ pub async fn run(
 mod tests {
     use super::*;
     use anyhow::Context;
+
+    #[test]
+    fn a_checkout_is_known_by_its_repos_entry_however_its_path_is_spelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        std::fs::create_dir(&app).unwrap();
+        let registered = BTreeMap::from([("team/app".to_string(), app.clone())]);
+        let spelled = app.join("..").join("app");
+        assert_eq!(name_of(&registered, &spelled).as_deref(), Some("team/app"));
+        assert_eq!(name_of(&registered, dir.path()), None);
+    }
 
     use crate::event::{AgentState, Known, WorktreeState};
     use crate::state::{Agent, Usage, Worktree};

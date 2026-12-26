@@ -667,7 +667,8 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         profile: d.profile.clone(),
         brief,
         level: Some(d.level),
-        lead: Some(lead),
+        // The root coordinator reports to nobody, also when a person's shell started it.
+        lead: (d.level != Level::RootCoordinator).then_some(lead),
         worktree: None,
         replaces: None,
         handoff: None,

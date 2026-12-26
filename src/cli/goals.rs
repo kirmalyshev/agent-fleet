@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::event::{MAX_REACHED, over_goal_limit};
 use crate::state::{Asked, Goal, GoalPhase};
 use crate::*;
 
@@ -96,7 +97,8 @@ fn listed(state: &State, mine: Option<&str>) -> String {
         if g.phase().ended() || mine.is_some_and(|me| g.answers().lead() != Some(me)) {
             continue;
         }
-        out += &format!("{id} ({})\n  {}\n", stands(g), g.words.text);
+        let (stands, text) = (stands(g), &g.words.text);
+        out += &format!("{id} in {} ({stands})\n  {text}\n", g.project);
         if let Some(known) = &g.words.known {
             out += &format!("  known when: {known}\n");
         }
@@ -123,6 +125,140 @@ fn returns(state: &State, goal: &str) -> Result<String> {
         GoalPhase::Closing(c) => Ok(c.id.clone()),
         _ => bail!("{goal} does not ask to be closed"),
     }
+}
+
+/// The project of a new goal where `--project` was not typed: of `me`'s own open work, else
+/// `folder`, the repository one stands in. The coordinator writes a goal for a lead, so its own
+/// work says nothing, and the folder only where that repository is connected.
+fn new_project(state: &State, me: &str, folder: Option<&str>, connected: bool) -> Result<String> {
+    if state.is_root(me) {
+        return match folder {
+            Some(folder) if connected => Ok(folder.into()),
+            _ => bail!(
+                "which project? A coordinator's goal is for a lead: name it with --project, or \
+                 stand in the folder of a connected repository"
+            ),
+        };
+    }
+    let mine: BTreeSet<&str> = (state.tasks.iter())
+        .filter(|(_, t)| t.owner() == Some(me) && !t.state().is_terminal())
+        .filter_map(|(id, _)| Some(id.strip_prefix("task:")?.split_once('/')?.0))
+        .filter(|p| *p != "default")
+        .collect();
+    match (mine.len(), folder) {
+        (1, _) => Ok(mine.into_iter().collect()),
+        (0, Some(folder)) => Ok(folder.into()),
+        (0, None) => bail!(
+            "which project? You have no open work and this folder is no repository with an \
+             origin: name it with --project"
+        ),
+        _ => bail!(
+            "which project? Your open work is in several ({}): name it with --project",
+            Vec::from_iter(mine).join(", ")
+        ),
+    }
+}
+
+/// The projects the fleet knows: of a connected repository, of a task, of a goal.
+fn projects<'a>(state: &'a State, repos: &'a [String]) -> BTreeSet<&'a str> {
+    let of_tasks =
+        (state.tasks.keys()).filter_map(|id| Some(id.strip_prefix("task:")?.split_once('/')?.0));
+    (repos.iter().map(|slug| crate::state::task_project(slug)))
+        .chain(of_tasks)
+        .chain(state.goals.values().map(|g| g.project.as_str()))
+        .collect()
+}
+
+/// A typed project that nothing has is most likely a typing slip, and a goal there would stand
+/// in a section of its own on the page: refused, with the names that are nearest.
+fn known_project(known: &BTreeSet<&str>, project: &str) -> Result<()> {
+    if known.contains(project) {
+        return Ok(());
+    }
+    let mut near: Vec<&str> = known.iter().copied().collect();
+    near.sort_by_key(|name| (apart(name, project), *name));
+    near.truncate(3);
+    let near = match near.is_empty() {
+        true => String::new(),
+        false => format!(" The nearest are: {}.", near.join(", ")),
+    };
+    bail!(
+        "no connected repository, task or goal is in a project `{project}`.{near} For a new \
+         project, add --new-project"
+    )
+}
+
+/// How many letters to add, drop, change or swap with the next to make `a` into `b`.
+fn apart(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            d[i][j] = if i == 0 || j == 0 {
+                i + j
+            } else {
+                let change = d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+                let one = change.min(d[i - 1][j] + 1).min(d[i][j - 1] + 1);
+                match i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    true => one.min(d[i - 2][j - 2] + 1),
+                    false => one,
+                }
+            };
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// The slugs of the repositories connected on this machine.
+fn connected_repos(ctx: &Ctx) -> Result<Vec<String>> {
+    Ok(match crate::fleet_config::machine_dir(&ctx.cli.instance) {
+        Some(dir) => crate::fleet_config::registered(&dir)?.into_keys().collect(),
+        None => Vec::new(),
+    })
+}
+
+/// The project of something new that `me` writes: the typed `--project`, else what
+/// [`new_project`] makes of the open work and of this folder, or its refusal. A typed project
+/// nothing has yet is refused unless `insist` (`--new-project`).
+pub(crate) async fn writers_project(
+    ctx: &Ctx,
+    state: &State,
+    me: &str,
+    insist: bool,
+) -> Result<String> {
+    let repos = connected_repos(ctx)?;
+    if ctx.cli.project_given {
+        if !insist {
+            known_project(&projects(state, &repos), &ctx.cli.project)?;
+        }
+        return Ok(ctx.cli.project.clone());
+    }
+    let cwd = std::env::current_dir()?;
+    let slug = scan::repo_of(&cwd.to_string_lossy())
+        .await
+        .and_then(|top| crate::fleet_config::slug_of(std::path::Path::new(&top)));
+    let connected = slug.as_ref().is_some_and(|slug| repos.contains(slug));
+    let folder = slug.as_deref().map(crate::state::task_project);
+    new_project(state, me, folder, connected)
+}
+
+/// Why a text of `k` is too long for the hub and the fold, with its length and the limit.
+fn too_long(k: &Known) -> Option<String> {
+    let (field, max) = over_goal_limit(k)?;
+    let chars = |v: &serde_json::Value| v.as_str().map_or(0, |s| s.chars().count());
+    let data = serde_json::to_value(k).ok()?;
+    let what = match &data["data"][field] {
+        serde_json::Value::Array(lines) => match lines.iter().map(chars).find(|n| *n > max) {
+            // Over its number of lines, not over the length of one.
+            _ if max == MAX_REACHED && lines.len() > max => {
+                let n = lines.len();
+                return Some(format!("{n} `{field}` lines, the limit is {max}"));
+            }
+            n => format!("a `{field}` line is {} characters", n.unwrap_or_default()),
+        },
+        text => format!("`{field}` is {} characters", chars(text)),
+    };
+    Some(format!("{what}, the limit is {max}: shorten it"))
 }
 
 /// The event if the fold takes it, else why not.
@@ -185,21 +321,26 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     })?;
     // Where two events say it, the first the fold takes is written.
     let mut or = None;
+    // The project of a goal being added.
+    let mut added = None;
     let (goal, body) = match cmd {
         GoalCmd::Add {
             name,
             text,
             known,
             proposed,
+            new_project,
             re: _,
         } => {
             let goal = goal_id(name);
             if state.goals.contains_key(&goal) {
                 bail!("there is a {goal} already");
             }
+            let project = writers_project(ctx, &state, &me.id, *new_project).await?;
+            added = Some(project.clone());
             let created = GoalCreated {
                 goal: goal.clone(),
-                project: ctx.cli.project.clone(),
+                project,
                 text: text.clone(),
                 known: known.clone(),
                 proposed: *proposed,
@@ -218,6 +359,25 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
                 return Ok(());
             }
             (goal, Known::GoalGiven(given))
+        }
+        GoalCmd::Move {
+            goal,
+            project,
+            new_project,
+        } => {
+            let goal = goal_id(goal);
+            if open_goal(&state, &goal)?.project == *project {
+                println!("{goal} is in {project} already");
+                return Ok(());
+            }
+            if !new_project {
+                known_project(&projects(&state, &connected_repos(ctx)?), project)?;
+            }
+            let moved = GoalMoved {
+                goal: goal.clone(),
+                project: project.clone(),
+            };
+            (goal, Known::GoalMoved(moved))
         }
         GoalCmd::Confirm { goal, version } => {
             let goal = goal_id(goal);
@@ -303,13 +463,19 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             (goal, Known::GoalWaitEnded(GoalWaitEnded {}))
         }
     };
-    let project = (state.goals.get(&goal)).map_or(ctx.cli.project.clone(), |g| g.project.clone());
+    let project = (state.goals.get(&goal))
+        .map(|g| g.project.clone())
+        .or(added)
+        .unwrap_or_else(|| ctx.cli.project.clone());
     let mut e = Envelope::new(me, project, body);
     match cmd {
         GoalCmd::Add { re, .. } => e.re = re.clone(),
         GoalCmd::Waited { wait } => e.re = Some(wait.clone()),
         GoalCmd::Return { .. } => e.re = Some(returns(&state, &goal)?),
         _ => {}
+    }
+    if let Some(why) = too_long(&e.body) {
+        bail!("{why}");
     }
     if let Some(other) = or
         && taken(&state, &e, &goal).is_err()
@@ -319,7 +485,10 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     taken(&state, &e, &goal)?;
     let ty = e.body.type_name();
     client.write_exclusive(&e).await?;
-    println!("{ty} {goal}");
+    match &e.body {
+        Known::GoalCreated(c) => println!("{ty} {goal} in {}", c.project),
+        _ => println!("{ty} {goal}"),
+    }
     // A lead does not watch the goals: it is told. Not of a proposed one, which nobody works to
     // before the person's yes.
     if let Known::GoalGiven(given) = &e.body
@@ -343,6 +512,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::{MAX_GOAL_NAME, MAX_GOAL_SAID, MAX_GOAL_WORDS, MAX_REACHED_LINE};
 
     fn says(state: &mut State, actor: &str, body: Known, task: Option<&str>) {
         let actor = Actor {
@@ -354,6 +524,16 @@ mod tests {
         state.apply(&e.into_event());
     }
 
+    fn leads(state: &mut State, lead: &str) {
+        let role = Known::AgentRole(AgentRole {
+            agent: lead.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        says(state, lead, role, None);
+    }
+
     fn goal(state: &mut State, lead: &str, id: &str) {
         let created = Known::GoalCreated(GoalCreated {
             goal: id.into(),
@@ -363,6 +543,36 @@ mod tests {
             proposed: false,
         });
         says(state, lead, created, None);
+    }
+
+    #[test]
+    fn a_project_nothing_has_is_refused_with_the_nearest_names() {
+        let mut s = State::default();
+        leads(&mut s, "agent:h/s/lead");
+        goal(&mut s, "agent:h/s/lead", "goal:a");
+        own(&mut s, "agent:h/s/lead", "task:web/1");
+        let repos = vec!["owner/shop".to_string(), "owner/docs".to_string()];
+        let known = projects(&s, &repos);
+        // Of a connected repository, of a task, of a goal.
+        for name in ["shop", "web", "p"] {
+            known_project(&known, name).unwrap();
+        }
+        let why = known_project(&known, "shpo").unwrap_err().to_string();
+        assert!(why.contains("a project `shpo`"), "{why}");
+        assert!(why.contains("nearest are: shop,"), "{why}");
+        assert!(why.ends_with("add --new-project"), "{why}");
+        let first = known_project(&BTreeSet::new(), "shop").unwrap_err();
+        assert!(!first.to_string().contains("nearest"), "{first}");
+        assert_eq!(apart("shpo", "shop"), 1);
+        assert_eq!(apart("", "web"), 3);
+    }
+
+    #[test]
+    fn the_list_of_goals_names_each_ones_project() {
+        let mut s = State::default();
+        leads(&mut s, "agent:h/s/lead");
+        goal(&mut s, "agent:h/s/lead", "goal:a");
+        assert!(listed(&s, None).starts_with("goal:a in p (version 1, open,"));
     }
 
     #[test]
@@ -398,7 +608,9 @@ mod tests {
         });
         says(&mut s, lead, hung, Some("task:p/1"));
         assert_eq!(inherited(&s, lead).as_deref(), Some("goal:b"));
-        assert!(listed(&s, Some(lead)).contains("goal:a (version 1, open, lead agent:h/s/lead)"));
+        assert!(
+            listed(&s, Some(lead)).contains("goal:a in p (version 1, open, lead agent:h/s/lead)")
+        );
         assert!(
             brief_head(&s, "goal:b", true)
                 .unwrap()
@@ -489,6 +701,149 @@ mod tests {
             });
             assert_eq!(s.refuses_goal(&wait).is_some(), n == 20);
             says(&mut s, lead, wait, None);
+        }
+    }
+
+    #[test]
+    fn a_new_goals_project_is_of_the_open_work_else_the_folder_and_never_default() {
+        let mut s = State::default();
+        let (lead, root) = ("agent:h/s/lead", "agent:h/s/coordinator");
+        for (agent, level) in [(lead, Level::DomainLead), (root, Level::RootCoordinator)] {
+            let role = Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: None,
+                domain: None,
+            });
+            says(&mut s, agent, role, None);
+        }
+        let new = |s: &State, me, folder, connected| {
+            new_project(s, me, folder, connected).map_err(|e| e.to_string())
+        };
+        assert_eq!(new(&s, lead, Some("shop"), false), Ok("shop".into()));
+        assert!(
+            new(&s, lead, None, false)
+                .unwrap_err()
+                .contains("--project")
+        );
+        // The coordinator: only a connected repository's folder.
+        assert_eq!(new(&s, root, Some("shop"), true), Ok("shop".into()));
+        for (folder, connected) in [(Some("shop"), false), (None, false)] {
+            let why = new(&s, root, folder, connected).unwrap_err();
+            assert!(
+                why.contains("--project") && why.contains("connected"),
+                "{why}"
+            );
+        }
+        for (task, says_it) in [("task:default/1", None), ("task:app/1", Some("app"))] {
+            own(&mut s, lead, task);
+            let want = says_it.unwrap_or("shop").to_string();
+            assert_eq!(new(&s, lead, Some("shop"), false), Ok(want));
+        }
+        own(&mut s, lead, "task:web/1");
+        let why = new(&s, lead, Some("shop"), false).unwrap_err();
+        assert!(why.contains("app, web"), "{why}");
+    }
+
+    fn own(state: &mut State, lead: &str, task: &str) {
+        let new = Known::TaskCreated(TaskCreated {
+            title: "t".into(),
+            url: None,
+        });
+        says(state, lead, new, Some(task));
+        let assigned = Known::TaskAssigned(TaskAssigned {
+            agent: lead.into(),
+            lead: None,
+            expect: None,
+        });
+        says(state, lead, assigned, Some(task));
+    }
+
+    #[test]
+    fn only_a_typed_project_counts_as_given() {
+        use clap::parser::ValueSource;
+        let source = |words: &[&str]| {
+            let all = ["agent-fleet", "goal", "add", "g", "t"].iter().chain(words);
+            let matches = Cli::command().try_get_matches_from(all).unwrap();
+            matches.value_source("project")
+        };
+        assert_eq!(source(&["--project", "p"]), Some(ValueSource::CommandLine));
+        assert_ne!(source(&[]), Some(ValueSource::CommandLine));
+    }
+
+    #[test]
+    fn a_goals_lead_moves_it_and_no_other_agent() {
+        let mut s = State::default();
+        let lead = "agent:h/s/lead";
+        let role = Known::AgentRole(AgentRole {
+            agent: lead.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        says(&mut s, lead, role, None);
+        goal(&mut s, lead, "goal:a");
+        let moved = |by: &str| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: by.into(),
+            };
+            let body = Known::GoalMoved(GoalMoved {
+                goal: "goal:a".into(),
+                project: "q".into(),
+            });
+            Envelope::new(actor, "p", body)
+        };
+        assert!(taken(&s, &moved("agent:h/s/worker"), "goal:a").is_err());
+        taken(&s, &moved(lead), "goal:a").unwrap();
+    }
+
+    #[test]
+    fn a_text_over_its_limit_is_named_with_both_numbers_and_the_help_states_the_limits() {
+        let said = |n| {
+            too_long(&Known::GoalSaid(GoalSaid {
+                goal: "goal:a".into(),
+                text: "é".repeat(n),
+            }))
+        };
+        assert_eq!(said(MAX_GOAL_SAID), None);
+        assert_eq!(
+            said(MAX_GOAL_SAID + 1).unwrap(),
+            "`text` is 301 characters, the limit is 300: shorten it"
+        );
+        let close = |reached: Vec<String>| {
+            too_long(&Known::GoalCloseProposed(GoalCloseProposed {
+                goal: "goal:a".into(),
+                version: 1,
+                reached,
+                left: None,
+            }))
+            .unwrap()
+        };
+        let many = vec!["x".into(); MAX_REACHED + 1];
+        assert_eq!(close(many), "11 `reached` lines, the limit is 10");
+        let long = vec!["ok".into(), "x".repeat(MAX_REACHED_LINE + 1)];
+        assert!(close(long).starts_with("a `reached` line is 201 characters, the limit is 200"));
+
+        let help = |command: &str| {
+            let mut cli = Cli::command();
+            let goal = cli.find_subcommand_mut("goal").unwrap();
+            let sub = goal.find_subcommand_mut(command).unwrap();
+            sub.render_long_help().to_string()
+        };
+        for (command, limits) in [
+            ("add", vec![MAX_GOAL_WORDS]),
+            ("said", vec![MAX_GOAL_SAID]),
+            ("change", vec![MAX_GOAL_WORDS]),
+            ("close", vec![MAX_REACHED, MAX_REACHED_LINE, MAX_GOAL_WORDS]),
+            ("return", vec![MAX_GOAL_WORDS]),
+            ("wait", vec![MAX_GOAL_WORDS, MAX_GOAL_NAME]),
+            ("move", vec![MAX_GOAL_NAME]),
+        ] {
+            let help = help(command);
+            for max in limits {
+                assert!(help.contains(&max.to_string()), "{command}: {max}\n{help}");
+            }
         }
     }
 

@@ -82,6 +82,34 @@ pub(crate) fn doctor_config(dir: &Path) -> Result<DoctorConfig> {
     Ok(c)
 }
 
+/// `[log]` in the machine's fleet.toml: the hub's and the host's own log file (#2272).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LogConfig {
+    /// Write `log/<hub|host>.log` in the data dir. Off by default.
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub file: bool,
+    /// A part is renamed once it is this large; one old part is kept.
+    pub max_mb: u64,
+    /// Neither part is kept longer than this.
+    pub keep_days: u64,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        LogConfig {
+            file: false,
+            max_mb: 10,
+            keep_days: 7,
+        }
+    }
+}
+
+/// The machine's `[log]`, or its defaults when there is no fleet.toml.
+pub(crate) fn log_config(dir: &Path) -> Result<LogConfig> {
+    Ok(machine(dir)?.map(|m| m.log).unwrap_or_default())
+}
+
 /// The machine's `[hub]`, or its defaults when there is no fleet.toml.
 pub fn hub_config(dir: &Path) -> Result<HubConfig> {
     Ok(machine(dir)?.map(|m| m.hub).unwrap_or_default())
@@ -172,6 +200,11 @@ pub struct SweepConfig {
     /// image is gone for good.
     #[serde(default)]
     pub docker_prune: bool,
+    /// Remove the scratch folders of agents that are not up, which the host otherwise only
+    /// lists (`leftover-scratch.tsv` in its data dir, #2288). Off unless set. An older binary
+    /// refuses the key: set it once every binary on the machine knows it.
+    #[serde(default)]
+    pub remove_leftover_scratch: bool,
     /// How often the regular disk sweep runs (#226): `<n>d` or `<n>h`, at least 1h. Every
     /// removal is proved however often it runs; the cost is a sweep's reads and its GitHub
     /// lookups, one per proven detached tree whose HEAD no remote branch holds.
@@ -209,6 +242,7 @@ impl Default for SweepConfig {
             dead_tree_after: default_dead_tree_after(),
             detached_tree_globs: Vec::new(),
             docker_prune: false,
+            remove_leftover_scratch: false,
             every: default_every(),
         }
     }
@@ -432,6 +466,8 @@ struct Machine {
     repos: BTreeMap<String, PathBuf>,
     #[serde(default)]
     hub: HubConfig,
+    #[serde(default)]
+    log: LogConfig,
     #[serde(default)]
     tells: TellsConfig,
     #[serde(default)]
@@ -846,6 +882,14 @@ pub(crate) async fn note_flags(
     let held = crate::lock::lock_file(&lock, wait, "another host of this instance").await?;
     crate::files::write_private(data_dir, SERVED, &serde_json::to_vec(flags)?)?;
     Ok(held)
+}
+
+/// Whether a host of this instance is proved to run on this computer: it holds the lock of its
+/// flags for as long as it runs. A free lock proves nothing: a host of 0.1.2 takes none, and one
+/// that could not note its flags goes on without it.
+pub(crate) fn host_runs(data_dir: &Path) -> Result<bool> {
+    let lock = data_dir.join("served-repos.lock");
+    Ok(lock.exists() && crate::lock::try_lock(&lock)?.is_none())
 }
 
 /// The checkouts the host of this instance serves, as another process reads them: `[repos]`

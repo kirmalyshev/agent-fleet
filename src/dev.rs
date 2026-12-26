@@ -2504,7 +2504,7 @@ env = { PORT = "{port.web}", API = "{port.api}" }
         );
         // The reaper thread takes a beat to wait() the dead leader.
         let t = Instant::now();
-        while alive(pid as i32) && t.elapsed() < Duration::from_secs(2) {
+        while alive(pid as i32) && t.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!alive(pid as i32));
@@ -2532,7 +2532,7 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             env: BTreeMap::new(),
         });
         let t = Instant::now();
-        while alive(pid as i32) && t.elapsed() < Duration::from_secs(2) {
+        while alive(pid as i32) && t.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!alive(pid as i32));

@@ -312,6 +312,18 @@ pub(crate) mod groups {
         ("", "")
     }
 
+    pub(crate) fn own_command_scope() -> Option<String> {
+        None
+    }
+
+    pub(crate) fn scope_ended_for_memory(_scope: &str, _since: i64) -> bool {
+        false
+    }
+
+    pub(crate) fn peak(_slice: &str) -> Option<u64> {
+        None
+    }
+
     pub(crate) fn slice_memory(_slice: &str) -> Option<SliceMemory> {
         None
     }
@@ -381,5 +393,21 @@ mod tests {
     fn this_mac_says_its_memory_pressure_level() {
         let level = super::sysctl_u64("kern.memorystatus_vm_pressure_level");
         assert!(matches!(level, Some(1 | 2 | 4)), "{level:?}");
+    }
+
+    /// #2481: how a lowered program is started, which a runner that is itself lowered cannot
+    /// show by any priority.
+    #[test]
+    fn a_lowered_program_starts_under_taskpolicy_and_another_as_it_is() {
+        let start = |lower: bool| {
+            let mut c = crate::platform::class_command("sh".as_ref(), lower);
+            c.arg("-c");
+            let mut said = vec![c.get_program().to_owned()];
+            said.extend(c.get_args().map(ToOwned::to_owned));
+            said
+        };
+        let clamped = ["/usr/sbin/taskpolicy", "-c", "utility", "sh", "-c"];
+        assert_eq!(start(true), clamped);
+        assert_eq!(start(false), ["sh", "-c"]);
     }
 }

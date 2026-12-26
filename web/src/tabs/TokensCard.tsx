@@ -2,7 +2,7 @@ import {Card} from '@astryxdesign/core/Card';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
-import {count, partialWords, starred, type Card as Told} from '../tokens.ts';
+import {count, offWords, partialWords, priceNote, starred, type Card as Told} from '../tokens.ts';
 import {COLORS, RAIL, Swatch} from './chart.tsx';
 
 const DAY_MS = 86_400_000;
@@ -36,7 +36,19 @@ export function TokensCard({told}: {told: Told}) {
         <HStack gap={5} wrap="wrap">
           {big(told.total.output, 'output')}
           {big(told.total.input, 'all input')}
+          {told.priced && (
+            <HStack gap={2} vAlign="end">
+              <Heading level={2}>{told.total.price}</Heading>
+              <Text type="supporting" color="secondary">{`list price, since ${date(Date.parse(told.from))}`}</Text>
+            </HStack>
+          )}
         </HStack>
+        {told.priced && (
+          <VStack gap={0.5}>
+            <Text type="supporting" color="secondary">{priceNote(told.priced)}</Text>
+            {told.total.off && <Text type="supporting" color="secondary">{`${offWords(told.total.off)}.`}</Text>}
+          </VStack>
+        )}
         <div style={{display: 'grid', gridTemplateColumns: isNarrow ? 'minmax(0, 1fr)' : 'minmax(0, 1fr) minmax(0, 1fr)', gap: isNarrow ? 16 : 24}}>
           <VStack gap={1.5}>
             <Heading level={4}>Output a day, by model</Heading>
@@ -58,7 +70,7 @@ export function TokensCard({told}: {told: Told}) {
               {told.models.map((m, i) => (
                 <HStack key={m.model} gap={1.5} vAlign="center">
                   <Swatch color={COLORS[i]!} />
-                  <Text type="supporting" wordBreak="break-word">{`${m.model} ${count(m.output)}`}</Text>
+                  <Text type="supporting" wordBreak="break-word">{`${m.model} ${count(m.output)}${m.price ? ` · ${m.price}` : ''}`}</Text>
                 </HStack>
               ))}
             </HStack>
@@ -68,25 +80,27 @@ export function TokensCard({told}: {told: Told}) {
               <Heading level={4}>Output by lead, with the team</Heading>
               <Text type="supporting" color="secondary">The rows nest: a lead’s row holds the leads under it, so they do not add up.</Text>
               {told.leads.map(lead => (
-                <div key={lead.id} style={{display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1.6fr) 72px', gap: 8, alignItems: 'center'}}>
+                <div key={lead.id} style={{display: 'grid', gridTemplateColumns: !told.priced ? 'minmax(0, 1fr) minmax(0, 1.6fr) 72px' : isNarrow ? 'minmax(0, 96px) minmax(0, 1fr) 48px 96px' : 'minmax(0, 1fr) minmax(0, 1.4fr) 72px 104px', gap: 8, alignItems: 'center'}}>
                   <Text wordBreak="break-word">{lead.name}</Text>
                   <span aria-hidden="true" style={{display: 'block', height: 6, background: RAIL}}>
                     <span style={{display: 'block', height: '100%', width: `${(100 * (lead.output ?? 0)) / most}%`, background: COLORS[0]}} />
                   </span>
                   <Text type="supporting" color="secondary">{starred(lead.output, lead)}</Text>
+                  {told.priced && <Text type="supporting" style={{textAlign: 'end'}}>{lead.price}</Text>}
                 </div>
               ))}
             </VStack>
           )}
         </div>
         {told.tasks.length > 0 && (
-          <VStack gap={1} style={{borderTop: '1px solid var(--color-border)', paddingTop: 12}}>
+          <VStack gap={told.priced && isNarrow ? 3 : 1} style={{borderTop: '1px solid var(--color-border)', paddingTop: 12}}>
             <Heading level={4}>The tasks that wrote the most</Heading>
             {told.tasks.map(task => (
-              <div key={task.id} style={{display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto auto', gap: 8}}>
+              <div key={task.id} style={{display: 'grid', gridTemplateColumns: told.priced && !isNarrow ? 'minmax(0, 1fr) auto auto auto' : 'minmax(0, 1fr) auto auto', columnGap: 8}}>
                 <Text wordBreak="break-word">{task.name}</Text>
                 <Text style={{textAlign: 'end'}}>{starred(task.output, task).replace(/^(\S+)/, '$1 out')}</Text>
                 <Text color="secondary" style={{textAlign: 'end', minWidth: 64}}>{`${count(task.input)} in`}</Text>
+                {told.priced && <Text style={isNarrow ? {gridColumn: '1 / -1'} : {textAlign: 'end', width: 104}}>{task.price}</Text>}
               </div>
             ))}
           </VStack>

@@ -5,7 +5,7 @@ import {test} from 'node:test';
 
 const page = readFileSync(new URL('../../src/board-next.html', import.meta.url), 'utf8');
 /** The script that comes later names classes too (#2090). */
-const late = readFileSync(new URL('../../src/board-late.js', import.meta.url), 'utf8');
+const late = ['main', 'tabs', 'term', 'lazy'].map(name => readFileSync(new URL(`../../src/board-app/${name}.js`, import.meta.url), 'utf8')).join('\n');
 
 /** A selector list at its own commas, not those inside `:is()` and `:where()`. */
 function selectors(list: string) {
@@ -25,7 +25,7 @@ function selectors(list: string) {
 
 test('no style rule is left for generated classes the script never names', () => {
   const part = (tag: RegExp) => Array.from(page.matchAll(tag), ([, text]) => text).join('\n');
-  const named = new Set(`${part(/<script type="module">([\s\S]*?)<\/script>/g)}\n${late}`.match(/[\w-]+/g));
+  const named = new Set(late.match(/[\w-]+/g));
   // What is inside `:has()` or `:where()` is left as it is.
   const outer = (selector: string): string => (/\([^()]*\)/.test(selector) ? outer(selector.replace(/\([^()]*\)/g, '')) : selector);
   const dead = (selector: string) => Array.from(outer(selector).matchAll(/\.(x[0-9a-z]{4,})(?![\w-])/g)).some(([, name]) => !named.has(name));
