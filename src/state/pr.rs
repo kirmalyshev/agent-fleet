@@ -160,6 +160,13 @@ impl State {
             .max_by_key(|sp| sp.since)
     }
 
+    /// Whether the fold takes this observation: not a late older one, nor a move GitHub never
+    /// makes.
+    pub fn takes_pr_state(&self, d: &crate::event::PrState, at: DateTime<Utc>) -> bool {
+        (self.pr_states.get(&Self::verdict_key(&d.repo, d.pr)))
+            .is_none_or(|o| o.at <= at && o.state.state.may_become(d.state))
+    }
+
     /// The `<repo>#<pr>` key `verdicts` keeps a verdict under: repo slugs are
     /// case-insensitive, so one written as `O/R#7` is the one `o/r#7` reads.
     pub fn verdict_key(repo: &str, pr: u64) -> String {

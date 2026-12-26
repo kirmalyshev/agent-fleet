@@ -492,6 +492,11 @@ pub const NO_START: &str = "no agent can start here: ";
 /// The kind of the `HostStats.recent` entry that says the coordinator is away, and its words.
 pub const AWAY_KIND: &str = "away";
 pub const AWAY: &str = "T3 Code is not open: nobody hands out work; open T3 Code";
+/// The words where a question in the chat stays open.
+pub const AWAY_QUESTION: &str = "the coordinator waits for your answer in T3 Code";
+/// The words where nothing can be sent to the chat.
+pub const AWAY_NO_T3: &str = "tells cannot reach the coordinator: the `t3` program is not found \
+    on this machine; install T3 Code's command line";
 /// The words where its server answers and refuses, or the fleet has no token to ask with. The
 /// command is what issues one; no path goes into a report.
 pub const AWAY_REFUSED: &str = "T3 Code does not let the fleet read the coordinator's chat: \
@@ -3195,11 +3200,7 @@ impl State {
                 self.ci_observed(d, ts);
                 let key = Self::verdict_key(&d.repo, d.pr);
                 // A late older observation, or a move GitHub never makes, is refused.
-                if self
-                    .pr_states
-                    .get(&key)
-                    .is_none_or(|o| o.at <= ts && o.state.state.may_become(d.state))
-                {
+                if self.takes_pr_state(d, ts) {
                     self.pr_states.insert(
                         key,
                         PrObserved {

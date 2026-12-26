@@ -14,6 +14,9 @@ pub struct Store {
     tail_sql: &'static str,
     /// Where the log lives, so a reader can open its own twin of it (`None` for `memory`).
     path: Option<std::path::PathBuf>,
+    /// Reads of the whole log made through this store: a test holds the hub's own at none.
+    #[cfg(test)]
+    pub scans: std::cell::Cell<u64>,
 }
 
 /// The cursor names an event this log does not have (e.g. the hub's log was replaced).
@@ -107,6 +110,8 @@ impl Store {
             conn,
             tail_sql: Self::HUB_TAIL_SQL,
             path: Some(path.to_path_buf()),
+            #[cfg(test)]
+            scans: Default::default(),
         })
     }
 
@@ -157,6 +162,8 @@ impl Store {
             conn,
             tail_sql: Self::TAIL_SQL,
             path: None,
+            #[cfg(test)]
+            scans: Default::default(),
         })
     }
 
@@ -299,18 +306,51 @@ impl Store {
         Ok(self.seq_of(id)?.is_some())
     }
 
-    /// Whether any logged event holds `value` as a whole JSON string (an id in any field).
-    /// ponytail: a full scan (a quarter second on a 300k-event log); fine for the rare id the
-    /// fold no longer knows, index the ids if that path ever turns hot.
-    pub fn mentions(&self, value: &str) -> Result<bool> {
-        let quoted = serde_json::to_string(value)?;
-        Ok(self
+    /// The logged event `id`.
+    pub fn event(&self, id: &str) -> Result<Option<Event>> {
+        let json: Option<String> = self
             .conn
-            .prepare_cached("SELECT 1 FROM events WHERE instr(json, ?1) > 0 LIMIT 1")?
-            .exists([quoted])?)
+            .prepare_cached("SELECT json FROM events WHERE id = ?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
     }
 
-    /// As `mentions`, of the newest `newest` events only.
+    /// Whether an event after position `after` (0: any) holds `value` as a whole JSON string
+    /// (an id in any field). `ty`: only events of that type, found by the type index; `None`
+    /// reads every row after `after`. Under the hub's lock only the rows appended since a
+    /// search made outside it (`hub::Searched`).
+    pub fn mentions_after(&self, value: &str, ty: Option<&str>, after: i64) -> Result<bool> {
+        #[cfg(test)]
+        if after == 0 {
+            self.scans.set(self.scans.get() + 1);
+        }
+        let quoted = serde_json::to_string(value)?;
+        Ok(match ty {
+            Some(ty) => self
+                .conn
+                .prepare_cached(Self::TYPE_MENTIONS_SQL)?
+                .exists(params![quoted, after, ty])?,
+            None => self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM events WHERE seq > ?2 AND instr(json, ?1) > 0 LIMIT 1",
+                )?
+                .exists(params![quoted, after])?,
+        })
+    }
+
+    const TYPE_MENTIONS_SQL: &str =
+        "SELECT 1 FROM events WHERE type = ?3 AND seq > ?2 AND instr(json, ?1) > 0 LIMIT 1";
+
+    /// The position of the newest event, 0 for an empty log.
+    pub fn last_seq(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
+    }
+
+    /// As `mentions_after`, of the newest `newest` events only.
     pub fn mentions_newest(&self, value: &str, newest: u32) -> Result<bool> {
         let quoted = serde_json::to_string(value)?;
         let sql = "SELECT 1 FROM (SELECT json FROM events ORDER BY seq DESC LIMIT ?2) \
@@ -390,7 +430,10 @@ impl Store {
         self.after(None, usize::MAX >> 1)
     }
 
+    /// Counts the rows: a whole index is read. The hub keeps its own count (`Hub::events`).
     pub fn len(&self) -> Result<u64> {
+        #[cfg(test)]
+        self.scans.set(self.scans.get() + 1);
         Ok(self
             .conn
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?)
@@ -665,6 +708,7 @@ mod tests {
             (Store::TAIL_SQL, params![0, i64::MAX]),
             (Store::CURSOR_SQL, params![""]),
             (Store::TIMED_SQL, params![1]),
+            (Store::TYPE_MENTIONS_SQL, params!["", 0, "msg.sent"]),
         ] {
             let detail: Vec<String> = s
                 .conn

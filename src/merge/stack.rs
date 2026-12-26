@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use serde_json::Value;
 
 use super::{
     Ask, BATCH_LOCK, Config, HubNow, UpdateFirst, admit, checks, git, merged_line, pr_view,
@@ -192,10 +191,6 @@ impl Setup<'_> {
             gh_limit: crate::forge::github::LIMIT,
         }
     }
-
-    async fn gh(&self, args: &[&str]) -> Result<String> {
-        super::gh(self.gh, args, &[]).await
-    }
 }
 
 /// One PR ready for a batch.
@@ -280,18 +275,8 @@ pub(crate) async fn gather(
     let reds = ci.red;
     if !reds.is_empty() {
         for c in &mut ready {
-            let args = [
-                "pr",
-                "view",
-                &c.pr.to_string(),
-                "-R",
-                s.repo,
-                "--json",
-                "body",
-            ];
-            let body: Value = serde_json::from_str(&s.gh(&args).await?)?;
-            c.fixes_main =
-                crate::red_main::fix_named(body["body"].as_str().unwrap_or_default(), &reds);
+            let body = crate::forge::pr_body_in_json(super::forge_of(s.gh), s.repo, c.pr).await?;
+            c.fixes_main = crate::red_main::fix_named(&body, &reds);
             let (holds, _) = crate::red_main::holding(s.gh, s.repo, &base, &c.sha, &reds).await;
             c.held = !holds.is_empty();
         }
@@ -305,16 +290,9 @@ pub(crate) async fn gather(
 
 /// What the base's rebuild script builds; none when it has no such script.
 async fn built_files(s: &Setup<'_>, base: &str) -> Result<Vec<String>> {
-    let path = format!(
-        "repos/{}/contents/{}?ref={}",
-        s.repo,
-        rebuild::SCRIPT,
-        super::enc(base)
-    );
-    let accept = "Accept: application/vnd.github.raw+json";
-    match s.gh(&["api", "-H", accept, &path]).await {
-        Ok(script) => rebuild::listed(&script, &(s.checkout)()?).await,
-        Err(e) if super::not_found(&e) => Ok(Vec::new()),
+    match crate::forge::file(super::forge_of(s.gh), s.repo, rebuild::SCRIPT, base).await {
+        Ok(Some(script)) => rebuild::listed(&script, &(s.checkout)()?).await,
+        Ok(None) => Ok(Vec::new()),
         Err(e) => Err(e.context(format!("read {base}'s {}", rebuild::SCRIPT))),
     }
 }
@@ -430,18 +408,7 @@ async fn candidate(
     if admitted.cfg.merge.up_to_date {
         bail!("[merge] up_to_date allows no stack");
     }
-    let pr = n.to_string();
-    let args = [
-        "pr",
-        "checks",
-        &pr,
-        "-R",
-        s.repo,
-        "--required",
-        "--json",
-        "name,bucket,link",
-    ];
-    let out = match super::gh(s.gh, &args, &[1, 8]).await {
+    let out = match crate::forge::required_checks(super::forge_of(s.gh), s.repo, n).await {
         Ok(out) => out,
         Err(e) if format!("{e:#}").contains("checks reported") => "[]".into(),
         Err(e) => return Err(e),
@@ -453,24 +420,12 @@ async fn candidate(
         Err(failed) if failed.is_empty() => {}
         Err(failed) => bail!("required check failed: {}", failed.join(", ")),
     }
-    let files = format!("repos/{}/pulls/{n}/files", s.repo);
-    let out = s
-        .gh(&[
-            "api",
-            "--paginate",
-            &files,
-            "--jq",
-            ".[] | .filename, (.previous_filename // empty)",
-        ])
-        .await?;
-    let files: Vec<String> = out.lines().map(String::from).collect();
+    let files = crate::forge::changed_paths(super::forge_of(s.gh), s.repo, n).await?;
     let alone = files.iter().any(|f| ALONE.iter().any(|a| f.starts_with(a)));
     let replays = admitted.cfg.merge.gate.as_deref();
     let reducer = replays.is_some_and(|g| g.ends_with("merge-gate.sh"))
         && files.iter().any(|f| in_reducer(f));
-    let args = ["pr", "view", &pr, "-R", s.repo, "--json", "isDraft"];
-    let draft: Value = serde_json::from_str(&s.gh(&args).await?)?;
-    if draft["isDraft"].as_bool() == Some(true) {
+    if crate::forge::is_draft(super::forge_of(s.gh), s.repo, n).await? {
         bail!("it is a draft");
     }
     Ok(Candidate {
@@ -915,6 +870,7 @@ mod tests {
     use super::*;
     use crate::batch::BatchPhase;
     use crate::event::{Actor, ActorKind, AgentRole, Level, ReviewVerdict, ReviewerNamed, Verdict};
+    use serde_json::Value;
 
     const ME: &str = "agent:h/s/lead";
     const ROOT: &str = "agent:h/s/root";
