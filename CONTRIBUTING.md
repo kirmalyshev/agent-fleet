@@ -299,14 +299,15 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
   [docs/GUIDE.md](docs/GUIDE.md#commands) from `agent-fleet --help`.
 - **The board in `web/` is built and committed.** `cargo build` embeds `src/board-next.html` and
   needs no Bun or Node. After a change in `web/`, run `bun install && bun run build && bun run test`
-  there (Bun, the version `web/package.json` names; the tests run on Node 22; the browser tests want
+  there (Bun, the version `web/package.json` names, runs the tests too, and `ON_NODE` in `web/test/shards.ts` takes them back to Node; the browser tests want
   `bun run --bun playwright install chromium` once) and commit the built files with it.
   Never merge those by hand: on a conflict take either side and build again (`agent-fleet
   merge` does this itself for an approved PR whose only conflicts are the files
   `.agent-fleet/rebuild.sh --list` names; a machine that merges needs that Bun). `bun run dev`
   serves the page against the hub in `AGENT_FLEET_HUB` (the first URL of a list). Use Astryx
   components and theme tokens, no CSS of our own; `bun run --bun astryx component <Name>` prints a
-  component's props.
+    component's props. `web/test/look.test.ts` counts the raw controls, colours and corners that
+  stand outside them and refuses more.
 - **WebKit on a Linux machine without its libraries** runs in Playwright's own image, whose tag is
   the `playwright` version of `web/package.json`. After `bun install` in `web/`, from the checkout:
   `docker run --rm --init --ipc=host --network none -u $(id -u):$(id -g) -e HOME=/tmp -e AGENT_FLEET_REQUIRE_WEBKIT=1 -v "$PWD":/work -w /work/web mcr.microsoft.com/playwright:v1.64.1-noble node test/shards.ts webkit`.

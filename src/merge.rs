@@ -1257,6 +1257,7 @@ async fn gate_output(
     stack: Option<&str>,
     pr: u64,
     say: &(dyn Fn(String) + Sync),
+    note: &Path,
 ) -> Result<std::process::Output> {
     let mut cmd = tokio::process::Command::new(script);
     cmd.arg(head)
@@ -1271,7 +1272,7 @@ async fn gate_output(
         None => cmd.env_remove("AGENT_FLEET_MERGE_STACK"),
     };
     scrub_git_env(&mut cmd);
-    grouped(cmd, &format!("the merge gate {gate}"), pr, say).await
+    grouped(cmd, &format!("the merge gate {gate}"), pr, say, Some(note)).await
 }
 
 /// `cmd` in a process group of its own, which is killed after `GATE_MAX`. Its end is the answer:
@@ -1283,6 +1284,7 @@ async fn grouped(
     what: &str,
     pr: u64,
     say: &(dyn Fn(String) + Sync),
+    note: Option<&Path>,
 ) -> Result<std::process::Output> {
     use tokio::io::AsyncReadExt;
     let mut child = cmd
@@ -1295,6 +1297,18 @@ async fn grouped(
         .spawn()
         .with_context(|| format!("{what} did not start"))?;
     let pgid = child.id();
+    if let (Some(note), Some(group)) = (note, pgid)
+        && let Some(started) = crate::platform::started(group)
+    {
+        // Unwritten, the gate is as unnoted as one of an older binary: it still runs.
+        let _ = std::fs::write(note, format!("{group} {} {pr}", started.timestamp()));
+    }
+    // Only where the gate's end is seen: a runner that is dropped or killed leaves the note.
+    let ended = || {
+        if let Some(note) = note {
+            let _ = std::fs::write(note, "");
+        }
+    };
     let (mut out, mut err) = (
         child.stdout.take().context("stdout")?,
         child.stderr.take().context("stderr")?,
@@ -1330,6 +1344,7 @@ async fn grouped(
     };
     let Ok(ran) = ran else {
         kill_group();
+        ended();
         bail!("#{pr}: {what} timed out (60 min); its process group was killed");
     };
     let (status, drained) = ran.with_context(|| what.to_string())?;
@@ -1362,6 +1377,7 @@ async fn grouped(
             }
         ));
     }
+    ended();
     Ok(std::process::Output {
         status,
         stdout: o,
@@ -1497,6 +1513,14 @@ async fn run_gate(
     .map_err(|e| anyhow!("git rev-parse in {}: {e}", checkout.display()))?;
     let lock = PathBuf::from(&common).join(GATE_LOCK);
     let _held = gate_lock(&lock, a.pr, on).await?;
+    let note = PathBuf::from(&common).join(GATE_NOTE);
+    if let Some((group, other)) = ownerless(&note) {
+        bail!(
+            "#{}: the gate of #{other} still runs though its merge is gone (process group {group}, noted in {}): wait for it, or end its processes with `agent-fleet kill <pid>`",
+            a.pr,
+            note.display()
+        );
+    }
     // Looked at only once `GATE_LOCK` is held: a host that takes it after this look sees this
     // gate running. Returning gives `GATE_LOCK` back.
     let update = PathBuf::from(common).join(UPDATE_LOCK);
@@ -1545,6 +1569,7 @@ async fn run_gate(
                 stack,
                 a.pr,
                 say,
+                &note,
             )
             .await
         }
@@ -1665,6 +1690,27 @@ const GATE_LOCK: &str = "agent-fleet-merge.lock";
 
 /// The lock a batch's runner holds in its checkout's git common dir for as long as it lives.
 const BATCH_LOCK: &str = "agent-fleet-batch.lock";
+
+/// Beside `GATE_LOCK`: the process group of the gate that runs, `<pgid> <leader's start> <pr>`,
+/// taken out when it ends. The lock is its runner's and goes free with it; a gate is in a group
+/// of its own and runs on.
+const GATE_NOTE: &str = "agent-fleet-merge.group";
+
+/// The group and PR of a noted gate that still runs. Asked while `GATE_LOCK` is held, so its
+/// runner is gone. A group with members keeps its number from being handed out, so only a
+/// leader that lives but started at another time is a stranger's.
+fn ownerless(note: &Path) -> Option<(u32, u64)> {
+    let note = std::fs::read_to_string(note).ok()?;
+    let mut words = note.split_whitespace();
+    let group: u32 = words.next()?.parse().ok()?;
+    let started: i64 = words.next()?.parse().ok()?;
+    let pr = words.next()?.parse().ok()?;
+    let reused =
+        crate::platform::started(group).is_some_and(|t| (t.timestamp() - started).abs() > 2);
+    // lint-allow(proof): signal 0 only asks whether the group has a member
+    let lives = group > 1 && unsafe { libc::kill(-(group as i32), 0) } == 0;
+    (lives && !reused).then_some((group, pr))
+}
 
 /// A gate not started because a host holds `UPDATE_LOCK` at this path.
 #[derive(Debug)]
@@ -5545,5 +5591,44 @@ prefix = \"s-\"
             Err(vec![]),
             "no required checks proves nothing"
         );
+    }
+}
+
+#[cfg(test)]
+mod ownerless_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt as _;
+
+    #[test]
+    fn a_noted_gate_counts_while_its_group_lives_and_is_no_strangers() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join(GATE_NOTE);
+        assert_eq!(ownerless(&note), None, "no gate ever ran");
+        let mut gate = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let group = gate.id();
+        let started = crate::platform::started(group).unwrap().timestamp();
+        std::fs::write(&note, format!("{group} {started} 7")).unwrap();
+        assert_eq!(ownerless(&note), Some((group, 7)));
+        std::fs::write(&note, format!("{group} {} 7", started - 600)).unwrap();
+        assert_eq!(ownerless(&note), None, "the number went to another process");
+        std::fs::write(&note, format!("{group} {started} 7")).unwrap();
+        gate.kill().unwrap();
+        gate.wait().unwrap();
+        assert_eq!(ownerless(&note), None, "it ended");
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_ends_takes_its_note_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let note = dir.path().join(GATE_NOTE);
+        let cmd = tokio::process::Command::new("true");
+        grouped(cmd, "a gate", 7, &|_| {}, Some(&note))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&note).unwrap_or_default(), "");
     }
 }

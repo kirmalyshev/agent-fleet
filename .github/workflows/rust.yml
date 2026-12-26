@@ -122,7 +122,10 @@ jobs:
   build-macos:
     # Every push to main, and a PR only when it asks with the label `mac` (#1751): a Mac host
     # takes only a published commit, and nothing is published unless this passed on it.
-    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')
+    # `!cancelled()`: GitHub asks a job's condition again when its run is cancelled, and lets the
+    # job run on while it holds. The label holds, so the newer run of a PR waited for the older
+    # one's whole Mac time (#1563).
+    if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) }}
     # Intel, while ARM runners cannot be had (#1433, as in #588). On `macos-26`, 8 of about 38
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
@@ -242,7 +245,7 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
+    # The tests run on Bun. Node stays one line away (`ON_NODE` in web/test/shards.ts).
     - uses: actions/setup-node@v4
       if: steps.change.outputs.skip != 'true'
       timeout-minutes: 5
@@ -300,7 +303,7 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
+    # The tests run on Bun. Node stays one line away (`ON_NODE` in web/test/shards.ts).
     - uses: actions/setup-node@v4
       timeout-minutes: 5
       with:
@@ -359,7 +362,7 @@ jobs:
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
-    # The tests run on Node.
+    # The tests run on Bun. Node stays one line away (`ON_NODE` in web/test/shards.ts).
     - uses: actions/setup-node@v4
       timeout-minutes: 5
       with:

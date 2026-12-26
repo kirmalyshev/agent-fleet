@@ -104,8 +104,9 @@ jobs:
 
   # On a version tag, and on a PR with the label `mac`. Not on every push to main: the Macs are
   # few, and nothing takes an unsigned .dmg from main.
+  # `!cancelled()`: as in rust.yml's build-macos, a cancel stops the job.
   bundle-macos:
-    if: startsWith(github.ref, 'refs/tags/') || contains(github.event.pull_request.labels.*.name, 'mac')
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || contains(github.event.pull_request.labels.*.name, 'mac')) }}
     runs-on: macos-26-intel
     # Built cold, on Intel (Dec 2026, four runs): the carried agent-fleet 9 to 20 min, the bundle
     # 4 to 7. The limits are about 1.4x the slowest. No cache: main builds none to read.

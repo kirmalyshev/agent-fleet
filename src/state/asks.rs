@@ -1112,13 +1112,8 @@ impl State {
 
 /// The rules under which a chat answer somebody else writes down may close a card (#2173): an
 /// allow list, so a rule of merge approval, deploy, money, deleting, sending outside or access,
-/// an unknown one and none all wait for a press. The names are `ask`'s (`cli/tasks.rs`).
-const CHAT_RULES: [&str; 4] = [
-    "my lead cannot decide this",
-    "personal or customer data",
-    "product choice",
-    "fleet settings or guards",
-];
+/// personal data, fleet settings, an unknown one and none all wait for a press. The names are `ask`'s (`cli/tasks.rs`).
+const CHAT_RULES: [&str; 2] = ["my lead cannot decide this", "product choice"];
 
 /// A command the operator is to run travels as a line of the ask's `context` (#1641), so it
 /// needs no event field: `$ <machine>: <command>`, or `$ <command>` written by hand. The board

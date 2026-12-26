@@ -43,6 +43,7 @@ pub(super) async fn merge_tree(
         &format!("{SCRIPT} --list"),
         a.pr,
         say,
+        None,
     )
     .await
     .map_err(|e| format!("{e:#}"))?;
@@ -208,7 +209,7 @@ async fn build_in(
             Err(e) => return Err(format!("remove {p}: {e}")),
         }
     }
-    let out = grouped(sh(script, tree, &[]), SCRIPT, a.pr, say)
+    let out = grouped(sh(script, tree, &[]), SCRIPT, a.pr, say, None)
         .await
         .map_err(|e| format!("{e:#}"))?;
     if !out.status.success() {

@@ -117,7 +117,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+// A test build takes `Cli::command` from `cli.rs`.
+#[cfg(not(test))]
+use clap::CommandFactory;
+use clap::{FromArgMatches, Parser, Subcommand};
 use serde_json::json;
 
 use cli::coordinator::machine_config;
@@ -684,11 +687,14 @@ async fn main() -> Result<()> {
                 stuck_act: *stuck_act,
                 scratch,
             };
-            if let Err(e) = crate::fleet_config::note_flags(&cfg.data_dir, &cfg.checkouts) {
-                eprintln!(
-                    "agent-fleet host: --repo flags not noted, `merge --batch` misses them: {e:#}"
-                );
-            }
+            // Held while this host runs; the exec of a self-update lets it go and takes it anew.
+            let _served = crate::fleet_config::note_flags(&cfg.data_dir, &cfg.checkouts)
+                .await
+                .inspect_err(|e| {
+                    eprintln!(
+                        "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
+                    )
+                });
             host_loops::run(cfg, ctx.client()?).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
@@ -1188,6 +1194,13 @@ async fn main() -> Result<()> {
                     &ctx.cli.instance,
                     now,
                 ));
+            }
+            if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance)
+                && let Some(sock) = cli::coordinator::herdr_socket().ok().map(mux::Mux::herdr)
+            {
+                let host = ctx.host_name();
+                let instance = &ctx.cli.instance;
+                f.extend(cli::coordinator::start_finding(&state, &host, instance, &d, &sock).await);
             }
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
