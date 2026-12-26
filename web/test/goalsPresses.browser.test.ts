@@ -496,7 +496,7 @@ test('while the hub reads its book, no number is drawn and the page says the hub
     for (const p of board.goals!.projects) delete p.decisions.made;
     await tab.route('**/board/goals/decisions*', route => route.fulfill({status: 503, json: {error: 'reading the log'}}));
     await tab.getByRole('link', {name: 'Decisions: 2 open', exact: true}).click();
-    await tab.getByText('The hub says: reading the log. Asking again.').waitFor();
+    await tab.getByText('The hub says: reading the log. Asking again.').first().waitFor();
   }, /503/));
 
 test('the Inbox’s lines of what was written down are struck out or cleared', () =>
