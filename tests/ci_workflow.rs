@@ -648,6 +648,22 @@ fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
     assert!(!webkit.contains("playwright-cache"));
     let script = include_str!("../scripts/playwright-install.sh");
     assert!(script.contains("limit=${PLAYWRIGHT_TRY_SECONDS:-90}\n"));
+    // A try is run again, so the script only installs: a test run until green would prove nothing.
+    for line in script
+        .lines()
+        .filter(|l| !l.starts_with('#') && l.contains(" bun "))
+    {
+        assert!(line.contains("bun run --bun playwright install"), "{line}");
+    }
+    // Both halves, both tries and the repair fit in the step, and the step and tests in the job.
+    let minutes = |from: &str| -> u64 {
+        let (_, rest) = from.split_once("timeout-minutes: ").unwrap();
+        rest.lines().next().unwrap().parse().unwrap()
+    };
+    let (_, install) = webkit.split_once("- name: Install WebKit\n").unwrap();
+    let step = minutes(install);
+    assert!(step * 60 >= 4 * (150 + 10) + 60, "{step}");
+    assert!(minutes(webkit) >= step + 3 + 2);
 }
 
 /// The install script with a `bun` that runs `body`, where `$n` is the try. Returns the exit
@@ -666,18 +682,25 @@ fn browser_install_of(args: &[&str], body: &str) -> (i32, String) {
         "#!/bin/sh\necho x >>'{0}/tries'\nn=$(wc -l <'{0}/tries')\n{body}\n",
         dir.display()
     );
-    // A child writes it: a descriptor held here would be shared by another test's fork.
-    let written = Command::new("sh")
-        .args([
-            "-c",
-            "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
-            "sh",
-            &bun,
-        ])
-        .arg(dir.join("bun"))
-        .status()
-        .unwrap();
-    assert!(written.success());
+    // The root's commands are written down, and only what `env` starts is run.
+    let sudo = format!(
+        "#!/bin/sh\necho \"$*\" >>'{0}/root'\n[ \"$1\" != env ] || exec \"$@\"\n",
+        dir.display()
+    );
+    for (name, body) in [("bun", bun), ("sudo", sudo)] {
+        // A child writes it: a descriptor held here would be shared by another test's fork.
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &body,
+            ])
+            .arg(dir.join(name))
+            .status()
+            .unwrap();
+        assert!(written.success());
+    }
     let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
     let status = Command::new("bash")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/playwright-install.sh"))
@@ -704,9 +727,15 @@ fn a_hung_or_failed_browser_download_gets_one_more_try_and_a_second_failure_is_r
     assert_eq!(browser_install("exit 7"), (1, "2".into()));
     let chromium = r#"[ "$*" = "run --bun playwright install --only-shell chromium" ]"#;
     assert_eq!(browser_install(chromium), (0, "1".into()));
-    let webkit = r#"[ "$*" = "run --bun playwright install --with-deps webkit" ]"#;
+    // With the system packages: they are one install, the browser another.
     let args = ["--with-deps", "webkit"];
-    assert_eq!(browser_install_of(&args, webkit), (0, "1".into()));
+    let webkit = r#"case "$*" in "run --bun playwright install-deps webkit"|"run --bun playwright install webkit") ;; *) exit 1 ;; esac"#;
+    assert_eq!(browser_install_of(&args, webkit), (0, "2".into()));
+    // The packages' first try hangs: the second starts, and the browser follows.
+    let hung = "[ $n != 1 ] || exec sleep 60";
+    assert_eq!(browser_install_of(&args, hung), (0, "3".into()));
+    // Both fail: red, and no download.
+    assert_eq!(browser_install_of(&args, "exit 3"), (1, "2".into()));
     // #1859: `apt-get` runs as root, out of the try's reach, and holds a lock the next try needs.
     // The first try leaves such a child; the second passes only once it is gone.
     let left = r#"d=${0%/*}; [ $n = 2 ] && { test -e "$d/done"; exit; }

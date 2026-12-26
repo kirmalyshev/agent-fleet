@@ -447,7 +447,8 @@ command of that page must be one the program in the Homebrew formula knows
 The test browser is cached by the Playwright version, and `scripts/playwright-install.sh` gives its
 download two tries of 90 s each. A second try waits until what the first started has ended.
 On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (installed by the same
-script, two tries of 150 s, not cached; without WebKit those tests are skipped) and, a second time,
+script, which gives the system packages two tries of 150 s, the second from
+another mirror, and the download two more; not cached; without WebKit those tests are skipped) and, a second time,
 the files `WEBKIT_TOO` in `web/test/shards.ts` names; and `test` runs
 `tests/two_hosts.rs`.
 CI must be green before a PR merges.
