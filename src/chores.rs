@@ -792,20 +792,10 @@ pub(crate) async fn nudge(
 
 /// Spawn what the queue's free seats allow, by running this binary's own `spawn` in the
 /// project checkout, so the queue goes through the same routing, caps and brief as a person.
-/// Whether `gh issue view --json state` says the issue is closed; `None` when it says nothing
-/// usable (the caller then does not spawn).
-fn closed_in(json: &[u8]) -> Option<bool> {
-    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
-    Some(v["state"].as_str()?.eq_ignore_ascii_case("closed"))
-}
-
-/// Whether the entry's issue is closed, asked of `gh` (`AGENT_FLEET_GH` names it), 20 s at most.
+/// Whether the entry's issue is closed, asked of its forge (`AGENT_FLEET_GH` names `gh`).
 async fn issue_closed(e: &Entry, gh: &str) -> Option<bool> {
     let (repo, n) = e.target.split_once('#')?;
-    let args = ["issue", "view", n, "-R", repo, "--json", "state"];
-    let c = tokio::process::Command::from(crate::forge::github::command(gh, &args).ok()?);
-    let out = crate::kill::limited(c, Wait::from_secs(20)).await.ok()?;
-    out.status.success().then(|| closed_in(&out.stdout))?
+    crate::forge::issue_closed(gh, repo, n).await
 }
 
 /// The arguments of the `agent-fleet spawn` that takes one queue entry.
@@ -1595,14 +1585,6 @@ mod tests {
         let h = holders(&st, t(0));
         let names: Vec<&str> = h.iter().map(|s| s.request.name.as_str()).collect();
         assert_eq!(names, ["fresh", "other"]);
-    }
-
-    #[test]
-    fn closed_issue_is_read_from_gh_state_and_unknown_is_not_closed() {
-        assert_eq!(closed_in(br#"{"state":"CLOSED"}"#), Some(true));
-        assert_eq!(closed_in(br#"{"state":"OPEN"}"#), Some(false));
-        assert_eq!(closed_in(b"{}"), None);
-        assert_eq!(closed_in(b"not json"), None);
     }
 
     #[test]
