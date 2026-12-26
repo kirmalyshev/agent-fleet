@@ -685,6 +685,11 @@ counted, never 0.
 
 ### What the cleanups freed
 
+A closed agent's scratch folder that the host's sweep may remove (`[sweep]
+remove_leftover_scratch`, off by default) stays at any age with a file named `keep`, also empty,
+in its root or in the root of a `scratchpad` in it; one with files of its own goes 30 days after
+its last write.
+
 The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
 for both. `agent-fleet stats --disk` prints
 the total, the days and the averages in a terminal.

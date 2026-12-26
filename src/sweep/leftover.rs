@@ -1,5 +1,6 @@
 //! #2288: the scratch folders of agents that are not up, which no other pass takes. A folder goes
 //! only when every condition holds; anything that cannot be read is "not known" and keeps it.
+//! One that holds files of its own goes too, `OWN_KEPT` after its last write (#2443).
 //! Every run writes the list of the folders with what keeps each, and changes nothing: they are
 //! removed only where the machine's `[sweep] remove_leftover_scratch` says so.
 
@@ -17,6 +18,10 @@ use crate::state::State;
 
 /// Nothing in the folder was written for this long.
 const IDLE: Duration = Duration::from_secs(4 * 24 * 3600);
+
+/// Nothing in a folder that holds files of its own was written for this long (#2443, the
+/// operator's decision).
+const OWN_KEPT: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// The list, in the host's data dir: names and paths of this machine, for its owner only.
 pub(crate) const LIST: &str = "leftover-scratch.tsv";
@@ -84,6 +89,32 @@ fn own_files(dir: &Path, in_scratchpad: bool) -> Option<(u64, u64)> {
         }
     }
     Some(sum)
+}
+
+/// The newest mtime or ctime of `dir` and of everything in it, links not followed: a file
+/// copied or unpacked yesterday may carry an old mtime, and ctime cannot be set back. `None`:
+/// not all of it could be read. `pad_kept` is set where a scratchpad in it is kept by name, by
+/// the scratchpad pass's own rule.
+fn newest_write(dir: &Path, pad_kept: &mut bool) -> Option<SystemTime> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    let ctime = SystemTime::UNIX_EPOCH
+        + Duration::new(
+            u64::try_from(meta.ctime()).ok()?,
+            u32::try_from(meta.ctime_nsec()).ok()?,
+        );
+    let mut newest = meta.modified().ok()?.max(ctime);
+    if meta.is_dir() {
+        *pad_kept |= dir.file_name().is_some_and(|n| n == "scratchpad") && super::kept_by_name(dir);
+        for e in std::fs::read_dir(dir).ok()? {
+            newest = newest.max(newest_write(&e.ok()?.path(), pad_kept)?);
+        }
+    }
+    Some(newest)
+}
+
+fn day(t: SystemTime) -> String {
+    DateTime::<Utc>::from(t).format("%Y-%m-%d").to_string()
 }
 
 /// The events `history` reads.
@@ -183,6 +214,11 @@ pub(crate) struct Ground<'a> {
     pub(crate) data_dir: &'a Path,
     pub(crate) history: &'a BTreeMap<String, Named>,
     pub(crate) probe: Prober,
+    /// The wall clock, asked again for each folder judged.
+    pub(crate) clock: fn() -> SystemTime,
+    /// The last pass may be at most this old for a pass to remove: else the clock may have
+    /// jumped, and everything only looks old.
+    pub(crate) gap: Duration,
 }
 
 /// What the log and the state hold against removing `dir`, the folder of `id`; `None` for
@@ -300,6 +336,8 @@ pub(crate) struct Row {
     pub(crate) went: String,
     /// `None`: nothing keeps it.
     pub(crate) kept: Option<String>,
+    /// When the files of its own stop keeping it, if that is what keeps it.
+    pub(crate) goes_on: Option<SystemTime>,
     /// `own_files`: how many and their bytes.
     pub(crate) own: Option<(u64, u64)>,
     pub(crate) repos: usize,
@@ -317,19 +355,30 @@ pub(crate) async fn judge(g: &Ground<'_>, s: &State, dir: &Path, id: &str) -> Ro
         let mut found = Found::new(unsafe { libc::geteuid() });
         let read = walk(&at, &mut found);
         let own = own_files(&at, false);
-        (found, read, own)
+        let mut pad_kept = false;
+        let newest = newest_write(&at, &mut pad_kept);
+        (found, read, own, newest, pad_kept)
     });
-    let (found, read, own) = walked.await.expect("walk panicked");
+    let (found, read, own, newest, pad_kept) = walked.await.expect("walk panicked");
     let repos: Vec<&PathBuf> = found.clones.iter().chain(&found.trees).collect();
     let mut kept = owned(g, s, dir, id, now);
+    let held = dir.join(super::scratchpad::KEEP).try_exists();
+    if kept.is_none() && !matches!(held, Ok(false)) {
+        kept = Some("a person keeps it: it holds a `keep`".into());
+    }
+    if kept.is_none() && pad_kept {
+        kept = Some("a person keeps it: a scratchpad in it holds a `keep`".into());
+    }
+    let time = (g.clock)();
     if kept.is_none() {
         kept = match &read {
             Err((at, why)) => Some(format!("not known: {}: {why}", at.display())),
             Ok(()) if found.foreign => Some("not known: another's file or a socket".into()),
-            Ok(()) => found
-                .newest
-                .is_none_or(|t| SystemTime::now().duration_since(t).unwrap_or_default() < IDLE)
-                .then(|| "written in the last 4 days".into()),
+            Ok(()) => match newest.map(|t| time.duration_since(t)) {
+                None => Some("not known: not all of it could be read".into()),
+                Some(Err(_)) => Some("a write in it is in the future".into()),
+                Some(Ok(age)) => (age < IDLE).then(|| "written in the last 4 days".into()),
+            },
         };
     }
     if kept.is_none() {
@@ -340,15 +389,23 @@ pub(crate) async fn judge(g: &Ground<'_>, s: &State, dir: &Path, id: &str) -> Ro
             }
         }
     }
+    let mut goes_on = None;
     if kept.is_none() {
-        kept = match own {
-            None => Some("not known: not all of it could be read".into()),
-            Some((0, _)) => None,
-            Some((n, bytes)) => Some(format!(
-                "holds {n} file{} of its own ({:.1} MB)",
-                if n == 1 { "" } else { "s" },
-                bytes as f64 / 1e6
-            )),
+        kept = match (own, newest) {
+            (None, _) | (_, None) => Some("not known: not all of it could be read".into()),
+            (Some((0, _)), _) => None,
+            (Some((n, bytes)), Some(newest)) => {
+                let on = newest + OWN_KEPT;
+                (time < on).then(|| {
+                    goes_on = Some(on);
+                    format!(
+                        "holds {n} file{} of its own ({:.1} MB), until {}",
+                        if n == 1 { "" } else { "s" },
+                        bytes as f64 / 1e6,
+                        day(on)
+                    )
+                })
+            }
         };
     }
     if kept.is_none() {
@@ -362,13 +419,14 @@ pub(crate) async fn judge(g: &Ground<'_>, s: &State, dir: &Path, id: &str) -> Ro
         name: crate::agent_id::short(id).to_string(),
         path: dir.to_path_buf(),
         bytes: super::measured_sizes(dir).await.disk,
-        last_write: read.is_ok().then_some(found.newest).flatten(),
+        last_write: read.is_ok().then_some(newest).flatten(),
         went: g
             .history
             .get(id)
             .and_then(|n| n.went.clone())
             .unwrap_or_else(|| "no down on record".into()),
         kept,
+        goes_on,
         own,
         test_repos: repos.iter().filter(|r| a_tests_name(r, dir)).count(),
         repos: repos.len(),
@@ -415,8 +473,65 @@ fn line(r: &Row) -> String {
     .join("\t")
 }
 
+/// What keeps a folder, without what names a path or a number.
+fn reason(kept: &str) -> &str {
+    if kept.starts_with("not known") {
+        "not known"
+    } else if kept.starts_with("holds work") {
+        "holds work"
+    } else if kept.starts_with("holds ") {
+        "files of its own"
+    } else {
+        kept
+    }
+}
+
+/// The pass in one line, no folder named: what would go, and how many stay for each reason.
+fn summary(rows: &[Row]) -> String {
+    let go: Vec<&Row> = rows.iter().filter(|r| r.kept.is_none()).collect();
+    let mut line = format!(
+        "leftover scratch: {} folders would go, {:.1} GB",
+        go.len(),
+        go.iter().map(|r| r.bytes).sum::<u64>() as f64 / 1e9
+    );
+    let writes = || go.iter().filter_map(|r| r.last_write);
+    if let (Some(oldest), Some(newest)) = (writes().min(), writes().max()) {
+        line += &format!(", last written {} to {}", day(oldest), day(newest));
+    }
+    if let Some(on) = rows.iter().filter_map(|r| r.goes_on).min() {
+        line += &format!("; the next goes on {}", day(on));
+    }
+    let mut stay: BTreeMap<&str, usize> = BTreeMap::new();
+    for why in rows.iter().filter_map(|r| r.kept.as_deref()) {
+        *stay.entry(reason(why)).or_default() += 1;
+    }
+    let stay: Vec<String> = stay.iter().map(|(why, n)| format!("{n} {why}")).collect();
+    if !stay.is_empty() {
+        line += &format!("; stay: {}", stay.join(", "));
+    }
+    line
+}
+
+/// What the list's lines that are no folder begin with.
+const PASSED: &str = "# pass at ";
+const SUMMED: &str = "# leftover scratch: ";
+
+/// The line of the last pass's sums, for `doctor`.
+pub(crate) fn summed(data_dir: &Path) -> Option<String> {
+    let list = std::fs::read_to_string(data_dir.join(LIST)).ok()?;
+    let line = list.lines().find(|l| l.starts_with(SUMMED))?;
+    Some(line["# ".len()..].to_string())
+}
+
+/// When the last pass wrote its list.
+fn passed(data_dir: &Path) -> Option<SystemTime> {
+    let list = std::fs::read_to_string(data_dir.join(LIST)).ok()?;
+    let secs = list.lines().find_map(|l| l.strip_prefix(PASSED))?;
+    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(secs.parse().ok()?))
+}
+
 /// Writes `rows` to the list, readable by this user only, replacing the last one.
-fn write(data_dir: &Path, rows: &[Row]) -> std::io::Result<()> {
+fn write(data_dir: &Path, rows: &[Row], at: SystemTime) -> std::io::Result<()> {
     let mut f = tempfile::NamedTempFile::new_in(data_dir)?;
     writeln!(
         f,
@@ -426,6 +541,11 @@ fn write(data_dir: &Path, rows: &[Row]) -> std::io::Result<()> {
     for r in rows {
         writeln!(f, "{}", line(r))?;
     }
+    let secs = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    writeln!(f, "{PASSED}{}", secs.as_secs())?;
+    writeln!(f, "# {}", summary(rows))?;
     let with: Vec<_> = rows.iter().filter(|r| r.repos > 0).collect();
     writeln!(
         f,
@@ -466,8 +586,19 @@ pub(crate) async fn sweep_leftover_scratch(
     for (dir, id) in candidates(base, g, &s) {
         rows.push(judge(g, &s, &dir, &id).await);
     }
-    write(g.data_dir, &rows)?;
+    let now = (g.clock)();
+    let steady = passed(g.data_dir)
+        .is_some_and(|last| now.duration_since(last).is_ok_and(|ago| ago <= g.gap));
+    write(g.data_dir, &rows, now)?;
+    eprintln!("agent-fleet host: {}", summary(&rows));
     if !remove {
+        return Ok(());
+    }
+    if !steady {
+        eprintln!(
+            "agent-fleet host: leftover scratch: nothing removed by this pass: the last one is \
+             not recent, so the clock may have jumped"
+        );
         return Ok(());
     }
     for r in rows.iter().filter(|r| r.kept.is_none()) {
@@ -483,9 +614,10 @@ pub(crate) async fn sweep_leftover_scratch(
                 rep.cleared
                     .add(None, crate::cleared::TEMPORARY, again.bytes);
                 rep.removed.push(format!(
-                    "{} ({:.1} GB)",
+                    "{} ({:.1} GB, last written {})",
                     r.path.display(),
-                    again.bytes as f64 / 1e9
+                    again.bytes as f64 / 1e9,
+                    again.last_write.map_or_else(|| "unknown".into(), day)
                 ));
             }
             Err(e) => rep.keep(
@@ -606,6 +738,8 @@ mod tests {
         /// A worktree that is still there.
         standing_tree: PathBuf,
         events: Vec<Event>,
+        clock: fn() -> SystemTime,
+        gap: Duration,
     }
 
     impl Fixture {
@@ -623,6 +757,10 @@ mod tests {
                 data,
                 standing_tree,
                 events: Vec::new(),
+                // Past `IDLE` and under `OWN_KEPT`: ctime cannot be set back, so the pass
+                // is told a later time.
+                clock: || SystemTime::now() + IDLE * 2,
+                gap: Duration::from_secs(3600),
             }
         }
 
@@ -648,6 +786,8 @@ mod tests {
                 data_dir: &self.data,
                 history: &history,
                 probe,
+                clock: self.clock,
+                gap: self.gap,
             };
             let state = || Some(State::fold(&self.events));
             let mut rep = super::super::Report::default();
@@ -663,6 +803,17 @@ mod tests {
                 .collect()
         }
     }
+
+    /// Makes `file`, its mtime `after` from the real now: under a test's later clock, that
+    /// long less than the clock's distance ago.
+    fn written(file: &Path, after: Duration) {
+        std::fs::write(file, "x").unwrap();
+        let at = SystemTime::now() + after;
+        let open = std::fs::File::options().write(true).open(file).unwrap();
+        open.set_modified(at).unwrap();
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
 
     #[tokio::test]
     async fn every_condition_keeps_its_folder() {
@@ -727,7 +878,7 @@ mod tests {
         put(&f.closed("note"), "notes");
         age(&f.base);
         let fresh = f.closed("fresh");
-        std::fs::write(fresh.join("now"), "x").unwrap();
+        written(&fresh.join("now"), IDLE * 2 - Duration::from_secs(3600));
 
         let kept = f.run(idle(), false).await;
         let mode = std::fs::metadata(&locked).unwrap().permissions().mode() & 0o777;
@@ -802,5 +953,111 @@ mod tests {
         assert!(free.exists(), "listing only");
         f.run(idle(), true).await;
         assert!(!free.exists() && unknown.exists());
+    }
+
+    fn at_29_days() -> SystemTime {
+        SystemTime::now() + DAY * 29
+    }
+
+    fn at_31_days() -> SystemTime {
+        SystemTime::now() + DAY * 31
+    }
+
+    #[tokio::test]
+    async fn own_files_keep_a_folder_for_30_days_after_the_last_write_anywhere() {
+        let mut f = Fixture::new();
+        let note = f.closed("note");
+        put(&note, "notes");
+        // An old mtime with a ctime of now, as of a file unpacked today.
+        age(&f.base);
+        let deep = f.closed("deep");
+        std::fs::create_dir_all(deep.join("a/b")).unwrap();
+        written(&deep.join("a/b/late"), DAY * 30);
+        let ahead = f.closed("ahead");
+        written(&ahead.join("later"), DAY * 40);
+        f.clock = at_29_days;
+        let kept = f.run(idle(), true).await;
+        assert!(kept["note"].contains("until "), "{kept:?}");
+        f.clock = at_31_days;
+        let kept = f.run(idle(), false).await;
+        assert_eq!(kept["note"], WOULD_GO);
+        assert!(kept["deep"].contains("last 4 days"), "{kept:?}");
+        assert!(kept["ahead"].contains("in the future"), "{kept:?}");
+        assert!(note.exists(), "the switch is off");
+        let sums = summed(&f.data).unwrap();
+        assert!(sums.contains("1 folders would go"), "{sums}");
+        assert!(sums.contains("1 a write in it is in the future"), "{sums}");
+        assert!(!sums.contains("note"), "{sums}");
+        f.run(idle(), true).await;
+        assert!(!note.exists() && deep.exists() && ahead.exists());
+    }
+
+    #[tokio::test]
+    async fn what_is_never_taken_stays_at_31_days() {
+        let mut f = Fixture::new();
+        f.clock = at_31_days;
+        let held = f.closed("kept");
+        std::fs::write(held.join("keep"), "").unwrap();
+        let pad = "claude-1001/s/x/scratchpad";
+        put(&f.closed("pad-kept"), &format!("{pad}/keep"));
+        // No keep by the scratchpad pass's rule either: these go.
+        put(&f.closed("deeper"), &format!("{pad}/sub/keep"));
+        put(&f.closed("longer"), &format!("{pad}/keep.txt"));
+        put(&f.closed("inner"), "sub/keep");
+        f.folder("live");
+        f.events.push(up("live"));
+        f.folder("lost");
+        f.events
+            .extend([up("lost"), down("lost", "gone from herdr")]);
+        f.closed("lead");
+        let role = json!({ "agent": id("lead"), "level": "domain-lead" });
+        f.events.push(event("agent.role", None, role));
+        f.closed("record");
+        std::fs::create_dir_all(f.data.join("starts/s")).unwrap();
+        std::fs::write(f.data.join("starts/s/record.json"), "{}").unwrap();
+        f.closed("spawning");
+        f.events.push(spawn("spawning", None));
+        f.closed("tree");
+        let tree = f.standing_tree.clone();
+        f.events.push(spawn("tree", Some(&tree)));
+        f.closed("tasked");
+        f.events
+            .push(event("task.created", Some("t1"), json!({ "title": "t" })));
+        let assigned = json!({ "agent": id("tasked") });
+        f.events.push(event("task.assigned", Some("t1"), assigned));
+        repo(&f.closed("ahead").join("clone"), false);
+        let socket = f.closed("socket").join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        put(&f.closed("note"), "notes");
+        let kept = f.run(idle(), false).await;
+        let names = [
+            "kept", "pad-kept", "lost", "lead", "record", "spawning", "tree", "tasked", "ahead",
+            "socket",
+        ];
+        for name in names {
+            assert_ne!(kept[name], WOULD_GO, "{name}");
+        }
+        assert!(kept["kept"].contains("it holds a `keep`"), "{kept:?}");
+        assert!(kept["pad-kept"].contains("a scratchpad in it"), "{kept:?}");
+        f.run(idle(), true).await;
+        for name in names.into_iter().chain(["live"]) {
+            assert!(f.base.join("s").join(name).exists(), "{name}");
+        }
+        for name in ["note", "deeper", "longer", "inner"] {
+            assert!(!f.base.join("s").join(name).exists(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pass_after_a_gap_removes_nothing() {
+        let mut f = Fixture::new();
+        let free = f.closed("free");
+        f.run(idle(), true).await;
+        assert!(free.exists(), "no pass before it");
+        f.clock = at_31_days;
+        f.run(idle(), true).await;
+        assert!(free.exists(), "the clock jumped");
+        f.run(idle(), true).await;
+        assert!(!free.exists());
     }
 }
