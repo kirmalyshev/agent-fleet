@@ -27,6 +27,9 @@ pub(in crate::hub) struct Decision {
     words: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     noted: Option<Noted>,
+    /// The agent of an answer to its team, which is no decision of the person.
+    #[serde(rename = "answeredBy", skip_serializing_if = "Option::is_none")]
+    answered_by: Option<String>,
     at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<u32>,
@@ -184,6 +187,7 @@ impl<'a> Read<'a> {
                 by: who(&e.by),
                 said: said(e),
             }),
+            answered_by: (e.whose() == Whose::Agent).then(|| e.by.clone()),
             at: e.at,
             version,
             changes: changes.map(|c| Changes {

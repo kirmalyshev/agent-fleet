@@ -133,3 +133,32 @@ fn a_comment_says_who_marked_it_and_a_goal_shows_its_newest_three() {
     let words: Vec<_> = newest.iter().map(|d| d.words.as_str()).collect();
     assert_eq!((words, all), (vec!["d", "c", "b"], 4));
 }
+
+#[test]
+fn an_answer_of_a_lead_says_who_gave_it() {
+    let mut l = Log::new();
+    let worker = "agent:h/s/worker";
+    let up = json!({"agent": worker, "host": "h", "state": "idle", "pane": "w2"});
+    l.say("host:h", "agent.up", up, None);
+    let role = json!({"agent": worker, "level": "implementer", "lead": LEAD});
+    l.say(LEAD, "agent.role", role, None);
+    let ask = l.say(
+        worker,
+        "ask.raised",
+        json!({"question": "q", "addressee": LEAD}),
+        None,
+    );
+    let answer = json!({"answer": "do it", "msg": ask});
+    let answer = l.say(LEAD, "ask.answered", answer, Some(&ask));
+    l.note("mine", None, json!({}));
+    let leads = l.page(true);
+    let theirs = &leads["groups"][0]["decisions"][0];
+    assert_eq!(theirs["id"], answer.as_str());
+    assert_eq!(theirs["answeredBy"], LEAD);
+    let persons = l.page(false);
+    assert!(
+        persons["groups"][0]["decisions"][0]
+            .get("answeredBy")
+            .is_none()
+    );
+}
