@@ -137,7 +137,6 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         "web",
         "host-install",
         "binary",
-        "binary-macos",
     ];
     let green = needs.map(|n| format!("      needs.{n}.result == 'success'"));
     let condition = format!(
@@ -165,7 +164,11 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         let lines = job.lines().filter(|l| !l.trim_start().starts_with('#'));
         lines.collect::<Vec<_>>().join("\n")
     };
-    let binaries = [job(&text, "binary"), job(&text, "binary-macos")];
+    let nightly = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/mac-binary.yml"),
+    )
+    .unwrap();
+    let binaries = [job(&text, "binary"), job(&nightly, "binary")];
     for binary in binaries {
         assert!(
             binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
@@ -177,14 +180,12 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
             "the shipped binary is not built incrementally"
         );
     }
-    // The macOS one only for a commit whose macOS tests passed. A skipped or replaced
-    // `build-macos` skips it, and `publish` asks for both programs.
-    for line in [
-        "    needs: build-macos\n",
-        "    if: ${{ !cancelled() && github.event_name == 'push' && needs.build-macos.result == 'success' }}\n",
-    ] {
-        assert!(binaries[1].contains(line), "{line}");
+    // #1563: the Mac one holds no push up: nightly, or by hand, and the leads hear of a red one.
+    for line in ["\n  schedule:\n", "\n  workflow_dispatch:\n"] {
+        assert!(nightly.contains(line), "{line}");
     }
+    assert!(!nightly.contains(": write"));
+    assert!(publish.contains("It holds no Mac program"));
     for own in ["checkout", "cargo ", "rustup"] {
         for writer in [publish, prune] {
             assert!(
@@ -266,9 +267,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 #[test]
 fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     let text = workflow();
-    assert_eq!(text.matches("runs-on: macos").count(), 2);
-    // The arm64 binary takes the second place, on a push only and after the first.
-    assert!(job(&text, "binary-macos").contains("    needs: build-macos\n"));
+    assert_eq!(text.matches("runs-on: macos").count(), 1);
     let binary = job(&text, "binary");
     assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
     // The web tests' two machines are Linux.
@@ -658,6 +657,19 @@ fn publish_asks_github_first_and_skips_only_a_refusal_of_a_commit_behind_main() 
 #[test]
 fn the_cleanup_of_builds_never_deletes_a_release() {
     assert!(job(&workflow(), "publish").contains("select(.tagName | startswith(\"build-\"))"));
+}
+
+/// A Mac takes a release only when its commit has a `build-` tag (`update.rs`).
+#[test]
+fn the_cleanup_of_builds_keeps_that_of_every_released_commit() {
+    let text = workflow();
+    let publish = job(&text, "publish");
+    for part in [
+        "| .commit.sha')",
+        "case \"$released\" in *\"${tag#build-}\"*) continue ;; esac",
+    ] {
+        assert!(publish.contains(part), "{part}");
+    }
 }
 
 /// #1563: a closed PR's run is cancelled through its own concurrency group, never a run of main.

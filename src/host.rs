@@ -2019,9 +2019,7 @@ impl Host {
                 .filter(mine)
                 .filter(|k| k.state.repo == repo)
                 .map(|k| k.state.path.as_str());
-            let listed: Option<Vec<&str>> = found
-                .as_ref()
-                .map(|f| f.iter().map(|w| w.path.as_str()).collect());
+            let listed: Option<Vec<&str>> = found.as_ref().map(|f| f.paths().collect());
             for path in scan::gone_trees(ours, listed.as_deref()) {
                 self.publish(self.presence(Known::WorktreeGone(WorktreeGone {
                     host: self.cfg.host.clone(),
@@ -2035,19 +2033,32 @@ impl Host {
                 unanswered.insert(repo);
                 continue;
             };
-            for w in &found {
+            for w in &found.states {
                 let key = crate::state::worktree_key(&w.host, &w.path);
                 if known.get(&key).map(|k| &k.state) != Some(w) {
                     self.publish(self.presence(Known::WorktreeState(w.clone())))
                         .await;
                 }
             }
-            all.extend(found.iter().map(worktree_ground));
-            for w in &found {
-                let (p, linked) = worktree_ground(w);
+            // A tree whose git did not answer is there all the same, for every proof below.
+            let states = found.states.iter();
+            let trees = states.map(|w| (worktree_ground(w), &w.branch)).chain(
+                found
+                    .stateless()
+                    .map(|(path, branch)| (tree_ground(path, &repo), branch)),
+            );
+            for ((path, linked), branch) in trees {
                 if linked {
-                    named.insert(p, w.branch.clone());
+                    named.insert(path.clone(), branch.clone());
                 }
+                all.push((path, linked));
+            }
+            // A silent tree nothing recorded is in no fold: this scan must not prove it gone.
+            let unrecorded = |(path, _): &(String, Option<String>)| {
+                !known.contains_key(&crate::state::worktree_key(&self.cfg.host, path))
+            };
+            if found.silent.iter().any(unrecorded) {
+                unanswered.insert(repo);
             }
         }
         (repo_list, all, named, unanswered, herdr)
@@ -5292,25 +5303,39 @@ pub(crate) mod tests {
         assert_eq!(usage.session.as_deref(), Some(session.as_str()));
     }
 
+    /// Moves agent `a` to a pane no other test and no other test run has, and names it.
+    /// `behind::look` reads every process of the machine and says nothing where two claim one
+    /// pane, so a program another test starts for the same pane takes the answer away (#2134).
+    async fn own_pane(host: &Arc<Host>) -> String {
+        static PANES: AtomicU64 = AtomicU64::new(0);
+        let n = PANES.fetch_add(1, Ordering::Relaxed);
+        let pane = format!("w:{}-{n}", std::process::id());
+        host.agent_down("w:1", "agent left the pane").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up(&pane, &info).await;
+        pane
+    }
+
     /// #1968: the sample says what the pane's program is behind.
     #[tokio::test]
     async fn a_usage_sample_says_what_the_panes_program_is_behind() {
         let root = tempfile::tempdir().unwrap();
         let (versions, bin) = crate::behind::tests::install(root.path(), &["2.0.0"], "2.0.0");
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        let pane = own_pane(&host).await;
         let env = [
             ("HERDR_SESSION", "s"),
-            ("HERDR_PANE_ID", "w:1"),
+            ("HERDR_PANE_ID", pane.as_str()),
             ("PATH", bin.as_str()),
         ];
         let program = crate::platform::running::Running::copy(&versions.join("1.0.0"), &env);
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
-        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": pane.as_str(), "agent": "claude",
             "agent_status": "idle", "cwd": "/w/old" })];
         fake.shell_pids
             .lock()
             .unwrap()
-            .insert("w:1".into(), u64::from(program.0.id()));
+            .insert(pane.clone(), u64::from(program.0.id()));
         host.scan_once(
             &mut HashMap::new(),
             &mut Default::default(),
@@ -5336,14 +5361,15 @@ pub(crate) mod tests {
     async fn a_scan_says_why_an_agent_behind_is_not_restarted() {
         let root = tempfile::tempdir().unwrap();
         let (versions, bin) = crate::behind::tests::install(root.path(), &["2.0.0"], "2.0.0");
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let pane = own_pane(&host).await;
         let env = [
             ("HERDR_SESSION", "s"),
-            ("HERDR_PANE_ID", "w:1"),
+            ("HERDR_PANE_ID", pane.as_str()),
             ("PATH", bin.as_str()),
         ];
         let program = crate::platform::running::Running::copy(&versions.join("1.0.0"), &env);
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
         let mut procs = scan::Procs::default();
         let p = crate::platform::Proc {
             ppid: 1,
@@ -5377,6 +5403,84 @@ pub(crate) mod tests {
         .unwrap();
         let at = host.scanned_at.lock().unwrap().expect("a scan time");
         assert!(at >= before && at <= Utc::now());
+    }
+
+    /// #2370: a listed tree whose git does not answer is there for every proof of the scan; one
+    /// with no record holds the scan time back, since the fold does not have it.
+    #[tokio::test]
+    async fn a_tree_whose_git_does_not_answer_counts_for_the_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().canonicalize().unwrap();
+        // A broken index: `git worktree list` names the tree, `git status` there fails.
+        let made = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "git init -q -b main r && cd r && git -c user.name=t -c user.email=t@t commit -q \
+                 --allow-empty -m base && git worktree add -q ../w -b wip && cd ../w \
+                 && echo broken > ../r/.git/worktrees/w/index && git init -q -b main ../empty",
+            ])
+            .current_dir(&at)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let repo = at.join("r").display().to_string();
+        let tree = at.join("w").display().to_string();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let mut state = State::default();
+        for recorded in [false, true] {
+            if recorded {
+                let seen = WorktreeState {
+                    host: "h".into(),
+                    path: tree.clone(),
+                    repo: repo.clone(),
+                    branch: Some("wip".into()),
+                    head: "0".repeat(40),
+                    unpushed: 1,
+                    dirty: 1,
+                    dirty_submodules: 0,
+                    files: Vec::new(),
+                    last_commit: Utc::now(),
+                    herdr: false,
+                    in_main: false,
+                };
+                let by = Actor {
+                    kind: ActorKind::Host,
+                    id: "h".into(),
+                };
+                let event = Envelope::new(by, "p", Known::WorktreeState(seen));
+                state.apply(&event.into_event());
+            }
+            let repos = BTreeSet::from([repo.clone()]);
+            let mine = |k: &&crate::state::Worktree| k.state.host == "h";
+            let (_, all, named, unanswered, _) = host
+                .scan_worktrees(
+                    repos,
+                    &state,
+                    &state.worktrees,
+                    mine,
+                    &mut Default::default(),
+                )
+                .await;
+            assert!(all.contains(&(tree.clone(), true)), "{all:?}");
+            assert_eq!(named[&tree].as_deref(), Some("wip"));
+            assert_eq!(unanswered.contains(&repo), !recorded, "{recorded}");
+        }
+        // No commit yet is an answer: listed, and the scan time moves.
+        let empty = at.join("empty").display().to_string();
+        let repos = BTreeSet::from([empty.clone()]);
+        let mine = |_: &&crate::state::Worktree| true;
+        let (_, all, _, unanswered, _) = host
+            .scan_worktrees(
+                repos,
+                &State::default(),
+                &BTreeMap::new(),
+                mine,
+                &mut Default::default(),
+            )
+            .await;
+        assert!(all.contains(&(empty, false)), "{all:?}");
+        assert!(unanswered.is_empty(), "{unanswered:?}");
     }
 
     /// #262: a scan where herdr could not list a pane's processes judges no hog, so a stale

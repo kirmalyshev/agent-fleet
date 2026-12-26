@@ -204,13 +204,7 @@ fn main() -> Result<()> {
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // The coordinator in its chat has no pane to name its session: the seat does, for every
     // command that asks the environment.
-    let paths = Paths::resolve(&cli.instance).ok();
-    if let Some(paths) = &paths
-        && matches!(cli.cmd, Cmd::Hook { .. })
-    {
-        seat::hooked(&paths.dir, seat::var);
-    }
-    if let Some(paths) = paths
+    if let Ok(paths) = Paths::resolve(&cli.instance)
         && let Some(place) = seat::coordinator_chat(&paths.dir, seat::var)
     {
         // SAFETY: as above.
@@ -234,6 +228,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         && let Some(name) = cli::chat::instance_for(repo)?
     {
         cli.instance = name;
+    }
+    // Every command reads `[forge]` (#2141): nothing is dispatched before this line, and
+    // tests/forge_gate.rs holds it so.
+    if let Ok(paths) = Paths::resolve(&cli.instance) {
+        forge::read_from(fleet_config::machine_dir(&cli.instance), paths.dir);
     }
     if let Cmd::Api { cmd } = &cli.cmd {
         match cmd {
@@ -259,6 +258,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         // the bash guard and the wrapped status line run even when the instance directory
         // cannot be made.
         let paths = Paths::from_env(&cli.instance).ok();
+        if let Some(paths) = &paths {
+            seat::hooked(&paths.dir, seat::var);
+        }
         match cmd {
             HookCmd::Bash { grok } => {
                 let mut input = String::new();
@@ -489,6 +491,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         remove,
         repo,
         checkout,
+        no_forge,
         program,
         session,
         port,
@@ -498,6 +501,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         let answers = cli::onboard::Answers {
             repo: repo.clone(),
             checkout: checkout.clone(),
+            no_forge: *no_forge,
             program: program.clone(),
             session: session.clone(),
             port: *port,
@@ -515,10 +519,6 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         paths: Paths::from_env(&cli.instance)?,
         cli,
     };
-    forge::read_from(
-        fleet_config::machine_dir(&ctx.cli.instance),
-        ctx.paths.dir.clone(),
-    );
     // `repo sample` with nothing to print or write is a spawn with the brief in the binary.
     if let Cmd::Repo {
         cmd: RepoCmd::Sample {
@@ -585,6 +585,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 );
             }
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
+            // Started by a limited agent's command, the hub would end with it (#2216).
+            limits::leave("hub", &ctx.paths.dir);
             // A broken fleet.toml never keeps the hub down: the switch is off then.
             let switches = match crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| crate::fleet_config::hub_config(&d))
@@ -655,6 +657,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             waiting_min,
             stuck_act,
         } => {
+            // Before the host hides itself: after that it cannot set its own score (#2216).
+            limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
             let config_dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {

@@ -438,8 +438,8 @@ jobs:
         chmod +x "$RUNNER_TEMP/herdr/herdr"
         PATH="$RUNNER_TEMP/herdr:$PATH" scripts/setup-e2e.sh target/debug/agent-fleet
 
-  # The programs a machine can install instead of compiling (#1370): Linux here, macOS in
-  # `binary-macos`. A host's own command plus
+  # The program a machine can install instead of compiling (#1370): Linux only. The Mac one is
+  # built by a release, and nightly in `mac-binary.yml` (#1563). A host's own command plus
   # `--target`, so the same profile and features. No dependency cache and no third-party action:
   # these run with the agents' rights. Beside the tests, not after them, so they cost no time.
   binary:
@@ -483,47 +483,6 @@ jobs:
         if-no-files-found: error
         retention-days: 1
 
-  # The macOS one, only for a commit whose macOS tests passed: built for every push, it mostly had
-  # none to be published with, as a newer push replaced them while they waited, and it held a Mac
-  # that PRs waited for (#1563). A Mac of its own all the same: what the tests ran or left there
-  # must not reach a program the machines run. Built on Intel: an arm64 runner did not come within
-  # 19 minutes (tests/ci_workflow.rs).
-  binary-macos:
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.build-macos.result == 'success' }}
-    needs: build-macos
-    runs-on: macos-26-intel
-    timeout-minutes: 30
-    env:
-      TARGET: aarch64-apple-darwin
-      # The binary the hosts run is not built incrementally.
-      CARGO_INCREMENTAL: "0"
-    steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      timeout-minutes: 3
-      with:
-        persist-credentials: false
-    - name: Downloads, tried three times
-      timeout-minutes: 10
-      run: scripts/ci-downloads.sh "$TARGET"
-    - name: Build
-      timeout-minutes: 25
-      run: |
-        cargo install --locked --path . --root out --target "$TARGET"
-    # It cannot run here: the host that installs it asks its `--version` (update.rs).
-    - name: It is this commit for this target
-      timeout-minutes: 1
-      run: |
-        file out/bin/agent-fleet | tee /dev/stderr | grep -qE 'Mach-O 64-bit .*arm64'
-        grep -aqF "$GITHUB_SHA" out/bin/agent-fleet
-        mv out/bin/agent-fleet "agent-fleet-$TARGET"
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      timeout-minutes: 3
-      with:
-        name: agent-fleet-aarch64-apple-darwin
-        path: agent-fleet-aarch64-apple-darwin
-        if-no-files-found: error
-        retention-days: 1
-
   # Only a commit whose checks are all green is published. The one job that may write: it runs no
   # code of the crate or its dependencies.
   publish:
@@ -534,9 +493,8 @@ jobs:
       needs.build-macos.result == 'success' &&
       needs.web.result == 'success' &&
       needs.host-install.result == 'success' &&
-      needs.binary.result == 'success' &&
-      needs.binary-macos.result == 'success'
-    needs: [clippy, test, build-macos, web, host-install, binary, binary-macos]
+      needs.binary.result == 'success'
+    needs: [clippy, test, build-macos, web, host-install, binary]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -584,17 +542,24 @@ jobs:
         if [ "$draft" = true ]; then gh release delete "build-$GITHUB_SHA" --yes; fi
         if ! gh release create "build-$GITHUB_SHA" agent-fleet-* --target "$GITHUB_SHA" \
           --prerelease --latest=false --title "Build of main at ${GITHUB_SHA::8}" \
-          --notes "Made by CI for self-update, not a product release. Check one with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
+          --notes "Made by CI for self-update, not a product release. It holds no Mac program: a release has one. Check the file with: gh attestation verify <file> --repo $GITHUB_REPOSITORY"
         then
           if behind; then skip; fi
           exit 1
         fi
+    # And that of every released commit: without its `build-` tag no Mac takes a release
+    # (`update.rs`).
     - name: Keep the newest 20
       timeout-minutes: 3
       run: |
+        released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/tags" --jq '.[]
+          | select(.name | test("^v?[0-9]+[.][0-9]+[.][0-9]+$")) | .commit.sha')
         gh release list --limit 200 --json tagName,createdAt --jq '[.[]
           | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[20:][].tagName' |
-        while read -r tag; do gh release delete "$tag" --yes --cleanup-tag; done
+        while read -r tag; do
+          case "$released" in *"${tag#build-}"*) continue ;; esac
+          gh release delete "$tag" --yes --cleanup-tag
+        done
 
   # Each push to main saves a full set of Rust caches, so a few merges fill the 10 GB and the one
   # read least, the Mac's, is dropped (#1563). Only the newest 2 of each job stay. It may delete,

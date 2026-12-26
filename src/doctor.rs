@@ -1254,9 +1254,7 @@ pub fn ci_findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     s.ci.iter()
         .filter_map(|(repo, h)| {
             let c = h.slower(now)?;
-            let job = c.job.map_or(String::new(), |(j, more)| {
-                format!("; {j} grew most (+{more} s)")
-            });
+            let job = c.why.map_or(String::new(), |why| format!("; {why}"));
             Some(finding(
                 "slow-ci",
                 repo.clone(),
