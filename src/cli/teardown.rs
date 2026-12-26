@@ -152,23 +152,37 @@ async fn give_up_there(ctx: &Ctx, on: &str, wt: &str) -> Result<()> {
     if !std::path::Path::new(wt).is_absolute() {
         bail!("{wt}: give the full path of the tree on {on}");
     }
-    // As `sweep`: a shell outside a pane asks as this machine's host.
+    // Who asks is the proof that lets a tree go, as for the local form: the pane's agent, never
+    // what `--as` or `AGENT_FLEET_AGENT` says, else this machine's host.
     let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"));
-    let by = match ctx.me().await {
-        Ok(a) => a,
-        Err(e) if in_pane => return Err(e),
-        Err(_) => Actor {
+    let host = ctx.host_name();
+    let by = match crate::signal::who(&host).await {
+        Some((id, _)) => Actor {
+            kind: ActorKind::Agent,
+            id,
+        },
+        None if in_pane || crate::seat::marked() => {
+            bail!("who is asking? the agent of this pane cannot be read")
+        }
+        None => Actor {
             kind: ActorKind::Host,
-            id: format!("host:{}", ctx.host_name()),
+            id: format!("host:{host}"),
         },
     };
+    let client = ctx.client()?;
+    // As `sweep`: a host that is down, or mistyped, is said now and not after the whole wait.
+    let now = chrono::Utc::now();
+    if (client.state().await?.hosts.get(on))
+        .is_none_or(|h| now - h.ts >= chrono::Duration::minutes(3))
+    {
+        bail!("host {on} has not reported in the last 3 minutes");
+    }
     let body = Known::GiveupRequested(crate::event::GiveupRequested {
         host: on.into(),
         path: wt.into(),
     });
     let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
     eprintln!("asked {on}; waiting for its answer");
-    let client = ctx.client()?;
     let poll = std::time::Duration::from_secs(2);
     let Some(got) = wait_giveup(|| client.state(), &id, poll, GIVEUP_ANSWER).await? else {
         bail!("{on} has not answered: is its host agent up? Request {id}");

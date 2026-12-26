@@ -728,7 +728,7 @@ pub(crate) enum Cmd {
         give_up: bool,
         /// With --give-up: the tree is on this other host. Asks that host through the hub, waits
         /// for its answer and prints it; the path is that machine's. It judges the asker by the
-        /// same record, and --as counts here.
+        /// same record: the agent of this pane, else this machine's host. --as is not read.
         #[arg(long, requires = "give_up", value_name = "HOST")]
         host: Option<String>,
         /// What to do with real uncommitted changes: delete, keep, or stash.
