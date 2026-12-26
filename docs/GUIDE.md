@@ -941,6 +941,33 @@ The hub warns at start when it cannot run `gh`.
 while :; do agent-fleet host --herdr-socket <socket> --session <name>; [ $? = 75 ] || break; done
 ```
 
+### The hub's and the host's own log file
+
+Off by default. With this in the machine's `fleet.toml`, each daemon writes what it prints to
+`log/hub.log` or `log/host.log` in its data directory (readable by you alone), and still shows it
+where it did before, without the time the file puts in front of a line:
+
+```toml
+[log]
+file = true
+max_mb = 10    # a part is renamed to `.1` at this size; one old part is kept
+keep_days = 7  # neither part is kept longer
+```
+
+Restart the daemon after a change. Add `[log]` only after every machine runs a binary that knows
+it, and remove it before you roll a machine back: an older binary refuses a `fleet.toml` with a
+table it does not know.
+
+- A terminal that stops reading holds up only the copy to it. It catches up from the file, and
+  says how much it missed when the file has moved on twice.
+- While the disk is full the lines reach neither the file nor the terminal. The terminal says so,
+  and the file says how many lines were lost once it takes them again. A panic's lines and a
+  child's are not counted.
+- The size is looked at every 100 ms, so a writer without pause can take a part past `max_mb`
+  before it is renamed: 583 MB was measured with one writing about 2.5 GB a second.
+- A removed or emptied log file is noticed: the daemon opens it anew, or reads it from the
+  start.
+
 ## Your windows come first
 
 Agents' builds and tests run below your own programs, so that a busy fleet does not freeze the

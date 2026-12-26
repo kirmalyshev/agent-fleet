@@ -24,6 +24,7 @@ mod client;
 mod cmdline;
 mod comeback;
 mod context_snapshot;
+mod daemon_log;
 mod dev;
 mod devin;
 mod did;
@@ -236,7 +237,9 @@ fn main() -> Result<()> {
             }
         }
     }
-    run(matches, cli)
+    // A daemon's last lines reach its old output, however it ends.
+    let _log = daemon_log::AtEnd;
+    run(matches, cli).inspect_err(daemon_log::failed)
 }
 
 #[tokio::main]
@@ -591,6 +594,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 println!("ok: {} events", hub::check(&db, &ctx.paths.hub_tokens())?);
                 return Ok(());
             }
+            // Started by a limited agent's command, the hub would end with it (#2216).
+            limits::leave("hub", &ctx.paths.dir);
+            log_to_file("hub", &ctx);
             let token_file = ctx
                 .cli
                 .token_file
@@ -605,8 +611,6 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 );
             }
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
-            // Started by a limited agent's command, the hub would end with it (#2216).
-            limits::leave("hub", &ctx.paths.dir);
             // A broken fleet.toml never keeps the hub down: the switch is off then.
             let switches = match crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| crate::fleet_config::hub_config(&d))
@@ -680,6 +684,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // Before the host hides itself: after that it cannot set its own score (#2216).
             limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
+            log_to_file("host", &ctx);
             let config_dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {
                 Some(d) => crate::fleet_config::mux_kind(d)?,
@@ -1920,6 +1925,25 @@ fn up_named(s: &State, name: &str) -> Result<String> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+    }
+}
+
+/// The daemon's output goes to its own file from here on, when `[log]` says so. A fault in that
+/// is said, and the daemon goes on as it was.
+fn log_to_file(what: &str, ctx: &Ctx) {
+    let Some(dir) = fleet_config::machine_dir(&ctx.cli.instance) else {
+        return;
+    };
+    let on = fleet_config::log_config(&dir).and_then(|c| {
+        if c.file {
+            let max = c.max_mb.max(1) << 20;
+            let keep = std::time::Duration::from_secs(c.keep_days.max(1) * 24 * 3600);
+            daemon_log::start(what, &ctx.paths.dir, max, keep)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = on {
+        eprintln!("agent-fleet {what}: [log]: {e:#}; going on without the file");
     }
 }
 
