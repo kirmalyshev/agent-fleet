@@ -1,3 +1,7 @@
+// First: its macro is for every module after it.
+#[macro_use]
+mod said;
+
 mod adopt;
 mod agent_id;
 mod asklog;
@@ -18,6 +22,7 @@ mod cleared;
 mod cli;
 mod client;
 mod cmdline;
+mod comeback;
 mod context_snapshot;
 mod dev;
 mod devin;
@@ -84,6 +89,7 @@ mod scorecard;
 mod scratch_host;
 mod seat;
 mod seat_move;
+mod service_unit;
 mod setup;
 mod shipped;
 mod shown;
@@ -225,7 +231,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     }
     if let Cmd::HandIn { repo, .. } = &cli.cmd
         && matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
-        && let Some(name) = cli::chat::instance_for(repo)?
+        && let Some(name) = cli::chat::instance_for(repo, cli.hub.is_some()).await?
     {
         cli.instance = name;
     }
@@ -496,6 +502,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         session,
         port,
         agreed,
+        service,
     } = &cli.cmd
     {
         let answers = cli::onboard::Answers {
@@ -506,6 +513,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             session: session.clone(),
             port: *port,
             agreed: agreed.clone(),
+            service: *service,
         };
         let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;

@@ -47,7 +47,7 @@ pub(crate) enum Question {
 
 /// Which run of a multiplexer's server answers: equal before and after means it did not end and
 /// come back in between. Compared, never read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ServerId(String);
 
 #[cfg(test)]
@@ -200,6 +200,14 @@ impl Mux {
             Mux::Tmux(_) => "tmux cannot be run on that machine.".into(),
             Mux::T3Code(_) => "T3 Code cannot be reached. Start its server on that machine.".into(),
             Mux::Joined(j) => j.agents.unreached(session),
+        }
+    }
+
+    /// [`Tmux::away`]: only tmux has a server that a unit starts.
+    pub(crate) async fn server_away(&self) -> Option<(String, crate::service_unit::Away)> {
+        match self.agents() {
+            Mux::Tmux(t) => t.away().await,
+            _ => None,
         }
     }
 

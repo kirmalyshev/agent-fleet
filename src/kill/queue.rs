@@ -42,7 +42,9 @@ fn guard(stdin: &str, machine: &Path, root: Option<&Path>, token: Option<&str>) 
         .as_str()
         .map(Into::into)
         .or_else(|| std::env::current_dir().ok())?;
-    let patterns = crate::fleet_config::repo_heavy_commands(&cwd);
+    // The machine's and the repository's, both.
+    let mut patterns = crate::fleet_config::heavy_commands(machine);
+    patterns.extend(crate::fleet_config::repo_heavy_commands(&cwd));
     let run = unwrapped(line, &patterns)?;
     if let (Some(root), Some(token)) = (root, token)
         && crate::heavy::inside(root, token).unwrap_or(false)
@@ -284,6 +286,39 @@ mod tests {
         ] {
             assert_eq!(unwrapped(line, &patterns), None, "{line}");
         }
+    }
+
+    #[test]
+    fn the_machines_patterns_and_the_repositorys_are_both_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (machine, repo) = (tmp.path().join("machine"), tmp.path().join("repo"));
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::create_dir_all(repo.join(".agent-fleet")).unwrap();
+        std::fs::write(
+            machine.join("fleet.toml"),
+            "[heavy]\ncommands = [\"cargo test*\", \"make all\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join(".agent-fleet/fleet.toml"),
+            "[heavy]\ncommands = [\"node fit.mjs\"]\n",
+        )
+        .unwrap();
+        let ask = |line: &str| {
+            let call = serde_json::json!({
+                "tool_name": "Bash",
+                "cwd": repo,
+                "tool_input": { "command": line },
+            });
+            guard(&call.to_string(), &machine, None, None)
+        };
+        for line in ["cargo test", "make all", "node fit.mjs"] {
+            let refused = ask(line).unwrap_or_else(|| panic!("{line}"));
+            let run = format!("\nagent-fleet run --heavy -- {line}");
+            assert!(refused.ends_with(&run), "{refused}");
+            assert_eq!(ask(&format!("agent-fleet run --heavy -- {line}")), None);
+        }
+        assert_eq!(ask("make clean"), None);
     }
 
     #[test]

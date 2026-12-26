@@ -1351,7 +1351,8 @@ async fn run(cmd: &str, args: &[&str]) -> Option<String> {
         Some(0) => {}
         Some(1) if err.trim().is_empty() => {}
         _ => {
-            eprintln!("agent-fleet host: watch: {cmd} {args:?}: {}", err.trim());
+            let err = crate::cmdline::without_userinfo(err.trim());
+            eprintln!("agent-fleet host: watch: {cmd} {args:?}: {err}");
             return None;
         }
     }

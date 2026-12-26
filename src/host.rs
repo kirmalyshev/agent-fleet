@@ -29,12 +29,14 @@ use crate::state::State;
 use crate::store::{Standing, Store, UnknownCursor};
 
 mod behind_restart;
+mod comeback;
 mod delivery;
 mod disk;
 mod failures;
 mod files;
 mod presence;
 mod quota;
+mod ran;
 mod restart;
 mod retire;
 mod seat_move;
@@ -285,6 +287,10 @@ pub(crate) struct Host {
     /// The server that last listed the agent of each pane: the only one whose close of that
     /// pane counts (#2215).
     pane_servers: Mutex<HashMap<String, crate::mux::ServerId>>,
+    /// The server each pane's agent was last seen running under (`ran.rs`).
+    ran: Mutex<ran::Ran>,
+    /// Held over each read and write of `mux-up.json` (`comeback.rs`).
+    comeback_file: Mutex<()>,
     /// Test: how often the panes are re-read, when not `presence`'s own interval.
     #[cfg(test)]
     pub(crate) slow_reread: Mutex<Option<Duration>>,
@@ -300,6 +306,8 @@ pub(crate) struct Host {
     pub(crate) reject_rings: Mutex<HashSet<String>>,
     /// Spawns whose adoption answer the hub refused for good: never offered again (#755).
     pub(crate) adopt_refused: Mutex<HashSet<String>>,
+    /// Spawns wait for tmux's unit to have its server, and that has been said.
+    pub(crate) awaits_server: std::sync::atomic::AtomicBool,
 }
 
 /// While held, the drain does not wait for the guarded work named `what`.
@@ -645,6 +653,7 @@ impl Host {
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
         let sessions = Mutex::new(load_sessions(&cfg.data_dir));
         let restarts = Mutex::new(restart::Runs::load(&cfg.data_dir));
+        let ran = Mutex::new(ran::load(&cfg.data_dir));
         Self {
             cfg,
             client,
@@ -706,6 +715,8 @@ impl Host {
             health_step: Mutex::new("waiting for its first tick"),
             stream: Mutex::new(None),
             pane_servers: Mutex::default(),
+            ran,
+            comeback_file: Mutex::default(),
             #[cfg(test)]
             slow_reread: Mutex::default(),
             folded: Default::default(),
@@ -713,6 +724,7 @@ impl Host {
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
             adopt_refused: Mutex::default(),
+            awaits_server: Default::default(),
         }
     }
 
@@ -1062,7 +1074,20 @@ impl Host {
                     .downcast_ref::<Refused>()
                     .is_some_and(|r| self.versions.host_is_newer(&r.message));
                 if !newer {
-                    eprintln!("agent-fleet host: {ty} NOT written: {text}");
+                    // A refused direct write is in no spool and no verdict file: this line is
+                    // all there is of its reason.
+                    let why = match err.downcast_ref::<Refused>() {
+                        Some(r) => format!(
+                            "the hub refused it ({}): {}",
+                            r.status,
+                            crate::cmdline::without_quoted(&r.message)
+                        ),
+                        None => format!(
+                            "neither sent nor spooled: {}",
+                            crate::cmdline::without_quoted(&text)
+                        ),
+                    };
+                    eprintln!("agent-fleet host: {ty} {} NOT written: {why}", e.id);
                 }
                 return if refused {
                     PublishOutcome::Refused(text)
@@ -3338,6 +3363,7 @@ where
         r = tokio::spawn(host.clone().delivery_loop()) => bail!("doorbell delivery stopped: {r:?}"),
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
+        r = tokio::spawn(host.clone().ran_loop()) => bail!("the look at who runs stopped: {r:?}"),
         r = tokio::spawn(host.clone().limits_loop()) => bail!("limits stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
         r = tokio::spawn(host.clone().tokens_loop()) => bail!("token counts stopped: {r:?}"),
@@ -4154,6 +4180,10 @@ pub(crate) mod tests {
         pub(super) info_fails: Mutex<bool>,
         /// Panes with no agent: `pane.list` names them and `agent.list` does not, as herdr.
         pub(super) bare: Mutex<Vec<Value>>,
+        /// The pid of a `claude` in front of each pane's shell, for `pane.process_info`.
+        pub(super) front: Mutex<Option<u64>>,
+        /// The `claude` of `front` runs under another command, which leads the group.
+        pub(super) wrapped: Mutex<bool>,
         /// pane → `shell_pid` for `pane.process_info`.
         pub(super) shell_pids: Mutex<HashMap<String, u64>>,
         /// What `worktree.list` lists.
@@ -4349,9 +4379,20 @@ pub(crate) mod tests {
                             let pid = fake.shell_pids.lock().unwrap().get(pane).copied();
                             let delay = *fake.delay.lock().unwrap();
                             tokio::time::sleep(Duration::from_millis(delay)).await;
+                            let mut info = json!({ "shell_pid": pid });
+                            info["foreground_process_group_id"] = json!(pid);
+                            if let Some(front) = *fake.front.lock().unwrap() {
+                                info["foreground_process_group_id"] = json!(front);
+                                info["foreground_processes"] = if *fake.wrapped.lock().unwrap() {
+                                    json!([{ "pid": front, "argv": ["sh"] },
+                                        { "pid": front + 1, "argv": ["claude"] }])
+                                } else {
+                                    json!([{ "pid": front, "argv": ["claude"] }])
+                                };
+                            }
                             wr.write_all(
                                 reply(json!({ "type": "pane_process_info",
-                                        "process_info": { "shell_pid": pid } }))
+                                        "process_info": info }))
                                 .as_bytes(),
                             )
                             .await
