@@ -27,7 +27,7 @@ pub(crate) mod view;
 pub(crate) use herdr::{
     HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
 };
-pub(crate) use joined::{Away, Joined};
+pub(crate) use joined::{Away, Joined, SEAT_PANE, times_shown};
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
 #[cfg(test)]
 pub(crate) use t3code::tests::{SIGNED_OUT, serve, signed_out};
@@ -106,6 +106,22 @@ impl Mux {
 
     pub(crate) fn is_herdr(&self) -> bool {
         matches!(self.agents(), Mux::Herdr(_))
+    }
+
+    /// `agent-fleet` as a line into a chat names it.
+    pub(crate) fn chat_command(&self) -> String {
+        match self {
+            Mux::Joined(j) => j.command(),
+            _ => "agent-fleet".into(),
+        }
+    }
+
+    /// The `t3` program the coordinator's chat is written to with, by its full path.
+    #[cfg(test)]
+    pub(crate) fn give_t3(&self, program: PathBuf) {
+        if let Mux::Joined(j) = self {
+            j.give_t3(program);
+        }
     }
 
     /// Whether the coordinator sits in a chat whose server has been silent for long: nobody

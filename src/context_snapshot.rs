@@ -119,9 +119,16 @@ pub fn store_session(
         return;
     };
     let now = Utc::now();
-    if read_session(data_dir, agent)
-        .is_some_and(|s| s.session == session && now - s.read_at < SESSION_AGAIN)
-    {
+    // Read as written: one with no program waits its minute too, and does not read the
+    // process table at every status line.
+    let had = std::fs::read_to_string(session_file(data_dir, agent))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    if had.is_some_and(|v| {
+        v["session"] == session
+            && serde_json::from_value::<DateTime<Utc>>(v["read_at"].clone())
+                .is_ok_and(|at| now - at < SESSION_AGAIN)
+    }) {
         return;
     }
     let file = session_file(data_dir, agent);
@@ -132,7 +139,7 @@ pub fn store_session(
     let body = match program() {
         Some(program) => json!({ "read_at": now, "session": session, "program": program }),
         // Nobody to name: an older word must not stand for this session.
-        None => json!({}),
+        None => json!({ "read_at": now, "session": session }),
     };
     let tmp = file.with_extension("session-tmp");
     if std::fs::write(&tmp, body.to_string()).is_ok() {
@@ -179,5 +186,6 @@ mod session_tests {
         // A writer that cannot name its program leaves nothing to believe.
         store_session(d.path(), "agent:h/s/a", &answered, || None);
         assert!(read_session(d.path(), "agent:h/s/a").is_none());
+        store_session(d.path(), "agent:h/s/a", &answered, || unreachable!());
     }
 }

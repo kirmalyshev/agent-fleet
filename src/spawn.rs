@@ -71,37 +71,7 @@ pub fn landed_tree<'a>(s: &'a State, agent: &str) -> Option<(&'a str, &'a str)> 
 /// How long `spawn` follows the hub for its `spawn.result`.
 pub(crate) const WAIT: Duration = Duration::from_secs(600);
 
-/// The line that keeps a Rust worktree's `target/` bounded on macOS, where cargo's dev and
-/// test profiles default to `split-debuginfo=unpacked`: each incremental build leaves its
-/// codegen units' `.o` files in `target/debug/deps` and never removes the old ones (#303:
-/// 20 GB in one worktree, ~90% stale objects). `packed` stops the growth. `None` off macOS,
-/// without a `Cargo.toml`, or when any config cargo reads sets `split-debuginfo` itself (the
-/// env var would override it): the worktree's `Cargo.toml`, each `.cargo/config{,.toml}` from
-/// the worktree up to `/`, and `cargo_home`'s. A value already in the environment is kept.
-pub fn cargo_debuginfo_line(
-    wt: &std::path::Path,
-    unpacked: bool,
-    cargo_home: Option<&std::path::Path>,
-) -> Option<String> {
-    let sets = |p: &std::path::Path| {
-        std::fs::read_to_string(p).is_ok_and(|c| c.contains("split-debuginfo"))
-    };
-    let configs = wt
-        .ancestors()
-        .map(|d| d.join(".cargo"))
-        .chain(cargo_home.map(std::path::Path::to_path_buf))
-        .flat_map(|d| [d.join("config.toml"), d.join("config")]);
-    let set_by_config = sets(&wt.join("Cargo.toml")) || configs.into_iter().any(|p| sets(&p));
-    (unpacked && wt.join("Cargo.toml").is_file() && !set_by_config).then(|| {
-        ["DEV", "TEST"]
-            .iter()
-            .map(|p| {
-                let v = format!("CARGO_PROFILE_{p}_SPLIT_DEBUGINFO");
-                format!("{v}=\"${{{v}:-packed}}\"")
-            })
-            .fold("export".to_string(), |l, a| format!("{l} {a}"))
-    })
-}
+pub(crate) use crate::pane_setup::cargo_debuginfo_line;
 
 /// Follows the hub until the request's `spawn.result` arrives (10 min); fails on !ok.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()> {
@@ -907,32 +877,6 @@ async fn run_spawn(
         )
         .await?;
     }
-    if shell && !prof.unset_env.is_empty() {
-        let scrub = format!("unset {}", prof.unset_env.join(" "));
-        // Repeat each guard: the startup reply itself contains a command separator, so the
-        // confirmation must depend on the scrubbed state rather than merely on `&&` reaching
-        // printf. If a scrubbed variable is still set, its expansion inserts division by zero into the
-        // arithmetic and no confirmation can print. Duplication keeps one corrupted guard copy
-        // from silently becoming a check of some other, unset variable.
-        let arithmetic_guard = prof
-            .unset_env
-            .iter()
-            .flat_map(|var| {
-                let g = format!(" ${{{var}+/0}}");
-                [g.clone(), g]
-            })
-            .collect::<String>();
-        pane_run_confirmed(
-            &host.cfg.mux,
-            made.pane.as_deref().unwrap_or_default(),
-            &r.name,
-            "env scrub",
-            &scrub,
-            &arithmetic_guard,
-        )
-        .await
-        .context("env scrub")?;
-    }
     let identity = pane_identity(&host.cfg.mux, &r.agent);
     prof.env.extend(identity.clone());
     // `task add` in the pane lands in the repo's project by default, so a bare `task add
@@ -941,51 +885,26 @@ async fn run_spawn(
     prof.env
         .entry("AGENT_FLEET_PROJECT".to_string())
         .or_insert_with(|| task_project(&r.repo).to_string());
-    if shell && !prof.env.is_empty() {
+    if shell {
+        // A test's spawn never reads the operator's own files.
         let home = if cfg!(test) {
             crate::tmpdir::base()
         } else {
             crate::tmpdir::home()
         };
-        let needs_home = prof.env.values().any(|v| v == "~" || v.starts_with("~/"));
-        if needs_home && home.is_none() {
-            bail!(
-                "profile {:?} env uses ~ but the host has no home directory",
-                r.profile
-            );
-        }
-        let home = home.unwrap_or_else(|| PathBuf::from("/"));
-        // Repeat each guard, as the scrub does: one corrupted copy still leaves the other.
-        let setup = env_export_line(&prof.env, &home);
-        let arithmetic_guard = env_arithmetic_guard(&prof.env, &home);
-        pane_run_confirmed(
+        profile_env(
             &host.cfg.mux,
             made.pane.as_deref().unwrap_or_default(),
             &r.name,
-            "env export",
-            &setup,
-            &arithmetic_guard,
+            ProfileEnv {
+                name: &r.profile,
+                unset_env: &prof.unset_env,
+                env: &prof.env,
+                env_file: &prof.env_file,
+            },
+            home,
         )
-        .await
-        .context("env export")?;
-    }
-    if !prof.env_file.is_empty() {
-        let home = if cfg!(test) {
-            crate::tmpdir::base()
-        } else {
-            crate::tmpdir::home()
-        };
-        let home = home.context("env_file: no home directory")?;
-        pane_run_confirmed(
-            &host.cfg.mux,
-            made.pane.as_deref().unwrap_or_default(),
-            &r.name,
-            "key file export",
-            &env_file_line(&prof.env_file, &home),
-            &env_file_guard(&prof.env_file, &home),
-        )
-        .await
-        .context("key file export")?;
+        .await?;
     }
     // Scratch outside any checkout, so nothing that walks the repo meets it; the pane close
     // (`Host::agent_down`) or a failed spawn removes it.
