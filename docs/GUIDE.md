@@ -360,7 +360,8 @@ the hub and every host run one that knows it, and remove the table before you ro
 
 ### A repository on OneDev
 
-Not ready to work with: the fleet can only look. In the machine's `fleet.toml`:
+Not ready to work with: the fleet can only look (`doctor`, and `dev prs`, which lists the open pull
+requests with their conflicts and builds). In the machine's `fleet.toml`:
 
 ```toml
 [forge."team/app"]

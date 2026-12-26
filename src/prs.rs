@@ -149,11 +149,8 @@ fn cell(pr: Option<&OpenPr>, width: usize, colour: bool) -> String {
 }
 
 /// The open PRs of `slug` (only yours when `mine`), none for a repository on no forge we ask.
-pub fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
-    if crate::forge::to_ask(slug) != crate::forge::Forge::GitHub {
-        return Ok(Vec::new());
-    }
-    crate::forge::open_prs_now(slug, mine)
+pub async fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    crate::forge::open_prs_listed(slug, mine).await
 }
 
 fn agent_state(s: &State, id: &str) -> String {
@@ -226,7 +223,7 @@ pub fn prs(
             Ok(p) if p.is_empty() => continue,
             Ok(p) => p,
             Err(e) => {
-                out += &format!("{slug}\n  gh failed: {e:#}\n");
+                out += &format!("{slug}\n  PRs unknown: {e:#}\n");
                 continue;
             }
         };
@@ -418,6 +415,6 @@ mod tests {
         // The other repository's agent on a branch of the same name is not this PR's.
         assert!(!out.contains(" o "), "{out}");
         assert!(!out.contains("o/empty"), "{out}");
-        assert!(out.contains("o/x\n  gh failed: no gh"), "{out}");
+        assert!(out.contains("o/x\n  PRs unknown: no gh"), "{out}");
     }
 }
