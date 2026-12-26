@@ -169,7 +169,7 @@ test('a screen without touch has no key row, and the limits are behind one butto
     await live(page);
     await shows(page, count => count === 30);
     assert.equal(await page.getByRole('button', {name: 'Esc'}).count(), 0);
-    assert.equal(await page.getByText('Only panes on the hub’s machine').count(), 0);
+    assert.equal(await page.getByText('herdr, tmux and Orca panes', {exact: false}).count(), 0);
     for (const name of ['Keys', 'Jump']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
     await page.getByRole('button', {name: 'Limits'}).click();
     await page.getByText('an Orca pane is only its screen').waitFor();
@@ -988,6 +988,41 @@ for (const [width, height] of [[390, 844], [1440, 900]]) {
       await page.getByText(`No terminal: ${far.reason}`).waitFor();
       await page.getByRole('button', {name: /Copy/}).click();
       assert.equal(await page.evaluate(() => navigator.clipboard.readText()), command);
+    }).finally(() => (panes = [seat]));
+  });
+}
+
+for (const [width, options] of [[390, PHONE], [1440, DESK]] as const) {
+  test(`at ${width} px a pane of another computer says where it is, is only read, and a final end stays (#2500)`, () => {
+    return hub.open('#tab=kanban&token=good', options, async page => {
+      panes = [{...seat, host: 'attic', agent: 'agent:attic/acme/coordinator', remote: true}];
+      const said: unknown[] = [];
+      let sockets = 0;
+      let end = () => {};
+      await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => {
+        sockets++;
+        socket.onMessage(message => said.push(JSON.parse(String(message))));
+        socket.send(JSON.stringify({type: 'machine', host: 'attic', typing: false, why: 'Typing there is not built yet.'}));
+        socket.send(JSON.stringify({type: 'answers'}));
+        socket.send(frame(80, 24));
+        end = () => {
+          socket.send(JSON.stringify({type: 'gone', reason: 'reading was turned off on host attic', final: true}));
+          void socket.close();
+        };
+      });
+      await page.reload();
+      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+      await page.getByText('On attic, another computer. Read only. Typing there is not built yet.').waitFor();
+      await rows(page).filter({hasText: 'row 24 of 80x24'}).waitFor();
+      for (const name of ['History', 'Fit to this screen', 'Esc', 'Read', 'Send']) assert.equal(await page.getByRole('button', {name, exact: true}).count(), 0, name);
+      assert.equal(await page.locator('[data-talk] textarea:not([readonly]), [data-talk] input:not([type=hidden]):not([type=file])').count(), 0);
+      await page.locator('[data-pane] .xterm-screen').click();
+      await page.keyboard.type('rm');
+      assert.deepEqual(said.filter(one => (one as {type: string}).type !== 'probe'), []);
+      end();
+      await page.getByText('Reading was turned off on host attic.').waitFor();
+      await page.waitForTimeout(2500);
+      assert.equal(sockets, 1);
     }).finally(() => (panes = [seat]));
   });
 }

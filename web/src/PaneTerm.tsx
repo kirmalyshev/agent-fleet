@@ -105,7 +105,7 @@ function prepare(term: Terminal, {Unicode11Addon}: TermCode) {
 const ARROW_ICONS: Record<string, typeof ArrowUp> = {Up: ArrowUp, Down: ArrowDown, Left: ArrowLeft, Right: ArrowRight};
 
 const said = (link: Link) =>
-  link.state === 'gone' ? `${link.why[0]?.toUpperCase()}${link.why.slice(1)}. Reconnecting.` : link.state === 'lost' ? 'Connection lost. Reconnecting.' : link.state === 'connecting' ? 'Connecting.' : null;
+  link.state === 'gone' ? `${link.why[0]?.toUpperCase()}${link.why.slice(1)}.${link.isFinal ? '' : ' Reconnecting.'}` : link.state === 'lost' ? 'Connection lost. Reconnecting.' : link.state === 'connecting' ? 'Connecting.' : null;
 
 /**
  * A frame may be the program's own bytes. What it asks of its terminal is answered where it runs; an
@@ -121,6 +121,8 @@ function answerNothing({parser}: Terminal) {
 type Props = {
   agent: string;
   token: string;
+  /** The other computer it runs on (#2500): its screen is only shown, and nothing here types. */
+  remote?: string;
   /** One of several panes: who it is, its buttons and this view's in one row, and the split's frame is the only one. */
   split?: {name: ReactNode; tools: ReactNode; isFocused: boolean};
   /** Said after the buttons of the first row: who this is, where no heading says it. */
@@ -138,7 +140,7 @@ type Props = {
   composerSlot?: HTMLElement | null;
 };
 
-export function PaneTerm({agent, token, split, about, below, isPhone = false, hasField, isBlocked = false, stateAt = 0, composerSlot}: Props) {
+export function PaneTerm({agent, token, remote, split, about, below, isPhone = false, hasField, isBlocked = false, stateAt = 0, composerSlot}: Props) {
   const host = useRef<HTMLDivElement>(null);
   const send = useRef<(input: Input, name?: string, settle?: (outcome: Outcome) => void) => boolean>(() => false);
   // Typed here and not confirmed by the hub: it may not have reached the pane.
@@ -158,6 +160,10 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
   const [isFitted, setFitted] = useState(false);
   // The hub can only read this pane's screen (Orca): no history and no resize.
   const [onlyReads, setOnlyReads] = useState(false);
+  const isRemote = remote !== undefined;
+  /** What the hub says of typing on that computer. */
+  const [notTyped, setNotTyped] = useState<string | null>(null);
+  const noBox = useRef<HTMLDivElement>(null);
   // This pane's own files on their way: up to three terminals are drawn at once.
   const [files, setFiles] = useState<Attached[]>([]);
   const waiting = useRef<Attached[]>([]);
@@ -170,7 +176,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
   const mode: Mode = useTheme().mode === 'light' ? 'light' : 'dark';
   const {code, hasFailed} = useTermCode();
   // Read is for a hub with a composer, which is what a phone types into there.
-  const hasViews = isPhone && composes && !onlyReads;
+  const hasViews = isPhone && composes && !onlyReads && !isRemote;
   const isRead = hasViews && (chosen ?? 'read') === 'read';
   const isBack = !isRead && history !== null;
   const isShowingHistory = history !== null;
@@ -272,7 +278,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
   const addNow = useRef(add);
   addNow.current = add;
   const box = useRef<HTMLDivElement>(null);
-  useDropTarget(box, add);
+  useDropTarget(isRemote ? noBox : box, add);
   useFailedFiles(files, remove);
   useEffect(() => {
     isDrawn.current = true;
@@ -290,7 +296,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
 
   useEffect(() => {
     if (!code) return;
-    const term = new code.Terminal({...LOOKS[mode], cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false});
+    const term = new code.Terminal({...LOOKS[mode], cols: 80, rows: 24, fontSize: 12, scrollback: 0, cursorBlink: false, disableStdin: isRemote});
     const colours = mode === 'light' ? new LightColours() : null;
     prepare(term, code);
     term.open(host.current!);
@@ -299,7 +305,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
     const unfollow = followFont(term, () => isFramed && fit());
     answerNothing(term);
     // A keyboard of its own still types here; the on-screen one stays down.
-    if (isAndroid) term.textarea!.readOnly = true;
+    if (isAndroid || isRemote) term.textarea!.readOnly = true;
     // A view lower than the terminal keeps the cursor's row, the agent's input line, in sight. It moves
     // only when the cursor or a size does, so a scroll by hand stays where it was put.
     let row = -1;
@@ -402,6 +408,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
           setHistory(message.text);
         }
         else if (message.type === 'fit') setFitted(message.on);
+        else if (message.type === 'machine') setNotTyped(message.why);
         else if (message.type === 'refused') setRefused(message.why);
       },
       onUnsent: more => setUnsent(before => [...before, ...more]),
@@ -440,10 +447,10 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
     const element = host.current!;
     // Scrolling up at the top of the live screen reads back.
     const view = box.current!;
-    view.addEventListener('paste', paste, true);
+    if (!isRemote) view.addEventListener('paste', paste, true);
     const atTop = () => {
       const {isRead, isBack, onlyReads} = reading.current;
-      return !isRead && !isBack && !onlyReads && view.scrollTop <= 0;
+      return !isRemote && !isRead && !isBack && !onlyReads && view.scrollTop <= 0;
     };
     const up = (event: Event) => {
       if (!atTop()) return;
@@ -490,7 +497,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
       unfollow();
       term.dispose();
     };
-  }, [code, agent, token, mode, isAndroid]);
+  }, [code, agent, token, mode, isAndroid, isRemote]);
 
   // A phone's Read comes up with the output; leaving it leaves none of it behind.
   useEffect(() => {
@@ -537,11 +544,12 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
     <PaneComposer agent={agent} isPhone={isPhone} isTouch={isTouch} isLive={link.state === 'live'} isBlocked={isBlocked} stateAt={stateAt} send={(input, settle) => send.current(input, undefined, settle)} />
   );
   return (
-    <VStack gap={1} height="100%" ref={view} data-pane-view="" {...(!onlyReads && {'data-can-read': ''})}>
+    <VStack gap={1} height="100%" ref={view} data-pane-view="" {...(!onlyReads && !isRemote && {'data-can-read': ''})}>
+      {isRemote && <Text type="supporting" data-remote="">{`On ${remote}, another computer. Read only. ${notTyped ?? ''}`}</Text>}
       <HStack gap={split ? 1 : 2} vAlign="center" wrap={split ? 'nowrap' : 'wrap'}>
         {split?.name}
         {/* Before the words: they change as focus leaves the terminal, and a button after them would move from under the pointer. */}
-        {onlyReads ? (
+        {isRemote ? null : onlyReads ? (
           <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>Orca: the screen is read about once a second. No colors, cursor, history or resize.</Text>
         ) : hasViews ? (
           /* The library says nothing to `onChange` for the chosen one, and a second press reads again. */
@@ -553,7 +561,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
           !isBack && <Button size="sm" variant="ghost" label="History" onMouseDown={event => event.preventDefault()} {...(split && {icon: <HistoryIcon size={16} />, isIconOnly: true, tooltip: 'History'})} isDisabled={link.state !== 'live'} onClick={() => refresh.current()} />
         )}
         {/* In a split it is offered in the focused pane, its warning in the tooltip; a held size keeps its release. */}
-        {!onlyReads && (!split || split.isFocused || isFitted) && (
+        {!onlyReads && !isRemote && (!split || split.isFocused || isFitted) && (
           <Button
             size="sm"
             variant={isFitted ? 'primary' : 'secondary'}
@@ -563,14 +571,14 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
             onClick={fit}
           />
         )}
-        <PlusMenu add={add} isDisabled={link.state !== 'live'} />
+        {!isRemote && <PlusMenu add={add} isDisabled={link.state !== 'live'} />}
         {about}
         {/* A phone and a split have no room for the hint; the socket's state still shows. */}
-        {((!isNarrow && !split) || note) && (
+        {((!isNarrow && !split && !isRemote) || note || (isRemote && isFocused)) && (
           <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>
-            {!isNarrow && !split && !onlyReads && `${isFitted ? HELD : FITS} `}
+            {!isNarrow && !split && !onlyReads && !isRemote && `${isFitted ? HELD : FITS} `}
             {!code && hasFailed && <Button size="sm" label="Reload" onClick={() => location.reload()} />}
-            {note ?? (isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : `Watching. ${isAndroid ? 'Type in the field below the terminal.' : 'Click the terminal to type.'}`)}
+            {note ?? (isRemote ? `${spoken(keyFor('leave')!.press[0])} leaves it.` : isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : `Watching. ${isAndroid ? 'Type in the field below the terminal.' : 'Click the terminal to type.'}`)}
           </Text>
         )}
         {split && (
@@ -591,7 +599,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
           <Button size="sm" variant="ghost" label="Dismiss" style={{flexShrink: 0}} onClick={() => setUnsent([])} />
         </HStack>
       )}
-      {!hasField && <KeptMessage agent={agent} isLive={link.state === 'live'} send={(input, settle) => send.current(input, undefined, settle)} />}
+      {!hasField && !isRemote && <KeptMessage agent={agent} isLive={link.state === 'live'} send={(input, settle) => send.current(input, undefined, settle)} />}
       {isBack && (
         <ReadBar
           find={find}
@@ -636,8 +644,8 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
       )}
       {below}
       {composer && (composerSlot ? createPortal(composer, composerSlot) : composer)}
-      {isAndroid && !isRead && history === null && <PaneField ref={field} send={typeIn} />}
-      {isTouch && !isBack && (
+      {isAndroid && !isRemote && !isRead && history === null && <PaneField ref={field} send={typeIn} />}
+      {isTouch && !isRemote && !isBack && (
         // No press takes the focus from the terminal, so the on-screen keyboard stays open.
         <HStack gap={1} wrap="wrap" onMouseDown={event => event.preventDefault()}>
           {[...(composes && isBlocked ? PROMPT_KEYS : []), ...PHONE_KEYS].map(([name, input]) => {

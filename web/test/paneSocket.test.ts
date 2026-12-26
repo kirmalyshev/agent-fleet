@@ -289,3 +289,17 @@ test('a hub on this network has less time to answer than one behind a name', () 
 });
 
 test('a long text is cut', () => assert.equal(described([{input: text('x'.repeat(500))}]).length, 161));
+
+test('an end the hub says is final asks for no socket again, one it does not is asked for again', () => {
+  const {socket, sockets, last, up} = view();
+  up();
+  last().hub({type: 'gone', reason: 'the connection to host attic was lost'});
+  last().end();
+  pass(2000);
+  assert.equal(sockets.length, 2);
+  last().hub({type: 'gone', reason: 'turned off there', final: true});
+  last().end();
+  pass(10 * 30_000);
+  socket.wake();
+  assert.equal(sockets.length, 2);
+});

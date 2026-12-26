@@ -149,7 +149,7 @@ function Shown({slot, token, split, about, below, isPhone, hasField, stateAt, co
         </>
       ) : (
         <div style={{flex: 1, minHeight: 0}}>
-          <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} split={split} about={about} below={below} isPhone={isPhone} hasField={hasField} isBlocked={seat.state === 'blocked'} stateAt={stateAt} composerSlot={composerSlot} />
+          <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} remote={seat.remote ? seat.host : undefined} split={split} about={about} below={below} isPhone={isPhone} hasField={hasField} isBlocked={seat.state === 'blocked'} stateAt={stateAt} composerSlot={composerSlot} />
         </div>
       )}
     </VStack>
@@ -516,7 +516,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
     );
   }
   // The hosts that have a terminal here are the hub's own; only another one is worth its name.
-  const here = new Set(slots.filter(s => !s.seat.reason).map(s => s.seat.host));
+  const here = new Set(slots.filter(s => !s.seat.reason && !s.seat.remote).map(s => s.seat.host));
   return (
     <div data-talk="" style={{display: 'flex', flexDirection: 'column', height: '100%'}}>
       <HStack gap={3} vAlign="center" paddingInline={2} paddingBlock={1}>
@@ -564,8 +564,8 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
       {isLimitsOpen && (
         <div style={{paddingInline: 'var(--spacing-3)'}}>
           <Text type="supporting" color="secondary">
-            Only panes on the hub’s machine: herdr, tmux and Orca panes; an Orca pane is only its screen, read about once a second. No mouse. History is the recent output, read when
-            you ask. The browser keeps some shortcuts, such as Ctrl+W.
+            herdr, tmux and Orca panes; an Orca pane is only its screen, read about once a second. A pane of another computer is only read, once that is turned on there. No mouse. History is
+            the recent output, read when you ask. The browser keeps some shortcuts, such as Ctrl+W.
           </Text>
         </div>
       )}

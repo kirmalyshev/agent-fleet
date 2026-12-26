@@ -69,6 +69,9 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
     onLink((link = next));
   };
 
+  /** The hub said that waiting does not mend this end: no socket is asked for again. */
+  const isEnded = () => link.state === 'gone' && !!link.isFinal;
+
   /** The socket is nobody's from here: a late event of it changes nothing. */
   const drop = () => {
     clearTimeout(check);
@@ -113,7 +116,7 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
       if (isOver) return drop();
       move(closed(link));
       drop();
-      later();
+      if (!isEnded()) later();
     };
     arm();
   };
@@ -149,7 +152,7 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
         // The composer says it where the message is.
         if (own) return own({how: 'refused', why: message.why, isBlocked: !!message.blocked});
       }
-      if (message.type === 'gone') move({state: 'gone', why: message.why});
+      if (message.type === 'gone') move({state: 'gone', why: message.why, ...(message.isFinal && {isFinal: true})});
       onHeard(message);
     }
   };
@@ -203,7 +206,7 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
     },
     /** The page is seen again, or the network is back. */
     wake() {
-      if (isOver) return;
+      if (isOver || isEnded()) return;
       retries = 0;
       if (!socket) return connect();
       if (link.state === 'live' && answers) ask(answerMs);
