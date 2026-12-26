@@ -14,6 +14,7 @@ pub(crate) mod merges;
 pub(crate) mod onboard;
 pub(crate) mod peek;
 pub(crate) mod phones;
+pub(crate) mod prs;
 pub(crate) mod remote_board;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
@@ -352,6 +353,11 @@ pub(crate) enum Cmd {
         /// Only those you lead.
         #[arg(long)]
         mine: bool,
+    },
+    /// Open a pull request, or comment on one, on a OneDev server. On GitHub use `gh`.
+    Pr {
+        #[command(subcommand)]
+        cmd: PrCmd,
     },
     /// Dependencies between tasks: <task> is blocked by <on>.
     Dep {
@@ -1243,6 +1249,32 @@ pub(crate) enum RepoCmd {
     /// the record is out of this machine's sight — unless another live host still serves it,
     /// and only what the caller's identity may end (run as the coordinator for all of it).
     Rm { repo: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum PrCmd {
+    /// The pull request of the branch you stand on, made if none is open. The branch must be
+    /// pushed, with the server at your commit.
+    Open {
+        /// As in `[forge]`, e.g. team/app.
+        repo: String,
+        #[arg(long)]
+        title: String,
+        /// The description, from a file; `-` reads stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        /// The branch it goes into; the default branch unless said.
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Comment on a pull request, under your agent's name.
+    Comment {
+        repo: String,
+        number: u64,
+        /// The text, from a file; `-` or nothing reads stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]

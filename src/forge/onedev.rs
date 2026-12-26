@@ -1,6 +1,10 @@
 //! A OneDev server (#2141): where `[forge]` says it is, and what is asked of it over its REST
-//! API. Reads only. The token is read from its file for each call and goes to that server and no
-//! other: no redirect is followed, and `http://` only to this machine.
+//! API: reads here, the writes in `writes`. The token is read from its file for each call and
+//! goes to that server and no other: no redirect is followed, and `http://` only to this machine.
+
+mod writes;
+#[cfg(test)]
+use writes::Opened;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,6 +25,9 @@ const LIST_LIMIT: Duration = Duration::from_secs(60);
 
 /// How long one call may take, and all of a repository's look together.
 pub const LIMIT: Duration = Duration::from_secs(10);
+
+/// How long a write may take: one given up on may still be done by the server afterwards.
+const WRITE_LIMIT: Duration = Duration::from_secs(60);
 
 /// A project of one server, as an entry of `[forge]` names it.
 #[derive(Debug, Clone)]
@@ -101,36 +108,65 @@ impl Server {
         Ok(token.to_string())
     }
 
-    /// The body of a `GET` of `~api/<path>`; empty for an answer with none.
-    async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<String> {
+    /// One call of `~api/<path>`, a `POST` when it has a body: the status and what was answered.
+    async fn call(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Result<(StatusCode, String)> {
         let mut client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(LIMIT);
+            .timeout(match body {
+                Some(_) => WRITE_LIMIT,
+                None => LIMIT,
+            });
         // A proxy would be sent the token of a plain http:// call.
         if loopback(&self.base) {
             client = client.no_proxy();
         }
         let url = self.base.join(&format!("~api/{path}"))?;
-        let answer = client
-            .build()?
-            .get(url)
+        let client = client.build()?;
+        let request = match body {
+            Some(body) => client.post(url).json(body),
+            None => client.get(url),
+        };
+        let answer = request
             .query(query)
             .bearer_auth(self.token()?)
             .send()
             .await
             .with_context(|| format!("{} does not answer", self.base))?;
         let status = answer.status();
+        let text = answer
+            .text()
+            .await
+            .with_context(|| format!("{} stopped answering", self.base))?;
+        Ok((status, text))
+    }
+
+    fn token_refused(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "{} refuses the token in {}: make a new access token there and put it in the file",
+            self.base,
+            self.token_file.display()
+        )
+    }
+
+    /// The body of a `GET` of `~api/<path>`; empty for an answer with none.
+    async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<String> {
+        let (status, text) = self.call(path, query, None).await?;
         if status == StatusCode::UNAUTHORIZED {
-            bail!(
-                "{} refuses the token in {}: make a new access token there and put it in the file",
-                self.base,
-                self.token_file.display()
-            );
+            return Err(self.token_refused());
         }
         if !status.is_success() {
-            bail!("{} answered {status} to ~api/{path}", self.base);
+            bail!(
+                "{} answered {status} to ~api/{path}{}",
+                self.base,
+                words(&text, &[])
+            );
         }
-        Ok(answer.text().await?)
+        Ok(text)
     }
 
     async fn json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
@@ -161,13 +197,23 @@ impl Server {
                 .with_context(|| format!("{} named no user", self.base))?;
             query += &format!(" and submitted by \"{}\"", quoted(name));
         }
+        let pulls = self.pulls(&query).await?;
+        let read = pulls.iter().map(|p| self.open_pr(p));
+        futures_util::stream::iter(read)
+            .buffered(8)
+            .try_collect()
+            .await
+    }
+
+    /// The pull requests a query finds, at most [`OPEN_PRS_LIMIT`].
+    async fn pulls(&self, query: &str) -> Result<Vec<Value>> {
         let mut pulls = Vec::new();
         while pulls.len() < OPEN_PRS_LIMIT {
             let (offset, count) = (pulls.len().to_string(), PAGE.to_string());
             let page = [
                 ("offset", offset.as_str()),
                 ("count", count.as_str()),
-                ("query", query.as_str()),
+                ("query", query),
             ];
             let found = self.json("pulls", &page).await?;
             let found = found
@@ -179,11 +225,7 @@ impl Server {
             }
         }
         pulls.truncate(OPEN_PRS_LIMIT);
-        let read = pulls.iter().map(|p| self.open_pr(p));
-        futures_util::stream::iter(read)
-            .buffered(8)
-            .try_collect()
-            .await
+        Ok(pulls)
     }
 
     /// One entry of the list, with its preview and builds.
@@ -281,12 +323,32 @@ impl Server {
             .iter()
             .map(|p| (p["name"].to_string(), p["value"].to_string()))
             .collect();
-        if found.iter().any(|p| p["type"] == "Secret") {
+        // By the mask too: the type's word is read from the source, not seen on a server.
+        let secret = |p: &Value| p["type"] == "Secret" || p["value"] == "*****";
+        if found.iter().any(secret) {
             // No parameter has an empty name, so this is like no real one.
             params.push((String::new(), id.to_string()));
         }
         params.sort();
         Ok(params)
+    }
+
+    async fn project_id(&self, user: &str) -> Result<u64> {
+        let query = format!("\"Path\" is \"{}\"", self.project);
+        let page = [("offset", "0"), ("count", "2"), ("query", query.as_str())];
+        let projects = self.json("projects", &page).await?;
+        projects[0]["id"].as_u64().with_context(|| {
+            format!(
+                "{} shows {user} no project {}: check the url and what the account may see",
+                self.base, self.project
+            )
+        })
+    }
+
+    async fn default_branch(&self, project: u64) -> Result<Option<String>> {
+        let path = format!("repositories/{project}/default-branch");
+        let branch = self.get(&path, &[]).await?;
+        Ok(Some(branch.trim().to_string()).filter(|b| !b.is_empty()))
     }
 
     /// Signs in, finds the project and reads its default branch.
@@ -296,20 +358,8 @@ impl Server {
             .as_str()
             .with_context(|| format!("{} named no user", self.base))?
             .to_string();
-        let query = format!("\"Path\" is \"{}\"", self.project);
-        let page = [("offset", "0"), ("count", "2"), ("query", query.as_str())];
-        let projects = self.json("projects", &page).await?;
-        let Some(id) = projects[0]["id"].as_u64() else {
-            bail!(
-                "{} shows {user} no project {}: check the url and what the account may see",
-                self.base,
-                self.project
-            );
-        };
-        let branch = self
-            .get(&format!("repositories/{id}/default-branch"), &[])
-            .await?;
-        let default_branch = Some(branch.trim().to_string()).filter(|b| !b.is_empty());
+        let id = self.project_id(&user).await?;
+        let default_branch = self.default_branch(id).await?;
         Ok(Found {
             user,
             default_branch,
@@ -337,6 +387,16 @@ fn check(job: &str, build: &Value) -> Check {
         started: at("runningDate"),
         completed: at("finishDate"),
         ..Check::default()
+    }
+}
+
+/// What a server said, to end a sentence with, as another program's words are written
+/// (`cmdline::foreign`): nothing of what was `sent` comes back.
+fn words(text: &str, sent: &[&str]) -> String {
+    let said = crate::cmdline::foreign(text.trim(), sent);
+    match said.is_empty() {
+        true => said,
+        false => format!(": {said}"),
     }
 }
 
