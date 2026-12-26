@@ -21,6 +21,7 @@ use crate::fleet_config::MergeConfig as Config;
 use crate::git::{answer as git, scrub_git_env};
 use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
+mod gate_trees;
 mod labels;
 mod rebuild;
 mod serve;
@@ -1154,7 +1155,8 @@ pub(crate) fn is_gate_tree(repo: &str, path: &str) -> bool {
 }
 
 /// Every `merge-gate.base.*` worktree still registered once the repository lock is held is a
-/// crashed gate's, never a live one's. Remove it before making this run's own.
+/// crashed gate's, never a live one's. Remove it before making this run's own. Then the gate
+/// script's own temporary trees that nothing uses (`gate_trees`).
 async fn reap_scratch(checkout: &Path) -> Result<()> {
     let list = git(checkout, &["worktree", "list", "--porcelain"])
         .await
@@ -1177,6 +1179,12 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
                 .map_err(|e| anyhow!("a previous merge gate's {} is left: {e}", path.display()))?;
         }
     }
+    gate_trees::reap_all(
+        checkout,
+        crate::sweep::real_probe,
+        std::time::SystemTime::now(),
+    )
+    .await;
     Ok(())
 }
 
