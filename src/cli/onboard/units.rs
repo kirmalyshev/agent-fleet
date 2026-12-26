@@ -215,7 +215,8 @@ fn windows(active: &str, unit: &str) -> Windows {
     {
         c.env("TMUX_TMPDIR", dir);
     }
-    c.args(["-u", flag, label, "list-panes", "-a"]);
+    // Not `list-panes -a`: an empty server answers it with an error ("no current target").
+    c.args(["-u", flag, label, "list-sessions"]);
     match kill::limited_sync(c, LIMIT) {
         Ok(o) if o.status.success() && o.stdout.is_empty() => Windows::None,
         Ok(o) if o.status.success() => Windows::Some,
