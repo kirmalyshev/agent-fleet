@@ -294,6 +294,16 @@ pub(crate) struct Chat {
     pub active: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// What `T3Code::chats` found.
+#[derive(Debug, Default)]
+pub(crate) struct Chats {
+    pub listed: Vec<Chat>,
+    /// The threads of this host's ledger: the fleet's own.
+    pub own: Vec<String>,
+    /// Why a chat that exists is not in `listed`.
+    pub unread: Vec<String>,
+}
+
 /// A position past every item: a read after it answers the thread's facts and none of its text.
 const PAST_THE_ITEMS: u64 = 1 << 40;
 
@@ -542,7 +552,7 @@ impl T3Code {
     }
 
     /// The chats of every project that this host's ledger does not hold. Reads only.
-    pub(crate) async fn chats(&self) -> Result<Vec<Chat>> {
+    pub(crate) async fn chats(&self) -> Result<Chats> {
         let own: Vec<String> = self
             .ledger
             .snapshot()
@@ -552,7 +562,9 @@ impl T3Code {
         let projects = self.pages("t3_project_list", json!({}), "projects").await?;
         let args = json!({"allProjects": true, "includeSubagents": false});
         let mut out = Vec::new();
-        for t in self.pages("t3_thread_list", args, "threads").await? {
+        let mut unread = Vec::new();
+        let threads = self.pages("t3_thread_list", args, "threads").await?;
+        for (at, t) in threads.iter().enumerate() {
             let Some(id) = t["threadId"].as_str() else {
                 return Err(anyhow::anyhow!("t3_thread_list: a thread with no id"));
             };
@@ -563,7 +575,16 @@ impl T3Code {
             let now = match self.tool("t3_thread_read", read).await {
                 Ok(r) => r["thread"].clone(),
                 Err(e) if crate::mux::mux_gone(&e, &["pane_not_found"]) => continue,
-                Err(e) => return Err(e),
+                // Each further read would only wait as long again.
+                Err(e) if e.downcast_ref::<Unanswered>().is_some() => {
+                    let left = threads.len() - at;
+                    unread.push(format!("{left} chats not read: {e:#}"));
+                    break;
+                }
+                Err(e) => {
+                    unread.push(format!("chat {id} not read: {e:#}"));
+                    continue;
+                }
             };
             if now["archived"] == json!(true) {
                 continue;
@@ -593,7 +614,11 @@ impl T3Code {
                 active: time(&t["updatedAt"]),
             });
         }
-        Ok(out)
+        Ok(Chats {
+            listed: out,
+            own,
+            unread,
+        })
     }
 
     /// The thread of an entry as the server holds it now: from the list when listed, else from
@@ -1454,8 +1479,10 @@ pub(crate) mod tests {
                     {"threadId": "mine", "projectId": "p", "title": "fleet:w"},
                     {"threadId": "a", "projectId": "p", "title": "fix", "status": "running",
                      "providerInstanceId": "claudeAgent", "createdAt": "2026-01-01T00:00:00Z"},
-                    {"threadId": "old", "projectId": "p", "title": "gone"}]}),
+                    {"threadId": "old", "projectId": "p", "title": "gone"},
+                    {"threadId": "broken", "projectId": "p", "title": "x"}]}),
                 _ => match args["threadId"].as_str()? {
+                    "broken" => json!({"isError": true, "content": [{"text": "{}"}]}),
                     "old" => json!({"thread": {"archived": true}}),
                     _ => json!({"thread": {"branch": "b", "worktreePath": null}, "items": []}),
                 },
@@ -1474,8 +1501,10 @@ pub(crate) mod tests {
             )
             .unwrap();
         let got = t.chats().await.unwrap();
-        assert_eq!(got.len(), 1);
-        let c = &got[0];
+        assert_eq!(got.own, ["mine"]);
+        assert_eq!(got.listed.len(), 1, "one unreadable chat hides no other");
+        assert!(got.unread[0].starts_with("chat broken not read"), "{got:?}");
+        let c = &got.listed[0];
         assert_eq!(c.id, "a");
         // T3 Code's word for the program is turned into the fleet's.
         let program = Program::of(&c.program).unwrap();

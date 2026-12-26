@@ -1,11 +1,12 @@
 //! `agent-fleet found` (#2193): the agents that run here or on the fleet's hosts and that the
 //! fleet does not know. It only reads, and it never prints a text from a chat or a screen.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Serialize;
 
-use crate::mux::{Chat, T3Code};
+use crate::mux::{Chat, Chats, T3Code};
 use crate::*;
 
 /// One agent the fleet does not know, whatever found it.
@@ -15,7 +16,8 @@ struct Found {
     source: &'static str,
     /// Where it is, in words only `source` reads: a chat's id, or `host:pid`.
     id: String,
-    /// With `started`, the attempt a process entry is: a pid is used again.
+    /// With `started`, the attempt a process is: a pid is used again. On a chat: its own
+    /// program, proven by the chat's id in that program's environment.
     process: Option<Process>,
     host: String,
     program: String,
@@ -32,6 +34,8 @@ struct Found {
     served: Option<bool>,
     /// The other agents, found or the fleet's, in the same folder.
     shares_folder: Vec<String>,
+    /// Of a chat and a scanned program in one folder, where nothing proves it either way.
+    may_be_same_as: Vec<String>,
     reach: Reach,
 }
 
@@ -55,6 +59,8 @@ struct Report {
     found: Vec<Found>,
     /// The sources that gave no answer: what they would have found is missing above.
     not_answered: Vec<Missing>,
+    /// The sources this machine is not set up to ask.
+    not_asked: Vec<Missing>,
 }
 
 #[derive(Debug, Serialize)]
@@ -63,7 +69,7 @@ struct Missing {
     why: String,
 }
 
-/// Title, folder and branch are other people's words: no control character reaches a terminal.
+/// What comes from outside is other people's words: no control character reaches a terminal.
 fn clean(s: &str) -> String {
     crate::program::screen::plain(s)
         .chars()
@@ -87,6 +93,7 @@ fn chat_entry(c: Chat, host: &str) -> Found {
         active: c.active,
         served: None,
         shares_folder: Vec::new(),
+        may_be_same_as: Vec::new(),
         reach: Reach {
             by: Some("T3 Code's own send, once taken in"),
             no: None,
@@ -114,6 +121,7 @@ fn processes(s: &State) -> impl Iterator<Item = Found> {
         active: None,
         served: None,
         shares_folder: Vec::new(),
+        may_be_same_as: Vec::new(),
         reach: Reach {
             by: None,
             no: Some("a process the scan found: no way to send to it is proven"),
@@ -158,6 +166,7 @@ fn fill(found: &mut [Found], state: Option<&State>, here: &str) {
             .collect();
         e.shares_folder.sort();
         e.shares_folder.dedup();
+        e.may_be_same_as = e.shares_folder.clone();
         if e.host == here {
             e.repository = crate::fleet_config::slug_of(Path::new(&dir));
             e.branch = e.branch.take().or_else(|| branch_of(&dir));
@@ -180,40 +189,90 @@ fn branch_of(dir: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Each source on its own: one that fails is named and the others still answer.
-fn gather(state: Result<State>, chats: Option<Result<Vec<Chat>>>, here: &str) -> Report {
-    let mut found = Vec::new();
+/// Each source on its own: one that fails is named and the others still answer. `thread_of`
+/// is the T3 Code chat a process of this machine says it belongs to.
+fn gather(
+    state: Result<State>,
+    chats: Option<Result<Chats>>,
+    here: &str,
+    thread_of: impl Fn(u32) -> Option<String>,
+) -> Report {
+    let missing = |source, why: String| Missing { source, why };
+    let mut found: Vec<Found> = Vec::new();
+    let mut own = Vec::new();
     let mut not_answered = Vec::new();
+    let mut not_asked = Vec::new();
     match chats {
-        Some(Ok(c)) => found.extend(c.into_iter().map(|c| chat_entry(c, here))),
-        Some(Err(e)) => not_answered.push(Missing {
-            source: "t3code",
-            why: format!("{e:#}"),
-        }),
-        None => {}
+        Some(Ok(c)) => {
+            found.extend(c.listed.into_iter().map(|c| chat_entry(c, here)));
+            not_answered.extend(c.unread.into_iter().map(|why| missing("t3code", why)));
+            own = c.own;
+        }
+        Some(Err(e)) => not_answered.push(missing("t3code", format!("{e:#}"))),
+        None => not_asked.push(missing(
+            "t3code",
+            "this machine's fleet.toml has no [t3code] table".into(),
+        )),
     }
     let state = match state {
         Ok(s) => {
-            found.extend(processes(&s));
+            for mut p in processes(&s) {
+                let pid = p.process.as_ref().map(|p| p.pid);
+                let thread = pid.filter(|_| p.host == here).and_then(&thread_of);
+                // The fleet's own chat's program: that chat is not listed, nor is this.
+                if thread.as_ref().is_some_and(|t| own.contains(t)) {
+                    continue;
+                }
+                let chat = found
+                    .iter_mut()
+                    .find(|c| c.source == "t3code" && Some(&c.id) == thread.as_ref());
+                match chat {
+                    Some(chat) => chat.process = chat.process.take().or(p.process.take()),
+                    None => found.push(p),
+                }
+            }
             Some(s)
         }
         Err(e) => {
-            not_answered.push(Missing {
-                source: "process",
-                why: format!("{e:#}"),
-            });
+            not_answered.push(missing("process", format!("{e:#}")));
             None
         }
     };
     fill(&mut found, state.as_ref(), here);
+    // Only a chat with no proven program, beside a scanned one, can be the same agent as it.
+    let of: BTreeMap<String, (&str, bool)> = found
+        .iter()
+        .map(|e| (e.id.clone(), (e.source, e.process.is_some())))
+        .collect();
+    for e in &mut found {
+        let mine = (e.source, e.process.is_some());
+        e.may_be_same_as.retain(|id| {
+            matches!(
+                (mine, of.get(id)),
+                (("t3code", false), Some(("process", _)))
+                    | (("process", _), Some(("t3code", false)))
+            )
+        });
+    }
+    // The newest change first: a chat quiet for months comes last.
+    found.sort_by_key(|e| std::cmp::Reverse(e.active.or(e.since)));
     for e in &mut found {
         for s in [&mut e.title, &mut e.folder, &mut e.branch] {
             *s = s.take().map(|v| clean(&v));
         }
+        e.id = clean(&e.id);
+        e.program = clean(&e.program);
+        for id in e.shares_folder.iter_mut().chain(&mut e.may_be_same_as) {
+            *id = clean(id);
+        }
+    }
+    for m in &mut not_answered {
+        m.why = clean(&m.why);
     }
     Report {
         found,
         not_answered,
+        not_asked,
     }
 }
 
@@ -227,8 +286,12 @@ fn render(r: &Report, now: DateTime<Utc>) -> String {
     let mut out = format!("Agents the fleet does not know: {}\n", r.found.len());
     for e in &r.found {
         let unknown = |s: &Option<String>, what: &str| s.clone().unwrap_or_else(|| what.into());
+        let changed = e
+            .active
+            .map(|_| format!(", changed {} ago", age(e.active)))
+            .unwrap_or_default();
         out += &format!(
-            "\n{} {} · {} · {} · {}\n  {}\n  {} · {} · {}\n",
+            "\n{} {} · {} · {} · {}{changed}\n  {}\n  {} · {} · {}\n",
             e.source,
             e.id,
             e.program,
@@ -245,10 +308,19 @@ fn render(r: &Report, now: DateTime<Utc>) -> String {
         if !e.shares_folder.is_empty() {
             out += &format!("  same folder as: {}\n", e.shares_folder.join(", "));
         }
+        if !e.may_be_same_as.is_empty() {
+            out += &format!(
+                "  may be the same agent as: {}\n",
+                e.may_be_same_as.join(", ")
+            );
+        }
         out += &match (e.reach.by, e.reach.no) {
             (Some(by), _) => format!("  message: by {by}\n"),
             (None, no) => format!("  message: no, {}\n", no.unwrap_or("no way known")),
         };
+    }
+    for m in &r.not_asked {
+        out += &format!("\n{} was not asked: {}\n", m.source, m.why);
     }
     for m in &r.not_answered {
         out += &format!("\nNo answer from {}: {}\n", m.source, m.why);
@@ -257,7 +329,7 @@ fn render(r: &Report, now: DateTime<Utc>) -> String {
 }
 
 /// T3 Code's chats; `None` on a machine whose fleet.toml names no `[t3code]`.
-async fn chats(ctx: &Ctx) -> Option<Result<Vec<Chat>>> {
+async fn chats(ctx: &Ctx) -> Option<Result<Chats>> {
     let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)?;
     let settings = match mux::t3_settings(&dir, &ctx.paths.dir) {
         Ok(s) => s?,
@@ -268,7 +340,8 @@ async fn chats(ctx: &Ctx) -> Option<Result<Vec<Chat>>> {
 
 pub(crate) async fn run(ctx: &Ctx, json: bool) -> Result<()> {
     let state = async { ctx.client()?.state().await }.await;
-    let report = gather(state, chats(ctx).await, &ctx.host_name());
+    let thread_of = |pid| scan::env_value(pid, "T3CODE_THREAD_ID");
+    let report = gather(state, chats(ctx).await, &ctx.host_name(), thread_of);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -292,6 +365,17 @@ mod tests {
             since: None,
             active: None,
         }
+    }
+
+    fn listed(c: Vec<Chat>) -> Option<Result<Chats>> {
+        Some(Ok(Chats {
+            listed: c,
+            ..Chats::default()
+        }))
+    }
+
+    fn none(_: u32) -> Option<String> {
+        None
     }
 
     fn scanned(host: &str, pid: u32, cwd: &str) -> State {
@@ -320,14 +404,16 @@ mod tests {
             Ok(scanned("h", 7, "/nowhere")),
             Some(Err(anyhow::anyhow!("cannot reach T3 Code"))),
             "h",
+            none,
         );
         assert_eq!(r.found.len(), 1);
         assert!(render(&r, Utc::now()).contains("No answer from t3code: cannot reach T3 Code"));
 
         let r = gather(
             Err(anyhow::anyhow!("no hub")),
-            Some(Ok(vec![chat("c", "/nowhere", "t")])),
+            listed(vec![chat("c", "/nowhere", "t")]),
             "h",
+            none,
         );
         assert_eq!(r.found.len(), 1);
         assert_eq!(r.not_answered[0].source, "process");
@@ -344,28 +430,67 @@ mod tests {
         );
         let dir = d.path().to_str().unwrap();
         let state = scanned("h", 7, dir);
-        let r = gather(Ok(state), Some(Ok(vec![chat("c", dir, "t")])), "h");
+        let r = gather(Ok(state), listed(vec![chat("c", dir, "t")]), "h", none);
         for e in &r.found {
             assert_eq!(e.repository.as_deref(), Some("o/r"));
             assert_eq!(e.branch.as_deref(), Some("work"));
             assert_eq!(e.served, Some(false), "no host reports it");
         }
-        assert_eq!(r.found[0].shares_folder, ["h:7"]);
-        assert_eq!(r.found[1].shares_folder, ["c"]);
+        let of = |id: &str| r.found.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(of("c").shares_folder, ["h:7"]);
+        assert_eq!(of("h:7").shares_folder, ["c"]);
+        assert_eq!(of("c").may_be_same_as, ["h:7"]);
+        assert_eq!(of("h:7").may_be_same_as, ["c"]);
         assert!(render(&r, Utc::now()).contains("the fleet does not serve this repository"));
 
-        let other = gather(Ok(scanned("g", 7, dir)), None, "h");
+        let other = gather(Ok(scanned("g", 7, dir)), None, "h", none);
         assert_eq!(other.found[0].repository, None, "another machine's folder");
+        assert!(render(&other, Utc::now()).contains("t3code was not asked"));
+    }
+
+    #[test]
+    fn a_chat_and_the_program_that_names_it_are_one_agent() {
+        let gathered = |own: &str, here: &str| {
+            let chats = Chats {
+                listed: vec![chat("c", "/x", "t")],
+                own: vec![own.into()],
+                unread: Vec::new(),
+            };
+            let thread_of = |_| Some("c".to_string());
+            gather(Ok(scanned("h", 7, "/x")), Some(Ok(chats)), here, thread_of)
+        };
+        let r = gathered("", "h");
+        assert_eq!(r.found.len(), 1);
+        assert_eq!(r.found[0].process.as_ref().map(|p| p.pid), Some(7));
+        assert!(r.found[0].shares_folder.is_empty());
+        // Another machine's process: its environment is not this machine's to read.
+        assert_eq!(gathered("", "g").found.len(), 2);
+        // The program of the fleet's own chat.
+        assert_eq!(gathered("c", "h").found.len(), 1);
+    }
+
+    #[test]
+    fn the_newest_change_comes_first() {
+        let at = |id, day| Chat {
+            active: format!("2026-01-{day}T00:00:00Z").parse().ok(),
+            ..chat(id, "/x", "t")
+        };
+        let chats = listed(vec![at("old", "01"), at("new", "20")]);
+        let r = gather(Ok(State::default()), chats, "h", none);
+        assert_eq!(r.found[0].id, "new");
+        assert!(render(&r, Utc::now()).contains("changed "));
     }
 
     #[test]
     fn nothing_from_outside_brings_a_control_character_to_the_terminal() {
         let r = gather(
             Ok(State::default()),
-            Some(Ok(vec![chat("c", "/x", "a\x1b]0;t\x07\nb")])),
+            listed(vec![chat("c\x1b[2J", "/x", "a\x1b]0;t\x07\nb")]),
             "h",
+            none,
         );
         let title = r.found[0].title.clone().unwrap();
         assert!(!title.chars().any(char::is_control), "{title:?}");
+        assert!(!r.found[0].id.chars().any(char::is_control));
     }
 }

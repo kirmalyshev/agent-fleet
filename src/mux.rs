@@ -28,7 +28,7 @@ pub(crate) use herdr::{
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
 #[cfg(test)]
 pub(crate) use t3code::tests::{SIGNED_OUT, signed_out};
-pub(crate) use t3code::{Chat, FirstRun, RunFailures, Settings as T3Settings, T3Code};
+pub(crate) use t3code::{Chat, Chats, FirstRun, RunFailures, Settings as T3Settings, T3Code};
 pub(crate) use tmux::Tmux;
 
 /// Which multiplexer a host runs its agents in: machine fleet.toml

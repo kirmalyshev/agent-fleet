@@ -1588,8 +1588,10 @@ or `--as` on each command, or it stops with `who is writing?`.
 
 `agent-fleet found` (`--json` for an agent) lists the agents that run already and the fleet does
 not know: the chats of every T3 Code project that are not in this host's ledger, and the programs
-the hosts' scan sees. It only reads, and asks T3 Code for no text of a chat. A machine that does not
-run its agents on T3 Code is asked for its chats too when its `fleet.toml` has the `[t3code]` table.
+the hosts' scan sees, newest change first. A chat and its own program on this machine are one entry.
+It only reads, and asks T3 Code for no text of a chat. A machine that does not
+run its agents on T3 Code is asked for its chats too when its `fleet.toml` has the `[t3code]` table;
+without one the answer says that T3 Code was not asked.
 
 ### Run on tmux
 
