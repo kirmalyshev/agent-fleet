@@ -1,0 +1,316 @@
+name: Release build
+
+# One release (#2003), on the branch `release-candidate/<version>` that `release.yml` made at the
+# commit: builds it, starts each program, publishes and tags. The tag appears with the release, so
+# a failure before leaves none. The branch is deleted at the end.
+on:
+  workflow_dispatch:
+    inputs:
+      notes_run:
+        description: The run of release.yml that wrote the notes
+        required: true
+        type: string
+
+concurrency:
+  group: release-build
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+    - name: A candidate branch, at a commit of main
+      id: version
+      timeout-minutes: 3
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        version=${GITHUB_REF#refs/heads/release-candidate/}
+        if [ "$version" = "$GITHUB_REF" ] || ! echo "$version" | grep -qxE '[0-9]+\.[0-9]+\.[0-9]+'; then
+          echo "::error::$GITHUB_REF is no release candidate: release.yml starts this"
+          exit 1
+        fi
+        status=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+        case $status in
+          behind | identical) ;;
+          *)
+            echo "::error::$GITHUB_SHA is not on main ($status)"
+            exit 1
+            ;;
+        esac
+        echo "version=$version" >>"$GITHUB_OUTPUT"
+
+  linux:
+    needs: [guard]
+    # An older glibc than the hosts', so it runs there.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      TARGET: x86_64-unknown-linux-gnu
+      AGENT_FLEET_RELEASE: ${{ needs.guard.outputs.version }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 3
+      with:
+        persist-credentials: false
+    - name: Build
+      timeout-minutes: 25
+      run: |
+        rustup target add "$TARGET"
+        cargo install --locked --path . --root out --target "$TARGET"
+        mv out/bin/agent-fleet "agent-fleet-$TARGET"
+    - name: It starts, as this version of this commit
+      timeout-minutes: 3
+      run: |
+        file "agent-fleet-$TARGET" | tee /dev/stderr | grep -qE 'ELF 64-bit .*x86-64'
+        said=$("./agent-fleet-$TARGET" --version)
+        [ "$said" = "agent-fleet $AGENT_FLEET_RELEASE $GITHUB_SHA" ] || { echo "$said"; exit 1; }
+    - name: Its host installs
+      timeout-minutes: 5
+      run: scripts/host-install-e2e.sh "agent-fleet-$TARGET"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 3
+      with:
+        name: agent-fleet-x86_64-unknown-linux-gnu
+        path: agent-fleet-x86_64-unknown-linux-gnu
+        if-no-files-found: error
+
+  # Built on Intel, where a runner comes; started below on Apple Silicon.
+  mac:
+    needs: [guard]
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    env:
+      TARGET: aarch64-apple-darwin
+      AGENT_FLEET_RELEASE: ${{ needs.guard.outputs.version }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 3
+      with:
+        persist-credentials: false
+    # The Mac's own lint, for a release only (#2003): the `clippy` job covers every merge.
+    - name: Clippy
+      timeout-minutes: 10
+      run: cargo clippy --locked --all-targets -- -D warnings
+    - name: Build
+      timeout-minutes: 25
+      run: |
+        rustup target add "$TARGET"
+        cargo install --locked --path . --root out --target "$TARGET"
+        file out/bin/agent-fleet | tee /dev/stderr | grep -qE 'Mach-O 64-bit .*arm64'
+        mv out/bin/agent-fleet "agent-fleet-$TARGET"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      timeout-minutes: 3
+      with:
+        name: agent-fleet-aarch64-apple-darwin
+        path: agent-fleet-aarch64-apple-darwin
+        if-no-files-found: error
+
+  # Apple Silicon, on `macos-15`: GitHub often has no `macos-26` there. The program asks for macOS
+  # 11 or newer.
+  # A job no runner takes ends `cancelled`, and the run then ends red even when the retry passed.
+  mac-start:
+    needs: [guard, mac]
+    runs-on: macos-15
+    timeout-minutes: 10
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps:
+    - id: started
+      timeout-minutes: 1
+      run: echo started=true >>"$GITHUB_OUTPUT"
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      timeout-minutes: 3
+      with:
+        name: agent-fleet-aarch64-apple-darwin
+    - name: It starts, as this version of this commit
+      timeout-minutes: 3
+      env:
+        VERSION: ${{ needs.guard.outputs.version }}
+      run: |
+        chmod +x agent-fleet-aarch64-apple-darwin
+        said=$(./agent-fleet-aarch64-apple-darwin --version)
+        [ "$said" = "agent-fleet $VERSION $GITHUB_SHA" ] || { echo "$said"; exit 1; }
+
+  # The one retry, when no machine took the first.
+  mac-start-again:
+    needs: [guard, mac, mac-start]
+    if: >-
+      !cancelled() && needs.mac.result == 'success' && needs.mac-start.outputs.started != 'true'
+    runs-on: macos-15
+    timeout-minutes: 10
+    outputs:
+      started: ${{ steps.started.outputs.started }}
+    steps:
+    - id: started
+      timeout-minutes: 1
+      run: echo started=true >>"$GITHUB_OUTPUT"
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      timeout-minutes: 3
+      with:
+        name: agent-fleet-aarch64-apple-darwin
+    - name: It starts, as this version of this commit
+      timeout-minutes: 3
+      env:
+        VERSION: ${{ needs.guard.outputs.version }}
+      run: |
+        chmod +x agent-fleet-aarch64-apple-darwin
+        said=$(./agent-fleet-aarch64-apple-darwin --version)
+        [ "$said" = "agent-fleet $VERSION $GITHUB_SHA" ] || { echo "$said"; exit 1; }
+
+  mac-started:
+    needs: [mac, mac-start, mac-start-again]
+    if: ${{ !cancelled() && needs.mac.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+    - name: The Mac program started on a Mac
+      timeout-minutes: 1
+      env:
+        FIRST_STARTED: ${{ needs.mac-start.outputs.started }}
+        FIRST: ${{ needs.mac-start.result }}
+        AGAIN_STARTED: ${{ needs.mac-start-again.outputs.started }}
+        AGAIN: ${{ needs.mac-start-again.result }}
+      run: |
+        if [ "$FIRST" = success ] || [ "$AGAIN" = success ]; then exit 0; fi
+        if [ "$FIRST_STARTED$AGAIN_STARTED" = "" ]; then
+          said="No Apple Silicon runner came: nothing was released, and pressing again is safe."
+        else
+          said="The Mac program did not start as this release: nothing was released."
+        fi
+        echo "$said" >>"$GITHUB_STEP_SUMMARY"
+        echo "::error::$said"
+        exit 1
+
+  # The one job that writes the release. It runs no code of the crate or its dependencies.
+  publish:
+    needs: [guard, linux, mac-started]
+    if: >-
+      !cancelled() && needs.guard.result == 'success' && needs.linux.result == 'success' &&
+      needs.mac-started.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.guard.outputs.version }}
+    steps:
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      timeout-minutes: 3
+      with:
+        pattern: agent-fleet-*
+        merge-multiple: true
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      timeout-minutes: 3
+      with:
+        name: release-notes
+        run-id: ${{ inputs.notes_run }}
+        github-token: ${{ github.token }}
+    - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      timeout-minutes: 3
+      with:
+        subject-path: agent-fleet-*
+    # As somebody who checks a program will: an attestation that names another commit releases
+    # nothing.
+    - name: The attestation names this commit
+      timeout-minutes: 3
+      run: |
+        for file in agent-fleet-*; do
+          gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-build.yml" \
+            --deny-self-hosted-runners >/dev/null
+        done
+    - name: Release
+      timeout-minutes: 5
+      run: |
+        state=$(gh release view "$VERSION" --json isDraft,targetCommitish --jq '"\(.isDraft) \(.targetCommitish)"' 2>/dev/null || true)
+        # Out already, of this commit: a rerun.
+        if [ "$state" = "false $GITHUB_SHA" ]; then exit 0; fi
+        # A run cut off during the upload leaves a draft, which has no tag yet: made anew.
+        if [ "${state%% *}" = true ]; then gh release delete "$VERSION" --yes; fi
+        released=$(gh release list --limit 500 --json tagName --jq '.[].tagName')
+        highest=$(printf '%s\n' "$released" | sed -n 's/^v\{0,1\}\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p' | sort -V | tail -n 1)
+        if [ -n "$highest" ] && [ "$(printf '%s\n' "$highest" "$VERSION" | sort -V | tail -n 1)" = "$highest" ]; then
+          echo "::error::$highest is released already: $VERSION is not above it"
+          exit 1
+        fi
+        sha256sum agent-fleet-* >SHA256SUMS
+        printf '\nCheck a program with: `gh attestation verify <file> --repo %s --source-digest %s`\n' \
+          "$GITHUB_REPOSITORY" "$GITHUB_SHA" >>notes.md
+        if gh release create "$VERSION" agent-fleet-* SHA256SUMS --target "$GITHUB_SHA" --latest \
+          --title "agent-fleet $VERSION" --notes-file notes.md
+        then exit 0; fi
+        # GitHub may refuse the workflow's token a tag on a commit whose workflow files differ from
+        # main's by now. It takes some all the same (#2103), so it is asked first.
+        workflows() {
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github?ref=$1" --jq '.[] | select(.name == "workflows") | .sha'
+        }
+        ours=$(workflows "$GITHUB_SHA")
+        theirs=$(workflows main)
+        if [ "$ours" != "$theirs" ]; then
+          said="GitHub refused the release, and the workflow files of main changed while it was built: nothing was released. Pressing again is safe."
+          echo "$said" >>"$GITHUB_STEP_SUMMARY"
+          echo "::error::$said"
+        fi
+        exit 1
+
+  # A tag made by the workflow's token starts no run; a dispatch on the tag does.
+  after:
+    needs: [guard, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.guard.outputs.version }}
+    steps:
+    - name: Homebrew
+      timeout-minutes: 2
+      run: gh workflow run homebrew.yml --ref "$VERSION"
+    - name: The desktop installers
+      timeout-minutes: 2
+      run: gh workflow run desktop.yml --ref "$VERSION"
+    - name: The tmux tests on a Mac
+      timeout-minutes: 2
+      run: gh workflow run tmux-mac.yml --ref "$VERSION"
+
+  cleanup:
+    needs: [guard, linux, mac, mac-start, mac-start-again, mac-started, publish, after]
+    if: ${{ always() && startsWith(github.ref, 'refs/heads/release-candidate/') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - name: Delete the candidate branch
+      timeout-minutes: 3
+      run: |
+        # Only while it is this run's commit: a later start may have made the name anew.
+        at=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/${GITHUB_REF#refs/}" \
+          --jq ".[] | select(.ref == \"$GITHUB_REF\") | .object.sha")
+        if [ "$at" = "$GITHUB_SHA" ]; then
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/$GITHUB_REF"
+        fi

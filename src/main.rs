@@ -65,6 +65,7 @@ mod quota;
 mod recommend;
 mod red_main;
 mod rejects;
+mod release;
 mod replay;
 mod repo_scripts;
 mod restart;
@@ -86,6 +87,7 @@ mod spawn;
 mod stall;
 mod standin;
 mod standing;
+mod starts;
 mod state;
 mod stats;
 mod store;
@@ -116,7 +118,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+// A test build takes `Cli::command` from `cli.rs`.
+#[cfg(not(test))]
+use clap::CommandFactory;
+use clap::{FromArgMatches, Parser, Subcommand};
 use serde_json::json;
 
 use cli::coordinator::machine_config;
@@ -368,6 +373,22 @@ async fn main() -> Result<()> {
         }
         return Ok(());
     }
+    if let Cmd::Release { notes, .. } = &cli.cmd {
+        let here = std::env::current_dir()?;
+        match release::plan(&here, &gh::bin()).await? {
+            Ok(r) => {
+                if let Some(path) = notes {
+                    std::fs::write(path, &r.notes)?;
+                }
+                println!("commit={}\nversion={}", r.commit, r.version);
+            }
+            Err(why) => {
+                eprintln!("no release: {why}");
+                println!("commit=");
+            }
+        }
+        return Ok(());
+    }
     if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } = &cli.cmd {
         return machine_config(&cli).await;
     }
@@ -470,6 +491,7 @@ async fn main() -> Result<()> {
     match &ctx.cli.cmd {
         Cmd::Api { .. }
         | Cmd::Init
+        | Cmd::Release { .. }
         | Cmd::Setup { .. }
         | Cmd::Coordinator { cmd: None, .. }
         | Cmd::Repo {
@@ -666,11 +688,14 @@ async fn main() -> Result<()> {
                 stuck_act: *stuck_act,
                 scratch,
             };
-            if let Err(e) = crate::fleet_config::note_flags(&cfg.data_dir, &cfg.checkouts) {
-                eprintln!(
-                    "agent-fleet host: --repo flags not noted, `merge --batch` misses them: {e:#}"
-                );
-            }
+            // Held while this host runs; the exec of a self-update lets it go and takes it anew.
+            let _served = crate::fleet_config::note_flags(&cfg.data_dir, &cfg.checkouts)
+                .await
+                .inspect_err(|e| {
+                    eprintln!(
+                        "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
+                    )
+                });
             host_loops::run(cfg, ctx.client()?).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
@@ -891,24 +916,7 @@ async fn main() -> Result<()> {
         Cmd::Leads { repo, work } => {
             return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
         }
-        Cmd::Assess {
-            issue,
-            title,
-            repo,
-            score,
-            db,
-            json,
-        } => {
-            let asked = cli::assess::Asked {
-                issue: issue.as_deref(),
-                title: title.as_deref(),
-                repo: repo.as_deref(),
-                score: *score,
-                db: db.as_deref(),
-                json: *json,
-            };
-            return cli::assess::run(&ctx, asked).await;
-        }
+        Cmd::Assess(args) => return cli::assess::run(&ctx, args).await,
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
             let digest = crate::slow::digest(&state, chrono::Utc::now(), &|_| {
