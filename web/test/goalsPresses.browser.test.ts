@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Page, Route} from 'playwright';
 import type {Board} from '../src/board.ts';
-import {change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, history, proposedPage, WORDS, withGoals} from './goalsFixture.ts';
+import {change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, history, proposedPage, reached, WORDS, withGoals} from './goalsFixture.ts';
 import {fakeHub, overflow} from './harness.ts';
 
 let board: Board = withGoals();
@@ -13,6 +13,7 @@ let gift = proposedPage();
 const {open} = fakeHub((path, query) => {
   if (path === '/board') return board;
   if (path === '/board/goals/history') return history();
+  if (path === '/board/goals/reached') return reached();
   if (path === '/board/goals/goal') return query?.get('id') === GIFT_ID ? gift : page;
 });
 beforeEach(() => {
@@ -320,3 +321,24 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       assert.deepEqual(without(sent[2]), {do: 'move', goal: CHECKOUT, project: 'search'});
     }));
 }
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`the reached goals of a project, and one opened again, on ${name}`, () =>
+    at('goals', size, async (tab, sent) => {
+      page = {...goalPage(), phase: 'reached'};
+      await tab.getByText('2 goals reached').click();
+      await tab.getByRole('link', {name: 'One address form is enough.'}).waitFor();
+      await fits(tab);
+      await tab.evaluate(to => void (location.hash = to), goal);
+      await tab.getByRole('button', {name: 'Reopen'}).click();
+      await until(tab, () => sent.length === 1);
+      assert.deepEqual(without(sent[0]), {do: 'reopen', goal: CHECKOUT});
+    }));
+}
+
+test('a history whose goal the hub does not give says so', () =>
+  at(goal, COMPUTER, async tab => {
+    page = undefined as never;
+    await tab.evaluate(to => void (location.hash = to), `${goal}/history`);
+    await tab.getByRole('heading', {name: 'No history to show'}).waitFor();
+  }, /404/));

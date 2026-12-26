@@ -33,7 +33,8 @@ export function OneHistory({id, token}: {id: string; token: string}) {
   const path = GOAL_PATHS.history(id);
   const history = useAsked<History>(path, token, 3000);
   // For the project's name, whether a lead is there to be told, and whether the goal has ended.
-  const goal = useAsked<GoalPage>(GOAL_PATHS.goal(id), token, 3000);
+  const goalPath = GOAL_PATHS.goal(id);
+  const goal = useAsked<GoalPage>(goalPath, token, 3000);
   const [taken, setTaken] = useState<number | null>(null);
   const top = useRef<HTMLDivElement>(null);
   const isDrawn = history !== null && goal !== null;
@@ -44,7 +45,7 @@ export function OneHistory({id, token}: {id: string; token: string}) {
     return (
       <VStack gap={4}>
         <Crumb goal={id} />
-        {isSettled(path, token) && !history ? (
+        {(!history && isSettled(path, token)) || (!goal && isSettled(goalPath, token)) ? (
           <EmptyState headingLevel={1} title="No history to show" description="The hub did not give it. Asking again." />
         ) : (
           [0, 1, 2].map(i => <Skeleton key={i} height={20} width="100%" index={i} />)

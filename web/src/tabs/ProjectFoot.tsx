@@ -1,0 +1,47 @@
+// The lines under a project's goals (#2166): what is folded away.
+import {useState} from 'react';
+import {Icon} from '@astryxdesign/core/Icon';
+import {HStack} from '@astryxdesign/core/Layout';
+import {Divider} from '@astryxdesign/core/Divider';
+import {Link} from '@astryxdesign/core/Link';
+import {List, ListItem} from '@astryxdesign/core/List';
+import {Token} from '@astryxdesign/core/Token';
+import {ChevronDown, ChevronUp} from 'lucide-react';
+import {GOAL_PATHS, type GoalProject, type Reached} from '../goals.ts';
+import {ago, goalAddress, plural, short} from '../goalsView.ts';
+import {isSettled, useAsked} from '../useAsked.ts';
+import {Dim, Words} from './goalParts.tsx';
+
+export function ProjectFoot({project, token, now}: {project: GoalProject; token: string; now: number}) {
+  const [isOpen, setOpen] = useState(false);
+  const path = GOAL_PATHS.reached(project.name);
+  const reached = useAsked<Reached>(path, token, 3000, isOpen);
+  if (!project.reached) return null;
+  return (
+    <>
+      <Divider />
+      <List hasDividers density="balanced">
+        <ListItem
+          label={<Dim>{`${plural(project.reached, 'goal')} reached`}</Dim>}
+          aria-expanded={isOpen}
+          onClick={() => setOpen(!isOpen)}
+          endContent={<Icon icon={isOpen ? ChevronUp : ChevronDown} />}
+        />
+        {isOpen && !reached && <ListItem label={<Dim>{isSettled(path, token) ? 'The hub did not give them. Asking again.' : 'Asking the hub…'}</Dim>} />}
+        {isOpen && reached?.goals.map(g => (
+          <ListItem
+            key={g.id}
+            align="first-line"
+            label={<Words><Link href={goalAddress(g.id)} color="primary">{g.text}</Link></Words>}
+            description={
+              <HStack gap={2} vAlign="center" wrap="wrap">
+                <Token size="sm" color={g.outcome === 'reached' ? 'green' : 'default'} label={g.outcome === 'reached' ? 'Reached' : 'Dropped'} />
+                <Dim>{[g.lead && short(g.lead), ago(g.at, now)].filter(Boolean).join(' · ')}</Dim>
+              </HStack>
+            }
+          />
+        ))}
+      </List>
+    </>
+  );
+}

@@ -159,7 +159,7 @@ function Move({goal, projects, token, onClose}: WindowProps & {projects: string[
     <Window title="Move to another project" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Move" onPress={() => void press.send({do: 'move', goal: goal.id, project}, onClose)} /></>}>
       <Words>{goal.words.text}</Words>
       <Selector label="Project" value={project} onChange={setProject} options={projects.map(name => ({value: name, label: name}))} />
-      <Note>Its tasks go with it. The words and the lead stay.</Note>
+      <Note>Its tasks stay under it. The words and the lead stay.</Note>
     </Window>
   );
 }
@@ -196,6 +196,18 @@ export function Accept({goal, token}: {goal: GoalPage; token: string}) {
   return (
     <>
       <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Accept" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'accept', goal: goal.id, version: goal.words.version})} />
+      <Failed press={press} />
+    </>
+  );
+}
+
+/** A reached or dropped goal, open again. */
+export function Reopen({goal, token}: {goal: GoalPage; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const press = usePress(token);
+  return (
+    <>
+      <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Reopen" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'reopen', goal: goal.id})} />
       <Failed press={press} />
     </>
   );

@@ -18,7 +18,7 @@ import {ChevronDown, ChevronRight, ChevronUp, Plus} from 'lucide-react';
 import type {Board} from '../board.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {FirstSteps} from '../FirstSteps.tsx';
-import {GOAL_PATHS, type GoalMark, type GoalPage, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
+import {GOAL_PATHS, type GoalMark, type GoalPage, type GoalProject, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
 import {ago, brief, day, goalAddress, headed, matches, plural, route, short} from '../goalsView.ts';
 import {usePanes} from '../OpenPane.tsx';
 import {Page} from '../Page.tsx';
@@ -26,7 +26,8 @@ import {openStartNew, TitleStart} from '../StartNew.tsx';
 import {markOf} from '../StateMark.tsx';
 import {isSettled, useAsked} from '../useAsked.ts';
 import {useGrowing} from '../useGrowing.ts';
-import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Give, Reword} from './GoalActs.tsx';
+import {Accept, ChangeAsked, ChangeGoal, CloseAsked, Give, Reopen, Reword} from './GoalActs.tsx';
+import {ProjectFoot} from './ProjectFoot.tsx';
 import {OneHistory} from './History.tsx';
 import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
 import {notGoal, sayNotAGoal} from '../goalNo.ts';
@@ -153,25 +154,30 @@ function Grow<T>({items, row, isWhole}: {items: T[]; row: (item: T) => ReactNode
 }
 
 
-function ByProject({goals, filter, paneOf, now, skew}: ListProps) {
+function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token: string}) {
   const {isMobile} = useAppShellMobile();
   const leadOf = new Map(goals.byLead.flatMap(g => g.goals.map(id => [id, g.lead] as const)));
   const shown = goals.rows.filter(r => matches(filter, r.text, r.project, r.lead && short(r.lead.agent)));
+  // A project whose goals all ended still has its foot to show.
+  const hasFoot = (p: GoalProject) => !filter.trim() && p.reached > 0;
   // Every goal ended: leads with none still stand in "By lead".
-  if (!goals.rows.length) return <EmptyState headingLevel={2} isCompact title="No open goal" description="Say in your own words what should be true in the end." />;
-  if (!shown.length) return <EmptyState headingLevel={2} isCompact title="Nothing matches the filter" description="Clear the filter to see everything." />;
+  if (!goals.rows.length && !goals.projects.some(hasFoot)) return <EmptyState headingLevel={2} isCompact title="No open goal" description="Say in your own words what should be true in the end." />;
+  if (!shown.length && !goals.projects.some(hasFoot)) return <EmptyState headingLevel={2} isCompact title="Nothing matches the filter" description="Clear the filter to see everything." />;
   return (
     <>
-      {goals.projects.map(({name}) => {
+      {goals.projects.map(project => {
+        const {name} = project;
         const rows = shown.filter(r => r.project === name).map(r => ({...r, key: r.id}));
-        if (!rows.length) return null;
+        if (!rows.length && !hasFoot(project)) return null;
+        const foot = <ProjectFoot project={project} token={token} now={now} />;
         const isWhole = rows.some(r => r.id === opened);
         return (
           <VStack key={name} gap={2}>
             <Title>{name}</Title>
-            {isMobile ? (
+            {isMobile || !rows.length ? (
               <Card padding={0}>
                 <Grow items={rows} isWhole={isWhole} row={r => <PhoneGoal key={r.id} row={r} lead={r.lead ?? leadOf.get(r.id)} now={now} skew={skew} />} />
+                {foot}
               </Card>
             ) : (
               <Sheet
@@ -179,6 +185,7 @@ function ByProject({goals, filter, paneOf, now, skew}: ListProps) {
                 filter=""
                 isWhole={isWhole}
                 rows={rows}
+                foot={foot}
                 columns={[
                   {key: 'goal', header: 'Goal', width: 340, cell: r => <GoalLink row={r} skew={skew} />},
                   {key: 'lead', header: 'Lead', width: 244, isFixed: true, cell: r => <LeadCell lead={r.lead} noteLine={note(r)} paneOf={paneOf} now={now} isQuiet={isProposed(r)} />},
@@ -331,7 +338,7 @@ function Lists({board, goals, token, filter, onFilter, isByLead, now, skew}: {bo
           <SegmentedControlItem style={isMobile ? {minHeight: 44} : undefined} value="leads" label="By lead" />
         </SegmentedControl>
       </HStack>
-      <List_ board={board} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />
+      <List_ board={board} token={token} goals={goals} filter={filter} paneOf={paneOf} now={now} skew={skew} />
     </Page>
   );
 }
@@ -635,6 +642,7 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
                 {`, ${words.version > 1 ? 'changed' : 'written'} by ${short(words.by)} ${ago(words.at, now)}${words.accepted ? ', you said yes' : words.canAccept ? ', not accepted by you yet' : ''}`}
               </Text>
               {words.canAccept && <Accept key={words.version} goal={goal} token={token} />}
+              {isEnded && <Reopen goal={goal} token={token} />}
               {goal.versions > 1 && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="History" href={`${goalAddress(id)}/history`} />}
             </HStack>
           )}
