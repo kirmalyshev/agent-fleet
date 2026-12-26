@@ -20,6 +20,7 @@ pub(crate) use keep::{Class, Keep};
 
 mod copies;
 mod keep;
+pub(crate) mod leftover;
 mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;

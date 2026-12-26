@@ -1223,7 +1223,9 @@ async fn main() -> Result<()> {
             if let Some(base) = tmpdir::base()
                 && time.allows("temp dirs")
             {
-                f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
+                let mut found = doctor::tmp_findings(&state, &ctx.host_name(), &base);
+                doctor::say_what_keeps(&mut found, &sweep::leftover::listed(&ctx.paths.dir));
+                f.extend(found);
             }
             if time.allows("temp folders") {
                 let temp_min = crate::fleet_config::machine_dir(&ctx.cli.instance)

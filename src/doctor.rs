@@ -739,6 +739,20 @@ fn mb(kb: u64) -> String {
     format!("{:.0} MB", kb as f64 / 1024.0)
 }
 
+/// Adds to each `tmp` line what the host's last list of leftover scratch says keeps the dir.
+pub fn say_what_keeps(found: &mut [Finding], kept: &std::collections::BTreeMap<String, String>) {
+    for f in found {
+        // `<size> in <path>`, then what else is said, each after `; `.
+        let path = f.detail.split_once(" in ").map(|(_, rest)| rest);
+        let why = path
+            .and_then(|p| p.split("; ").next())
+            .and_then(|p| kept.get(p));
+        if let Some(why) = why {
+            f.detail = format!("{}; kept: {why}", f.detail);
+        }
+    }
+}
+
 /// `tmp`: each scratch dir on this machine's disk (`base/<session>/<name>`, see `tmpdir`), in a
 /// session `host`'s agents or spawns use, that holds files, with its size, named as `host`'s
 /// agent. One whose agent is not up says so: nothing removed it (a pane closed while no host ran,

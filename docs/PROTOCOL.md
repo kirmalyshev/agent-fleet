@@ -2360,6 +2360,15 @@ the host re-reads it each minute.
   it): a sweep is due as above, and its report has a `short: <root>: <n> GB free` line per such
   filesystem. That pressure does not run the repos' `[sweep] clean`, which frees the
   checkouts' own disk.
+- Leftover scratch folders (#2288): each sweep lists the folders under the session's scratch
+  root whose agent is not up in `leftover-scratch.tsv` (the host's data dir, mode 0600), with
+  what keeps each, and changes nothing. `[sweep] remove_leftover_scratch = true` (the machine's
+  fleet.toml; default off) also removes those nothing keeps, each judged again right before. One
+  goes only when the log knows the name; the agent is not up, not lost, no standing agent, has no
+  start record, no open spawn and no open task; no worktree of the name is there; no retire holds
+  it; no open question names a path in it; no repository in it has uncommitted changes, a stash
+  or commits on no remote; nothing in it was written for 4 days; no process is in it; and all of
+  that could be read. A rename ties the old name's folder to the living agent.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
   `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as
