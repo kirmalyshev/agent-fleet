@@ -88,6 +88,10 @@ agent-fleet setup --repo OWNER/NAME --checkout <folder> --program <program> --ag
 without asking first. Pass it only when they really said yes to that: the program cannot check it.
 Without that yes, leave it out.
 
+If the project is not on GitHub, say that the fleet then has no pull requests and no checks: the
+agents push branches, and the work is merged with git. If they agree, add `--no-forge`; `OWNER/NAME`
+is then a two-part name for the project, and `gh` is not needed.
+
 `<program>` is the agent program they are signed in to, which will be the coordinator: `claude`,
 `omp`, `codex`, `devin` or `agy`.
 

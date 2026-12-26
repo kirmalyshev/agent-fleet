@@ -1229,6 +1229,8 @@ impl Worktree {
             }
         }
         let mut child = sh(&render(&s.run, &self.vars)?, &dir, &env)
+            // A scratch hub or host stays in the scope of the command that started it.
+            .env(crate::limits::DEV_SERVICE, "1")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
