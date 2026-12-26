@@ -1249,7 +1249,7 @@ fn refuse_hidden(command: &str) -> Result<()> {
 
 /// Why `--context` reads as a wall of text on the card (#1498): a line too long to take in, or
 /// several links run together. `None` for text the board can draw as it stands.
-fn wall_of_text(context: &str) -> Option<String> {
+pub(crate) fn wall_of_text(context: &str) -> Option<String> {
     let why = context.lines().enumerate().find_map(|(at, line)| {
         // A command has its own limit, and is no list of links.
         if crate::state::parse_command_line(line).is_some() {
