@@ -408,8 +408,8 @@ impl Host {
         ) else {
             return Err("no pane could be made".into());
         };
-        // herdr may answer with a workspace already open on the folder: a person may sit in
-        // it, so nothing is typed there and it is not closed.
+        // herdr 0.9.5 makes a new workspace for each call. Should one answer with a workspace
+        // already open, a person may sit in it: nothing is typed there and it is not closed.
         if open.iter().any(|w| w["workspace_id"] == workspace) {
             return Err(format!("a workspace is already open on {folder}"));
         }

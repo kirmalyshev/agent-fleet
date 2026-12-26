@@ -207,16 +207,8 @@ pub(crate) fn anew(
         let was = old.get(&agent);
         let ran = was.is_some_and(|e| e.state == State::Back && now - e.since >= RAN_ENOUGH);
         let tries = was.filter(|_| !ran).map_or(0, Entry::counted);
-        let state = match was.map(|e| &e.state) {
-            Some(given @ State::GivenUp(_)) => given.clone(),
-            _ if tries >= MAX_STARTS => State::GivenUp(format!(
-                "started {tries} times after a crash and never ran for {} minutes",
-                RAN_ENOUGH.num_minutes()
-            )),
-            _ => State::Wanted,
-        };
         let entry = Entry {
-            state,
+            state: after_crash(was.map(|e| &e.state), tries),
             since: now,
             attempt: was.map_or(0, |e| e.attempt) + 1,
             tries,
@@ -230,16 +222,38 @@ pub(crate) fn anew(
         if list.contains_key(&agent) || matches!(entry.state, State::Back | State::Left(_)) {
             continue;
         }
-        if !matches!(entry.state, State::GivenUp(_)) {
-            entry.state = State::Wanted;
+        // Asked before the state changes: it says whether a start was under way.
+        let tries = entry.counted();
+        let state = after_crash(Some(&entry.state), tries);
+        if entry.state != state {
             entry.since = now;
         }
-        entry.tries = entry.counted();
-        entry.attempt += 1;
-        entry.at_shell = false;
-        list.insert(agent, entry);
+        // What was of the last crash's list goes: a line is typed once to each crash.
+        let next = Entry {
+            state,
+            since: entry.since,
+            attempt: entry.attempt + 1,
+            tries,
+            pane: entry.pane,
+            holds: entry.holds,
+            unknown: entry.unknown,
+            ..Entry::default()
+        };
+        list.insert(agent, next);
     }
     list
+}
+
+/// The state an entry starts the list of another crash in.
+fn after_crash(was: Option<&State>, tries: u32) -> State {
+    match was {
+        Some(given @ State::GivenUp(_)) => given.clone(),
+        _ if tries >= MAX_STARTS => State::GivenUp(format!(
+            "started {tries} times after a crash and never ran for {} minutes",
+            RAN_ENOUGH.num_minutes()
+        )),
+        _ => State::Wanted,
+    }
 }
 
 #[cfg(test)]
@@ -300,6 +314,32 @@ mod tests {
         e.typed = true;
         e.to(State::Wanted, 4, now).unwrap();
         assert_eq!((e.attempt, e.tries), (4, 1));
+    }
+
+    #[test]
+    fn one_not_up_at_the_next_crash_keeps_nothing_of_the_last_list_but_its_tries() {
+        let now = Utc::now();
+        let starting = |tries, typed| Entry {
+            state: State::Starting,
+            attempt: 1,
+            tries,
+            typed,
+            gave: true,
+            not_before: Some(now),
+            settled: vec!["task:r/1".into()],
+            ..Entry::default()
+        };
+        let next = |e: Entry| {
+            let old = BTreeMap::from([("a".to_string(), e)]);
+            anew(old, BTreeMap::new(), now)["a"].clone()
+        };
+        // Its line may be typed again: it is once to a crash.
+        let e = next(starting(1, true));
+        assert_eq!((&e.state, e.tries, e.attempt), (&State::Wanted, 1, 2));
+        assert!(!e.typed && !e.gave && e.not_before.is_none() && e.settled.is_empty());
+        // A start under way that typed nothing is no try.
+        assert_eq!(next(starting(1, false)).tries, 0);
+        assert!(matches!(next(starting(3, true)).state, State::GivenUp(_)));
     }
 
     #[test]
@@ -386,6 +426,7 @@ mod tests {
                     since: then,
                     tries: 2,
                     at_shell: true,
+                    typed: true,
                     ..entry(state)
                 };
                 (format!("a{i}"), e)
