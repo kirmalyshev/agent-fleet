@@ -24,6 +24,8 @@ pub(crate) struct Moving {
     home_tries: std::sync::Mutex<Tries>,
     /// Since when the old coordinator's pane holds nobody, and since when none is listed.
     old_empty: Held,
+    /// Since when the old one, asked to leave, has been at rest.
+    old_rests: Held,
     home_empty: Held,
 }
 
@@ -59,12 +61,18 @@ const EMPTY_HOLDS: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const EMPTY_HOLDS: Duration = Duration::from_millis(100);
 
-/// Whether it has been empty for long enough, now that it was looked at once more.
-fn held(slot: &Held, attempt: &str, empty: bool) -> bool {
+/// At rest this long after an `/exit`, past the wait for its end: it did not take it.
+#[cfg(not(test))]
+const IGNORED_AFTER: Duration = Duration::from_secs(10 * 60);
+#[cfg(test)]
+const IGNORED_AFTER: Duration = Duration::from_millis(100);
+
+/// Whether `so` has held for `holds`, now that it was looked at once more.
+fn held(slot: &Held, attempt: &str, so: bool, holds: Duration) -> bool {
     let mut since = slot.lock().unwrap();
     match &*since {
-        _ if !empty => *since = None,
-        Some((of, at)) if of == attempt => return at.elapsed() >= EMPTY_HOLDS,
+        _ if !so => *since = None,
+        Some((of, at)) if of == attempt => return at.elapsed() >= holds,
         _ => *since = Some((attempt.to_string(), Instant::now())),
     }
     false
@@ -184,17 +192,21 @@ impl super::Host {
             }
             _ => Old::Unknown,
         };
-        let leaving = match notes {
-            Some(n) if n.asked => match &n.pane {
+        let asked = notes.filter(|n| n.asked && matches!(seat.at, At::Agreed(_)));
+        let rests = asked.is_some() && old == Old::Resting;
+        let ignored = held(&self.moving.old_rests, &seat.attempt, rests, IGNORED_AFTER);
+        let leaving = match asked {
+            Some(n) if old != Old::Gone => match &n.pane {
                 Some(pane)
-                    if old != Old::Gone
-                        && crate::rotate::exit_dialog_open(self.cfg.mux.agents(), pane).await =>
+                    if ignored
+                        || crate::rotate::exit_dialog_open(self.cfg.mux.agents(), pane).await =>
                 {
                     Leaving::Stays
                 }
                 _ => Leaving::Asked,
             },
-            _ => Leaving::NotAsked,
+            Some(_) => Leaving::Asked,
+            None => Leaving::NotAsked,
         };
         let ready = match (&seat.at, place(&seat.at), &self.cfg.mux) {
             (At::Agreed(_) | At::OldEnded(_), Some(place), Mux::Joined(j)) => {
@@ -232,6 +244,7 @@ impl super::Host {
                 &self.moving.home_empty,
                 &seat.attempt,
                 matches!(seat.at, At::Returning { .. }) && agents.is_some() && !listed_named,
+                EMPTY_HOLDS,
             ),
             age,
         }
@@ -253,11 +266,8 @@ impl super::Host {
             }
         };
         // Named elsewhere: there is one, wherever it is now.
-        if held(
-            &self.moving.old_empty,
-            &seat.attempt,
-            empty && !listed_named,
-        ) {
+        let gone = empty && !listed_named;
+        if held(&self.moving.old_empty, &seat.attempt, gone, EMPTY_HOLDS) {
             return Old::Gone;
         }
         match asked {
@@ -693,6 +703,29 @@ mod tests {
         assert_eq!(host.old_in(&seat, "w:1", false).await, Old::Unknown);
         tokio::time::sleep(EMPTY_HOLDS * 2).await;
         assert_eq!(host.old_in(&seat, "w:1", false).await, Old::Gone);
+    }
+
+    #[tokio::test]
+    async fn an_exit_that_was_not_taken_ends_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let seat = seat_at(dir.path(), At::Agreed(place()));
+        let notes = Notes {
+            attempt: seat.attempt.clone(),
+            pane: Some("w:1".into()),
+            asked: true,
+            ..Notes::default()
+        };
+        let leaving = async || host.seat_facts(&seat, Some(&notes)).await.leaving;
+        assert_eq!(
+            leaving().await,
+            Leaving::Asked,
+            "it may still be on its way out"
+        );
+        tokio::time::sleep(IGNORED_AFTER * 2).await;
+        assert_eq!(leaving().await, Leaving::Stays);
+        fake.set("working").await;
+        assert_eq!(leaving().await, Leaving::Asked, "at work again: watched");
     }
 
     #[tokio::test]

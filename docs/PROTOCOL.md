@@ -2546,7 +2546,7 @@ is the only writer of the seat from then on:
 
 | Seat | The host does | Next |
 | --- | --- | --- |
-| `agreed` | checks T3 Code answers, waits for rest, `/exit`; then watches the old one's pane until it has held nobody for 30 s | `old_ended`; `home` if it cannot ask, or the exit dialog stays open |
+| `agreed` | checks T3 Code answers, waits for rest, `/exit`; then watches the old one's pane until it has held nobody for 30 s | `old_ended`; `home` if it cannot ask, the exit dialog stays open, or it rests 10 min more |
 | `old_ended` | pane closed; writes the chat's folder, a one-time word, `t3 thread start` | `starting`; `returning` |
 | `starting` | waits for `coordinator claim <word>` from the chat, and lists the chat itself | `seated`; `returning` after 10 min |
 | `returning` | once none is listed for 30 s, starts the coordinator in herdr, as a person does; after a start that did not end, names the agent in its pane or closes the pane; three starts a move | the file is removed |

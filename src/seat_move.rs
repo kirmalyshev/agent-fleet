@@ -93,7 +93,7 @@ pub(crate) enum Leaving {
     NotAsked,
     /// Asked, and not proved to stay: it may leave late.
     Asked,
-    /// Its exit dialog is open and was not answered: it stays.
+    /// Its exit dialog is open, or it has long been back at its prompt: it stays.
     Stays,
 }
 
@@ -144,7 +144,7 @@ pub(crate) fn due(at: &At, facts: &Facts) -> Step {
         At::Agreed(_) => match (&facts.old, &facts.ready) {
             (Old::Gone, _) => Step::OldEnded,
             _ if facts.leaving == Leaving::Stays => {
-                Step::Abort("the coordinator did not leave: its exit dialog is open".into())
+                Step::Abort("the coordinator did not leave after /exit: it is still there".into())
             }
             _ if facts.leaving == Leaving::Asked => Step::Wait,
             (_, Err(why)) => Step::Abort(why.clone()),
@@ -255,7 +255,7 @@ mod tests {
             (
                 agreed_asked,
                 with(|f| f.leaving = Leaving::Stays),
-                Step::Abort("the coordinator did not leave: its exit dialog is open".into()),
+                Step::Abort("the coordinator did not leave after /exit: it is still there".into()),
             ),
             (old_ended.clone(), facts(), Step::StartChat),
             (old_ended, down(), Step::Return("no T3 Code".into())),
