@@ -1405,14 +1405,13 @@ impl Worktree {
             bail!("no [test.{name}] in {CONFIG}; it has: {}", known.join(", "));
         };
         let run = render(&t.run, &self.vars)?;
-        let err = sh(
+        let mut test = sh(
             &format!("{run} \"$@\""),
             &self.dir(t.dir.as_ref())?,
             &self.env_with(Some(&t.env))?,
-        )
-        .arg("sh")
-        .args(args)
-        .exec();
+        );
+        crate::seat::hand_on(&mut test);
+        let err = test.arg("sh").args(args).exec();
         bail!("run sh: {err}")
     }
 
