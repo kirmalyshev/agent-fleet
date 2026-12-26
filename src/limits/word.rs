@@ -65,7 +65,7 @@ fn look(data_dir: &Path, slice: &str, memory: &SliceMemory, command: Option<u64>
     }
     let mut text = "agent-fleet: a command of yours was ended because it went over a memory limit \
                     (exit 137), a background one too. Run it smaller or in parts: a retry as it \
-                    is ends the same way."
+                    is is likely to end the same way."
         .to_string();
     // `memory.max` says `max` where there is no limit.
     let cap = |text: &str| text.trim().parse::<u64>().ok().map(gb);

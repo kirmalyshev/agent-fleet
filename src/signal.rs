@@ -578,9 +578,12 @@ pub async fn unread_hook(
         return None;
     }
     // A tmux or Orca pane is told who it is. No tells come by this hook there: only the word of
-    // a command ended for memory.
+    // a command ended for memory. The pane decides: a herdr pane may carry a
+    // `AGENT_FLEET_AGENT` its server inherited from a person's shell.
     let chat = crate::seat::noted_chat();
+    let herdr_pane = var("HERDR_PANE_ID").filter(|p| !p.is_empty());
     if chat.is_none()
+        && herdr_pane.is_none()
         && let Some(agent) = var("AGENT_FLEET_AGENT").filter(|a| !a.is_empty())
     {
         let word = crate::limits::word(&paths.dir, &agent)?;
@@ -592,7 +595,7 @@ pub async fn unread_hook(
             _ => out,
         });
     }
-    let pane = var("HERDR_PANE_ID").or_else(|| chat.map(|_| crate::mux::SEAT_PANE.into()))?;
+    let pane = herdr_pane.or_else(|| chat.map(|_| crate::mux::SEAT_PANE.into()))?;
     let stamp = unread_stamp(paths, &pane);
     // After a failed tool call Claude Code runs this hook as `PostToolUseFailure`, and takes
     // only an answer that says so. A failure is looked at at once.
@@ -1306,6 +1309,35 @@ mod tests {
             .set_modified(old)
             .unwrap();
         assert!(!fresh(&a), "expired");
+    }
+
+    #[tokio::test]
+    async fn a_herdr_pane_is_asked_of_herdr_whatever_agent_fleet_agent_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: dir.path().into(),
+        };
+        let sock = dir.path().join("herdr.sock").to_string_lossy().into_owned();
+        let herdr = tokio::net::UnixListener::bind(&sock).unwrap();
+        let env = |pane: &'static str| {
+            let sock = sock.clone();
+            move |k: &str| match k {
+                "CLAUDECODE" | "HERDR_ENV" => Some("1".into()),
+                "HERDR_PANE_ID" => Some(pane.into()),
+                "HERDR_SOCKET_PATH" => Some(sock.clone()),
+                "AGENT_FLEET_AGENT" => Some("agent:h/s/a-person".into()),
+                _ => None,
+            }
+        };
+        let asked = || tokio::time::timeout(Duration::from_millis(200), herdr.accept());
+        let (_, got) = tokio::join!(
+            unread_hook(&paths, None, None, "p", "h", "{}", env("w:1")),
+            asked()
+        );
+        assert!(got.is_ok(), "a herdr pane was not asked of herdr");
+        // With no pane the word alone: nothing to say here, and herdr is left alone.
+        let out = unread_hook(&paths, None, None, "p", "h", "{}", env("")).await;
+        assert!(out.is_none() && asked().await.is_err());
     }
 
     #[tokio::test]
