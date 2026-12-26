@@ -2965,7 +2965,7 @@ pub async fn guarded(
     decide: Option<Decide>,
     wait: Duration,
 ) -> Result<(Outcome, Clean)> {
-    guarded_leaving(plan, wt, decide, wait, &[]).await
+    guarded_leaving(plan, wt, decide, wait, &[], None).await
 }
 
 /// `guarded`, with the pids in `leave` neither stopped nor a reason to keep the tree (#1830).
@@ -2975,12 +2975,18 @@ async fn guarded_leaving(
     decide: Option<Decide>,
     wait: Duration,
     leave: &[u32],
+    before: Option<Before<'_>>,
 ) -> Result<(Outcome, Clean)> {
     let tree = Path::new(wt);
     if !tree.exists() {
         return Ok((Outcome::Gone, Clean::default()));
     }
     let (_a, b) = locks(plan.checkout, tree, wait).await?;
+    if let Some(first) = before
+        && let Err(why) = first()
+    {
+        return Ok((Outcome::Refused(Keep::work(why)), Clean::default()));
+    }
     match assess(plan, wt, decide) {
         Ready::Gone => Ok((Outcome::Gone, Clean::default())),
         Ready::Kept => Ok((Outcome::Kept, Clean::default())),
@@ -3478,7 +3484,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                         given_up: None,
                         prs: &gh_prs,
                     };
-                    try_path(&args, Some((&u, h.sock.as_ref())), h.recheck, h.names).await?
+                    try_path(&args, Some((&u, h.sock.as_ref())), h.recheck, h.names, None).await?
                 }
                 None => {
                     close_then_leave(&Leave {
@@ -3823,7 +3829,15 @@ fn blocked(
 /// step nothing recorded; the safety gates are that the path is a real linked worktree (its
 /// own checkout answers `worktree list`), not a main checkout, and nobody up claims it.
 pub async fn run_path(h: &PathArgs<'_>) -> Done {
-    match try_path(h, None, None, None).await {
+    run_path_after(h, None).await
+}
+
+/// What a removal writes first, past the refusals and under the retire's locks.
+pub type Before<'a> = &'a (dyn Fn() -> Result<(), String> + Sync);
+
+/// `run_path` with `before` run between the two.
+pub async fn run_path_after(h: &PathArgs<'_>, before: Option<Before<'_>>) -> Done {
+    match try_path(h, None, None, None, before).await {
         Ok(d) => d,
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
@@ -4094,7 +4108,7 @@ async fn run_unrecorded_rechecked(
             Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
         };
     }
-    match try_path(h, Some((u, sock)), recheck, names).await {
+    match try_path(h, Some((u, sock)), recheck, names, None).await {
         Ok(d) => d,
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
@@ -4454,6 +4468,7 @@ async fn try_path(
     up: Option<(&Unrecorded, Option<&Mux>)>,
     recheck: Option<Recheck<'_>>,
     names: Option<Names<'_>>,
+    before: Option<Before<'_>>,
 ) -> Result<Done> {
     let me = up.map(|(u, _)| u.agent.as_str());
     if h.wt.trim().is_empty() {
@@ -4792,7 +4807,7 @@ async fn try_path(
     let (outcome, clean) = match up {
         None => {
             let leave = h.given_up.unwrap_or_default();
-            guarded_leaving(&plan, &wt, h.decide, WAIT, leave).await?
+            guarded_leaving(&plan, &wt, h.decide, WAIT, leave, before).await?
         }
         // As `try_here`: locked and read before the pane closes, so a refusal leaves it up.
         Some((u, sock)) => {

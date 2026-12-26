@@ -73,7 +73,7 @@ async fn reap(
     if !probe(path).await?.holders.is_empty() {
         return Err("in use".into());
     }
-    deletions::clear(path, &proof)?;
+    deletions::clear(path, &proof).map_err(|stopped| stopped.why)?;
     crate::sweep::remove_tree(path, &proof.tip)
         .await
         .map_err(|why| why.to_string())?;

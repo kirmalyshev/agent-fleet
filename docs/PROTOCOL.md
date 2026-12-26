@@ -1768,12 +1768,14 @@ on the tree's host: `ownerless.json` stands in for the proof that the fleet made
 takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
 still have no owner, have nothing to lose, and run nothing but idle shells untouched for a day, or never typed into since they started.
 Nothing to lose (#2348) is: every commit on a remote, no `keep`, rebase or bisect, and a status
-that is empty, or names only tracked files deleted from the work tree and untracked build
-directories (`node_modules`, `target`, `.venv`, `.expo`, `build`, or one the `.gitignore` files
-of `HEAD` ignore). A tree that is not clean needs more: its last commit at least an hour old, no
+that is empty, or names only tracked files deleted from the work tree and untracked directories
+that the `.gitignore` files of `HEAD` ignore (the build output; a name such as `build` or
+`target` proves nothing). A tree that is not clean needs more: its last commit at least an hour old, no
 stash made on that commit, and no process in it besides the shells left running. Its deleted files
-are then put back from the index and the build directories removed, unless a repository inside
-holds unpushed work, and the retire goes on as over a clean tree. The answer and the host's log
+are then put back from the index and those directories removed, by the retire itself, past its
+refusals and under its locks, unless the tree is locked or a repository inside holds unpushed
+work. Each write is logged before it is made and named in the answer, and the retire goes on as
+over a clean tree. The answer and the host's log
 name the tree and its last commit. The answer on the card counts from the moment it is given. The caller is the agent of the pane the command runs in; `--as` is not read.
 It closes the panes of those in panes. One outside every pane (a tab of another terminal app) is
 left running and named in the output; a repository's own `retire` script may still refuse for it.

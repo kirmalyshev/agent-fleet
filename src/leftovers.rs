@@ -323,14 +323,26 @@ pub async fn give_up(
         Err(why) => Err(why),
     };
     let removable = match cleared {
-        Ok(left) => make_removable(&tree, &left).await.map(|tip| (left, tip)),
+        Ok(left) => still_removable(&tree, &left)
+            .await
+            .map(|proof| (left, proof)),
         Err(why) => Err(why),
     };
-    let (left, tip) = match removable {
+    let (left, proof) = match removable {
         Ok(removable) => removable,
         Err(why) => return (false, format!("{why}; nothing removed")),
     };
-    let done = crate::retire::run_path(&crate::retire::PathArgs {
+    // Cleared by the retire, past its refusals and under its locks.
+    let did = std::sync::Mutex::new(None);
+    let clear = || {
+        let (wrote, done) = match crate::sweep::deletions::clear(Path::new(&tree), &proof) {
+            Ok(wrote) => (wrote, Ok(())),
+            Err(stopped) => (stopped.did, Err(stopped.why)),
+        };
+        *did.lock().unwrap_or_else(|e| e.into_inner()) = wrote;
+        done
+    };
+    let args = crate::retire::PathArgs {
         state: s,
         wt: &tree,
         host,
@@ -340,11 +352,15 @@ pub async fn give_up(
         rule: false,
         given_up: Some(&left),
         prs: &crate::retire::gh_prs,
-    })
-    .await;
+    };
+    let done = crate::retire::run_path_after(&args, Some(&clear)).await;
     let mut text = done.text;
+    // Said whether the tree went or not.
+    if let Some(wrote) = did.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        text = format!("{text}\n{wrote}");
+    }
     if done.ok {
-        let line = format!("removed {tree}; last commit {tip}");
+        let line = format!("removed {tree}; last commit {}", proof.tip);
         eprintln!("agent-fleet: give-up: {line}");
         text = format!("{text}\n{line}");
     }
@@ -472,9 +488,12 @@ fn clean_and_pushed(tree: &Path) -> Result<(), String> {
     crate::sweep::deletions::prove(tree, SystemTime::now()).map(drop)
 }
 
-/// The proof again, past the idle shells' panes, and the tree left clean for the retire: its
-/// last commit. A tree that is not clean yet has nothing in it but the shells left running.
-async fn make_removable(tree: &str, left: &[u32]) -> Result<String, String> {
+/// The proof again, past the idle shells' panes. A tree that is not clean may have nothing in
+/// it but the shells left running.
+async fn still_removable(
+    tree: &str,
+    left: &[u32],
+) -> Result<crate::sweep::deletions::Proof, String> {
     let path = Path::new(tree);
     let proof = crate::sweep::deletions::prove(path, SystemTime::now())?;
     if !proof.clean() {
@@ -482,9 +501,8 @@ async fn make_removable(tree: &str, left: &[u32]) -> Result<String, String> {
         if probe.holders.iter().any(|pid| !left.contains(pid)) {
             return Err(format!("{tree} has a process in it"));
         }
-        crate::sweep::deletions::clear(path, &proof)?;
     }
-    Ok(proof.tip)
+    Ok(proof)
 }
 
 /// The trees a card's question lists, in its order: its lines `<n>. <path> | …`.

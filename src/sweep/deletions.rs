@@ -1,7 +1,8 @@
 //! The proof that a worktree holds nothing to lose though git does not read it as clean
 //! (#2348, #1830): a killed merge gate deletes tracked files, its `.gitignore` among them, and
 //! leaves its build output showing as untracked. Every commit is on a remote, and the status
-//! names only deleted tracked files and untracked build directories. [`clear`] puts the files
+//! names only deleted tracked files and untracked directories that the `.gitignore` files of
+//! `HEAD` ignore: the build output. A directory's name proves nothing. [`clear`] puts the files
 //! back from the index and removes those directories, so that the removal that follows meets a
 //! clean tree and runs its own checks unchanged.
 
@@ -13,9 +14,6 @@ use std::time::{Duration, SystemTime};
 /// How long ago the last commit of a tree that is not clean must be.
 pub(crate) const UNTOUCHED: Duration = Duration::from_secs(3600);
 
-/// Build output by its directory name, ignored or not.
-const BUILT: [&str; 5] = ["node_modules", "target", ".venv", ".expo", "build"];
-
 /// What a proven tree holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Proof {
@@ -23,7 +21,7 @@ pub(crate) struct Proof {
     pub tip: String,
     /// Tracked files gone from the work tree.
     pub deleted: Vec<String>,
-    /// Untracked build directories, each with its final `/`.
+    /// Untracked directories `HEAD` ignores, each with its final `/`.
     pub built: Vec<String>,
 }
 
@@ -63,7 +61,7 @@ fn holds_work(tree: &Path) -> String {
     format!("{} holds uncommitted or unpushed work", tree.display())
 }
 
-/// The status of `tree` as deleted files and untracked build directories; anything else is work.
+/// The status of `tree` as deleted files and untracked ignored directories; anything else is work.
 fn listing(tree: &Path) -> Result<(Vec<String>, Vec<String>), String> {
     // Named flags: a `status.showUntrackedFiles=no` must not hide work.
     let status = git(
@@ -80,23 +78,18 @@ fn listing(tree: &Path) -> Result<(Vec<String>, Vec<String>), String> {
     )?;
     // A name that is no UTF-8 could not be restored or removed by what is kept of it.
     let status = String::from_utf8(status).map_err(|_| holds_work(tree))?;
-    let (mut deleted, mut built, mut other) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut deleted, mut built) = (Vec::new(), Vec::new());
     for entry in status.split('\0').filter(|e| !e.is_empty()) {
         if let Some(path) = entry.strip_prefix(" D ") {
             deleted.push(path.to_string());
         } else if let Some(dir) = entry.strip_prefix("?? ").filter(|p| p.ends_with('/')) {
-            let leaf = dir.trim_end_matches('/').rsplit('/').next();
-            match leaf.is_some_and(|l| BUILT.contains(&l)) {
-                true => built.push(dir.to_string()),
-                false => other.push(dir.to_string()),
-            }
+            built.push(dir.to_string());
         } else {
             return Err(holds_work(tree));
         }
     }
-    if !other.is_empty() {
-        ignored_at_head(tree, &other)?;
-        built.append(&mut other);
+    if !built.is_empty() {
+        ignored_at_head(tree, &built)?;
     }
     Ok((deleted, built))
 }
@@ -210,12 +203,40 @@ pub(crate) fn prove(tree: &Path, now: SystemTime) -> Result<Proof, String> {
     Ok(proof)
 }
 
+/// A [`clear`] that did not finish.
+#[derive(Debug)]
+pub(crate) struct Stopped {
+    pub why: String,
+    /// What was already written, for the answer; `None`: nothing.
+    pub did: Option<String>,
+}
+
 /// Puts the deleted files back and removes the build directories: `tree` is then clean. Reads
-/// the tree again first, and writes nothing unless it still holds what was proven.
-pub(crate) fn clear(tree: &Path, proof: &Proof) -> Result<(), String> {
+/// the tree again first, and writes nothing unless it still holds what was proven. Each write is
+/// logged, with the tree and its last commit, before it is made; `Ok` and [`Stopped`] say what
+/// was written.
+pub(crate) fn clear(tree: &Path, proof: &Proof) -> Result<Option<String>, Stopped> {
     if proof.clean() {
-        return Ok(());
+        return Ok(None);
     }
+    let at = format!("{} (last commit {})", tree.display(), proof.tip);
+    let mut did = Vec::new();
+    let done = write(tree, proof, &mut |what| {
+        eprintln!("agent-fleet: {at}: {what}");
+        did.push(what);
+    });
+    let did = (!did.is_empty()).then(|| format!("in {at}: {}", did.join(", ")));
+    match done {
+        Ok(()) => Ok(did),
+        Err(why) if did.is_none() => Err(Stopped {
+            why: format!("{why}; nothing removed"),
+            did,
+        }),
+        Err(why) => Err(Stopped { why, did }),
+    }
+}
+
+fn write(tree: &Path, proof: &Proof, say: &mut dyn FnMut(String)) -> Result<(), String> {
     let changed = || format!("{} changed since the proof", tree.display());
     let (deleted, built) = listing(tree)?;
     if text(tree, &["rev-parse", "HEAD"])? != proof.tip
@@ -223,6 +244,14 @@ pub(crate) fn clear(tree: &Path, proof: &Proof) -> Result<(), String> {
         || built != proof.built
     {
         return Err(changed());
+    }
+    let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy()).ok_or_else(changed)?;
+    // Git would refuse its removal, after the writes below. The fleet's own lock is lifted.
+    if gitdir.join("locked").exists() && !crate::treelock::ours(tree) {
+        return Err(format!(
+            "{} is locked (`git worktree lock`)",
+            tree.display()
+        ));
     }
     // A repository inside, a build directory's too, with work of its own.
     crate::retire::repos_pushed_in_pass(tree).map_err(|why| why.to_string())?;
@@ -236,6 +265,7 @@ pub(crate) fn clear(tree: &Path, proof: &Proof) -> Result<(), String> {
             "--pathspec-from-file=-",
             "--pathspec-file-nul",
         ];
+        say(format!("restoring {} deleted files", deleted.len()));
         git(tree, &args, paths.as_bytes())?;
     }
     // Under the restored rules the ignored ones are gone from the list; the removal takes them.
@@ -248,6 +278,7 @@ pub(crate) fn clear(tree: &Path, proof: &Proof) -> Result<(), String> {
         if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
             return Err(changed());
         }
+        say(format!("removing {dir}"));
         // lint-allow(proof): an untracked build directory of a tree proven to hold nothing else
         std::fs::remove_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
