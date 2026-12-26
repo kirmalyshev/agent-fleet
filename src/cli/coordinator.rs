@@ -805,7 +805,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     // a quiet run writes none, and every later run would start over. Not while a repository
     // cannot be read: all its PRs would be news once it can.
     if first && !*dry_run && !*baseline {
-        before = tick::scheduled::first_baseline(&snap, unheld);
+        before = tick::scheduled::first_baseline(&mut snap, unheld);
         if !unread {
             tick::write_snapshot(&path, &before)?;
         }

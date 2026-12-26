@@ -95,8 +95,9 @@ pub fn absorbed(before: &Snapshot, told: &[Change]) -> Snapshot {
 /// The baseline of a machine that has none: all that `now` shows, so that a new fleet is not
 /// told every open PR. A PR that fails or conflicts stays news, and so does a list or a probe
 /// that could not be read. `unheld` has the PRs that `now` leaves out while an agent's branch is
-/// not yet known: they would all be news the moment it is.
-pub fn first_baseline(now: &Snapshot, unheld: Snapshot) -> Snapshot {
+/// not yet known: they would all be news the moment it is. `now` takes them in too, or they
+/// would be news as gone until it is.
+pub fn first_baseline(now: &mut Snapshot, unheld: Snapshot) -> Snapshot {
     let broken = |value: &str| {
         // The health before the title: a title may say anything.
         value.split_once(" title=").is_some_and(|(head, _)| {
@@ -109,6 +110,11 @@ pub fn first_baseline(now: &Snapshot, unheld: Snapshot) -> Snapshot {
         let unread = key.starts_with("prs.") || key.starts_with("probes.");
         !unread && !(key.starts_with("pr.") && broken(value))
     });
+    for (key, value) in &out.entries {
+        now.entries
+            .entry(key.clone())
+            .or_insert_with(|| value.clone());
+    }
     out
 }
 
@@ -270,18 +276,52 @@ mod tests {
         }
         now.entries.insert("host.a".into(), "pressure=-".into());
         now.entries.insert("prs.o/x".into(), "unavailable".into());
-        let told = now.diff(&first_baseline(&now, Snapshot::default()));
+        let base = first_baseline(&mut now, Snapshot::default());
+        let told = now.diff(&base);
         let keys: Vec<&str> = told.iter().map(Change::key).collect();
         assert_eq!(keys, ["pr.o/r#03", "pr.o/r#04", "prs.o/x"]);
+    }
 
-        // While a branch is unknown the green ones are not in `now`; later they are, and no
-        // news.
-        let mut unsure = now.clone();
-        unsure
-            .entries
-            .retain(|_, v| !v.contains(" health=unowned "));
-        let base = first_baseline(&unsure, now.clone());
-        assert!(now.diff(&base).iter().all(|c| told.contains(c)));
+    /// A green and a failing PR as a tick sees them, and the baseline of its first run: with
+    /// `unsure`, an agent's branch is not known yet.
+    fn first_run(unsure: bool) -> (Snapshot, Snapshot, Vec<crate::prs::OpenPr>) {
+        let pr = |n: u32, conclusion: &str| {
+            serde_json::json!({
+                "number": n, "title": "t", "headRefName": format!("b{n}"), "isDraft": false,
+                "url": "u",
+                "statusCheckRollup": [{"status": "COMPLETED", "conclusion": conclusion}],
+            })
+        };
+        let prs: Vec<crate::prs::OpenPr> =
+            serde_json::from_value(serde_json::json!([pr(1, "SUCCESS"), pr(2, "FAILURE")]))
+                .unwrap();
+        let none = Default::default();
+        let listed = |unsure| {
+            let mut s = Snapshot::default();
+            s.add_listed("o/r", &prs, &Snapshot::default(), &none, unsure);
+            s
+        };
+        let mut now = listed(unsure);
+        let base = first_baseline(&mut now, listed(false));
+        (now, base, prs)
+    }
+
+    fn keys(changes: &[Change]) -> Vec<&str> {
+        changes.iter().map(Change::key).collect()
+    }
+
+    #[test]
+    fn a_green_pr_is_no_news_once_the_unknown_branch_is_known() {
+        let (_, base, prs) = first_run(true);
+        let mut later = Snapshot::default();
+        later.add_listed("o/r", &prs, &base, &Default::default(), false);
+        assert_eq!(keys(&later.diff(&base)), ["pr.o/r#2"]);
+    }
+
+    #[test]
+    fn a_green_pr_is_not_told_as_gone_while_a_branch_is_unknown() {
+        let (now, base, _) = first_run(true);
+        assert_eq!(keys(&now.diff(&base)), ["pr.o/r#2"]);
     }
 
     #[test]
