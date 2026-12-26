@@ -193,7 +193,9 @@ user 'systemctl --user stop agent-fleet-tmux'
 user "cd repo && agent-fleet spawn o/r --title 'With no server' --as $coordinator </dev/null" >"$out" 2>&1 &&
   { cat "$out"; fail "the spawn was taken with the unit stopped"; }
 grep -q "agent-fleet-tmux.service is not running" "$out" || { cat "$out"; fail "not said why"; }
-user 'tmux -L agent-fleet-default new-session -d -s fleet -n stray'
+# A server of the person's reads their tmux settings, whose panes end after a second: this one
+# has a command that lasts.
+user 'tmux -L agent-fleet-default new-session -d -s fleet -n stray "sleep 600"'
 user 'cd repo && agent-fleet setup --check </dev/null' >"$out" 2>&1 || true
 grep -q "runs outside agent-fleet-tmux.service" "$out" || { cat "$out"; fail "--check missed the server"; }
 user 'tmux -L agent-fleet-default kill-server && systemctl --user start agent-fleet-tmux'
