@@ -451,12 +451,6 @@ fn navigation<R: Runtime>(app: &AppHandle<R>, url: &Url) -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // For the device tests: the panic's words reach no log of a phone by themselves.
-    #[cfg(debug_assertions)]
-    std::panic::set_hook(Box::new(|info| {
-        let said = format!("{info}\n{}", std::backtrace::Backtrace::force_capture());
-        let _ = std::fs::write(std::env::temp_dir().join("panic.txt"), said);
-    }));
     let builder = tauri::Builder::default();
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_barcode_scanner::init());

@@ -153,18 +153,6 @@ await step('08-a-removed-phone-is-told', async () => {
   await openHub('demo-a');
   await said('does not let this phone in');
 });
-// TEMPORARY, to reproduce: open the other hub again and again.
-await step('08b-temporary-many-opens', async () => {
-  await click('#cancel-wait');
-  for (let i = 0; i < 40; i++) {
-    await onScreen('home');
-    await openHub('demo-b');
-    await onBoard(`no board at open ${i}`, 30000);
-    await until(`return !!document.querySelector('button[aria-label="Hubs"]')`, `no button at open ${i}`);
-    await toHubs();
-  }
-  await openHub('demo-a');
-});
 await step('09-a-lost-port-comes-back-after-the-background', async () => {
   // Step 08 left the app waiting for the hub that refused it.
   await click('#cancel-wait');
