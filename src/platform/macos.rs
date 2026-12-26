@@ -22,6 +22,7 @@ pub(super) const FACTS: Facts = Facts {
     unpacked_debuginfo: true,
     published_only: true,
     maxrss_unit: 1,
+    oom_score: None,
 };
 
 /// One `ps` call for the whole table; `comm` gives no cwd, so `cwd`/`deleted` stay empty.

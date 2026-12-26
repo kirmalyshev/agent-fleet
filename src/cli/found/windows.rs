@@ -146,13 +146,15 @@ fn tmux_sockets(pids: &[u32]) -> BTreeSet<PathBuf> {
 /// The panes of the server at `socket`; none when no server is behind it any more.
 async fn tmux_panes(socket: &Path) -> Result<Vec<Shell>, String> {
     let run = tokio::process::Command::new("tmux")
+        // Else a title loses its letters under an empty `LANG` (#2246).
+        .arg("-u")
         .arg("-S")
         .arg(socket)
         .args([
             "list-panes",
             "-a",
             "-F",
-            "#{pane_pid} #{pane_tty} #{pane_id} #{pane_title}",
+            "#{pane_pid} #{pane_tty} #{pane_id} #{host} #{host_short} #{pane_title}",
         ])
         .env_remove("TMUX")
         .stdin(std::process::Stdio::null())
@@ -180,11 +182,16 @@ async fn tmux_panes(socket: &Path) -> Result<Vec<Shell>, String> {
     Ok(String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
-            let mut f = line.splitn(4, ' ');
+            let mut f = line.splitn(6, ' ');
             let pid = f.next()?.parse().ok()?;
             let tty = Some(PathBuf::from(f.next()?));
             let pane = f.next()?.to_string();
-            let title = f.next().filter(|t| !t.is_empty()).map(str::to_string);
+            // tmux titles a pane with the machine's name until a program sets one.
+            let (host, short) = (f.next()?, f.next()?);
+            let title = f
+                .next()
+                .filter(|t| !t.is_empty() && *t != host && *t != short)
+                .map(str::to_string);
             Some(Shell {
                 pid,
                 tty,
@@ -252,6 +259,10 @@ mod tests {
             .output()
             .is_err()
         {
+            assert!(
+                std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+                "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
+            );
             eprintln!("no tmux: skipped");
             return;
         }
@@ -273,6 +284,7 @@ mod tests {
             run(s, &["new-session", "-d", "sleep 30"]);
             shells.extend(tmux_panes(s).await.unwrap());
         }
+        assert!(shells.iter().all(|s| s.title.is_none()), "{shells:?}");
         let pids: Vec<u32> = shells.iter().map(|s| s.pid).collect();
         let got = place(
             &pids,

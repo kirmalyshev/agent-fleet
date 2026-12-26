@@ -1,7 +1,7 @@
 //! What the next release is (#2003): the commit of `main`, its number and its notes.
 //! `.github/workflows/release.yml` asks it; it changes nothing.
 
-use crate::{gh, git, update, version};
+use crate::{forge::github, git, update, version};
 use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -95,7 +95,7 @@ async fn holds(dir: &Path, args: &[&str]) -> bool {
 }
 
 async fn json(gh: &str, args: &[&str]) -> Result<Vec<serde_json::Value>> {
-    serde_json::from_str(&gh::text(gh, args).await?)
+    serde_json::from_str(&github::text(gh, args).await?)
         .with_context(|| format!("gh {}: not a list", args.join(" ")))
 }
 

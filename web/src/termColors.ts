@@ -4,20 +4,18 @@
 // bold, dim, inverse and coloured backgrounds included. The dark theme shows colours as sent.
 // No DOM here.
 
+import {ANSI, LIGHT_BG_HEX, LIGHT_FG_HEX, SELECTION} from './theme/terminal.ts';
+
 export type Rgb = [number, number, number];
 
-export const LIGHT_BG: Rgb = [0xfd, 0xfc, 0xff];
-export const LIGHT_FG: Rgb = [0x1c, 0x1a, 0x24];
 const AA = 4.5;
 
 const hex = (text: string): Rgb => [1, 3, 5].map(at => parseInt(text.slice(at, at + 2), 16)) as Rgb;
+export const LIGHT_BG = hex(LIGHT_BG_HEX);
+export const LIGHT_FG = hex(LIGHT_FG_HEX);
 export const cssOf = (colour: Rgb) => `#${colour.map(part => part.toString(16).padStart(2, '0')).join('')}`;
 
-/** The 16 ANSI colours as text on a light screen, in their order. */
-export const LIGHT_ANSI: Rgb[] = [
-  '#1c1a24', '#b3173f', '#1a6b30', '#7a5200', '#1f4fc4', '#86289f', '#08636b', '#5d566d',
-  '#69647a', '#bd2a17', '#1c7535', '#855a00', '#2f5bd6', '#9c35b8', '#0a6f79', '#35313f',
-].map(hex);
+export const LIGHT_ANSI: Rgb[] = ANSI.map(hex);
 
 const luminance = (colour: Rgb) => {
   const [r, g, b] = colour.map(part => {
@@ -189,6 +187,6 @@ export const LIGHT_THEME: Record<string, string> = {
   foreground: cssOf(LIGHT_FG),
   cursor: cssOf(LIGHT_FG),
   cursorAccent: cssOf(LIGHT_BG),
-  selectionBackground: '#cfc9e2',
+  selectionBackground: SELECTION,
   ...Object.fromEntries(NAMES.flatMap((name, i) => [[name, cssOf(LIGHT_ANSI[i])], [`bright${name[0].toUpperCase()}${name.slice(1)}`, cssOf(LIGHT_ANSI[i + 8])]])),
 };

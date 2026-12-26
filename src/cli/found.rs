@@ -399,9 +399,7 @@ async fn put_in_windows(report: &mut Report, here: &str, instance: &str) {
                 pane_key: clean(pane_key),
             },
         });
-        // tmux titles a pane with the machine's name until a program sets one.
-        let title = p.title.as_deref().filter(|t| *t != here).map(clean);
-        e.title = e.title.take().or(title);
+        e.title = e.title.take().or(p.title.as_deref().map(clean));
     }
     report
         .not_answered

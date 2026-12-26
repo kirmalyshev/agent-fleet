@@ -22,6 +22,7 @@ pub(super) const FACTS: Facts = Facts {
     unpacked_debuginfo: false,
     published_only: false,
     maxrss_unit: 1024,
+    oom_score: Some("/proc/$$/oom_score_adj"),
 };
 
 fn text(path: &str) -> Option<String> {

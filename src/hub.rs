@@ -37,6 +37,7 @@ use crate::store::{Store, UnknownCursor};
 
 mod files;
 mod goals;
+mod link;
 mod panes;
 mod phones;
 mod wait;
@@ -987,7 +988,7 @@ impl Hub {
             .collect()
     }
 
-    /// Every board task, kept or followed, newest first.
+    /// Every board task, kept or followed, newest first; none from a chat (#2192).
     fn task_ids<'a>(
         &'a self,
         mail: &BTreeMap<&'a String, &crate::tell::Mail>,
@@ -998,7 +999,7 @@ impl Hub {
             self.state
                 .given_work
                 .iter()
-                .filter(|(id, _)| !mail.contains_key(id))
+                .filter(|(id, w)| w.chat.is_none() && !mail.contains_key(id))
                 .map(|(id, w)| (w.since, id)),
         );
         ids.sort_by(|a, b| b.cmp(a));
@@ -1807,6 +1808,11 @@ impl Tokens {
         Ok(t)
     }
 
+    /// The token a browser signs in with.
+    fn shared(&self) -> &str {
+        &self.shared
+    }
+
     /// Compares against every token, so timing does not tell which one matched.
     fn scope_of(&self, presented: &str) -> Option<Scope> {
         let p = presented.as_bytes();
@@ -2094,9 +2100,10 @@ pub async fn serve(
         shown.join(", ")
     );
     // A supervisor's short PATH has no gh, and every verdict is then refused (#634): say so at start.
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     if !crate::forge::no_connected_repo_on_github()
-        && let Err(e) = crate::gh::command(&gh, &["--version"]).and_then(|mut c| Ok(c.output()?))
+        && let Err(e) =
+            crate::forge::github::command(&gh, &["--version"]).and_then(|mut c| Ok(c.output()?))
     {
         eprintln!(
             "agent-fleet hub: cannot run {gh}: {e}; verdicts will be refused. Set PATH in the hub's service file"
@@ -2263,6 +2270,7 @@ pub fn scoped_router(hub: Hub, tokens: Tokens) -> Router {
 
 fn router_shared(hub: Shared, tokens: Tokens) -> Router {
     let tokens = Arc::new(tokens);
+    let links = Arc::new(link::Links::default());
     let api = Router::new()
         .route("/events", post(post_event).get(get_events))
         .route("/events/stream", get(stream))
@@ -2294,6 +2302,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/files/{file}", get(files::get_file))
         .route("/schema", get(|| async { Json(event::api_schema()) }))
         .merge(phones::operator_routes())
+        .route("/ui/code", post(link::make).layer(Extension(links.clone())))
         .layer(middleware::from_fn_with_state(tokens.clone(), auth));
     // The board page holds no data: it asks for the token and reads `/board` with it. A
     // pane's WebSocket carries no `Authorization` header, so it checks its token itself.
@@ -2302,7 +2311,11 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/term.js", get(board_term))
         .route(
             "/board/pane",
-            get(panes::open_pane).layer(Extension(tokens)),
+            get(panes::open_pane).layer(Extension(tokens.clone())),
+        )
+        .route(
+            "/ui/sign-in",
+            post(link::sign_in).layer(Extension((links, tokens))),
         )
         .merge(api)
         .with_state(hub)
@@ -3053,7 +3066,7 @@ async fn post_event(
     EventJson(raw): EventJson,
 ) -> Response {
     let started = Instant::now();
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     let result = take(&hub, &gh, raw, &scope).await;
     let mut h = hub.lock().unwrap();
     let outcome = match &result {
@@ -3319,23 +3332,24 @@ struct OfRepo {
 /// repository's, so that no other's titles leave with them.
 async fn get_assess(AxState(hub): AxState<Shared>, Query(q): Query<OfRepo>) -> Response {
     let gate = hub.lock().unwrap().assess_gate.clone();
-    let last = gate.lock_owned().await;
-    let kept = last
-        .as_ref()
-        .filter(|(at, _)| at.elapsed() < ASSESS_FRESH)
-        .map(|(_, records)| records.clone());
-    let records = match kept {
-        Some(records) => Ok(records),
-        None => tokio::task::spawn_blocking(move || {
-            let mut last = last;
-            let db = hub.lock().unwrap().db.clone();
-            let read = |s: &Store| s.of_types(&crate::assess::TYPES, 0, "", usize::MAX);
-            let events = match db {
-                Some(db) => read(&Store::open_readonly(&db)?)?,
-                None => read(&hub.lock().unwrap().store)?,
-            };
-            let events: Vec<_> = events.into_iter().map(|(_, e)| e).collect();
-            let records = Arc::new(crate::assess::records(&events));
+    let mut last = gate.clone().lock_owned().await;
+    let records = match last.as_mut() {
+        // A spawn waits a second for this and a cold read takes longer: old records are served
+        // at once and read again behind the answer.
+        Some((at, records)) => {
+            if at.elapsed() >= ASSESS_FRESH {
+                *at = Instant::now();
+                tokio::spawn(async move {
+                    if let Ok(records) = read_assess(hub).await {
+                        *gate.lock().await = Some((Instant::now(), records));
+                    }
+                });
+            }
+            Ok(records.clone())
+        }
+        // The first read keeps the gate to its end, also when its asker has gone.
+        None => tokio::spawn(async move {
+            let records = read_assess(hub).await?;
             *last = Some((Instant::now(), records.clone()));
             Ok::<_, anyhow::Error>(records)
         })
@@ -3354,6 +3368,20 @@ async fn get_assess(AxState(hub): AxState<Shared>, Query(q): Query<OfRepo>) -> R
         }
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+async fn read_assess(hub: Shared) -> anyhow::Result<Arc<Vec<crate::assess::Record>>> {
+    tokio::task::spawn_blocking(move || {
+        let db = hub.lock().unwrap().db.clone();
+        let read = |s: &Store| s.of_types(&crate::assess::TYPES, 0, "", usize::MAX);
+        let events = match db {
+            Some(db) => read(&Store::open_readonly(&db)?)?,
+            None => read(&hub.lock().unwrap().store)?,
+        };
+        let events: Vec<_> = events.into_iter().map(|(_, e)| e).collect();
+        Ok(Arc::new(crate::assess::records(&events)))
+    })
+    .await?
 }
 
 /// The backlog after the cursor, then live events. Subscribing and reading the backlog happen
@@ -5223,7 +5251,9 @@ mod tests {
             }
         }
         store.bulk(&events).unwrap();
-        let app = router(Hub::new(store).unwrap(), "tok".into());
+        let shared: Shared = Arc::new(Mutex::new(Hub::new(store).unwrap()));
+        let gate = shared.lock().unwrap().assess_gate.clone();
+        let app = router_shared(shared, Tokens::new("tok".into()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -5240,6 +5270,20 @@ mod tests {
             "{one}"
         );
         assert!(get("").await.contains("a title of o/b"));
+
+        // Old records are answered at once, and read again behind the answer.
+        let old = Instant::now().checked_sub(ASSESS_FRESH).unwrap();
+        *gate.lock().await = Some((old, Arc::default()));
+        assert_eq!(get("").await, "[]");
+        let mut answer = get("").await;
+        for _ in 0..500 {
+            if answer != "[]" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            answer = get("").await;
+        }
+        assert!(answer.contains("a title of o/b"), "{answer}");
     }
 
     /// #774: `/stats` folds the whole log; on a fleet's log that is seconds, all of it spent
@@ -8055,6 +8099,42 @@ console.log("ok");
         let (status, late) = post("tok", "fix the login", "p1").await;
         assert_eq!((status, &late["duplicate"]), (200, &json!(true)));
         assert_eq!(events(), before);
+    }
+
+    /// #2192: tasks from chats take none of the board's three lines.
+    #[test]
+    fn a_chat_s_tasks_are_not_in_the_board_s_list() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let now = chrono::Utc::now();
+        for i in 1..=3 {
+            h.give("mine", &format!("p{i}"), now).unwrap();
+        }
+        for i in 1..=3 {
+            let chat = format!("agent:h/chat/{i}");
+            let task = Known::MsgSent(event::MsgSent {
+                to: event::COORDINATOR.into(),
+                kind: BOARD_TASK.into(),
+                reference: format!("chat:{i}"),
+                text: "theirs".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            let task = Envelope::new(agent(&chat), "p", task);
+            h.submit(&serde_json::to_value(task).unwrap()).unwrap();
+        }
+        assert_eq!(h.state.given_work.len(), 6);
+        let given = h.given(chrono::Utc::now());
+        let texts: Vec<&Value> = given["sent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| &t["text"])
+            .collect();
+        assert_eq!(texts, ["mine", "mine", "mine"]);
     }
 
     /// #1902: the board's offer for a repository follows the press, then the agent `repo sample`

@@ -208,8 +208,14 @@ computer. Nothing is installed there, and no port is opened on the server.
 
 Over ssh (`SSH_CONNECTION` is set; inside tmux, the session's current value) `agent-fleet ui` still
 runs `$BROWSER` when it is set: Cursor and VS Code set it to a helper that opens the page on your
-computer and forwards the port. That helper takes the signed-in address on its command line, which
-other users of the server can see while it runs. Without `$BROWSER`, or when it fails, `ui` opens no
+computer and forwards the port. That helper takes an address with a one-time sign-in code on its
+command line, which other users of the server can see while it runs: whoever uses it first is
+signed in for good, and you are not.
+
+The same holds at your own computer's screen. Who is concerned is another user of the same
+computer, not people on the network: they can read the code in
+the opener's arguments and use it before your browser does. That is one race within minutes,
+where before the token could be read at any time: better, not closed. Without `$BROWSER`, or when it fails, `ui` opens no
 browser and prints a line such as this and the board's address. It does the same on a Linux server
 with no screen (`DISPLAY`, `WAYLAND_DISPLAY` and `BROWSER` unset) and no `SSH_CONNECTION`, as under
 herdr run as a service, and leaves the address to you:
@@ -658,8 +664,13 @@ names a Homebrew host whose build differs from the others'. After the upgrade a 
 host go on to the new version by themselves, in the same process; a sealed host exits for its
 supervisor instead. Only a higher version (or the same commit) is followed: after a downgrade,
 restart them by hand. In a service file name `$(brew --prefix)/opt/agent-fleet/bin/agent-fleet`,
-never a `Cellar` path. Run one release on every machine: a host older than the hub skips the
-events it cannot read, and a hub older than a host refuses them; the host's log says which.
+never a `Cellar` path. While `brew` swaps its link, for about a second, the `agent-fleet` command
+is not there: one run just then fails, and can be run again.
+
+Run one release on every machine. **Which first:** the hub's machine. A host older than the hub
+skips the events it cannot read, and they stay in the log; a hub older than a host refuses them,
+and they are not in the log. The host's log says which. One `brew upgrade agent-fleet` moves a
+machine's hub and host together.
 
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
@@ -824,6 +835,25 @@ The hub warns at start when it cannot run `gh`.
 ```sh
 while :; do agent-fleet host --herdr-socket <socket> --session <name>; [ $? = 75 ] || break; done
 ```
+
+## When memory runs out
+
+On Linux, a spawned agent is the first the kernel ends when the machine runs out of memory, so
+that the hub, the host, the multiplexer and your own programs are not. The host gives the agent's
+pane an `oom_score_adj` of 500 before the program starts, and everything the program starts
+inherits it. A Claude Code agent's commands get 800 (through `CLAUDE_ENV_FILE`, unless you set
+that yourself), so its program outlives a command of its own that runs away. It needs no root and
+no service manager.
+
+This limits nothing: it only says who goes first. It does not cover:
+
+- an agent that was already running, until it is spawned again;
+- a session the fleet did not spawn: one you started yourself, or the coordinator;
+- the commands of the other programs, which rank as their program does;
+- a multiplexer, hub or host that an agent's command starts itself: it inherits that command's
+  number;
+- containers an agent starts, which the container daemon runs;
+- macOS, which has no such number.
 
 ## Cursor agents
 
@@ -1022,8 +1052,34 @@ links to `agents/coordinator.md`.
 `agent-fleet tell coordinator …` then reaches it, and the host tells it about hung and orphaned
 processes.
 
-The idle check belongs outside the model. On one machine per instance, schedule
-`agent-fleet coordinator tick` with launchd on macOS, cron or systemd on Linux: it snapshots
+The idle check belongs outside the model, and `agent-fleet host` runs it: every 5 minutes it starts
+`agent-fleet coordinator tick` as a program of its own, which is killed after 4 minutes, never two
+at once. The machine whose coordinator holds the role does it, and with no coordinator up the hub's
+machine. **A cron job or LaunchAgent for it is no longer needed and may go.** One that stays on the
+same machine does no harm: both take one lock, and the host leaves its own tick out when one
+completed lately. One on another machine is not seen: it does not repeat a `CHECKS`, `CHANGES` or
+red-branch tell, and a line of a `TICK` that another machine told in the last two intervals is not
+told again.
+
+A tick asks GitHub, for each connected repository, 3 GraphQL requests and 3 to 9 REST requests
+(measured; more while CI runs, and the first tick of a machine reads each CI job once). So that
+it stays at a tenth of the hourly limit, the host ticks every 5 minutes up to 8 repositories,
+every 10 up to 16, every 15 up to 24, and so on.
+
+To switch the host's tick off, in the machine's `fleet.toml`:
+
+```toml
+[vars]
+host_tick = "off"
+```
+
+It is in `[vars]` because an older `agent-fleet` refuses a file with a key it does not know
+elsewhere. `doctor` says so when the word is neither `on` nor `off`.
+
+A machine's first tick takes what it sees as the baseline, so a new fleet is not told every open
+PR: only those that fail a check or conflict, and a repository or probe that could not be read.
+
+The tick snapshots
 host pressure and quota exhaustion from fleet state, the watched open PRs of every connected
 repository (`[watch_prs]`, above), and the shell probes configured in `[coordinator_tick.probes]` in the machine's
 `fleet.toml`. Only a diff sends the coordinator a `TICK` tell; an unchanged snapshot ends in
@@ -1033,6 +1089,8 @@ A repository with a `[merge] gate` whose default branch is red (a job of a workf
 push run and has not passed on a newer commit; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
 never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
 whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
+Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
+match none of its files: the merge says which.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
@@ -1042,8 +1100,9 @@ full dwell — what settles inside its dwell and stays never rings.
 watched, so make it deterministic and exclude timings or other noise. Its output is stored in
 the machine config dir and, when it changes, quoted to the coordinator. If PR collection or a
 probe fails, the last value is kept and one stable `unavailable` marker wakes the coordinator.
-Installing the scheduler replaces the coordinator's old in-session cron or loop: delete that
-job.
+The host's tick replaces the coordinator's old in-session cron or loop: delete that job.
+
+The rest of this section is for a tick you schedule yourself, with `host_tick = "off"`.
 
 On macOS, use a LaunchAgent, not cron. A cron job cannot read the login keychain, where `gh`
 keeps its token: every repository answers HTTP 401 and the tick marks all PRs `unavailable`. A
@@ -1095,8 +1154,8 @@ PATH=/usr/local/bin:/usr/bin:/bin
 A named instance adds `--instance <name>` after `tick` (in the plist, one more `<string>` each).
 
 `agent-fleet doctor`, run on the host where the root coordinator is up, shows a `tick` finding
-when no tick ever completed there, or the last one did more than 30 minutes ago: nothing
-schedules it, or the scheduled command fails. A `--dry-run` or a failed tick does not count.
+when no tick ever completed there, or the last one did more than 30 minutes ago: the host is not
+running, or the command fails. A `--dry-run` or a failed tick does not count.
 Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is not
 refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
@@ -1748,7 +1807,9 @@ branch, so a PR cannot change the rules that route it).
    each open `CHANGES`.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its
    author: neither it nor the agent that replaces it can approve it (#1265). A lead that passes
-   its worker's `READY` on still can. When nobody sent a `READY` tell on a PR (a person's or a
+   its worker's `READY` on still can. Before the worker told it, `tell` refuses the lead's `READY`
+   when the head was in the tree of exactly one running worker below it, in the last day, and
+   never in the lead's own: that worker sends it (#2252). When nobody sent a `READY` tell on a PR (a person's or a
    bot's, say), its author is not known, and a lead's or the root's verdict counts only once
    another lead or the root has named it the reviewer; `merge` waits for a reviewer started or
    named with one of the two commands above.
@@ -1919,6 +1980,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `resource` | Capacity rules for the resources hosts report |
 | `unblock` | Resolve a blocker by its id |
 | `wait` | Declare this agent's own wait, with no task (`wait <reason> [--until <text>]`, `wait --clear`): ps shows it held and its lead is rung HELD, not IDLE |
+| `hand-in` | From a chat outside the fleet: give the coordinator a task, in the person's own words (#2192). Prints its id and how to hear of it with `follow` |
+| `follow` | Wait for the next news of a task handed in with `hand-in`: a question, or the report. Ends by itself after 110 minutes without any, and prints the command that waits on |
 | `ask` | Raise a question for an operator (`ask <task> <question>`), or manage open asks: `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale without answering it |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
@@ -1936,11 +1999,11 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `merge` | Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. with no `.agent-fleet/fleet.toml` on the base branch, the merging host's machine fleet.toml `[merge]` applies instead (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084; `[merge.repos."owner/repo"]` there gives one repository its own table instead, #1062). `[merge] host` names the host it runs on, asked through the hub. `merge --batch <owner/repo>` stacks the approved PRs, checks the stack once and merges each the check covers; a broken one is found by halving and its implementer told ([protocol](PROTOCOL.md#batches)) |
 | `tell` | Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused. One that does not move the PR, because another agent is its implementer, is sent with a note on stderr of what is missing |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
-| `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
+| `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start, and never cut its output: what you cut away counts as read |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks, and a line for each lead over its limits. The root gets the same text once a day as `DIGEST` |
 | `leads [--repo <owner/repo>] [--for <issue or words>]` | Each lead that is up: free, busy or overloaded, with its reports, what waits for it and how long, the agent-hours they waited in 4 h and its median answer time; and which lead is not needed. `--for` names the lead whose declared domain, or whose trees and tasks, match the issue (`owner/repo#12`, or `12` with `--repo`) or the words. A lead is overloaded with 10 reports or more and over 3 agent-hours waited, or 3 waiting and the oldest over 30 min, for 30 min; `[lead_limits."owner/repo"]` in the machine's `fleet.toml` (`reports`, `waited_hours`, `oldest_min`, `hold_min`) changes that, only once every host of the fleet knows the table. It starts nobody. When a lead is overloaded, the coordinator's host tells the coordinator and that lead (`ADVICE`): a second lead is worth it, with the lead's open tasks by the hours they waited; or hold new starts, because a free lead matches the work or no host has room; for the root coordinator only what waits. Each of these is told once, until the lead has been inside its limits for 6 h |
-| `assess <owner/repo#12>`, `assess --title <words> --repo <owner/repo>`, `assess --score` | How long a task may take, by rules from the record: the usual time and the time three in four stayed within, first of every finished task of the repository, then of the tasks whose titles are alike, with their numbers; with fewer than three alike, `no history for this`. A task's time runs from its assignment to the merge of its pull request, else to its completion. `--score` says how far these guesses were off over the newest third of the finished tasks, each judged only by what had ended before it began, beside the median of all tasks and `--expect`. It only advises. `--db <hub.db>` reads a log file instead of asking the hub. |
+| `assess <owner/repo#12>`, `assess --title <words> --repo <owner/repo>`, `assess --score` | How long a task may take, by rules from the record: the usual time and the time three in four stayed within, first of every finished task of the repository, then of the tasks whose titles are alike, with their numbers; with fewer than three alike, `no history for this`. Then the kind the title says, only where a rule that was sure enough in its measure matched (`fix` and `text or look`, about 3 in 4; `research`, 1 in 2), else `not clear from the title`; a fix also gets the usual time of fixes. A title that names a secret, a permission, a deletion or a migration is said to need a second look. `--score --truth <file>` sets the kinds against a sorted sample (`<task id> <kind>` a line). A task's time runs from its assignment to the merge of its pull request, else to its completion. `--score` says how far these guesses were off over the newest third of the finished tasks, each judged only by what had ended before it began, beside the median of all tasks and `--expect`. It only advises. `--db <hub.db>` reads a log file instead of asking the hub. |
 | `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages. What was recorded before files shared with a package cache were left out counts shared files too, so the real number is lower; `--disk` and the board's card say how much of the total that is |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
 | `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |

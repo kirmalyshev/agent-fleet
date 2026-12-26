@@ -2,6 +2,7 @@
 //! their argument values.
 
 pub(crate) mod assess;
+pub(crate) mod chat;
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
 pub(crate) mod found;
@@ -59,6 +60,32 @@ pub(crate) struct Cli {
     pub(crate) host_name: Option<String>,
     #[command(subcommand)]
     pub(crate) cmd: Cmd,
+}
+
+impl Cli {
+    /// The global flags as given, for a command this one starts, but for `--as`: each caller
+    /// says whose that command is. A new global flag is added here.
+    pub(crate) fn passed_on(&self) -> Vec<String> {
+        let mut v = vec![
+            "--instance".into(),
+            self.instance.clone(),
+            "--project".into(),
+            self.project.clone(),
+        ];
+        for (flag, val) in [
+            ("--hub", self.hub.clone()),
+            (
+                "--token-file",
+                self.token_file.as_ref().map(|p| p.display().to_string()),
+            ),
+            ("--host-name", self.host_name.clone()),
+        ] {
+            if let Some(val) = val {
+                v.extend([flag.to_string(), val]);
+            }
+        }
+        v
+    }
 }
 
 #[derive(Subcommand)]
@@ -410,6 +437,30 @@ pub(crate) enum Cmd {
         blocker: String,
         #[arg(long)]
         note: Option<String>,
+    },
+    /// From a chat outside the fleet: give the coordinator a task, in the person's own words
+    /// (#2192). Prints its id and how to hear of it with `follow`.
+    HandIn {
+        /// `owner/name`.
+        #[arg(long)]
+        repo: String,
+        /// What the chat's agent adds (files, guesses, a summary), kept apart from the words.
+        #[arg(long)]
+        note: Option<String>,
+        /// `-` reads them from the standard input.
+        #[arg(required = true)]
+        words: Vec<String>,
+    },
+    /// Wait for the next news of a task handed in with `hand-in`: a question, or the report.
+    /// Ends by itself after 110 minutes without any, and prints the command that waits on.
+    Follow {
+        task: String,
+        /// Questions shown already, not told again.
+        #[arg(long, value_delimiter = ',')]
+        seen: Vec<String>,
+        /// Do not wait: say where it stands.
+        #[arg(long)]
+        now: bool,
     },
     /// Raise a question for an operator (`ask <task> <question>`), or manage open asks:
     /// `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale
@@ -821,8 +872,14 @@ pub(crate) enum Cmd {
     },
     /// Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered
     /// or not, oldest first with its original sender and time; each is then acked (`msg.read`),
-    /// so it stops being rung again. Run it at every turn start.
-    Read,
+    /// so it stops being rung again. Run it at every turn start, and never cut its output: what
+    /// you cut away counts as read.
+    Read {
+        /// Show tells already read, whole, and change nothing: the last 30, or more when the last
+        /// `read` marked more. A tell read over 24 hours ago is gone.
+        #[arg(long)]
+        again: bool,
+    },
     /// Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not
     /// read yet), `read`, `dead-lettered` or `dropped`.
     Sent,
@@ -840,27 +897,8 @@ pub(crate) enum Cmd {
         work: Option<String>,
     },
     /// How long a task may take, by rules from the record (#2198): the usual time and the slow
-    /// quarter of its repository, and of the tasks alike it.
-    Assess {
-        /// An issue: `owner/name#12`, or `12` with `--repo`.
-        #[arg(required_unless_present_any = ["title", "score"])]
-        issue: Option<String>,
-        /// What is to be done, in words, instead of an issue.
-        #[arg(long, requires = "repo", conflicts_with = "issue")]
-        title: Option<String>,
-        /// The repository, `owner/name`.
-        #[arg(long)]
-        repo: Option<String>,
-        /// How good the advice is over the newest third of the finished tasks, each judged only
-        /// by what had ended before it began.
-        #[arg(long, conflicts_with_all = ["issue", "title", "repo"])]
-        score: bool,
-        /// Read this event log instead of asking the hub.
-        #[arg(long)]
-        db: Option<PathBuf>,
-        #[arg(long)]
-        json: bool,
-    },
+    /// quarter of its repository, and of the tasks alike it; and what kind its title says.
+    Assess(assess::Args),
     /// Scorecard per routing profile (or agent program): speed, quality and predictability,
     /// computed from the events the hub already logs. `--log` prints the fleet's own vitals
     /// instead: doorbell latency and loss, event lag, host and hub load.
@@ -947,6 +985,10 @@ pub(crate) enum Cmd {
         /// Print the board's address instead of opening it (the token is not in it).
         #[arg(long, conflicts_with = "text")]
         url: bool,
+        /// Print an address that signs a browser in once, within 10 minutes: for a chat. Of the
+        /// fleet's agents, only the coordinator may.
+        #[arg(long, conflicts_with_all = ["text", "url"])]
+        link: bool,
     },
     /// Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one
     /// phone. Only in a terminal of your own.
@@ -1212,7 +1254,7 @@ pub(crate) enum AskCmd {
         #[arg(long)]
         reason: String,
         /// What the operator answered in chat, when that is why. It is kept in the record and
-        /// decides nothing by itself.
+        /// decides nothing by itself. `-` reads it from the standard input.
         #[arg(long)]
         answer: Option<String>,
     },
