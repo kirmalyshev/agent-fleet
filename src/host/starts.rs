@@ -347,27 +347,10 @@ impl Host {
 
     /// Queues again each agent up whose record does not name the last session seen for it.
     pub(super) fn queue_unproved(&self) {
-        let seen = self.proofs.due.lock().unwrap().last.clone();
-        for (agent, (session, pane)) in seen {
-            let up = self
-                .panes
-                .read()
-                .running(&pane)
-                .is_some_and(|l| l.agent == agent);
-            if !up {
-                continue;
-            }
-            // A status line may have proved a later one than herdr ever named.
-            let latest = self
-                .sessions
-                .lock()
-                .unwrap()
-                .get(&agent)
-                .map(|s| s.id.clone());
-            let latest = latest.unwrap_or(session);
+        for (agent, session, pane) in self.seen_sessions() {
             let wanting = match crate::starts::read(&self.cfg.data_dir, &agent) {
                 Read::Found(r) => {
-                    r.settings_file().is_some() && r.fleet_session.as_ref() != Some(&latest)
+                    r.settings_file().is_some() && r.fleet_session.as_ref() != Some(&session)
                 }
                 Read::Missing => true,
                 Read::Unreadable(_) => false,
@@ -377,6 +360,37 @@ impl Host {
                 due.waiting.entry(agent).or_insert((pane, false));
             }
         }
+    }
+
+    /// Each agent up with a session seen for it, and its pane. tmux names none: there the
+    /// status line's is the one, and its hook rings nobody.
+    fn seen_sessions(&self) -> Vec<(String, String, String)> {
+        let up: Vec<(String, String)> = self
+            .panes
+            .read()
+            .agents()
+            .map(|(p, l)| (l.agent.clone(), p.clone()))
+            .filter(|(_, p)| self.cfg.mux.has_processes(p))
+            .collect();
+        let tmux = self.cfg.mux.is_tmux();
+        let last = self.proofs.due.lock().unwrap().last.clone();
+        let seen = |(agent, pane): (String, String)| {
+            let session = if tmux {
+                crate::context_snapshot::read_session(&self.cfg.data_dir, &agent)?.session
+            } else {
+                let (heard, _) = last.get(&agent).filter(|(_, p)| *p == pane)?;
+                // A status line may have proved a later one than herdr ever named.
+                let named = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&agent)
+                    .map(|s| s.id.clone());
+                named.unwrap_or_else(|| heard.clone())
+            };
+            Some((agent, session, pane))
+        };
+        up.into_iter().filter_map(seen).collect()
     }
 
     pub(super) async fn prove_waiting(&self, looked: &mut Looked) {
@@ -538,6 +552,7 @@ impl Host {
             return Ok(());
         };
         let seen = self.pane_session(pane).await?;
+        let line = crate::context_snapshot::read_session(&self.cfg.data_dir, &record.agent);
         // Where herdr names none, the status line may have named another.
         let new = match &seen {
             Some(_) => seen != record.fleet_session,

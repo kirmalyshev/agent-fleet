@@ -122,6 +122,10 @@ impl Mux {
         matches!(self.agents(), Mux::Herdr(_))
     }
 
+    pub(crate) fn is_tmux(&self) -> bool {
+        matches!(self.agents(), Mux::Tmux(_))
+    }
+
     /// `agent-fleet` as a line into a chat names it.
     pub(crate) fn chat_command(&self) -> String {
         match self {
