@@ -247,8 +247,8 @@ impl Host {
                 };
                 hold(&mut rings, id, to, why);
             }
-            // The tells for the coordinator's chat this pass: they go as one line.
-            let mut for_chat: Vec<seat::Due> = Vec::new();
+            // The tells for each chat this pass: they go as one line.
+            let mut for_chat: std::collections::BTreeMap<String, Vec<seat::Due>> = BTreeMap::new();
             // Recipients a ring was typed to this pass: one is enough to make them read.
             let mut woke: HashSet<String> = HashSet::new();
             // Delivered and not read (`msg.read`) once its backoff is up: rung again, like a first
@@ -369,8 +369,10 @@ impl Host {
                 // is taken back and rung as usual.
                 let mailbox = target
                     .as_ref()
-                    .filter(|(_, state, ..)| {
-                        *state == AgentState::Working
+                    // A chat has no hook that takes mail.
+                    .filter(|(pane, state, ..)| {
+                        !self.cfg.mux.is_chat(pane)
+                            && *state == AgentState::Working
                             && !crate::state::queues_input(
                                 view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
                             )
@@ -544,7 +546,7 @@ impl Host {
                 // Never type into a blocked agent, or a busy one that cannot queue input; retry a
                 // failed ring at most once a minute.
                 // The chat is never written to while it works.
-                let chat = pane == crate::mux::SEAT_PANE;
+                let chat = self.cfg.mux.is_chat(&pane);
                 let queue = !chat
                     && state == AgentState::Working
                     && crate::state::queues_input(
@@ -563,7 +565,7 @@ impl Host {
                     continue;
                 }
                 if chat {
-                    for_chat.push(seat::Due {
+                    for_chat.entry(pane).or_default().push(seat::Due {
                         id: id.to_string(),
                         msg: msg.clone(),
                         text,
@@ -821,8 +823,8 @@ impl Host {
                     self.forget_failures(to);
                 }
             }
-            if !for_chat.is_empty() {
-                self.ring_chat(&mut rings, for_chat).await;
+            for (pane, due) in for_chat {
+                self.ring_chat(&pane, &mut rings, due, &view.state).await;
             }
             self.save_unseen(&rings, &mut saved);
         }
@@ -3687,6 +3689,7 @@ done
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

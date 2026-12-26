@@ -529,7 +529,7 @@ pub(crate) async fn migrate(ctx: &Ctx) -> Result<()> {
     let Cmd::Migrate { apply } = &ctx.cli.cmd else {
         unreachable!()
     };
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     migrate_tasks(
         ctx,
         &gh,

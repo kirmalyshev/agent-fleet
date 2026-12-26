@@ -20,7 +20,7 @@ mod herdr;
 mod joined;
 mod orca;
 mod t3code;
-mod taken;
+pub(crate) mod taken;
 mod tmux;
 pub(crate) mod view;
 
@@ -97,11 +97,25 @@ impl Mux {
         }
     }
 
-    /// Whether `pane` is a terminal with processes to ask after; the coordinator's chat is
-    /// none, and asking it would read as a listing that failed.
-    pub(crate) fn has_processes(&self, pane: &str) -> bool {
+    /// Whether `pane` is a chat beside the terminal program's panes: the seated coordinator's
+    /// or a taken one. A tell reaches it as a line, sent only while it is proved idle.
+    pub(crate) fn is_chat(&self, pane: &str) -> bool {
         let chat = pane == joined::SEAT_PANE || pane.starts_with(taken::PANE);
-        !(matches!(self, Mux::Joined(_)) && chat)
+        matches!(self, Mux::Joined(_)) && chat
+    }
+
+    /// Whether `pane` is a terminal with processes to ask after; a chat is none, and asking
+    /// it would read as a listing that failed.
+    pub(crate) fn has_processes(&self, pane: &str) -> bool {
+        !self.is_chat(pane)
+    }
+
+    /// The messages of the taken chat in `pane`, to see whether a line sent there arrived.
+    pub(crate) async fn chat_messages(&self, pane: &str) -> Option<String> {
+        match self {
+            Mux::Joined(j) => j.chat_messages(pane).await,
+            _ => None,
+        }
     }
 
     pub(crate) fn is_herdr(&self) -> bool {
@@ -215,6 +229,30 @@ impl Mux {
     /// a readiness probe). T3 Code's is a thread: such a line would reach the agent as a prompt.
     pub fn has_shell(&self) -> bool {
         !matches!(self.agents(), Mux::T3Code(_))
+    }
+
+    /// The taken chat (#2193) in `pane`.
+    pub(crate) fn taken_chat(&self, pane: &str) -> Option<taken::Chat> {
+        match self {
+            Mux::Joined(j) => j.taken_chat(pane),
+            _ => None,
+        }
+    }
+
+    /// The taken chats of this host.
+    pub(crate) fn taken_chats(&self) -> Vec<taken::Chat> {
+        match self {
+            Mux::Joined(j) => j.taken_chats(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the chat in `pane` was given back.
+    pub(crate) fn released(&self, pane: &str) -> bool {
+        match self {
+            Mux::Joined(j) => j.released(pane),
+            _ => false,
+        }
     }
 
     /// Whether a send into `pane` could answer a question it has open. A terminal's dialog is
@@ -367,6 +405,11 @@ pub fn for_host(
             )
         }
     }
+}
+
+/// Whether an agent in `pane` is a taken chat (#2193).
+pub(crate) fn taken_pane(pane: &str) -> bool {
+    pane.starts_with(taken::PANE)
 }
 
 /// The `[t3code]` section of the machine's `config_dir` as the adapter takes it; `data_dir`
