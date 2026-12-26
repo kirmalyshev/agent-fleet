@@ -1839,6 +1839,49 @@ fn run_heavy_without_a_section_runs_at_once() {
     assert!(!home.path().join("data/heavy.waiting").exists());
 }
 
+/// #2367: a heavy job and what it starts run below the person's own programs, unless the
+/// machine's fleet.toml switches that off.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_heavy_runs_below_unless_switched_off() {
+    // The priority where a clamp lowers it, the niceness elsewhere.
+    let probe = if cfg!(target_os = "macos") {
+        "ps -o pri= -p $$"
+    } else {
+        "nice"
+    };
+    let script = format!("sh -c '{probe}; true'; true");
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let said = |mut c: Command| -> i32 {
+        let out = c.args(["-c", &script]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let heavy = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(["run", "--heavy", "--", "sh"])
+            .env("HOME", home.path())
+            .env("AGENT_FLEET_HOME", home.path().join("data"))
+            .env("AGENT_FLEET_CONFIG_DIR", &config)
+            .env_remove("AGENT_FLEET_INSTANCE");
+        c
+    };
+    let lowered = said(heavy());
+    if cfg!(target_os = "macos") {
+        assert!(lowered <= 20, "priority {lowered}");
+    } else {
+        assert!(lowered >= 10, "niceness {lowered}");
+    }
+    std::fs::write(
+        config.join("fleet.toml"),
+        "brief = \"brief.md\"\n[priority]\nlower = false\n",
+    )
+    .unwrap();
+    // As the test itself runs, which may be lowered already.
+    assert_eq!(said(heavy()), said(Command::new("sh")));
+}
+
 /// `run --heavy` with `[heavy]` in the machine's fleet.toml queues on the machine-wide dir:
 /// the empty queue admits at once, the running mark names the job's pid, and its seat is
 /// taken in the lock the host reports.

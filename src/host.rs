@@ -71,6 +71,9 @@ pub struct Config {
     /// The heavy queue's data root, when the machine's fleet.toml sets `[heavy]`: its running
     /// jobs are counted into `host.health` (#1646).
     pub heavy_root: Option<PathBuf>,
+    /// Whether agent programs start below the person's own programs
+    /// (`fleet_config::lower_priority`).
+    pub lower: bool,
     /// Minutes an agent may idle/block after working before its lead is told it's stalled.
     pub stall_min: u64,
     /// Minutes an agent's BLOCKED/QUESTION may go unanswered while it idles before the lead is re-rung.
@@ -4576,6 +4579,7 @@ pub(crate) mod tests {
             config_dir,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -4782,6 +4786,7 @@ pub(crate) mod tests {
                 config_dir: None,
                 locks: Vec::new(),
                 heavy_root: None,
+                lower: false,
                 stall_min: 15,
                 waiting_min: 10,
                 stuck_act: false,
@@ -4897,6 +4902,7 @@ pub(crate) mod tests {
                 config_dir: None,
                 locks: Vec::new(),
                 heavy_root: None,
+                lower: false,
                 stall_min: 15,
                 waiting_min: 10,
                 stuck_act: false,
@@ -5727,6 +5733,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5796,6 +5803,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5856,6 +5864,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5983,6 +5992,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -6031,6 +6041,7 @@ pub(crate) mod tests {
             stuck_act: false,
             scratch: None,
             heavy_root: None,
+            lower: false,
         };
         let client = Client::new(&base, "t".into(), dir.path().join("spool.jsonl"));
         let replica = Store::open(&cfg.replica).unwrap();
@@ -6085,6 +6096,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -6133,6 +6145,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

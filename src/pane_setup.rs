@@ -53,6 +53,26 @@ pub(crate) fn path_first_line(bin: &Path) -> String {
     format!("export PATH={bin}:\"$PATH\"")
 }
 
+/// Put the shell of `pane`, and so the agent program and all it starts, below the person's own
+/// programs (#2367). Call it first: where the shell is replaced, the new one reads its startup
+/// files again, over which the setup lines must go. Errs when the shell does not say it is in
+/// the lower class; the program starts all the same.
+pub(crate) async fn lower(sock: &Mux, pane: &str, agent: &str) -> Result<()> {
+    let Some(line) = crate::platform::FACTS.lower_shell else {
+        return Ok(());
+    };
+    let guard = output_guard(crate::platform::FACTS.lower_check, "low\n");
+    let line = if crate::platform::FACTS.lower_replaces_shell {
+        pane_input(sock, pane, line).await?;
+        // Its own marker: the first probe's is still on the screen.
+        shell_answers(sock, pane, agent, "lowered").await?;
+        ""
+    } else {
+        line
+    };
+    pane_run_confirmed(sock, pane, agent, "lower class", line, &guard).await
+}
+
 /// Have the kernel take the agent in `pane` before the fleet itself when memory runs out, and
 /// the agent's commands before its program (#2216). What the pane's shell starts afterwards
 /// inherits it, so call this before the program starts. Nothing where the system has no such
@@ -176,8 +196,8 @@ pub(crate) fn env_file_guard(env_file: &BTreeMap<String, String>, home: &Path) -
 
 pub(crate) const READY_PROBES: u32 = 30;
 pub(crate) const READY_WAIT: Duration = Duration::from_secs(60);
-pub(crate) fn readiness_probe(agent: &str, attempt: u32) -> (String, String) {
-    arithmetic_confirmation(agent, "ready", attempt, "")
+pub(crate) fn readiness_probe(agent: &str, use_: &str, attempt: u32) -> (String, String) {
+    arithmetic_confirmation(agent, use_, attempt, "")
 }
 
 pub(crate) fn confirmed_line(
@@ -202,13 +222,17 @@ pub(crate) fn confirmed_line(
 /// interrupting startup can remove the very PATH/environment setup the agent needs. The ctrl-c
 /// is proved taken (`pane_interrupt`) before anything else is typed.
 pub(crate) async fn pane_ready(sock: &Mux, pane: &str, agent: &str) -> Result<()> {
+    shell_answers(sock, pane, agent, "ready").await
+}
+
+async fn shell_answers(sock: &Mux, pane: &str, agent: &str, use_: &str) -> Result<()> {
     let deadline = tokio::time::Instant::now() + READY_WAIT;
     let mut err = anyhow!("pane readiness probe never ran");
     for attempt in 0..READY_PROBES {
         if tokio::time::Instant::now() >= deadline {
             break;
         }
-        let (marker, probe) = readiness_probe(agent, attempt);
+        let (marker, probe) = readiness_probe(agent, use_, attempt);
         match pane_input(sock, pane, &probe).await {
             Err(e) if permanent_pane_error(&e) => {
                 return Err(e.context("readiness probe rejected permanently"));

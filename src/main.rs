@@ -736,6 +736,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 config_dir,
                 locks: lock_dirs,
                 heavy_root,
+                lower: crate::fleet_config::lowers(),
                 stall_min: *stall_min,
                 waiting_min: *waiting_min,
                 stuck_act: *stuck_act,
@@ -1601,12 +1602,15 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 }
                 r => r,
             };
+            // A heavy job runs below the person's own programs (#2367).
+            let lower = *heavy && crate::fleet_config::lowers();
+            let command = || crate::platform::class_command(prog.as_ref(), lower);
             // The admitted job's processes carry the token its running mark records.
             let token = ulid::Ulid::new().to_string();
             if !*detach {
                 // Foreground: `exec` the command after admission — inherited stdio, the
                 // command's own exit code. The job's mark is this process's pid.
-                let mut c = std::process::Command::new(prog);
+                let mut c = command();
                 seat::hand_on(&mut c);
                 if let Some(rule) = &heavy_rule {
                     let scope = crate::heavy::scope(cmd);
@@ -1637,7 +1641,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             let tmp = dir.join(format!(".tmp-{}", ulid::Ulid::new()));
             let out = std::fs::File::create(&tmp)?;
             let err = out.try_clone()?;
-            let mut c = std::process::Command::new(prog);
+            let mut c = command();
             seat::hand_on(&mut c);
             // Its own session, so its own process group too (pid == pgid == sid): the session
             // is the job's subtree alone, never the caller's terminal or pane (#470). No

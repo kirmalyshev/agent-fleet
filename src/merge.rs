@@ -1128,13 +1128,21 @@ async fn gate_output(
     note: &Path,
     limit: Option<&crate::limits::Gate>,
 ) -> Result<std::process::Output> {
+    // A gate builds and tests: below the person's own programs (#2367). The limit's wrap goes
+    // inside the lower class, which all it starts inherits.
+    let lower = crate::fleet_config::lowers();
     let mut cmd = match limit.and_then(|l| l.wrap.split_first()) {
         Some((first, rest)) => {
-            let mut c = tokio::process::Command::new(first);
+            let mut c = tokio::process::Command::from(crate::platform::class_command(
+                first.as_ref(),
+                lower,
+            ));
             c.args(rest).arg(script);
             c
         }
-        None => tokio::process::Command::new(script),
+        None => {
+            tokio::process::Command::from(crate::platform::class_command(script.as_os_str(), lower))
+        }
     };
     cmd.arg(head)
         .current_dir(cwd)
