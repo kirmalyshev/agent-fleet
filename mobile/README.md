@@ -1,8 +1,8 @@
 # The phone app
 
 An app for iOS and Android that shows the hub's own board over an encrypted connection (#1853).
-`core/` is the connection, without a window; `app/` is the Tauri app around it. It is unsigned and
-in no shop: it is built from here.
+`core/` is the connection, without a window; `app/` is the Tauri app around it. It is in no shop:
+it is built from here, for one's own phones.
 
 A paired phone is as good as a shell on the hub's machine. The protocol and what a phone reaches
 are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
@@ -41,13 +41,34 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
 - **Back from the background**, a forwarder whose port the system took is replaced.
 - **Forget and Start over** drop the hub's forwarder, which holds its key, and the web view's
   data.
-- **Not yet for a release build**: Tauri's Android template allows cleartext only in debug, and
-  the board is `http://127.0.0.1`. A release needs a network security config that allows it to
-  `127.0.0.1` alone.
+- **Cleartext**: the board is `http://127.0.0.1`, so Android's network security config allows
+  cleartext to `127.0.0.1` alone (`platform/`). CI reads that from the built APKs
+  (`platform/check_apk.sh`).
 - **Android**: the keyboard is told to make no suggestions (`../.cargo/config.toml`); the app is
   kept out of backups and device transfer (`platform/`), and its page's service workers reach no
   network.
 - **A store that does not open** (`VaultError::Damaged`) is answered with "Start over".
+
+## The Android APK for your own phones
+
+CI's `android-release` job builds it, runs it on an emulator and, on a push to `main`, keeps it
+unsigned as the artifact `phone-android-release-unsigned` for 7 days. Sign it on your own machine;
+the key never goes into a repository or CI.
+
+**Sign only the APK of a successful `push` run on `main`, at a commit you mean to ship.** Whoever
+chooses the bytes that are signed gets a phone that can type into your terminals. A pull request's
+run, a fork's too, is built from unreviewed code, and so is a fork's branch that is called `main`.
+
+```sh
+mobile/app/platform/sign_apk.sh new-key                     # once
+gh run list -w mobile.yml -e push -b main -s success --json databaseId,headSha
+gh run download <run id from that list> -n phone-android-release-unsigned
+mobile/app/platform/sign_apk.sh unsigned.apk agent-fleet.apk
+```
+
+It needs a JDK and `apksigner` (the Android SDK's build-tools). The key and its password are in
+`~/.config/agent-fleet-phone/`: back both up. Android updates an app only with the same key, so
+without them a phone has to remove the app, install it again and pair again.
 
 ## Build and test
 

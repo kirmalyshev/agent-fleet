@@ -151,13 +151,9 @@ jobs:
         apk=$(find gen/android -name '*.apk' | head -1)
         echo "APK=$PWD/$apk" >>"$GITHUB_ENV"
         grep -rq onCreateInputConnection gen/android/app/src/main/java
-    - name: The package keeps itself out of backups
+    - name: What the package says of cleartext and backups
       timeout-minutes: 3
-      run: |
-        tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-        "$tools/aapt2" dump xmltree "$APK" --file AndroidManifest.xml >manifest.txt
-        grep -E 'allowBackup\(0x[0-9a-f]+\)=false' manifest.txt
-        grep -E 'dataExtractionRules\(' manifest.txt
+      run: mobile/app/platform/check_apk.sh "$APK"
     - name: Drive it on an emulator
       timeout-minutes: 25
       uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
@@ -177,6 +173,81 @@ jobs:
       timeout-minutes: 3
       with:
         name: phone-android
+        path: ${{ runner.temp }}/work/out
+        retention-days: 7
+
+  # The APK for one's own phones. It is uploaded unsigned: the key it is signed with stays on its
+  # owner's machine (platform/sign_apk.sh). Here a key of this run alone signs it for the emulator.
+  android-release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - uses: actions/setup-node@v4
+      timeout-minutes: 5
+      with:
+        node-version: 24
+    - name: KVM, the CLI and the targets
+      timeout-minutes: 5
+      run: |
+        echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+        sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+        rustup target add aarch64-linux-android x86_64-linux-android
+        npm install -g @tauri-apps/cli@2.13.1
+    - name: Build the scratch hub
+      timeout-minutes: 15
+      run: cargo build --locked
+    - name: Build the release APK
+      timeout-minutes: 30
+      working-directory: mobile/app
+      run: |
+        export NDK_HOME="$ANDROID_NDK_LATEST_HOME" JAVA_HOME="$JAVA_HOME_17_X64"
+        tauri android init --ci
+        platform/android.sh
+        tauri android build --target aarch64 --target x86_64 --apk --ci
+        built=$(find gen/android -name '*-release-unsigned.apk')
+        tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+        "$tools/zipalign" -P 16 4 "$built" "$RUNNER_TEMP/unsigned.apk"
+        echo "APKSIGNER=$tools/apksigner" >>"$GITHUB_ENV"
+    - name: What the package says of cleartext, backups and debugging
+      timeout-minutes: 3
+      run: mobile/app/platform/check_apk.sh --release "$RUNNER_TEMP/unsigned.apk"
+    # What its owner signs. Only of a merged commit, and before the emulator step, whose npm
+    # packages could otherwise change the file that was checked.
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      timeout-minutes: 3
+      with:
+        name: phone-android-release-unsigned
+        path: ${{ runner.temp }}/unsigned.apk
+        retention-days: 7
+    - name: Sign it with a key of this run
+      timeout-minutes: 3
+      env:
+        AGENT_FLEET_APK_KEY_DIR: ${{ runner.temp }}/key
+      run: |
+        mobile/app/platform/sign_apk.sh new-key
+        mobile/app/platform/sign_apk.sh "$RUNNER_TEMP/unsigned.apk" "$RUNNER_TEMP/signed.apk"
+    - name: Drive it on an emulator
+      timeout-minutes: 25
+      uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d
+      env:
+        PHONE_HOST: 10.0.2.2
+      with:
+        api-level: 35
+        target: google_apis
+        arch: x86_64
+        profile: pixel_6
+        cores: 4
+        ram-size: 4096M
+        disable-animations: true
+        script: mobile/app/e2e/run.sh android-release "$RUNNER_TEMP/signed.apk" "$RUNNER_TEMP/work"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: always()
+      timeout-minutes: 3
+      with:
+        name: phone-android-release
         path: ${{ runner.temp }}/work/out
         retention-days: 7
 
