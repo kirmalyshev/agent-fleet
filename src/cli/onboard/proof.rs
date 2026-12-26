@@ -129,7 +129,7 @@ pub(super) async fn run(
         "waiting up to {} minutes for it",
         limit.as_secs().div_ceil(60)
     )));
-    let (mut said, mut last) = (0, Seen::NotRead);
+    let (mut said, mut last, mut told) = (0, Seen::NotRead, false);
     until(limit, async || {
         let now = state(ctx).await?;
         last = seen(&now, &task);
@@ -137,11 +137,15 @@ pub(super) async fn run(
             say(good(*line));
             said += 1;
         }
-        matches!(
-            last,
-            Seen::Card { .. } | Seen::Failed(_) | Seen::CoordinatorAsks
-        )
-        .then_some(())
+        // Its card may be about other work, so it does not end the wait.
+        if last == Seen::CoordinatorAsks && !told {
+            say(noted(
+                "the coordinator asks you something: if it is about the test, answer it on \
+                 the board",
+            ));
+            told = true;
+        }
+        matches!(last, Seen::Card { .. } | Seen::Failed(_)).then_some(())
     })
     .await;
     if let Some(why) = last.why_not() {
@@ -153,9 +157,7 @@ pub(super) async fn run(
     }
     run::note_proof(data, &task)?;
     journal.reached(Step::Proven)?;
-    if let Seen::Card { agent, .. } = &last {
-        clean_up(ctx, slug, checkout, &task, agent).await;
-    }
+    clean_up(ctx, slug, checkout, &task).await;
     Ok(())
 }
 
@@ -180,9 +182,30 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     out.status.success().then_some(said)
 }
 
+/// Retires each agent that was started for the test, and names each other one as staying.
+async fn clean_up(ctx: &Ctx, slug: &str, checkout: &Path, task: &str) {
+    let Some(now) = state(ctx).await else {
+        return say(noted(
+            "the hub does not answer, so the test's agent stays; `agent-fleet ps` names it",
+        ));
+    };
+    let mut linked = agents(&now, task);
+    // The latest first: an agent it started itself goes before it.
+    linked.sort_by_key(|(a, _)| std::cmp::Reverse(find_spawn(&now, a).map(|s| s.since)));
+    for (agent, its_own) in linked {
+        if its_own {
+            retire(ctx, slug, checkout, task, agent).await;
+        } else if now.agents.contains_key(agent) {
+            say(noted(format!(
+                "{agent} stays: it was not started for this test"
+            )));
+        }
+    }
+}
+
 /// Takes away the test's agent, its worktree and its branch, each only when it proves that the
 /// agent changed nothing; else says what stays.
-async fn clean_up(ctx: &Ctx, slug: &str, checkout: &Path, task: &str, agent: &str) {
+async fn retire(ctx: &Ctx, slug: &str, checkout: &Path, task: &str, agent: &str) {
     let state = state(ctx).await;
     let spawn = state.as_ref().and_then(|s| find_spawn(s, agent));
     let tree = spawn.and_then(|s| s.result()?.worktree.clone());
@@ -278,11 +301,15 @@ pub(super) fn seen(state: &State, task: &str) -> Seen {
         ..work.clone()
     };
     let failed = state.outcome_of(&without_report) == Outcome::Failed;
-    let agent = work.agents.keys().next();
+    // How far it is, is what the test's own agent does, when there is one.
+    let agent = agents(state, task)
+        .into_iter()
+        .max_by_key(|(_, its_own)| *its_own)
+        .map(|(agent, _)| agent);
     if let GivenPhase::Answered { words, .. } = &work.phase {
         return match (agent, state.test_card(task, work)) {
             (Some(agent), Some(card)) if !failed => Seen::Card {
-                agent: agent.clone(),
+                agent: agent.into(),
                 card: card.into(),
             },
             _ => Seen::Failed(Some(words.clone())),
@@ -298,7 +325,7 @@ pub(super) fn seen(state: &State, task: &str) -> Seen {
     let asks = state
         .asks
         .values()
-        .any(|a| a.open().is_some_and(|a| &a.by == agent));
+        .any(|a| a.open().is_some_and(|a| a.by == agent));
     let blocked = state
         .agents
         .get(agent)
@@ -309,11 +336,38 @@ pub(super) fn seen(state: &State, task: &str) -> Seen {
         .is_some_and(|r| r.since >= work.since);
     match () {
         _ if asks || blocked || state.episodes.contains_key(agent) => {
-            Seen::AgentWaits(agent.clone())
+            Seen::AgentWaits(agent.into())
         }
-        _ if told => Seen::Answered(agent.clone()),
-        _ => Seen::Started(agent.clone()),
+        _ if told => Seen::Answered(agent.into()),
+        _ => Seen::Started(agent.into()),
     }
+}
+
+/// The agents linked to the test `task`, each with whether it was started for this test alone:
+/// since the task, asked by the coordinator or by another of its agents, for no issue, and in no
+/// other work. Only such a one may `setup` retire; a coordinator may hand the task to an agent
+/// that was there before, and that one stays.
+fn agents<'a>(state: &'a State, task: &str) -> Vec<(&'a str, bool)> {
+    let Some(work) = state.given_work.get(task) else {
+        return Vec::new();
+    };
+    let coordinator = state.coordinator();
+    let its_own = |agent: &str| {
+        let asked = state.spawns.values().any(|s| {
+            s.request.agent == agent
+                && s.since >= work.since
+                && s.request.replaces.is_none()
+                && s.request.issue.is_none()
+                && (Some(s.by.as_str()) == coordinator || work.agents.contains_key(&s.by))
+        });
+        let elsewhere = state
+            .given_work
+            .iter()
+            .any(|(id, w)| id != task && w.agents.contains_key(agent));
+        work.agents.get(agent).is_some_and(|l| l.is_new && !l.ended) && asked && !elsewhere
+    };
+    let linked = work.agents.keys();
+    linked.map(|a| (a.as_str(), its_own(a))).collect()
 }
 
 fn before_an_agent(state: &State, task: &str, work: &GivenWork) -> Seen {
@@ -493,6 +547,41 @@ mod tests {
         }
     }
 
+    fn up(s: &mut State, agent: &str) {
+        let data = json!({"agent": agent, "host": "h", "state": "idle"});
+        apply(s, agent, "agent.up", data);
+    }
+
+    fn spawn(s: &mut State, by: &str, agent: &str, issue: Option<u64>) {
+        let data = json!({"name": "n", "agent": agent, "host": "h", "session": "s",
+            "repo": "o/r", "issue": issue, "branch": "b", "profile": "p", "brief": "x", "why": "w"});
+        apply(s, by, "spawn.requested", data);
+        up(s, agent);
+    }
+
+    /// A coordinator may hand the test to an agent that was there before: that one is never
+    /// `setup`'s to retire, also when its name sorts first; one it started for the test is.
+    #[test]
+    fn only_an_agent_started_for_the_test_is_its_own() {
+        const LEAD: &str = "agent:h/s/0lead";
+        let (mut s, task) = handed_in();
+        up(&mut s, LEAD);
+        tell(&mut s, ROOT, LEAD, "GO", &task, "see to it");
+        assert_eq!(agents(&s, &task), [(LEAD, false)]);
+        spawn(&mut s, LEAD, A, None);
+        tell(&mut s, LEAD, A, "GO", &task, "read it");
+        assert_eq!(agents(&s, &task), [(LEAD, false), (A, true)]);
+        assert_eq!(seen(&s, &task), Seen::Started(A.into()));
+
+        // Started since the task, and still not for the test: by another, or for an issue.
+        for (by, issue) in [("agent:h/s/me", None), (ROOT, Some(7))] {
+            let (mut s, task) = handed_in();
+            spawn(&mut s, by, A, issue);
+            tell(&mut s, ROOT, A, "GO", &task, "read it");
+            assert_eq!(agents(&s, &task), [(A, false)], "{by} {issue:?}");
+        }
+    }
+
     fn card(s: &mut State, by: &str) -> String {
         apply(
             s,
@@ -560,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn a_coordinator_that_asks_first_is_an_end_of_its_own() {
+    fn a_coordinator_that_asks_first_is_seen() {
         let (mut s, task) = handed_in();
         read(&mut s, &task);
         card(&mut s, ROOT);
