@@ -1,9 +1,5 @@
 # How often each module names `github` outside src/forge/ (#2141). A count only goes down.
-chores 1
-hub 1
 orphanpr 2
 red_main 8
 red_main/night 1
 release 2
-setup 1
-sweep 1
