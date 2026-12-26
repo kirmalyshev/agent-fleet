@@ -2891,7 +2891,12 @@ fn a_hub_whose_stderr_cannot_be_written_serves_all_the_same() {
 }
 
 /// A hub of `exe` in `home` with `[log] file = true`, its old output `stderr`.
-fn logging_hub(exe: &Path, home: &Path, stderr: std::process::Stdio) -> std::process::Child {
+fn logging_hub(
+    watch: &Watch,
+    exe: &Path,
+    home: &Path,
+    stderr: std::process::Stdio,
+) -> std::process::Child {
     std::fs::write(home.join("fleet.toml"), "[log]\nfile = true\n").unwrap();
     let sock = HubSocket::new();
     let addr = sock.addr.clone();
@@ -2909,7 +2914,7 @@ fn logging_hub(exe: &Path, home: &Path, stderr: std::process::Stdio) -> std::pro
         .env_remove("HERDR_ENV")
         .stdout(std::process::Stdio::null())
         .stderr(stderr);
-    sock.spawn(&mut hub)
+    sock.spawn(&mut hub, watch)
 }
 
 /// Waits until `path` holds `what` `times` over, and gives its text.
@@ -2937,7 +2942,8 @@ fn a_hubs_lines_reach_its_file_and_its_old_output_and_outlive_a_kill() {
     let old = h.join("old-output");
     let stderr = std::fs::File::create(&old).unwrap();
     let exe = Path::new(env!("CARGO_BIN_EXE_agent-fleet"));
-    let mut hub = logging_hub(exe, h, stderr.into());
+    let watch = Watch::new();
+    let mut hub = logging_hub(&watch, exe, h, stderr.into());
     let shown = said(&old, "agent-fleet hub: ", 1);
     let _ = hub.kill();
     let _ = hub.wait();
@@ -2960,7 +2966,8 @@ fn a_hub_with_a_dead_old_output_writes_its_file_and_serves() {
     for (what, stderr) in outputs {
         let home = tempfile::tempdir().unwrap();
         let exe = Path::new(env!("CARGO_BIN_EXE_agent-fleet"));
-        let mut hub = logging_hub(exe, home.path(), stderr);
+        let watch = Watch::new();
+        let mut hub = logging_hub(&watch, exe, home.path(), stderr);
         said(
             &home.path().join("fleet/log/hub.log"),
             "agent-fleet hub: ",
@@ -2989,7 +2996,8 @@ fn a_hubs_exec_goes_on_in_its_file_and_on_its_old_output() {
     copy(&exe);
     let old = h.join("old-output");
     let stderr = std::fs::File::create(&old).unwrap();
-    let mut hub = logging_hub(&exe, h, stderr.into());
+    let watch = Watch::new();
+    let mut hub = logging_hub(&watch, &exe, h, stderr.into());
     let log = h.join("fleet/log/hub.log");
     let listening = "listening on";
     said(&old, listening, 1);
