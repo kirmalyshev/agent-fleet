@@ -1,6 +1,7 @@
 src/board-next.html -diff linguist-generated
 src/board-term.js -diff linguist-generated
 src/board-late.js -diff linguist-generated
+src/board-font-*.woff2 binary linguist-generated
 src/board-next.licenses.md linguist-generated
 web/src/theme/fleet.css linguist-generated
 web/src/theme/fleet.js linguist-generated
