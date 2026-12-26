@@ -32,8 +32,8 @@ const LATE = 'src/late.ts';
 const FROM_PAGE = '\0page:';
 /** The module that puts on `agentFleetPage` what the late file takes from the page. */
 const GIVEN = 'virtual:page-gives';
-/** Small, and whole in the page anyway: these may be asked for as a whole. */
-const WHOLE = /\/node_modules\/(react|react-dom|@stylexjs\/stylex)\//;
+/** Whole in the page anyway: these may be asked for as a whole. */
+const WHOLE = /\/node_modules\/(react|react-dom)\//;
 
 /** The modules of the page's script, as a build of the page alone has them. */
 async function pageModules() {
@@ -48,6 +48,22 @@ async function pageModules() {
   const chunks = [built].flat().flatMap(one => ('output' in one ? one.output : [])).filter(out => out.type === 'chunk');
   // Not the bundler's own helpers, which each build has for itself.
   return new Set(chunks.flatMap(chunk => chunk.moduleIds).filter(id => !id.startsWith('\0')));
+}
+
+/** What a module reads of the namespace it imports as `name`; `*` when it does more than read members. */
+function membersOf(tree: unknown, name: string): string[] {
+  const read: string[] = [];
+  const walk = (node: any) => {
+    if (Array.isArray(node)) return node.forEach(walk);
+    if (!node || typeof node.type !== 'string' || node.type === 'ImportDeclaration') return;
+    if (node.type === 'MemberExpression' && !node.computed && node.object.type === 'Identifier' && node.object.name === name) return void read.push(node.property.name);
+    if (node.type === 'Identifier' && node.name === name) return void read.push('*');
+    // A key or a member's name is not the namespace, whatever it is called.
+    const isNamed = (key: string) => !node.computed && ((node.type === 'MemberExpression' && key === 'property') || (node.type === 'Property' && key === 'key' && !node.shorthand) || (node.type === 'MethodDefinition' && key === 'key'));
+    for (const [key, child] of Object.entries(node)) if (child && typeof child === 'object' && !isNamed(key)) walk(child);
+  };
+  walk(tree);
+  return read;
 }
 
 /**
@@ -82,14 +98,16 @@ async function latePart() {
     name: 'page-names',
     enforce: 'post',
     transform(code, importer) {
-      for (const node of this.parse(code).body as any[]) {
+      const tree = this.parse(code) as any;
+      for (const node of tree.body) {
         if (!node.source) continue;
         const key = `${importer}\n${node.source.value}`;
         const word = (name: any) => name.name ?? name.value;
         const list = written.get(key) ?? written.set(key, []).get(key)!;
         if (node.type === 'ExportAllDeclaration') list.push('*');
         for (const one of node.specifiers ?? [])
-          list.push(one.type === 'ImportNamespaceSpecifier' ? '*' : one.type === 'ImportDefaultSpecifier' ? 'default' : word(one.imported ?? one.local));
+          if (one.type === 'ImportNamespaceSpecifier') list.push(...membersOf(tree, one.local.name));
+          else list.push(one.type === 'ImportDefaultSpecifier' ? 'default' : word(one.imported ?? one.local));
       }
       return null;
     },
@@ -144,8 +162,8 @@ function pageGives(late: Awaited<ReturnType<typeof latePart>>): Plugin {
         imports.push(`import {${names.map((name, i) => `${name} as m${index}_${i}`).join(', ')}} from ${from};`);
         // A default alone is given as itself: the late file takes what it gets for a default import.
         if (names.join() === 'default') return (imports.push(`import m${index} from ${from};`), `m${index}`);
-        // Read when the late part reads it: a name the page sets later is the set one.
-        return `m${index}: {${names.map((name, i) => `get ${JSON.stringify(name)}() { return m${index}_${i}; }`).join(', ')}}`;
+        // Plain values: this module runs once all it imports has run.
+        return `m${index}: {${names.map((name, i) => `${JSON.stringify(name)}: m${index}_${i}`).join(', ')}}`;
       });
       return `${imports.join('\n')}\nglobalThis.agentFleetPage = {${given.join(', ')}};\n`;
     },
