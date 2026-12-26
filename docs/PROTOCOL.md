@@ -1149,7 +1149,7 @@ and neither is a change to wake on (#2097).
 
 Which forge a repository is on is `forge` of the machine's fleet.toml (#2141),
 `[forge."owner/repo"]` with `kind = "none"` (no forge, only git) or `"github"`; any other kind reads
-as not GitHub. A `onedev` entry also has `url` and `token_file`, which `doctor` and `dev prs` read, and nothing writes with. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
+as not GitHub. A `onedev` entry also has `url` and `token_file`, which `doctor` and `dev prs` read with. `pr open` and `pr comment` write with them, under the token's one account: `open` takes the branch and commit of the worktree it runs in, refuses unless the server's branch is at that commit, and gives back the branch's open pull request instead of making a second; `comment` puts the agent's name under the text. A write is never sent twice: where its answer is lost (no answer, or a 5xx) the server is asked whether it arrived. Both refuse a GitHub repository and name the `gh` command. They write no event. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
 proves work safe before a delete asks only when the tree's own `origin` is a github.com address,
 and every other call follows the checkout's `origin`, or asks as before where the machine has no
 checkout. No event and no `State` field carries it. Rollout: an older binary refuses a fleet.toml
@@ -4836,9 +4836,11 @@ included.
 **What a paired phone reaches** is a router of its own: `/`, `/board/late.js`, `/board/term.js`, `/board/font/<file>`, `GET /board`,
 `POST /board/answer`, `/board/undo`, `/board/task`, `/board/dismiss` and `/board/retake`, `POST /board/goals`, `GET /board/goals/goal`, `GET /board/goals/history`, `GET /board/goals/none`, `GET /board/goals/reached`, `GET /board/panes`, the WebSocket
 `/board/pane`, `POST` and `GET` of `/asks/<ask>/images`, `POST /files` and `GET /files/<file>`,
-each as under HTTP API. Every other path is `404`: no events, state, numbers (`/stats`, `/flow`,
-`/disk`, `/tokens`, `/kept`) or anything about pairing, so what the board draws from those is absent on a
-phone. The hub gives each request the operator's right itself: no token is asked, one sent is not
+and the board's read-only numbers `GET /stats`, `/flow`, `/disk`, `/did`, `/kept` and `/tokens`, each as under
+HTTP API. Every other path is `404`: no events, state, `/assess`, or anything about pairing. The
+numbers are the board's own answers, so the tabs that draw them work on a phone too; a test
+holds the router against a list of the hub's paths, each allowed to a phone or left out with a
+reason, so a new path fails it until the list says which. The hub gives each request the operator's right itself: no token is asked, one sent is not
 read, and the shared token never leaves the machine. The board's page keeps a token and sends it,
 so an app opens it with any placeholder (`/#token=phone`). The `Origin` checks of `/board/pane`
 and `POST /files` stand: it must name the request's own `Host`.

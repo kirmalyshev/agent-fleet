@@ -143,8 +143,8 @@ use cli::coordinator::machine_config;
 use cli::ctx::{Ctx, host_name, short};
 use cli::tells::{read_ack, read_acks};
 use cli::{
-    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, GoalCmd, HookCmd, RepoCmd, ResourceCmd,
-    TaskCmd, WorktreeCmd,
+    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, GoalCmd, HookCmd, PrCmd, RepoCmd,
+    ResourceCmd, TaskCmd, WorktreeCmd,
 };
 use client::{Client, Paths, Sent};
 use event::*;
@@ -1624,6 +1624,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
         Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
+        Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
         Cmd::Hook { .. } | Cmd::Worktree { .. } => unreachable!("handled before the context"),

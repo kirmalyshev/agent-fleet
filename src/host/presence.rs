@@ -2989,6 +2989,29 @@ mod tests {
         );
     }
 
+    /// #2459: over a question with the cursor on `Submit` the nudge presses nothing, though the
+    /// screen holds what it would press Enter for.
+    #[tokio::test]
+    async fn a_question_on_submit_is_not_nudged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) =
+            herdr_renamed_then_restarted(dir.path(), "00000000-0000-4000-8000-000000000404").await;
+        *fake.echo.lock().unwrap() = false;
+        *fake.screen.lock().unwrap() =
+            "> queued text\nUNSENT\n  ❯    Submit\n\n  ↑/↓ to navigate · enter to confirm · esc to cancel"
+                .into();
+        let state = host.view().unwrap().state.clone();
+        let cfg = crate::fleet_config::NudgeCfg {
+            kinds: vec!["claude".into()],
+            unsent_hints: vec!["UNSENT".into()],
+        };
+        let mut seen = crate::chores::Seen::default();
+        for _ in 0..3 {
+            crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, Utc::now()).await;
+        }
+        assert!(fake.keys.lock().unwrap().is_empty());
+    }
+
     /// #760: a pane that closed and opened a new agent in the same pane id is a new agent.
     #[tokio::test]
     async fn a_new_session_in_the_pane_under_another_name_is_a_new_agent() {
