@@ -298,13 +298,26 @@ async fn store(
         crate::signal::context_full(paths, hub, token_file, project, host, &v).await;
         // The host's rotation trigger reads the context size off this file rather than asking
         // claude, so every run drops it — one local socket lookup, capped like every hook write.
-        if crate::rotate::context_tokens(&v).is_some()
-            && let Ok(Some((agent, _))) =
-                tokio::time::timeout(Duration::from_secs(1), crate::signal::who(host)).await
+        if let Ok(Some((agent, _))) =
+            tokio::time::timeout(Duration::from_secs(1), crate::signal::who(host)).await
         {
             crate::rotate::store_context(&paths.dir, &agent, &v);
+            crate::context_snapshot::store_session(&paths.dir, &agent, &v, program_above);
         }
     }
+}
+
+/// The nearest agent program above this process: the one whose status line this is.
+fn program_above() -> Option<u32> {
+    let procs = crate::scan::Procs::read();
+    let mut pid = std::process::id();
+    for _ in 0..16 {
+        pid = procs.0.get(&pid)?.ppid;
+        if crate::program::Program::of(&procs.0.get(&pid)?.name).is_some() {
+            return Some(pid);
+        }
+    }
+    None
 }
 
 /// The wrapped command, its stdout this process's own.
