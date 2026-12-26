@@ -1249,8 +1249,6 @@ mod tests {
     use super::*;
     use crate::event::Level;
 
-    /// #1440: the caller's own fleet scratch is its ground for a process no mark names; a
-    /// link in its place, another agent's, a shared temp root and an unread cwd are not.
     /// #2456: a path counts by whole parts in one of the two spellings, a link turned since
     /// proves nothing, and a registered instance's data dir is no test's in either.
     #[test]
@@ -1303,6 +1301,8 @@ mod tests {
         assert!(!test("link/s/me/data", &[]));
     }
 
+    /// #1440: the caller's own fleet scratch is its ground for a process no mark names; a
+    /// link in its place, another agent's, a shared temp root and an unread cwd are not.
     #[test]
     fn a_process_in_the_callers_own_scratch_is_its_own() {
         let t = tempfile::tempdir().unwrap();
