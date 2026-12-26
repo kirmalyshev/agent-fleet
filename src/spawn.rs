@@ -5496,7 +5496,7 @@ profile = "devin"
         );
         assert!(stub.calls().is_empty());
 
-        crate::setup::add(&machine, "o/r", &co).unwrap();
+        crate::setup::add(&machine, "o/r", &co, false).unwrap();
         execute(
             &host,
             "req2",

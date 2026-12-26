@@ -9,6 +9,7 @@ mod born;
 mod brief;
 mod broadcast;
 mod cache;
+mod chat_folder;
 mod checkpoint;
 mod chores;
 mod ci_time;
@@ -203,10 +204,11 @@ fn main() -> Result<()> {
     // The coordinator in its chat has no pane to name its session: the seat does, for every
     // command that asks the environment.
     if let Ok(paths) = Paths::resolve(&cli.instance)
-        && let Some(session) = seat::coordinator_chat(&paths.dir, seat::var)
+        && let Some(place) = seat::coordinator_chat(&paths.dir, seat::var)
     {
         // SAFETY: as above.
-        unsafe { std::env::set_var("HERDR_SESSION", session) };
+        unsafe { std::env::set_var("HERDR_SESSION", &place.session) };
+        seat::note_chat(place);
     }
     run(matches, cli)
 }
@@ -225,6 +227,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         && let Some(name) = cli::chat::instance_for(repo)?
     {
         cli.instance = name;
+    }
+    // Every command reads `[forge]` (#2141): nothing is dispatched before this line, and
+    // tests/forge_gate.rs holds it so.
+    if let Ok(paths) = Paths::resolve(&cli.instance) {
+        forge::read_from(fleet_config::machine_dir(&cli.instance), paths.dir);
     }
     if let Cmd::Api { cmd } = &cli.cmd {
         match cmd {
@@ -376,6 +383,17 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 }
                 std::process::exit(0);
             }
+            HookCmd::Answered { .. } => {
+                let mut input = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
+                if let Some(out) = chat_folder::answered(&input) {
+                    let _ = std::io::Write::write_all(
+                        &mut std::io::stdout().lock(),
+                        format!("{out}\n").as_bytes(),
+                    );
+                }
+                std::process::exit(0);
+            }
             HookCmd::Mail { .. } => {
                 let mut input = String::new();
                 let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
@@ -469,6 +487,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         remove,
         repo,
         checkout,
+        no_forge,
         program,
         session,
         port,
@@ -478,6 +497,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         let answers = cli::onboard::Answers {
             repo: repo.clone(),
             checkout: checkout.clone(),
+            no_forge: *no_forge,
             program: program.clone(),
             session: session.clone(),
             port: *port,
@@ -495,10 +515,6 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         paths: Paths::from_env(&cli.instance)?,
         cli,
     };
-    forge::read_from(
-        fleet_config::machine_dir(&ctx.cli.instance),
-        ctx.paths.dir.clone(),
-    );
     // `repo sample` with nothing to print or write is a spawn with the brief in the binary.
     if let Cmd::Repo {
         cmd: RepoCmd::Sample {
@@ -552,6 +568,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 );
             }
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
+            // Started by a limited agent's command, the hub would end with it (#2216).
+            limits::leave("hub", &ctx.paths.dir);
             // A broken fleet.toml never keeps the hub down: the switch is off then.
             let switches = match crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| crate::fleet_config::hub_config(&d))
@@ -622,6 +640,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             waiting_min,
             stuck_act,
         } => {
+            // Before the host hides itself: after that it cannot set its own score (#2216).
+            limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
             let config_dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {
@@ -721,6 +741,19 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
                     )
                 });
+            // The chat's folder, for a seated coordinator (#2227). Written again at each
+            // start when the program's path or the hooks changed.
+            if let Err(e) = cmdline::this_exe().and_then(|exe| {
+                let fleet = chat_folder::Fleet {
+                    instance: &ctx.cli.instance,
+                    host: &cfg.host,
+                    hub: ctx.cli.hub.as_deref(),
+                    token_file: ctx.cli.token_file.as_deref(),
+                };
+                chat_folder::write_if_seated(&cfg.data_dir, &exe, &fleet)
+            }) {
+                eprintln!("agent-fleet host: the coordinator's chat folder: {e:#}");
+            }
             // Without `--as`: the tick writes as the host.
             let mut tick = ctx.cli.passed_on();
             tick.extend(["coordinator".into(), "tick".into()]);

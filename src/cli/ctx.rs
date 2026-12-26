@@ -257,7 +257,7 @@ impl Ctx {
 
     /// The coordinator, when this is the shell of the chat it sits in (`seat::coordinator_chat`).
     fn chat_agent(&self) -> Option<Actor> {
-        let session = crate::seat::coordinator_chat(&self.paths.dir, crate::seat::var)?;
+        let session = crate::seat::coordinator_chat(&self.paths.dir, crate::seat::var)?.session;
         Some(Actor {
             kind: ActorKind::Agent,
             id: format!(
@@ -558,8 +558,9 @@ impl Ctx {
             ) => {
                 return Ok(ask.to_string());
             }
-            Some(crate::state::AskState::Answered(_)) => bail!("{ask} is already answered"),
-            Some(crate::state::AskState::Withdrawn(_)) => bail!("{ask} is already withdrawn"),
+            Some(crate::state::AskState::Answered(_) | crate::state::AskState::Withdrawn(_)) => {
+                bail!("{ask} {}", s.closed_how(ask).unwrap_or_default())
+            }
             None => {}
         }
         let task = self.task_id(ask);

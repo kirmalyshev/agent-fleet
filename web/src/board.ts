@@ -30,7 +30,7 @@ export type Board = {
   /** The goals (#2130); a hub that knows none sends none, and there is no Goals tab. */
   goals?: GoalsBoard;
   /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
-  given?: {coordinator: string | null; sent: Given[]; repos?: Served[]};
+  given?: {coordinator: string | null; sent: Given[]; older?: Given[]; repos?: Served[]; chats?: Chats};
   /** `[hub] pane_message_field`: a computer has a message field under a pane's terminal (#2093). */
   pane_message_field?: boolean;
   images?: Record<string, string[]>;
@@ -40,6 +40,9 @@ export type Board = {
   /** How many tasks the hub has and how many it sent: `/board?all=1` sends them all. */
   task_window?: {total: number; shipped: number};
 };
+
+/** Whether the fleet has more than one machine, so that a line says which. */
+export const hasHosts = ({state}: Board) => Object.keys(state.hosts ?? {}).length > 1;
 
 /** `late`: not rung for as long as `doctor` waits before it says so. `dead`: handed back unread. */
 export type Given = {
@@ -54,6 +57,13 @@ export type Given = {
   answer?: string | null;
   agents?: Started[];
 };
+
+/** Work handed in from a chat (#2192); absent from an older hub. `tasks`: open ones first. */
+export type Chats = {tasks: ChatTask[]; answered: ChatAnswer[]};
+/** `words`: the first line of the person's. `report`: what the coordinator said of the end. */
+export type ChatTask = {id: string; words: string; repo: string; since: string; state: Given['state']; outcome: NonNullable<Given['outcome']>; report: string | null; agents: Started[]};
+/** A question a chat closed with the person's words, listed for a day. */
+export type ChatAnswer = {ask: string; question: string; answer: string; chat: string; again: boolean};
 
 /** A repository a host serves (#1902): the agent on its scripts, else the press of the task that waits for one. */
 export type Served = {repo: string; hosts: string[]; agent: string | null; waits: string | null; has?: boolean};
