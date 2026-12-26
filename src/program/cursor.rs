@@ -37,6 +37,7 @@ pub(super) const PROGRAM: Program = Program {
         log_flag: None,
         resume: None,
         resume_word: "--resume",
+        command_env: None,
         // It has no flag for a system prompt: the rules open its first message.
         coordinator: Coordinator::Args(&["{prompt}\n\n{opening}"]),
         strongest: &[],

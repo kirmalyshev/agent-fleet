@@ -831,6 +831,25 @@ The hub warns at start when it cannot run `gh`.
 while :; do agent-fleet host --herdr-socket <socket> --session <name>; [ $? = 75 ] || break; done
 ```
 
+## When memory runs out
+
+On Linux, a spawned agent is the first the kernel ends when the machine runs out of memory, so
+that the hub, the host, the multiplexer and your own programs are not. The host gives the agent's
+pane an `oom_score_adj` of 500 before the program starts, and everything the program starts
+inherits it. A Claude Code agent's commands get 800 (through `CLAUDE_ENV_FILE`, unless you set
+that yourself), so its program outlives a command of its own that runs away. It needs no root and
+no service manager.
+
+This limits nothing: it only says who goes first. It does not cover:
+
+- an agent that was already running, until it is spawned again;
+- a session the fleet did not spawn: one you started yourself, or the coordinator;
+- the commands of the other programs, which rank as their program does;
+- a multiplexer, hub or host that an agent's command starts itself: it inherits that command's
+  number;
+- containers an agent starts, which the container daemon runs;
+- macOS, which has no such number.
+
 ## Cursor agents
 
 The fleet starts Cursor's CLI, the executable `cursor-agent`, not the Cursor desktop app. On each
