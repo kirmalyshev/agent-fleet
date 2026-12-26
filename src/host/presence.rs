@@ -984,8 +984,6 @@ impl Host {
         self.inventory_keeping(false).await
     }
 
-    /// `inventory`; `keep` leaves the epoch of an agent still up under its session, so the
-    /// watcher it already has stays current (the slow re-read, #725).
     /// Why the agent of `pane` goes down: `reason`, unless it is a taken chat given back.
     fn reason_of<'a>(&self, pane: Option<&str>, reason: &'a str) -> &'a str {
         if pane.is_some_and(|p| self.cfg.mux.released(p)) {
@@ -1022,6 +1020,8 @@ impl Host {
         }
     }
 
+    /// `inventory`; `keep` leaves the epoch of an agent still up under its session, so the
+    /// watcher it already has stays current (the slow re-read, #725).
     async fn inventory_keeping(self: &Arc<Self>, keep: bool) -> Result<Vec<(String, u64)>> {
         // One sequence for every row of this list. A detection applied after it has a newer one,
         // so this older answer cannot take it down (#535).

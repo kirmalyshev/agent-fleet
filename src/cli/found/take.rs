@@ -167,6 +167,12 @@ pub(crate) async fn take(ctx: &Ctx, change: &FoundChange) -> Result<()> {
     if !served {
         bail!("the fleet does not serve {repo}: connect it first, which is a question of its own");
     }
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let (fleet, file) = crate::fleet_config::load_in(Path::new(&folder), machine.as_deref())
+        .context("the profile cannot be checked")?;
+    if !fleet.profiles.contains_key(&profile) {
+        bail!("{} has no profile {profile:?}", file.display());
+    }
     let entry = Taken {
         name: name.clone(),
         session,
@@ -201,22 +207,11 @@ pub(crate) async fn take(ctx: &Ctx, change: &FoundChange) -> Result<()> {
     let asked = Envelope::new(actor, &ctx.cli.project, adopted).into_event();
     let began = std::time::Instant::now();
     loop {
-        if let Ok(s) = client.state().await {
-            if s.adopted(&agent) {
-                println!("{name} is taken in. It goes on as it is; the fleet never closes it.");
-                return Ok(());
-            }
-            // Only a refusal takes the entry out: the host writes the adoption again at each
-            // pass, so silence is no reason.
-            if s.agents.contains_key(&agent)
-                && let Some(why) = s.refuses_adoption(&asked)
-            {
-                taken::change(&ctx.paths.dir, |chats| {
-                    chats.retain(|c| c.name != name);
-                    Ok(())
-                })?;
-                bail!("the hub does not take {name} in: {why}. Its entry is taken out again.");
-            }
+        if let Ok(s) = client.state().await
+            && settled(&s, &asked, &ctx.paths.dir, &agent, &name)?
+        {
+            println!("{name} is taken in. It goes on as it is; the fleet never closes it.");
+            return Ok(());
         }
         if began.elapsed() >= WAIT {
             println!(
@@ -229,6 +224,30 @@ pub(crate) async fn take(ctx: &Ctx, change: &FoundChange) -> Result<()> {
     }
 }
 
+/// Whether the adoption `asked` is in the log. Only a refusal by the hub takes the entry of
+/// `name` out again: the host writes the adoption at each pass, so silence is no reason.
+fn settled(
+    s: &State,
+    asked: &crate::event::Event,
+    data_dir: &Path,
+    agent: &str,
+    name: &str,
+) -> Result<bool> {
+    if s.adopted(agent) {
+        return Ok(true);
+    }
+    if s.agents.contains_key(agent)
+        && let Some(why) = s.refuses_adoption(asked)
+    {
+        taken::change(data_dir, |chats| {
+            chats.retain(|c| c.name != name);
+            Ok(())
+        })?;
+        bail!("the hub does not take {name} in: {why}. Its entry is taken out again.");
+    }
+    Ok(false)
+}
+
 pub(crate) async fn release(ctx: &Ctx, name: &str) -> Result<()> {
     let mut gone = None;
     taken::change(&ctx.paths.dir, |chats| {
@@ -239,11 +258,21 @@ pub(crate) async fn release(ctx: &Ctx, name: &str) -> Result<()> {
     println!("{name} is given back. Its chat, window and folder are as they were.");
     let Some(chat) = gone else { return Ok(()) };
     let agent = format!("agent:{}/{}/{name}", ctx.host_name(), chat.session);
-    // What waits for it is not sent any more: each sender hears it.
+    // What waits for it is not sent any more. The chat is given back whatever comes of this.
+    if let Err(e) = tell_senders(ctx, &agent, name).await {
+        println!("Those whose tells still waited for it were not all told: {e:#}");
+    }
+    Ok(())
+}
+
+/// Tells each agent that waits for `agent` to read something that it has left. A sender that is
+/// no agent reads no tell; one refused write does not keep the others from hearing.
+async fn tell_senders(ctx: &Ctx, agent: &str, name: &str) -> Result<()> {
     let state = ctx.client()?.state().await?;
     let me = ctx.me().await?;
+    let mut failed = Ok(());
     for m in state.mail.values() {
-        if m.msg.to != agent || !m.queued() {
+        if m.msg.to != agent || !m.queued() || !crate::event::is_agent_id(&m.msg.from) {
             continue;
         }
         let text = format!(
@@ -258,10 +287,12 @@ pub(crate) async fn release(ctx: &Ctx, name: &str) -> Result<()> {
             closes: Vec::new(),
             group: None,
         });
-        ctx.write(Envelope::new(me.clone(), &ctx.cli.project, told))
-            .await?;
+        let sent = ctx.write(Envelope::new(me.clone(), &ctx.cli.project, told));
+        if let Err(e) = sent.await {
+            failed = Err(e);
+        }
     }
-    Ok(())
+    failed
 }
 
 #[cfg(test)]

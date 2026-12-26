@@ -102,3 +102,58 @@ fn a_chat_that_changed_or_is_the_fleets_own_is_not_taken() {
     assert!(ok("c2", "2026-12-26T01:00:00Z").is_err(), "the fleet's own");
     assert!(ok("c3", "2026-12-26T01:00:00Z").is_err(), "gone");
 }
+
+/// The lead went between the yes and the record: the entry is taken out again, the others stay.
+#[test]
+fn a_refusal_by_the_hub_takes_only_its_own_entry_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = |name: &str| Taken {
+        name: name.into(),
+        session: "s".into(),
+        program: "claude".into(),
+        url: "u".into(),
+        token_file: "/t".into(),
+        thread: name.into(),
+        repo: None,
+        profile: None,
+        lead: None,
+        cwd: None,
+    };
+    taken::change(dir.path(), |chats| {
+        chats.extend([entry("fix-a1"), entry("other")]);
+        Ok(())
+    })
+    .unwrap();
+    let agent = "agent:h/s/fix-a1";
+    let mut s = State::default();
+    let asked = Known::AgentAdopted(crate::event::AgentAdopted {
+        agent: agent.into(),
+        repo: "o/r".into(),
+        profile: "implementer".into(),
+        worktree: None,
+        branch: None,
+        lead: Some("agent:h/s/gone".into()),
+    });
+    let actor = Actor {
+        kind: ActorKind::Host,
+        id: "host:h".into(),
+    };
+    let asked = Envelope::new(actor.clone(), "p", asked).into_event();
+    // Not up yet: nothing to refuse.
+    assert!(!settled(&s, &asked, dir.path(), agent, "fix-a1").unwrap());
+    let up = Known::AgentUp(crate::event::AgentUp {
+        agent: agent.into(),
+        host: "h".into(),
+        kind: Some("claude".into()),
+        state: crate::event::AgentState::Done,
+        pane: Some("t3chat-fix-a1".into()),
+    });
+    s.apply(&Envelope::new(actor, "p", up).into_event());
+    let why = settled(&s, &asked, dir.path(), agent, "fix-a1").unwrap_err();
+    assert!(format!("{why:#}").contains("is no lead"), "{why:#}");
+    let taken::Read::Chats(left) = taken::read(dir.path()) else {
+        panic!("no file");
+    };
+    let names: Vec<&str> = left.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["other"]);
+}

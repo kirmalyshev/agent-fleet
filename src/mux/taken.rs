@@ -116,7 +116,8 @@ pub(crate) fn change(
 const PANE_MARKS: [&str; 3] = ["TMUX_PANE", "HERDR_PANE_ID", "ORCA_PANE_KEY"];
 
 /// The processes of this machine that are taken chats' own, so they are not also shown as
-/// running outside the fleet. A thread id in an environment is inherited, so it proves a
+/// running outside the fleet. Nothing is read with no taken chat: every host asks at each
+/// scan. A thread id in an environment is inherited, so it proves a
 /// process only when it is in no pane, runs the chat's program and is the only one that does:
 /// else every such process stays shown.
 pub(crate) fn own<'a>(
@@ -124,7 +125,12 @@ pub(crate) fn own<'a>(
     processes: impl Iterator<Item = (u32, &'a str)>,
     env: impl Fn(u32, &str) -> Option<String>,
 ) -> HashSet<u32> {
+    if chats.is_empty() {
+        return HashSet::new();
+    }
+    // The name first: an environment is read only of a program a chat could be.
     let of_a_thread: Vec<(u32, &str, String)> = processes
+        .filter(|(_, program)| chats.iter().any(|c| c.program == *program))
         .filter(|(pid, _)| PANE_MARKS.iter().all(|m| env(*pid, m).is_none()))
         .filter_map(|(pid, program)| Some((pid, program, env(pid, "T3CODE_THREAD_ID")?)))
         .collect();
@@ -442,6 +448,31 @@ mod tests {
         let got = own(&[chat("a"), chat("b"), chat("c")], procs.into_iter(), env);
         // Two of one thread stay shown, and so do another program and one in a pane.
         assert_eq!(got, HashSet::from([1]));
+    }
+
+    #[test]
+    fn no_environment_is_read_without_a_chat_or_of_another_program() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let env = |pid: u32, _: &str| {
+            asked.borrow_mut().push(pid);
+            None
+        };
+        own(&[], [(1, "claude")].into_iter(), env);
+        assert!(asked.borrow().is_empty());
+        let chat = Chat {
+            name: "w".into(),
+            session: "s".into(),
+            program: "claude".into(),
+            url: String::new(),
+            token_file: PathBuf::new(),
+            thread: "a".into(),
+            repo: None,
+            profile: None,
+            lead: None,
+            cwd: None,
+        };
+        own(&[chat], [(1, "bash"), (2, "claude")].into_iter(), env);
+        assert!(asked.borrow().iter().all(|pid| *pid == 2));
     }
 
     /// A change is one step, keeps what is there and never touches a file it cannot read.
