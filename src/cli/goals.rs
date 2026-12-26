@@ -114,6 +114,12 @@ pub(crate) async fn goals(ctx: &Ctx) -> Result<()> {
 }
 
 /// The event if the fold takes it, else why not.
+/// Giving it again changes nothing. Where it asks to be closed the fold refuses it, and the
+/// dry run says so.
+fn holds_already(g: &Goal, lead: &str) -> bool {
+    g.answers().lead() == Some(lead) && matches!(g.phase(), GoalPhase::Proposed | GoalPhase::Open)
+}
+
 fn taken(state: &State, e: &Envelope<Known>, goal: &str) -> Result<()> {
     let mut after = state.clone();
     after.apply(&e.clone().into_event());
@@ -200,7 +206,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
                 goal: goal.clone(),
                 lead: ctx.resolve_agent(agent).await?,
             };
-            if open_goal(&state, &goal)?.answers().lead() == Some(given.lead.as_str()) {
+            if holds_already(open_goal(&state, &goal)?, &given.lead) {
                 println!("{} has {goal} already", given.lead);
                 return Ok(());
             }
@@ -382,6 +388,39 @@ mod tests {
                 .unwrap()
                 .contains("goal confirm goal:b 1")
         );
+    }
+
+    #[test]
+    fn the_holder_is_given_the_goal_again_only_while_it_asks_to_be_closed() {
+        let mut s = State::default();
+        let lead = "agent:h/s/lead";
+        let role = Known::AgentRole(AgentRole {
+            agent: lead.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        says(&mut s, lead, role, None);
+        goal(&mut s, lead, "goal:a");
+        let given = Known::GoalGiven(GoalGiven {
+            goal: "goal:a".into(),
+            lead: lead.into(),
+        });
+        says(&mut s, lead, given, None);
+        assert!(holds_already(&s.goals["goal:a"], lead));
+        let confirmed = Known::GoalConfirmed(GoalConfirmed {
+            goal: "goal:a".into(),
+            version: 1,
+        });
+        says(&mut s, lead, confirmed, None);
+        let closing = Known::GoalCloseProposed(GoalCloseProposed {
+            goal: "goal:a".into(),
+            version: 1,
+            reached: vec!["done".into()],
+            left: None,
+        });
+        says(&mut s, lead, closing, None);
+        assert!(!holds_already(&s.goals["goal:a"], lead));
     }
 
     #[test]
