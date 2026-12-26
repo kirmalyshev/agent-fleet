@@ -344,8 +344,10 @@ export function Frame({
   if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
   const item = tab === 'inbox' && address.card ? live.data?.inbox?.find(i => i.id === address.card) : undefined;
   const {filter, cards} = useKept();
+  // What stands in the Inbox for goals fills it too: then there is no prompt, and Start new stays.
+  const goalsAsk = (live.data?.goals?.waiting.length ?? 0) + (live.data?.goals?.fresh.length ?? 0);
   const isPromptPage =
-    tab === 'inbox' && !!live.data && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
+    tab === 'inbox' && !!live.data && !goalsAsk && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
   const {label} = VIEWS[tab];
   // The menu stays as the person left it: one choice for every tab, kept over a reload.
   const [isFolded, setFolded] = useState(() => load(MENU) === 'folded');
