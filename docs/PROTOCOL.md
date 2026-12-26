@@ -2682,8 +2682,32 @@ those with open work, the rest), how (runs already, same pane, new pane) or why 
 runs is read from its pane's processes: yes, no, or not known with why. One booked lost at its
 shell is marked: a person may have ended it. Blockers are named by id in the log; their text stays in
 the file. Whether a session also runs outside its pane is not
-looked at here, and nothing is started. For 10 min after, one said not to run that runs after all
-gets a line of its own.
+looked at for the list. For 10 min after, one said not to run that runs after all gets a line of
+its own; after that the entries still open are looked at once a minute, so one ends when its
+agent runs again, also when a person started it. An agent lost longer ago than the log keeps one
+(`LOST_KEPT`) and not known to have ended is not brought back: it is said and held.
+
+With `[comeback] start = true` in the machine's fleet.toml (off without it) the host also starts
+them, after the list is logged: one per look, in the list's order, and the next one only after
+the machine's load and memory have had their gap and hold room (the `[heavy]` rule; what it waits
+for is in the host log and `doctor`). Before a start, and again right before its line is typed,
+it searches every process of this user for the session's id, the agent's own
+`fleet-settings.json` path and the program its last status line named: a hit outside the pane
+holds the agent and it is not started. Processes that cannot be read hold it too. The coordinator
+is also held while another root coordinator is up in the folded state: on this host, or on a host
+heard of lately (a silent one holds nothing and is named in the log). While this host does not
+follow the hub, that is not known, and the coordinator waits 10 minutes from the list, then
+starts. A start takes the pane the agent had if only a shell stands there, else a new workspace
+in its folder, and resumes the record's session with the record's arguments. A line is typed at
+most once per crash: a start the host died in is typed again only if its line never was. An agent
+is back on the pane's own proof (the right program, that session, the fleet's settings, in its
+pane), never on the search. A start that typed nothing is held for 5 minutes. After three starts
+of an agent that each ended before it had run 30 minutes, it is given up. Once up, an agent gets
+its still unowned open tasks and its open blockers back, and one `INFO` if it has a task it can
+go on with and no unread tell; the others stand quietly. Leads get one message a pass naming who
+is not brought back and why, once each. If neither the coordinator nor a lead of those agents is
+up, the host raises one card for the crash, cause `comeback:<list time>@<host>`, and withdraws it
+when none waits.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it

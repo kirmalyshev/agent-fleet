@@ -459,6 +459,9 @@ impl TickConfig {
 
 #[derive(Deserialize)]
 struct Machine {
+    /// Raw, as in `FleetConfig` (`comeback_start`).
+    #[serde(default)]
+    comeback: Option<toml::Value>,
     /// Raw for the same reason as `watch_prs` (`prices_override`).
     #[serde(default)]
     prices: Option<toml::Value>,
@@ -825,6 +828,13 @@ pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
             })
         })
         .transpose()
+}
+
+/// `[comeback] start`: whether the host starts the agents of the list itself after a crash
+/// (#2215). Off unless the machine's file says `true`.
+pub fn comeback_start(dir: &Path) -> bool {
+    let table = machine(dir).ok().flatten().and_then(|m| m.comeback);
+    table.and_then(|t| t.get("start")?.as_bool()) == Some(true)
 }
 
 /// The machine's `[heavy] commands`: none without the section or with a file that does not load.

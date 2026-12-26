@@ -128,6 +128,32 @@ impl Measure {
     }
 }
 
+/// Whether the machine has room for one more heavy thing, by the queue's own floor and load
+/// ceiling; `Err` says what is short. For work that is no queue job, as a return after a crash.
+pub(crate) fn room(rule: &Rule, m: &Measure) -> std::result::Result<(), String> {
+    if m.under_floor(rule) {
+        return Err(match m.memory_free {
+            Some(free) => format!(
+                "memory ({:.1} GiB available)",
+                free as f64 / (1u64 << 30) as f64
+            ),
+            None => "memory (none known to be available)".into(),
+        });
+    }
+    if m.load_per_core >= rule.max_load_per_core {
+        return Err(format!(
+            "load ({:.2} a core, ceiling {:.2})",
+            m.load_per_core, rule.max_load_per_core
+        ));
+    }
+    Ok(())
+}
+
+/// The least time between two such things: the load must have had time to show the last.
+pub(crate) fn settle_secs(m: &Measure) -> i64 {
+    m.gap()
+}
+
 /// The machine read for one admission check (`crate::stats::machine_usage`).
 pub fn measure() -> Measure {
     let m = crate::stats::machine_usage();

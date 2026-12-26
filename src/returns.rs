@@ -14,6 +14,10 @@ const DONE_FOR: TimeDelta = TimeDelta::days(1);
 /// brings the server down each time is not started for ever.
 const RAN_ENOUGH: TimeDelta = TimeDelta::minutes(30);
 
+/// The starts an agent gets, one to a crash, without running for `RAN_ENOUGH` between: after
+/// them it may be what brings the server down.
+const MAX_STARTS: u32 = 3;
+
 /// The longest a start is under way. Past it, or past a host's own start, it is looked at anew.
 pub(crate) const STARTING_AT_MOST: TimeDelta = TimeDelta::minutes(5);
 
@@ -76,7 +80,7 @@ impl From<State> for Raw {
 fn allowed(from: &State, to: &State) -> bool {
     use State::*;
     match from {
-        Wanted => matches!(to, Starting | Held(_) | Back | Left(_)),
+        Wanted => matches!(to, Starting | Held(_) | Back | Left(_) | GivenUp(_)),
         Held(_) => matches!(to, Wanted | Held(_) | Back | Left(_) | GivenUp(_)),
         Starting => matches!(to, Back | Wanted | Held(_) | GivenUp(_) | Left(_)),
         GivenUp(_) => matches!(to, Back | Left(_)),
@@ -121,6 +125,12 @@ pub(crate) struct Entry {
     pub(crate) at_shell: bool,
     /// The last look could not tell whether it runs.
     pub(crate) unknown: bool,
+    /// Its program's line was typed, or was about to be: it is not typed again in this list.
+    pub(crate) typed: bool,
+    /// A start that typed nothing is not tried again before this.
+    pub(crate) not_before: Option<DateTime<Utc>>,
+    /// It is back, and what it held was given back to it.
+    pub(crate) gave: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -184,15 +194,20 @@ pub(crate) fn anew(
     for (agent, (pane, holds)) in up {
         let was = old.get(&agent);
         let ran = was.is_some_and(|e| e.state == State::Back && now - e.since >= RAN_ENOUGH);
+        let tries = was.filter(|_| !ran).map_or(0, |e| e.tries);
         let state = match was.map(|e| &e.state) {
             Some(given @ State::GivenUp(_)) => given.clone(),
+            _ if tries >= MAX_STARTS => State::GivenUp(format!(
+                "started {tries} times after a crash and never ran for {} minutes",
+                RAN_ENOUGH.num_minutes()
+            )),
             _ => State::Wanted,
         };
         let entry = Entry {
             state,
             since: now,
             attempt: was.map_or(0, |e| e.attempt) + 1,
-            tries: was.filter(|_| !ran).map_or(0, |e| e.tries),
+            tries,
             pane,
             holds,
             ..Entry::default()
@@ -242,7 +257,7 @@ mod tests {
     fn the_whole_table() {
         // Rows from, columns to, in `all`'s order.
         let table = [
-            ".YYYY.", // wanted
+            ".YYYYY", // wanted
             "Y.YYYY", // starting
             "Y.YYYY", // held
             "......", // back
@@ -287,6 +302,24 @@ mod tests {
             list = anew(list, up(), now);
             assert_eq!(list["a"].tries, starts);
         }
+    }
+
+    #[test]
+    fn after_three_crashes_soon_after_its_start_it_is_given_up() {
+        let mut now = Utc::now();
+        let up = || BTreeMap::from([("a".to_string(), Default::default())]);
+        let mut list = anew(BTreeMap::new(), up(), now);
+        for _ in 0..3 {
+            let e = list.get_mut("a").unwrap();
+            assert_eq!(e.state, State::Wanted);
+            e.to(State::Starting, e.attempt, now).unwrap();
+            (e.typed, e.gave) = (true, true);
+            e.to(State::Back, e.attempt, now).unwrap();
+            now += TimeDelta::minutes(5);
+            list = anew(list, up(), now);
+            assert!(!list["a"].typed && !list["a"].gave);
+        }
+        assert!(matches!(list["a"].state, State::GivenUp(_)));
     }
 
     #[test]

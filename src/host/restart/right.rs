@@ -83,7 +83,6 @@ impl Start {
 }
 
 /// How a start from a record ended.
-#[cfg_attr(not(test), allow(dead_code))] // Its caller comes with the return after a crash.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::host) enum Outcome {
     /// The record's session runs in the pane, under the agent's name.
@@ -308,7 +307,6 @@ impl Host {
     /// spawn, the program with what the record says, and proved there. `about_to_type` is asked
     /// right before the program's line is typed; `false` types nothing. Who may be started is
     /// the caller's to say.
-    #[cfg_attr(not(test), allow(dead_code))] // Its caller comes with the return after a crash.
     pub(in crate::host) async fn start_recorded(
         &self,
         record: &Record,
@@ -389,19 +387,16 @@ impl Host {
             );
         }
         let plan = start.plan();
-        let started = match self.right_start(agent, pane, &plan).await {
-            Ok(()) => self.pane_proof(agent, pane, &plan).await,
-            stop => stop,
-        };
-        match started {
-            Ok(()) => {
-                self.program_started(agent);
-                self.record_restart(agent, pane).await;
-                Outcome::Up
-            }
-            Err(Stop::Fail(why) | Stop::Refuse(why)) => Outcome::Failed(why),
-            Err(Stop::Later) => Outcome::Failed("the host is draining for a new binary".into()),
+        if let Err(why) = self.right_start(agent, pane, &plan).await {
+            return Outcome::Failed(why);
         }
+        if let Err(Stop::Fail(why) | Stop::Refuse(why)) = self.pane_proof(agent, pane, &plan).await
+        {
+            return Outcome::Failed(why);
+        }
+        self.program_started(agent);
+        self.record_restart(agent, pane).await;
+        Outcome::Up
     }
 
     /// One look of the scan at the program of an agent with a record. `Some(Some(why))`: bare
@@ -646,7 +641,9 @@ impl Host {
         }
         self.restart_move(id, Move::Start);
         self.right_shell(agent, pane, &start).await?;
-        self.right_start(agent, pane, &plan).await?;
+        self.right_start(agent, pane, &plan)
+            .await
+            .map_err(Stop::Fail)?;
         self.restart_move(id, Move::Started);
         self.restart_prove(agent, pane, &plan).await?;
         self.program_started(agent);
@@ -703,7 +700,7 @@ impl Host {
     }
 
     /// Up to [`TRIES`] starts, each only into a shell that answers.
-    async fn right_start(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), Stop> {
+    async fn right_start(&self, agent: &str, pane: &str, plan: &Plan) -> Result<(), String> {
         let mux = &self.cfg.mux;
         let mut why = String::new();
         for n in 0..TRIES {
@@ -714,15 +711,14 @@ impl Host {
                 }
                 pane_interrupt(mux, pane, short(agent))
                     .await
-                    .map_err(|e| Stop::Fail(format!("the resume did not start: {e:#}")))?;
+                    .map_err(|e| format!("the resume did not start: {e:#}"))?;
             }
             match self.restart_typed(agent, pane, plan).await {
                 Ok(()) if !program_missing(mux, pane).await => return Ok(()),
                 Ok(()) => why = crate::pane_shell::not_started(mux, pane).await,
-                Err(Stop::Fail(e) | Stop::Refuse(e)) => why = e,
-                Err(later) => return Err(later),
+                Err(e) => why = e,
             }
         }
-        Err(Stop::Fail(format!("{TRIES} starts failed: {why}")))
+        Err(format!("{TRIES} starts failed: {why}"))
     }
 }
