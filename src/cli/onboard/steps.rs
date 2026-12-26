@@ -134,17 +134,31 @@ fn own_service(ctx: &Ctx, path: &str, role: &str, args: &[&str]) -> Result<()> {
     let mut env = vec![("PATH".to_string(), path.to_string())];
     env.extend(fleet_env());
     if role == "host" {
-        env.extend(tmux_env());
+        env.extend(finds_env());
     }
     let unit = Unit { role, command, env };
     units::start(&ctx.paths.dir, &ctx.cli.instance, &unit)
 }
 
-/// `TMUX_TMPDIR` for a unit, where one is needed; [`wants_services`] has refused one that
-/// does not last.
-fn tmux_env() -> Option<(String, String)> {
-    let dir = units::tmux_dir(std::env::var_os("TMUX_TMPDIR"));
-    Some(("TMUX_TMPDIR".to_string(), dir.ok()??))
+/// What the tmux and host units need to find what `setup` sees: tmux's server, by its
+/// `TMUX_TMPDIR` ([`wants_services`] has refused one that does not last), and the unit files,
+/// by `XDG_CONFIG_HOME`.
+fn finds_env() -> Vec<(String, String)> {
+    let var = std::env::var_os;
+    finds(var("TMUX_TMPDIR"), var("XDG_CONFIG_HOME"))
+}
+
+fn finds(
+    tmux: Option<std::ffi::OsString>,
+    config: Option<std::ffi::OsString>,
+) -> Vec<(String, String)> {
+    let tmux = units::tmux_dir(tmux).ok().flatten();
+    let config = config
+        .and_then(|c| c.into_string().ok())
+        .filter(|c| Path::new(c).is_absolute());
+    let tmux = tmux.map(|d| ("TMUX_TMPDIR".to_string(), d));
+    let config = config.map(|c| ("XDG_CONFIG_HOME".to_string(), c));
+    tmux.into_iter().chain(config).collect()
 }
 
 /// What would leave a service dead after a restart.
@@ -1233,7 +1247,7 @@ async fn steps(
             "-D".into(),
         ];
         let mut env = vec![("PATH".to_string(), path.clone())];
-        env.extend(tmux_env());
+        env.extend(finds_env());
         let unit = Unit {
             role: "tmux",
             command,
@@ -1516,6 +1530,18 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_units_get_what_finds_the_server_and_the_unit_files() {
+        let got = finds(Some("/srv/tmux".into()), Some("/srv/config".into()));
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let both = [
+            pair("TMUX_TMPDIR", "/srv/tmux"),
+            pair("XDG_CONFIG_HOME", "/srv/config"),
+        ];
+        assert_eq!(got, both);
+        assert!(finds(None, Some("relative".into())).is_empty());
+    }
 
     #[test]
     fn the_session_fleet_toml_names_is_used_on_herdr_too() {

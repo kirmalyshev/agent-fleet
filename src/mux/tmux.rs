@@ -686,6 +686,16 @@ impl Tmux {
                 ])
                 .await?
             }
+            // Said in words to whoever opens a window while the unit has no server.
+            Err(e) if e.is::<NotTaken>() => {
+                return Err(match self.away().await {
+                    Some((name, away)) => {
+                        let why = crate::service_unit::words(&name, away);
+                        NotTaken(format!("{why} ({e:#})")).into()
+                    }
+                    None => e,
+                });
+            }
             Err(e) => return Err(e),
         };
         let made = made.trim();
@@ -1328,6 +1338,20 @@ mod tests {
         let t = Tmux::new("i", "s").unwrap();
         let cmd = t.command(&["list-panes"]);
         assert_eq!(cmd.as_std().get_current_dir(), Some(Path::new("/")));
+    }
+
+    #[tokio::test]
+    async fn a_window_asked_for_with_the_unit_down_is_refused_in_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("unit");
+        std::fs::write(&file, crate::service_unit::MARK).unwrap();
+        let instance = format!("t{}-words", std::process::id());
+        let t = Tmux::new(&instance, "s").unwrap();
+        let t = t.under_unit(&file, crate::service_unit::Away::Down);
+        let asked = json!({ "cwd": "/", "label": "x" });
+        let e = t.call("workspace.create", asked).await.unwrap_err();
+        assert!(e.is::<NotTaken>(), "{e:#}");
+        assert!(format!("{e:#}").contains("unit is not running"), "{e:#}");
     }
 
     #[test]

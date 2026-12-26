@@ -48,11 +48,14 @@ pub(crate) enum Away {
     Down,
 }
 
-/// `systemctl show`'s `ActiveState`. `active` with no answer is a server just come or just
-/// gone, and an answer that cannot be read proves nothing: both wait.
+/// `systemctl show`'s `ActiveState`. `deactivating` is the first state after a crash: systemd
+/// ends what is left of the unit, up to 90 s, and then starts it again; a stopped unit says
+/// `inactive` a moment later. `active` with no answer is a server just come or just gone. An
+/// answer that cannot be read proves nothing and waits too, so a caller with no expiry of its
+/// own bounds its wait.
 fn away(active: &str) -> Away {
     match active {
-        "failed" | "inactive" | "deactivating" => Away::Down,
+        "failed" | "inactive" => Away::Down,
         _ => Away::OnItsWay,
     }
 }
@@ -72,8 +75,11 @@ pub(crate) async fn ask(name: &str) -> Away {
     away(&property(name, "ActiveState").await)
 }
 
-/// Why no agent can be started while the unit `name` is down, and what brings it back.
-pub(crate) fn down_words(name: &str) -> String {
+/// Why no agent can be started while the unit `name` has no server, and what to do.
+pub(crate) fn words(name: &str, away: Away) -> String {
+    if away == Away::OnItsWay {
+        return format!("tmux's service {name} is starting its server: try again in a moment");
+    }
     format!(
         "tmux's service {name} is not running, so no agent can be started: `journalctl --user -u \
          {name}` says why; then run `systemctl --user reset-failed {name}` and `systemctl --user \
@@ -132,10 +138,10 @@ mod tests {
 
     #[test]
     fn a_unit_on_its_way_and_one_that_gave_up_are_two_values() {
-        for coming in ["activating", "active", "reloading", ""] {
+        for coming in ["activating", "deactivating", "active", "reloading", ""] {
             assert_eq!(away(coming), Away::OnItsWay, "{coming:?}");
         }
-        for down in ["failed", "inactive", "deactivating"] {
+        for down in ["failed", "inactive"] {
             assert_eq!(away(down), Away::Down, "{down:?}");
         }
     }

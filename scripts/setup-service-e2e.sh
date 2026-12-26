@@ -164,7 +164,12 @@ done
 
 echo "== the tmux server dies; a spawn asked for at once waits for the unit's server"
 server() { user 'tmux -L agent-fleet-default display -p "#{pid}"'; }
+# What is left of the unit after its server is gone, and ignores being ended.
+user 'tmux -L agent-fleet-default new-window -d -t fleet "trap \"\" HUP TERM; exec sleep 20"'
 user "kill -9 $(server)"
+sleep 1
+state=$(user 'systemctl --user show agent-fleet-tmux -p ActiveState --value')
+[ "$state" = deactivating ] || fail "the unit is $state, not deactivating"
 user "cd repo && agent-fleet spawn o/r --title 'After the crash' --as $coordinator </dev/null" >"$out" ||
   { cat "$out"; fail "the spawn was not taken"; }
 crashed() { user 'tmux -L agent-fleet-default list-windows -a -F "#{window_name}"' 2>/dev/null | grep -qi crash; }
@@ -178,6 +183,16 @@ servers=$(root ps -u u -o args= | grep -c '^[^ ]*tmux .*-D$\|^tmux: server')
 [ "$servers" = 1 ] || { root ps -u u -o pid,cgroup,args; fail "$servers servers, not one"; }
 user 'journalctl --user -u agent-fleet-host --no-pager' | grep -q "waits for agent-fleet-tmux" ||
   fail "the host did not say that it waits"
+
+echo "== tmux's service stopped by hand: a spawn is refused, a server beside it is named"
+user 'systemctl --user stop agent-fleet-tmux'
+user "cd repo && agent-fleet spawn o/r --title 'With no server' --as $coordinator </dev/null" >"$out" 2>&1 &&
+  { cat "$out"; fail "the spawn was taken with the unit stopped"; }
+grep -q "agent-fleet-tmux.service is not running" "$out" || { cat "$out"; fail "not said why"; }
+user 'tmux -L agent-fleet-default new-session -d -s fleet -n stray'
+user 'cd repo && agent-fleet setup --check </dev/null' >"$out" 2>&1 || true
+grep -q "runs outside agent-fleet-tmux.service" "$out" || { cat "$out"; fail "--check missed the server"; }
+user 'tmux -L agent-fleet-default kill-server && systemctl --user start agent-fleet-tmux'
 
 echo "== a restart of the whole system, nobody signed in"
 docker restart "$name" >/dev/null

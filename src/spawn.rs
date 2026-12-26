@@ -1990,7 +1990,8 @@ async fn start_and_run(
             return;
         }
         Some((name, Away::Down)) => {
-            reject(host, id, sp, &crate::service_unit::down_words(&name), state).await;
+            let why = crate::service_unit::words(&name, Away::Down);
+            reject(host, id, sp, &why, state).await;
             return;
         }
     }
