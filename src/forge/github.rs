@@ -361,6 +361,92 @@ pub fn timed_out(e: &anyhow::Error) -> bool {
     e.downcast_ref::<crate::kill::TimedOut>().is_some()
 }
 
+/// Maps a `github.com` URL to its REST API endpoint for `gh api`, when the path is a known
+/// repository resource (#2351). Non-repository paths return `None` so callers treat them as
+/// unknown rather than dead.
+pub(super) fn link_api_path(url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("www.github.com") {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let [owner, repo, rest @ ..] = segs.as_slice() else {
+        return None;
+    };
+    const NON_REPOS: [&str; 9] = [
+        "settings",
+        "orgs",
+        "organizations",
+        "users",
+        "login",
+        "notifications",
+        "marketplace",
+        "sponsors",
+        "enterprise",
+    ];
+    if NON_REPOS.iter().any(|n| owner.eq_ignore_ascii_case(n)) {
+        return None;
+    }
+    match rest {
+        [] => Some(format!("repos/{owner}/{repo}")),
+        ["issues", n, ..] if n.chars().all(|c| c.is_ascii_digit()) => {
+            Some(format!("repos/{owner}/{repo}/issues/{n}"))
+        }
+        ["pull", n, ..] if n.chars().all(|c| c.is_ascii_digit()) => {
+            Some(format!("repos/{owner}/{repo}/pulls/{n}"))
+        }
+        ["commit", sha] if !sha.is_empty() => Some(format!("repos/{owner}/{repo}/commits/{sha}")),
+        ["actions", "runs", id, ..] if id.chars().all(|c| c.is_ascii_digit()) => {
+            Some(format!("repos/{owner}/{repo}/actions/runs/{id}"))
+        }
+        ["releases", "tag", tag] if !tag.is_empty() => {
+            Some(format!("repos/{owner}/{repo}/releases/tags/{tag}"))
+        }
+        _ => None,
+    }
+}
+
+/// As [`crate::forge::check_github_link`] answers it, through `github::command`.
+pub(super) async fn check_link(bin: &str, url: &str, limit: Duration) -> super::LinkCheck {
+    let Some(endpoint) = link_api_path(url) else {
+        return super::LinkCheck::Unknown;
+    };
+    let out = match output(bin, &["api", "--silent", &endpoint], limit).await {
+        Ok(out) => out,
+        Err(err) if timed_out(&err) => return super::LinkCheck::Offline,
+        Err(_) => return super::LinkCheck::Unknown,
+    };
+    if out.status.success() {
+        return super::LinkCheck::Exists;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+    if stderr.contains("not logged into")
+        || stderr.contains("gh auth login")
+        || stderr.contains("http 401")
+        || stderr.contains("http 403")
+        || stderr.contains("401 unauthorized")
+        || stderr.contains("403 forbidden")
+        || stderr.contains("authentication")
+        || stderr.contains("saml")
+    {
+        return super::LinkCheck::Unknown;
+    }
+    if stderr.contains("http 404") || stderr.contains("not found") {
+        return super::LinkCheck::Missing("HTTP 404 Not Found".into());
+    }
+    if stderr.contains("dial tcp")
+        || stderr.contains("no such host")
+        || stderr.contains("network is unreachable")
+        || stderr.contains("no route to host")
+        || stderr.contains("temporary failure")
+        || stderr.contains("i/o timeout")
+    {
+        return super::LinkCheck::Offline;
+    }
+    super::LinkCheck::Unknown
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,5 +494,84 @@ mod tests {
         assert_eq!(format!("{e:#}"), "gh fail: no");
         assert!(!timed_out(&e));
         assert!(!timed_out(&text("/no/such/gh", &[]).await.unwrap_err()));
+    }
+
+    #[test]
+    fn github_link_api_paths_match_known_repo_resources() {
+        assert_eq!(
+            link_api_path("https://github.com/o/r").as_deref(),
+            Some("repos/o/r")
+        );
+        assert_eq!(
+            link_api_path("https://github.com/o/r/pull/42/files").as_deref(),
+            Some("repos/o/r/pulls/42")
+        );
+        assert_eq!(
+            link_api_path("https://github.com/o/r/issues/7#issuecomment-1").as_deref(),
+            Some("repos/o/r/issues/7")
+        );
+        assert_eq!(
+            link_api_path("https://github.com/o/r/commit/abc123").as_deref(),
+            Some("repos/o/r/commits/abc123")
+        );
+        assert_eq!(
+            link_api_path("https://github.com/o/r/actions/runs/99/job/1").as_deref(),
+            Some("repos/o/r/actions/runs/99")
+        );
+        assert_eq!(
+            link_api_path("https://github.com/o/r/releases/tag/v1.0").as_deref(),
+            Some("repos/o/r/releases/tags/v1.0")
+        );
+        assert_eq!(link_api_path("https://github.com/o/r/blob/main/a.rs"), None);
+        assert_eq!(link_api_path("https://github.com/settings/tokens"), None);
+        assert_eq!(link_api_path("https://example.com/o/r/pull/1"), None);
+    }
+
+    #[tokio::test]
+    async fn github_check_link_distinguishes_exists_missing_auth_and_offline() {
+        let t = tempfile::tempdir().unwrap();
+        let gh = t.path().join("gh");
+        crate::write_script(
+            &gh,
+            "#!/bin/sh\n\
+             case \"$3\" in\n\
+               repos/o/r/pulls/1) exit 0 ;;\n\
+               repos/o/r/pulls/404) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;\n\
+               repos/o/r/pulls/401) echo 'To get started with GitHub CLI, please run: gh auth login' >&2; exit 1 ;;\n\
+               repos/o/r/pulls/403) echo 'gh: Resource not accessible (HTTP 403)' >&2; exit 1 ;;\n\
+               repos/o/r/pulls/net) echo 'Get https://api.github.com: dial tcp: no such host' >&2; exit 1 ;;\n\
+               repos/o/r/pulls/hang) sleep 60 ;;\n\
+             esac\n",
+        );
+        let gh = gh.to_str().unwrap();
+        let limit = Duration::from_millis(300);
+        assert_eq!(
+            check_link(gh, "https://github.com/o/r/pull/1", limit).await,
+            super::super::LinkCheck::Exists
+        );
+        assert_eq!(
+            check_link(gh, "https://github.com/o/r/pull/404", limit).await,
+            super::super::LinkCheck::Missing("HTTP 404 Not Found".into())
+        );
+        assert_eq!(
+            check_link(gh, "https://github.com/o/r/pull/401", limit).await,
+            super::super::LinkCheck::Unknown
+        );
+        assert_eq!(
+            check_link(gh, "https://github.com/o/r/pull/403", limit).await,
+            super::super::LinkCheck::Unknown
+        );
+        assert_eq!(
+            check_link(gh, "https://github.com/o/r/pull/net", limit).await,
+            super::super::LinkCheck::Offline
+        );
+        assert_eq!(
+            check_link(gh, "https://github.com/o/r/pull/hang", limit).await,
+            super::super::LinkCheck::Offline
+        );
+        assert_eq!(
+            check_link(gh, "https://github.com/o/r/blob/main/a.rs", limit).await,
+            super::super::LinkCheck::Unknown
+        );
     }
 }
