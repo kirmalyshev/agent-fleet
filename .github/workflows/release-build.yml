@@ -63,10 +63,12 @@ jobs:
       timeout-minutes: 3
       with:
         persist-credentials: false
+    - name: Downloads, tried three times
+      timeout-minutes: 10
+      run: scripts/ci-downloads.sh "$TARGET"
     - name: Build
       timeout-minutes: 25
       run: |
-        rustup target add "$TARGET"
         cargo install --locked --path . --root out --target "$TARGET"
         mv out/bin/agent-fleet "agent-fleet-$TARGET"
     - name: It starts, as this version of this commit
@@ -98,6 +100,9 @@ jobs:
       timeout-minutes: 3
       with:
         persist-credentials: false
+    - name: Downloads, tried three times
+      timeout-minutes: 10
+      run: scripts/ci-downloads.sh "$TARGET"
     # The Mac's own lint, for a release only (#2003): the `clippy` job covers every merge.
     - name: Clippy
       timeout-minutes: 30
@@ -105,7 +110,6 @@ jobs:
     - name: Build
       timeout-minutes: 35
       run: |
-        rustup target add "$TARGET"
         cargo install --locked --path . --root out --target "$TARGET"
         file out/bin/agent-fleet | tee /dev/stderr | grep -qE 'Mach-O 64-bit .*arm64'
         mv out/bin/agent-fleet "agent-fleet-$TARGET"
