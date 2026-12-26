@@ -15,7 +15,7 @@ import {keyFor, spoken} from './keys.ts';
 import {loadTerm, loaded, type TermCode} from './loadTerm.ts';
 import {PHONE_KEYS, fontFor, onlyReports, paneUrl, pasted, protocols, sizeFor, typed, type Input, type Link} from './panes.ts';
 import {answerMs, described, paneSocket, type Outcome, type Typed} from './paneSocket.ts';
-import {PaneComposer} from './PaneComposer.tsx';
+import {KeptMessage, PaneComposer} from './PaneComposer.tsx';
 import {PaneField, emptied} from './PaneField.tsx';
 import {History, ReadBar, type Find} from './ReadBack.tsx';
 import {LIGHT_THEME, LightColours} from './termColors.ts';
@@ -32,8 +32,20 @@ const SCROLL_PX = 60;
 /** A wheel quiet this long ends its gesture, and one that starts this soon after a key is no scroll. */
 const GESTURE_MS = 300;
 const TYPING_MS = 1000;
-/** The keys a terminal leaves to the browser: its paste, and copying a selection. */
-const browsers = (term: {hasSelection: () => boolean}) => (event: KeyboardEvent) => {
+/**
+ * The keys xterm does not get. The browser's: its paste, and copying a selection. And Shift+Enter
+ * where the program takes a new line (#2093): xterm says a plain Enter for it, which sends.
+ */
+const notXterms = (term: {hasSelection: () => boolean}, newline: () => string | null, type: (text: string) => void) => (event: KeyboardEvent) => {
+  if (event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey && !event.isComposing) {
+    const text = newline();
+    if (text) {
+      // Else the browser puts its own Enter into xterm's text area.
+      event.preventDefault();
+      if (event.type === 'keydown') type(text);
+      return false;
+    }
+  }
   const key = event.key.toLowerCase();
   if (event.ctrlKey && key === 'v') return false;
   return !(event.ctrlKey && key === 'c' && term.hasSelection());
@@ -114,6 +126,8 @@ type Props = {
   below?: ReactNode;
   /** The phone's layout: Read and Screen, and Enter in the composer is a new line. */
   isPhone?: boolean;
+  /** The message field: a phone's and a touch screen's always, a computer's by the fleet's setting. */
+  hasField: boolean;
   isBlocked?: boolean;
   /** When that was asked for. */
   stateAt?: number;
@@ -121,7 +135,7 @@ type Props = {
   composerSlot?: HTMLElement | null;
 };
 
-export function PaneTerm({agent, token, split, about, below, isPhone = false, isBlocked = false, stateAt = 0, composerSlot}: Props) {
+export function PaneTerm({agent, token, split, about, below, isPhone = false, hasField, isBlocked = false, stateAt = 0, composerSlot}: Props) {
   const host = useRef<HTMLDivElement>(null);
   const send = useRef<(input: Input, name?: string, settle?: (outcome: Outcome) => void) => boolean>(() => false);
   // Typed here and not confirmed by the hub: it may not have reached the pane.
@@ -165,6 +179,10 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
   const jump = useRef<() => void>(() => {});
   const cancel = useRef<() => void>(() => {});
   const into = useRef<(input: Input) => void>(() => {});
+  /** What the hub says Shift+Enter types for this pane's program. */
+  const newline = useRef<string | null>(null);
+  // The same function for the pane's life: what is read back is drawn anew when it changes.
+  const [keys] = useState(() => (term: {hasSelection: () => boolean}) => notXterms(term, () => newline.current, text => into.current(typed(text))));
 
   const show = (next: Attached[]) => {
     waiting.current = next;
@@ -273,6 +291,8 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
       onLink: next => {
         setLink(next);
         if (next.state === 'live') return;
+        // The next hub says for itself.
+        if (next.state === 'connecting') newline.current = null;
         isNew = true;
         if (next.state === 'connecting') saidComposes = false;
         // The hub releases a held size with its socket.
@@ -296,6 +316,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
           if (reading.current.isRead) refresh.current();
           else if (reading.current.isBack) setNew(true);
         } else if (message.type === 'reads') setOnlyReads(true);
+        else if (message.type === 'newline') newline.current = message.text;
         else if (message.type === 'composes') {
           saidComposes = true;
           setComposes(true);
@@ -335,7 +356,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
       send.current(input);
     };
     term.onData(data => into.current(typed(data)));
-    term.attachCustomKeyEventHandler(browsers(term));
+    term.attachCustomKeyEventHandler(keys(term));
     const paste = (event: ClipboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
@@ -440,7 +461,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
   };
   // Narrow, what is read back wraps to the screen; else it keeps the pane's columns.
   const wrapped = isNarrow && box.current ? {cols: Math.max(20, Math.floor((box.current.clientWidth - 8) / (WRAPPED_FONT * 0.61))), fontSize: WRAPPED_FONT} : size;
-  const composer = composes && isMine && (
+  const composer = composes && isMine && hasField && (
     <PaneComposer agent={agent} isPhone={isPhone} isTouch={isTouch} isLive={link.state === 'live'} isBlocked={isBlocked} stateAt={stateAt} send={(input, settle) => send.current(input, undefined, settle)} />
   );
   return (
@@ -470,7 +491,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
             onClick={fit}
           />
         )}
-        {!onlyReads && <PlusMenu add={add} isDisabled={link.state !== 'live'} />}
+        <PlusMenu add={add} isDisabled={link.state !== 'live'} />
         {about}
         {/* A phone and a split have no room for the hint; the socket's state still shows. */}
         {((!isNarrow && !split) || note) && (
@@ -497,6 +518,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
           <Button size="sm" variant="ghost" label="Dismiss" style={{flexShrink: 0}} onClick={() => setUnsent([])} />
         </HStack>
       )}
+      {!hasField && <KeptMessage agent={agent} isLive={link.state === 'live'} send={(input, settle) => send.current(input, undefined, settle)} />}
       {isBack && (
         <ReadBar
           find={find}
@@ -517,7 +539,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
         {/* Out of sight and not gone while the output is read: it keeps the focus, so a key typed
             then is the pane's and never one of the board's. */}
         <div ref={host} data-pane={agent} style={isShowingHistory ? {height: 0, overflow: 'hidden'} : undefined} />
-        {code && history !== null && <History code={code} text={history} {...wrapped} look={LOOKS[mode]} isLight={mode === 'light'} prepare={prepare} find={find} onType={input => into.current(input)} keys={browsers} quiet={answerNothing} />}
+        {code && history !== null && <History code={code} text={history} {...wrapped} look={LOOKS[mode]} isLight={mode === 'light'} prepare={prepare} find={find} onType={input => into.current(input)} keys={keys} quiet={answerNothing} />}
       </div>
       {hasNew && isShowingHistory && (
         <HStack hAlign="center">
