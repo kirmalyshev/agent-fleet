@@ -95,10 +95,16 @@ fn load<T: DeserializeOwned + Default>(data: &Path, file: &str) -> Option<T> {
 }
 
 /// Synced before it takes the old one's place: it is what is left after a crash. Its owner's
-/// only, as it holds what blockers say.
-fn save<T: Serialize + DeserializeOwned + Default + PartialEq>(data: &Path, file: &str, now: &T) {
-    if load::<T>(data, file).is_none_or(|was| was == *now) {
-        return;
+/// only, as it holds what blockers say. Whether the file now holds `now`.
+fn save<T: Serialize + DeserializeOwned + Default + PartialEq>(
+    data: &Path,
+    file: &str,
+    now: &T,
+) -> bool {
+    match load::<T>(data, file) {
+        None => return false,
+        Some(was) if was == *now => return true,
+        Some(_) => {}
     }
     let path = data.join(file);
     let tmp = path.with_extension("tmp");
@@ -116,9 +122,10 @@ fn save<T: Serialize + DeserializeOwned + Default + PartialEq>(data: &Path, file
             f.sync_all()?;
             std::fs::rename(&tmp, &path)
         });
-    if let Err(e) = written {
+    if let Err(e) = &written {
         eprintln!("agent-fleet host: {}: {e}", path.display());
     }
+    written.is_ok()
 }
 
 /// Takes out what sits in no pane of `mux`: a chat does not end with its server (#2421).
@@ -130,8 +137,6 @@ fn in_panes(mux: &Mux, agents: &mut BTreeMap<String, String>) {
 fn ended(state: &State, agent: &str, now: DateTime<Utc>) -> Option<&'static str> {
     if state.life(agent, now) == Life::Retired {
         Some("retired")
-    } else if state.retires_of(agent).any(|r| r.open()) {
-        Some("a retire of it is open")
     } else if !state.agents.contains_key(agent) && !state.agents.lost_kept(agent, now) {
         Some("it ended before the server did")
     } else {
@@ -213,7 +218,10 @@ impl Host {
             said: false,
             agents,
         };
-        save(data, LIST, &list);
+        // Not on disk: who is up stays as it was, and the next re-read makes the list.
+        if !save(data, LIST, &list) {
+            return;
+        }
         up.server = Some(server.clone());
         up.holds.clear();
         up.at_shell.clear();
@@ -262,13 +270,26 @@ impl Host {
             let rows: Vec<&Value> = listed["agents"].as_array()?.iter().collect();
             let named = self.cfg.mux.server().await.is_ok();
             for (agent, e) in &list.agents {
-                if found.iter().any(|f| f.agent == *agent) {
+                // The first answer names everybody, so that a wrong end is seen.
+                let now_in = found.iter().find(|f| f.agent == *agent);
+                if let Return::Left(why) = now_in.map_or(&e.state, |f| &f.to) {
+                    if first {
+                        let verdict = Verdict::Cannot(why.clone());
+                        all.push(self.comeback_line(&state, agent, e, verdict));
+                    }
                     continue;
                 }
                 let lost = e.start_lost(self.up_since, now);
                 let open = lost || matches!(e.state, Return::Wanted | Return::Held(_));
                 let given = matches!(e.state, Return::GivenUp(_));
                 if !open && !given {
+                    if first {
+                        let verdict = match e.state {
+                            Return::Back => Verdict::Back(Way::Runs),
+                            _ => Verdict::Cannot("a start of it is under way".into()),
+                        };
+                        all.push(self.comeback_line(&state, agent, e, verdict));
+                    }
                     continue;
                 }
                 let (runs, spot) = if named {
@@ -457,11 +478,14 @@ impl Host {
         let holds = agents
             .keys()
             .map(|a| (a.clone(), self.comeback_holds(&view.state, a)));
+        let holds = holds.collect();
+        let mut at_shell = was.at_shell;
+        at_shell.retain(|a| !agents.contains_key(a));
         let now = Up {
             server: Some(server),
-            holds: holds.collect(),
+            holds,
             agents,
-            ..was
+            at_shell,
         };
         save(&self.cfg.data_dir, UP, &now);
     }
@@ -507,12 +531,18 @@ impl Host {
     pub(super) fn comeback_at_shell(&self, agent: &str) {
         let _file = self.comeback_file.lock().unwrap();
         let data = &self.cfg.data_dir;
+        // An entry still on its way takes the mark with it; one that is over is of an earlier
+        // crash, and the next list takes the mark from `UP`.
+        let mut over = true;
         if let Some(mut list) = load::<List>(data, LIST)
             && let Some(e) = list.agents.get_mut(agent)
         {
             e.at_shell = true;
+            over = matches!(e.state, Return::Back | Return::Left(_));
             save(data, LIST, &list);
-        } else if let Some(mut up) = load::<Up>(data, UP)
+        }
+        if over
+            && let Some(mut up) = load::<Up>(data, UP)
             && up.at_shell.insert(agent.to_string())
         {
             save(data, UP, &up);
@@ -534,7 +564,7 @@ impl Host {
             Some(Source::Coordinator) => may_start_coordinator(&self.cfg.data_dir),
             _ => MayStart::Yes,
         };
-        decide(&Facts {
+        let verdict = decide(&Facts {
             ended,
             record: &record,
             profile,
@@ -542,7 +572,15 @@ impl Host {
             seat,
             runs,
             spot,
-        })
+        });
+        // An open retire is not an end: it can be refused or withdrawn. It holds meanwhile.
+        match verdict {
+            v @ (Verdict::Back(Way::Runs) | Verdict::Stays(_)) => v,
+            _ if state.retires_of(agent).any(|r| r.open()) => {
+                Verdict::Cannot("a retire of it is open".into())
+            }
+            v => v,
+        }
     }
 }
 
@@ -569,8 +607,8 @@ fn rank(state: &State, agent: &str, tasks: &[String]) -> Rank {
 mod tests {
     use super::*;
     use crate::event::{
-        Actor, ActorKind, AgentDown, BlockerRaised, BlockerResolved, Envelope, Known, TaskAssigned,
-        TaskCreated,
+        Actor, ActorKind, AgentDown, BlockerRaised, BlockerResolved, Envelope, Known,
+        RetireRequested, TaskAssigned, TaskCreated,
     };
     use crate::host::tests::*;
     use crate::starts::{Origin, Record};
@@ -788,6 +826,81 @@ mod tests {
         host.comeback_report(Utc::now()).await;
         let e = &list(&data).agents[AGENT];
         assert!(matches!(e.state, Return::Left(_)), "{e:?}");
+        // Left before the answer is due, and still named in it.
+        let first = host.comeback_report(Utc::now() + WAIT).await.unwrap();
+        assert!(first.contains("who of the 1 agents"), "{first}");
+        assert!(
+            first.contains("NOT: it ended before the server did"),
+            "{first}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_open_retire_holds_and_does_not_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        host.agent_up("w:1", &json!({ "name": "a", "agent": "claude" }))
+            .await;
+        crate::starts::save(&data, &proved());
+        host.comeback_listed(server, of(AGENT));
+        let asked = Known::RetireRequested(RetireRequested {
+            agent: AGENT.into(),
+            host: "h".into(),
+            decide: None,
+            rule: None,
+            replace_lead: None,
+        });
+        let asked = Envelope::new(host.actor(), "p", asked).into_event();
+        host.replica.lock().unwrap().append(&asked).unwrap();
+        assert!(host.view().unwrap().state.retire_open(AGENT));
+        host.comeback_look(&ServerId::other());
+        host.comeback_report(Utc::now() + WAIT).await.unwrap();
+        let e = &list(&data).agents[AGENT];
+        assert_eq!(e.state, Return::Held("a retire of it is open".into()));
+    }
+
+    #[tokio::test]
+    async fn who_is_up_stays_on_disk_while_the_list_cannot_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        host.comeback_listed(server, of(AGENT));
+        let was = up(&data);
+        // A folder where the new file is written first: the write fails.
+        let tmp = data.join(LIST).with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        host.comeback_look(&ServerId::other());
+        assert_eq!(up(&data), was);
+        std::fs::remove_dir(&tmp).unwrap();
+        host.comeback_look(&ServerId::other());
+        assert!(list(&data).agents.contains_key(AGENT));
+        assert!(up(&data).agents.is_empty());
+    }
+
+    /// The mark of the last crash's shell goes to the next list, also past an entry that is over.
+    #[tokio::test]
+    async fn a_shell_mark_is_not_lost_to_an_entry_of_an_earlier_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        host.comeback_listed(server, of(AGENT));
+        let back = Entry {
+            state: Return::Back,
+            since: Utc::now(),
+            ..Entry::default()
+        };
+        let old = List {
+            agents: BTreeMap::from([(AGENT.to_string(), back)]),
+            ..List::default()
+        };
+        save(&data, LIST, &old);
+        host.comeback_at_shell(AGENT);
+        host.comeback_look(&ServerId::other());
+        assert!(list(&data).agents[AGENT].at_shell);
     }
 
     #[tokio::test]

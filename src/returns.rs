@@ -113,7 +113,7 @@ pub(crate) struct Entry {
     pub(crate) since: DateTime<Utc>,
     /// Only grows; a move names the one it was made for.
     pub(crate) attempt: u32,
-    /// Starts that failed.
+    /// Starts since it last ran for `RAN_ENOUGH`.
     pub(crate) tries: u32,
     pub(crate) pane: String,
     pub(crate) holds: Holds,
@@ -144,10 +144,10 @@ impl Entry {
         if !allowed(&self.state, &next) {
             return Err(Refused::NotListed);
         }
-        match (&self.state, &next) {
-            (_, State::Starting) => self.attempt += 1,
-            (State::Starting, State::Wanted | State::GivenUp(_)) => self.tries += 1,
-            _ => {}
+        // Counted on the way in: a start that takes the server down has no way out to count.
+        if next == State::Starting {
+            self.attempt += 1;
+            self.tries += 1;
         }
         if self.state != next {
             self.since = now;
@@ -262,15 +262,31 @@ mod tests {
     }
 
     #[test]
-    fn a_move_of_an_older_attempt_is_refused_and_tries_count_failed_starts() {
+    fn a_move_of_an_older_attempt_is_refused_and_tries_count_the_starts() {
         let now = Utc::now();
         let mut e = entry(State::Wanted);
         e.to(State::Starting, 3, now).unwrap();
-        assert_eq!((e.attempt, e.tries), (4, 0));
+        assert_eq!((e.attempt, e.tries), (4, 1));
         assert_eq!(e.to(State::Back, 3, now), Err(Refused::Late));
         assert_eq!(e.state, State::Starting);
         e.to(State::Wanted, 4, now).unwrap();
         assert_eq!((e.attempt, e.tries), (4, 1));
+    }
+
+    #[test]
+    fn one_that_takes_the_server_down_after_it_is_back_counts_every_start() {
+        let mut now = Utc::now();
+        let up = || BTreeMap::from([("a".to_string(), Default::default())]);
+        let mut list = anew(BTreeMap::new(), up(), now);
+        for starts in 1..=3 {
+            let e = list.get_mut("a").unwrap();
+            let attempt = e.attempt;
+            e.to(State::Starting, attempt, now).unwrap();
+            e.to(State::Back, e.attempt, now).unwrap();
+            now += TimeDelta::minutes(5);
+            list = anew(list, up(), now);
+            assert_eq!(list["a"].tries, starts);
+        }
     }
 
     #[test]
