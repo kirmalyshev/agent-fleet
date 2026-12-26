@@ -16,7 +16,7 @@ function everyDay({from, to, days}: Told) {
 }
 
 /** The tokens of the period the tab shows (#1721). Output and input are never added together. */
-export function TokensCard({told, days}: {told: Told; days: number}) {
+export function TokensCard({told}: {told: Told}) {
   const isNarrow = useMediaQuery('(max-width: 640px)');
   const bars = everyDay(told);
   const sum = (output: number[]) => output.reduce((a, b) => a + b, 0);
@@ -26,7 +26,7 @@ export function TokensCard({told, days}: {told: Told; days: number}) {
   const big = (n: number | null, said: string) => (
     <HStack gap={2} vAlign="end">
       <Heading level={2}>{starred(n, told.total)}</Heading>
-      <Text type="supporting" color="secondary">{said}, last {days} days</Text>
+      <Text type="supporting" color="secondary">{`${said}, since ${date(Date.parse(told.from))}`}</Text>
     </HStack>
   );
   return (

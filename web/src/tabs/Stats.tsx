@@ -1,7 +1,7 @@
 import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Text} from '@astryxdesign/core/Text';
-import {useState} from 'react';
+import {useRef, useState} from 'react';
 import type {Did} from '../did.ts';
 import {PERIODS, type Period, type Told} from '../freed.ts';
 import {Page} from '../Page.tsx';
@@ -21,7 +21,12 @@ export function StatsTab({title, token}: TabProps) {
   // The hub keeps 90 days of token counts: all it has.
   const days = period === 'all' ? 90 : Number(period);
   // Absent on a phone and from an older hub, which have no such path.
-  const tokens = useAsked<Tokens>(`/tokens?days=${days}`, token, 60_000);
+  const path = `/tokens?days=${days}`;
+  const asked = useAsked<Tokens>(path, token, 60_000);
+  // The card of the period before stays until this one answers: it says itself from when it counts.
+  const before = useRef<Tokens | null>(null);
+  if (asked || isSettled(path, token)) before.current = asked;
+  const tokens = before.current;
   // The card below waits for the one above, which would push it down under a reader.
   const isAsked = isSettled('/did', token);
   return (
@@ -34,7 +39,7 @@ export function StatsTab({title, token}: TabProps) {
         </HStack>
         {did && <DidCard did={did} period={period} />}
         {!did && <Text color="secondary">{isAsked ? 'This hub does not say what the fleet did.' : 'Reading the log…'}</Text>}
-        {isAsked && tokens && <TokensCard told={tokens} days={days} />}
+        {isAsked && tokens && <TokensCard told={tokens} />}
         {isAsked && disk && <DiskCard told={disk} period={period} />}
       </VStack>
     </Page>

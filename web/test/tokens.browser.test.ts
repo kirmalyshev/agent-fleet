@@ -48,3 +48,14 @@ test('Tokens: no card from a hub with no /tokens', () =>
     await tab.getByRole('heading', {level: 3}).first().waitFor();
     assert.equal(await tab.getByRole('heading', {name: 'Tokens'}).count(), 0);
   }, /status of 404/));
+
+// The hub answers one period and keeps the other waiting.
+test('Tokens: the card says from when it counts, and stays while another period is asked for', () =>
+  hub.open('#tab=stats&token=good', {}, async tab => {
+    await tab.getByText(/^output, since 16 Mar$/).waitFor();
+    await tab.route('**/tokens?days=7', () => {});
+    const asked = tab.waitForRequest('**/tokens?days=7');
+    await tab.getByRole('radio', {name: '7 days'}).click();
+    await asked;
+    assert.equal(await tab.getByRole('heading', {name: 'Tokens'}).count(), 1);
+  }));

@@ -54,6 +54,18 @@ impl Sum {
         }
     }
 
+    fn merge(&mut self, other: &Sum) {
+        for (to, n) in [
+            (&mut self.input, other.input),
+            (&mut self.cache_write, other.cache_write),
+            (&mut self.cache_read, other.cache_read),
+            (&mut self.output, other.output),
+        ] {
+            *to = to.saturating_add(n);
+        }
+        self.partial.extend(&other.partial);
+    }
+
     pub fn all_input(&self) -> u64 {
         self.input
             .saturating_add(self.cache_write)
@@ -155,12 +167,32 @@ pub fn on_board<T>(state: &State, today: NaiveDate, sent: &BTreeMap<String, T>) 
     if state.tokens.days.is_empty() {
         return None;
     }
-    let tasks = report(state, today, BOARD_TASK_DAYS).tasks.into_iter();
-    let tasks = tasks.filter(|t| sent.contains_key(&t.task) && !t.sum.is_nothing());
-    let teams = report(state, today, BOARD_TEAM_DAYS).leads.into_iter();
+    // Built with every `/board`: only the tasks sent are summed, with no chain and no lead.
+    let mut tasks: BTreeMap<&str, Sum> = BTreeMap::new();
+    for entries in state.tokens.days.range(since(today, BOARD_TASK_DAYS)..) {
+        for e in entries.1 {
+            if let Some(t) = e.task.as_deref().filter(|t| sent.contains_key(*t)) {
+                let sum = tasks.entry(t).or_default();
+                sum.gaps(&e.gaps);
+                e.models.iter().for_each(|c| sum.add(c));
+            }
+        }
+    }
+    let mut agents: BTreeMap<&str, Sum> = BTreeMap::new();
+    for entries in state.tokens.days.range(since(today, BOARD_TEAM_DAYS)..) {
+        for e in entries.1 {
+            let sum = agents.entry(&e.agent).or_default();
+            sum.gaps(&e.gaps);
+            e.models.iter().for_each(|c| sum.add(c));
+        }
+    }
+    let tasks = tasks.into_iter().filter(|(_, s)| !s.is_nothing());
+    let teams = leads(state, &agents).into_iter();
     let teams = teams.filter(|l| !l.sum.is_nothing());
     Some(OnBoard {
-        tasks: tasks.map(|t| (t.task, Shown::of(&t.sum))).collect(),
+        tasks: tasks
+            .map(|(id, s)| (id.to_string(), Shown::of(&s)))
+            .collect(),
         teams: teams.map(|l| (l.lead, Shown::of(&l.sum))).collect(),
         team_days: BOARD_TEAM_DAYS,
     })
@@ -268,11 +300,59 @@ pub fn card(state: &State, today: NaiveDate, days: u64) -> Option<Card> {
     })
 }
 
+/// The first day of the `days` that end at `today`.
+fn since(today: NaiveDate, days: u64) -> NaiveDate {
+    today
+        .checked_sub_days(Days::new(days.saturating_sub(1)))
+        .unwrap_or(NaiveDate::MIN)
+}
+
+/// Each lead with its team, of what each agent spent; largest team output first. One walk up
+/// each agent's chain: the cost grows with the agents and their depth, not with the leads.
+fn leads(state: &State, agents: &BTreeMap<&str, Sum>) -> Vec<LeadRow> {
+    // A lead is one of a lead level, or one that an agent that spent stands under.
+    let chains: Vec<(&str, &Sum, Vec<&str>)> = agents
+        .iter()
+        .map(|(&a, s)| (a, s, state.chain(a)))
+        .collect();
+    let row = |lead: &str| LeadRow {
+        lead: lead.to_string(),
+        agents: 0,
+        own_output: agents.get(lead).map_or(0, |s| s.output),
+        sum: Sum::default(),
+    };
+    let mut rows: BTreeMap<&str, LeadRow> = BTreeMap::new();
+    for &lead in chains.iter().flat_map(|(_, _, chain)| chain) {
+        rows.entry(lead).or_insert_with(|| row(lead));
+    }
+    for &a in agents.keys() {
+        let role = state.roles.get(a);
+        if role.is_some_and(|r| r.level != Level::Implementer) {
+            rows.entry(a).or_insert_with(|| row(a));
+        }
+    }
+    for (a, s, chain) in &chains {
+        for &lead in chain {
+            if let Some(row) = rows.get_mut(lead) {
+                row.agents += usize::from(lead != *a);
+                row.sum.merge(s);
+            }
+        }
+        // A lead's own spending is in its row once.
+        if !chain.contains(a)
+            && let Some(row) = rows.get_mut(a)
+        {
+            row.sum.merge(s);
+        }
+    }
+    let mut rows: Vec<LeadRow> = rows.into_values().collect();
+    rows.sort_by_key(|l| std::cmp::Reverse(l.sum.output));
+    rows
+}
+
 /// The counts of the `days` days that end at `today`.
 pub fn report(state: &State, today: NaiveDate, days: u64) -> Report {
-    let start = today
-        .checked_sub_days(Days::new(days.saturating_sub(1)))
-        .unwrap_or(NaiveDate::MIN);
+    let start = since(today, days);
     let mut r = Report::default();
     let mut tasks: BTreeMap<&str, Sum> = BTreeMap::new();
     let mut agents: BTreeMap<&str, Sum> = BTreeMap::new();
@@ -308,39 +388,7 @@ pub fn report(state: &State, today: NaiveDate, days: u64) -> Report {
         .collect();
     r.tasks.sort_by_key(|t| std::cmp::Reverse(t.sum.output));
 
-    // A lead is one of a lead level, or one that an agent that spent stands under.
-    let chains: BTreeMap<&str, Vec<&str>> = agents.keys().map(|&a| (a, state.chain(a))).collect();
-    let mut leads: BTreeSet<&str> = chains.values().flatten().copied().collect();
-    leads.extend(agents.keys().filter(|a| {
-        state
-            .roles
-            .get(**a)
-            .is_some_and(|r| r.level != Level::Implementer)
-    }));
-    r.leads = leads
-        .into_iter()
-        .map(|lead| {
-            let mut row = LeadRow {
-                lead: lead.to_string(),
-                agents: 0,
-                own_output: agents.get(lead).map_or(0, |s| s.output),
-                sum: Sum::default(),
-            };
-            for (&a, s) in &agents {
-                let under = chains[a].contains(&lead);
-                if under || a == lead {
-                    row.agents += usize::from(under && a != lead);
-                    row.sum.input = row.sum.input.saturating_add(s.input);
-                    row.sum.cache_write = row.sum.cache_write.saturating_add(s.cache_write);
-                    row.sum.cache_read = row.sum.cache_read.saturating_add(s.cache_read);
-                    row.sum.output = row.sum.output.saturating_add(s.output);
-                    row.sum.partial.extend(&s.partial);
-                }
-            }
-            row
-        })
-        .collect();
-    r.leads.sort_by_key(|l| std::cmp::Reverse(l.sum.output));
+    r.leads = leads(state, &agents);
 
     r.days = models
         .into_iter()
