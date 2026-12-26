@@ -17,6 +17,7 @@ pub(super) const PROGRAM: Program = Program {
     process: CURSOR,
     offered: Offer::Alone,
     queues_input: false,
+    takes_in: false,
     compaction: Compaction::Before,
     cache_dir: Some("cursor"),
     ends_turn_with: None,

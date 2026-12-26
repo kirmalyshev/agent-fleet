@@ -545,6 +545,11 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .recipient(&to)
         .and_then(|r| state.agents.get(r))
         .is_some_and(|a| a.state == AgentState::Working && state::queues_input(a.kind.as_deref()));
+    // A taken chat has no hook: what waits reaches it when it rests.
+    let recipient_chat = state
+        .recipient(&to)
+        .and_then(|r| state.agents.get(r))
+        .is_some_and(|a| a.pane.as_deref().is_some_and(crate::mux::taken_pane));
     let waiting = state.pending_for(&to).0 + 1;
     let me = ctx.me().await?;
     // #1586: said once the tell is out. A replica may lag, so nothing is said from one.
@@ -706,7 +711,9 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         eprintln!("agent-fleet: {note}");
     }
     if busy {
-        let how = if recipient_queues {
+        let how = if recipient_chat {
+            "sent into its chat once that is at rest"
+        } else if recipient_queues {
             "queued, read at its next tool call (`hook unread`) or turn boundary"
         } else {
             "delivers at its next tool call (`hook mail`) or when idle"

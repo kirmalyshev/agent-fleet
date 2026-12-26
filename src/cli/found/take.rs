@@ -9,6 +9,7 @@ use crate::cli::FoundChange;
 use crate::mux::Chat;
 use crate::mux::taken::{self, Chat as Taken};
 use crate::state::AskState;
+use crate::tell::MailState;
 use crate::*;
 
 /// The answer of a card that lets chats be taken in.
@@ -101,6 +102,9 @@ fn takeable<'a>(
     let Some(chat) = listed.iter().find(|c| c.id == id) else {
         bail!("T3 Code lists no chat {id}");
     };
+    if !takes_in(&chat.program) {
+        bail!("chat {id} is listed only: {LISTED_ONLY}");
+    }
     let at: DateTime<Utc> = started
         .parse()
         .with_context(|| format!("--started {started:?} is no time"))?;
@@ -108,6 +112,14 @@ fn takeable<'a>(
         bail!("chat {id} changed since it was proposed: propose it again");
     }
     Ok(chat)
+}
+
+/// Why a chat of an untried program is not taken in.
+pub(super) const LISTED_ONLY: &str = "taking in a chat of its program was not tried";
+
+/// Whether a chat of `program` may be taken in (`Program::takes_in`).
+pub(super) fn takes_in(program: &str) -> bool {
+    crate::program::Program::of(program).is_some_and(|p| p.takes_in)
 }
 
 pub(crate) async fn take(ctx: &Ctx, change: &FoundChange) -> Result<()> {
@@ -275,8 +287,13 @@ async fn tell_senders(ctx: &Ctx, agent: &str, name: &str) -> Result<()> {
         if m.msg.to != agent || !m.queued() || !crate::event::is_agent_id(&m.msg.from) {
             continue;
         }
+        // One already in the chat was not lost with it.
+        let fate = match m.state() {
+            MailState::Delivered { .. } => "was put into its chat and is not marked read",
+            _ => "is not delivered",
+        };
         let text = format!(
-            "{name} has left the fleet; your {} to it is not delivered.",
+            "{name} has left the fleet; your {} to it {fate}.",
             m.msg.kind
         );
         let told = Known::MsgSent(crate::event::MsgSent {

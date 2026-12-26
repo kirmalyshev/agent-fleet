@@ -88,7 +88,7 @@ fn chat_entry(c: Chat, host: &str) -> Found {
         id: c.id,
         process: None,
         host: host.into(),
-        program: c.program,
+        program: c.program.clone(),
         title: c.title,
         folder: c.folder,
         repository: None,
@@ -100,9 +100,18 @@ fn chat_entry(c: Chat, host: &str) -> Found {
         shares_folder: Vec::new(),
         may_be_same_as: Vec::new(),
         window: None,
-        reach: Reach {
-            by: Some("T3 Code's own send, once taken in"),
-            no: None,
+        reach: match take::takes_in(&c.program) {
+            true => Reach {
+                by: Some(
+                    "T3 Code's own send, once taken in; a chat that asks before commands asks \
+                     before each `agent-fleet read`",
+                ),
+                no: None,
+            },
+            false => Reach {
+                by: None,
+                no: Some(take::LISTED_ONLY),
+            },
         },
     }
 }

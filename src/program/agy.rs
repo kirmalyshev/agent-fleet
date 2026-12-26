@@ -19,6 +19,7 @@ pub(super) const AGY: Program = Program {
     process: "agy",
     offered: Offer::Rules,
     queues_input: false,
+    takes_in: false,
     compaction: Compaction::Before,
     cache_dir: None,
     ends_turn_with: Some(StuckCause::Quota),

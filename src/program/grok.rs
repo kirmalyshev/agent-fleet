@@ -18,6 +18,7 @@ pub(super) const PROGRAM: Program = Program {
     process: GROK,
     offered: Offer::Alone,
     queues_input: false,
+    takes_in: false,
     compaction: Compaction::Before,
     cache_dir: Some("grok"),
     ends_turn_with: Some(StuckCause::Quota),

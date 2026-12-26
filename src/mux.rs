@@ -399,6 +399,11 @@ pub fn for_host(
     }
 }
 
+/// Whether an agent in `pane` is a taken chat (#2193).
+pub(crate) fn taken_pane(pane: &str) -> bool {
+    pane.starts_with(taken::PANE)
+}
+
 /// The `[t3code]` section of the machine's `config_dir` as the adapter takes it; `data_dir`
 /// holds its ledger of launched threads.
 pub(crate) fn t3_settings(config_dir: &Path, data_dir: &Path) -> Result<Option<T3Settings>> {

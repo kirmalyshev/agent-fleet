@@ -18,6 +18,7 @@ pub(super) const CLAUDE: Program = Program {
     process: "claude",
     offered: Offer::Rules,
     queues_input: true,
+    takes_in: true,
     compaction: Compaction::Before,
     cache_dir: Some("claude"),
     ends_turn_with: None,

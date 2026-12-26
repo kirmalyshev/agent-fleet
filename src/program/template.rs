@@ -19,6 +19,7 @@ pub(super) const PROGRAM: Program = Program {
     // `true` only when a prompt typed mid-turn was seen to wait for the turn's end: otherwise the
     // fleet would type into a working agent.
     queues_input: false,
+    takes_in: false,
     // `After` when its hook before a compaction also fires for one that then fails.
     compaction: Compaction::Before,
     // Its folder in the user's cache dir: the sweep then takes it for no agent's.
@@ -108,6 +109,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         process: _,
         offered,
         queues_input,
+        takes_in,
         compaction,
         cache_dir,
         ends_turn_with,
@@ -121,7 +123,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         sign_in,
     } = PROGRAM;
     assert!(Program::of(kind).is_none(), "the template is no program");
-    assert!(offered == Offer::No && !queues_input);
+    assert!(offered == Offer::No && !queues_input && !takes_in);
     assert!(compaction == Compaction::of(none));
     assert!(turn_prompt.is_none() && newline.is_none());
     assert!(cache_dir.is_none() && ends_turn_with.is_none() && version_of.is_none());
