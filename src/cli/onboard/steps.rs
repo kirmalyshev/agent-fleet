@@ -145,10 +145,8 @@ fn wants_services(
     running: bool,
     person: bool,
 ) -> Result<bool> {
-    if !run::services(&ctx.paths.dir)?.units.is_empty() {
-        return Ok(true);
-    }
-    if !answers.service {
+    let made = !run::services(&ctx.paths.dir)?.units.is_empty();
+    if !made && !answers.service {
         return Ok(false);
     }
     let without = "run `agent-fleet setup` without --service";
@@ -160,6 +158,19 @@ fn wants_services(
                 without,
             ));
         }
+        UserServices::NoManager => {
+            let user = std::env::var("USER").unwrap_or_else(|_| "$USER".into());
+            return Err(Halt::person(
+                "this computer has systemd, but your user's service manager does not answer, so \
+                 no service can be made or started; nothing was changed",
+                format!(
+                    "run `sudo loginctl enable-linger {user}`: it starts the manager and keeps it \
+                     running\nif it runs already, this shell does not say where: `export \
+                     XDG_RUNTIME_DIR=/run/user/$(id -u)`\nor, for a new fleet, leave out --service: \
+                     the hub and the host then run in panes"
+                ),
+            ));
+        }
         UserServices::Absent => {
             say(note(
                 "no service manager answers here (a container): the hub and the host run in panes, \
@@ -167,6 +178,9 @@ fn wants_services(
             ));
             return Ok(false);
         }
+    }
+    if made {
+        return Ok(true);
     }
     let by_hand = ["hub", "host"]
         .iter()
@@ -988,6 +1002,9 @@ async fn steps(
     // Connecting may change a settings file: one still as setup left it is listed anew.
     let ours = journal.unchanged()?;
     let slug = connect(dir, &choice)?;
+    if kind == MuxKind::Tmux {
+        setup::name_session(dir, &panes.session)?;
+    }
     journal.wrote(&ours)?;
     journal.doing = Step::HostUp;
     let started = host(ctx, &mut panes, &home).await?;

@@ -177,8 +177,10 @@ pub(crate) enum UserServices {
     /// This platform has them, and `setup` does not make them yet.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     NotYet,
-    /// No service manager answers, as in a container.
+    /// The system runs no service manager, as in a container.
     Absent,
+    /// It runs one, and this user's does not answer.
+    NoManager,
 }
 pub(crate) use os::user_services;
 

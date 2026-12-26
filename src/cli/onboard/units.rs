@@ -319,12 +319,12 @@ pub(super) fn program(path: &str, name: &str) -> Result<String> {
     Ok(found.to_string_lossy().into_owned())
 }
 
-/// Whether this machine can have them: the platform's answer, and then whether a user manager
-/// answers, which a container has none of.
+/// Whether this machine can have them: the platform's answer, and then whether this user's
+/// manager answers.
 pub(super) fn here() -> platform::UserServices {
     use platform::UserServices;
     match platform::user_services() {
-        UserServices::Here if systemctl(&["show-environment"]).is_err() => UserServices::Absent,
+        UserServices::Here if systemctl(&["show-environment"]).is_err() => UserServices::NoManager,
         other => other,
     }
 }

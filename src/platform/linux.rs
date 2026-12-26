@@ -180,9 +180,13 @@ pub fn program_files() -> Vec<PathBuf> {
         .collect()
 }
 
-/// systemd's: whether its user manager answers is asked where programs are run.
+/// Whether systemd runs the machine. Whether this user's manager answers is asked where programs
+/// are run.
 pub(crate) fn user_services() -> super::UserServices {
-    super::UserServices::Here
+    match Path::new("/run/systemd/system").is_dir() {
+        true => super::UserServices::Here,
+        false => super::UserServices::Absent,
+    }
 }
 
 pub fn service_files(home: &Path, config: Option<PathBuf>, role: &str) -> Vec<(PathBuf, String)> {

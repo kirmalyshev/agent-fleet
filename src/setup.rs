@@ -647,6 +647,18 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
     Ok((top, true))
 }
 
+/// Writes `session` into the machine's fleet.toml when it names none. A spawn from a tmux window
+/// has no other way to know it, as herdr's panes do.
+pub(crate) fn name_session(cfg_dir: &Path, session: &str) -> Result<()> {
+    let (p, src) = read_machine(cfg_dir)?;
+    let table: toml::Table = toml::from_str(&src).with_context(|| p.display().to_string())?;
+    if table.contains_key("session") {
+        return Ok(());
+    }
+    let line = toml::Value::String(session.into());
+    replace(&p, &format!("session = {line}\n{src}"))
+}
+
 /// The card rule (#1538), as `agents/coordinator.md` and `docs/brief.example.md` state it.
 const CARD_RULE: &str = "\
 A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
