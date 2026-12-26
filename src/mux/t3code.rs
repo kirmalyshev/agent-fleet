@@ -704,20 +704,28 @@ impl T3Code {
         Ok((pane_of(&e, &t).status, status))
     }
 
-    /// Whether the thread of `key` is proven, read now, to have no question open: what is sent
-    /// into one with a question answers it (#2227). A thread that cannot be read, or whose
-    /// answer does not say, counts as open.
-    pub(crate) async fn no_open_question(&self, key: &str) -> bool {
+    /// Whether the thread of `key` has a question open, read now: what is sent into one with a
+    /// question answers it (#2227). The list says `waitingForInput` and a read says
+    /// `pendingRequestCount` (seen on 0.1.17): one of them must say there is none.
+    pub(crate) async fn question(&self, key: &str) -> Question {
         let Ok((_, thread)) = self.open(key) else {
-            return false;
+            return Question::Unread;
         };
         let Ok(listed) = self.threads().await else {
-            return false;
+            return Question::Unread;
         };
-        matches!(self.thread_now(&thread, &listed).await, Ok(Some(t))
-            if t["waitingForInput"] == json!(false)
-                && t["pendingRequestCount"].as_u64().unwrap_or(0) == 0
-                && t["status"] != "waiting")
+        let Ok(Some(t)) = self.thread_now(&thread, &listed).await else {
+            return Question::Unread;
+        };
+        let waiting = t["waitingForInput"].as_bool();
+        let pending = t["pendingRequestCount"].as_u64();
+        if waiting == Some(true) || pending > Some(0) || t["status"] == "waiting" {
+            Question::Open
+        } else if waiting == Some(false) || pending == Some(0) {
+            Question::Clear
+        } else {
+            Question::Unread
+        }
     }
 
     /// Why the latest run of `thread` failed: the text of its `error` item, which only the
@@ -1730,8 +1738,13 @@ pub(crate) mod tests {
         let (url, seen) = serve(move |name, args| {
             use std::sync::atomic::Ordering::SeqCst;
             let now = if sent.load(SeqCst) { *status.lock().unwrap() } else { "idle" };
-            let thread = json!({"threadId": "mcp:launch:aaa", "status": now, "latestRunId": "run:2",
-                "archived": false, "waitingForInput": false});
+            // "unsaid": a finished thread that says nothing of a question.
+            let thread = if now == "unsaid" {
+                json!({"threadId": "mcp:launch:aaa", "status": "completed", "archived": false})
+            } else {
+                json!({"threadId": "mcp:launch:aaa", "status": now, "latestRunId": "run:2",
+                    "archived": false, "waitingForInput": false})
+            };
             let item = |position: u64, run: &str, kind: &str, text: &str| {
                 json!({"position": position, "runId": run, "type": kind, "text": text})
             };
@@ -1763,11 +1776,15 @@ pub(crate) mod tests {
     /// #2173: only a thread that says it has no question open is one to send into.
     #[tokio::test]
     async fn a_question_that_is_open_or_cannot_be_read_counts_as_open() {
+        use crate::mux::Question::{Clear, Open, Unread};
         for (waiting, pending, want) in [
-            (json!(false), json!(0), true),
-            (json!(true), json!(0), false),
-            (json!(false), json!(1), false),
-            (Value::Null, Value::Null, false),
+            // As 0.1.17 answers: the list has the first, a read the second.
+            (json!(false), Value::Null, Clear),
+            (Value::Null, json!(0), Clear),
+            (Value::Null, json!(1), Open),
+            (json!(true), json!(0), Open),
+            (json!(false), json!(1), Open),
+            (Value::Null, Value::Null, Unread),
         ] {
             let thread = json!({"threadId": "mcp:launch:aaa", "status": "completed",
                 "waitingForInput": waiting, "pendingRequestCount": pending});
@@ -1776,8 +1793,8 @@ pub(crate) mod tests {
             let d = tempfile::tempdir().unwrap();
             let m = t3(d.path(), &url);
             opened(&m, "k", "mcp:launch:aaa");
-            assert_eq!(m.no_open_question("k").await, want, "{waiting} {pending}");
-            assert!(!m.no_open_question("other").await, "not a thread of ours");
+            assert_eq!(m.question("k").await, want, "{waiting} {pending}");
+            assert_eq!(m.question("other").await, Unread, "not a thread of ours");
         }
     }
 

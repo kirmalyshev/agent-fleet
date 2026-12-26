@@ -2705,8 +2705,12 @@ impl State {
                                         || from_coordinator && m.msg.expired(ts))
                                 // a host's status line drops unrung when it expires (#1162)
                                 || m.msg.silent() && m.msg.expired(ts) && (from_host || from_coordinator)
+                                || m.msg.kind == TellKind::Card.wire()
+                                    && m.msg.expired(ts)
+                                    && (from_host || from_coordinator)
                         });
                     if drop_unrung {
+                        self.unmark_dead_card(re);
                         self.move_mail(re, MailEvent::Drop { at: ts });
                     } else {
                         let shown = d.ack && d.attempts != Some(0);

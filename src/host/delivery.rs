@@ -2,6 +2,7 @@
 //! restart (`unseen-rings.json`), the pane mailbox and `hook mail`, and the doorbell text.
 
 use super::*;
+use crate::mux::Question;
 
 /// How long a ring waits for its program's `prompt` (`Host::took_turn`): the hook posts to the
 /// hub and the replica follows it.
@@ -204,10 +205,15 @@ impl Host {
             let root = view.state.coordinator().filter(|c| self.mine(c));
             if matches!(self.cfg.mux, crate::mux::Mux::T3Code(_))
                 && let Some(life) = root.and_then(|c| view.state.agents.get(c))
-                && let Some(tell) = view.state.card_tell(now)
+                && let Some(plain) = view.state.card_tell(now, "")
+                && let Some(tell) = view
+                    .state
+                    .card_tell(now, &format!("END_{}", ulid::Ulid::new()))
             {
-                // The same cards to the same session are the same event.
-                let ids = [tell.text.clone(), life.life.clone()];
+                // The same cards to the same session in one hour are one event; the hour lets
+                // cards whose tell died be written again. The end mark is new each time.
+                let hour = (now.timestamp() / 3600).to_string();
+                let ids = [plain.text, life.life.clone(), hour];
                 let mut e = self.presence(Known::MsgSent(tell));
                 e.id = dead_letter_id(&ids);
                 if self.publish(e).await {
@@ -554,16 +560,24 @@ impl Host {
                 }
                 // A send into a chat with an open question answers it (#2227): read it now.
                 // A card also waits for the turn to end.
-                if (queue && msg.kind == crate::event::TellKind::Card.wire())
-                    || !self.cfg.mux.no_open_question(&pane).await
-                {
-                    ring.apply(id, Move::Block);
-                    ring.skip(
-                        id,
-                        to,
-                        "its chat may have an open question, or is not at rest",
-                    );
+                if queue && msg.kind == crate::event::TellKind::Card.wire() {
+                    ring.skip(id, to, "a card waits for its turn to end");
                     continue;
+                }
+                match self.cfg.mux.question(&pane).await {
+                    Question::Clear => {}
+                    Question::Open => {
+                        ring.apply(id, Move::Block);
+                        ring.skip(id, to, "its chat has an open question");
+                        continue;
+                    }
+                    Question::Unread => {
+                        ring.apply(id, Move::Block);
+                        ring.skip(id, to, "whether its chat has a question cannot be read");
+                        let why = "its chat cannot be read for an open question";
+                        self.held_alert(ring, &view.state, to, msg, why).await;
+                        continue;
+                    }
                 }
                 // herdr's state lags a dialog, `idle` or `done` with one still up too (#823): read
                 // the screen before any ring, and never ring over one.
@@ -574,38 +588,12 @@ impl Host {
                 {
                     ring.apply(id, Move::Block);
                     ring.skip(id, to, "blocked on a dialog (or screen unreadable)");
-                    let since = *ring.held.get_or_insert_with(Instant::now);
-                    if !ring.alerted && since.elapsed() >= HELD_ALERT {
-                        let why = if shown.is_some() {
-                            "dialog open"
-                        } else {
-                            "screen unreadable"
-                        };
-                        // Never a lead outside the tree, as `stuck::tell`.
-                        if let Some(lead) = crate::doctor::escalate(&view.state, to)
-                            .filter(|l| view.state.in_tree(l))
-                            .or_else(|| view.state.coordinator())
-                        {
-                            ring.alerted = true;
-                            eprintln!("agent-fleet host: {id} to {to}: held, {lead} is told");
-                            self.publish(self.presence(Known::MsgSent(MsgSent {
-                                to: lead.to_string(),
-                                kind: "STALLED".into(),
-                                reference: to.to_string(),
-                                text: format!(
-                                    "{} held {}m: {why}; the {} {} from {} is not rung",
-                                    crate::host::short(to),
-                                    since.elapsed().as_secs() / 60,
-                                    msg.kind,
-                                    msg.reference,
-                                    crate::host::short(&msg.from)
-                                ),
-                                closes: Vec::new(),
-                                group: None,
-                            })))
-                            .await;
-                        }
-                    }
+                    let why = if shown.is_some() {
+                        "dialog open"
+                    } else {
+                        "screen unreadable"
+                    };
+                    self.held_alert(ring, &view.state, to, msg, why).await;
                     continue;
                 }
                 // The screen is clear: a later dialog is held from its own start.
@@ -1068,6 +1056,40 @@ impl Host {
     }
 
     /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
+    /// A ring that could not be typed since `HELD_ALERT` ago is told to the recipient's lead,
+    /// once.
+    async fn held_alert(&self, ring: &mut Ring, state: &State, to: &str, msg: &Msg, why: &str) {
+        let since = *ring.held.get_or_insert_with(Instant::now);
+        if ring.alerted || since.elapsed() < HELD_ALERT {
+            return;
+        }
+        // Never a lead outside the tree, as `stuck::tell`.
+        let Some(lead) = crate::doctor::escalate(state, to)
+            .filter(|l| state.in_tree(l))
+            .or_else(|| state.coordinator())
+        else {
+            return;
+        };
+        ring.alerted = true;
+        eprintln!("agent-fleet host: a tell to {to} is held, {why}: {lead} is told");
+        self.publish(self.presence(Known::MsgSent(MsgSent {
+            to: lead.to_string(),
+            kind: "STALLED".into(),
+            reference: to.to_string(),
+            text: format!(
+                "{} held {}m: {why}; the {} {} from {} is not rung",
+                crate::host::short(to),
+                since.elapsed().as_secs() / 60,
+                msg.kind,
+                msg.reference,
+                crate::host::short(&msg.from)
+            ),
+            closes: Vec::new(),
+            group: None,
+        })))
+        .await;
+    }
+
     async fn saw_working(&self, pane: &str, before: u64) -> bool {
         let deadline = tokio::time::Instant::now() + saw_working_wait();
         loop {

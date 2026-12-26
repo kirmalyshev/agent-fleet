@@ -1,6 +1,7 @@
 //! Tells and mail: the doorbells, their read model and the queries the host's delivery loop asks.
 
 use super::*;
+use crate::event::TellKind;
 use crate::program::Program;
 use chrono::Duration;
 
@@ -536,7 +537,11 @@ impl State {
     pub fn quiet_drops(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
         self.queued()
             .filter(|(_, m)| {
-                m.msg.kind != DEADLETTER && (quiet_kind(&m.msg.kind) || m.msg.silent())
+                m.msg.kind != DEADLETTER
+                    && (quiet_kind(&m.msg.kind)
+                        || m.msg.silent()
+                        // A card's tell dies without a letter: its cards come again (#2173).
+                        || m.msg.kind == TellKind::Card.wire() && m.msg.expired(now))
             })
             .filter_map(|(id, mail)| {
                 let m = &mail.msg;
@@ -566,7 +571,7 @@ impl State {
     /// recipient whose host is gone (both write the same event). A tell to a role nobody holds waits.
     pub fn dead_letters(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         self.queued()
-            .filter(|(_, m)| m.msg.kind != DEADLETTER)
+            .filter(|(_, m)| m.msg.kind != DEADLETTER && m.msg.kind != TellKind::Card.wire())
             // #456: a quiet tell dead anyway — moot, or expired — is the drop of
             // `quiet_drops`, never a relay.
             .filter(|(_, m)| {

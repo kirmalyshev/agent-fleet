@@ -33,6 +33,15 @@ pub(crate) use t3code::{
 };
 pub(crate) use tmux::Tmux;
 
+/// What a thread with no screen says of a question to the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Question {
+    Clear,
+    Open,
+    /// It cannot be read, or does not say: as good as open, and somebody must hear of it.
+    Unread,
+}
+
 /// Which run of a multiplexer's server answers: equal before and after means it did not end and
 /// come back in between. Compared, never read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,12 +125,12 @@ impl Mux {
         !matches!(self, Mux::T3Code(_))
     }
 
-    /// Whether a send into `pane` cannot answer a question it has open. A terminal's dialog is
+    /// Whether a send into `pane` could answer a question it has open. A terminal's dialog is
     /// read from its screen instead.
-    pub(crate) async fn no_open_question(&self, pane: &str) -> bool {
+    pub(crate) async fn question(&self, pane: &str) -> Question {
         match self {
-            Mux::T3Code(t) => t.no_open_question(pane).await,
-            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => true,
+            Mux::T3Code(t) => t.question(pane).await,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Question::Clear,
         }
     }
 

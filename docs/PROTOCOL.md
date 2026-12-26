@@ -1075,7 +1075,14 @@ beside the next card, never alone. A card's words are flattened to one line each
 
 A send into a T3 Code chat with an open question answers it, so the host types no tell into a T3
 Code thread unless that thread, read at that moment, says it has no question open; one that cannot
-be read counts as open. A `CARD` also waits for the turn to end.
+be read, or says neither `waitingForInput: false` (the list) nor `pendingRequestCount: 0` (a read),
+counts as open, and a tell held 10 minutes by
+that is told to the recipient's lead (`STALLED`). A `CARD` also waits for the turn to end.
+
+A `CARD` tell that expires is closed unrung (`msg.delivered`, `attempts` 0), never dead-lettered;
+if it was never typed, the fold takes its marks back and its cards come with the next one. The
+answer's command in the tell reads the person's words from a here-document whose end mark is new
+in each tell.
 
 Tells to the root coordinator are coalesced into at most one wake per five-minute window.
 Only `BLOCKED`, `ASK` and a human's tell (`human:` sender) go direct at once. Every other kind,

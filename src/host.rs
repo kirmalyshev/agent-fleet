@@ -4670,6 +4670,26 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         assert_eq!((cards(), sends()), (1, 0), "held over the question");
+        let kinds = || {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            let kind = |e: &crate::event::Event| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m.kind.clone()),
+                _ => None,
+            };
+            all.iter().filter_map(kind).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(), ["CARD"], "an open question is nobody's alarm");
+
+        // A thread that does not say: held the same, and heard of once it lasts.
+        *status.lock().unwrap() = "unsaid";
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
+        host.agent_up(&pane, &info).await;
+        for _ in 0..8 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(sends(), 0);
+        assert_eq!(kinds(), ["CARD", "STALLED"]);
 
         *status.lock().unwrap() = "completed";
         let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
@@ -4679,8 +4699,8 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         assert_eq!(sends(), 1, "{:?}", types(&host));
-        let tells = types(&host).iter().filter(|t| *t == "msg.sent").count();
-        assert_eq!(tells, 1, "written once");
+        let cards = kinds().iter().filter(|k| *k == "CARD").count();
+        assert_eq!(cards, 1, "written once");
     }
 
     /// #2157: a run that fails after the spawn leaves T3 Code's thread at rest with no screen.
