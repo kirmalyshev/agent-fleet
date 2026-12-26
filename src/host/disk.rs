@@ -996,6 +996,52 @@ impl Host {
         });
     }
 
+    /// The scratch folders no other pass takes (#2288): listed, and removed only where the
+    /// machine's `[sweep]` says so. An unreadable `[sweep]` or log removes nothing.
+    async fn leftover_scratch(
+        &self,
+        cfg: &Result<crate::fleet_config::SweepConfig, String>,
+        probe: crate::sweep::Prober,
+        rep: &mut crate::sweep::Report,
+    ) {
+        use crate::sweep::leftover;
+        let Some(base) = crate::tmpdir::base() else {
+            return;
+        };
+        let events = self
+            .replica
+            .lock()
+            .unwrap()
+            .of_types(&leftover::TYPES, 0, "", usize::MAX);
+        let history = match events {
+            Ok(e) => leftover::history(e.iter().map(|(_, e)| e)),
+            Err(e) => {
+                eprintln!("agent-fleet host: leftover scratch not looked at: {e:#}");
+                return;
+            }
+        };
+        let ground = leftover::Ground {
+            host: &self.cfg.host,
+            session: &self.cfg.session,
+            data_dir: &self.cfg.data_dir,
+            history: &history,
+            probe,
+            clock: std::time::SystemTime::now,
+            // Two sweeps apart at most, and no less than a day.
+            gap: cfg
+                .as_ref()
+                .ok()
+                .and_then(|c| c.every().ok())
+                .map_or(Duration::ZERO, |every| every * 2)
+                .max(Duration::from_secs(24 * 3600)),
+        };
+        let state = || self.view().ok().map(|v| v.state.clone());
+        let remove = cfg.as_ref().is_ok_and(|c| c.remove_leftover_scratch);
+        if let Err(e) = leftover::sweep_leftover_scratch(&base, &ground, state, remove, rep).await {
+            eprintln!("agent-fleet host: leftover scratch list not written: {e}");
+        }
+    }
+
     /// The removals (see `sweep_once`): reap each retired agent, then sweep orphans when due.
     async fn run_sweep(&self, job: SweepJob) -> SweepDone {
         let cache = crate::cache::root();
@@ -1015,6 +1061,7 @@ impl Host {
             let trep =
                 crate::sweep::reap_retired(agent, &job.live_names, cache.as_deref(), probe).await;
             rep.freed += trep.freed;
+            rep.measured += trep.measured;
             rep.cleared.absorb(&trep.cleared);
             rep.removed.extend(trep.removed);
             rep.kept.extend(trep.kept);
@@ -1229,6 +1276,7 @@ impl Host {
                 .await;
             }
             rep.freed += pads.freed + trep.freed;
+            rep.measured += pads.measured + trep.measured;
             rep.cleared.absorb(&pads.cleared);
             rep.cleared.absorb(&trep.cleared);
             rep.removed.extend(pads.removed);
@@ -1315,6 +1363,7 @@ impl Host {
                     tdirs.push(job.scratch.clone());
                     let got = crate::transcripts::sweep(&tdirs, &roots, &job.transcript_claimed);
                     rep.freed += got.bytes;
+                    rep.measured += got.measured;
                     rep.cleared
                         .add(None, crate::cleared::TRANSCRIPTS, got.bytes);
                     rep.transcripts = got;
@@ -1326,6 +1375,9 @@ impl Host {
                     Keep::problem(format!("skipped, [retire]: {e}")),
                 ),
             }
+            // Last, after everything that frees: looking at every folder takes minutes.
+            self.leftover_scratch(&job.target_cfg, probe, &mut rep)
+                .await;
             // The whole report goes to sweep-last.json (an empty one clearing the last) and to
             // an ask's answer; selection shapes the one-line INFO and its asks (#456). The
             // floor decision reads the same full report, so a lead-owned tree is never
@@ -1447,9 +1499,10 @@ impl Host {
                     } else {
                         format!("; processes nothing could be read of: {unseen:?}")
                     };
-                    let bytes = size.freed;
+                    let bytes = size.disk;
                     eprintln!("agent-fleet host: removed idle tree {path} ({bytes} bytes){unseen}");
                     rep.freed += bytes;
+                    rep.measured += size.measured();
                     let repo = repo.file_name().and_then(|n| n.to_str());
                     rep.cleared.tree_freed(repo, &size);
                     rep.removed

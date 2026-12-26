@@ -1,4 +1,4 @@
-// Takes the README's picture of the disk card (#1821): the built page on its Hosts tab, dark, fed
+// Takes the README's picture of the disk card (#1821): the built page on its Stats tab, dark, fed
 // the invented data of `diskFixture.ts`. `bun run picture:disk` writes docs/images/disk-card.png.
 // Needs ffmpeg and Playwright's Chromium, as `docs/images/render-diagrams.py` does.
 import assert from 'node:assert/strict';
@@ -10,6 +10,7 @@ import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
 import {diskOf, TODAY} from './diskFixture.ts';
 import {BOARD} from './fixture.ts';
+import {fontAt} from './fontFiles.ts';
 
 const OUT = fileURLToPath(new URL('../../docs/images/disk-card.png', import.meta.url));
 const HUB = 'http://hub.invalid/';
@@ -27,9 +28,11 @@ try {
   await page.route('**/*', route => {
     const {pathname} = new URL(route.request().url());
     if (pathname === '/') return route.fulfill({contentType: 'text/html; charset=utf-8', body: readFileSync(new URL('../../src/board-next.html', import.meta.url))});
+    const font = fontAt(pathname);
+    if (font) return route.fulfill({contentType: 'font/woff2', body: font});
     return pathname in answers ? route.fulfill({json: answers[pathname]}) : route.fulfill({status: 404});
   });
-  await page.goto(`${HUB}#tab=hosts&token=picture`);
+  await page.goto(`${HUB}#tab=stats&token=picture`);
   // The smallest element that holds both the card's heading and its footnote.
   const card = page.locator('div').filter({has: page.getByRole('heading', {name: 'Disk space cleared'})}).filter({hasText: "Counted from the fleet's own log"}).filter({has: page.locator('table')}).last();
   await card.getByRole('button', {name: /^recipes-app/}).waitFor();

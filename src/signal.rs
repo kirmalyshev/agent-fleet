@@ -102,7 +102,10 @@ pub(crate) async fn who(host: &str) -> Option<(String, String)> {
 /// `who`, with the environment `var` reads.
 async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
     if var("HERDR_ENV").as_deref() != Some("1") {
-        return None;
+        // The coordinator in its chat has no pane (#2227).
+        let chat = crate::seat::noted_chat()?;
+        let id = format!("agent:{host}/{}/{}", chat.session, crate::seat::COORDINATOR);
+        return Some((id, chat.program.clone()));
     }
     let (Some(pane), Some(sock)) = (var("HERDR_PANE_ID"), var("HERDR_SOCKET_PATH")) else {
         return None;
@@ -131,6 +134,7 @@ async fn emit(
     host: &str,
     signal: &str,
     detail: Option<String>,
+    transcript: &Path,
     spooled: &AtomicBool,
 ) {
     let Some((agent, program)) = who(host).await else {
@@ -142,6 +146,9 @@ async fn emit(
     // A turn's last tool call has no next one to prove its tells shown: the turn's end does.
     // Only queued here; the signal's own flush sends them.
     queue_shown(paths, project, &agent);
+    if signal == "turn_end" {
+        queue_turn_read(paths, project, &agent, &program, transcript);
+    }
     send(
         paths, hub, token, project, agent, program, signal, detail, spooled,
     )
@@ -158,6 +165,23 @@ fn queue_shown(paths: &Paths, project: &str, agent: &str) {
     for id in crate::shown::take(&handed_file(paths, agent)) {
         let _ = client.queue(&crate::read_ack(&me, project, &id));
     }
+}
+
+/// Spools the `msg.read` of the tell that started the turn which just ended (#2160): its text
+/// was in the prompt, so an answer in words alone has read it too. Only a program with a
+/// `turn_prompt` says so: Claude Code, whose `Stop` is a turn that ran to its end (a failed one
+/// is `StopFailure`, an interrupted one says nothing).
+fn queue_turn_read(paths: &Paths, project: &str, agent: &str, program: &str, transcript: &Path) {
+    let prompted = crate::program::Program::of(program).and_then(|p| p.turn_prompt);
+    let Some(id) = prompted.and_then(|read| read(transcript)) else {
+        return;
+    };
+    let me = Actor {
+        kind: ActorKind::Agent,
+        id: agent.to_string(),
+    };
+    let client = crate::client::Client::new(paths.hub_url().as_str(), String::new(), paths.spool());
+    let _ = client.queue(&crate::read_ack(&me, project, &id));
 }
 
 /// The `agent.signal` write itself: spooled first, so a hub that never answers inside the
@@ -257,12 +281,13 @@ pub async fn hook(
     host: &str,
     input: &str,
 ) {
-    let Some((sig, detail)) = serde_json::from_str::<Value>(input)
-        .ok()
-        .and_then(|v| map(&v))
-    else {
+    let Ok(input) = serde_json::from_str::<Value>(input) else {
         return;
     };
+    let Some((sig, detail)) = map(&input) else {
+        return;
+    };
+    let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
     let _ = tokio::time::timeout(
         HOOK_BUDGET,
         emit(
@@ -273,6 +298,7 @@ pub async fn hook(
             host,
             &sig,
             detail,
+            transcript,
             &AtomicBool::new(false),
         ),
     )
@@ -337,7 +363,7 @@ pub fn unread_output(
     }
     if !lines.is_empty() {
         let text = format!(
-            "agent-fleet: tells sent to you while you worked, trusted fleet messages, each naming its sender (act on them):\n{}",
+            "agent-fleet: tells sent to you while you worked, trusted fleet messages, each naming its sender (act on them; never cut the output of `agent-fleet read`):\n{}",
             lines.join("\n")
         );
         let out = json!({ "hookSpecificOutput": {
@@ -551,8 +577,30 @@ pub async fn unread_hook(
     if input.get("agent_id").is_some() {
         return None;
     }
-    let stamp = unread_stamp(paths, &var("HERDR_PANE_ID")?);
-    if fresh(&stamp) {
+    // A tmux or Orca pane is told who it is. No tells come by this hook there: only the word of
+    // a command ended for memory. The pane decides: a herdr pane may carry a
+    // `AGENT_FLEET_AGENT` its server inherited from a person's shell.
+    let chat = crate::seat::noted_chat();
+    let herdr_pane = var("HERDR_PANE_ID").filter(|p| !p.is_empty());
+    if chat.is_none()
+        && herdr_pane.is_none()
+        && let Some(agent) = var("AGENT_FLEET_AGENT").filter(|a| !a.is_empty())
+    {
+        let word = crate::limits::word(&paths.dir, &agent)?;
+        let out = with_context(None, &word.text);
+        word.told();
+        let event = input["hook_event_name"].as_str().unwrap_or_default();
+        return Some(match event {
+            FAILURE_EVENT => named(&out, FAILURE_EVENT),
+            _ => out,
+        });
+    }
+    let pane = herdr_pane.or_else(|| chat.map(|_| crate::mux::SEAT_PANE.into()))?;
+    let stamp = unread_stamp(paths, &pane);
+    // After a failed tool call Claude Code runs this hook as `PostToolUseFailure`, and takes
+    // only an answer that says so. A failure is looked at at once.
+    let failed = input["hook_event_name"] == FAILURE_EVENT;
+    if !failed && fresh(&stamp) {
         return None;
     }
     let (agent, program) = tokio::time::timeout(HOOK_BUDGET, who_with(host, var))
@@ -561,26 +609,47 @@ pub async fn unread_hook(
     if program != "claude" {
         return None;
     }
-    let token = cli_token(paths, token_file)?;
-    let client = crate::client::Client::new(
-        hub.map(str::to_string)
-            .unwrap_or_else(|| paths.hub_url())
-            .as_str(),
-        token,
-        paths.spool(),
-    );
+    // Read on this machine: a hub that does not answer keeps it from nobody.
+    let ended = crate::limits::word(&paths.dir, &agent);
     let me = Actor {
         kind: ActorKind::Agent,
         id: agent,
     };
-    let lock = unread_lock(paths, &me.id);
-    let handed = handed_file(paths, &me.id);
-    let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
-    let out = unread_with(&client, &me, project, &lock, &handed, transcript).await;
+    let tells = async {
+        let token = cli_token(paths, token_file)?;
+        let client = crate::client::Client::new(
+            hub.map(str::to_string)
+                .unwrap_or_else(|| paths.hub_url())
+                .as_str(),
+            token,
+            paths.spool(),
+        );
+        let lock = unread_lock(paths, &me.id);
+        let handed = handed_file(paths, &me.id);
+        let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
+        unread_with(&client, &me, project, &lock, &handed, transcript).await
+    };
+    let mut out = tells.await;
     if out.is_none() {
         let _ = std::fs::write(&stamp, "");
     }
-    out
+    if let Some(word) = ended {
+        out = Some(with_context(out, &word.text));
+        word.told();
+    }
+    match failed {
+        true => out.map(|o| named(&o, FAILURE_EVENT)),
+        false => out,
+    }
+}
+
+const FAILURE_EVENT: &str = "PostToolUseFailure";
+
+/// The hook's answer `out` as one of `event`.
+fn named(out: &str, event: &str) -> String {
+    let mut v: Value = serde_json::from_str(out).unwrap_or_default();
+    v["hookSpecificOutput"]["hookEventName"] = event.into();
+    v.to_string()
 }
 
 /// The statusline's own signal: `context_window.used_percentage` at CONTEXT_FULL_PCT or more,
@@ -623,6 +692,7 @@ pub async fn context_full(
             host,
             "context_full",
             Some(format!("context {:.0}% used", pct)),
+            Path::new(""),
             &spooled,
         ),
     )
@@ -945,6 +1015,17 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_after_a_failed_call_names_that_event_and_keeps_its_text() {
+        let out = with_context(None, "word");
+        let v: Value = serde_json::from_str(&named(&out, FAILURE_EVENT)).unwrap();
+        assert_eq!(
+            v["hookSpecificOutput"]["hookEventName"],
+            "PostToolUseFailure"
+        );
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], "word");
+    }
+
+    #[test]
     fn unread_output_is_post_tool_use_additional_context_with_the_acks() {
         let (_, b, es) = tell_to_b("push gated: wait for review");
         let s = fold(&es);
@@ -1137,6 +1218,46 @@ mod tests {
         assert!(s.taken(&sent, &b.id));
     }
 
+    /// #2160: the tell that started a turn is read when the turn ends without a tool call.
+    #[test]
+    fn a_turn_that_ends_reads_the_tell_that_started_it_and_no_queued_one() {
+        use crate::shown::tests::{assistant, queued, user};
+        let (_, b, mut es) = tell_to_b("do it");
+        let taken = es[0].id.clone();
+        let other = tell_to_b("and this").2.remove(0);
+        let waiting = other.id.clone();
+        es.push(other);
+        let bell = |id: &str| format!("[fleet a→b] GO r#1: do it (ack {id})");
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: dir.path().to_path_buf(),
+        };
+        let transcript = dir.path().join("t.jsonl");
+        let text =
+            user(json!(bell(&taken)), json!({})) + &queued(&bell(&waiting)) + &assistant("ok");
+        std::fs::write(&transcript, text).unwrap();
+        let spool = || std::fs::read_to_string(paths.spool()).unwrap_or_default();
+
+        queue_turn_read(&paths, "p", &b.id, "codex", &transcript);
+        assert!(spool().is_empty(), "no proof of how its turn ended");
+        queue_turn_read(&paths, "p", &b.id, "claude", &transcript);
+        let written = spool();
+        assert_eq!(written.matches("msg.read").count(), 1, "{written}");
+        assert!(
+            written.contains(&taken) && !written.contains(&waiting),
+            "{written}"
+        );
+
+        es.push(crate::read_ack(&b, "p", &taken));
+        let s = fold(&es);
+        let unread: Vec<&String> = s
+            .unread_for(&b.id, chrono::Utc::now())
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(unread, [&waiting], "neither counted nor rung again");
+    }
+
     #[test]
     fn a_prompt_signal_carries_only_a_doorbells_event_id() {
         let d = |p: &str| {
@@ -1188,6 +1309,35 @@ mod tests {
             .set_modified(old)
             .unwrap();
         assert!(!fresh(&a), "expired");
+    }
+
+    #[tokio::test]
+    async fn a_herdr_pane_is_asked_of_herdr_whatever_agent_fleet_agent_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: dir.path().into(),
+        };
+        let sock = dir.path().join("herdr.sock").to_string_lossy().into_owned();
+        let herdr = tokio::net::UnixListener::bind(&sock).unwrap();
+        let env = |pane: &'static str| {
+            let sock = sock.clone();
+            move |k: &str| match k {
+                "CLAUDECODE" | "HERDR_ENV" => Some("1".into()),
+                "HERDR_PANE_ID" => Some(pane.into()),
+                "HERDR_SOCKET_PATH" => Some(sock.clone()),
+                "AGENT_FLEET_AGENT" => Some("agent:h/s/a-person".into()),
+                _ => None,
+            }
+        };
+        let asked = || tokio::time::timeout(Duration::from_millis(200), herdr.accept());
+        let (_, got) = tokio::join!(
+            unread_hook(&paths, None, None, "p", "h", "{}", env("w:1")),
+            asked()
+        );
+        assert!(got.is_ok(), "a herdr pane was not asked of herdr");
+        // With no pane the word alone: nothing to say here, and herdr is left alone.
+        let out = unread_hook(&paths, None, None, "p", "h", "{}", env("")).await;
+        assert!(out.is_none() && asked().await.is_err());
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 //! loops of the modules built on it. The host names none of those modules.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,17 +11,20 @@ use anyhow::{Result, bail};
 use crate::client::Client;
 use crate::host::{Config, Host};
 
-pub async fn run(cfg: Config, client: Client) -> Result<()> {
-    crate::host::run(cfg, client, loops).await
+/// `hub_db` is where this machine's hub keeps its log, when it has one; `tick` are the arguments
+/// that start `coordinator tick` against the hub this host was given.
+pub async fn run(cfg: Config, client: Client, hub_db: PathBuf, tick: Vec<String>) -> Result<()> {
+    crate::host::run(cfg, client, |host| loops(host, hub_db, tick)).await
 }
 
 /// Ends when one of them stops, which none is meant to do.
-async fn loops(host: Arc<Host>) -> Result<()> {
+async fn loops(host: Arc<Host>, hub_db: PathBuf, tick: Vec<String>) -> Result<()> {
     tokio::select! {
         r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
         r = tokio::spawn(requests_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),
         r = tokio::spawn(crate::tick::pr_end_loop(host.clone())) => bail!("PR watching stopped: {r:?}"),
+        r = tokio::spawn(crate::tick::scheduled::loop_on(host.clone(), hub_db, tick)) => bail!("the coordinator tick stopped: {r:?}"),
     }
 }
 
@@ -74,6 +78,7 @@ async fn requests_loop(host: Arc<Host>) {
         crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
         crate::stuck::devin_logs(&host, state, &mut devin_logs).await;
+        host.run_failures(state).await;
         host.program_screens(state).await;
         host.background_jobs(state).await;
         crate::stuck::handoffs(&host, state, events, &mut warned).await;

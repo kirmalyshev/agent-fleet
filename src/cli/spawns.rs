@@ -45,6 +45,11 @@ fn holds(state: Option<&State>, task: &str, agent: &str) -> bool {
         .is_some_and(|t| t.owner() == Some(agent))
 }
 
+/// The `task.state` that closed `task`, which a claim of it names.
+fn finished_by(state: &State, task: &str) -> Option<String> {
+    state.tasks.get(task)?.terminal().map(str::to_string)
+}
+
 /// Whether the waiting spawn CLI may still assign `task` for a host older than #376. A finished
 /// task is not unowned work: assigning it would be an unintended reclaim.
 fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
@@ -155,7 +160,6 @@ fn sample_spawn(repo: &str, name: &str, brief: &str, profile: &str, host: &str) 
         host,
         "--no-queue",
     ];
-    use clap::Parser;
     Ok(Cli::try_parse_from(args)?.cmd)
 }
 
@@ -290,6 +294,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         expect,
         set,
         dry_run,
+        goal,
         no_wait,
         mcp,
         no_queue,
@@ -323,6 +328,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         },
         (None, None) => bail!("{repo} names no issue: say what the work is with --title"),
     };
+    if let Some((slug, _)) = &reviews {
+        crate::forge::require_github(slug)?;
+    }
     let (mut cfg, cfg_dir) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
     if reviews.is_some() {
         // A reviewer drains the review backlog, so the backlog never holds one (#565).
@@ -539,6 +547,13 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         }
         None => setup::brief_for(d.level, brief, &machine)?,
     };
+    // Said after a brief of the spawner's own too: it may not know.
+    let brief = match crate::forge::to_ask(&repo) {
+        crate::forge::Forge::None if d.level != Level::RootCoordinator => {
+            format!("{brief}\n\n{}", crate::brief::no_forge(d.level, &branch))
+        }
+        _ => brief,
+    };
     if brief.trim().is_empty() {
         bail!("the brief is empty");
     }
@@ -551,6 +566,21 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             "agent-fleet: warning: your brief tells {name} to ask the operator; an implementer's question goes to its lead. Write \"bring it to me\""
         );
     }
+    // The work's goal stands first in the brief: a lead cannot confirm words it has not read.
+    let work_goal = (goal.as_deref().map(super::goals::goal_id))
+        // A caller with no name has no goal to pass on; the spawn says so further down.
+        .or_else(|| {
+            me.as_ref()
+                .ok()
+                .and_then(|a| super::goals::inherited(&state, &a.id))
+        });
+    let brief = match &work_goal {
+        Some(g) => {
+            let lead = matches!(d.level, Level::DomainLead | Level::ImplementationLead);
+            super::goals::brief_head(&state, g, lead)? + &brief
+        }
+        None => brief,
+    };
     if *dry_run {
         println!("spawn {target_ref} \"{}\"", issue.title);
         println!("rule      {}", d.why);
@@ -637,7 +667,8 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         profile: d.profile.clone(),
         brief,
         level: Some(d.level),
-        lead: Some(lead),
+        // The root coordinator reports to nobody, also when a person's shell started it.
+        lead: (d.level != Level::RootCoordinator).then_some(lead),
         worktree: None,
         replaces: None,
         handoff: None,
@@ -647,6 +678,11 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         mcp: mcp.clone(),
         why: d.why.clone(),
     };
+    // An earlier run of this name may have left its task finished; this one opens it again.
+    let reopens = issue_n
+        .is_none()
+        .then(|| finished_by(&state, &task))
+        .flatten();
     let request = spawn_request(me.clone(), &ctx.cli.project, req, queued.as_deref());
     let id = ctx.write(request).await?;
     if let Some(note) = &handmade_review {
@@ -665,6 +701,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     {
         eprintln!(
             "warning: {agent_id} is not named the reviewer of {slug}#{pr}, so its verdict will not count: {e:#}; run `agent-fleet reviewer {slug}#{pr} {agent_id}`"
+        );
+    }
+    // Queued, failed or not waited for: the goal is not set, and nothing else would say so.
+    if (*no_wait || waited.is_err())
+        && let Some(g) = &work_goal
+    {
+        eprintln!(
+            "agent-fleet: {g} is not set on {task}; once {agent_id} is up: \
+             `agent-fleet task add {task} --to {agent_id} --goal {g}`"
         );
     }
     waited?;
@@ -688,7 +733,17 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 .and_then(|t| t.owner().map(str::to_string))
         });
         let may_assign = spawn_fallback_may_assign(state.as_ref(), &task);
+        // Still closed as it was before the request: not one this agent has finished since.
+        let reopens = reopens
+            .filter(|t| state.as_ref().and_then(|s| finished_by(s, &task)).as_ref() == Some(t));
         match owner.as_deref() {
+            _ if reopens.is_some() => {
+                let claim = assign.clone().re(reopens.unwrap_or_default());
+                match ctx.client()?.write_exclusive(&claim).await {
+                    Ok(_) => println!("task.assigned {task} (opened again)"),
+                    Err(e) => eprintln!("warning: {task} is not assigned to {agent_id}: {e:#}"),
+                }
+            }
             Some(o) if o == agent_id => {}
             None if may_assign => match ctx.client()?.write_exclusive(&assign).await {
                 Ok(_) => println!("task.assigned {task}"),
@@ -716,6 +771,21 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             Some(o) => eprintln!(
                 "warning: {task} is not assigned to {agent_id}: {o} holds it; the host's log says why"
             ),
+        }
+    }
+    // Not over a goal the task has, unless one was named.
+    if !no_wait && let Some(g) = &work_goal {
+        let has_one = ctx
+            .client()?
+            .state()
+            .await?
+            .tasks
+            .get(&task)
+            .is_some_and(|t| t.goal.is_some());
+        if (goal.is_some() || !has_one)
+            && let Err(e) = super::goals::hang(ctx, &me, &task, g).await
+        {
+            eprintln!("warning: {e:#}");
         }
     }
     Ok(())
@@ -1065,6 +1135,13 @@ mod tests {
             "task:p/2".into(),
             crate::state::task_for_test("p", "t", TaskState::Working, None, t0),
         );
+        // A claim of the finished one names what closed it.
+        assert_eq!(
+            finished_by(&s, "task:p/1"),
+            s.tasks["task:p/1"].terminal().map(str::to_string)
+        );
+        assert!(finished_by(&s, "task:p/1").is_some());
+        assert_eq!(finished_by(&s, "task:p/2"), None);
         assert!(!spawn_fallback_may_assign(Some(&s), "task:p/1"));
         assert!(spawn_fallback_may_assign(Some(&s), "task:p/2"));
         assert!(spawn_fallback_may_assign(Some(&s), "task:p/never-created"));

@@ -5,8 +5,6 @@ name: Desktop app
 on:
   push:
     branches: [ "main" ]
-    # A version tag (#1834) builds the installers of its commit; `paths` does not apply to tags.
-    tags: [ "[0-9]+.[0-9]+.[0-9]+" ]
     paths: &paths
       - 'desktop/**'
       - 'web/index.html'
@@ -17,9 +15,24 @@ on:
       - 'scripts/sign/**'
   pull_request:
     branches: [ "main" ]
-    paths: *paths
+    # As for a push, and the board's page, which a test of the app reads: that job alone runs
+    # for it (`scripts/desktop-skip.sh`).
+    paths:
+      - 'desktop/**'
+      - 'web/index.html'
+      - 'src/board-next.html'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/desktop.yml'
+      - 'scripts/sign/**'
     # `labeled`: so that adding `mac` starts the run that has the macOS bundle.
     types: [opened, synchronize, reopened, labeled]
+  # On a release tag (#2003), by `release-build.yml`: the installers of its commit.
+  workflow_dispatch:
+
+env:
+  # On a release tag, the number of the carried agent-fleet (`build.rs`) and of the installers.
+  AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.ref, github.sha) }}
@@ -38,18 +51,29 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+      with:
+        fetch-depth: 2
+    # A change this job cannot see leaves its steps out, not the job: it still reports.
+    - id: change
+      timeout-minutes: 1
+      shell: bash
+      run: ../scripts/desktop-skip.sh linux
     - name: WebKitGTK and what Tauri links
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 5
       run: |
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
     - name: Format
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
       run: cargo fmt --check
     - name: Clippy
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 10
       run: cargo clippy --locked --all-targets -- -D warnings
     - name: Tests
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 5
       run: cargo test --locked
 
@@ -59,8 +83,6 @@ jobs:
     timeout-minutes: 45
     env:
       TARGET: x86_64-unknown-linux-gnu
-      # On a release tag, the number the carried agent-fleet is built with (`build.rs`).
-      AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
       # linuxdeploy is an AppImage itself, and the runner has no FUSE for it.
       APPIMAGE_EXTRACT_AND_RUN: "1"
     defaults:
@@ -69,12 +91,21 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+      with:
+        fetch-depth: 2
+    # A change this job cannot see leaves its steps out, not the job: it still reports.
+    - id: change
+      timeout-minutes: 1
+      shell: bash
+      run: ../scripts/desktop-skip.sh bundle-linux
     - name: WebKitGTK, and what the bundlers use
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 5
       run: |
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf xdg-utils
     - name: Build the agent-fleet it carries
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 20
       working-directory: .
       run: |
@@ -83,13 +114,17 @@ jobs:
         mkdir -p desktop/binaries
         cp "target/$TARGET/release/agent-fleet" "desktop/binaries/agent-fleet-$TARGET"
     - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
     - name: Bundle
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 15
-      run: bunx @tauri-apps/cli@2.13.1 build --target "$TARGET" --bundles deb,appimage --config tauri.carry.conf.json
+      shell: bash
+      run: bunx @tauri-apps/cli@2.13.1 build --target "$TARGET" --bundles deb,appimage --config tauri.carry.conf.json ${AGENT_FLEET_RELEASE:+--config "{\"version\":\"$AGENT_FLEET_RELEASE\"}"}
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
       with:
         name: desktop-linux-x86_64
@@ -101,15 +136,15 @@ jobs:
 
   # On a version tag, and on a PR with the label `mac`. Not on every push to main: the Macs are
   # few, and nothing takes an unsigned .dmg from main.
+  # `!cancelled()`: as in rust.yml's build-macos, a cancel stops the job.
   bundle-macos:
-    if: startsWith(github.ref, 'refs/tags/') || contains(github.event.pull_request.labels.*.name, 'mac')
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || contains(github.event.pull_request.labels.*.name, 'mac')) }}
     runs-on: macos-26-intel
     # Built cold, on Intel (Dec 2026, four runs): the carried agent-fleet 9 to 20 min, the bundle
     # 4 to 7. The limits are about 1.4x the slowest. No cache: main builds none to read.
     timeout-minutes: 50
     env:
       TARGET: aarch64-apple-darwin
-      AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
     defaults:
       run:
         working-directory: desktop
@@ -130,7 +165,8 @@ jobs:
         bun-version-file: web/package.json
     - name: Bundle
       timeout-minutes: 20
-      run: bunx @tauri-apps/cli@2.13.1 build --target "$TARGET" --bundles app,dmg --config tauri.carry.conf.json
+      shell: bash
+      run: bunx @tauri-apps/cli@2.13.1 build --target "$TARGET" --bundles app,dmg --config tauri.carry.conf.json ${AGENT_FLEET_RELEASE:+--config "{\"version\":\"$AGENT_FLEET_RELEASE\"}"}
     # The signing kit, as far as a self-made certificate takes it.
     - name: Sign it, as a dry run
       timeout-minutes: 10
@@ -153,17 +189,29 @@ jobs:
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+      with:
+        fetch-depth: 2
+    # A change this job cannot see leaves its steps out, not the job: it still reports.
+    - id: change
+      timeout-minutes: 1
+      shell: bash
+      run: ../scripts/desktop-skip.sh bundle-windows
     - name: Clippy
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 20
       run: cargo clippy --locked --all-targets -- -D warnings
     - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
       with:
         bun-version-file: web/package.json
     - name: Bundle
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 20
-      run: bunx @tauri-apps/cli@2.13.1 build --bundles nsis
+      shell: bash
+      run: bunx @tauri-apps/cli@2.13.1 build --bundles nsis ${AGENT_FLEET_RELEASE:+--config "{\"version\":\"$AGENT_FLEET_RELEASE\"}"}
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
       with:
         name: desktop-windows-x86_64

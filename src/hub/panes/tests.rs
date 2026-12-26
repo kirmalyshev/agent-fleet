@@ -254,6 +254,8 @@ impl Rig {
 async fn hello(socket: &mut Socket) {
     assert_eq!(next(socket).await, json!({"type": "answers"}));
     assert_eq!(next(socket).await, json!({"type": "composes"}));
+    // Every agent of the rig is Claude, which takes Ctrl+J for a new line (#2093).
+    assert_eq!(next(socket).await, json!({"type": "newline", "text": "\n"}));
 }
 
 /// The next message; `Null` once the hub closed the socket.
@@ -341,7 +343,17 @@ async fn a_paired_phone_has_the_board_and_its_panes_until_it_is_removed() {
         client.get(url).send().await.unwrap().status().as_u16()
     };
     // No token is sent with any of these.
-    for path in ["/", "/board", "/board/panes"] {
+    for path in [
+        "/",
+        "/board",
+        "/board/panes",
+        "/stats",
+        "/flow",
+        "/disk",
+        "/did",
+        "/kept",
+        "/tokens",
+    ] {
         assert_eq!(status(path).await, 200, "{path}");
     }
     for path in [
@@ -349,11 +361,6 @@ async fn a_paired_phone_has_the_board_and_its_panes_until_it_is_removed() {
         "/events",
         "/events/stream",
         "/schema",
-        "/stats",
-        "/flow",
-        "/disk",
-        "/did",
-        "/kept",
         "/phones/devices",
     ] {
         assert_eq!(status(path).await, 404, "{path}");

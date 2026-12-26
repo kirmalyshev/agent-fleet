@@ -126,13 +126,8 @@ fn turn(transcript: &str) -> Option<Turn> {
                     said.push('\n');
                 }
             }
-            // A prompt: not a tool's result, not a compaction's summary, and not the harness's
-            // own note mid-turn (`isMeta`), which unlike a scheduled prompt has no source.
-            Some("user")
-                if e["isCompactSummary"] != true
-                    && (e["isMeta"] != true || e["promptSource"].is_string())
-                    && !{ blocks }.any(|b| b["type"] == "tool_result") =>
-            {
+            // Not a compaction's summary: the turn it was written in began before it.
+            Some("user") if e["isCompactSummary"] != true && crate::shown::is_prompt(&e) => {
                 let start = e["timestamp"].as_str()?.parse().ok()?;
                 return Some(Turn { start, said });
             }

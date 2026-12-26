@@ -9,7 +9,9 @@ import {fakeHub} from './harness.ts';
 
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
 let panes = [seat];
-const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/panes' ? {panes} : undefined));
+/** `[hub] pane_message_field`, off where a test says nothing else of it (#2093). */
+let hasSetting = true;
+const hub = fakeHub(path => (path === '/board' ? {...BOARD, ...(hasSetting && {pane_message_field: true})} : path === '/board/panes' ? {panes} : undefined));
 
 const DESK = {viewport: {width: 1440, height: 900}};
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
@@ -22,7 +24,7 @@ type Said = {type: string; n?: number; text?: string; files?: string[]; anyway?:
 type Answer = 'typed' | 'refused' | 'blocked' | 'silent';
 
 /** The panes, with each socket played here. `answer` is what the hub does with a composed message. */
-async function open(page: Page, options: {composes?: boolean; isReadOnly?: boolean; history?: () => string} = {}) {
+async function open(page: Page, options: {composes?: boolean; isReadOnly?: boolean; history?: () => string; newline?: string} = {}) {
   const pane = {
     said: [] as Said[],
     answer: 'typed' as Answer,
@@ -52,6 +54,7 @@ async function open(page: Page, options: {composes?: boolean; isReadOnly?: boole
     if (options.isReadOnly) pane.send({type: 'reads'});
     pane.send({type: 'answers'});
     if (options.composes !== false) pane.send({type: 'composes'});
+    if (options.newline) pane.send({type: 'newline', text: options.newline});
     pane.send(frame('live screen'));
   });
   await page.reload();
@@ -252,7 +255,7 @@ test390('a phone reads the output wrapped, brought up to date no more often than
   await send(page).tap();
   await emptied(page);
   assert.equal(pane.sent()[0].text, 'one');
-  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await page.getByRole('radio', {name: 'Screen', exact: true}).tap();
   await read.waitFor({state: 'detached'});
   await page.getByText('tick 19').waitFor();
 });
@@ -395,7 +398,7 @@ test390('a phone’s Read asks for a short history, none while the page is hidde
   await page.waitForTimeout(200);
   assert.equal(pane.asked(), from + 1);
   // The whole of it is the exact screen's, dragged back.
-  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await page.getByRole('radio', {name: 'Screen', exact: true}).tap();
   await page.clock.runFor(3000);
   await page.keyboard.press('Alt+u');
   await reading(page).waitFor();
@@ -407,7 +410,7 @@ test390('leaving Read with its next one on the way opens no read-back', async pa
   await page.getByText('history line 200').waitFor();
   pane.send(frame('tick'));
   await page.waitForTimeout(100);
-  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await page.getByRole('radio', {name: 'Screen', exact: true}).tap();
   await page.clock.runFor(3000);
   await page.waitForTimeout(200);
   assert.equal(await reading(page).count(), 0);
@@ -452,8 +455,203 @@ test390('a refused history read does not have the next answer taken for the wron
   await page.clock.runFor(2500);
   await page.getByText('herdr could not read the pane').waitFor();
   pane.isHistoryRefused = false;
-  await page.getByRole('button', {name: 'Screen', exact: true}).tap();
+  await page.getByRole('radio', {name: 'Screen', exact: true}).tap();
   await page.clock.runFor(2500);
   await page.keyboard.press('Alt+u');
   await reading(page).waitFor();
+});
+
+/** A page with the fleet's setting at its default. */
+const off = (name: string, at: typeof DESK | typeof PHONE, run: (page: Page) => Promise<void>) =>
+  test(name, () => {
+    hasSetting = false;
+    return hub.open('#tab=kanban&token=good', at, run).finally(() => (hasSetting = true));
+  });
+const terminal = (page: Page) => page.locator('[data-pane]').click();
+const listed = async (page: Page) => {
+  await page.keyboard.press('Alt+/');
+  await page.getByRole('dialog', {name: 'Keyboard shortcuts'}).getByText('Focus the terminal').waitFor();
+  return page.getByText('Focus the composer').count();
+};
+
+off('a computer has no message field by default: no shortcut, no line in the list, and the terminal is taller', DESK, async page => {
+  const pane = await open(page);
+  const height = () => page.locator('[data-pane]').evaluate(node => node.parentElement!.clientHeight);
+  assert.equal(await page.locator('[data-composer]').count(), 0);
+  const without = await height();
+  await terminal(page);
+  await page.keyboard.press('Alt+i');
+  await arrived(pane.said, 1);
+  assert.equal(pane.said[0].text, '\x1bi', 'the chord is the program’s');
+  assert.equal(await listed(page), 0);
+  await page.keyboard.press('Escape');
+  hasSetting = true;
+  await open(page);
+  await field(page).waitFor();
+  assert.ok((await height()) < without);
+  await terminal(page);
+  assert.equal(await listed(page), 1);
+});
+
+off('a phone has the message field with the setting off', PHONE, async page => {
+  await open(page);
+  await field(page).waitFor();
+});
+
+off('a wide touch screen without a mouse has the message field with the setting off', {viewport: {width: 1024, height: 768}, hasTouch: true, isMobile: true}, async page => {
+  await open(page);
+  await field(page).waitFor();
+});
+
+test1440('a message left in a field the setting took away is offered once, to paste with no Enter', async page => {
+  await open(page);
+  await field(page).fill('half a\nthought');
+  hasSetting = false;
+  try {
+    const pane = await open(page);
+    const kept = page.locator('[data-kept]');
+    await kept.getByText('Not sent from the message field: “half a').waitFor();
+    await kept.getByRole('button', {name: 'Paste'}).click();
+    await kept.waitFor({state: 'detached'});
+    assert.deepEqual(pane.said.map(({n, ...rest}) => rest), [{type: 'paste', text: 'half a\rthought'}]);
+    await open(page);
+    assert.equal(await page.locator('[data-kept]').count(), 0);
+  } finally {
+    hasSetting = true;
+  }
+});
+
+test1440('a kept message can be thrown away, and nothing of it goes to the pane', async page => {
+  await open(page);
+  await field(page).fill('never mind');
+  hasSetting = false;
+  try {
+    const pane = await open(page);
+    await page.locator('[data-kept]').getByRole('button', {name: 'Discard'}).click();
+    await page.locator('[data-kept]').waitFor({state: 'detached'});
+    assert.deepEqual(pane.said, []);
+  } finally {
+    hasSetting = true;
+  }
+});
+
+test1440('Shift+Enter in the terminal types what the hub says makes a new line, also from what is read back', async page => {
+  const pane = await open(page, {newline: '\x1b\r'});
+  await terminal(page);
+  await page.keyboard.press('Shift+Enter');
+  await page.keyboard.press('Enter');
+  await arrived(pane.said, 2);
+  assert.deepEqual(pane.said.map(m => m.text), ['\x1b\r', '\r']);
+  await page.keyboard.press('Alt+u');
+  await page.getByText('history line 200').waitFor();
+  await page.locator('[data-read] textarea').focus();
+  await page.keyboard.press('Shift+Enter');
+  await arrived(pane.said, 4);
+  assert.equal(pane.said.at(-1)!.text, '\x1b\r');
+});
+
+test1440('Shift+Enter is the terminal’s own Enter where the hub says nothing of a new line', async page => {
+  const pane = await open(page);
+  await terminal(page);
+  await page.keyboard.press('Shift+Enter');
+  await arrived(pane.said, 1);
+  await page.waitForTimeout(200);
+  assert.deepEqual(pane.said.map(m => m.text), ['\r']);
+});
+
+off('a pane that is only read has the button that attaches, with no message field', DESK, async page => {
+  await open(page, {isReadOnly: true});
+  await page.locator('[data-pane-view]').getByRole('button', {name: 'Add files'}).waitFor();
+});
+
+/** A pane with a file on its way to the hub, which `land` answers. */
+async function uploadingA(page: Page) {
+  let land = (_: {status?: number; json: object}) => {};
+  const answer = new Promise<{status?: number; json: object}>(done => (land = done));
+  await page.route(/\/files\?name=/, async route => route.fulfill(await answer));
+  const pane = await open(page);
+  await page.locator('[data-pane-view] input[type=file]').setInputFiles({name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('a')});
+  await page.locator('[data-attached="uploading"]').waitFor();
+  await terminal(page);
+  const sent = () => pane.said.filter(m => m.type !== 'probe').map(m => (m.type === 'file' ? 'file' : m.text));
+  /** `x`, Enter, `y`: the Enter and what follows it wait. */
+  const enter = async () => {
+    await page.keyboard.type('x');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('y');
+    await page.locator('[data-held-enter]').waitFor();
+    assert.deepEqual(sent(), ['x']);
+  };
+  const uploaded = () => land({json: {file: 'f.txt', name: 'a.txt', marker: 'm'}});
+  return {pane, sent, enter, uploaded, fail: () => land({status: 400, json: {error: 'the disk is full'}})};
+}
+
+test1440('Enter waits for the file that uploads, then goes after its path, with what was typed behind it', async page => {
+  const {pane, sent, enter, uploaded} = await uploadingA(page);
+  await enter();
+  uploaded();
+  await arrived(pane.said, 4);
+  assert.deepEqual(sent(), ['x', 'file', '\r', 'y']);
+  await page.locator('[data-held-enter]').waitFor({state: 'detached'});
+});
+
+for (const [name, key, byte] of [['Escape', 'Escape', '\x1b'], ['Ctrl+C', 'Control+c', '\x03']]) {
+  test1440(`${name} takes the held Enter back and goes no further, the next one goes, and the file still goes with no Enter`, async page => {
+    const {pane, sent, enter, uploaded} = await uploadingA(page);
+    await enter();
+    await page.keyboard.press(key);
+    await arrived(pane.said, 2);
+    await page.locator('[data-held-enter]').waitFor({state: 'detached'});
+    await page.waitForTimeout(200);
+    assert.deepEqual(sent(), ['x', 'y']);
+    await page.keyboard.press(key);
+    await arrived(pane.said, 3);
+    uploaded();
+    await arrived(pane.said, 4);
+    await page.waitForTimeout(200);
+    assert.deepEqual(sent(), ['x', 'y', byte, 'file']);
+  });
+}
+
+test1440('removing the file takes the held Enter back', async page => {
+  const {pane, sent, enter} = await uploadingA(page);
+  await enter();
+  await page.getByRole('button', {name: 'Remove a.txt'}).click();
+  await arrived(pane.said, 2);
+  await page.waitForTimeout(200);
+  assert.deepEqual(sent(), ['x', 'y']);
+  await page.locator('[data-held-enter]').waitFor({state: 'detached'});
+});
+
+test('an upload that fails sends no Enter, and the page says so', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const {pane, sent, enter, fail} = await uploadingA(page);
+    await enter();
+    fail();
+    await page.getByText('Enter was not sent: a.txt was not uploaded.').first().waitFor();
+    await arrived(pane.said, 2);
+    await page.waitForTimeout(200);
+    assert.deepEqual(sent(), ['x', 'y']);
+  }, /status of 400/));
+
+test1440('a connection lost under a held Enter says it as unsent, and the next one gets none of it', async page => {
+  const {pane, sent, enter, uploaded} = await uploadingA(page);
+  await enter();
+  pane.close();
+  await page.locator('[data-unsent]').getByText('[Enter]y', {exact: false}).waitFor();
+  await page.clock.runFor(2500);
+  await page.getByText('Typing goes to this pane').or(page.getByText('Watching')).first().waitFor();
+  uploaded();
+  await page.waitForTimeout(500);
+  assert.ok(!sent().includes('\r') && !sent().includes('y'), `${sent()}`);
+});
+
+test1440('leaving the pane under a held Enter sends none of it, and says so', async page => {
+  const {sent, enter, uploaded} = await uploadingA(page);
+  await enter();
+  await page.evaluate(() => void (location.hash = 'kanban'));
+  await page.getByText('Not sent to coordinator, left while a file was uploading: [Enter]y').first().waitFor();
+  uploaded();
+  await page.waitForTimeout(300);
+  assert.deepEqual(sent(), ['x']);
 });

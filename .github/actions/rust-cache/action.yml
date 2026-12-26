@@ -14,9 +14,20 @@ inputs:
   of:
     description: Restore the cache of this job, and save none.
     default: ""
+  config:
+    description: A cargo config file of the repository for every cargo call of the job; it is part of the cache key.
+    default: ""
 runs:
   using: composite
   steps:
+  # First: a restore that runs out of time must not leave the job building with other settings.
+  - if: inputs.config != ''
+    shell: bash
+    env:
+      CONFIG: ${{ inputs.config }}
+    run: |
+      mkdir -p "${CARGO_HOME:-$HOME/.cargo}"
+      cp "$CONFIG" "${CARGO_HOME:-$HOME/.cargo}/config.toml"
   # The runner's image has another Rust: rustup downloads the pinned one, about 10 s, here beside
   # the restore and not before the first cargo command.
   # `|| true`: the shell has -e, and a failed download must still be marked done, or the wait
@@ -32,9 +43,9 @@ runs:
         ~/.cargo/git/db
         target
       # With the commit, each run of main saves: the crate's results are of the newest main.
-      key: rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+      key: rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', inputs.config || 'Cargo.lock') }}-${{ github.sha }}
       restore-keys: |
-        rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+        rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', inputs.config || 'Cargo.lock') }}-
   - if: github.event_name != 'push' || github.ref != 'refs/heads/main' || inputs.of != ''
     uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
     with:
@@ -43,9 +54,9 @@ runs:
         ~/.cargo/registry/cache
         ~/.cargo/git/db
         target
-      key: rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-${{ github.sha }}
+      key: rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', inputs.config || 'Cargo.lock') }}-${{ github.sha }}
       restore-keys: |
-        rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}-
+        rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', inputs.config || 'Cargo.lock') }}-
         rust2-${{ inputs.of || github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
   # What was restored is what the last run of main saved, so growth shows here. On main it is
   # dropped: this run builds clean and saves that. The limit is of target/ unpacked: 1.5 times

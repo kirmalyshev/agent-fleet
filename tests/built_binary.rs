@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{HubSocket, write_script};
+use common::{HubSocket, Watch, write_script};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -267,6 +267,24 @@ fn init_brings_the_person_to_the_web_board() {
     assert!(!data.exists(), "init made a data dir");
 }
 
+/// A hub that answers every request with `status` and `body`.
+fn hub_answering(status: &'static str, body: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
 /// #1692: over ssh `ui` runs `$BROWSER` (an editor's helper), and without one, or when it fails,
 /// prints the tunnel. A pipe never gets the token.
 #[test]
@@ -281,38 +299,132 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
     );
     let token = dir.join("token");
     std::fs::write(&token, "s3cret\n").unwrap();
-    let ui = |browser: Option<&std::path::Path>| {
+    let code = hub_answering("200 OK", r#"{"code":"0123456789abcdef"}"#);
+    let older = hub_answering("404 Not Found", "");
+    let command = |hub: &str, browser: Option<&std::path::Path>, instance: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
         cmd.arg("ui")
             .env("HOME", dir)
             .env("AGENT_FLEET_HOME", dir.join("data"))
             .env("AGENT_FLEET_TOKEN_FILE", &token)
-            .env("AGENT_FLEET_HUB", "http://127.0.0.1:7799")
+            .env("AGENT_FLEET_HUB", hub)
             .env("SSH_CONNECTION", "198.51.100.4 5000 203.0.113.7 2222")
             .env("USER", "me")
             .env_remove("AGENT_FLEET_INSTANCE")
             .env_remove("TMUX")
-            .env_remove("BROWSER");
+            .env_remove("BROWSER")
+            // Whoever runs the tests may be an agent: `--link` looks.
+            .env_remove("HERDR_ENV")
+            .env_remove("AGENT_FLEET_AGENT")
+            .env_remove("T3CODE_THREAD_ID");
         if let Some(b) = browser {
             cmd.env("BROWSER", b);
         }
-        let out = cmd.output().unwrap();
+        if let Some(name) = instance {
+            cmd.args(["--instance", name]);
+        }
+        cmd
+    };
+    let ui = |hub: &str, browser: Option<&std::path::Path>| {
+        let out = command(hub, browser, None).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         String::from_utf8(out.stdout).unwrap()
     };
 
-    let text = ui(Some(&opener));
-    assert_eq!(
-        std::fs::read_to_string(&opened).unwrap(),
-        "http://127.0.0.1:7799/#token=s3cret"
-    );
+    // The opener's arguments, which every local user can read, hold a one-time code (#2170).
+    // A hub older than the codes gets the token there, as before.
+    for (hub, fragment) in [(&code, "code=0123456789abcdef"), (&older, "token=s3cret")] {
+        let text = ui(hub, Some(&opener));
+        assert_eq!(
+            std::fs::read_to_string(&opened).unwrap(),
+            format!("{hub}/#{fragment}")
+        );
+        assert!(
+            !text.contains("s3cret") && !text.contains("ssh -N"),
+            "{text}"
+        );
+    }
+
+    // Any other failure to get a code ends `ui`: what is wrong, the next step, and no token.
+    let refused = hub_answering("401 Unauthorized", r#"{"error":"no"}"#);
+    let scoped = hub_answering("403 Forbidden", r#"{"error":"no"}"#);
+    // Bound and closed: nothing listens there. A listener that stays open takes the connection and
+    // never answers, and `ui` waits its 30 s for each such call.
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    for (hub, instance, want) in [
+        (&gone, None, "does not answer: run `agent-fleet setup`"),
+        (
+            &gone,
+            Some("work"),
+            "run `agent-fleet --instance work setup`",
+        ),
+        (&refused, None, "this token file is not this hub's"),
+        (&scoped, None, "only the operator's token"),
+    ] {
+        std::fs::remove_file(&opened).ok();
+        let out = command(hub, Some(&opener), instance).output().unwrap();
+        assert!(!out.status.success(), "{out:?}");
+        let said = String::from_utf8_lossy(&out.stderr) + String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains(want), "{want}: {said}");
+        assert!(!said.contains("s3cret"), "{said}");
+        assert!(!opened.exists(), "{want}: the browser was run");
+    }
+
+    // `--link` prints a code and no token; a hub older than the codes gets no address at all.
+    let link = |hub: &str| {
+        let mut cmd = command(hub, None, None);
+        cmd.arg("--link");
+        cmd
+    };
+    let out = link(&code).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
     assert!(
-        !text.contains("s3cret") && !text.contains("ssh -N"),
-        "{text}"
+        said.contains(&format!("{code}/#code=0123456789abcdef\n")),
+        "{said}"
     );
+    assert!(!said.contains("s3cret"), "{said}");
+    let out = link(&older).output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr) + String::from_utf8_lossy(&out.stdout);
+    assert!(said.contains("older than sign-in links"), "{said}");
+    assert!(!said.contains("s3cret"), "{said}");
+
+    // In T3 Code an agent has no identity in its environment: its thread in the fleet's ledger
+    // refuses it.
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    std::fs::write(
+        dir.join("data/t3code-ledger.json"),
+        r#"{"entries":[{"key":"k","name":"worker","life":{"state":"open","thread":"th-1"}}]}"#,
+    )
+    .unwrap();
+    for (thread, refused) in [("th-1", true), ("th-of-a-person", false)] {
+        let out = link(&code)
+            .env("T3CODE_THREAD_ID", thread)
+            .output()
+            .unwrap();
+        assert_eq!(!out.status.success(), refused, "{thread}: {out:?}");
+    }
+    // Through `run` its job is still the agent's thread's: no sign-in address either (#2227).
+    let through = link(&code);
+    let args: Vec<_> = through.get_args().map(ToOwned::to_owned).collect();
+    let mut run = Command::new(through.get_program());
+    run.args(["run", "--heavy", "--", env!("CARGO_BIN_EXE_agent-fleet")])
+        .args(args);
+    for (key, value) in through.get_envs() {
+        match value {
+            Some(v) => run.env(key, v),
+            None => run.env_remove(key),
+        };
+    }
+    let out = run.env("T3CODE_THREAD_ID", "th-1").output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
 
     for browser in [None, Some(std::path::Path::new("false"))] {
-        let text = ui(browser);
+        let text = ui(&code, browser);
         assert!(text.contains("-p 2222 me@203.0.113.7"), "{text}");
         assert!(!text.contains("s3cret"), "{text}");
     }
@@ -452,14 +564,9 @@ fn local_retire(case: Case) {
     let host_heard = case != Case::Unheard;
     let far = matches!(case, Case::OtherHost | Case::OtherHostRefused);
     use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(home.path());
     let h = home.path();
     let agent = "agent:h/s/t-1";
     // Dated now: a fresh host.health ages a month-old spawn record out of the fold.
@@ -532,15 +639,18 @@ fn local_retire(case: Case) {
     };
     let spawn_bin = |args: &[&str]| command(args).spawn().unwrap();
     let host_token = h.join("host-token");
-    let _hub = Kill(sock.spawn(&mut command(&[
-        "--token-file",
-        host_token.to_str().unwrap(),
-        "hub",
-        "--listen",
-        &addr,
-        "--db",
-        db.to_str().unwrap(),
-    ])));
+    watch.keep(sock.spawn(
+        &mut command(&[
+            "--token-file",
+            host_token.to_str().unwrap(),
+            "hub",
+            "--listen",
+            &addr,
+            "--db",
+            db.to_str().unwrap(),
+        ]),
+        &watch,
+    ));
     let until = Instant::now() + Duration::from_secs(30);
     while std::net::TcpStream::connect(&addr).is_err() {
         assert!(Instant::now() < until, "the hub did not start");
@@ -665,14 +775,9 @@ fn local_retire(case: Case) {
 #[test]
 fn a_spawn_places_a_lead_in_the_checkout_by_default() {
     use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(home.path());
     let h = home.path();
     // A checkout whose fleet.toml routes any issue to a devin profile.
     let repo = h.join("repo");
@@ -709,7 +814,7 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
     let sock = HubSocket::new();
     let addr = sock.addr.clone();
     let host_token = h.join("host-token");
-    let _hub = Kill(
+    watch.keep(
         sock.spawn(
             Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
                 .args([
@@ -726,6 +831,7 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
                 .env("XDG_CONFIG_HOME", h.join("config"))
                 .env_remove("AGENT_FLEET_INSTANCE")
                 .env_remove("AGENT_FLEET_HOME"),
+            &watch,
         ),
     );
     let until = Instant::now() + Duration::from_secs(30);
@@ -891,16 +997,10 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
 
 /// A hub over a log where `agent:h/s/lead` is a domain lead, and a checkout with the profile `opus`.
 struct ReviewHub {
+    /// Ends the hub and removes the folder: before `home`.
+    _watch: Watch,
     home: tempfile::TempDir,
     addr: String,
-    hub: std::process::Child,
-}
-
-impl Drop for ReviewHub {
-    fn drop(&mut self) {
-        let _ = self.hub.kill();
-        let _ = self.hub.wait();
-    }
 }
 
 impl ReviewHub {
@@ -947,13 +1047,22 @@ impl ReviewHub {
         log(&db, &rows);
         let sock = HubSocket::new();
         let addr = sock.addr.clone();
-        let hub = sock.spawn(
-            Self::bin(h, &addr)
-                .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null()),
+        let watch = Watch::new();
+        watch.folder(h);
+        watch.keep(
+            sock.spawn(
+                Self::bin(h, &addr)
+                    .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()),
+                &watch,
+            ),
         );
-        let fleet = Self { home, addr, hub };
+        let fleet = Self {
+            _watch: watch,
+            home,
+            addr,
+        };
         let until = Instant::now() + Duration::from_secs(30);
         while std::net::TcpStream::connect(&fleet.addr).is_err() || !fleet.token().exists() {
             assert!(Instant::now() < until, "the hub did not start");
@@ -1389,6 +1498,137 @@ fn a_tell_is_read_only_once_the_transcript_shows_it_whatever_command_looks() {
     }
 }
 
+/// #2247: the last line of `read`, stderr in the same stream, names every tell it marked, and
+/// `read --again` shows their texts again and writes nothing.
+#[test]
+fn a_cut_read_still_names_its_tells_and_shows_them_again() {
+    use std::io::Read as _;
+    let fleet = ReviewHub::start(&[]);
+    let me = "agent:h/s/me";
+    for (n, name) in [(1, "me"), (2, "lead")] {
+        let up = serde_json::json!({
+            "agent": format!("agent:h/s/{name}"), "host": "h", "kind": "claude", "state": "working",
+        });
+        fleet.post(n, "host:h", "agent.up", up, None);
+    }
+    for (n, kind) in [(11, "GO"), (12, "INFO")] {
+        let sent = serde_json::json!({
+            "to": me, "kind": kind, "ref": "o/r#1", "text": format!("tell number {n}"),
+        });
+        fleet.post(n, "agent:h/s/lead", "msg.sent", sent, None);
+    }
+    // Both streams in one pipe, as `2>&1` gives an agent.
+    let run = |args: &[&str]| {
+        let (mut rx, tx) = std::io::pipe().unwrap();
+        let mut c = fleet.cli();
+        c.args(["--as", me])
+            .args(args)
+            .stdout(tx.try_clone().unwrap())
+            .stderr(tx);
+        let mut child = c.spawn().unwrap();
+        drop(c);
+        let mut out = String::new();
+        rx.read_to_string(&mut out).unwrap();
+        assert!(child.wait().unwrap().success(), "{out}");
+        out
+    };
+    let first = run(&["read"]);
+    assert_eq!(
+        first.lines().last().unwrap(),
+        "marked read: 2 tells: lead GO o/r#1, lead INFO o/r#1. See them again: \
+         agent-fleet read --again",
+        "{first}"
+    );
+    let before = fleet.state()["mail"].clone();
+    let again = run(&["read", "--again"]);
+    assert!(
+        again.contains("tell number 11") && again.contains("tell number 12"),
+        "{again}"
+    );
+    assert!(!again.contains("msg.read"), "{again}");
+    assert_eq!(fleet.state()["mail"], before);
+}
+
+/// #2012: a repository this machine's host serves by its `--repo` flag alone has its CI read by
+/// the coordinator's tick, a red main rings and a green head is timed, and its open PRs are no
+/// part of what wakes the coordinator. One that `[repos]` names keeps its PRs there.
+#[test]
+fn the_tick_reads_ci_but_no_prs_of_a_repository_known_by_the_hosts_flag() {
+    let fleet = ReviewHub::start(&[]);
+    let h = fleet.home.path();
+    let root = "agent:h/s/root";
+    let up =
+        serde_json::json!({ "agent": root, "host": "h", "kind": "claude", "state": "working" });
+    fleet.post(1, "host:h", "agent.up", up, None);
+    let role = serde_json::json!({ "agent": root, "level": "root-coordinator" });
+    fleet.post(2, "host:h", "agent.role", role, None);
+    let gh = h.join("gh");
+    write_script(
+        &gh,
+        r#"#!/bin/sh
+case "$*" in
+  "pr list -R o/r "*) echo '[{"number":5,"title":"t","headRefName":"a","headRefOid":"1111","isCrossRepository":false,"isDraft":false,"url":"u","mergeable":"CONFLICTING","baseRefName":"main","statusCheckRollup":[]},{"number":6,"title":"t","headRefName":"b","headRefOid":"2222","isCrossRepository":false,"isDraft":false,"url":"u","mergeable":"MERGEABLE","baseRefName":"main","statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-01-01T00:00:00Z","completedAt":"2026-01-01T00:02:00Z"}]}]' ;;
+  "api repos/o/r --jq .default_branch") echo main ;;
+  "run list "*"--event push"*) echo '[{"workflowName":"ci","conclusion":"failure","status":"completed","attempt":1,"headSha":"cccccccccc","databaseId":3,"createdAt":"2026-01-01T00:00:00Z"}]' ;;
+  "run list "*"--event pull_request"*) echo '[{"workflowName":"ci"}]' ;;
+  "api repos/o/r/branches/main") echo '{"protection":{"required_status_checks":{"enforcement_level":"everyone","contexts":["test"]}}}' ;;
+  "api repos/o/r/rules/branches/main") echo '[]' ;;
+  *runs/3/jobs*) exit 1 ;;
+  *contents*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  *) echo '[]' ;;
+esac
+"#,
+    );
+    let config = "[merge.repos.\"o/r\"]\ngate = \"gate.sh\"\n";
+    std::fs::create_dir_all(h.join("cfg")).unwrap();
+    std::fs::write(h.join("cfg/fleet.toml"), config).unwrap();
+    // Both places the data folder can be, XDG's and a Mac's; only the platform's own is read.
+    let flags = serde_json::json!({ "o/r": h.join("repo") });
+    for data in [
+        h.join("data/agent-fleet"),
+        h.join("Library/Application Support/agent-fleet"),
+    ] {
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("served-repos.json"), flags.to_string()).unwrap();
+    }
+    let tick = |args: &[&str]| {
+        let out = fleet
+            .cli()
+            .args(["--as", root, "coordinator", "tick"])
+            .args(args)
+            .env("AGENT_FLEET_GH", &gh)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{err}");
+        err
+    };
+    // What a tick sees of the fleet, as `--baseline` records it.
+    let seen = || {
+        tick(&["--baseline"]);
+        std::fs::read_to_string(h.join("cfg/coordinator-tick.json")).unwrap()
+    };
+    let err = tick(&[]);
+    let state = fleet.state();
+    let mail = state["mail"].to_string();
+    assert!(mail.contains("o/r@main"), "a red main rings: {mail}\n{err}");
+    assert!(!mail.contains("o/r#"), "{mail}");
+    let snapshot = seen();
+    assert!(!snapshot.contains("o/r#"), "{snapshot}");
+    assert_eq!(
+        state["ci"]["o/r"].to_string().matches("2222").count(),
+        2,
+        "the green head is timed: {}\n{err}",
+        state["ci"]
+    );
+    assert!(state["pr_states"]["o/r#5"].is_null(), "{state}");
+
+    let listed = format!("{config}[repos]\n\"o/r\" = {:?}\n", h.join("repo"));
+    std::fs::write(h.join("cfg/fleet.toml"), listed).unwrap();
+    let snapshot = seen();
+    assert!(snapshot.contains("o/r#5"), "{snapshot}");
+}
+
 /// #1415: `ask` refuses a long question before anything is raised, and says where the rest goes.
 #[test]
 fn ask_refuses_a_question_over_300_characters() {
@@ -1596,6 +1836,99 @@ fn run_heavy_without_a_section_runs_at_once() {
     assert!(!home.path().join("data/heavy.waiting").exists());
 }
 
+/// `run --heavy -- sh` of a scratch home whose fleet.toml says `lower`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn heavy_sh(home: &std::path::Path, lower: bool) -> Command {
+    let config = home.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let file = format!("brief = \"brief.md\"\n[priority]\nlower = {lower}\n");
+    std::fs::write(config.join("fleet.toml"), file).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    c.args(["run", "--heavy", "--", "sh"])
+        .env("HOME", home)
+        .env("AGENT_FLEET_HOME", home.join("data"))
+        .env("AGENT_FLEET_CONFIG_DIR", &config)
+        .env_remove("AGENT_FLEET_INSTANCE");
+    c
+}
+
+/// #2367: a heavy job and what it starts run below the person's own programs, unless the
+/// machine's fleet.toml switches that off.
+#[cfg(target_os = "linux")]
+#[test]
+fn run_heavy_runs_below_unless_switched_off() {
+    let script = "sh -c 'nice; true'; true";
+    let home = tempfile::tempdir().unwrap();
+    let said = |mut c: Command| -> i32 {
+        let out = c.args(["-c", script]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let lowered = said(heavy_sh(home.path(), true));
+    assert!(lowered >= 10, "niceness {lowered}");
+    // As the test itself runs, which may be lowered already.
+    assert_eq!(said(heavy_sh(home.path(), false)), said(Command::new("sh")));
+}
+
+/// The base priority of `pid`: unlike `ps -o pri`, the processor time it used does not move it
+/// (#2481).
+#[cfg(target_os = "macos")]
+fn base_priority(pid: i32) -> i32 {
+    /// `PROC_PIDLISTTHREADS`, which `libc` does not name.
+    const THREADS: i32 = 6;
+    let mut ids = [0u64; 64];
+    let room = std::mem::size_of_val(&ids) as i32;
+    // SAFETY: the kernel writes at most `room` bytes into `ids`, plain integers.
+    let got = unsafe { libc::proc_pidinfo(pid, THREADS, 0, ids.as_mut_ptr().cast(), room) };
+    ids[..got.max(0) as usize / 8]
+        .iter()
+        .filter_map(|&id| {
+            // SAFETY: plain integers and bytes; the kernel writes at most `want` bytes.
+            unsafe {
+                let mut info: libc::proc_threadinfo = std::mem::zeroed();
+                let want = std::mem::size_of_val(&info) as i32;
+                let at = std::ptr::from_mut(&mut info).cast();
+                let got = libc::proc_pidinfo(pid, libc::PROC_PIDTHREADINFO, id, at, want);
+                (got == want).then_some(info.pth_priority)
+            }
+        })
+        .max()
+        .expect("a thread of the process")
+}
+
+/// The same on a Mac. CI's runner is itself lowered: the test process stands at base 20 and
+/// maximum 20, and so do a plain `sh`, a lowered job and one switched off, in 11 rounds, idle
+/// and loaded (run 52003287988, #2481). No priority shows the clamp there, so there only the job
+/// itself is checked; how it is started is checked in `src/platform/macos.rs`.
+#[cfg(target_os = "macos")]
+#[test]
+fn run_heavy_runs_below_unless_switched_off() {
+    use std::io::BufRead as _;
+    let home = tempfile::tempdir().unwrap();
+    // The base priority of the job's shell, which waits on its input meanwhile.
+    let base_of = |mut c: Command| {
+        let mut child = c
+            .args(["-c", "echo $$; read -r _; exit 41"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut said)
+            .unwrap();
+        let base = base_priority(said.trim().parse().unwrap());
+        drop(child.stdin.take());
+        assert_eq!(child.wait().unwrap().code(), Some(41));
+        base
+    };
+    let lowered = base_of(heavy_sh(home.path(), true));
+    let off = base_of(heavy_sh(home.path(), false));
+    if base_priority(std::process::id() as i32) > 20 {
+        assert!(lowered <= 20, "base priority {lowered}");
+        assert_eq!(off, base_of(Command::new("sh")));
+    }
+}
+
 /// `run --heavy` with `[heavy]` in the machine's fleet.toml queues on the machine-wide dir:
 /// the empty queue admits at once, the running mark names the job's pid, and its seat is
 /// taken in the lock the host reports.
@@ -1759,18 +2092,13 @@ fn run_heavy_reads_the_machines_root_config_for_a_named_instance() {
 #[test]
 fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
     use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = tempfile::Builder::new()
         .prefix("af-kill-")
         .tempdir_in("/tmp")
         .unwrap();
     let h = home.path();
+    let watch = Watch::new();
+    watch.folder(h);
     let wt = h.join("wt");
     std::fs::create_dir(&wt).unwrap();
     // The caller's fleet home is the platform data dir its env spells (`h/data` on Linux,
@@ -1790,12 +2118,12 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
         if let Some(i) = instance {
             c.env("AGENT_FLEET_INSTANCE", i);
         }
-        let mut daemon = Kill(sock.spawn(&mut c));
+        let mut daemon = sock.spawn(&mut c, &watch);
         let until = Instant::now() + Duration::from_secs(30);
         while std::net::TcpStream::connect(&addr).is_err() {
             assert!(Instant::now() < until, "the hub did not start");
             assert!(
-                daemon.0.try_wait().unwrap().is_none(),
+                daemon.try_wait().unwrap().is_none(),
                 "the hub exited at startup"
             );
             std::thread::sleep(Duration::from_millis(50));
@@ -1815,7 +2143,7 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
         &h.join("bench.db"),
     );
 
-    let pid = test.0.id();
+    let pid = test.id();
     let out = run(h, &["kill", &pid.to_string()]);
     assert!(
         out.status.success(),
@@ -1824,14 +2152,15 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
     );
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains(&format!("killed {pid}")), "{said}");
-    let until = Instant::now() + Duration::from_secs(10);
-    while test.0.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < until, "the test hub was not stopped");
+    // A loaded machine can take long to let the killed hub end (#2432).
+    let until = Instant::now() + Duration::from_secs(60);
+    while test.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < until, "the test hub {pid} was not stopped");
         std::thread::sleep(Duration::from_millis(50));
     }
 
     for hub in [&real, &named] {
-        let pid = hub.0.id();
+        let pid = hub.id();
         let out = run(h, &["kill", &pid.to_string()]);
         assert!(!out.status.success());
         let err = String::from_utf8_lossy(&out.stderr);
@@ -1840,6 +2169,9 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
             "{err}"
         );
     }
+    for hub in [real, named, test] {
+        watch.keep(hub);
+    }
 }
 
 /// #456 point 8: `tell` and `broadcast` with a kind that is not an agent's exit non-zero, print
@@ -1847,14 +2179,9 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
 #[test]
 fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
     use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(home.path());
     let h = home.path();
     let now = chrono::Utc::now().to_rfc3339();
     let up = format!(
@@ -1893,11 +2220,12 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
             .env_remove("HERDR_ENV");
         c
     };
-    let _hub = Kill(
+    watch.keep(
         sock.spawn(
             bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()),
+            &watch,
         ),
     );
     let until = Instant::now() + Duration::from_secs(30);
@@ -1987,14 +2315,9 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
 #[test]
 fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
     use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(home.path());
     let h = home.path();
     let now = chrono::Utc::now().to_rfc3339();
     let up = format!(
@@ -2026,11 +2349,12 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
             .env_remove("HERDR_ENV");
         c
     };
-    let _hub = Kill(
+    watch.keep(
         sock.spawn(
             bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()),
+            &watch,
         ),
     );
     let until = Instant::now() + Duration::from_secs(30);
@@ -2221,6 +2545,8 @@ fn hook_signal_refuses_a_leads_turn_on_a_question_with_no_card() {
 fn a_scratch_host_takes_no_multiplexer_it_was_not_given() {
     use std::io::{BufRead as _, BufReader};
     let t = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(t.path());
     let config = t.path().join("config");
     std::fs::create_dir(&config).unwrap();
     let sock = t.path().join("no-herdr.sock");
@@ -2255,13 +2581,14 @@ fn a_scratch_host_takes_no_multiplexer_it_was_not_given() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    watch.process(child.id());
     // Among its first lines, before it connects to anything.
     let said = BufReader::new(child.stderr.take().unwrap())
         .lines()
         .map_while(Result::ok)
         .take(3)
         .any(|l| l.contains("SCRATCH host"));
-    let _ = child.kill();
+    drop(watch);
     let _ = child.wait();
     assert!(said);
 }
@@ -2312,4 +2639,545 @@ fn a_batch_finds_a_checkout_known_only_by_the_hosts_flag() {
     std::fs::write(data.join("served-repos.json"), served).unwrap();
     let err = dry();
     assert!(!err.contains(refused), "{err}");
+}
+
+/// #2252: a lead's READY of a head that stood in its worker's tree is refused with the worker's
+/// name and writes nothing.
+#[test]
+fn a_leads_ready_of_its_workers_head_is_refused_and_writes_nothing() {
+    use std::time::{Duration, Instant};
+    let home = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(home.path());
+    let h = home.path();
+    let now = chrono::Utc::now().to_rfc3339();
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let (lead, dv) = ("agent:h/s/lead", "agent:h/s/dv");
+    let row = |n: u32, ty: &str, re: &str, data: serde_json::Value| {
+        let id = format!("01J000000000000000000000{n:02}");
+        let json = serde_json::json!({"id": id, "v": 1, "type": ty, "ts": now,
+            "actor": {"kind": "host", "id": "host:h"}, "project": "p", "data": data});
+        let mut json = json;
+        if !re.is_empty() {
+            json["re"] = re.into();
+        }
+        (id, ty.to_string(), json.to_string())
+    };
+    let up = |n, id: &str| {
+        row(
+            n,
+            "agent.up",
+            "",
+            serde_json::json!({"agent": id, "host": "h", "state": "idle"}),
+        )
+    };
+    let rows = [
+        up(1, lead),
+        up(2, dv),
+        row(
+            3,
+            "agent.role",
+            "",
+            serde_json::json!({"agent": lead, "level": "domain-lead"}),
+        ),
+        row(
+            4,
+            "agent.role",
+            "",
+            serde_json::json!({"agent": dv, "level": "implementer", "lead": lead}),
+        ),
+        row(
+            5,
+            "spawn.requested",
+            "",
+            serde_json::json!({"name": "dv", "agent": dv, "host": "h",
+            "session": "s", "repo": "o/r", "branch": "dv", "profile": "claude", "brief": "x",
+            "why": "work"}),
+        ),
+        row(
+            6,
+            "spawn.result",
+            "01J00000000000000000000005",
+            serde_json::json!({"agent": dv, "ok": true, "worktree": "/t/dv"}),
+        ),
+        row(
+            7,
+            "worktree.state",
+            "",
+            serde_json::json!({"host": "h", "path": "/t/dv", "repo": "/r",
+            "head": head, "unpushed": 0, "dirty": 0, "files": [], "last_commit": now}),
+        ),
+    ];
+    let db = h.join("hub.db");
+    let rows: Vec<(&str, &str, &str)> = rows
+        .iter()
+        .map(|(i, t, j)| (i.as_str(), t.as_str(), j.as_str()))
+        .collect();
+    log(&db, &rows);
+    let gh = h.join("gh");
+    write_script(
+        &gh,
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n*headRefOid*) echo {head} ;;\n*) echo '{{\"state\":\"OPEN\"}}' ;;\nesac\n"
+        ),
+    );
+    let sock = HubSocket::new();
+    let addr = sock.addr.clone();
+    let token = h.join("token");
+    let bin = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(["--token-file", token.to_str().unwrap()])
+            .args(args)
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env("AGENT_FLEET_GH", &gh)
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("HERDR_ENV");
+        c
+    };
+    watch.keep(
+        sock.spawn(
+            bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+            &watch,
+        ),
+    );
+    let until = Instant::now() + Duration::from_secs(30);
+    while std::net::TcpStream::connect(&addr).is_err() || !token.exists() {
+        assert!(Instant::now() < until, "the hub did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let hub = format!("http://{addr}");
+    let tell = |who: &str, to: &str| {
+        let text = format!("done at {head}");
+        bin(&["--hub", &hub, "--host-name", "h", "--as", who])
+            .args(["tell", to, "READY", "o/r#7", &text])
+            .output()
+            .unwrap()
+    };
+    let state = || {
+        let token = std::fs::read_to_string(&token).unwrap();
+        http(&addr, "GET", token.trim(), "").1
+    };
+    let out = tell(lead, "dv");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("dv's tree") && err.contains("pass it on as INFO"),
+        "{err}"
+    );
+    assert!(!state().contains("\"kind\":\"READY\""));
+    let out = tell(dv, "lead");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The worker's READY reached the lead: a report waits until that is read.
+    let read = bin(&["--hub", &hub, "--host-name", "h", "--as", lead])
+        .arg("read")
+        .output()
+        .unwrap();
+    assert!(read.status.success());
+    let out = tell(lead, "dv");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// #2227: the coordinator in its chat writes as the coordinator, and a pane opened by a
+/// terminal server that was started from the chat does not. Nothing the fleet starts is handed
+/// the chat's id.
+#[test]
+fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(dir.path());
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("coordinator-seat.json"),
+        r#"{"version":1,"attempt":"a","state":"seated","session":"fleet","program":"claude",
+            "url":"http://127.0.0.1:1","token_file":"/none","thread":"mcp:chat"}"#,
+    )
+    .unwrap();
+    let sock = HubSocket::new();
+    let addr = sock.addr.clone();
+    let command = |args: &[&str], pane: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        cmd.args(args)
+            .env("HOME", dir.path())
+            .env("AGENT_FLEET_HOME", &data)
+            .env("AGENT_FLEET_HOST", "h")
+            .env("AGENT_FLEET_HUB", format!("http://{addr}"))
+            .env("T3CODE_THREAD_ID", "mcp:chat");
+        for var in [
+            "AGENT_FLEET_AGENT",
+            "AGENT_FLEET_INSTANCE",
+            "AGENT_FLEET_TOKEN_FILE",
+            "HERDR_ENV",
+            "HERDR_PANE_ID",
+            "HERDR_SESSION",
+            "HERDR_SOCKET_PATH",
+            "TMUX",
+            "TMUX_PANE",
+            "ORCA_PANE_KEY",
+        ] {
+            cmd.env_remove(var);
+        }
+        if let Some(pane) = pane {
+            cmd.env("TMUX_PANE", pane);
+        }
+        cmd
+    };
+    let db = data.join("hub.db");
+    let hub = ["hub", "--listen", &addr, "--db", db.to_str().unwrap()];
+    watch.keep(sock.spawn(&mut command(&hub, None), &watch));
+    // Who the hub was told each question is from.
+    let senders = || -> Vec<String> {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut rows = conn
+            .prepare("SELECT json FROM events WHERE type = 'ask.raised'")
+            .unwrap();
+        rows.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|json| {
+                let e: serde_json::Value = serde_json::from_str(&json.unwrap()).unwrap();
+                e["actor"]["id"].as_str().unwrap().to_string()
+            })
+            .collect()
+    };
+    let ask = [
+        "ask",
+        "task:p/1",
+        "Ship it now?",
+        "--rule",
+        "money",
+        "--why",
+        "A test.",
+    ];
+
+    let out = command(&ask, Some("%1")).output().unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("who is writing"), "{said}");
+    assert_eq!(senders(), [""; 0]);
+
+    let out = command(&ask, None).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(senders(), ["agent:h/fleet/coordinator"]);
+
+    // A job the chat starts is the chat's own, in the foreground and detached.
+    let program = env!("CARGO_BIN_EXE_agent-fleet");
+    let mut run = vec!["run", "--heavy", "--", program];
+    run.extend(ask);
+    run[5] = "task:p/2";
+    let out = command(&run, None).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(senders(), ["agent:h/fleet/coordinator"; 2]);
+    run[1] = "--detach";
+    run[5] = "task:p/3";
+    let out = command(&run, None).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while senders().len() < 3 {
+        assert!(
+            std::time::Instant::now() < until,
+            "the detached job asked nothing"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!(senders(), ["agent:h/fleet/coordinator"; 3]);
+}
+
+/// #2272: std's `eprintln!` panics when the write fails, which ended a hub at its first line on a
+/// full disk or once its pane was gone. The line is lost and the hub serves.
+#[test]
+fn a_hub_whose_stderr_cannot_be_written_serves_all_the_same() {
+    let gone_pane = || {
+        let (read, write) = std::io::pipe().unwrap();
+        drop(read);
+        std::process::Stdio::from(write)
+    };
+    // /dev/full is Linux's: a full disk.
+    let full = std::fs::File::options().write(true).open("/dev/full");
+    let full = full.ok().map(|f| ("a full disk", f.into()));
+    assert_eq!(full.is_some(), std::path::Path::new("/dev/full").exists());
+    for (what, stderr) in [Some(("a gone pane", gone_pane())), full]
+        .into_iter()
+        .flatten()
+    {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let sock = HubSocket::new();
+        let addr = sock.addr.clone();
+        let db = h.join("hub.db");
+        let mut hub = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        hub.args(["--token-file", h.join("token").to_str().unwrap()])
+            .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env("AGENT_FLEET_GH", "false")
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("HERDR_ENV")
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr);
+        // `spawn` returns once the hub answers, and fails when it ends first.
+        let watch = Watch::new();
+        watch.folder(h);
+        let mut child = sock.spawn(&mut hub, &watch);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let ended = child.try_wait().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ended.is_none(), "{what}: the hub ended: {ended:?}");
+    }
+}
+
+/// A hub of `exe` in `home` with `[log] file = true`, its old output `stderr`.
+fn logging_hub(
+    watch: &Watch,
+    exe: &Path,
+    home: &Path,
+    stderr: std::process::Stdio,
+) -> std::process::Child {
+    std::fs::write(home.join("fleet.toml"), "[log]\nfile = true\n").unwrap();
+    let sock = HubSocket::new();
+    let addr = sock.addr.clone();
+    let mut hub = Command::new(exe);
+    hub.args(["--token-file", home.join("token").to_str().unwrap()])
+        .args(["hub", "--listen", &addr, "--db"])
+        .arg(home.join("hub.db"))
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("AGENT_FLEET_HOME", home.join("fleet"))
+        .env("AGENT_FLEET_CONFIG_DIR", home)
+        // No real `gh`: one that outlives the hub writes into its HOME after it is removed.
+        .env("AGENT_FLEET_GH", "false")
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .env_remove("HERDR_ENV")
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr);
+    sock.spawn(&mut hub, watch)
+}
+
+/// Waits until `path` holds `what` `times` over, and gives its text.
+fn said(path: &Path, what: &str, times: usize) -> String {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.matches(what).count() >= times {
+            return text;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "{what:?} {times} times in {text:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// #2272: the lines are in the file with their time, and on the old output without it. What was
+/// written is there after a SIGKILL.
+#[test]
+fn a_hubs_lines_reach_its_file_and_its_old_output_and_outlive_a_kill() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let old = h.join("old-output");
+    let stderr = std::fs::File::create(&old).unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    let watch = Watch::new();
+    let mut hub = logging_hub(&watch, exe, h, stderr.into());
+    let shown = said(&old, "agent-fleet hub: ", 1);
+    let _ = hub.kill();
+    let _ = hub.wait();
+    let file = std::fs::read_to_string(h.join("fleet/log/hub.log")).unwrap();
+    let first = file.lines().next().unwrap();
+    assert!(first[..21].ends_with("Z "), "{first}");
+    assert_eq!(shown.lines().next().unwrap(), &first[21..]);
+}
+
+/// #2272: an old output that takes nothing costs the file and the hub nothing.
+#[test]
+fn a_hub_with_a_dead_old_output_writes_its_file_and_serves() {
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let mut outputs = vec![("a gone pane", std::process::Stdio::from(write))];
+    // /dev/full is Linux's: a full disk under the old output.
+    if let Ok(full) = std::fs::File::options().write(true).open("/dev/full") {
+        outputs.push(("a full disk", full.into()));
+    }
+    for (what, stderr) in outputs {
+        let home = tempfile::tempdir().unwrap();
+        let exe = Path::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let watch = Watch::new();
+        let mut hub = logging_hub(&watch, exe, home.path(), stderr);
+        said(
+            &home.path().join("fleet/log/hub.log"),
+            "agent-fleet hub: ",
+            1,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let ended = hub.try_wait().unwrap();
+        let _ = hub.kill();
+        let _ = hub.wait();
+        assert!(ended.is_none(), "{what}: the hub ended: {ended:?}");
+    }
+}
+
+/// #2272: a hub that execs its new binary goes on in the same file and on the same old output,
+/// no line twice.
+#[test]
+fn a_hubs_exec_goes_on_in_its_file_and_on_its_old_output() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let exe = h.join("agent-fleet");
+    let built = env!("CARGO_BIN_EXE_agent-fleet");
+    let copy = |to: &Path| {
+        let st = Command::new("cp").arg(built).arg(to).status().unwrap();
+        assert!(st.success());
+    };
+    copy(&exe);
+    let old = h.join("old-output");
+    let stderr = std::fs::File::create(&old).unwrap();
+    let watch = Watch::new();
+    let mut hub = logging_hub(&watch, &exe, h, stderr.into());
+    let log = h.join("fleet/log/hub.log");
+    let listening = "listening on";
+    said(&old, listening, 1);
+    let new = h.join("agent-fleet.new");
+    copy(&new);
+    std::fs::rename(&new, &exe).unwrap();
+    let shown = said(&old, listening, 2);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let ended = hub.try_wait().unwrap();
+    let _ = hub.kill();
+    let _ = hub.wait();
+    assert!(ended.is_none(), "{ended:?}");
+    let file = std::fs::read_to_string(&log).unwrap();
+    for (name, text) in [("the old output", &shown), ("the file", &file)] {
+        let replaced = text.matches("binary replaced").count();
+        assert_eq!(replaced, 1, "{name}: {text}");
+    }
+    // Every line of the file, once each, in order: none lost over the exec and none twice.
+    let shown = std::fs::read_to_string(&old).unwrap();
+    let lines: Vec<&str> = file.lines().map(|l| &l[21..]).collect();
+    assert_eq!(shown.lines().collect::<Vec<_>>(), lines);
+}
+
+/// #2193: a shell with a chat's thread id and a pane's mark speaks for neither, through every
+/// way a writer is found.
+#[test]
+fn a_chats_shell_with_a_panes_mark_writes_as_nobody() {
+    let home = tempfile::tempdir().unwrap();
+    let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
+        "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
+    std::fs::write(home.path().join("taken-chats.json"), chat.to_string()).unwrap();
+    std::fs::write(home.path().join("token"), "t\n").unwrap();
+    let ask = |thread: &str, named: bool, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        cmd.args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("AGENT_FLEET_HOME", home.path())
+            .env("AGENT_FLEET_HUB", "http://127.0.0.1:1")
+            .env("T3CODE_THREAD_ID", thread)
+            .env("CLAUDECODE", "1")
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w:1")
+            .env("HERDR_SOCKET_PATH", home.path().join("no.sock"))
+            .stdin(std::process::Stdio::null());
+        if named {
+            cmd.env("AGENT_FLEET_AGENT", "agent:h/s/the-panes");
+        }
+        let out = cmd.output().unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // Neither the pane nor the name the pane's shell was given.
+    for named in [false, true] {
+        let (_, err) = ask("c", named, &["read"]);
+        assert!(err.contains("so it is nobody here"), "{err}");
+    }
+    let (out, _) = ask("c", true, &["hook", "unread"]);
+    assert_eq!(out, "");
+    let (_, err) = ask("c", false, &["--as", "agent:h/s/y", "read"]);
+    assert!(!err.contains("nobody here"), "{err}");
+    // A thread no file names: the pane's shell is who it was.
+    let (_, err) = ask("another", false, &["read"]);
+    assert!(err.contains("which agent this pane holds"), "{err}");
+}
+
+/// What a shell of the taken chat "c" gets for `args`, under tmux when `marked`. The hub
+/// answers every request with an empty state and a code.
+fn in_taken_chat(home: &Path, marked: bool, args: &[&str], stdin: &str) -> Output {
+    use std::io::Write;
+    let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
+        "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
+    std::fs::write(home.join("taken-chats.json"), chat.to_string()).unwrap();
+    std::fs::write(home.join("token"), "t\n").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    cmd.args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("AGENT_FLEET_HOME", home)
+        .env(
+            "AGENT_FLEET_HUB",
+            // An empty state, and for `ui --link` a code.
+            hub_answering(
+                "200 OK",
+                r#"{"last":null,"hosts":{},"tasks":{},"blockers":{},"mail":{},"worktrees":{},"worktree_procs":{},"unknown":0,"agents":{},"asks":{},"code":"0123456789abcdef"}"#,
+            ),
+        )
+        .env("T3CODE_THREAD_ID", "c")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if marked {
+        cmd.env("TMUX_PANE", "%1");
+    }
+    let mut child = cmd.spawn().unwrap();
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_marked_chat_does_not_ask_for_a_restart_as_the_host() {
+    let home = tempfile::tempdir().unwrap();
+    let out = in_taken_chat(home.path(), true, &["restart", "--all"], "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("so it is nobody here"), "{err}");
+}
+
+#[test]
+fn no_taken_chat_gets_the_operators_sign_in_address() {
+    let home = tempfile::tempdir().unwrap();
+    for marked in [false, true] {
+        let out = in_taken_chat(home.path(), marked, &["ui", "--link"], "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("signs in as the operator"),
+            "{marked}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn the_kill_guard_holds_in_a_marked_chat() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".git")).unwrap();
+    let call = serde_json::json!({"tool_name": "Bash", "cwd": home.path(),
+        "tool_input": {"command": "git checkout x"}});
+    let out = in_taken_chat(home.path(), true, &["hook", "bash"], &call.to_string());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
 }

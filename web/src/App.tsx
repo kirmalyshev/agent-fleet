@@ -2,7 +2,7 @@ import {useCallback, useEffect, useState} from 'react';
 import {readAddress, type Address} from './address.ts';
 import {Frame} from './Frame.tsx';
 import {forget} from './inboxStore.ts';
-import {SignIn} from './SignIn.tsx';
+import {SignIn, type LinkFailure} from './SignIn.tsx';
 import {keepView} from './taskView.ts';
 import {LAST_TAB, TOKEN, load, save} from './storage.ts';
 
@@ -23,13 +23,17 @@ function takeAddress(): Address {
 // Once, before the first render: the address may hold a token.
 const first = takeAddress();
 
-export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => void}) {
+export function App({onAppearance, linkFailure}: {onAppearance: (mode: 'light' | 'dark') => void; linkFailure: LinkFailure | null}) {
   const [address, setAddress] = useState(first);
   const [token, setToken] = useState(() => load(TOKEN));
   const [refused, setRefused] = useState(false);
+  // A dead link says nothing over an old sign-in that still works, so none after signing out either.
+  const [failure, setFailure] = useState(() => (load(TOKEN) ? null : linkFailure));
 
   useEffect(() => {
     const onHashChange = () => {
+      // A one-time sign-in link opened over the board: only a load of the page takes its code.
+      if (new URLSearchParams(location.hash.slice(1)).has('code')) return location.reload();
       const next = takeAddress();
       setAddress(next);
       if (next.token) {
@@ -57,6 +61,7 @@ export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => v
   }, []);
 
   const signIn = (next: string) => {
+    setFailure(null);
     save(TOKEN, next);
     setRefused(false);
     setToken(next);
@@ -72,6 +77,6 @@ export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => v
     setRefused(true);
   }, [signOut]);
 
-  if (!token) return <SignIn isRefused={refused} onSignIn={signIn} />;
+  if (!token) return <SignIn isRefused={refused} linkFailure={failure} onSignIn={signIn} />;
   return <Frame address={address} token={token} onRefused={onRefused} onSignOut={signOut} onAppearance={onAppearance} />;
 }

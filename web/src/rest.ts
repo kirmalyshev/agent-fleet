@@ -20,6 +20,8 @@ export type Host = {
   agents: number; ts: string; disk_total: number; disk_free: number;
   machine?: {cores: number; load1: number; load5: number; load15: number; memory_used: number; memory_total: number} | null;
   disk?: {breakdown?: {path: string; bytes: number}[]} | null;
+  /** The agent programs it knows; absent for a host that sent no list. */
+  programs?: {kind: string; source: string}[];
 };
 type Percentiles = {p50?: number | null; p90?: number | null};
 export type LostTell = {id: string; from: string; to: string; kind: string; text: string; since: string; why: string};
@@ -34,9 +36,13 @@ export type Stats = {
   hub?: {uptime_s: number; max_rss_kb: number; events: number; followers: number; post_us: {p50: number}};
 };
 type Lead = {n: number; p50?: number | null; p90?: number | null};
+/** A PR that waits, as `src/flow.rs` sends it. A hub from before sends no title, author or reviewer. */
+export type Waiting = {pr: number; state: string; age_s: number; why?: string | null; title?: string | null; author?: string | null; reviewer?: string | null};
 export type Flow = Record<string, {
   lead_min: Lead; lead_released_min?: Lead; lead_kept_min?: Lead; fix_rounds: number; idle_seat_s: number;
-  waiting: {pr: number; state: string; age_s: number; why?: string | null}[];
+  waiting: Waiting[];
+  /** Missing from a hub from before. */
+  to_merge?: Waiting[];
 }>;
 
 export type Rest = Fleet & {
@@ -81,7 +87,7 @@ export function lostRows(stats: Stats | null, filter: string) {
   return (stats?.log?.doorbells?.lost_tells ?? []).map(t => ({key: t.id, ...t})).filter(t => matches(filter, t.from, t.to, t.kind, t.text, t.why));
 }
 
-export type Fact = {label: string; value: string; standsOut?: 'red' | 'orange'};
+export type Fact = {label: string; value: string; standsOut?: 'red' | 'orange'; href?: string};
 
 export function doorbellFacts(stats: Stats | null): Fact[] {
   const d = stats?.log?.doorbells;
@@ -112,7 +118,17 @@ export function hubFacts(stats: Stats | null): Fact[] {
   ];
 }
 
-export function flowFacts(f: Flow[string]): Fact[] {
+/** `Waiting.state` of `src/flow.rs`, in words. */
+export const STATE_WORDS: Record<string, string> = {Ready: 'Ready', InReview: 'In review', Approved: 'Approved'};
+
+/** The two numbers that open a list of their PRs, by the word their address has. */
+export const LISTS = {
+  review: {field: 'waiting', label: 'PRs waiting for review', summary: 'Open, not a draft, and no verdict or review at the newest READY.', none: 'No PR waits for a review.', who: 'reviewer'},
+  merge: {field: 'to_merge', label: 'PRs waiting for merge', summary: 'Approved at the newest READY and not merged.', none: 'No PR waits for its merge.', who: 'approved by'},
+} as const;
+export type ListKind = keyof typeof LISTS;
+
+export function flowFacts(name: string, f: Flow[string]): Fact[] {
   const minutes = (n: number, value?: number | null) => (n ? `${value} min` : '–');
   return [
     {label: 'READY → merged, median, 7 d', value: minutes(f.lead_min.n, f.lead_min.p50)},
@@ -121,7 +137,11 @@ export function flowFacts(f: Flow[string]): Fact[] {
       const d = f[`lead_${k}_min`];
       return d?.n ? [{label: `median, author ${k} (${plural(d.n, 'merge')})`, value: `${d.p50} min`}] : [];
     }),
-    {label: 'PRs waiting for review', value: `${f.waiting.length}`, standsOut: f.waiting.length ? 'orange' : undefined},
+    ...(Object.keys(LISTS) as ListKind[]).flatMap(kind => {
+      const rows = f[LISTS[kind].field];
+      const standsOut = kind === 'review' && rows?.length ? ('orange' as const) : undefined;
+      return rows ? [{label: LISTS[kind].label, value: `${rows.length}`, standsOut, href: `#flow/${kind}/${name}`}] : [];
+    }),
     {label: 'idle seat-hours today', value: `${(f.idle_seat_s / 3600).toFixed(1)} h`},
   ];
 }
@@ -136,6 +156,17 @@ export function toDo({kind, recovered_at}: HostError) {
 
 /** A report this old stands out: a host sends one every minute. */
 const LATE_MS = 180_000;
+
+const SOURCES: Record<string, string> = {'built-in': 'built in', shipped: 'shipped with the fleet', local: 'added on this machine'};
+
+/** A machine's agent programs by where they came from, on one line; '' when it sent no list. */
+export function programsLine(programs: Host['programs'] = []) {
+  const order = [...new Set([...Object.keys(SOURCES), ...programs.map(p => p.source)])];
+  return order.flatMap(source => {
+    const kinds = programs.filter(p => p.source === source).map(p => p.kind);
+    return kinds.length ? [`${SOURCES[source] ?? source}: ${kinds.join(', ')}`] : [];
+  }).join(' · ');
+}
 const gb = (bytes: number) => (bytes / 1e9).toFixed(1);
 
 export function hostRows({state}: Rest, stats: Stats | null, filter: string, now = Date.now()) {
@@ -150,6 +181,7 @@ export function hostRows({state}: Rest, stats: Stats | null, filter: string, now
       return {
         key: name, agents: host.agents, ts: host.ts,
         cannotStart: host.mux_down,
+        programs: programsLine(host.programs),
         load: m ? `${m.load1.toFixed(1)} / ${m.load5.toFixed(1)} / ${m.load15.toFixed(1)} · ${m.cores}c` : '',
         isLoaded: !!m && m.cores > 0 && m.load5 > 2 * m.cores,
         memory: m ? `${gb(m.memory_used)} of ${gb(m.memory_total)} GB` : '',

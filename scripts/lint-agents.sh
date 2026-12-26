@@ -13,6 +13,10 @@
 #   event  a new `Known` variant whose type name has no row in docs/PROTOCOL.md.
 #   proof  a new `libc::kill`, `remove_dir_all` or `git worktree remove` call site outside
 #          the modules that own the proofs (#902), test code excepted.
+# And one rule of CI: a PR that changes src/platform/macos.rs has the label `mac`, without which
+# nothing of it runs on a Mac before it is on main. The labels are read from the event file CI
+# gives ($GITHUB_EVENT_PATH); without one, as by hand, it is only said. Not caught: a test
+# elsewhere that behaves differently on a Mac, as an empty folder's size.
 # Takes the head sha as its one argument, as a merge gate does. POSIX sh and awk only.
 set -eu
 head=${1:-HEAD}
@@ -84,8 +88,25 @@ for a in "$tmp"/added/*.rs; do
     }' >>"$tmp/findings"
 done
 
+failed=0
 if [ -s "$tmp/findings" ]; then
   cat "$tmp/findings"
   echo "lint-agents: AGENTS.md rules tripped; fix them, or add '// lint-allow(<rule>): <reason>' on or above the line." >&2
-  exit 1
+  failed=1
 fi
+
+mac=src/platform/macos.rs
+if [ -n "$(git diff --name-only --no-renames "$mb" "$head" -- "$mac")" ]; then
+  event=${GITHUB_EVENT_PATH:-}
+  if [ -f "$event" ] && grep -q '"pull_request"' "$event"; then
+    # A label is the one thing of a pull request's event with this name; text that quotes it is
+    # escaped there.
+    if ! grep -Eq '"name"[[:space:]]*:[[:space:]]*"mac"' "$event"; then
+      echo "lint-agents: $mac changed: add the label mac to this PR, so that it runs on a Mac." >&2
+      failed=1
+    fi
+  else
+    echo "lint-agents: $mac changed: its PR needs the label mac." >&2
+  fi
+fi
+exit "$failed"

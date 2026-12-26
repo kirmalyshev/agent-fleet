@@ -16,10 +16,10 @@ case $status in
   behind | identical) ;;
   *) die "$commit is not a commit of main ($status)." ;;
 esac
-run=$(gh run list --repo "$repo" --workflow desktop.yml --commit "$commit" --event push \
+run=$(gh run list --repo "$repo" --workflow desktop.yml --commit "$commit" --event workflow_dispatch \
   --status success --json databaseId,headBranch \
   --jq '[.[] | select(.headBranch | test("^v?[0-9]+[.][0-9]+[.][0-9]+$"))][0].databaseId // empty')
-[ -n "$run" ] || die "No successful \"Desktop app\" run of a version tag for $commit: push the tag <version>, or wait for its run."
+[ -n "$run" ] || die "No successful \"Desktop app\" run of a release tag for $commit: release it, or wait for its run."
 
 work=$(mktemp -d)
 trap 'rm -r "$work"' EXIT
