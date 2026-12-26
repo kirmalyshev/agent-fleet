@@ -2549,6 +2549,8 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/", get(board_page))
         .route("/board/font/{file}", get(fonts::board_font))
         .route("/board/app/{build}/{name}", get(app::app_file))
+        .route("/board/term.js", get(before_the_files))
+        .route("/board/late.js", get(before_the_files))
         .route(
             "/board/pane",
             get(panes::open_pane).layer(Extension(tokens.clone())),
@@ -2636,6 +2638,13 @@ async fn board_page(headers: HeaderMap) -> Response {
         HeaderValue::from_static(BOARD_CSP),
     );
     response
+}
+
+/// A page open since before the files (#2090) still asks for its terminal and late code, and takes
+/// a 404 as another build: it loads again or says to. With no route it would get the token's 401,
+/// which it only retries.
+async fn before_the_files() -> StatusCode {
+    StatusCode::NOT_FOUND
 }
 
 /// The board page loads nothing from elsewhere, runs only its own files and the one inline script
@@ -5534,7 +5543,7 @@ mod tests {
         let http = reqwest::Client::new();
         let page = http.get(format!("{base}/")).send().await.unwrap();
         let page = page.text().await.unwrap();
-        let at = page.find("/board/app/").unwrap();
+        let at = page.find("src=\"/board/app/").unwrap() + "src=\"".len();
         let entry = &page[at..at + page[at..].find('"').unwrap()];
         assert!(!page.contains("__BOARD_APP__"));
         let got = http.get(format!("{base}{entry}")).send().await.unwrap();
@@ -5545,6 +5554,10 @@ mod tests {
         );
         let other = format!("{base}/board/app/0000000000000000/main.js");
         assert_eq!(http.get(other).send().await.unwrap().status(), 404);
+        for old in ["/board/late.js", "/board/term.js"] {
+            let got = http.get(format!("{base}{old}")).send().await.unwrap();
+            assert_eq!(got.status(), 404, "{old}");
+        }
     }
 
     /// #1963: the page says which it is, and every `/board` answer which the hub serves.

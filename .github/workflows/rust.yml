@@ -232,7 +232,7 @@ jobs:
           /scripts/playwright-install.sh
           /scripts/web-shard-skip.sh
           /src/board-next.html
-          /src/board-app/
+          /src/board-app/*
           /src/board-font-*.woff2
           /src/board-next.licenses.md
           /src/board-csp.txt
