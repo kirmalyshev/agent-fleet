@@ -201,9 +201,10 @@ trust the folder, and that answer is theirs. Then, with `<program>` the agent pr
 are signed in to (`claude`, `omp`, `codex`, `devin` or `agy`), run the command below. Two things
 can change it, so settle them first:
 
-- **On Linux, a new fleet:** ask whether the fleet shall start with the computer. Say what becomes a
-  service (a program that starts by itself, also after a restart): the hub, the host and, with tmux,
-  tmux itself. And say that with it all of their services start with the computer too, not only the
+- **On Linux, a new fleet:** ask whether the hub and the host shall start with the computer. Say what
+  becomes a service (a program that starts by itself, also after a restart): the hub, the host and,
+  with tmux, tmux itself. The coordinator does not come back by itself: after a restart
+  `agent-fleet setup` is still needed. And say that with it all of their services start with the computer too, not only the
   fleet's. Wait for the yes: no answer is not a yes. After it, add `--service --agreed services`.
   With herdr the agents do not come back whole yet.
 - **Not on GitHub:** the fleet then has no pull requests and no checks: the agents push branches, and
@@ -311,8 +312,8 @@ The person answers on the board. Do not answer for them, and do not run anything
 proposes.
 
 **Say what else they should know:** what still waits for them, such as a sign-in or the question
-about the folder; what you started, and in which herdr workspaces (`fleet hub`, `fleet host` and `coordinator`); that after a restart `agent-fleet setup` brings it
-back, unless you made services; and that workers run without asking (`fleet.toml`).
+about the folder; what you started, and in which herdr workspaces (`fleet hub`, `fleet host` and `coordinator`); that after a restart `agent-fleet setup` brings the
+coordinator back, also where you made services (those bring back the hub and the host only); and that workers run without asking (`fleet.toml`).
 
 More than one fleet on this machine? Name the fleet in every sentence about it, too.
 
