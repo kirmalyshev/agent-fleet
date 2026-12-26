@@ -64,12 +64,15 @@ const fringe = (em: number) =>
   `${-em}em ${-em * 0.4}em 0 light-dark(#3fc8e6cc, #ff4f78), ${em}em ${-em * 0.4}em 0 light-dark(#e85ad4cc, #6a78ff), 0 ${em * 0.7}em 0 light-dark(#f0c850cc, #3fdcae)`;
 
 const MONO = 'var(--font-family-code)';
+// Each font, then the system font that stands in for it until it comes (fleet.fonts.css).
+const BODY = 'Figtree, "Figtree fallback", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+const CODE = '"JetBrains Mono", "JetBrains Mono fallback", "Consolas fallback", "SF Mono", Monaco, Consolas, monospace';
 const WORDMARK = {fontFamily: MONO, letterSpacing: '-0.04em', textShadow: fringe(0.035)};
 
 /** A finger needs 44 px: on a touch screen, and below the width of a phone whatever points. */
 const FINGER = {
   // Stone rescales its type for phones, which names its own heading face again.
-  tokens: {'--font-family-heading': MONO, '--size-element-sm': '44px', '--size-element-md': '44px', '--size-element-lg': '44px'},
+  tokens: {'--font-family-body': BODY, '--font-family-code': CODE, '--font-family-heading': MONO, '--size-element-sm': '44px', '--size-element-md': '44px', '--size-element-lg': '44px'},
   components: {
     // A tag is read, not tapped: its own small height, not the controls' 44 px less 8.
     token: {'size:sm': {height: '1.25rem'}, 'size:md': {height: '1.5rem'}, 'size:lg': {height: '1.75rem'}},
@@ -139,6 +142,8 @@ export const fleetTheme = defineTheme({
     '--color-syntax-removed': ['#fbdbe380', '#5a1a2c80'],
     '--color-syntax-added-marker': [FAMILIES.green.light[2], FAMILIES.green.dark[2]],
     '--color-syntax-removed-marker': [FAMILIES.red.light[2], FAMILIES.red.dark[2]],
+    '--font-family-body': BODY,
+    '--font-family-code': CODE,
     '--font-family-heading': MONO,
     '--radius-chat': 'var(--radius-container)',
   },
