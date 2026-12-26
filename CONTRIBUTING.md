@@ -383,8 +383,9 @@ merge for it where `[merge] label_checks` names the label (#1563).
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and on a release tag, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.
-A PR's `clippy-mac` job runs clippy for the Mac target on Linux (`scripts/clippy-mac.sh`): it
-finds what a Mac would not compile or lint, not what it would do differently.
+The `clippy` job holds every check that only reads the code: `cargo fmt --check`, clippy, clippy for
+the Mac target on Linux (`scripts/clippy-mac.sh`: it finds what a Mac would not compile or lint,
+not what it would do differently) and, on a PR, `scripts/lint-agents.sh`.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
 macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a

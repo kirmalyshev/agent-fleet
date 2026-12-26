@@ -32,12 +32,17 @@ permissions:
   contents: read
 
 jobs:
+  # Everything that only reads the code, in one job, so it takes one machine (#1563): format,
+  # clippy, clippy for the Mac target and, on a PR, the AGENTS.md lint. Each runs and reports
+  # even when an earlier one failed. The job is a required check.
   clippy:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
     - uses: actions/checkout@v4
       timeout-minutes: 3
+      with:
+        fetch-depth: 0
     - uses: ./.github/actions/rust-cache
       timeout-minutes: 5
       continue-on-error: true
@@ -45,24 +50,21 @@ jobs:
       timeout-minutes: 3
       run: cargo fmt --check
     - name: Clippy
+      if: ${{ !cancelled() }}
       timeout-minutes: 10
       run: cargo clippy --all-targets -- -D warnings
-
-  # What a Mac compiles, checked without one (#1751). Not required; a red one stops the merge queue.
-  # On main too, only so that its cache is saved there: without one the job is the slowest (95 s
-  # against 40).
-  clippy-mac:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-    - uses: ./.github/actions/rust-cache
-      timeout-minutes: 5
-      continue-on-error: true
+    # What a Mac compiles, checked without one (#1751).
     - name: Clippy for the Mac target
+      if: ${{ !cancelled() }}
       timeout-minutes: 7
       run: scripts/clippy-mac.sh
+    - name: Lint the AGENTS.md rules
+      if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+      timeout-minutes: 3
+      env:
+        AGENTS_LINT_BASE: origin/${{ github.base_ref }}
+      run: scripts/lint-agents.sh
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -164,7 +166,7 @@ jobs:
       timeout-minutes: 5
       continue-on-error: true
     # For a version tag only (#2003): it was 4 to 9 of the job's minutes on main, and
-    # `clippy-mac` lints the same target on Linux, on every PR and every merge.
+    # the `clippy` job lints the same target on Linux, on every PR and every merge.
     - name: Clippy
       if: startsWith(github.ref, 'refs/tags/')
       timeout-minutes: 10
@@ -765,7 +767,7 @@ jobs:
   # fail main. The Mac's cache of this run may still be in the making: the next run counts it.
   prune-caches:
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    needs: [clippy, clippy-mac, test, host-install]
+    needs: [clippy, test, host-install]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     continue-on-error: true
@@ -784,19 +786,3 @@ jobs:
           while read -r id; do
             gh api -X DELETE "$caches/$id" || echo "::warning::cache $id was not deleted"
           done || echo "::warning::the superseded caches were not listed"
-
-  # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
-  lint-agents:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-    - uses: actions/checkout@v4
-      timeout-minutes: 3
-      with:
-        fetch-depth: 0
-    - name: Lint
-      timeout-minutes: 3
-      env:
-        AGENTS_LINT_BASE: origin/${{ github.base_ref }}
-      run: scripts/lint-agents.sh
