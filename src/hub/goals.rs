@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{Scope, Shared, error, operator_only, reject};
 use crate::event::{BOARD_ACTOR, TaskState};
-
 use crate::pr_lifecycle::PrLifecycle;
 use crate::state::{
     Answers, Asked, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, is_lead_level,

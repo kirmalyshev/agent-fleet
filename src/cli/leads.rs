@@ -6,7 +6,7 @@ use crate::*;
 
 /// The `(repository, number)` `work` names, when it is an issue: `owner/name#12`, or a number
 /// with `repo` given. Anything else is words.
-fn issue<'a>(work: &'a str, repo: Option<&'a str>) -> Option<(&'a str, u64)> {
+pub(crate) fn issue<'a>(work: &'a str, repo: Option<&'a str>) -> Option<(&'a str, u64)> {
     let (repo, n) = match work.split_once('#') {
         Some((r, n)) if r.contains('/') && !r.contains(' ') => (r, n),
         _ => (repo?, work.strip_prefix('#').unwrap_or(work)),

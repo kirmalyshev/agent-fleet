@@ -215,14 +215,16 @@ watches this machine's agents) in herdr panes, connects the repository and start
 **coordinator**. It proves each step before the next, installs nothing and signs in nowhere. With
 no terminal of the person's own it asks nothing.
 
-- Each line must have a `✓`. A `!` is a note: read it, it may name the reason for a `✗` below it.
+- Each line must have a `✓` or a `!`. A `!` is a note, not a failure: tell the person only when it
+  needs something from them, in plain words. With a `✗` below it, read it: it may name the reason.
   A `✗` says what fixes it: do that, and run the command again. The same `✗` a second time: stop
   and show the person the error. What is done stays.
 - The coordinator has not taken its role: ask the person to run the command that line names
   (`herdr`, or `herdr --session <name>` where the fleet has a session of its own), open the workspace
   `coordinator` there and answer what it asks. Do not answer it yourself. Then run `setup` again.
 - Port 7710 is taken by another program: add `--port 7711`.
-- `agent-fleet setup --check` only looks, and changes nothing.
+- `agent-fleet setup --check` only looks, and changes nothing. If its last line is
+  `Nothing to fix.`, the fleet is ready, also with `!` lines above it.
 
 After a restart of the machine, run `agent-fleet setup` again: it brings the fleet back. If the
 person wants that by itself, ask, then follow
@@ -230,6 +232,9 @@ person wants that by itself, ask, then follow
 `agent-fleet setup --remove` takes away.
 
 ### Step 4. Give the person the board
+
+If `setup` said that it opened the board in their browser, it is open: do not run `agent-fleet ui`
+again, which would open a second tab.
 
 **Open it yourself**, with the same `--instance` as `setup`, if you gave one:
 
@@ -274,7 +279,7 @@ The person answers on the board. Do not answer for them, and do not run anything
 proposes.
 
 **Say what else they should know:** what still waits for them, such as a sign-in or the question
-about the folder; what you started, and in which herdr workspaces; that `agent-fleet setup` brings it
+about the folder; what you started, and in which herdr workspaces (`fleet hub`, `fleet host` and `coordinator`); that `agent-fleet setup` brings it
 back after a restart; and that workers run without asking (`fleet.toml`).
 
 More than one fleet on this machine? Name the fleet in every sentence about it, too.

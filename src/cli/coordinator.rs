@@ -240,7 +240,7 @@ pub(crate) async fn repo_check(ctx: &Ctx, one: Option<String>) -> Result<()> {
 type Moved = (PathBuf, PathBuf);
 
 /// The socket the `herdr` CLI talks to from here.
-fn herdr_socket() -> Result<std::path::PathBuf> {
+pub(crate) fn herdr_socket() -> Result<std::path::PathBuf> {
     if let Some(s) = std::env::var_os("HERDR_SOCKET_PATH") {
         return Ok(s.into());
     }
@@ -254,6 +254,53 @@ fn herdr_socket() -> Result<std::path::PathBuf> {
         .as_str()
         .map(Into::into)
         .context("herdr status server names no socket")
+}
+
+/// What `doctor` finds of how this host's root coordinator was started (#1965). Nothing where
+/// it cannot be known: no herdr answer, or `pane` holds another agent (another herdr session).
+pub(crate) async fn start_finding(
+    state: &State,
+    host: &str,
+    instance: &str,
+    dir: &std::path::Path,
+    sock: &mux::Mux,
+) -> Option<doctor::Finding> {
+    let root = state.coordinator()?;
+    let agent = state.agents.get(root).filter(|a| a.host == host)?;
+    let (pane, kind) = (agent.pane.as_deref()?, agent.kind.as_deref()?);
+    if !crate::program::start::rotates(Some(kind)) {
+        return None;
+    }
+    let ask = |method, params| async move {
+        let call = crate::mux::herdr_call(sock, method, params);
+        tokio::time::timeout(std::time::Duration::from_secs(5), call)
+            .await
+            .ok()?
+            .ok()
+    };
+    let got = ask("agent.get", serde_json::json!({ "target": pane })).await?;
+    if got["agent"]["name"].as_str() != root.rsplit('/').next() {
+        return None;
+    }
+    let got = ask("pane.process_info", serde_json::json!({ "pane_id": pane })).await?;
+    let info = &got["process_info"];
+    let mut procs: Vec<_> = (info["foreground_processes"].as_array()?.iter())
+        .filter_map(|p| {
+            let argv: Vec<String> = serde_json::from_value(p["argv"].clone()).ok()?;
+            let args = crate::restart::program_args(kind, &argv)?.to_vec();
+            Some((p, args))
+        })
+        .collect();
+    procs.sort_by_key(|(p, _)| p["pid"] != info["foreground_process_group_id"]);
+    let (proc, args) = procs.first()?;
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    let settings = real(&dir.join("lean").join("fleet-settings.json"));
+    let bare = !(args.windows(2))
+        .any(|w| w[0] == "--settings" && real(std::path::Path::new(&w[1])) == settings);
+    let at = proc["cwd"].as_str().map(PathBuf::from);
+    let cwd = rotate::coordinator_folder(dir).ok().flatten();
+    let stands = (at.as_deref().zip(cwd.as_deref())).filter(|(at, cwd)| real(at) != **cwd);
+    doctor::coordinator_start_finding(host, instance, stands, bare)
 }
 
 /// What the detached finish child proved before its rotation attempt may start.
@@ -1261,6 +1308,77 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn doctor_names_a_coordinator_resumed_without_its_folder_and_lean_start() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let (cfg, home) = (dir.path().join("cfg"), dir.path().join("home"));
+        std::fs::create_dir_all(cfg.join("lean")).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        let toml = format!("[coordinator]\ncwd = {:?}\n", home.display().to_string());
+        std::fs::write(cfg.join("fleet.toml"), toml).unwrap();
+        let lean = cfg.join("lean/fleet-settings.json").display().to_string();
+        let sock = dir.path().join("herdr.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        // The pane's program is what `now` says: its argv and folder.
+        let now = std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+        let shown = now.clone();
+        let fake = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (rd, mut wr) = stream.into_split();
+                let line = BufReader::new(rd).lines().next_line().await.unwrap();
+                let body = if line.unwrap().contains("agent.get") {
+                    serde_json::json!({ "result": { "agent": { "name": "root" } } })
+                } else {
+                    let proc = shown.lock().unwrap().clone();
+                    serde_json::json!({ "result": { "process_info": {
+                        "foreground_process_group_id": 7, "foreground_processes": [proc] } } })
+                };
+                wr.write_all(format!("{body}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let root = "agent:h/s/root";
+        let mut s = State::default();
+        let up = event::AgentUp {
+            agent: root.into(),
+            host: "h".into(),
+            pane: Some("w:1".into()),
+            kind: Some("claude".into()),
+            state: AgentState::Idle,
+        };
+        let role = event::AgentRole {
+            agent: root.into(),
+            level: Some(Level::RootCoordinator),
+            domain: None,
+            lead: None,
+        };
+        for known in [Known::AgentUp(up), Known::AgentRole(role)] {
+            let actor = Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            };
+            s.apply(&Envelope::new(actor, "p", known).into_event());
+        }
+        let sock = mux::Mux::herdr(&sock);
+        let run = |argv: &[&str], cwd: &std::path::Path| {
+            *now.lock().unwrap() =
+                serde_json::json!({ "pid": 7, "argv": argv, "cwd": cwd.display().to_string() });
+            start_finding(&s, "h", "default", &cfg, &sock)
+        };
+        let good = ["claude", "--settings", lean.as_str(), "--", "go"];
+        assert!(run(&good, &home).await.is_none());
+        let found = run(&["claude", "--resume", "x"], dir.path()).await.unwrap();
+        for says in [
+            "not in [coordinator] cwd",
+            "lean start",
+            "coordinator rotate",
+        ] {
+            assert!(found.detail.contains(says), "{}", found.detail);
+        }
+        fake.abort();
+    }
 
     /// A hub, a live up root coordinator and its CLI context for rotation tests.
     async fn rotation_rig(

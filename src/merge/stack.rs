@@ -317,7 +317,7 @@ async fn built_files(s: &Setup<'_>, base: &str) -> Result<Vec<String>> {
 
 /// The order and the cut: `Fixes-main` first, then as `--only` named them, then the oldest
 /// READY; while main is red its fix only; a PR that goes alone is a batch of its own when it is
-/// first, else waits. At most one changes a built file: two built files that merge without a
+/// first, else waits. The one that changes a built file goes last. At most one changes a built file: two built files that merge without a
 /// conflict may match no source, and the batch builds only on one. At most one changes the
 /// reducer, so a replay difference has one owner.
 fn order(
@@ -375,6 +375,19 @@ fn order(
         say(format!("#{} left out: over --max {max}", c.pr));
     }
     ready.truncate(max);
+    // Rebuilt, it waits for the checks of its new head, and nothing should wait behind it. Under
+    // `--only` too.
+    let building = ready
+        .iter()
+        .position(|c| c.files.iter().any(|f| built.contains(f)));
+    if let Some(i) = building.filter(|i| i + 1 < ready.len()) {
+        let c = ready.remove(i);
+        say(format!(
+            "#{} goes last: its built files may need a rebuild, and then nothing waits for it",
+            c.pr
+        ));
+        ready.push(c);
+    }
     ready
 }
 
@@ -1047,6 +1060,7 @@ mod tests {
             let gh = d.join("gh");
             let script = r#"#!/bin/sh
 d=@D@
+echo "$*" >> $d/calls
 g="git -C $d/origin.git -c user.name=t -c user.email=t@example.com"
 case "$*" in
   "pr view "*" --json headRefName,isCrossRepository")
@@ -1143,6 +1157,9 @@ esac
         let written = &f.hub.0.lock().unwrap().1;
         let done = written.iter().filter(|k| matches!(k, Known::MergeDone(_)));
         assert_eq!(done.count(), 3);
+        // Main's CI: once to gather, then only right before each merge.
+        let calls = std::fs::read_to_string(f.dir.path().join("calls")).unwrap();
+        assert_eq!(calls.matches("--event push ").count(), 4, "{calls}");
     }
 
     /// Two built files that merge clean may match no source (#1459), so a batch takes one PR
@@ -1347,13 +1364,14 @@ esac
         let say = |l| said.lock().unwrap().push(l);
         let built = ["page.html".to_string()];
         let taken = order(all, false, 3, &built, &say);
-        assert_eq!(taken.iter().map(|c| c.pr).collect::<Vec<_>>(), [2, 3, 1]);
+        assert_eq!(taken.iter().map(|c| c.pr).collect::<Vec<_>>(), [3, 1, 2]);
         assert_eq!(
             said.into_inner().unwrap(),
             [
                 "#4 left out: changes the built file page.html, and so does #2: one such PR a batch",
                 "#5 left out: changes the reducer, and so does #3: one such PR a batch",
                 "#6 left out: over --max 3",
+                "#2 goes last: its built files may need a rebuild, and then nothing waits for it",
             ]
         );
     }

@@ -1,4 +1,5 @@
 #!/bin/sh
+# agent-fleet:accepted #1459
 # The files a tool builds and the repository commits, and how to build them (#1459). Two PRs
 # that change `web/` always conflict in them, so `agent-fleet merge` rebuilds them itself. It
 # runs the base branch's copy of this file with `sh`: `--list` prints the built paths, one per

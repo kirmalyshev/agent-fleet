@@ -43,6 +43,7 @@ pub(super) async fn merge_tree(
         &format!("{SCRIPT} --list"),
         a.pr,
         say,
+        None,
     )
     .await
     .map_err(|e| format!("{e:#}"))?;
@@ -208,7 +209,7 @@ async fn build_in(
             Err(e) => return Err(format!("remove {p}: {e}")),
         }
     }
-    let out = grouped(sh(script, tree, &[]), SCRIPT, a.pr, say)
+    let out = grouped(sh(script, tree, &[]), SCRIPT, a.pr, say, None)
         .await
         .map_err(|e| format!("{e:#}"))?;
     if !out.status.success() {
@@ -267,13 +268,16 @@ async fn own_change(co: &Path, from: &str, to: &str, built: &[&str]) -> Result<S
     ];
     args.extend(skip.iter().map(String::as_str));
     let out = git(co, &args).await?;
-    let lines = out.lines().filter(|l| !l.starts_with("@@ "));
-    // A binary file has no changed lines: its blob ids are what it has, so they stay.
-    let binary = out.lines().any(|l| l.starts_with("Binary files "));
-    Ok(lines
-        .filter(|l| binary || !l.starts_with("index "))
-        .collect::<Vec<_>>()
-        .join("\n"))
+    let mut kept = Vec::new();
+    for file in out.split("\ndiff --git ") {
+        // A binary file has no changed lines: its blob ids are what it has, so its own stay.
+        let binary = file.lines().any(|l| l.starts_with("Binary files "));
+        kept.extend(
+            file.lines()
+                .filter(|l| !l.starts_with("@@ ") && (binary || !l.starts_with("index "))),
+        );
+    }
+    Ok(kept.join("\n"))
 }
 
 /// Merges `origin/<base>` into the PR's conflicting `head` and pushes that merge to the PR's
@@ -372,6 +376,18 @@ mod tests {
     /// A PR (branch `feat`, approved at the returned sha) that conflicts with `main`. `build` is
     /// the base script's build; `theirs` is what `main` did to `src`.
     fn conflicting(build: &str, theirs: &str) -> (Fake, PathBuf, String) {
+        conflicting_with(build, theirs, None)
+    }
+
+    /// Bytes git takes for a picture: no changed lines, only blob ids.
+    const PICTURE: &[u8] = b"\0picture";
+
+    /// `conflicting`, the PR adding `picture` too when given.
+    fn conflicting_with(
+        build: &str,
+        theirs: &str,
+        picture: Option<&[u8]>,
+    ) -> (Fake, PathBuf, String) {
         let f = Fake::new();
         let dir = f.dir.path().to_path_buf();
         let co = dir.join("checkout");
@@ -389,6 +405,9 @@ mod tests {
         commit(&co, "src", "a\nb\nc\nd\ne\nf\ng\n");
         sh(&co, &["checkout", "-q", "-b", "feat"]);
         std::fs::write(co.join("page"), "a b c d e f G ").unwrap();
+        if let Some(bytes) = picture {
+            std::fs::write(co.join("card.png"), bytes).unwrap();
+        }
         let x = commit(&co, "src", "a\nb\nc\nd\ne\nf\nG\n");
         sh(
             &co,
@@ -467,6 +486,35 @@ esac
         sh(&co, &["push", "-q", "-f", "origin", "HEAD:refs/heads/feat"]);
         let (r, _) = merge(&f, &edited, &x).await;
         assert!(format!("{:#}", r.unwrap_err()).contains("not the clean auto-merge"),);
+    }
+
+    /// A picture in the PR must not keep the blob ids of its text files in the comparison: the
+    /// base changed another line of one, so its ids differ on the two sides.
+    #[tokio::test]
+    async fn a_pr_with_a_picture_is_rebuilt_when_the_base_changed_its_text_file_too() {
+        let (f, co, x) = conflicting_with(PAGE, THEIRS, Some(PICTURE));
+        let (r, said) = merge(&f, &x, &x).await;
+        let new = r.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
+        assert_eq!(feat(&co), new);
+    }
+
+    #[tokio::test]
+    async fn a_changed_picture_is_a_changed_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = dir.path();
+        sh(co, &["init", "-q", "-b", "main"]);
+        let base = commit(co, "a", "a\n");
+        let with = |bytes: &[u8]| {
+            sh(co, &["checkout", "-q", &base]);
+            std::fs::write(co.join("card.png"), bytes).unwrap();
+            commit(co, "a", "b\n")
+        };
+        let (one, other) = (with(PICTURE), with(b"\0another"));
+        let own = |to: String| {
+            let (co, base) = (co.to_path_buf(), base.clone());
+            async move { super::own_change(&co, &base, &to, &[]).await.unwrap() }
+        };
+        assert_ne!(own(one).await, own(other).await);
     }
 
     #[tokio::test]
