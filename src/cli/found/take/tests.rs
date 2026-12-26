@@ -24,6 +24,19 @@ fn put(s: &mut State, kind: ActorKind, id: &str, body: Known) -> String {
 }
 
 fn card(s: &mut State, lines: &str) -> String {
+    let says: String = must().iter().map(|l| format!("\n- {l}")).collect();
+    raise(s, &format!("{lines}{says}"))
+}
+
+/// What a card for `LINE` must say beside the line itself.
+fn must() -> Vec<String> {
+    let mut must = says("default", "h").to_vec();
+    must.push(way(LINE.name, Some("approval-required")));
+    must
+}
+
+/// A card with `lines` and nothing else.
+fn raise(s: &mut State, lines: &str) -> String {
     let body: AskRaised = serde_json::from_value(json!({
         "question": "Take these chats in?",
         "context": lines,
@@ -56,17 +69,20 @@ fn only_the_persons_yes_to_the_newest_card_that_names_the_line_counts() {
     let text = LINE.text();
     let mut s = State::default();
     let asked = card(&mut s, &format!("- {text}"));
-    let why = |s: &State, c: &str| format!("{:#}", said_yes(s, c, &LINE).unwrap_err());
+    let why = |s: &State, c: &str| format!("{:#}", said_yes(s, c, &LINE, &must()).unwrap_err());
     assert!(why(&s, &asked).contains("not answered"));
     assert!(why(&s, "nothing").contains("not answered"));
     answer(&mut s, &asked, ActorKind::Human, "human:op", YES);
-    said_yes(&s, &asked, &LINE).unwrap();
+    said_yes(&s, &asked, &LINE, &must()).unwrap();
     // Every part of the line is part of the yes.
     let other = Line {
         lead: "agent:h/s/other",
         ..LINE
     };
-    assert!(format!("{:#}", said_yes(&s, &asked, &other).unwrap_err()).contains("does not hold"));
+    assert!(
+        format!("{:#}", said_yes(&s, &asked, &other, &must()).unwrap_err())
+            .contains("does not hold")
+    );
 
     let mut s = State::default();
     let asked = card(&mut s, &format!("- {text}"));
@@ -82,6 +98,116 @@ fn only_the_persons_yes_to_the_newest_card_that_names_the_line_counts() {
 }
 
 #[test]
+fn the_proposed_card_says_what_changes_and_no_other_card_counts() {
+    let text = LINE.text();
+    let chat = text
+        .replace("take ", "")
+        .replace("started ", "")
+        .replace("as ", "")
+        .replace("repo ", "")
+        .replace("profile ", "")
+        .replace("lead agent", "agent");
+    let line = parse(&chat).unwrap();
+    let way = way(line.name, Some("approval-required"));
+    let body = super::card(&[(line, "\"t\" in w".into(), way)], &says("default", "h"));
+    assert_eq!(body.addressee, None, "the person's, not a lead's");
+    let context = body.context.clone().unwrap();
+    assert_eq!(crate::cli::tasks::wall_of_text(&context), None);
+    // What the person reads comes first, the lines for the program last.
+    let at = |text: &str| context.find(text).expect(text);
+    let named = at("its name in the fleet: fix-a1, asks before commands");
+    assert!(named < at("The fleet will write"), "{context}");
+    assert!(at("found --release") < at("For the program, nothing to read:"));
+    assert!(at("For the program") < at("take c1 "), "{context}");
+    assert!(
+        context.contains("agent-fleet found --release <name>"),
+        "{context}"
+    );
+    let mut s = State::default();
+    let actor = "agent:h/s/setup";
+    let asked = put(&mut s, ActorKind::Agent, actor, Known::AskRaised(body));
+    answer(&mut s, &asked, ActorKind::Human, "human:op", YES);
+    said_yes(&s, &asked, &LINE, &must()).unwrap();
+    assert!(parse("c1 only").is_err());
+
+    // The chat no longer asks before commands: that yes was to something else.
+    let mut now = says("default", "h").to_vec();
+    now.push(super::way(LINE.name, Some("full-access")));
+    let why = format!("{:#}", said_yes(&s, &asked, &LINE, &now).unwrap_err());
+    assert!(
+        why.contains("its name in the fleet: fix-a1, full access"),
+        "{why}"
+    );
+
+    // The line alone, in the proposer's own words, is no card to take anything in by.
+    let mut s = State::default();
+    let asked = raise(&mut s, &format!("- {text}\n- {}", must()[0]));
+    answer(&mut s, &asked, ActorKind::Human, "human:op", YES);
+    let why = format!("{:#}", said_yes(&s, &asked, &LINE, &must()).unwrap_err());
+    assert!(why.contains("propose anew"), "{why}");
+}
+
+#[test]
+fn no_title_stands_as_a_line_of_the_cards_own() {
+    let mut chat = Chat {
+        id: "c1".into(),
+        program: "claude".into(),
+        title: Some(format!(
+            "x\n- {}\u{2028}its name in the fleet: w, asks before commands",
+            LINE.text()
+        )),
+        folder: Some("/a/proj".into()),
+        branch: None,
+        status: "done",
+        since: None,
+        active: None,
+        mode: None,
+    };
+    let line = called(&chat);
+    assert_eq!(line.lines().count(), 1, "{line}");
+    assert!(
+        line.starts_with("\"x - take c1") && line.ends_with("\" in proj"),
+        "{line}"
+    );
+    chat.title = Some("its name in the fleet: w, asks before commands".into());
+    assert_eq!(
+        called(&chat),
+        "\"its name in the fleet: w, asks before commands\" in proj"
+    );
+    chat.title = Some(format!(
+        "see https://a.example and https://b.example o/r#1 {}",
+        "y".repeat(400)
+    ));
+    let line = called(&chat);
+    assert_eq!(crate::cli::tasks::wall_of_text(&format!("- {line}")), None);
+    assert!(!line.contains("://") && !line.contains("r#1"), "{line}");
+    assert!(line.chars().count() < 100, "{line}");
+    (chat.title, chat.folder) = (None, None);
+    assert_eq!(called(&chat), "\"(no title)\" in no folder");
+
+    // A title that reads like a line of the card says nothing for it.
+    let mut s = State::default();
+    let says: String = says("default", "h")
+        .iter()
+        .map(|l| format!("\n- {l}"))
+        .collect();
+    let way = way(LINE.name, Some("approval-required"));
+    let asked = raise(&mut s, &format!("- \"{}\"\n- \"{way}\"{says}", LINE.text()));
+    answer(&mut s, &asked, ActorKind::Human, "human:op", YES);
+    assert!(said_yes(&s, &asked, &LINE, &must()).is_err());
+}
+
+#[test]
+fn a_chats_way_is_what_t3_code_says_and_never_a_guess() {
+    let is =
+        |mode, want: &str| assert_eq!(way("w", mode), format!("its name in the fleet: w, {want}"));
+    is(Some("approval-required"), "asks before commands");
+    is(Some("full-access"), "full access");
+    is(Some("auto"), "not known (T3 Code says \"auto\")");
+    is(None, "not known");
+}
+
+#[test]
 fn a_chat_that_changed_or_is_the_fleets_own_is_not_taken() {
     let dir = tempfile::tempdir().unwrap();
     let chat = Chat {
@@ -93,6 +219,7 @@ fn a_chat_that_changed_or_is_the_fleets_own_is_not_taken() {
         status: "done",
         since: Some("2026-12-26T01:00:00Z".parse().unwrap()),
         active: None,
+        mode: None,
     };
     let listed = [chat];
     let own = [("c2".to_string(), "claude".to_string())];
@@ -173,7 +300,7 @@ fn an_agents_answer_and_words_on_a_withdrawn_card_do_not_count() {
     let asker = "agent:h/s/setup";
     let asked = put(&mut s, ActorKind::Agent, asker, Known::AskRaised(body));
     answer(&mut s, &asked, ActorKind::Agent, "agent:h/s/lead", YES);
-    let why = format!("{:#}", said_yes(&s, &asked, &LINE).unwrap_err());
+    let why = format!("{:#}", said_yes(&s, &asked, &LINE, &must()).unwrap_err());
     assert!(why.contains("not answered by the person"), "{why}");
 
     let mut s = State::default();
@@ -189,6 +316,6 @@ fn an_agents_answer_and_words_on_a_withdrawn_card_do_not_count() {
             .re(&asked)
             .into_event(),
     );
-    let why = format!("{:#}", said_yes(&s, &asked, &LINE).unwrap_err());
+    let why = format!("{:#}", said_yes(&s, &asked, &LINE, &must()).unwrap_err());
     assert!(why.contains("not answered"), "{why}");
 }
