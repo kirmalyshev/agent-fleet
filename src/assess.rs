@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{Body, Event, Known, TaskState};
+use crate::event::{Body, Event, Known, TaskState, Times};
 
 /// How long after a task's end a tell may still name its pull request.
 const LINK_GRACE_MIN: i64 = 60;
@@ -20,8 +20,9 @@ const COMMON: [&str; 24] = [
 ];
 
 /// The event types a record is made of.
-pub const TYPES: [&str; 6] = [
+pub const TYPES: [&str; 7] = [
     "task.created",
+    "task.assessed",
     "task.assigned",
     "task.state",
     "spawn.requested",
@@ -73,6 +74,9 @@ pub struct Record {
     pub expect_s: Option<u64>,
     pub prs: Vec<u64>,
     pub issue: Option<u64>,
+    /// The kind last given for it (`task.assessed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 impl Record {
@@ -98,6 +102,7 @@ pub fn records(events: &[Event]) -> Vec<Record> {
         start: Option<DateTime<Utc>>,
         done: Option<DateTime<Utc>>,
         expect_s: Option<u64>,
+        kind: Option<String>,
     }
     let mut tasks: BTreeMap<&str, Seen> = BTreeMap::new();
     let mut spawns = Spawns::new();
@@ -112,6 +117,10 @@ pub fn records(events: &[Event]) -> Vec<Record> {
                     s.title = d.title.clone();
                     s.project = e.project.clone();
                 }
+            }
+            // It may be written before the task is: a spawn advises first.
+            (Known::TaskAssessed(d), Some(t)) if d.kind.is_some() => {
+                tasks.entry(t).or_default().kind = d.kind.clone();
             }
             (Known::TaskAssigned(d), Some(t)) => {
                 if let Some(s) = tasks.get_mut(t).filter(|s| s.start.is_none()) {
@@ -175,6 +184,7 @@ pub fn records(events: &[Event]) -> Vec<Record> {
                 start,
                 end: merged.unwrap_or(done),
                 expect_s: s.expect_s,
+                kind: s.kind,
                 issue: spawn.and_then(|x| x.2),
                 prs: prs.into_iter().map(|(_, pr)| pr).collect(),
             })
@@ -182,16 +192,6 @@ pub fn records(events: &[Event]) -> Vec<Record> {
         .collect();
     out.sort_by(|a, b| (a.start, &a.task).cmp(&(b.start, &b.task)));
     out
-}
-
-/// The usual time of some finished tasks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Times {
-    pub n: usize,
-    /// The median, in seconds.
-    pub usual_s: u64,
-    /// Three in four took no longer than this.
-    pub slow_s: u64,
 }
 
 /// The times of `took`; `None` with fewer than `min`.

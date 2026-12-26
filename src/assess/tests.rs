@@ -29,6 +29,7 @@ fn record(issue: u64, title: &str, start: i64, end: i64) -> Record {
         expect_s: None,
         prs: vec![],
         issue: Some(issue),
+        kind: None,
     }
 }
 
@@ -95,4 +96,31 @@ fn a_task_is_judged_only_by_what_had_ended_before_it_began() {
     records[4].expect_s = Some(600);
     let s = score(&rules, &records, 1);
     assert_eq!((s.with_expect.repo.n, s.with_expect.expect.n), (1, 1));
+}
+
+#[test]
+fn a_record_has_the_kind_last_given_also_one_given_before_the_task() {
+    let t = Some("task:p/1");
+    let events = [
+        ev(
+            0,
+            t,
+            "task.assessed",
+            json!({"kind": "fix", "rule_kind": "research"}),
+        ),
+        ev(1, t, "task.created", json!({"title": "a title"})),
+        ev(2, t, "task.assigned", json!({"agent": DEV})),
+        // The advice alone gives no kind.
+        ev(
+            3,
+            t,
+            "task.assessed",
+            json!({"rule_kind": "data", "alike": ["#1"]}),
+        ),
+        ev(4, t, "task.assessed", json!({"kind": "feature"})),
+        ev(5, t, "task.assessed", json!({"rule_kind": "fix"})),
+        ev(9, t, "task.state", json!({"state": "completed"})),
+    ];
+    assert_eq!(records(&events)[0].kind.as_deref(), Some("feature"));
+    assert_eq!(records(&events[..4])[0..].len(), 0, "not finished yet");
 }
