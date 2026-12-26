@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use super::Host;
 use super::ran::Front;
 use crate::comeback::{Facts, Line, Rank, Runs, Spot, Verdict, Way, block, decide};
 use crate::event::Level;
-use crate::mux::{ServerId, herdr_call};
+use crate::mux::{Mux, ServerId, herdr_call};
 use crate::presence::Life;
 use crate::seat::{MayStart, may_start_coordinator};
 use crate::starts::{Read, Source};
@@ -68,17 +69,28 @@ struct Was {
     unknown: bool,
 }
 
-/// The file of who was up; none is nobody. One that is there and cannot be read is said, and
-/// put aside, so that it is said once and stays for a person to look at.
-fn load(data: &Path) -> Up {
+/// Whether the read that fails now was said.
+static UNREAD_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The file of who was up; none is nobody. One that was read and does not parse is said and put
+/// aside, so that it stays for a person to look at. `None` when it cannot be read just now, as
+/// on a machine out of file handles: nothing is changed then, and it is not saved over.
+fn load(data: &Path) -> Option<Up> {
     let path = data.join(UP);
-    let why = match std::fs::read(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Up::default(),
-        Err(e) => e.to_string(),
-        Ok(text) => match serde_json::from_slice(&text) {
-            Ok(up) => return up,
-            Err(e) => e.to_string(),
-        },
+    let text = match std::fs::read(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Up::default()),
+        Err(e) => {
+            if !UNREAD_SAID.swap(true, Ordering::Relaxed) {
+                eprintln!("agent-fleet host: {}: {e}: left as it is", path.display());
+            }
+            return None;
+        }
+    };
+    UNREAD_SAID.store(false, Ordering::Relaxed);
+    let why = match serde_json::from_slice(&text) {
+        Ok(up) => return Some(up),
+        Err(e) => e,
     };
     let aside = path.with_extension("unread");
     let kept = match std::fs::rename(&path, &aside) {
@@ -89,12 +101,17 @@ fn load(data: &Path) -> Up {
         "agent-fleet host: {}: {why}: who was up under the last server is not known{kept}",
         path.display()
     );
-    Up::default()
+    Some(Up::default())
+}
+
+/// Takes out what sits in no pane of `mux`: a chat does not end with its server (#2421).
+fn in_panes(mux: &Mux, agents: &mut BTreeMap<String, String>) {
+    agents.retain(|_, pane| mux.has_processes(pane));
 }
 
 /// Synced before it takes the old one's place: it is what is left after a crash.
 fn save(data: &Path, now: &Up) {
-    if load(data) == *now {
+    if load(data).is_none_or(|was| was == *now) {
         return;
     }
     let path = data.join(UP);
@@ -117,7 +134,9 @@ impl Host {
     /// listed who was up, they are kept aside, with what a down takes from them.
     pub(super) fn comeback_look(&self, state: &State, server: &ServerId) {
         let _file = self.comeback_file.lock().unwrap();
-        let mut up: Up = load(&self.cfg.data_dir);
+        let Some(mut up) = load(&self.cfg.data_dir) else {
+            return;
+        };
         if up.server.as_ref().is_none_or(|s| s == server) || up.agents.is_empty() {
             return;
         }
@@ -167,7 +186,7 @@ impl Host {
     /// that runs after all, or turns out not to. A multiplexer that does not answer is asked
     /// again at the next look.
     async fn comeback_report(&self, now: DateTime<Utc>) -> Option<String> {
-        let up: Up = load(&self.cfg.data_dir);
+        let up = load(&self.cfg.data_dir)?;
         let before = up.before?;
         if !before.said && now - before.at < WAIT {
             return None;
@@ -243,7 +262,9 @@ impl Host {
     /// `change` returns whether it is still wanted.
     fn comeback_keep(&self, at: DateTime<Utc>, change: impl FnOnce(&mut Before) -> bool) {
         let _file = self.comeback_file.lock().unwrap();
-        let mut up: Up = load(&self.cfg.data_dir);
+        let Some(mut up) = load(&self.cfg.data_dir) else {
+            return;
+        };
         let Some(mut before) = up.before.take() else {
             return;
         };
@@ -325,9 +346,17 @@ impl Host {
     }
 
     /// What `server` lists as running is who is up under it.
-    pub(super) fn comeback_listed(&self, server: ServerId, agents: BTreeMap<String, String>) {
+    pub(super) fn comeback_listed(&self, server: ServerId, mut agents: BTreeMap<String, String>) {
+        in_panes(&self.cfg.mux, &mut agents);
         let _file = self.comeback_file.lock().unwrap();
-        let was: Up = load(&self.cfg.data_dir);
+        let Some(was) = load(&self.cfg.data_dir) else {
+            return;
+        };
+        // Another server's list the look has not taken, as when its read failed: not to be
+        // written over. The next re-read's look takes it.
+        if was.server.as_ref().is_some_and(|s| *s != server) && !was.agents.is_empty() {
+            return;
+        }
         let now = Up {
             server: Some(server),
             agents,
@@ -339,7 +368,9 @@ impl Host {
     /// `agent` ended while its server lived: it is not one to come back.
     pub(super) fn comeback_ended(&self, agent: &str) {
         let _file = self.comeback_file.lock().unwrap();
-        let mut up: Up = load(&self.cfg.data_dir);
+        let Some(mut up) = load(&self.cfg.data_dir) else {
+            return;
+        };
         let kept = up.before.as_mut().and_then(|b| b.agents.remove(agent));
         if up.agents.remove(agent).is_some() || kept.is_some() {
             save(&self.cfg.data_dir, &up);
@@ -349,7 +380,9 @@ impl Host {
     /// `agent` was booked lost at its shell.
     pub(super) fn comeback_at_shell(&self, agent: &str) {
         let _file = self.comeback_file.lock().unwrap();
-        let mut up: Up = load(&self.cfg.data_dir);
+        let Some(mut up) = load(&self.cfg.data_dir) else {
+            return;
+        };
         if up.at_shell.insert(agent.to_string()) {
             save(&self.cfg.data_dir, &up);
         }
@@ -418,12 +451,65 @@ mod tests {
 
     const AGENT: &str = "agent:h/s/a";
 
+    #[test]
+    fn a_chat_is_not_one_of_those_up_under_the_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let mux = Mux::herdr("/unused").with_seat(dir.path(), "s", "i");
+        let mut agents: BTreeMap<String, String> = [
+            ("seat", "t3seat"),
+            ("chat", "t3chat-abc"),
+            ("pane", "w1:p1"),
+        ]
+        .map(|(a, p)| (a.to_string(), p.to_string()))
+        .into();
+        in_panes(&mux, &mut agents);
+        assert_eq!(agents.keys().collect::<Vec<_>>(), ["pane"]);
+    }
+
+    #[tokio::test]
+    async fn another_servers_list_is_not_written_over_before_it_was_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let server = host.cfg.mux.server().await.unwrap();
+        let of = |a: &str| BTreeMap::from([(a.to_string(), "w:1".to_string())]);
+        let last = Up {
+            server: Some(ServerId::other()),
+            agents: of(AGENT),
+            ..Default::default()
+        };
+        save(&data, &last);
+        host.comeback_listed(server.clone(), of("agent:h/s/b"));
+        assert_eq!(load(&data), Some(last));
+        let state = host.view().unwrap().state.clone();
+        host.comeback_look(&state, &server);
+        host.comeback_listed(server.clone(), of("agent:h/s/b"));
+        let now = load(&data).unwrap();
+        assert_eq!((now.server, now.agents), (Some(server), of("agent:h/s/b")));
+        assert!(now.before.is_some_and(|b| b.agents.contains_key(AGENT)));
+    }
+
+    #[test]
+    fn only_a_file_that_does_not_parse_is_put_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(UP);
+        // A read that fails: a folder in the file's place.
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(load(dir.path()), None);
+        save(dir.path(), &Up::default());
+        assert!(path.is_dir(), "not saved over, not moved");
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "torn").unwrap();
+        assert_eq!(load(dir.path()), Some(Up::default()));
+        assert!(path.with_extension("unread").exists() && !path.exists());
+    }
+
     #[tokio::test]
     async fn another_server_is_answered_late_with_who_was_up_under_the_last_one() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
         let data = host.cfg.data_dir.clone();
-        let up = || load(&data).agents;
+        let up = || load(&data).unwrap().agents;
         let server = host.cfg.mux.server().await.unwrap();
         let listed = BTreeMap::from([(AGENT.to_string(), "w:1".to_string())]);
         let info = json!({ "name": "a", "agent": "claude" });
@@ -438,7 +524,7 @@ mod tests {
 
         let state = host.view().unwrap().state.clone();
         host.comeback_look(&state, &server);
-        assert_eq!(load(&data).before, None);
+        assert_eq!(load(&data).unwrap().before, None);
         host.comeback_look(&state, &ServerId::other());
         let now = Utc::now();
         assert_eq!(host.comeback_report(now).await, None, "too early");
@@ -451,7 +537,7 @@ mod tests {
         assert!(got.contains("a person may have ended it"), "{got}");
         assert!(got.contains("outside its pane is not looked at"), "{got}");
         // It cannot be started, and may still be brought up: looked at again.
-        assert!(load(&data).before.is_some_and(|b| b.said));
+        assert!(load(&data).unwrap().before.is_some_and(|b| b.said));
 
         // By the processes, whatever the multiplexer calls the pane.
         let record = Record {
@@ -509,12 +595,12 @@ mod tests {
         let now = Utc::now() + WAIT;
         let first = host.comeback_report(now).await.unwrap();
         assert!(first.contains("agent:h/s/a"), "{first}");
-        assert!(load(&data).before.is_some_and(|b| b.said));
+        assert!(load(&data).unwrap().before.is_some_and(|b| b.said));
         assert_eq!(host.comeback_report(now).await, None, "nothing new");
         *fake.front.lock().unwrap() = Some(7);
         *fake.list.lock().unwrap() = vec![row.clone()];
         let late = host.comeback_report(now).await.unwrap();
         assert_eq!(late, "agent:h/s/a: runs after all");
-        assert_eq!(load(&data).before, None);
+        assert_eq!(load(&data).unwrap().before, None);
     }
 }
