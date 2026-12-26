@@ -11,20 +11,20 @@ use crate::presence::Life;
 use crate::starts::{Origin, Own, Read, Record, Source};
 
 /// The program in a pane, with the session herdr reports for it.
-struct InPane {
-    kind: String,
-    cwd: String,
-    args: Vec<String>,
-    session: Option<String>,
+pub(super) struct InPane {
+    pub(super) kind: String,
+    pub(super) cwd: String,
+    pub(super) args: Vec<String>,
+    pub(super) session: Option<String>,
 }
 
 /// herdr gave no answer: the pass stops, so that a hung herdr holds the scan for one call's
 /// timeout and not for one of each agent. The next scan goes on.
-struct Silent;
+pub(super) struct Silent;
 
 /// What this process has already looked at.
 #[derive(Default)]
-pub(super) struct Looked {
+pub(in crate::host) struct Looked {
     /// The agents with something said about them.
     said: HashSet<String>,
     /// Agent → the session whose program was read and loads no settings file of the fleet: it
@@ -42,7 +42,7 @@ const TOLD: &str = "starts-told.json";
 impl Host {
     /// Moves and drops records, then looks at each agent up here: its proved session, or a
     /// record where it has none.
-    pub(super) async fn keep_starts(&self, looked: &mut Looked) {
+    pub(super) async fn keep_starts(self: &Arc<Self>, looked: &mut Looked) {
         let Ok(view) = self.view() else { return };
         let data = &self.cfg.data_dir;
         // What was read of a program says nothing of the one started since.
@@ -61,6 +61,9 @@ impl Host {
             // under its name is the one of the coordinator before the move: left as it is.
             .filter(|(p, _)| self.cfg.mux.has_processes(p))
             .collect();
+        // Why each agent cannot be put right, and those seen with nothing to put right.
+        let mut cannot: BTreeMap<String, String> = BTreeMap::new();
+        let mut fine: BTreeSet<String> = BTreeSet::new();
         for (pane, agent) in panes {
             if !view.state.agents.contains_key(&agent) {
                 continue;
@@ -68,7 +71,22 @@ impl Host {
             let done = match crate::starts::read(data, &agent) {
                 Read::Found(mut r) => {
                     self.complete_source(&view.state, &mut r, &pane);
-                    self.follow_session(&r, &pane, looked).await
+                    match self.follow_session(&r, &pane, looked).await {
+                        Ok(()) => {
+                            self.right_look(&view.state, &r, &pane)
+                                .await
+                                .map(|seen| match seen {
+                                    Some(Some(why)) => {
+                                        cannot.insert(agent.clone(), why);
+                                    }
+                                    Some(None) => {
+                                        fine.insert(agent.clone());
+                                    }
+                                    None => {}
+                                })
+                        }
+                        e => e,
+                    }
                 }
                 // Left as it is: a newer version may have written it.
                 Read::Unreadable(why) => {
@@ -84,7 +102,9 @@ impl Host {
                 break;
             }
         }
-        self.tell_unrecorded(&view.state, looked).await;
+        self.right_given_up(&view.state, &mut cannot);
+        self.tell_unrecorded(&view.state, looked, cannot, &fine)
+            .await;
     }
 
     /// A record made while the spawn record was lost says no source. Once that record is known
@@ -169,7 +189,7 @@ impl Host {
     }
 
     /// The folders whose files the fleet hands `agent`.
-    fn own(&self, state: &State, agent: &str) -> Own {
+    pub(super) fn own(&self, state: &State, agent: &str) -> Own {
         let mut dirs: Vec<PathBuf> = state
             .scratch_names(agent)
             .filter_map(crate::tmpdir::dir)
@@ -181,9 +201,17 @@ impl Host {
         }
     }
 
-    /// One message to the lead for each agent that cannot be put right for want of a good
-    /// record: it runs bare, or it is down with an open task. A healthy one is `doctor`'s line.
-    async fn tell_unrecorded(&self, state: &State, looked: &mut Looked) {
+    /// What one pass has to say to each lead, in one message: the agents that cannot be put
+    /// right, for want of a good record (bare, or down with an open task) or for the reason in
+    /// `cannot`. An agent counts as told once every message that names it went out. A healthy
+    /// one with no record is `doctor`'s line.
+    async fn tell_unrecorded(
+        &self,
+        state: &State,
+        looked: &mut Looked,
+        cannot: BTreeMap<String, String>,
+        fine: &BTreeSet<String>,
+    ) {
         let data = &self.cfg.data_dir;
         let path = data.join(TOLD);
         let mut told: BTreeSet<String> = std::fs::read(&path)
@@ -209,41 +237,57 @@ impl Host {
                     && crate::starts::spawned_here(state, a, &self.cfg.host)
             })
             .map(|a| (a, "is down with an open task"));
-        let wanted: BTreeMap<&str, &str> = bare.chain(down).collect();
-        // A later loss is told again only after a good record, or once it is neither wanted
-        // here nor remembered: an agent that never came up is wanted and not remembered.
-        told.retain(|a| {
-            crate::starts::wanting(data, a).is_some()
-                && (wanted.contains_key(a.as_str()) || state.agents.remembers(a))
-        });
-        for (agent, how) in wanted {
-            let Some(why) = crate::starts::wanting(data, agent) else {
-                continue;
-            };
+        let mut wanted: BTreeMap<String, String> = bare
+            .chain(down)
+            .filter_map(|(a, how)| {
+                let why = crate::starts::wanting(data, a)?;
+                let text = format!(
+                    "{how}, and there is no good record of how it was started ({why}). Start it \
+                     again or hand its task on."
+                );
+                Some((a.to_string(), text))
+            })
+            .collect();
+        wanted.extend(cannot);
+        // A later loss is told again only after it was seen right (a good record, where that
+        // was what it wanted), or once it is neither wanted here nor remembered: an agent that
+        // never came up is wanted and not remembered.
+        told.retain(|a| wanted.contains_key(a) || (state.agents.remembers(a) && !fine.contains(a)));
+        let mut by_lead: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
+        for (agent, why) in &wanted {
             if told.contains(agent) {
                 continue;
             }
-            let leads = self.at_shell_leads(agent);
-            let text = format!(
-                "{agent} {how}, and there is no good record of how it was started ({why}): the \
-                 host cannot put it right or bring it back. Start it again or hand its task on."
-            );
-            let mut all = !leads.is_empty();
-            for to in leads {
-                let m = Known::MsgSent(MsgSent {
-                    to,
-                    kind: "BLOCKED".into(),
-                    reference: short(agent).into(),
-                    text: text.clone(),
-                    closes: Vec::new(),
-                    group: None,
-                });
-                all &= self.publish(self.presence(m)).await;
-            }
-            if all {
-                told.insert(agent.into());
+            for lead in self.at_shell_leads(agent) {
+                by_lead.entry(lead).or_default().push((agent, why));
             }
         }
+        let mut unsent: BTreeSet<&str> = BTreeSet::new();
+        for (lead, agents) in &by_lead {
+            let lines: Vec<String> = agents
+                .iter()
+                .map(|(agent, why)| format!("{agent}: {why}"))
+                .collect();
+            let m = Known::MsgSent(MsgSent {
+                to: lead.clone(),
+                kind: "BLOCKED".into(),
+                reference: match agents.as_slice() {
+                    [(one, _)] => short(one).into(),
+                    _ => "starts".into(),
+                },
+                text: format!(
+                    "the host cannot put right or bring back:\n{}",
+                    lines.join("\n")
+                ),
+                closes: Vec::new(),
+                group: None,
+            });
+            if !self.publish(self.presence(m)).await {
+                unsent.extend(agents.iter().map(|(a, _)| *a));
+            }
+        }
+        let named = by_lead.values().flatten().map(|(a, _)| *a);
+        told.extend(named.filter(|a| !unsent.contains(a)).map(str::to_string));
         looked.told.clone_from(&told);
         if told != before
             && let Err(e) = serde_json::to_vec(&told)
@@ -333,7 +377,7 @@ impl Host {
 
     /// What runs in `pane`. `None` when it cannot be read, or its session changed between the
     /// two looks around the arguments: they would not be one program's.
-    async fn in_pane(&self, pane: &str) -> Result<Option<InPane>, Silent> {
+    pub(super) async fn in_pane(&self, pane: &str) -> Result<Option<InPane>, Silent> {
         // Only herdr says how a program was started.
         if !self.cfg.mux.is_herdr() || !self.cfg.mux.has_processes(pane) {
             return Ok(None);

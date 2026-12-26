@@ -12,6 +12,9 @@ use crate::lean::{mcp_with, pane_config};
 use crate::program::Program;
 use crate::program::start::{BeforeBrief, before_brief, claude_setup};
 use crate::restart::{IDLE_BOUND_MIN, Move, Phase};
+use crate::right::Stage;
+
+mod right;
 
 /// The runs not yet answered, so a host that restarts knows which panes were cut off.
 const FILE: &str = "restarts.json";
@@ -47,6 +50,9 @@ struct Run {
     /// The command that brings the agent back by hand, once something was typed.
     #[serde(default)]
     recover: String,
+    /// The host's own, to put a bare program right: no request and no result of it (#2215).
+    #[serde(default)]
+    right: bool,
 }
 
 /// This host's restarts, by request id.
@@ -55,6 +61,8 @@ pub(crate) struct Runs {
     runs: BTreeMap<String, Run>,
     /// The ones a task of this process works on.
     live: HashSet<String>,
+    /// Where each agent's recovery is (#2215), kept in [`right::FILE`].
+    right: BTreeMap<String, Stage>,
 }
 
 impl Runs {
@@ -73,6 +81,7 @@ impl Runs {
         Self {
             runs,
             live: Default::default(),
+            right: right::load(dir),
         }
     }
 
@@ -218,6 +227,7 @@ impl Host {
                     pane: pane.unwrap_or_default(),
                     phase,
                     recover: String::new(),
+                    right: false,
                 };
                 r.runs.insert(id.clone(), run);
                 r.live.insert(id.clone());
@@ -240,6 +250,9 @@ impl Host {
             Err(Stop::Refuse(why)) => self.restart_end(&id, Move::Refuse(why)).await,
             Err(Stop::Fail(why)) => self.restart_end(&id, Move::Fail(why)).await,
             Err(Stop::Later) => {
+                if run.right {
+                    self.right_move(&run.agent, &crate::right::Move::Refused(id.clone()));
+                }
                 let mut r = self.restarts.lock().unwrap();
                 r.runs.remove(&id);
                 r.save(&self.cfg.data_dir);
@@ -271,6 +284,9 @@ impl Host {
             run
         };
         self.restart_answer(id).await;
+        if run.right {
+            return;
+        }
         let name = short(&run.agent);
         let tells: Vec<(String, &str, String)> = match &run.phase {
             Phase::Failed { why } => self
@@ -310,6 +326,9 @@ impl Host {
     async fn restart_answer(&self, id: &str) {
         let run = self.restarts.lock().unwrap().runs.get(id).cloned();
         let Some(run) = run else { return };
+        if run.right {
+            return self.right_ended(id).await;
+        }
         let name = short(&run.agent);
         let (outcome, text) = match &run.phase {
             Phase::Restarted => (
@@ -454,6 +473,10 @@ impl Host {
     }
 
     async fn restart_steps(&self, id: &str, agent: &str, pane: &str) -> Result<(), Stop> {
+        let right = self.restarts.lock().unwrap().runs.get(id).map(|r| r.right);
+        if right == Some(true) {
+            return self.right_steps(id, agent, pane).await;
+        }
         let mcp = match self.view() {
             Ok(v) => v.state.restarts.get(id).map(|r| r.request.mcp.clone()),
             Err(e) => return refuse(format!("the request cannot be read: {e:#}")),
@@ -820,6 +843,10 @@ mod tests {
         comes_back_as: Option<String>,
         start_ms: u64,
         prompts: Vec<String>,
+        /// The lines typed into the pane's shell.
+        lines: Vec<String>,
+        /// `/exit` ends the program and no shell comes to the front.
+        no_shell: bool,
         starts: Vec<Value>,
         keys: Vec<Value>,
         subs: Vec<std::sync::Arc<tokio::sync::Mutex<OwnedWriteHalf>>>,
@@ -875,7 +902,7 @@ mod tests {
                         true => json!([{ "pid": 7, "argv": argv, "cwd": self.cwd }]),
                         false => json!([]),
                     };
-                    let fg = if self.running { 7 } else { 1 };
+                    let fg = if self.running || self.no_shell { 7 } else { 1 };
                     json!({ "process_info": { "shell_pid": 1, "foreground_process_group_id": fg,
                         "foreground_processes": procs } })
                 }
@@ -915,6 +942,11 @@ mod tests {
                     json!({})
                 }
                 "agent.rename" => json!({}),
+                "pane.send_input" => {
+                    self.lines.push(p["text"].as_str().unwrap().to_string());
+                    json!({})
+                }
+                "pane.send_keys" | "pane.wait_for_output" => json!({}),
                 "agent.list" => json!({ "agents": [self.agent()] }),
                 // Refused, not silence: a new call of the host fails its test at once.
                 _ => return Err("unknown_method"),
@@ -1031,6 +1063,8 @@ mod tests {
             comes_back_as: None,
             start_ms: 0,
             prompts: Vec::new(),
+            lines: Vec::new(),
+            no_shell: false,
             starts: Vec::new(),
             keys: Vec::new(),
             subs: Vec::new(),
@@ -1180,6 +1214,218 @@ mod tests {
         let mut answered = Envelope::new(by(), "p", Known::SpawnResult(answer));
         answered.re = Some(id);
         f.append(answered.into_event());
+    }
+
+    /// A spawned `a` with its record, back up without the fleet's settings: what a
+    /// multiplexer's own resume leaves. Its profile is in `repo`.
+    async fn bare(change: impl FnOnce(&mut Fake)) -> (Fx, tempfile::TempDir) {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".agent-fleet")).unwrap();
+        std::fs::write(
+            repo.path().join(".agent-fleet/fleet.toml"),
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\nargs = [\"--verbose\"]\n\
+             env = { FOO = \"bar\" }\n[[rules]]\nprofile = \"p\"\n",
+        )
+        .unwrap();
+        let checkouts = [("o/r".to_string(), repo.path().to_path_buf())].into();
+        let f = fx_in(
+            |f| {
+                f.args = ["--resume", "s1"].map(String::from).into();
+                change(f);
+            },
+            checkouts,
+        )
+        .await;
+        spawned_into(&f, "w:1");
+        let settings = crate::tmpdir::dir(AGENT)
+            .unwrap()
+            .join("fleet-settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{}").unwrap();
+        let folder = f.fake.lock().unwrap().cwd.clone();
+        let record = crate::starts::Record {
+            agent: AGENT.into(),
+            kind: "claude".into(),
+            args: Some(vec!["--settings".into(), settings.to_string_lossy().into()]),
+            model: Some("opus".into()),
+            folder,
+            source: crate::starts::Source::Profile {
+                profile: "p".into(),
+                repo: "o/r".into(),
+            },
+            origin: crate::starts::Origin::Fleet,
+            fleet_session: Some("s1".into()),
+            ..Default::default()
+        };
+        crate::starts::save(&f.host.cfg.data_dir, &record);
+        (f, repo)
+    }
+
+    /// Passes of the scan until no run is left.
+    async fn passes(f: &Fx, looked: &mut crate::host::starts::Looked, n: usize) {
+        for _ in 0..n {
+            f.host.keep_starts(looked).await;
+            for _ in 0..600 {
+                if f.host.restarts.lock().unwrap().runs.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    fn stage(f: &Fx) -> Option<crate::right::Stage> {
+        f.host.restarts.lock().unwrap().right.get(AGENT).cloned()
+    }
+
+    #[tokio::test]
+    async fn a_bare_agent_is_started_again_with_its_variables_and_arguments_and_told_once() {
+        let (f, _repo) = bare(|_| {}).await;
+        passes(&f, &mut Default::default(), 2).await;
+        let fake = f.fake.lock().unwrap();
+        assert_eq!(fake.prompts, ["/exit"]);
+        assert_eq!(fake.starts.len(), 1);
+        let args = args_of(&fake.starts[0]);
+        assert_eq!(&args[..3], ["--resume", "s1", "--verbose"]);
+        assert!(
+            args.ends_with(&["--model".into(), "opus".into()]),
+            "{args:?}"
+        );
+        assert!(args.contains(&"--settings".into()), "{args:?}");
+        assert!(
+            fake.lines.iter().any(|l| l.contains("FOO=bar")),
+            "{:?}",
+            fake.lines
+        );
+        drop(fake);
+        assert_eq!(stage(&f), None);
+        let info = f.told("INFO");
+        assert_eq!(info.len(), 1, "{info:?}");
+        assert_eq!(info[0].to, AGENT);
+        assert!(f.told("BLOCKED").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_program_that_is_not_proved_the_fleets_is_named_to_the_lead_and_not_touched() {
+        let (f, _repo) = bare(|f| f.session = Some("another".into())).await;
+        let mut looked = Default::default();
+        passes(&f, &mut looked, 2).await;
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        let told = f.told("BLOCKED");
+        assert!(!told.is_empty());
+        assert!(told[0].text.contains("not the one proved"), "{told:?}");
+        passes(&f, &mut looked, 1).await;
+        assert_eq!(f.told("BLOCKED").len(), told.len());
+    }
+
+    #[tokio::test]
+    async fn one_that_is_not_at_rest_is_left_alone_and_stays_due() {
+        for change in [
+            (|f: &mut Fake| f.status = "working".into()) as fn(&mut Fake),
+            |f| f.typed = "half a line".into(),
+            |f| f.below = "dialog-after-exit".into(),
+        ] {
+            let (f, _repo) = bare(|f| {
+                change(f);
+                f.stays = f.below == "dialog-after-exit";
+            })
+            .await;
+            passes(&f, &mut Default::default(), 1).await;
+            assert!(f.fake.lock().unwrap().starts.is_empty());
+            assert!(matches!(
+                stage(&f),
+                Some(crate::right::Stage::Due { tries: 0, .. })
+            ));
+            assert!(f.host.restarts.lock().unwrap().runs.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn with_no_shell_left_after_exit_nothing_is_typed_and_the_hold_ends() {
+        let (f, _repo) = bare(|f| f.no_shell = true).await;
+        passes(&f, &mut Default::default(), 2).await;
+        let fake = f.fake.lock().unwrap();
+        assert!(fake.lines.is_empty(), "{:?}", fake.lines);
+        assert!(fake.starts.is_empty());
+        drop(fake);
+        assert!(!f.host.restart_holds("w:1"));
+        assert!(matches!(
+            stage(&f),
+            Some(crate::right::Stage::GivenUp { .. })
+        ));
+        assert!(
+            f.told("BLOCKED")
+                .iter()
+                .any(|m| m.text.contains("no shell"))
+        );
+    }
+
+    #[tokio::test]
+    async fn three_starts_that_fail_end_the_hold_and_tell_the_lead_the_way_back() {
+        let (f, _repo) = bare(|f| f.start_fails = true).await;
+        passes(&f, &mut Default::default(), 3).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 3);
+        assert!(!f.host.restart_holds("w:1"));
+        assert!(matches!(
+            stage(&f),
+            Some(crate::right::Stage::GivenUp { .. })
+        ));
+        let told = f.told("BLOCKED");
+        assert!(
+            told.iter().any(|m| m.text.contains("Recover it with")),
+            "{told:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_the_host_stopped_under_counts_as_a_try() {
+        let (f, _repo) = bare(|f| f.status = "working".into()).await;
+        let at = Utc::now();
+        for n in 1..=3 {
+            f.host.right_move(AGENT, &crate::right::Move::Seen(at));
+            f.host
+                .right_move(AGENT, &crate::right::Move::Begin("gone".into()));
+            f.host.right_move(AGENT, &crate::right::Move::Cut);
+            match stage(&f) {
+                Some(crate::right::Stage::Due { tries, .. }) => assert_eq!(tries, n),
+                other => assert!(n == 3, "{n}: {other:?}"),
+            }
+        }
+        assert_eq!(super::right::load(&f.host.cfg.data_dir).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_is_started_only_on_a_yes_from_the_seat() {
+        for (seat, started, said) in [
+            (None, true, false),
+            (
+                Some(
+                    r#"{"version":1,"attempt":"a","state":"agreed","session":"s",
+                "program":"claude","url":"u","token_file":"/t"}"#,
+                ),
+                false,
+                false,
+            ),
+            (Some("{"), false, true),
+        ] {
+            let (f, _repo) = bare(|_| {}).await;
+            let data = f.host.cfg.data_dir.clone();
+            let crate::starts::Read::Found(mut r) = crate::starts::read(&data, AGENT) else {
+                panic!("no record");
+            };
+            r.source = crate::starts::Source::Coordinator;
+            crate::starts::save(&data, &r);
+            if let Some(text) = seat {
+                std::fs::write(crate::seat::path(&data), text).unwrap();
+            }
+            passes(&f, &mut Default::default(), 2).await;
+            assert_eq!(
+                !f.fake.lock().unwrap().starts.is_empty(),
+                started,
+                "{seat:?}"
+            );
+            assert_eq!(!f.told("BLOCKED").is_empty(), said, "{seat:?}");
+        }
     }
 
     /// #2227: a coordinator's chat has no arguments to read. It ends no pass for the agents
@@ -1391,7 +1637,8 @@ mod tests {
         f.host.keep_starts(&mut looked).await;
         let first = f.told("BLOCKED");
         assert!(!first.is_empty(), "nobody was told");
-        assert!(first.iter().all(|m| m.text.starts_with(open)), "{first:?}");
+        let named = |m: &MsgSent| m.text.contains(open) && !m.text.contains(done);
+        assert!(first.iter().all(named), "{first:?}");
         // The next pass, and a host that started again.
         f.host.keep_starts(&mut looked).await;
         f.host.keep_starts(&mut Default::default()).await;
@@ -1895,6 +2142,7 @@ mod tests {
             pane: "w:1".into(),
             phase: Phase::AtShell,
             recover: "the command".into(),
+            right: false,
         };
         f.host.restarts.lock().unwrap().runs.insert(id.clone(), run);
         f.host.restarts.lock().unwrap().save(&f.host.cfg.data_dir);

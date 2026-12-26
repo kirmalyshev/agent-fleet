@@ -1,205 +1,33 @@
 //! Driving a pane: shell input, ctrl-c, the readiness probe and the confirmed setup lines, the
 //! agent start, the brief's send, and reading the screen.
 
-use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::json;
 
-use super::{Profile, blocking_screen, expand_tilde, input_box_shows, input_box_wait};
+use super::{Profile, blocking_screen, input_box_shows, input_box_wait};
 use crate::event::*;
 use crate::host::Host;
-use crate::mux::{FirstRun, Mux, herdr_call};
-pub(super) use crate::pane_shell::{
-    CONFIRM_TRIES, INPUT_RETRY_WAIT, INPUT_SETTLE, arithmetic_confirmation, not_started,
-    pane_input, pane_interrupt, pane_wait_marker, permanent_pane_error, program_missing,
-    screen_tail, screen_text, shell_alone,
+use crate::mux::{FirstRun, herdr_call};
+pub(super) use crate::pane_setup::env_arithmetic_guard;
+pub(crate) use crate::pane_setup::env_export_line;
+pub(super) use crate::pane_setup::{
+    check_env_files, goes_first, pane_identity, pane_ready, pane_run_confirmed, path_first_line,
+    profile_env, resolves_guard,
 };
-use crate::program::Program;
+#[cfg(test)]
+pub(super) use crate::pane_setup::{env_file_guard, env_file_line};
+#[cfg(test)]
+pub(super) use crate::pane_shell::arithmetic_confirmation;
+pub(super) use crate::pane_shell::{
+    not_started, pane_interrupt, program_missing, screen_tail, screen_text, shell_alone,
+};
 use crate::program::start::{BeforeBrief, before_brief};
-
-/// How early the kernel takes an agent when memory runs out (`oom_score_adj`, 0 to 1000): before
-/// the hub, the host, the multiplexer and the person's own programs, which stay at or near 0.
-const AGENT_SCORE: u32 = 500;
-/// An agent's command goes before the agent's program, so that the program survives it.
-const COMMAND_SCORE: u32 = 800;
-/// In the host's data folder: what a program's shell runs before each of its commands.
-const COMMAND_ENV: &str = "command-env.sh";
-
-/// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
-/// `HERDR_*` env); an Orca or tmux pane has no such env, so it is told its agent id and the
-/// instance.
-pub(super) fn pane_identity(mux: &Mux, agent: &str) -> BTreeMap<String, String> {
-    match mux.told_instance() {
-        None => BTreeMap::new(),
-        Some(instance) => BTreeMap::from([
-            ("AGENT_FLEET_AGENT".to_string(), agent.to_string()),
-            ("AGENT_FLEET_INSTANCE".to_string(), instance.to_string()),
-        ]),
-    }
-}
-
-/// One POSIX-shell export line for a profile's `env`, values quoted after tilde expansion.
-pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> String {
-    env.iter()
-        .map(|(name, value)| {
-            format!(
-                "{name}={}",
-                crate::cmdline::sh_quote(&expand_tilde(value, home))
-            )
-        })
-        .fold("export".to_string(), |line, assignment| {
-            format!("{line} {assignment}")
-        })
-}
-
-/// Puts `bin` first on the pane's `PATH`.
-pub(super) fn path_first_line(bin: &Path) -> String {
-    let bin = crate::cmdline::sh_quote(&bin.to_string_lossy());
-    format!("export PATH={bin}:\"$PATH\"")
-}
-
-/// Have the kernel take the agent in `pane` before the fleet itself when memory runs out, and
-/// the agent's commands before its program (#2216). What the pane's shell starts afterwards
-/// inherits it, so call this before the program starts. Nothing where the system has no such
-/// number. It limits nothing: it only says who goes first.
-pub(super) async fn goes_first(
-    sock: &Mux,
-    pane: &str,
-    agent: &str,
-    program: Option<&Program>,
-    data_dir: &Path,
-) -> Result<()> {
-    let Some(score) = crate::platform::FACTS.oom_score else {
-        return Ok(());
-    };
-    let env = match program.and_then(|p| p.start.command_env) {
-        Some(var) => Some((var, command_env_file(data_dir, score)?)),
-        None => None,
-    };
-    let (line, guard) = goes_first_line(score, env.as_ref().map(|(var, f)| (*var, f.as_path())));
-    pane_run_confirmed(sock, pane, agent, "out-of-memory order", &line, &guard).await
-}
-
-/// The pane's line for [`goes_first`], and the guard that it took. `env` is the program's
-/// variable and the file it is to name.
-fn goes_first_line(score: &str, env: Option<(&str, &Path)>) -> (String, String) {
-    // `>|`: a shell with `noclobber` set refuses `>` on a file that is there.
-    let mut line = format!("echo {AGENT_SCORE} >| \"{score}\"");
-    if let Some((var, file)) = env {
-        let file = crate::cmdline::sh_quote(&file.to_string_lossy());
-        // A file of the person's own stays; their agent's commands then rank as its program.
-        line += &format!(" && {{ [ -n \"${var}\" ] || export {var}={file}; }}");
-    }
-    let guard = output_guard(&format!("/bin/cat {score}"), &format!("{AGENT_SCORE}\n"));
-    (line, guard)
-}
-
-/// Write the file of [`COMMAND_ENV`] and say where it is. One for every agent of this host,
-/// rewritten in place, so there is nothing to remove later.
-fn command_env_file(data_dir: &Path, score: &str) -> Result<std::path::PathBuf> {
-    let file = data_dir.join(COMMAND_ENV);
-    // A name of its own: two spawns at once would else take each other's file.
-    let tmp = file.with_extension(format!("{}.tmp", ulid::Ulid::new()));
-    let text = format!("{{ echo {COMMAND_SCORE} >| \"{score}\"; }} 2>/dev/null || :\n");
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, &file))
-        .with_context(|| format!("write {}", file.display()))?;
-    Ok(file)
-}
-
-/// Arithmetic guard proving the pane's shell would start `file` for `name`: an alias, a function
-/// or another `PATH` entry in front of it fails the guard.
-pub(super) fn resolves_guard(name: &str, file: &Path) -> String {
-    output_guard(
-        &format!("command -v {name}"),
-        &format!("{}\n", file.display()),
-    )
-}
-
-/// Compares what `command` prints, as hex, with `said`; see [`env_arithmetic_guard`].
-fn output_guard(command: &str, said: &str) -> String {
-    let expr = crate::platform::FACTS.expr;
-    let bytes = format!("x:{said}y");
-    let expected = format!(
-        "h{}",
-        bytes
-            .bytes()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    );
-    let probe = format!(
-        "printf h; {{ printf x:; {command}; printf y; }} | /usr/bin/od -An -v -tx1 | /usr/bin/tr -d ' \\n'"
-    );
-    let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
-    format!("{g}{g}")
-}
-
-/// Arithmetic guards proving each exported variable is visible to a child process at its exact
-/// value. `printenv` is that child process: it sees only exported variables, without a shell
-/// rewriting shell-special names first. Its output is wrapped in `x:` and `y` sentinels (the final
-/// `y` keeps every newline of the value intact) and compared as `h` plus lowercase hex: some
-/// `expr` builds ignore whitespace in `=`, and the `h` keeps a numeric-looking hex string a
-/// string. `expr` prints `1` only when the output is exact and `0` otherwise. The comparison runs inside the arithmetic expansion itself: a terminal
-/// reply can split the print off the export, but cannot make the print skip it.
-pub(super) fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
-    env.iter()
-        .map(|(name, value)| {
-            let said = format!("{}\n", expand_tilde(value, home));
-            output_guard(&format!("/usr/bin/printenv {name}"), &said)
-        })
-        .collect()
-}
-
-/// Refuses a profile's `env_file` the pane must not be given: a file that is missing, not a
-/// regular file, open to other users, or holding no one-line value. An error names the variable
-/// and the path as configured, never anything read from the file.
-pub(super) fn check_env_files(env_file: &BTreeMap<String, String>, home: &Path) -> Result<()> {
-    for (name, path) in env_file {
-        crate::fleet_config::read_env_file(name, path, home)?;
-    }
-    Ok(())
-}
-
-/// The line that exports each `env_file` variable. The pane's shell reads the file itself, so the
-/// typed line, and so the screen and the shell's history, hold the path alone; `export` is a
-/// builtin, so no process is started with the value in its arguments. Tracing is switched off
-/// first: it would print the value.
-pub(super) fn env_file_line(env_file: &BTreeMap<String, String>, home: &Path) -> String {
-    let exports: Vec<String> = env_file
-        .iter()
-        .map(|(name, path)| {
-            let path = crate::cmdline::sh_quote(&expand_tilde(path, home));
-            format!("{name}=\"$(/bin/cat {path})\" && export {name}")
-        })
-        .collect();
-    format!("set +x +v; {}", exports.join(" && "))
-}
-
-/// Arithmetic guards proving a child process sees each `env_file` variable with its file's value.
-/// Unlike [`env_arithmetic_guard`] no form of the value is typed: the shell compares the two
-/// itself, with the builtin `test`.
-pub(super) fn env_file_guard(env_file: &BTreeMap<String, String>, home: &Path) -> String {
-    env_file
-        .iter()
-        .flat_map(|(name, path)| {
-            let path = crate::cmdline::sh_quote(&expand_tilde(path, home));
-            let child = format!("\"$(/usr/bin/printenv {name})\"");
-            let g = format!(
-                " + 0/$(test -n {child} && test {child} = \"$(/bin/cat {path})\" && echo 1 || echo 0)"
-            );
-            [g.clone(), g]
-        })
-        .collect()
-}
 
 /// `agent.start` retries on `agent_pane_busy`: a fresh pane's shell needs a moment first.
 const BUSY_TRIES: u32 = 10;
 const BUSY_WAIT: Duration = Duration::from_secs(2);
-const READY_PROBES: u32 = 30;
-const READY_WAIT: Duration = Duration::from_secs(60);
 /// The brief is sent only once an agent that never went `working` is re-sent to.
 const STARTED: [&str; 3] = ["working", "blocked", "done"];
 
@@ -211,111 +39,6 @@ pub(super) fn mangled_start(kind: &str, screen: &str) -> bool {
         .lines()
         .map(str::trim_end)
         .any(|l| l.ends_with('~') && l.contains(kind))
-}
-
-fn readiness_probe(agent: &str, attempt: u32) -> (String, String) {
-    arithmetic_confirmation(agent, "ready", attempt, "")
-}
-
-fn confirmed_line(
-    agent: &str,
-    use_: &str,
-    attempt: u32,
-    setup: &str,
-    arithmetic_guard: &str,
-) -> (String, String) {
-    let (marker, print) = arithmetic_confirmation(agent, use_, attempt, arithmetic_guard);
-    let line = if setup.is_empty() {
-        print
-    } else {
-        format!("{setup} && {print}")
-    };
-    (marker, line)
-}
-
-/// Wait until the pane's shell has executed one complete disposable probe, then let it consume
-/// whatever startup input was already queued and ctrl-c the resulting partial line. No ctrl-c is
-/// sent before that first success: a shell still running its startup files may be slow, and
-/// interrupting startup can remove the very PATH/environment setup the agent needs. The ctrl-c
-/// is proved taken (`pane_interrupt`) before anything else is typed.
-pub(super) async fn pane_ready(sock: &Mux, pane: &str, agent: &str) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + READY_WAIT;
-    let mut err = anyhow!("pane readiness probe never ran");
-    for attempt in 0..READY_PROBES {
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        let (marker, probe) = readiness_probe(agent, attempt);
-        match pane_input(sock, pane, &probe).await {
-            Err(e) if permanent_pane_error(&e) => {
-                return Err(e.context("readiness probe rejected permanently"));
-            }
-            Err(e) => {
-                err = e;
-                tokio::time::sleep(INPUT_RETRY_WAIT).await;
-                continue;
-            }
-            Ok(()) => {}
-        }
-        match pane_wait_marker(sock, pane, &marker).await {
-            Ok(()) => {
-                tokio::time::sleep(INPUT_SETTLE).await;
-                pane_interrupt(sock, pane, agent)
-                    .await
-                    .context("ctrl-c after the readiness probe")?;
-                return Ok(());
-            }
-            Err(e) if permanent_pane_error(&e) => {
-                return Err(e.context("readiness wait rejected permanently"));
-            }
-            Err(e) => err = e,
-        }
-    }
-    Err(err.context("the pane's shell never answered the readiness probe"))
-}
-
-/// Run one shell setup line and require its own arithmetic confirmation before believing it.
-/// `unset_env` is security-relevant: herdr accepting the bytes is not enough, because a late
-/// terminal-control reply can still corrupt or consume the line after readiness. On a timeout the
-/// whole line is cleared and retried. `env` is correctness-relevant the same way. The caller's
-/// operations are idempotent, so a partial or
-/// corrupted attempt is corrected by a later one; the confirmation defines what must be true.
-pub(super) async fn pane_run_confirmed(
-    sock: &Mux,
-    pane: &str,
-    agent: &str,
-    use_: &str,
-    setup: &str,
-    arithmetic_guard: &str,
-) -> Result<()> {
-    let mut err = anyhow!("confirmed shell setup never ran");
-    for attempt in 0..CONFIRM_TRIES {
-        if attempt > 0 {
-            pane_interrupt(sock, pane, agent)
-                .await
-                .with_context(|| format!("ctrl-c before the retry of {use_}"))?;
-        }
-        let (marker, line) = confirmed_line(agent, use_, attempt, setup, arithmetic_guard);
-        match pane_input(sock, pane, &line).await {
-            Err(e) if permanent_pane_error(&e) => {
-                return Err(e.context("shell setup rejected permanently"));
-            }
-            Err(e) => {
-                err = e;
-                tokio::time::sleep(INPUT_RETRY_WAIT).await;
-                continue;
-            }
-            Ok(()) => {}
-        }
-        match pane_wait_marker(sock, pane, &marker).await {
-            Ok(()) => return Ok(()),
-            Err(e) if permanent_pane_error(&e) => {
-                return Err(e.context("shell setup confirmation rejected permanently"));
-            }
-            Err(e) => err = e,
-        }
-    }
-    Err(err.context(format!("the pane's shell never confirmed {use_}")))
 }
 
 pub(super) async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Result<()> {
@@ -509,6 +232,11 @@ pub(super) async fn brief_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mux::Mux;
+    use crate::pane_setup::*;
+    use crate::pane_shell::permanent_pane_error;
+    use std::collections::BTreeMap;
+    use std::path::Path;
 
     #[test]
     fn a_gone_orca_terminal_is_a_permanent_pane_error() {
