@@ -180,6 +180,17 @@ pub struct Book {
     pub entries: BTreeMap<String, Entry>,
 }
 
+/// How much of a note a refusal quotes, in characters: it has to fit a phone's screen.
+const QUOTED: usize = 80;
+
+/// A refusal, with why where there is something to name.
+pub(crate) fn because(refused: &str, why: Option<String>) -> String {
+    match why {
+        Some(why) => format!("{refused}: {why}"),
+        None => refused.into(),
+    }
+}
+
 impl Book {
     /// The state and the decisions of a log.
     pub fn fold<'a>(events: impl IntoIterator<Item = &'a Event>) -> (State, Book) {
@@ -238,20 +249,33 @@ impl Book {
         (e.goal.as_deref()).or_else(|| task().and_then(|t| s.goal_of(t)))
     }
 
-    /// Why `id` does not hold, naming the note in the way.
-    pub fn in_the_way(&self, id: &str) -> String {
+    /// Why `id` does not hold, naming the note in the way, with that note's id for an agent
+    /// (`ids`); `None` where `id` does hold, so nothing is in its way.
+    pub fn in_the_way(&self, id: &str, ids: bool) -> Option<String> {
         let Some(e) = self.entries.get(id) else {
-            return "there is no decision by that id".into();
+            return Some("there is no decision by that id".into());
         };
         let by = match &e.standing {
-            Standing::Struck { .. } => return "it is struck out".into(),
+            Standing::Struck { .. } => return Some("it is struck out".into()),
             Standing::Corrected { by } => Some(by.as_str()),
             Standing::Stands => self.in_force(&e.line, None),
         };
-        match by.and_then(|by| Some((by, self.entries.get(by)?))) {
-            Some((by, x)) => format!("\"{}\" ({by}) holds in its place", x.words),
-            None => "it is marked a question or a comment".into(),
+        if by == Some(id) {
+            return None;
         }
+        let Some((by, x)) = by.and_then(|by| Some((by, self.entries.get(by)?))) else {
+            return Some("it is marked a question or a comment".into());
+        };
+        let words = match x.words.char_indices().nth(QUOTED) {
+            Some((cut, _)) => format!("{}…", &x.words[..cut]),
+            None => x.words.clone(),
+        };
+        let named = if ids {
+            format!(" ({by})")
+        } else {
+            String::new()
+        };
+        Some(format!("\"{words}\"{named} holds in its place"))
     }
 
     /// The project of an entry now: its goal can have moved to another since it was written.
@@ -478,10 +502,8 @@ impl Book {
         let mut old = None;
         if let Some(id) = &d.corrects {
             let Some(entry) = self.entries.get(id).filter(|_| self.holds(id)) else {
-                let why = self.in_the_way(id);
-                return Err(format!(
-                    "only a decision that holds can be corrected: {why}"
-                ));
+                let why = self.in_the_way(id, true);
+                return Err(because("only a decision that holds can be corrected", why));
             };
             // The id of the note is not known yet; the fold names it.
             let correct = StandingEvent::Correct { by: "" };
@@ -508,8 +530,8 @@ impl Book {
             if d.corrects.as_ref() == Some(target)
                 || self.in_force(&to.line, d.corrects.as_deref()) != Some(target.as_str())
             {
-                let why = self.in_the_way(target);
-                return Err(format!("only a decision that holds can be changed: {why}"));
+                let why = self.in_the_way(target, true);
+                return Err(because("only a decision that holds can be changed", why));
             }
             if to.whose() == Whose::Agent {
                 return Err("an answer of an agent is no decision of the operator".into());

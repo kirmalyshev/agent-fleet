@@ -674,8 +674,19 @@ fn a_refusal_names_the_note_in_the_way_and_a_goals_lead_hears_of_a_chat_answer()
         now(),
         json!({"do": "strike", "note": first}),
     ));
+    // A person's press quotes the note in the way, and names no id.
     assert!(
-        refused.contains("\"two\"") && refused.contains(&second),
+        refused.contains("\"two\"") && !refused.contains(&second),
         "{refused}"
     );
+    let long = "é日🙂".repeat(100);
+    let third = lead_says(&mut h, note(&long, Some(second)));
+    let strike = json!({"do": "strike", "note": first});
+    let refused = why(press(&mut h, "p2", now(), strike));
+    let quoted: String = long.chars().take(80).collect();
+    let end = format!(": \"{quoted}…\" holds in its place");
+    assert!(refused.ends_with(&end), "{refused}");
+    let book = h.book().unwrap();
+    assert!(book.in_the_way(&first, true).unwrap().contains(&third));
+    assert_eq!(book.in_the_way(&third, true), None);
 }

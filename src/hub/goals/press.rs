@@ -28,7 +28,7 @@ use crate::event::{
     GoalMoved, GoalOutcome, GoalReopened, GoalReturned, Known, MsgSent, TaskGoalSet,
     over_goal_limit,
 };
-use crate::state::decisions::{Book, Entry, Kind, Standing};
+use crate::state::decisions::{Book, Entry, Kind, Standing, because};
 use crate::state::{Goal, GoalPhase, State};
 
 /// How many presses are remembered, so a retried one is taken once.
@@ -733,8 +733,8 @@ impl Hub {
         now: DateTime<Utc>,
     ) -> Result<Value, Refused> {
         if !self.book()?.can_strike(note) {
-            let why = self.book()?.in_the_way(note);
-            let refused = format!("only a note that holds can be struck out: {why}");
+            let why = self.book()?.in_the_way(note, false);
+            let refused = because("only a note that holds can be struck out", why);
             return Err(conflict(&refused));
         }
         let strike = Known::DecisionStruck(DecisionStruck {});
@@ -759,8 +759,8 @@ impl Hub {
         let note = note.clone();
         if !book.can_undo(&note) {
             let changed = book.entries.get(&note).and_then(|e| e.changes.as_deref());
-            let why = book.in_the_way(changed.unwrap_or_default());
-            return Err(conflict(&format!("what it changed no longer holds: {why}")));
+            let why = book.in_the_way(changed.unwrap_or_default(), false);
+            return Err(conflict(&because("what it changed no longer holds", why)));
         }
         let restored = Known::DecisionRestored(DecisionRestored {});
         let coordinator = self.write_on(
