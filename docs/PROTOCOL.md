@@ -809,8 +809,8 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/files/<file>` | one attached file, for any fleet token, as a picture or `text/plain` with `nosniff`; `404` for a name the hub does not have |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given. Gzip-encoded when the client accepts it, with a strong `ETag` from its content (one per encoding) and `Cache-Control: no-cache`: a browser asks each time and gets `304` while the page is the same. The page sends its first `/board` request before its script has loaded. The hub writes the page's own name into it; when `Board-Page` names another, the open board says that a new version is ready and offers Refresh, which fetches `/` past the browser's copy before it reloads. It asks once: if the page it then gets is still the old one, it says so and offers no button |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
-| `POST` | `/ui/code` | `{code}`: a new one-time sign-in code (see The board); shared token only |
-| `POST` | `/ui/sign-in` | `{code}`: `200 {token}` with `Cache-Control: no-store`, the shared token for the code. No `Authorization` header. `403` without an `Origin` naming the request's own `Host` (the code stays good), `410` for a code used, ended or unknown |
+| `POST` | `/ui/code` | `{code}`: a new one-time sign-in code (see The board); shared token only. With `{here: true}` in the request the code is bound to the user of this connection |
+| `POST` | `/ui/sign-in` | `{code}`: `200 {token}` with `Cache-Control: no-store`, the shared token for the code. No `Authorization` header. `403` without an `Origin` naming the request's own `Host` (the code stays good), `409` for a code bound to another user (it stays good), `410` for a code used, ended or unknown |
 | `GET` | `/ui/fleet` | `{name}`: the fleet's instance name, for the sign-in page. No `Authorization` header. `404` unless the connection and `Host` are both loopback and no `Forwarded` or `X-Forwarded-For` header is there |
 | `POST` | `/phones/pair` | `{link, minutes}`: a new pairing code (see Phones); shared token only. `409` when the hub listens for no phones, or while pairing is paused |
 | `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
@@ -4564,8 +4564,13 @@ link. A code wins over an earlier sign-in of that browser; when it fails, that s
 Whoever opens the address first, and reaches the hub, is signed in as the operator. That holds
 also for `ui` at the machine's own screen: another user of the same computer (not people on the
 network) can read the code in the opener's arguments and use it before the browser does. They are then signed in for good, and
-you are not. This is better than a token readable there at any time (one race within minutes),
-and it is not closed.
+you are not. So `ui` and `setup` ask for a code for this computer (`{here: true}`; `ui --link`
+does not): the hub takes it only from a connection of the same user as the one that asked, and a
+refused try does not use it up (#2209). It binds one only when the request comes straight over
+loopback (no `Forwarded` / `X-Forwarded-For`) and the system names the connection's user: on
+Linux, from `/proc/net/tcp`. A bound code is refused to a connection whose user cannot be read,
+whatever its headers say. A Mac names none, so there, as with a hub on another computer, the race
+is not closed. Under WSL `ui` asks for no bound code.
 
 `ui --link` prints such an address, for a chat. It refuses a fleet agent other than a root
 coordinator, known by the identity in its environment (a role or a spawn record) or, in T3 Code,

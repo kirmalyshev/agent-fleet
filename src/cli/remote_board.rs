@@ -150,7 +150,7 @@ pub(crate) async fn link(ctx: &Ctx, hub: &str) -> Result<()> {
              a person's own chat may have it in its transcript: ask them"
         );
     }
-    let code = sign_in_code(hub, &read_token(ctx)?, &ctx.cli.instance)
+    let code = sign_in_code(hub, &read_token(ctx)?, &ctx.cli.instance, false)
         .await?
         .context("this hub is older than sign-in links: update it")?;
     println!(
@@ -305,7 +305,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hub = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        assert_eq!(sign_in_code(&hub, "t", "default").await.unwrap(), None);
+        assert_eq!(
+            sign_in_code(&hub, "t", "default", false).await.unwrap(),
+            None
+        );
     }
 
     #[test]

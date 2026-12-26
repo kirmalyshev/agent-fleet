@@ -2163,8 +2163,8 @@ pub async fn serve(
     for l in listeners {
         let app = app.clone();
         set.spawn(async move {
-            let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-            axum::serve(at_once(l), app).await
+            let app = app.into_make_service_with_connect_info::<link::Ends>();
+            axum::serve(AtOnce(l), app).await
         });
     }
     for a in late {
@@ -2174,8 +2174,8 @@ pub async fn serve(
                 tokio::time::sleep(LATE_BIND_RETRY).await;
                 if let Ok(l) = tokio::net::TcpListener::bind(a).await {
                     eprintln!("agent-fleet hub: now also listening on http://{a}");
-                    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
-                    return axum::serve(at_once(l), app).await;
+                    let app = app.into_make_service_with_connect_info::<link::Ends>();
+                    return axum::serve(AtOnce(l), app).await;
                 }
             }
         });
@@ -2186,17 +2186,25 @@ pub async fn serve(
     Ok(())
 }
 
-/// Each message leaves as it is written. A pane writes several small ones in a row, and held back
-/// for the reader's acknowledgement a frame would wait tens of milliseconds behind the word before
-/// it (#1855).
-fn at_once(
-    listener: tokio::net::TcpListener,
-) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
-    use axum::serve::ListenerExt;
-    listener.tap_io(|stream| {
+/// The hub's listener. Each message leaves as it is written. A pane writes several small ones in
+/// a row, and held back for the reader's acknowledgement a frame would wait tens of milliseconds
+/// behind the word before it (#1855). A type of its own, for `link::Ends` to be read from it.
+struct AtOnce(tokio::net::TcpListener);
+
+impl axum::serve::Listener for AtOnce {
+    type Io = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, peer) = axum::serve::Listener::accept(&mut self.0).await;
         // A socket that refuses is only slower.
         let _ = stream.set_nodelay(true);
-    })
+        (stream, peer)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
 }
 
 /// Prints the board's Inbox address for every ask that lands there, and with `[hub] open_asks`

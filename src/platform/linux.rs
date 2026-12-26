@@ -1,13 +1,14 @@
 //! Linux: `/proc`, systemd and the XDG folders.
 
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 
 use super::procfs::{
-    parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, service_unit, stat_zombie,
-    unless_own,
+    parse_btime, parse_glance, parse_meminfo, parse_mounts, parse_stat, service_unit, socket_user,
+    stat_zombie, unless_own,
 };
 use super::{BootStart, Facts, Glance, Memory, Proc, Services};
 
@@ -27,6 +28,15 @@ pub(super) const FACTS: Facts = Facts {
 
 fn text(path: &str) -> Option<String> {
     std::fs::read_to_string(path).ok()
+}
+
+pub(crate) fn peer_user(peer: SocketAddr, local: SocketAddr) -> Option<u32> {
+    // A read of a table may miss a row while others change: it is looked at more than once.
+    (0..3).find_map(|_| {
+        ["/proc/net/tcp", "/proc/net/tcp6"]
+            .iter()
+            .find_map(|table| socket_user(&text(table)?, peer, local))
+    })
 }
 
 fn of(pid: u32, file: &str) -> Option<String> {
@@ -248,4 +258,19 @@ pub fn frees_its_blocks(p: &Path) -> bool {
 
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
+}
+
+#[cfg(test)]
+mod peer_tests {
+    #[test]
+    fn a_connection_of_this_process_is_this_users_and_a_closed_one_nobodys() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, peer) = listener.accept().unwrap();
+        let ends = (peer, server.local_addr().unwrap());
+        let me = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        assert_eq!(super::peer_user(ends.0, ends.1), Some(me));
+        drop(client);
+        assert_eq!(super::peer_user(ends.0, ends.1), None);
+    }
 }
