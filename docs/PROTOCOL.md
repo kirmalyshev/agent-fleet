@@ -4063,7 +4063,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    `AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>`, `AGENT_FLEET_MERGE_BASE=<sha of the fetched origin/<base>>` (#1084) and, when given, `AGENT_FLEET_ALLOW_PIN_REWIND`, in its
    own process group; exit 0 passes, 60 min kills the group. Its exit status is the verdict: output a process it left still holds is read for 5 s more, then that process is named, and the group is killed only when one of them is still in it (#1487; the rebuild script the same). Without a gate: `gh pr checks
    --required`, waited on while they run (9 min); each must `pass` or be `skipping` and at least
-   one must pass; anything else refuses. One exception (#320): a required check in the `cancel`
+   one must pass; anything else refuses. With a gate or without, every name the base's protection
+   and rulesets require must be listed: GitHub lists a check once its job exists, so one that needs
+   other jobs comes late, and is waited for (never listed, it refuses and is named). One exception (#320): a required check in the `cancel`
    bucket whose job record shows no step ever ran (cancelled in the runner queue or while the
    runner set up) is re-run once through GitHub Actions (`POST repos/<repo>/actions/jobs/<job>/rerun`,
    so `merge` can write to GitHub Actions here) and then awaited like any running check. A job
