@@ -90,6 +90,10 @@ pub fn program_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
+pub(crate) fn user_services() -> super::UserServices {
+    super::UserServices::Absent
+}
+
 pub fn service_files(_: &Path, _: Option<PathBuf>, _: &str) -> Vec<(PathBuf, String)> {
     Vec::new()
 }

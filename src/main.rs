@@ -83,6 +83,7 @@ mod scan;
 mod scorecard;
 mod scratch_host;
 mod seat;
+mod service_unit;
 mod setup;
 mod shipped;
 mod shown;
@@ -492,6 +493,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         session,
         port,
         agreed,
+        service,
     } = &cli.cmd
     {
         let answers = cli::onboard::Answers {
@@ -502,6 +504,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             session: session.clone(),
             port: *port,
             agreed: agreed.clone(),
+            service: *service,
         };
         let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;
