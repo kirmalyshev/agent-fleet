@@ -1145,6 +1145,7 @@ async fn run_spawn(
     );
     made.recorded = true;
     let mut tries = 0;
+    let started = Utc::now();
     let sent = loop {
         agent_start(host, &r.name, &prof, pane).await?;
         let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
@@ -1161,6 +1162,12 @@ async fn run_spawn(
             continue;
         }
         break sent;
+    };
+    // The screen is a guess at what the agent did; a role it declared since is its own word.
+    let sent = match sent {
+        Ok(Brief::Taken { .. } | Brief::Blocked { .. }) => sent,
+        _ if declared_role(host, &r.agent, started).await => Ok(Brief::Taken { n: 1 }),
+        _ => sent,
     };
     // Read after the brief either way: an agent the brief reached may still sit on a startup
     // screen that never lets it run.
@@ -1191,6 +1198,17 @@ async fn run_spawn(
         pane: made.pane.clone().unwrap_or_default(),
         worktree: answer_wt,
         branch: other_branch,
+    })
+}
+
+/// Whether `agent` has declared a role of its own since `since`: the host writes one only after
+/// a spawn's success.
+async fn declared_role(host: &Host, agent: &str, since: DateTime<Utc>) -> bool {
+    host.client.state().await.is_ok_and(|state| {
+        state
+            .roles
+            .get(agent)
+            .is_some_and(|role| role.by == agent && role.since >= since)
     })
 }
 
@@ -6382,6 +6400,46 @@ profile = "devin"
         )
         .await;
         result(&host).unwrap().error.unwrap()
+    }
+
+    /// The screen showed no sign of the brief, and the agent has already said what it is.
+    #[tokio::test]
+    async fn a_role_the_agent_declared_counts_as_the_brief_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, _stub) = run_hubbed(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                (
+                    "pane.read",
+                    vec![json!({"result": {"read": {"text": "?"}}})],
+                ),
+            ],
+        )
+        .await;
+        let r = req(None);
+        let role = Known::AgentRole(AgentRole {
+            agent: r.agent.clone(),
+            level: Some(Level::Implementer),
+            lead: None,
+            domain: None,
+        });
+        let own = Actor {
+            id: r.agent.clone(),
+            ..actor()
+        };
+        // Stamped after the attempt began, which is all the host compares.
+        let mut said = Envelope::new(own, "p", role);
+        said.ts = Utc::now() + chrono::Duration::minutes(1);
+        host.client.write(&said).await.unwrap();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let done = result(&host).unwrap();
+        assert!(done.ok, "{:?}", done.error);
     }
 
     #[tokio::test]

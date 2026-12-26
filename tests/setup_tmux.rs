@@ -1,0 +1,137 @@
+//! `agent-fleet setup` on a tmux machine, to a coordinator that is up: a real tmux, a HOME and a
+//! server of its own, stand-ins for the agent program and `gh`.
+
+#![cfg(unix)]
+
+#[allow(dead_code)]
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// Shows a prompt box, and what is typed as work taken. Its shell is named `claude`: a host
+/// knows an agent by its process's name.
+const CLAUDE: &str = r#"#!SHELL
+case "$*" in
+  "auth status") echo '{"loggedIn": true}'; exit 0 ;;
+  --version) echo "1.0.0 (stand-in)"; exit 0 ;;
+esac
+box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
+box
+while IFS= read -r line; do
+  while IFS= read -r -t 0.2 more; do line=$more; done
+  clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box; sleep 1; clear; printf '%s\n' "$line"; box
+done
+"#;
+
+struct Home {
+    dir: tempfile::TempDir,
+    port: u16,
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = self.command("tmux").args(["kill-server"]).output();
+    }
+}
+
+impl Home {
+    fn at(&self, at: &str) -> PathBuf {
+        self.dir.path().join(at)
+    }
+
+    /// Nothing of the caller's: not its fleet, not its tmux.
+    fn command(&self, program: &str) -> Command {
+        let tmux = std::env::var_os("PATH")
+            .and_then(|p| std::env::split_paths(&p).find(|d| d.join("tmux").is_file()))
+            .map_or_else(String::new, |d| format!(":{}", d.display()));
+        let bin = self.at("bin");
+        let mut c = Command::new(program);
+        c.env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin{tmux}", bin.display()))
+            .env("HOME", self.at("h"))
+            .env("AGENT_FLEET_CONFIG_DIR", self.at("cfg"))
+            .env("AGENT_FLEET_HOME", self.at("data"))
+            .env("TMUX_TMPDIR", self.at("t"))
+            .env("SHELL", "/bin/bash")
+            .env("TERM", "xterm")
+            // Empty, as a service or a bare shell may have it: tmux then writes `_` for a tab
+            // and for every character past ASCII unless it is told otherwise (#1901).
+            .env("LANG", "")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(self.at("repo"));
+        if program == "tmux" {
+            c.args(["-L", "agent-fleet-default"]);
+        }
+        c
+    }
+
+    fn setup(&self) -> Output {
+        self.command(env!("CARGO_BIN_EXE_agent-fleet"))
+            .args([
+                "setup",
+                "--program",
+                "claude",
+                "--port",
+                &self.port.to_string(),
+            ])
+            .output()
+            .unwrap()
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git").current_dir(dir).args(args).status();
+    assert!(ok.unwrap().success(), "git {args:?}");
+}
+
+#[test]
+fn setup_on_tmux_ends_with_a_coordinator_up() {
+    if Command::new("tmux").arg("-V").output().is_err() {
+        eprintln!("skipped: no tmux");
+        return;
+    }
+    // A short folder: tmux's socket path has a limit.
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port();
+    let home = Home { dir, port };
+    for sub in ["bin", "sh", "h", "t", "cfg", "repo"] {
+        std::fs::create_dir(home.at(sub)).unwrap();
+    }
+    let shell = home.at("sh/claude");
+    std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
+    let claude = CLAUDE.replacen("SHELL", &shell.to_string_lossy(), 1);
+    common::write_script(&home.at("bin/claude"), &claude);
+    common::write_script(&home.at("bin/gh"), "#!/bin/sh\necho '[]'\n");
+    let repo = home.at("repo");
+    git(&repo, &["init", "-q"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", "https://github.com/o/r.git"],
+    );
+    // The machine file of a tmux machine, as `init` writes it: it names no session.
+    let init = home
+        .command(env!("CARGO_BIN_EXE_agent-fleet"))
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "{init:?}");
+    let file = home.at("cfg/fleet.toml");
+    let written = std::fs::read_to_string(&file).unwrap();
+    let roomy = "mux = \"tmux\"\nmax_load_per_core = 100000.0\nmin_disk_free_gb = 0\n\
+                 min_memory_free_gb = 0\n";
+    std::fs::write(&file, format!("{roomy}{written}")).unwrap();
+
+    let out = home.setup();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("the coordinator is up"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.starts_with("session = \"fleet\"\n"), "{written}");
+}
