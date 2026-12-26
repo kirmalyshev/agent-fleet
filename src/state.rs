@@ -86,6 +86,10 @@ pub struct State {
     /// Id of the last event folded in.
     pub last: Option<String>,
     pub hosts: BTreeMap<String, Host>,
+    /// The repositories, in lower case, whose issues and pull requests are numbered apart
+    /// ([`State::numbers_apart`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub numbers_apart: BTreeSet<String>,
     #[serde(flatten)]
     #[schemars(with = "crate::presence::Wire")]
     pub agents: Agents,
@@ -2399,6 +2403,17 @@ impl State {
                     && old.breakdown_at == new.breakdown_at
                 {
                     new.breakdown = old.breakdown.clone();
+                }
+                // Only a host that says anything of it changes what is known of its repositories.
+                if let Some(apart) = &d.numbers_apart {
+                    for repo in &d.repos {
+                        let key = repo.to_ascii_lowercase();
+                        if apart.iter().any(|a| a.eq_ignore_ascii_case(repo)) {
+                            self.numbers_apart.insert(key);
+                        } else {
+                            self.numbers_apart.remove(&key);
+                        }
+                    }
                 }
                 self.hosts.insert(
                     d.host.clone(),
@@ -6853,6 +6868,7 @@ mod tests {
                 ActorKind::Host,
                 Known::HostHealth(Box::new(HostHealth {
                     host: "h".into(),
+                    numbers_apart: None,
                     disk_free: 1,
                     disk_total: 2,
                     agents: 0,
@@ -7072,6 +7088,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    numbers_apart: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7377,6 +7394,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    numbers_apart: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7432,6 +7450,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    numbers_apart: None,
                     claude_untrusted: None,
                     commit: Some("aaa".into()),
                     behind_since: None,
@@ -7492,6 +7511,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                numbers_apart: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -7597,6 +7617,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                numbers_apart: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -7652,6 +7673,7 @@ mod tests {
     fn host_health_carries_the_commit() {
         let health = Known::HostHealth(Box::new(HostHealth {
             host: "h1".into(),
+            numbers_apart: None,
             disk_free: 1,
             disk_total: 2,
             agents: 0,
