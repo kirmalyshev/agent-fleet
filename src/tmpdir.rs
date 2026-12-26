@@ -85,8 +85,8 @@ pub fn export_line(dir: &Path) -> String {
 pub fn remove(dir: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        // SAFETY: no arguments, never fails.
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // SAFETY: no arguments, never fails.
             remove_as(dir, unsafe { libc::geteuid() })
         }
         r => r,
