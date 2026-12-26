@@ -2612,6 +2612,28 @@ chmod +x "$root/bin/agent-fleet"
         sh(origin, &["tag", name]);
     }
 
+    /// What `release-build.yml` leaves behind is what a Mac on releases asks for.
+    #[tokio::test]
+    async fn a_mac_on_releases_takes_a_release_by_the_mark_the_release_leaves() {
+        let workflow = include_str!("../.github/workflows/release-build.yml");
+        for part in [
+            "tag=\"build-$GITHUB_SHA\"",
+            "gh release create \"$tag\" agent-fleet-*",
+        ] {
+            assert!(workflow.contains(part), "{part}");
+        }
+        let (_t, origin, clone, exe) = fixture();
+        let a = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let head = sh(&origin, &["rev-parse", "HEAD"]);
+        tag(&origin, "0.1.3");
+        let mac = Takes::Release { built: true };
+        let take = || update_waiting(&clone, &exe, Some(&a), LOCK_WAIT, mac);
+        assert_eq!(take().await.unwrap(), Outcome::Current(a.clone()));
+        tag(&origin, &format!("build-{head}"));
+        assert_eq!(take().await.unwrap(), Outcome::Replaced(head));
+    }
+
     #[tokio::test]
     async fn a_host_that_follows_releases_takes_the_highest_one_after_its_commit_and_no_other() {
         let (_t, origin, clone, exe) = fixture();

@@ -1253,6 +1253,11 @@ pub struct HostHealth {
     /// nothing, so no reviewer is moved there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
+    /// Of `repos`, the ones whose forge numbers issues and pull requests apart, so `#<n>` is an
+    /// issue there and a pull request `#pr<n>`. Absent says nothing of any; no writer sets it
+    /// yet (wire rule, step 1, #2141).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub numbers_apart: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<HostStats>,
     /// The commit the host's binary was built from; absent when built outside a git checkout.

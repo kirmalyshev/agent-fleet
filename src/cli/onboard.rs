@@ -506,14 +506,14 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
     // A fleet.toml that cannot be read is said under Settings; the default one is looked for.
     let mux = fleet_config::mux_kind(&dir).unwrap_or_default();
     let looked = look_at_fleet(ctx, &dir).await?;
+    let mut needed = setup::needed(Some(mux));
+    if crate::forge::no_connected_repo_on_github() {
+        needed.retain(|program| *program != "gh");
+    }
     let mut report = Report(vec![
         (
             "Programs",
-            programs(
-                &setup::needed(Some(mux)),
-                &setup::missing(&path, Some(mux)),
-                &agents,
-            ),
+            programs(&needed, &setup::missing(&path, Some(mux)), &agents),
         ),
         ("Settings", settings(&dir)),
         ("Fleet", fleet(&looked)),

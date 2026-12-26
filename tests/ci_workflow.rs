@@ -137,7 +137,6 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         "web",
         "host-install",
         "binary",
-        "binary-macos",
     ];
     let green = needs.map(|n| format!("      needs.{n}.result == 'success'"));
     let condition = format!(
@@ -165,7 +164,11 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         let lines = job.lines().filter(|l| !l.trim_start().starts_with('#'));
         lines.collect::<Vec<_>>().join("\n")
     };
-    let binaries = [job(&text, "binary"), job(&text, "binary-macos")];
+    let nightly = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/mac-binary.yml"),
+    )
+    .unwrap();
+    let binaries = [job(&text, "binary"), job(&nightly, "binary")];
     for binary in binaries {
         assert!(
             binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
@@ -177,14 +180,12 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
             "the shipped binary is not built incrementally"
         );
     }
-    // The macOS one only for a commit whose macOS tests passed. A skipped or replaced
-    // `build-macos` skips it, and `publish` asks for both programs.
-    for line in [
-        "    needs: build-macos\n",
-        "    if: ${{ !cancelled() && github.event_name == 'push' && needs.build-macos.result == 'success' }}\n",
-    ] {
-        assert!(binaries[1].contains(line), "{line}");
+    // #1563: the Mac one holds no push up: nightly, or by hand, and the leads hear of a red one.
+    for line in ["\n  schedule:\n", "\n  workflow_dispatch:\n"] {
+        assert!(nightly.contains(line), "{line}");
     }
+    assert!(!nightly.contains(": write"));
+    assert!(publish.contains("It holds no Mac program"));
     for own in ["checkout", "cargo ", "rustup"] {
         for writer in [publish, prune] {
             assert!(
@@ -266,9 +267,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 #[test]
 fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     let text = workflow();
-    assert_eq!(text.matches("runs-on: macos").count(), 2);
-    // The arm64 binary takes the second place, on a push only and after the first.
-    assert!(job(&text, "binary-macos").contains("    needs: build-macos\n"));
+    assert_eq!(text.matches("runs-on: macos").count(), 1);
     let binary = job(&text, "binary");
     assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
     // The web tests' two machines are Linux.
@@ -384,8 +383,9 @@ fn the_required_rust_jobs_run_on_every_pr() {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
             .unwrap();
     for part in [
-        "cargo test --no-fail-fast --test '*' >\"$log\" 2>&1 &\n",
-        "{ if cargo test --no-fail-fast --bins 2>&1; then echo ok >\"$passed\"; fi; } |",
+        "cargo test --no-fail-fast $tests >\"$log\" 2>&1 &\n",
+        "first=--bins\n",
+        "{ if cargo test --no-fail-fast $first 2>&1; then echo ok >\"$passed\"; fi; } |",
         "wait \"$others\" || failed=1\n",
         "exit \"$failed\"\n",
     ] {
@@ -407,10 +407,10 @@ fn the_required_rust_jobs_run_on_every_pr() {
 fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
     // `cargo` says `bins` for the crate's tests and `others` for those of tests/.
     // `chmod` is what the script's `chmod` does; none keeps the machine's.
-    let run_with = |event: &str, bins: &str, others: &str, chmod: Option<&str>| {
+    let run_with = |event: &str, bins: &str, others: &str, chmod: Option<&str>, mode: &str| {
         let dir = tempfile::tempdir().unwrap();
         let cargo = format!(
-            "#!/bin/sh\ncase \"$*\" in\n*--bins) {bins} ;;\n*\"--test *\") {others} ;;\nesac\n"
+            "#!/bin/sh\ncase \"$*\" in\n*--bins) {bins} ;;\n*\"--test \"*) {others} ;;\nesac\n"
         );
         // A child writes it: a descriptor held here would be shared by another test's fork.
         let written = Command::new("sh")
@@ -431,6 +431,7 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
         let path = std::env::var("PATH").unwrap();
         let out = Command::new("sh")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
+            .arg(mode)
             .env("PATH", format!("{}:{path}", dir.path().display()))
             .env("GITHUB_EVENT_NAME", event)
             .output()
@@ -440,13 +441,13 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
     };
-    let run_on = |event: &str, bins: &str, others: &str| run_with(event, bins, others, None);
+    let run_on = |event: &str, bins: &str, others: &str| run_with(event, bins, others, None, "");
     let run = |bins: &str, others: &str| run_on("pull_request", bins, others);
     let fine = "echo 'test a::quick ... ok'";
     let slow = "echo 'test a::waits has been running for over 60 seconds'";
     assert!(run(fine, fine).0);
     // A clean-up that fails, as when a process removes a file just then, is no red run.
-    let failing = run_with("pull_request", fine, fine, Some("/bin/false"));
+    let failing = run_with("pull_request", fine, fine, Some("/bin/false"), "");
     assert!(failing.0, "{}", failing.1);
     for (bins, others) in [(slow, fine), (fine, slow)] {
         let (ok, said) = run(bins, others);
@@ -473,6 +474,12 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
         assert!(ok && said.contains("::warning::the tests left"), "{said}");
         assert!(said.contains("left-by-a-test"), "{said}");
     }
+    // What runs in `setup-e2e` is under the same checks.
+    for red in ["exit 101", slow, leaves] {
+        let (ok, said) = run_with("pull_request", fine, red, None, "elsewhere");
+        assert!(!ok, "{said}");
+    }
+    assert!(run_with("pull_request", "exit 101", fine, None, "elsewhere").0);
 }
 
 /// #1563: what a pull request built must never be what `main` restores.
@@ -596,13 +603,16 @@ fn web_passes_only_when_every_part_succeeded() {
 }
 
 /// #1563: `setup` is proven beside the root install, not after it, and still blocks a merge
-/// through `web`. It borrows that job's cache, so the 10 GB hold no more.
+/// through `web`. It borrows the cache of `test`, so the 10 GB hold no more.
 #[test]
-fn setup_runs_beside_the_host_install_on_its_cache() {
+fn setup_runs_beside_the_host_install_on_the_test_cache() {
     let text = workflow();
     let setup = job(&text, "setup-e2e");
     assert!(setup.contains("scripts/setup-e2e.sh target/debug/agent-fleet\n"));
-    assert!(setup.contains("      with:\n        of: host-install\n"));
+    assert!(
+        setup.contains("      with:\n        of: test\n        config: .github/cargo-test.toml\n")
+    );
+    assert!(setup.contains("      run: scripts/ci-test.sh elsewhere\n"));
     assert!(!setup.contains("\n    needs:") && !setup.contains("\n    if:"));
     assert!(!job(&text, "host-install").contains("setup-e2e"));
 }
@@ -658,6 +668,19 @@ fn publish_asks_github_first_and_skips_only_a_refusal_of_a_commit_behind_main() 
 #[test]
 fn the_cleanup_of_builds_never_deletes_a_release() {
     assert!(job(&workflow(), "publish").contains("select(.tagName | startswith(\"build-\"))"));
+}
+
+/// A Mac takes a release only when its commit has a `build-` tag (`update.rs`).
+#[test]
+fn the_cleanup_of_builds_keeps_that_of_every_released_commit() {
+    let text = workflow();
+    let publish = job(&text, "publish");
+    for part in [
+        "| .commit.sha')",
+        "case \"$released\" in *\"${tag#build-}\"*) continue ;; esac",
+    ] {
+        assert!(publish.contains(part), "{part}");
+    }
 }
 
 /// #1563: a closed PR's run is cancelled through its own concurrency group, never a run of main.
@@ -1111,17 +1134,69 @@ fn a_skipping_shard_runs_no_later_step_and_checks_out_what_the_script_calls_read
     }
 }
 
-/// #1563: the dependencies are optimised for the `test` job alone, by a config its cache is keyed on.
+/// #1563: the dependencies are optimised for the `test` job, by a config its cache is keyed on, and
+/// for the job that restores that cache.
 #[test]
-fn only_the_test_job_optimises_the_dependencies() {
+fn only_the_jobs_of_the_test_cache_optimise_the_dependencies() {
     let text = workflow();
     assert!(job(&text, "test").contains(
         "uses: ./.github/actions/rust-cache\n      with:\n        config: .github/cargo-test.toml\n"
     ));
-    assert_eq!(text.matches("config: .github/").count(), 1);
+    assert_eq!(text.matches("config: .github/").count(), 2);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = std::fs::read_to_string(root.join(".github/cargo-test.toml")).unwrap();
     assert!(config.contains("[profile.dev.package.\"*\"]\nopt-level = 2\n"));
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(!manifest.contains("opt-level"), "not for every build");
+}
+
+/// #1563: `ci-test.sh` and `ci-test.sh elsewhere` run each file of tests/ once between them.
+#[test]
+fn no_file_of_tests_falls_out_of_both_jobs() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut all: Vec<String> = std::fs::read_dir(root.join("tests"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter_map(|p| {
+            // The script reads the files alone: a folder with a main.rs would be missed.
+            assert!(!p.join("main.rs").exists(), "{p:?}");
+            (p.extension()? == "rs").then(|| p.file_stem().unwrap().to_str().unwrap().into())
+        })
+        .collect();
+    all.sort();
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(
+        !manifest.contains("[[test]]"),
+        "a test the script does not see"
+    );
+    let ran = |arg: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let out = Command::new("sh")
+            .args([
+                "-c",
+                "cargo() { echo \"$*\" >>\"$CALLS\"; }; . scripts/ci-test.sh",
+                "sh",
+            ])
+            .arg(arg)
+            .env("CALLS", dir.path().join("calls"))
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        std::fs::read_to_string(dir.path().join("calls"))
+            .unwrap()
+            .lines()
+            .flat_map(|l| {
+                l.split(" --test ")
+                    .skip(1)
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let (here, elsewhere) = (ran(""), ran("elsewhere"));
+    assert!(!elsewhere.is_empty());
+    let mut both = [here, elsewhere].concat();
+    both.sort();
+    assert_eq!(both, all);
 }

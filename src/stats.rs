@@ -530,6 +530,7 @@ mod tests {
     fn health(uptime_s: u64) -> Known {
         Known::HostHealth(Box::new(HostHealth {
             host: "h".into(),
+            numbers_apart: None,
             disk_free: 1,
             disk_total: 2,
             agents: 1,

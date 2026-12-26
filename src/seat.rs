@@ -189,6 +189,18 @@ pub(crate) unsafe fn take_thread() {
     unsafe { std::env::remove_var(THREAD_VAR) };
 }
 
+static CHAT: OnceLock<Place> = OnceLock::new();
+
+/// Keeps that this process runs in the coordinator's chat, as `main` found at its start: a
+/// hook asks who it runs for and has no data dir at hand.
+pub(crate) fn note_chat(place: Place) {
+    let _ = CHAT.set(place);
+}
+
+pub(crate) fn noted_chat() -> Option<&'static Place> {
+    CHAT.get()
+}
+
 /// Gives `cmd` the chat id this process was started with. Only for a command run **for the
 /// caller**, which is then the chat's own job; a daemon, a service, a multiplexer or an agent
 /// gets none. A terminal program started in such a job still marks its panes, and the mark wins.
@@ -212,7 +224,7 @@ pub(crate) fn var(key: &str) -> Option<String> {
 pub(crate) fn coordinator_chat(
     data_dir: &Path,
     var: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
+) -> Option<Place> {
     if PANE_MARKS
         .iter()
         .any(|k| var(k).is_some_and(|v| !v.is_empty()))
@@ -224,7 +236,7 @@ pub(crate) fn coordinator_chat(
         Read::Seat(Seat {
             at: At::Seated { place, thread },
             ..
-        }) if thread == id => Some(place.session),
+        }) if thread == id => Some(place),
         _ => None,
     }
 }
@@ -396,7 +408,7 @@ mod tests {
             std::fs::write(path(dir.path()), seat.to_string()).unwrap();
         };
         write("seated", "mcp:chat");
-        assert_eq!(said(chat).as_deref(), Some("s"));
+        assert_eq!(said(chat).unwrap().session, "s");
         for other in [
             env(&[("T3CODE_THREAD_ID", "mcp:of-a-person")]),
             env(&[]),

@@ -572,7 +572,8 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     // #1215: a READY opens a PR lifecycle, so it must name a PR (#1268), and not an issue.
     if TellKind::parse(&kind.trim().to_ascii_uppercase()) == TellKind::Ready {
         let repo = state::find_spawn(&state, &me.id).map(|sp| sp.request.repo.as_str());
-        let named = state::pr_of(reference, &said)
+        let named = state
+            .pr_in(reference, &said)
             .filter(|(slug, _)| !repo.is_some_and(|own| state::names_a_task(slug, own)));
         // With no forge there is no pull request to name: say what to tell instead.
         if let Some(of) = named.as_ref().map(|(slug, _)| slug.as_str()).or(repo) {
@@ -741,9 +742,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_ready_of_the_pr_form_is_refused_as_naming_no_pull_request() {
-        let why = ready_unmatched("team/app#pr2", Some("team/app"));
-        assert!(why.contains("<owner/repo>#<pr>"), "{why}");
+    fn a_ready_of_the_pr_form_names_its_pull_request() {
+        let mut s = State::default();
+        let named = Some(("team/app".to_string(), 2));
+        assert_eq!(s.pr_in("team/app#pr2", ""), named);
+        assert_eq!(s.pr_in("team/app#2", ""), named);
+        s.numbers_apart.insert("team/app".into());
+        assert_eq!(s.pr_in("Team/App#pr2", ""), Some(("Team/App".into(), 2)));
+        // There `#2` is the issue: a READY that names it starts no review.
+        assert_eq!(s.pr_in("team/app#2", "READY team/app#2"), None);
     }
 
     /// #1268: a READY whose reference lacks the owner started no review and nobody was told. Its

@@ -262,6 +262,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
 | `src/job.rs` | A merge gate run as a process of its own (`agent-fleet job-run`): its directory, start, adoption by a restarted host and result. |
 | `src/limits.rs` | The limits on agents' memory and tasks (#2216), switched off by default: the `[limits]` settings, the line that moves each command into a scope of its own, the slices' limits and the merge gate's. |
+| `src/limits/outside.rs` | A hub, host or multiplexer server started by a limited agent's command leaves that command's scope (#2216). |
 | `src/merge/labels.rs` | `[merge] label_checks` (#1563): the check runs a PR's labels ask for at the head that merges, read at admission and again before the merge. |
 | `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
@@ -385,20 +386,28 @@ halves in one.
 
 ### The press
 
-1. `pick` takes the newest commit of `main` after the last release whose push runs passed and whose
-   workflow files equal `main`'s. `agent-fleet release --plan` in a whole clone shows the same.
+1. `pick` takes the newest commit of `main` after the last release whose Linux jobs all passed, of
+   which no Mac job failed, and whose workflow files equal `main`'s. A Mac job that was thrown out,
+   waits or runs says nothing, so merges need not pause for a press. `agent-fleet release --plan`
+   in a whole clone shows the same.
    With nothing binary-affecting since the last release, the run ends green and says so.
 2. `start` makes the branch `release-candidate/<version>` at that commit and starts
    `release-build.yml` on it, so that the attestation names the commit. That run deletes the branch.
 3. `Release build` builds both programs and starts each (the Mac one on Apple Silicon; with no
-   runner, nothing is released and pressing again is safe), then publishes `SHA256SUMS`, the
-   programs and their attestation, which creates the tag. A failure before that leaves no tag.
+   runner, nothing is released and pressing again is safe). Where `build-macos` of the commit did
+   not pass on `main`, it runs those tests itself (`mac-test.yml`): a press may then end red on a
+   Mac test, with nothing released. Then it publishes `SHA256SUMS`, the
+   programs and their attestation, which creates the tag. A failure before that leaves no tag. It
+   makes the commit's `build-<commit>` mark too where `main` made none: a Mac takes no release
+   without it.
 4. It starts `homebrew.yml` and `desktop.yml` on the tag. `homebrew` fills the formula from the
    sums, pushes it to the tap (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and
    installs it on Linux and Apple Silicon. It needs a deploy key with write access to the tap, the
    secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment `homebrew-tap`, which must admit the tag
    pattern `[0-9]*.[0-9]*.[0-9]*`.
-5. The desktop app's installers are signed and added to that release on a Mac:
+5. After it is out, check from outside that a Mac finds it: `git ls-remote --tags origin
+   'refs/tags/build-<commit>'` of the release's commit answers, as `update.rs` asks.
+6. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md).
 
 **A release did not come:** look at the run of `Release` first (nothing to release, a build already
@@ -431,7 +440,8 @@ the tests on the Intel macOS runner image, without debug info, with the whole jo
 44 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
-beside the crate's own, with an empty `TMPDIR` that must be empty afterwards: a test takes away what
+beside the crate's own; the few it names run in `setup-e2e` instead (`ci-test.sh elsewhere`). Both
+runs get an empty `TMPDIR` that must be empty afterwards: a test takes away what
 it makes, also when it fails. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
 which also downloads the pinned toolchain meanwhile); a pull request restores it. `main` restores
 only a cache of the same `Cargo.toml` and `Cargo.lock`, so that it saves no old results beside new
@@ -442,7 +452,7 @@ host takes only a commit that it passed on. A PR that wants it before the merge 
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check. `agent-fleet merge` holds the
 merge for it where `[merge] label_checks` names the label (#1563).
-On a pull request the `test` job also fails when a test prints that it has been running for over 60 seconds.
+On a pull request the `test` job, and `setup-e2e` for the tests it runs, also fail when a test prints that it has been running for over 60 seconds.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and at each release, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.
@@ -475,8 +485,9 @@ the files `WEBKIT_TOO` in `web/test/shards.ts` names; and `test` runs
 `tests/two_hosts.rs`.
 CI must be green before a PR merges.
 
-On a push to `main` the release binary is built as `cargo install` does on a host: for Linux x86_64
-by the `binary` job, for macOS arm64 by `binary-macos`, only once `build-macos` of that commit passed. Once every other job is green, `publish` attests the
-two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
+On a push to `main` the release binary is built as `cargo install` does on a host, for Linux x86_64
+by the `binary` job; the macOS arm64 one is built nightly (`mac-binary.yml`) and by each release.
+Once every other job is green, `publish` attests the file and publishes it as the prerelease `build-<commit>`; the newest 20 are kept, and that of every
+released commit.
 A commit whose run was dropped or not green has no build, nor has one GitHub refuses the job's token
 because its workflow files differ from `main`'s; a later one holds its changes.

@@ -87,6 +87,10 @@ pub struct State {
     /// Id of the last event folded in.
     pub last: Option<String>,
     pub hosts: BTreeMap<String, Host>,
+    /// The repositories, in lower case, whose issues and pull requests are numbered apart
+    /// ([`State::numbers_apart`]).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub numbers_apart: BTreeSet<String>,
     #[serde(flatten)]
     #[schemars(with = "crate::presence::Wire")]
     pub agents: Agents,
@@ -493,6 +497,11 @@ pub const NO_START: &str = "no agent can start here: ";
 /// The kind of the `HostStats.recent` entry that says the coordinator is away, and its words.
 pub const AWAY_KIND: &str = "away";
 pub const AWAY: &str = "T3 Code is not open: nobody hands out work; open T3 Code";
+/// The words where a question in the chat stays open.
+pub const AWAY_QUESTION: &str = "the coordinator waits for your answer in T3 Code";
+/// The words where nothing can be sent to the chat.
+pub const AWAY_NO_T3: &str = "tells cannot reach the coordinator: the `t3` program is not found \
+    on this machine; install T3 Code's command line";
 /// The words where its server answers and refuses, or the fleet has no token to ask with. The
 /// command is what issues one; no path goes into a report.
 pub const AWAY_REFUSED: &str = "T3 Code does not let the fleet read the coordinator's chat: \
@@ -2396,6 +2405,17 @@ impl State {
                 {
                     new.breakdown = old.breakdown.clone();
                 }
+                // Only a host that says anything of it changes what is known of its repositories.
+                if let Some(apart) = &d.numbers_apart {
+                    for repo in &d.repos {
+                        let key = repo.to_ascii_lowercase();
+                        if apart.iter().any(|a| a.eq_ignore_ascii_case(repo)) {
+                            self.numbers_apart.insert(key);
+                        } else {
+                            self.numbers_apart.remove(&key);
+                        }
+                    }
+                }
                 self.hosts.insert(
                     d.host.clone(),
                     Host {
@@ -3196,11 +3216,7 @@ impl State {
                 self.ci_observed(d, ts);
                 let key = Self::verdict_key(&d.repo, d.pr);
                 // A late older observation, or a move GitHub never makes, is refused.
-                if self
-                    .pr_states
-                    .get(&key)
-                    .is_none_or(|o| o.at <= ts && o.state.state.may_become(d.state))
-                {
+                if self.takes_pr_state(d, ts) {
                     self.pr_states.insert(
                         key,
                         PrObserved {
@@ -6853,6 +6869,7 @@ mod tests {
                 ActorKind::Host,
                 Known::HostHealth(Box::new(HostHealth {
                     host: "h".into(),
+                    numbers_apart: None,
                     disk_free: 1,
                     disk_total: 2,
                     agents: 0,
@@ -7072,6 +7089,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    numbers_apart: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7377,6 +7395,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    numbers_apart: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7432,6 +7451,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    numbers_apart: None,
                     claude_untrusted: None,
                     commit: Some("aaa".into()),
                     behind_since: None,
@@ -7492,6 +7512,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                numbers_apart: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -7597,6 +7618,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                numbers_apart: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -7652,6 +7674,7 @@ mod tests {
     fn host_health_carries_the_commit() {
         let health = Known::HostHealth(Box::new(HostHealth {
             host: "h1".into(),
+            numbers_apart: None,
             disk_free: 1,
             disk_total: 2,
             agents: 0,
