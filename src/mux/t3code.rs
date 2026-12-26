@@ -651,6 +651,17 @@ impl T3Code {
         }
     }
 
+    /// herdr's word for the state of one thread, ledger or not (the coordinator's seat,
+    /// `mux/joined.rs`); `None` only on proof the thread is gone.
+    pub(super) async fn thread_status(&self, thread: &str) -> Result<Option<&'static str>> {
+        Ok(self.thread_now(thread, &[]).await?.map(|t| {
+            status_of(
+                t["status"].as_str().unwrap_or_default(),
+                t["waitingForInput"] == json!(true) || t["pendingRequestCount"].as_u64() > Some(0),
+            )
+        }))
+    }
+
     /// The MCP session the server holds for us: a restarted one knows none, and gives another.
     pub(super) async fn server(&self) -> Result<String> {
         self.session().await
@@ -838,7 +849,7 @@ impl T3Code {
         }
     }
 
-    async fn transcript(&self, thread: &str) -> Result<String> {
+    pub(super) async fn transcript(&self, thread: &str) -> Result<String> {
         let r = self
             .tool(
                 "t3_thread_read",
@@ -1464,7 +1475,7 @@ pub(crate) mod tests {
     type Answer = dyn Fn(&str, &Value) -> Option<Value> + Send + Sync;
 
     /// `stub` with each answer made when it is asked for.
-    async fn serve(
+    pub(crate) async fn serve(
         answer: impl Fn(&str, &Value) -> Option<Value> + Send + Sync + 'static,
     ) -> (String, Arc<Mutex<Vec<(String, Value)>>>) {
         use axum::{Router, extract::State, http::HeaderMap, routing::post};

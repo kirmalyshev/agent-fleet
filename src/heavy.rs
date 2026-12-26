@@ -39,6 +39,9 @@ const RELEASE_AFTER_S: i64 = 15 * 60;
 const SWAP_FULL: f64 = 0.9;
 /// Available memory under this part of the total is little enough for full swap to count.
 const SWAP_MATTERS_UNDER: u64 = 4;
+/// How long the ticket of a waiter that was stopped keeps its place: an agent's program cuts a
+/// foreground command off after some minutes, and its next try is the same command (#2224).
+const PLACE_KEPT_S: i64 = 5 * 60;
 /// The ticket scope (the command line) is cut to this many chars.
 const SCOPE_MAX: usize = 200;
 
@@ -220,8 +223,11 @@ pub fn admit(
         }
         if !std::mem::replace(&mut told, true) {
             eprintln!(
-                "agent-fleet: {scope} queues for machine room: {}",
-                measure().why(rule)
+                "agent-fleet: {scope} queues for machine room: {}. Run this in the background: a \
+                 foreground command may be cut off while it waits (its place is kept {} minutes \
+                 for the same command from the same tree)",
+                measure().why(rule),
+                PLACE_KEPT_S / 60
             );
         }
         std::thread::sleep(POLL);
@@ -245,12 +251,13 @@ pub(crate) fn take(
     // The clock is read under the lock, not before it: a pass that queued on the flock must
     // not have its wait counted into the spacing check and the ticket it writes.
     let now = clock();
-    prune(root);
+    prune(root, now.timestamp());
     // A pruned mark may be the one `owner` names: re-seat before anyone reads a stale holder.
     reseat(root)?;
     let mut waiting = tickets(root);
     if !waiting.iter().any(|t| t.pid == me.pid) {
-        enqueue(root, me.pid, me.scope, me.cwd, now)?;
+        let since = kept_place(root, me.scope, me.cwd).unwrap_or(now);
+        enqueue(root, me.pid, me.scope, me.cwd, since)?;
         waiting = tickets(root);
     }
     let m = measure();
@@ -266,6 +273,11 @@ pub(crate) fn take(
     let Some(mine) = waiting.iter().find(|t| t.pid == me.pid) else {
         return Ok(None);
     };
+    // The waiter was there at this look: its kept place counts from the last one.
+    stamp(
+        &waiting_dir(root).join(format!("{}.{}", mine.at, mine.pid)),
+        now.timestamp(),
+    );
     if !picked && oldest.is_none() {
         return Ok(None);
     }
@@ -382,6 +394,49 @@ fn stop_job(pid: u32) {
     }
 }
 
+/// The queue as `run --heavy --list` prints it: the running jobs, the waiters oldest first,
+/// and what holds the next one.
+pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<String>> {
+    let _lock = crate::lock::lock_blocking(&flock_path(root))?;
+    prune(root, now);
+    let age = |since: i64| {
+        let s = (now - since).max(0);
+        format!("{}m{:02}s", s / 60, s % 60)
+    };
+    let mut run = running(root);
+    run.sort_by_key(|r| (r.admitted, r.pid));
+    let waiting = tickets(root);
+    let mut out: Vec<String> = run
+        .iter()
+        .map(|r| {
+            let scope = r.scope.as_deref().unwrap_or("?");
+            format!("running {} pid {}: {scope}", age(r.admitted), r.pid)
+        })
+        .collect();
+    for t in &waiting {
+        let scope = t.scope.as_deref().unwrap_or("?");
+        out.push(format!("waiting {} pid {}: {scope}", age(t.at), t.pid));
+    }
+    let gap = last_admission(root)
+        .filter(|t| *t <= now)
+        .map_or(0, |t| m.gap() - (now - t));
+    out.push(if waiting.is_empty() {
+        format!("{} running, nothing waits", run.len())
+    } else if m.under_floor(rule) {
+        format!("next is held by memory: {}", m.why(rule))
+    } else if !run.is_empty() && m.load_per_core >= rule.max_load_per_core {
+        format!(
+            "next is held by load: {:.2} a core, ceiling {:.2}",
+            m.load_per_core, rule.max_load_per_core
+        )
+    } else if !run.is_empty() && gap > 0 {
+        format!("next is held by the gap between starts: {gap} s left")
+    } else {
+        "nothing holds the next one: it goes at its next look".to_string()
+    });
+    Ok(out)
+}
+
 /// Whether `token` — this process's `AGENT_FLEET_HEAVY` — names a live running job: then
 /// this process runs inside an admitted job, and a `run --heavy` here runs at once. Queuing
 /// would wait for the job it is part of, which waits for it in turn.
@@ -390,7 +445,7 @@ pub fn inside(root: &Path, token: &str) -> Result<bool> {
         return Ok(false);
     }
     let _lock = crate::lock::lock_blocking(&flock_path(root))?;
-    prune(root);
+    prune(root, Utc::now().timestamp());
     Ok(entries(&dir(root).join("running"))
         .iter()
         .any(|p| line(p, 5).as_deref() == Some(token)))
@@ -400,7 +455,7 @@ pub fn inside(root: &Path, token: &str) -> Result<bool> {
 /// its seat goes with it.
 pub fn release(root: &Path, pid: u32) -> Result<()> {
     let _lock = crate::lock::lock_blocking(&flock_path(root))?;
-    prune(root);
+    prune(root, Utc::now().timestamp());
     let _ = std::fs::remove_file(dir(root).join("running").join(pid.to_string()));
     reseat(root)
 }
@@ -426,10 +481,24 @@ fn reseat(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Dead tickets and dead running marks go; the lock dir goes once no live job runs.
-fn prune(root: &Path) {
+/// Dead tickets and dead running marks go; the lock dir goes once no live job runs. A dead
+/// ticket is set aside for `PLACE_KEPT_S`, where nothing reads it as waiting.
+fn prune(root: &Path, now: i64) {
+    let left = left_dir(root);
+    for p in entries(&left) {
+        if left_at(&p).is_none_or(|t| now - t >= PLACE_KEPT_S) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
     for p in entries(&waiting_dir(root)) {
         if seat(&p).is_none_or(|(pid, started, id)| gone(pid, started, id.as_deref())) {
+            // Counted from the waiter's last look, not from this pass: with nobody else
+            // queued, this pass may come hours after it ended.
+            let seen = mtime_secs(&p).filter(|t| now - t < PLACE_KEPT_S);
+            if let (Some(seen), Some(name)) = (seen, p.file_name().and_then(|n| n.to_str())) {
+                let _ = std::fs::create_dir_all(&left)
+                    .and_then(|()| std::fs::rename(&p, left.join(format!("{seen}.{name}"))));
+            }
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -442,6 +511,33 @@ fn prune(root: &Path) {
     if entries(&rdir).is_empty() && dir(root).is_dir() {
         let _ = std::fs::remove_dir_all(dir(root));
     }
+}
+
+fn left_dir(root: &Path) -> PathBuf {
+    dir(root).with_file_name(format!("{HEAVY}.left"))
+}
+
+/// A set-aside ticket is named `<last look>.<queued at>.<pid>`.
+fn left_at(p: &Path) -> Option<i64> {
+    p.file_name()?.to_str()?.split('.').next()?.parse().ok()
+}
+
+/// Since when the same command from the same tree was waiting when it was stopped; its place is
+/// taken once.
+fn kept_place(root: &Path, scope: &str, cwd: &str) -> Option<DateTime<Utc>> {
+    let (at, p) = entries(&left_dir(root))
+        .into_iter()
+        .filter(|p| {
+            line(p, 1).as_deref() == Some(one_line(scope).trim())
+                && line(p, 2).as_deref() == Some(one_line(cwd).trim())
+        })
+        .filter_map(|p| {
+            let at = p.file_name()?.to_str()?.split('.').nth(1)?.parse().ok()?;
+            Some((at, p))
+        })
+        .min_by_key(|(at, _)| *at)?;
+    let _ = std::fs::remove_file(p);
+    DateTime::from_timestamp(at, 0)
 }
 
 /// A ticket's or running mark's (pid, recorded process start, boot identity) — lines 1, 4 and
@@ -478,6 +574,7 @@ struct Ticket {
     pid: u32,
     at: i64,
     gate: bool,
+    scope: Option<String>,
 }
 
 /// The tickets as the queue reads them, oldest first: the file's `<unix>.<pid>` name gives
@@ -492,8 +589,14 @@ fn tickets(root: &Path) -> Vec<Ticket> {
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.split('.').next()?.parse::<i64>().ok())
                 .or_else(|| mtime_secs(&p))?;
-            let gate = line(&p, 1).is_some_and(|s| is_gate(&s));
-            Some(Ticket { pid, at, gate })
+            let scope = line(&p, 1);
+            let gate = scope.as_deref().is_some_and(is_gate);
+            Some(Ticket {
+                pid,
+                at,
+                gate,
+                scope,
+            })
         })
         .collect();
     out.sort_by_key(|t| (t.at, t.pid));
@@ -569,7 +672,17 @@ fn enqueue(root: &Path, pid: u32, scope: &str, cwd: &str, at: DateTime<Utc>) -> 
             boot_identity(pid).unwrap_or_default()
         ),
     )?;
+    stamp(&t, at.timestamp());
     Ok(t)
+}
+
+/// Set a ticket's modification time: when its waiter last looked. Lost, the place is not kept.
+fn stamp(p: &Path, at: i64) {
+    let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(at.max(0) as u64);
+    let _ = std::fs::File::options()
+        .write(true)
+        .open(p)
+        .and_then(|f| f.set_modified(at));
 }
 
 /// A running mark: the ticket's three lines plus the job's start, when it was admitted and
@@ -867,6 +980,105 @@ mod tests {
         std::fs::write(dir(root).join("last"), "900\n").unwrap();
         assert!(!look(1000 + PASSED_OVER_S));
         assert!(look(1000 + 2 * PASSED_OVER_S));
+    }
+
+    #[test]
+    fn the_list_says_what_runs_who_waits_and_what_holds_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (a, b, job) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
+        enqueue(root, a.pid(), "cargo test", "/w", at(100)).unwrap();
+        enqueue(root, b.pid(), "cargo clippy", "/w", at(160)).unwrap();
+        assert!(pass(root, &a, "cargo test", &job, calm(), 200));
+        let said = |m: Measure| list(root, &rule(), &m, 230).unwrap();
+        let lines = said(calm());
+        assert_eq!(
+            lines[0],
+            format!("running 0m30s pid {}: cargo test", job.pid())
+        );
+        assert_eq!(
+            lines[1],
+            format!("waiting 1m10s pid {}: cargo clippy", b.pid())
+        );
+        assert!(
+            lines[2].contains("gap between starts: 30 s left"),
+            "{lines:?}"
+        );
+        assert!(said(busy())[2].contains("held by load"));
+        let low = Measure {
+            pressed: true,
+            ..calm()
+        };
+        assert!(said(low)[2].contains("held by memory"));
+    }
+
+    #[test]
+    fn a_stopped_waiter_keeps_its_place_for_the_same_command_for_a_few_minutes() {
+        for (back, scope, cwd, kept) in [
+            (200 + PLACE_KEPT_S - 1, "cargo test", "/w", true),
+            (200 + PLACE_KEPT_S, "cargo test", "/w", false),
+            (210, "cargo test", "/other", false),
+            (210, "cargo build", "/w", false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (mut cut, younger) = (Sleeper::new(), Sleeper::new());
+            let (again, job) = (Sleeper::new(), Sleeper::new());
+            enqueue(root, cut.pid(), "cargo test", "/w", at(100)).unwrap();
+            enqueue(root, younger.pid(), "b", "/w", at(150)).unwrap();
+            let low = Measure {
+                pressed: true,
+                ..calm()
+            };
+            // Its last look, long after it queued: the five minutes count from here.
+            let last = waiter(cut.pid(), "cargo test", "/w");
+            take(root, &rule(), &last, &move || low, &mut not_now(), &|| {
+                at(200)
+            })
+            .unwrap();
+            cut.stop();
+            // Set aside, it blocks nobody.
+            let me = waiter(younger.pid(), "b", "/w");
+            let pid = job.pid();
+            take(root, &rule(), &me, &move || low, &mut not_now(), &|| {
+                at(200)
+            })
+            .unwrap();
+            assert_eq!(tickets(root).len(), 1);
+            take(
+                root,
+                &rule(),
+                &waiter(again.pid(), scope, cwd),
+                &move || low,
+                &mut || Ok(pid),
+                &|| at(back),
+            )
+            .unwrap();
+            let first = tickets(root)[0].pid;
+            assert_eq!(first == again.pid(), kept, "{back} {scope} {cwd}");
+        }
+    }
+
+    /// With nobody else queued, the retry's own pass is the first to find the dead ticket.
+    #[test]
+    fn a_lone_waiters_place_is_gone_an_hour_after_it_ended() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (mut cut, again, job) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
+        enqueue(root, cut.pid(), "cargo test", "/w", at(100)).unwrap();
+        cut.stop();
+        let low = Measure {
+            pressed: true,
+            ..calm()
+        };
+        let pid = job.pid();
+        let me = waiter(again.pid(), "cargo test", "/w");
+        // Past the 15 minutes of the old place, so keeping it would pass the memory floor.
+        let ran = take(root, &rule(), &me, &move || low, &mut || Ok(pid), &|| {
+            at(3700)
+        });
+        assert_eq!(ran.unwrap(), None);
+        assert_eq!(tickets(root)[0].at, 3700);
     }
 
     #[test]
@@ -1227,7 +1439,7 @@ mod tests {
         // The dir lives while the job does; when it dies the next pass takes it down.
         assert!(dir(root).is_dir());
         j.stop();
-        prune(root);
+        prune(root, Utc::now().timestamp());
         assert!(!dir(root).exists(), "no live job: the lock dir goes");
     }
 

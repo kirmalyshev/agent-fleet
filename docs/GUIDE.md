@@ -233,6 +233,14 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7710:127.0.0.1:7710 you@203.0.11
 - herdr keeps the `SSH_CONNECTION` it was started with. At the server's own screen,
   `env -u SSH_CONNECTION -u TMUX agent-fleet ui` opens the browser there.
 
+### A new token for the hub
+
+Somebody who signed in to your board (they used your one-time link first, say) holds the hub's
+token. With it they can read and type into your agents' panes, so changing it is not enough by
+itself: follow the five steps under [A phone](#a-phone), "If somebody else had the phone", in
+their order. With no phone paired, the phone files in them are not there. Once the hub has started
+with its new token, the old one is refused; open the board again with `agent-fleet ui`.
+
 ### A phone
 
 **A paired phone is as good as a shell on the hub's machine**: it types into your agents' panes.
@@ -1091,6 +1099,7 @@ never called red) is told to the root and its leads at once, and `agent-fleet me
 whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
 match none of its files: the merge says which.
+A scheduled run that fails there is told to the same agents and holds nothing.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
