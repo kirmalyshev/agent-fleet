@@ -1585,17 +1585,6 @@ impl Host {
                 continue;
             }
             let (mut spawned, mut os) = owned.get(&t).cloned().unwrap_or_default();
-            eprintln!(
-                "DBG2 {t} spawned={spawned} os={os:?} marked={marked:?} tree={:?} down={:?}",
-                crate::tree::tree_of(&state, &os, now),
-                os.iter()
-                    .map(|o| (
-                        state.agents.away_since(o),
-                        state.agents.get(o).is_some(),
-                        crate::state::find_spawn(&state, o).map(|s| (s.since, s.answered()))
-                    ))
-                    .collect::<Vec<_>>()
-            );
             // A tree an unanswered create left (#1390): of the spawn's repo, on its branch,
             // made after it asked, open in a window of its label. No record or marker names
             // it, so all must agree.
