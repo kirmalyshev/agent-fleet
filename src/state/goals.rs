@@ -982,6 +982,7 @@ impl State {
     /// The wait ends with its PR, so the PR has to be one that can still end.
     fn refuses_wait_pr(&self, pr: &str) -> Option<String> {
         let number = |(repo, n): (&str, &str)| {
+            let n = n.strip_prefix("pr").unwrap_or(n);
             let (owner, name) = repo.split_once('/')?;
             let named = !owner.is_empty() && !name.is_empty() && !name.contains('/');
             n.parse()
@@ -1003,12 +1004,17 @@ impl State {
     /// The open waits that `d` ends, each as (the wait, its goal's project): the PR was merged or
     /// closed. Empty for an observation the fold refuses as late.
     pub fn waits_ended_by(&self, d: &PrState, at: DateTime<Utc>) -> Vec<(String, String)> {
-        let key = Self::verdict_key(&d.repo, d.pr);
+        // The field names a pull request, so either form of it does (#2141).
+        let keys = [
+            Self::verdict_key(&d.repo, d.pr),
+            format!("{}#pr{}", d.repo, d.pr),
+        ];
         if !matches!(d.state, PrPhase::Merged | PrPhase::Closed) || !self.takes_pr_state(d, at) {
             return Vec::new();
         }
-        let on_it =
-            |w: &&GoalWait| (w.pr.as_deref()).is_some_and(|pr| pr.eq_ignore_ascii_case(&key));
+        let on_it = |w: &&GoalWait| {
+            (w.pr.as_deref()).is_some_and(|pr| keys.iter().any(|k| pr.eq_ignore_ascii_case(k)))
+        };
         self.goals
             .values()
             .flat_map(|g| {

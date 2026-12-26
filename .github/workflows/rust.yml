@@ -234,6 +234,7 @@ jobs:
           /src/board-next.html
           /src/board-late.js
           /src/board-term.js
+          /src/board-font-*.woff2
           /src/board-next.licenses.md
           /src/board-csp.txt
     # A change they cannot see leaves the other steps out. A skipped step, not a skipped job:
@@ -273,7 +274,7 @@ jobs:
     - name: The committed page is fresh
       if: steps.change.outputs.skip != 'true' && matrix.shard == 3
       timeout-minutes: 1
-      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-late.js ../src/board-term.js ../src/board-next.licenses.md
+      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-late.js ../src/board-term.js ../src/board-font-figtree.woff2 ../src/board-font-mono.woff2 ../src/board-font-mono-cyrillic.woff2 ../src/board-next.licenses.md
     - uses: ./.github/actions/playwright-cache
       if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
@@ -410,8 +411,9 @@ jobs:
         AGENT_FLEET_BIN="$GITHUB_WORKSPACE/target/debug/agent-fleet" bun run test:shard -- hub
 
   # One command from a clean HOME to a fleet (#1899): a real herdr, pinned, and stand-ins for the
-  # agent program and `gh`. Beside `host-install` and not in it (#1563). It needs the same debug
-  # binary, so it restores that job's cache and saves none. Of the required checks, `web` is the
+  # agent program and `gh`. Beside `host-install` and not in it (#1563). It restores the cache of
+  # `test`, saves none, and runs what `scripts/ci-test.sh elsewhere` names, as it ends well before
+  # `test` does. Of the required checks, `web` is the
   # one that sums up, so it counts this.
   setup-e2e:
     runs-on: ubuntu-latest
@@ -421,13 +423,18 @@ jobs:
       timeout-minutes: 3
     - uses: ./.github/actions/rust-cache
       with:
-        of: host-install
+        of: test
+        config: .github/cargo-test.toml
       timeout-minutes: 5
       continue-on-error: true
-    - name: Build the hub
-      timeout-minutes: 10
-      run: cargo build
+    # It builds the hub too: no `cargo build`, which would compile dependencies the `test` cache
+    # does not hold, for a binary without the tests' features.
+    - name: The tests of tests/ that run here, not in `test`
+      timeout-minutes: 12
+      run: scripts/ci-test.sh elsewhere
+    # Also after a failed test, so that each failure is named.
     - name: "`agent-fleet setup` on a clean machine"
+      if: ${{ !cancelled() }}
       timeout-minutes: 8
       run: |
         mkdir -p "$RUNNER_TEMP/herdr"

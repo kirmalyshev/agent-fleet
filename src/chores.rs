@@ -2220,6 +2220,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: vec!["o/p".into()],
+                numbers_apart: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,

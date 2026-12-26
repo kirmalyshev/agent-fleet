@@ -20,4 +20,6 @@ test('the late file takes from the page what the page gives, and has no React of
   const react = '__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE';
   assert.ok(page.includes(react));
   assert.ok(!late.includes(react), 'React is in the late file too');
+  // The fonts are files the hub serves (#2293): none comes in with a part loaded later.
+  assert.doesNotMatch(late, /@font-face|font\/woff|wOF2|d09GMg/);
 });

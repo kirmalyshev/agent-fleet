@@ -500,7 +500,7 @@ pub fn due(
     // what is wrong. They never prove a valid review is due; the lifecycle alone does that.
     for (id, report) in &s.reports {
         if !report.kind.eq_ignore_ascii_case("READY")
-            || pr_of(&report.reference, &report.text).is_some() && sha_of(&report.text).is_some()
+            || s.pr_in(&report.reference, &report.text).is_some() && sha_of(&report.text).is_some()
         {
             continue;
         }

@@ -300,10 +300,6 @@ impl Ask<'_> {
             limit: self.gh_limit,
         }
     }
-
-    async fn run_gh(&self, args: &[&str], ok_codes: &[i32]) -> Result<String> {
-        gh_within(self.gh, args, ok_codes, self.gh_limit).await
-    }
 }
 
 /// The forge asked through `gh`, with the usual time limit.
@@ -323,16 +319,6 @@ pub struct Merged {
     pub commit: Option<String>,
     /// It was merged at this head before this run (a repeated request): nothing was done.
     pub already: bool,
-}
-
-/// `gh args`' stdout; Err carries its stderr. `ok_codes` are exit codes that still answer
-/// (`gh pr checks` exits 8 while checks are pending).
-async fn gh(bin: &str, args: &[&str], ok_codes: &[i32]) -> Result<String> {
-    gh_within(bin, args, ok_codes, crate::forge::github::LIMIT).await
-}
-
-async fn gh_within(bin: &str, args: &[&str], ok_codes: &[i32], limit: Duration) -> Result<String> {
-    crate::forge::github::answer(bin, args, ok_codes, limit).await
 }
 
 use crate::forge::MergeView as Pr;
@@ -901,7 +887,6 @@ async fn carried(
     Ok(())
 }
 
-/// `s` safe in a URL query value.
 /// Every submodule pin the PR moves must move forward from the base branch's: the base's pin
 /// is an ancestor of the PR's. A pin that cannot be proved forward is refused like a rewind.
 async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
@@ -1851,12 +1836,7 @@ async fn rerun_unrun(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<bool> {
     for (_, job) in &jobs {
-        let read = a
-            .run_gh(
-                &["api", &format!("repos/{}/actions/jobs/{job}", a.repo)],
-                &[],
-            )
-            .await;
+        let read = crate::forge::job(a.via(), a.repo, job).await;
         let ran = read
             .ok()
             .and_then(|o| serde_json::from_str::<Value>(&o).ok())
@@ -1866,17 +1846,9 @@ async fn rerun_unrun(
         }
     }
     for (name, job) in jobs {
-        a.run_gh(
-            &[
-                "api",
-                "-X",
-                "POST",
-                &format!("repos/{}/actions/jobs/{job}/rerun", a.repo),
-            ],
-            &[],
-        )
-        .await
-        .with_context(|| format!("#{}: re-run the job of {name}", a.pr))?;
+        crate::forge::rerun_job(a.via(), a.repo, &job)
+            .await
+            .with_context(|| format!("#{}: re-run the job of {name}", a.pr))?;
         say(format!(
             "#{}: required check {name} was cancelled before any step ran: re-running its job once",
             a.pr
@@ -1890,18 +1862,14 @@ async fn rerun_unrun(
 /// Post the `--skip-review` reason on the PR. This is part of the override's audit trail, so a
 /// failure refuses the merge rather than silently losing it.
 async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
-    let path = format!("repos/{}/issues/{}/comments", a.repo, a.pr);
     let body = format!(
         "agent-fleet merge: review at {} skipped: {}",
         sha8(sha),
         reason
     );
-    a.run_gh(
-        &["api", "-X", "POST", &path, "-f", &format!("body={body}")],
-        &[],
-    )
-    .await
-    .with_context(|| format!("#{}: could not post the skip-review reason", a.pr))?;
+    crate::forge::post_comment(a.via(), a.repo, a.pr, &body)
+        .await
+        .with_context(|| format!("#{}: could not post the skip-review reason", a.pr))?;
     Ok(())
 }
 
@@ -1942,15 +1910,10 @@ pub async fn post_verdict(
         crate::event::Verdict::Ready => "READY",
         crate::event::Verdict::Changes => "CHANGES",
     };
-    let path = format!("repos/{repo}/issues/{pr}/comments");
     let body = format!("by {by}\n\nVERDICT: {v} {sha}");
-    gh(
-        gh_bin,
-        &["api", "-X", "POST", &path, "-f", &format!("body={body}")],
-        &[],
-    )
-    .await
-    .with_context(|| format!("#{pr}: could not post the verdict comment"))?;
+    crate::forge::post_comment(forge_of(gh_bin), repo, pr, &body)
+        .await
+        .with_context(|| format!("#{pr}: could not post the verdict comment"))?;
     Ok(())
 }
 
@@ -2144,36 +2107,23 @@ pub(crate) async fn run_detaching(
     if let Some(c) = covered {
         c.holds(a, &pr.base, &head).await?;
     }
-    let nn = n.to_string();
-    let issued = a
-        .run_gh(
-            &[
-                "pr",
-                "merge",
-                &nn,
-                "-R",
-                a.repo,
-                "--squash",
-                "--match-head-commit",
-                &head,
-            ],
-            &[],
-        )
-        .await;
-    // One that gave no answer may still have merged it: only GitHub showing that counts.
-    let unanswered = match issued {
-        Ok(_) => None,
-        Err(e) if crate::forge::github::timed_out(&e) => {
+    // Only the approved head: a push since then fails it.
+    let issued = crate::forge::squash_merge(a.via(), a.repo, n, &head).await;
+    // One that failed or gave no answer may still have merged it: only the forge showing that
+    // counts. No answer is waited on, a failure is read once.
+    let (failed, reads) = match issued {
+        Ok(()) => (None, 5),
+        Err(e) if crate::forge::timed_out(&e) => {
             say(format!("#{n}: {e:#}: reading whether GitHub merged it"));
-            Some(e)
+            (Some((e, true)), 5)
         }
-        Err(e) => return Err(e),
+        Err(e) => (Some((e, false)), 1),
     };
     // From here the merge is issued: a read that fails or lags is not a refusal.
-    for _ in 0..5 {
+    for _ in 0..reads {
         tokio::time::sleep(a.tick * 3).await;
         match pr_view(a).await {
-            Ok(p) if p.state == "MERGED" && (unanswered.is_none() || p.head == head) => {
+            Ok(p) if p.state == "MERGED" && (failed.is_none() || p.head == head) => {
                 if let Some(reason) = a.skip_review
                     && let Err(e) = post_skip_review(a, &approved_sha, reason).await
                 {
@@ -2191,8 +2141,12 @@ pub(crate) async fn run_detaching(
             Err(e) => say(format!("#{n}: reading the merged PR: {e:#}")),
         }
     }
-    if let Some(e) = unanswered {
-        bail!("#{n}: gh pr merge gave no answer and the PR is not MERGED: ask again ({e:#})");
+    match failed {
+        Some((e, true)) => {
+            bail!("#{n}: gh pr merge gave no answer and the PR is not MERGED: ask again ({e:#})")
+        }
+        Some((e, false)) => return Err(e),
+        None => {}
     }
     say(format!(
         "#{n}: gh pr merge answered, but the PR is not MERGED after 15 s (a merge queue, or GitHub lagging): check it"
@@ -2565,7 +2519,11 @@ case "$*" in
   "api repos/o/r/commits/"*"/check-runs?per_page=100&check_name="*)
     p=${{2#repos/o/r/commits/}}
     cat "$d/${{2##*=}}@${{p%%/*}}" 2>/dev/null || cat "$d/${{2##*=}}" ;;
-  "pr merge 7"*) touch $d/merged; echo merged ;;
+  "pr merge 7"*)
+    if [ -f $d/merge_fails ]; then
+      [ -f $d/merge_lands ] && touch $d/merged; echo "gh: HTTP 502" >&2; exit 1
+    fi
+    touch $d/merged; echo merged ;;
   *) echo "fake gh: unexpected $*" >&2; exit 3 ;;
 esac
 "#
@@ -2683,6 +2641,26 @@ esac
             assert!(!f.calls().contains("pr merge"), "{call}: merged");
         };
         futures_util::future::join_all(hangs.map(run)).await;
+    }
+
+    /// A `gh pr merge` that fails may have merged all the same: the PR is read before the
+    /// failure is said.
+    #[tokio::test]
+    async fn a_failed_merge_is_read_back_before_it_is_said() {
+        let f = Fake::new();
+        f.put("merge_fails", "");
+        f.put("merge_lands", "");
+        let (r, _) = f.run(H, None).await;
+        assert_eq!(r.unwrap().commit.as_deref(), Some("m1"));
+
+        let f = Fake::new();
+        f.put("merge_fails", "");
+        let (r, _) = f.run(H, None).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("HTTP 502"), "{e}");
+        let calls = f.calls();
+        let after = calls.split_once("pr merge").unwrap().1;
+        assert_eq!(after.matches("pr view 7").count(), 1, "{calls}");
     }
 
     /// `gh pr merge` that gave no answer: GitHub may have merged the PR or not, and only the PR

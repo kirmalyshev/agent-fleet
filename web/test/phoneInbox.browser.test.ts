@@ -349,7 +349,7 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
     open(async (page, hub) => {
       hub.given(g => void g.sent.push({id: 't1', press: 'p', text: 'Fix the failing tests in my-repo and then open a pull request for review', since, state: 'sent'}));
       await polled(page);
-      const said = page.locator('[data-given]').getByText(/^Sent · /);
+      const said = page.locator('[data-given]').getByText(/^sent · /);
       await soon(page, said.waitFor());
       assert.ok((await box(said)).height < 30, `${(await box(said)).height} px high`);
       await noOverflow(page);
@@ -394,13 +394,13 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
         const at = ((window as unknown as {at: {gone?: number; said?: number}}).at = {} as {gone?: number; said?: number});
         new MutationObserver(() => {
           if (!document.querySelector('[role=dialog] textarea, dialog textarea')) at.gone ??= performance.now();
-          if (document.body.textContent!.includes('The Inbox follows it.')) at.said ??= performance.now();
+          if (document.body.textContent!.includes('You find it at the bottom of the Inbox.')) at.said ??= performance.now();
         }).observe(document.body, {childList: true, subtree: true, characterData: true});
       });
       await dialog.getByRole('button', {name: 'Send'}).click();
       // Not fast-forwarded: a clock that jumps 3 s at a time can bring the toast and dismiss it
       // between two looks (#2128). The installed clock runs by itself too.
-      await page.getByText('The Inbox follows it.').first().waitFor();
+      await page.getByText('You find it at the bottom of the Inbox.').first().waitFor();
       const {gone, said} = await page.evaluate(() => (window as unknown as {at: {gone: number; said: number}}).at);
       assert.ok(said - gone >= 300, `${said - gone} ms after the window went`);
     }));

@@ -112,8 +112,15 @@ fn no_command_is_dispatched_before_the_forge_entries_can_be_read() {
     let before = &main[..main
         .find("forge::read_from(")
         .expect("main sets the sources")];
-    // `hand-in` picks which fleet's sources those are: it dispatches nothing and asks no forge.
-    let before = before.replacen("if let Cmd::HandIn { repo, .. } = &cli.cmd", "", 1);
+    // `hand-in` picks which fleet's sources those are, and may ask each fleet's hub for that: it
+    // dispatches nothing and asks no forge.
+    let before = before
+        .replacen("if let Cmd::HandIn { repo, .. } = &cli.cmd", "", 1)
+        .replacen(
+            "cli::chat::instance_for(repo, cli.hub.is_some()).await",
+            "",
+            1,
+        );
     for dispatch in ["Cmd::", "return", ".await"] {
         assert!(
             !before.contains(dispatch),
