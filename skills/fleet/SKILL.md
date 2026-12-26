@@ -20,7 +20,7 @@ The fleet is the person's own agents, run by `agent-fleet`. You are the go-betwe
 3. It prints the task's id and the next commands. Keep them as printed.
 4. Say one line, with the task's id: the fleet took it as `<id>`, and they can ask "how is the fleet getting on with it?". When you no longer know an id, look for that line above.
 
-If it fails, tell the person the words it printed. Nothing was handed in.
+If it answers "which fleet?", run it again with `--instance <name>`, a name it gave; when you cannot tell which is meant, ask the person. Any other failure: tell the person the words it printed. Nothing was handed in.
 
 ## Which lines are commands
 

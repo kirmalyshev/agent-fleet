@@ -21,18 +21,43 @@ pub(crate) fn instance_for(repo: &str) -> Result<Option<String>> {
     if all.len() < 2 {
         return Ok(None);
     }
-    let has: Vec<String> = all
+    // (name, whether it lists `repo`, whether there is a fleet at all: the default always
+    // stands in the list, also where only named ones were ever set up).
+    let fleets: Vec<(String, bool, bool)> = all
         .into_iter()
-        .map(|(name, _)| name)
-        .filter(|name| {
-            crate::fleet_config::machine_dir(name)
-                .and_then(|d| crate::fleet_config::registered(&d).ok())
-                .is_some_and(|repos| repos.keys().any(|r| r.eq_ignore_ascii_case(repo)))
+        .map(|(name, _)| {
+            let listed = crate::fleet_config::machine_dir(&name)
+                .and_then(|d| crate::fleet_config::registered(&d).ok());
+            let lists = listed
+                .as_ref()
+                .is_some_and(|repos| repos.keys().any(|r| r.eq_ignore_ascii_case(repo)));
+            let is_there = name != client::DEFAULT_INSTANCE
+                || listed.is_some_and(|repos| !repos.is_empty())
+                || Paths::resolve(&name).is_ok_and(|p| p.hub_file().is_file());
+            (name, lists, is_there)
         })
         .collect();
+    one_fleet(&fleets, repo).map(Some)
+}
+
+/// The one of `fleets` that lists `repo`; else why not, with the names to choose from.
+fn one_fleet(fleets: &[(String, bool, bool)], repo: &str) -> Result<String> {
+    let has: Vec<&str> = fleets
+        .iter()
+        .filter(|f| f.1)
+        .map(|f| f.0.as_str())
+        .collect();
+    let there: Vec<&str> = fleets
+        .iter()
+        .filter(|f| f.2)
+        .map(|f| f.0.as_str())
+        .collect();
     match has.as_slice() {
-        [one] => Ok(Some(one.clone())),
-        [] => bail!("which fleet? none of this computer's lists {repo}: pass --instance <name>"),
+        [one] => Ok(one.to_string()),
+        [] => bail!(
+            "which fleet? none of this computer's lists {repo}: pass --instance <name>, one of: {}",
+            there.join(", ")
+        ),
         many => bail!(
             "which fleet? {repo} is in {}: pass --instance <name>",
             many.join(", ")
@@ -85,7 +110,6 @@ fn with_words(line: &str, whose: &str) -> String {
     format!("{line} - <<'{mark}'\n<{whose} words>\n{mark}")
 }
 
-/// The command that tells the coordinator the person no longer wants `task`.
 /// An agent's words, each line marked, so that none passes for a command printed for the chat:
 /// those alone stand without the mark. [`ui::visible`] texts only: it leaves no other line break.
 fn marked(words: &str) -> String {
@@ -93,6 +117,7 @@ fn marked(words: &str) -> String {
     words.split('\n').map(|l| format!("> {l}\n")).collect()
 }
 
+/// The command that tells the coordinator the person no longer wants `task`.
 fn call_off_line(flag: &str, chat: &str, task: &str) -> String {
     let line = format!("agent-fleet{flag} --as {chat} tell coordinator {CALL_OFF} {task}");
     format!(
@@ -762,6 +787,21 @@ mod tests {
         let report = news(&s, &task, &[], None, now, flag).unwrap();
         let plain = commands(&shown(&s, &task, &[], &report, flag));
         assert!(plain.iter().all(|l| !l.starts_with(forged)), "{plain:?}");
+    }
+
+    /// A computer with a named fleet only: the refusal names what there is, not the unused
+    /// default.
+    #[test]
+    fn a_fleet_that_is_not_clear_is_refused_with_the_names() {
+        let fleet = |name: &str, lists, there| (name.to_string(), lists, there);
+        let fleets = [fleet("default", false, false), fleet("tea", true, true)];
+        assert_eq!(one_fleet(&fleets, "o/r").unwrap(), "tea");
+        let fleets = [fleet("default", false, false), fleet("tea", false, true)];
+        let why = one_fleet(&fleets, "o/r").unwrap_err().to_string();
+        assert!(why.ends_with("one of: tea"), "{why}");
+        let fleets = [fleet("default", true, true), fleet("tea", true, true)];
+        let why = one_fleet(&fleets, "o/r").unwrap_err().to_string();
+        assert!(why.contains("in default, tea"), "{why}");
     }
 
     /// A task that is over cannot be called off: said with its report.

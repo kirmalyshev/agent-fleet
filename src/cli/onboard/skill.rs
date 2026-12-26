@@ -44,13 +44,15 @@ fn question(files: &[&PathBuf]) -> String {
 pub(super) type Asks<'a> = &'a dyn Fn(&str) -> Result<String>;
 
 /// Writes the skill where it is wanted: asked with `ask` where a file is new, unless `agreed`.
-/// Returns what is left to say to the person, and whether they said yes here.
+/// A yes given here is written down with `record` before the first file. Returns what is left to
+/// say to the person: nothing after their no.
 pub(super) fn give(
     data_dir: &Path,
     files: &[PathBuf],
     agreed: bool,
     ask: Option<Asks<'_>>,
-) -> Result<(Vec<String>, bool)> {
+    record: &dyn Fn() -> Result<()>,
+) -> Result<Vec<String>> {
     let written = run::skill_files(data_dir)?;
     let mut said = Vec::new();
     let mut new = Vec::new();
@@ -77,19 +79,21 @@ pub(super) fn give(
         }
     }
     if new.is_empty() {
-        return Ok((said, false));
+        return Ok(said);
     }
-    let asked = match ask {
-        Some(ask) if !agreed => ask(&question(&new))? == "yes",
-        _ => false,
-    };
-    if !agreed && !asked {
-        said.push(
-            "for a chat of yours to give the fleet work (skill `fleet`): \
-             `agent-fleet setup --agreed chat-skill`"
-                .into(),
-        );
-        return Ok((said, false));
+    if !agreed {
+        let Some(ask) = ask else {
+            said.push(
+                "for a chat of yours to give the fleet work (skill `fleet`): \
+                 `agent-fleet setup --agreed chat-skill`"
+                    .into(),
+            );
+            return Ok(said);
+        };
+        if ask(&question(&new))? != "yes" {
+            return Ok(said);
+        }
+        record()?;
     }
     for file in new {
         let dir = file.parent().context("a skill file has a folder")?;
@@ -99,7 +103,7 @@ pub(super) fn give(
             .with_context(|| format!("write {}", file.display()))?;
         run::note_skill(data_dir, file)?;
     }
-    Ok((said, asked))
+    Ok(said)
 }
 
 /// For `setup --remove`: the files `setup` wrote that are as it left them, and their empty folder.
@@ -163,29 +167,37 @@ mod tests {
             assert!(q.contains(".agents") && q.contains("two hours"), "{q}");
             Ok("yes".to_string())
         };
-        // No terminal and no flag, then a no: nothing is written, and the way is said.
-        for ask in [None, Some(&no as Asks)] {
-            let (said, asked) = give(&data, &files, false, ask).unwrap();
+        let recorded = std::cell::Cell::new(0);
+        let record = || {
             assert!(
-                !asked && said[0].contains("--agreed chat-skill"),
-                "{said:?}"
+                files.iter().all(|f| !f.exists()),
+                "the yes comes before a file"
             );
-            assert!(files.iter().all(|f| !f.exists()));
-        }
-        assert_eq!(
-            give(&data, &files, false, Some(&yes)).unwrap(),
-            (vec![], true)
-        );
+            recorded.set(recorded.get() + 1);
+            Ok(())
+        };
+        // No terminal and no flag: the way is said. A no: nothing more.
+        let said = give(&data, &files, false, None, &record).unwrap();
+        assert!(said[0].contains("--agreed chat-skill"), "{said:?}");
+        let said = give(&data, &files, false, Some(&no), &record).unwrap();
+        assert!(said.is_empty(), "{said:?}");
+        assert!(files.iter().all(|f| !f.exists()) && recorded.get() == 0);
+        let said = give(&data, &files, false, Some(&yes), &record).unwrap();
+        assert!(said.is_empty() && recorded.get() == 1, "{said:?}");
         assert!(
             files
                 .iter()
                 .all(|f| std::fs::read_to_string(f).unwrap() == SKILL)
         );
         // Again: nothing to ask and nothing to say.
-        assert_eq!(give(&data, &files, false, None).unwrap(), (vec![], false));
+        assert!(
+            give(&data, &files, false, None, &record)
+                .unwrap()
+                .is_empty()
+        );
 
         std::fs::write(&files[0], "mine now").unwrap();
-        let (said, _) = give(&data, &files, true, None).unwrap();
+        let said = give(&data, &files, true, None, &record).unwrap();
         assert!(said[0].starts_with("kept "), "{said:?}");
         let said = take_away(&data).unwrap();
         assert!(said.iter().any(|l| l.contains("changed since")), "{said:?}");
@@ -200,7 +212,7 @@ mod tests {
         let files = places_in(d.path());
         std::fs::create_dir_all(files[0].parent().unwrap()).unwrap();
         std::fs::write(&files[0], "their own fleet skill").unwrap();
-        let (said, _) = give(d.path(), &files[..1], true, None).unwrap();
+        let said = give(d.path(), &files[..1], true, None, &|| Ok(())).unwrap();
         assert!(said[0].starts_with("kept "), "{said:?}");
         assert_eq!(
             std::fs::read_to_string(&files[0]).unwrap(),

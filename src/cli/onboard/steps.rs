@@ -1125,12 +1125,8 @@ fn chat_skill(
     let flag = agreed.contains(&Agreed::ChatSkill);
     let asks = |question: &str| ask(question, "no");
     let asks = person.then_some(&asks as skill::Asks);
-    let gave = skill::give(&ctx.paths.dir, &files, flag, asks).and_then(|(said, asked)| {
-        if asked {
-            journal.agreed(&[Agreed::ChatSkill])?;
-        }
-        Ok(said)
-    });
+    let record = || journal.agreed(&[Agreed::ChatSkill]);
+    let gave = skill::give(&ctx.paths.dir, &files, flag, asks, &record);
     gave.unwrap_or_else(|e| vec![format!("the skill `fleet` was not written: {e:#}")])
 }
 
