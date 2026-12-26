@@ -261,6 +261,7 @@ pub(crate) struct Host {
     pub(crate) restarts: Mutex<restart::Runs>,
     /// The agents a program was started for since the start records were last looked at.
     programs_started: Mutex<std::collections::BTreeSet<String>>,
+    proofs: starts::Proofs,
     /// Guarded work a restart does not stop (a detached gate being followed, #1412).
     parked: Mutex<std::collections::BTreeSet<String>>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
@@ -708,6 +709,7 @@ impl Host {
             wake: Notify::new(),
             restarts,
             programs_started: Mutex::default(),
+            proofs: Default::default(),
             parked: Mutex::default(),
             typing: Default::default(),
             quiet: Default::default(),
@@ -3402,6 +3404,7 @@ where
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
         r = tokio::spawn(host.clone().ran_loop()) => bail!("the look at who runs stopped: {r:?}"),
+        r = tokio::spawn(host.clone().prove_loop()) => bail!("session proofs stopped: {r:?}"),
         r = tokio::spawn(host.clone().limits_loop()) => bail!("limits stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
         r = tokio::spawn(host.clone().tokens_loop()) => bail!("token counts stopped: {r:?}"),

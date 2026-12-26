@@ -21,7 +21,7 @@ use crate::mux::{Mux, ServerId, herdr_call};
 use crate::presence::Life;
 use crate::returns::{Blocked, Entry, Holds, State as Return, anew};
 use crate::seat::{MayStart, may_start_coordinator};
-use crate::starts::{Read, Source};
+use crate::starts::{Read, Record, Source};
 use crate::state::State;
 
 /// The server, the agents it listed, each with its pane, and what each held.
@@ -549,6 +549,23 @@ impl Host {
         }
     }
 
+    /// Whether something else than the proved session was last seen under `agent`'s name: what
+    /// the multiplexer named (`sessions.json`), or a status line written since the start.
+    fn moved_on(&self, agent: &str, record: &Record) -> bool {
+        let Some(proved) = &record.fleet_session else {
+            return false;
+        };
+        let named = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(agent)
+            .map(|s| s.id.clone());
+        named.is_some_and(|s| s != *proved)
+            || crate::context_snapshot::read_session(&self.cfg.data_dir, agent)
+                .is_some_and(|s| record.at.is_none_or(|at| s.read_at > at) && s.session != *proved)
+    }
+
     fn would_come_back(&self, state: &State, agent: &str, runs: Runs, spot: Spot) -> Verdict {
         let ended = ended(state, agent, Utc::now());
         let record = crate::starts::read(&self.cfg.data_dir, agent);
@@ -571,6 +588,7 @@ impl Host {
             resumes: found.is_some_and(|r| crate::program::start::can_resume(&r.kind)),
             seat,
             runs,
+            moved: found.is_some_and(|r| self.moved_on(agent, r)),
             spot,
         });
         // An open retire is not an end: it can be refused or withdrawn. It holds meanwhile.
@@ -621,6 +639,32 @@ mod tests {
             id: AGENT.into(),
         };
         Envelope::new(actor, "p", body).task("task:r/1")
+    }
+
+    /// `/clear` and a crash before the new session is proved: the record's is the old one.
+    #[tokio::test]
+    async fn a_session_seen_after_the_proved_one_is_noticed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        let row = |session: &str| json!({ "name": "a", "agent": "claude", "agent_session": { "value": session } });
+        let record = |at| Record {
+            fleet_session: Some("old".into()),
+            at: Some(at),
+            ..Default::default()
+        };
+        let started = Utc::now() - TimeDelta::hours(1);
+        host.agent_up("w:1", &row("old")).await;
+        assert!(!host.moved_on(AGENT, &record(started)));
+        host.agent_up("w:1", &row("new")).await;
+        assert!(host.moved_on(AGENT, &record(started)));
+
+        // By the status line alone, and only one written since the start.
+        host.agent_up("w:1", &row("old")).await;
+        let line = json!({ "session_id": "new" });
+        crate::context_snapshot::store_session(&data, AGENT, &line, || Some(1));
+        assert!(host.moved_on(AGENT, &record(started)));
+        assert!(!host.moved_on(AGENT, &record(Utc::now() + TimeDelta::seconds(1))));
     }
 
     fn blocked(what: &str) -> Envelope<Known> {

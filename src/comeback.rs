@@ -45,6 +45,8 @@ pub(crate) struct Facts<'a> {
     /// The coordinator's seat; asked for an agent started from `[coordinator]` only.
     pub(crate) seat: MayStart,
     pub(crate) runs: Runs,
+    /// The last session seen under the name is not the one proved the fleet's.
+    pub(crate) moved: bool,
     pub(crate) spot: Spot,
 }
 
@@ -92,6 +94,10 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
         Runs::Yes => return Back(Way::Runs),
         Runs::Unknown(why) => return Cannot(format!("whether it runs is not known: {why}")),
         Runs::No => {}
+    }
+    // After `/clear` the record names the old conversation until the new one is proved.
+    if f.moved {
+        return Cannot("the session last seen under its name is not the one proved".into());
     }
     match record.source {
         Source::Unknown => {
@@ -206,8 +212,24 @@ mod tests {
             resumes: true,
             seat: MayStart::Yes,
             runs: Runs::No,
+            moved: false,
             spot: Spot::Shell,
         }
+    }
+
+    #[test]
+    fn one_whose_name_moved_to_another_session_is_held_unless_the_proved_one_runs() {
+        let ok = of(|_| {});
+        let moved = Facts {
+            moved: true,
+            ..facts(&ok)
+        };
+        assert!(matches!(decide(&moved), Verdict::Cannot(why) if why.contains("last seen")));
+        let runs = Facts {
+            runs: Runs::Yes,
+            ..moved
+        };
+        assert_eq!(decide(&runs), Verdict::Back(Way::Runs));
     }
 
     #[test]
