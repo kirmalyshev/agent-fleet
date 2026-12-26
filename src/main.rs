@@ -211,16 +211,6 @@ fn main() -> Result<()> {
     unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    // Before all else: every new pane on macOS runs it (#2481).
-    if let Cmd::LowerCheck { pid } = cli.cmd {
-        let said = crate::platform::lower_answer(crate::platform::base_priority(pid));
-        println!("{said}");
-        if said != "low" {
-            // The pane's guard takes the output; this stays on its screen.
-            eprintln!("agent-fleet: lower check of process {pid}: {said}");
-        }
-        return Ok(());
-    }
     cli.project_given =
         matches.value_source("project") == Some(clap::parser::ValueSource::CommandLine);
     // An agent in a chat has no pane to name its session: the chat's file does, for every
@@ -275,6 +265,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     // tests/forge_gate.rs holds it so.
     if let Ok(paths) = Paths::resolve(&cli.instance) {
         forge::read_from(fleet_config::machine_dir(&cli.instance), paths.dir);
+    }
+    // Before anything that reads a config or asks a hub: every new pane on macOS runs it (#2481).
+    if let Cmd::LowerCheck { pid } = cli.cmd {
+        let said = crate::platform::lower_answer(crate::platform::base_priority(pid));
+        println!("{said}");
+        if said != "low" {
+            // The pane's guard takes the output; this stays on its screen.
+            eprintln!("agent-fleet: lower check of process {pid}: {said}");
+        }
+        return Ok(());
     }
     if let Cmd::Api { cmd } = &cli.cmd {
         match cmd {
