@@ -206,7 +206,16 @@ pub(super) async fn view(mut browser: WebSocket, hub: Shared, seat: Seat, ping: 
     let stage = Stage::Asking;
     let (stage, socket) = asking(&stage, &mut browser, came).await;
     let stage = match socket {
-        Some((host, token)) => live(&stage, &mut browser, host, &token, &hub, &seat, ping).await,
+        Some((host, token)) => {
+            let by = match seat.peer {
+                Some(_) => "a paired phone",
+                None => "the board",
+            };
+            eprintln!("agent-fleet hub: {by} opened a view of {}", seat.agent);
+            let stage = live(&stage, &mut browser, host, &token, &hub, &seat, ping).await;
+            eprintln!("agent-fleet hub: the view of {} by {by} ended", seat.agent);
+            stage
+        }
         None => stage,
     };
     if let Stage::Ended(end) = &stage

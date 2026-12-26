@@ -591,7 +591,18 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&found.stdout), "", "{dir}");
     }
-    assert!(!fleet.logs().contains("typed-from-the-board"));
+    let logs = fleet.logs();
+    assert!(!logs.contains("typed-from-the-board"));
+    // Both sides say who is watched, and neither what is on the screen.
+    assert!(
+        logs.contains("hub: the board opened a view of agent:far/s/coordinator"),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("host: a view of agent:far/s/coordinator opened"),
+        "{logs}"
+    );
+    assert!(!logs.contains("ready-to-be-read"), "{logs}");
     fleet.tmux("far", &["kill-pane", "-t", &lead]);
     let _ = &fleet.watch;
 }

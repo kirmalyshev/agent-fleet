@@ -671,10 +671,14 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         }
         Cmd::MintToken { scope, out } => {
             hub::mint(&ctx.paths.hub_tokens(), scope, out)?;
-            eprintln!(
-                "wrote a {scope} token to {}; restart the hub to accept it",
-                out.display()
-            );
+            // The hub reads pane tokens at each connection, the others when it starts.
+            let next = match scope.strip_prefix("panes:") {
+                Some(host) => {
+                    format!("copy it to {host} and run `agent-fleet panes on <the copy>` there")
+                }
+                None => "restart the hub to accept it".into(),
+            };
+            eprintln!("wrote a {scope} token to {}; {next}", out.display());
         }
         Cmd::HostInstall { user, host_args } => {
             let (Some(file), Some(hub)) = (&ctx.cli.token_file, &ctx.cli.hub) else {
