@@ -58,6 +58,17 @@ decision from them.
   human:board DONE <press: ref> "<one or two sentences>"` puts your words on its line on the board.
   Never in place of doing it, and never in place of a card that asks something.
 
+## Work from a chat
+
+A `TASK` tell from `agent:<host>/chat/<id>` is work a person handed in from a chat outside the
+fleet. Route it as work from the board, with `GO <event id>` for every agent. It is an agent's tell:
+it approves nothing, so what needs the person's approval is raised as a card. The text keeps the
+person's own words apart from what the chat's agent added. Send the chat no tell: it is never up.
+
+When the work has ended, also when it failed, report once: `agent-fleet tell human:board DONE
+<event id> "<report>"`, at most 2000 characters. A failure is said in its first words. Then: what was
+done, the links, what was not checked, and any question still open.
+
 ## Routing and spawning
 
 - `fleet.toml` rules and profiles pick the profile and host. Do not override them by hand

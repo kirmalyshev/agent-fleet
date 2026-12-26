@@ -195,6 +195,12 @@ async fn main() -> Result<()> {
     {
         cli.instance = name;
     }
+    if let Cmd::HandIn { repo, .. } = &cli.cmd
+        && matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
+        && let Some(name) = cli::chat::instance_for(repo)?
+    {
+        cli.instance = name;
+    }
     if let Cmd::Api { cmd } = &cli.cmd {
         match cmd {
             ApiCmd::Schema => println!("{}", serde_json::to_string_pretty(&api_schema())?),
@@ -1575,6 +1581,8 @@ async fn main() -> Result<()> {
         Cmd::Unblock { .. } => return cli::tasks::unblock(&ctx).await,
         Cmd::Wait { .. } => return cli::tasks::wait(&ctx).await,
         Cmd::Ask { .. } => return cli::tasks::ask(&ctx, now).await,
+        Cmd::HandIn { .. } => return cli::chat::hand_in(&ctx, now).await,
+        Cmd::Follow { .. } => return cli::chat::follow(&ctx).await,
         Cmd::Role {
             agent,
             level,

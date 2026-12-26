@@ -537,14 +537,28 @@ mod tests {
         assert_eq!(work.chat.as_deref(), Some(CHAT));
         assert_eq!(work.press, None);
         s.apply(&tell(ROOT, A, "GO", &task));
-        s.apply(&ev(A, Known::TaskAssigned(TaskAssigned { agent: A.into(), lead: None, expect: None })).task("t").into_event());
+        s.apply(
+            &ev(
+                A,
+                Known::TaskAssigned(TaskAssigned {
+                    agent: A.into(),
+                    lead: None,
+                    expect: None,
+                }),
+            )
+            .task("t")
+            .into_event(),
+        );
         assert!(s.given_work[&task].agents.contains_key(A));
         let too_long = report(ROOT, &task, 2001);
         assert_eq!(
             s.refuses_board_answer(&too_long).as_deref(),
             Some("an answer is 1 to 2000 characters, not 2001")
         );
-        assert!(s.refuses_board_answer(&report(A, &task, 5)).is_some(), "root only");
+        assert!(
+            s.refuses_board_answer(&report(A, &task, 5)).is_some(),
+            "root only"
+        );
         // With a linked agent, and after its work ended.
         s.given_work.get_mut(&task).unwrap().finished_at = Some(Utc::now());
         let whole = report(ROOT, &task, 2000);
@@ -553,7 +567,10 @@ mod tests {
         let work = &s.given_work[&task];
         assert!(matches!(&work.phase, GivenPhase::Answered { words, .. } if words.len() == 2000));
         assert_eq!(work.press, None);
-        assert!(s.refuses_board_answer(&report(ROOT, &task, 5)).is_some(), "once");
+        assert!(
+            s.refuses_board_answer(&report(ROOT, &task, 5)).is_some(),
+            "once"
+        );
         assert!(s.mail.values().all(|m| m.msg.from != BOARD_ACTOR));
     }
 
