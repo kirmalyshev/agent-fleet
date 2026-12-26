@@ -152,6 +152,13 @@ for (const [hash, width, names] of NAMES) {
 }
 
 for (const width of [390, 1440]) {
+  test(`Hosts: a line per machine names its agent programs and their source at ${width} px`, () =>
+    open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {
+      await tab.getByText('studio: agent programs built in: claude, codex · shipped with the fleet: opencode · added on this machine: house-reviewer').waitFor();
+      await tab.getByText('mini: sent no list of agent programs').waitFor();
+      assert.deepEqual(await overflow(tab), []);
+    }));
+
   test(`Hosts: a count opens from the keyboard and says what it is at ${width} px`, () =>
     open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {
       // A tag that is a button: a finger's height on a phone, the tag's own elsewhere.

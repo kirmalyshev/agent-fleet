@@ -83,6 +83,11 @@ export function HostsTab({title, board, filter, onFilter, token}: TabProps) {
         {/* A sentence with a command in it: a line of its own, not a narrow column's. */}
         {rows.filter(h => h.cannotStart).map(h => <Dim key={h.key}><PlainWords text={`${h.key}: ${h.cannotStart}`} /></Dim>)}
         <Sheet rows={rows} columns={COLUMNS} filter={filter} empty={['No host has reported', 'Start agent-fleet host on each machine; it reports every minute.']} />
+        {!!rows.length && (
+          <VStack gap={0.5}>
+            {rows.map(h => <Dim key={h.key}>{`${h.key}: ${h.programs ? `agent programs ${h.programs}` : 'sent no list of agent programs'}`}</Dim>)}
+          </VStack>
+        )}
         <Repositories given={fleet.given} filter={filter} />
       </VStack>
     </Page>
