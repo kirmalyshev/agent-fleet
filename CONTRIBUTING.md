@@ -384,20 +384,28 @@ halves in one.
 
 ### The press
 
-1. `pick` takes the newest commit of `main` after the last release whose push runs passed and whose
-   workflow files equal `main`'s. `agent-fleet release --plan` in a whole clone shows the same.
+1. `pick` takes the newest commit of `main` after the last release whose Linux jobs all passed, of
+   which no Mac job failed, and whose workflow files equal `main`'s. A Mac job that was thrown out,
+   waits or runs says nothing, so merges need not pause for a press. `agent-fleet release --plan`
+   in a whole clone shows the same.
    With nothing binary-affecting since the last release, the run ends green and says so.
 2. `start` makes the branch `release-candidate/<version>` at that commit and starts
    `release-build.yml` on it, so that the attestation names the commit. That run deletes the branch.
 3. `Release build` builds both programs and starts each (the Mac one on Apple Silicon; with no
-   runner, nothing is released and pressing again is safe), then publishes `SHA256SUMS`, the
-   programs and their attestation, which creates the tag. A failure before that leaves no tag.
+   runner, nothing is released and pressing again is safe). Where `build-macos` of the commit did
+   not pass on `main`, it runs those tests itself (`mac-test.yml`): a press may then end red on a
+   Mac test, with nothing released. Then it publishes `SHA256SUMS`, the
+   programs and their attestation, which creates the tag. A failure before that leaves no tag. It
+   makes the commit's `build-<commit>` mark too where `main` made none: a Mac takes no release
+   without it.
 4. It starts `homebrew.yml` and `desktop.yml` on the tag. `homebrew` fills the formula from the
    sums, pushes it to the tap (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and
    installs it on Linux and Apple Silicon. It needs a deploy key with write access to the tap, the
    secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment `homebrew-tap`, which must admit the tag
    pattern `[0-9]*.[0-9]*.[0-9]*`.
-5. The desktop app's installers are signed and added to that release on a Mac:
+5. After it is out, check from outside that a Mac finds it: `git ls-remote --tags origin
+   'refs/tags/build-<commit>'` of the release's commit answers, as `update.rs` asks.
+6. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md).
 
 **A release did not come:** look at the run of `Release` first (nothing to release, a build already
@@ -476,6 +484,7 @@ CI must be green before a PR merges.
 
 On a push to `main` the release binary is built as `cargo install` does on a host: for Linux x86_64
 by the `binary` job, for macOS arm64 by `binary-macos`, only once `build-macos` of that commit passed. Once every other job is green, `publish` attests the
-two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
+two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept, and that of every
+released commit.
 A commit whose run was dropped or not green has no build, nor has one GitHub refuses the job's token
 because its workflow files differ from `main`'s; a later one holds its changes.
