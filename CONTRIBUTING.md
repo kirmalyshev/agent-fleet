@@ -83,11 +83,12 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/cli/coordinator.rs` | The coordinator's commands: the machine config that `init`, the bare `coordinator`, `repo add` and `repo ls` read or write (`machine_config`); `coordinator rotate`, which hands the role to a fresh session, with its start, recovery and failure reports; `coordinator tick`. |
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
 | `src/cli/peek.rs` | `peek`: the visible screen of an agent of this machine, read through the multiplexer and printed with no control characters. Nothing on the wire (#1884). |
-| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `scripts/setup-e2e.sh` runs it all on a clean HOME. |
+| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `scripts/setup-e2e.sh` runs it all on a clean HOME. |
 | `src/cli/phones.rs` | `pair` (the QR code and link, only for a person's terminal) and `devices` (#1853). |
 | `src/cli/remote_board.rs` | `ui` over ssh: who is at the other end (`SSH_CONNECTION`, tmux's current one), whether a person reads the output, the `ssh -N -L` line, and the steps `init`, README and GUIDE share. |
 | `src/cli/kill.rs` | `agent-fleet kill`: TERM, then KILL after `--grace`, only to your own processes, orphans `doctor` proved and processes the watch reported hung; a refusal kills nothing and is written as `kill.refused` (spooled when the hub is unreachable); when that write fails for any reason (for example, no writer identity, no token, or the hub refuses it), `kill` prints `refusal not logged` and why. |
 | `src/cli/leads.rs` | `leads`: print `lead_advice`'s reading of the hub's state; `--for` reads an issue through `gh`. |
+| `src/cli/assess.rs` | `assess`: an issue's title through `gh`, the records from the hub or a log file, and the answer. |
 | `src/cli/merges.rs` | `reviewer`, `review-posted`, `verdict` and `merge`: `reviewer` names a PR's reviewer, the next two write the evidence `merge` reads. Why a review or verdict does not count at a sha, naming the fleet.toml cause when the file proves it (the profile has no `review`, or a reviewer is owed but not yet spawned). |
 | `src/cli/spawns.rs` | `spawn`, `unqueue` and `handoff`: the `spawn.requested` event, what `unqueue` reports, whether the spawn CLI may still assign a task for a host older than #376, and a handoff's tree and the other shells in the agent's pane. |
 | `src/cli/tasks.rs` | `task`, `dep`, `block`, `unblock` and `ask`; `task add`'s claim (`claim_of`) and its `--after` dependencies; `task rm --orphaned`, the one-shot sweep of open tasks with no live owner; the one-shot `migrate` (#785); `repo rm`, which disconnects a repository and cancels its open tasks unless another live host still serves it. |
@@ -255,6 +256,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/ui.rs` | Text views. |
 | `web/`, `src/board-next.html`, `src/board-term.js` | The browser board (#1253), served at `/`: React and Astryx sources, and the files built from them (`src/tabs/Stats.tsx` holds the two cards of numbers, `DidCard.tsx` and `DiskCard.tsx`): the page, and the terminal code (xterm, `src/term.ts`) that the hub serves at `/board/term.js` and `src/loadTerm.ts` gets when a pane is first shown (#1767). `src/address.ts` reads the page's address, `src/taskView.ts` the Tasks tab's filters and order in it, `src/useGrowing.ts` draws a long list a screen at a time, `src/newVersion.tsx` the line that says a new version of the page is ready (#1963), `src/useBoard.ts` asks the hub for the board, waiting for news where the hub keeps a request (its first request is sent by `index.html` before the script loads), `src/Frame.tsx` is the shell with the tabs, `src/Phone.tsx` what only a phone's shell has (the bar at the bottom, More), `src/PhoneInbox.tsx` the phone's Inbox (the list, a question's screen; `src/AnswerCard.tsx` its buttons and field, `src/StateMark.tsx` an agent's state mark, `src/OpenPane.tsx` the way from a card to its agent's pane), `src/CommandBlock.tsx` a command the operator is to run and its Copy button (#1641), `src/seen.ts` the part of the page a phone's keyboard leaves seen (#1659), `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/keys.ts` the one table of keys (`src/BoardKeys.tsx` handles them, `src/CommandMenu.tsx` with `src/commands.ts` is Cmd/Ctrl+K, `src/KeyList.tsx` the `?` list, `src/mark.ts` the mark J and K move), `src/tabs/DiskCard.tsx` the Hosts tab's card of the disk space cleared (#1715), its split, days and exact-only figures in `src/freed.ts`, `src/tabs/WaitingList.tsx` the PRs behind each of Flow's two numbers (#2126), `src/tabs/DidCard.tsx` the Flow tab's card of what the fleet did (#2008), its periods and figures in `src/did.ts`, what both cards of numbers share in `src/tabs/chart.tsx`, `src/tabs/Kept.tsx` the Worktrees tab's list of what the disk sweeps kept (#1716), its rules in `src/kept.ts`, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/GiveTask.tsx` the prompt for a new task and the tasks sent (#1496), `src/StartNew.tsx` the button on every tab's title line and the window it opens (#1535), `src/inbox.ts` its pure logic, `src/started.ts` the agents under a sent task, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. Files in a field (#1713): `src/attach.ts` each file's states and the references a send puts after the text, `src/upload.ts` its way to the hub, `src/Attach.tsx` the composer every field is, its tiles and the drop on the page, `src/opener.ts` who opens Start new. The Kanban: `src/kanban.ts` which column each card goes in. Panes: `src/team.ts` a lead's team summed up, and whom a card or row names, on the tabs that fold teams (#1718), `src/talk.ts` its agents' order, unread and chords, `src/splits.ts` which panes are split, `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket, `src/PaneField.tsx` the field an Android touch screen types through (#1853), `src/PaneComposer.tsx` the composer beside it (its keys in `src/composing.ts`) and `src/ReadBack.tsx` its recent output (#1465), `src/paneSocket.ts` that socket's life: retries, the probe of a silent network and the input not confirmed (#1855), `src/termColors.ts` the light theme's colours. |
 | `src/tui.rs` | The operator's screen. |
+| `src/assess.rs` | How long a task may take (#2198): the finished tasks as the log has them, the usual time of a repository and of the tasks alike a title (`assess_rules.toml`), and how good those guesses were. A pure read of the log; `assess` and `GET /assess`. |
 | `src/asklog.rs` | `ask log` (#1741): every question in the log with what became of it, and sums per rule and asker. |
 | `src/stats.rs`, `src/bench.rs` | Metrics read off the log, and the hub load test. |
 | `src/board-csp.txt` | The board page's content security policy, one line with no newline: the hub sends it, the web tests' fake hubs read it |
@@ -296,14 +298,15 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
   [docs/GUIDE.md](docs/GUIDE.md#commands) from `agent-fleet --help`.
 - **The board in `web/` is built and committed.** `cargo build` embeds `src/board-next.html` and
   needs no Bun or Node. After a change in `web/`, run `bun install && bun run build && bun run test`
-  there (Bun, the version `web/package.json` names; the tests run on Node 22; the browser tests want
+  there (Bun, the version `web/package.json` names, runs the tests too, and `ON_NODE` in `web/test/shards.ts` takes them back to Node; the browser tests want
   `bun run --bun playwright install chromium` once) and commit the built files with it.
   Never merge those by hand: on a conflict take either side and build again (`agent-fleet
   merge` does this itself for an approved PR whose only conflicts are the files
   `.agent-fleet/rebuild.sh --list` names; a machine that merges needs that Bun). `bun run dev`
   serves the page against the hub in `AGENT_FLEET_HUB` (the first URL of a list). Use Astryx
   components and theme tokens, no CSS of our own; `bun run --bun astryx component <Name>` prints a
-  component's props.
+    component's props. `web/test/look.test.ts` counts the raw controls, colours and corners that
+  stand outside them and refuses more.
 - **WebKit on a Linux machine without its libraries** runs in Playwright's own image, whose tag is
   the `playwright` version of `web/package.json`. After `bun install` in `web/`, from the checkout:
   `docker run --rm --init --ipc=host --network none -u $(id -u):$(id -g) -e HOME=/tmp -e AGENT_FLEET_REQUIRE_WEBKIT=1 -v "$PWD":/work -w /work/web mcr.microsoft.com/playwright:v1.64.1-noble node test/shards.ts webkit`.
@@ -381,8 +384,9 @@ merge for it where `[merge] label_checks` names the label (#1563).
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and on a release tag, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.
-A PR's `clippy-mac` job runs clippy for the Mac target on Linux (`scripts/clippy-mac.sh`): it
-finds what a Mac would not compile or lint, not what it would do differently.
+The `clippy` job holds every check that only reads the code: `cargo fmt --check`, clippy, clippy for
+the Mac target on Linux (`scripts/clippy-mac.sh`: it finds what a Mac would not compile or lint,
+not what it would do differently) and, on a PR, `scripts/lint-agents.sh`.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
 macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a
@@ -397,6 +401,9 @@ and `main` always runs them. Their checkout is sparse: a test that starts to rea
 A PR that changes `setup`, its scripts or the Homebrew formula also runs `setup-clean.yml`:
 `scripts/setup-brew.sh` in Homebrew's Linux container. Its Apple Silicon job runs only when the
 workflow is started by hand (`gh workflow run setup-clean.yml`). No publish waits for either.
+A PR that changes `docs/START.md`, and each release, run `start-commands.yml`: every `agent-fleet`
+command of that page must be one the program in the Homebrew formula knows
+(`scripts/start-commands.py`, which also says the mark for a command only a newer release has).
 The test browser is cached by the Playwright version, and `scripts/playwright-install.sh` gives its
 download two tries of 90 s each. A second try waits until what the first started has ended.
 On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (installed by the same

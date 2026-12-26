@@ -21,6 +21,7 @@ use crate::{doctor, fleet_config, kill, platform, setup, ui};
 mod board;
 mod made;
 mod run;
+mod session;
 mod steps;
 mod stop;
 

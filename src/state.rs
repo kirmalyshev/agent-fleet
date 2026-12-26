@@ -429,10 +429,10 @@ pub struct Host {
     /// The commit its binary was built from, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
-    /// The agent programs it knows, as its last `host.health` said; absent from a host that does
-    /// not say.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub programs: Option<Vec<crate::event::HostProgram>>,
+    /// The agent programs it knows, as the last `host.health` that listed them said; empty for a
+    /// host that does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<KnownProgram>,
     /// Since when that commit has been behind `origin/main`, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_since: Option<DateTime<Utc>>,
@@ -462,6 +462,15 @@ pub struct Host {
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
+}
+
+/// One program of a host. The state's own type, not the event's: an older binary loads a newer
+/// snapshot, so this one takes fields it does not know.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct KnownProgram {
+    pub kind: String,
+    /// `built-in`, `shipped` or `local`.
+    pub source: String,
 }
 
 /// The subject of the `herdr` entry a host lists while it does not reach its multiplexer.
@@ -2377,7 +2386,16 @@ impl State {
                             .clone()
                             .or_else(|| before.map(|h| h.with_cleanup.clone()))
                             .unwrap_or_default(),
-                        programs: d.programs.clone(),
+                        programs: match &d.programs {
+                            Some(listed) => listed
+                                .iter()
+                                .map(|p| KnownProgram {
+                                    kind: p.kind.clone(),
+                                    source: p.source.clone(),
+                                })
+                                .collect(),
+                            None => before.map(|h| h.programs.clone()).unwrap_or_default(),
+                        },
                         ts,
                         started: d
                             .stats
@@ -7332,7 +7350,7 @@ mod tests {
             homebrew: false,
             ts: now,
             started: None,
-            programs: None,
+            programs: Vec::new(),
         };
         let res = |h: &str, ok: bool, commit: Option<&str>| {
             let r = if ok {
@@ -7578,8 +7596,15 @@ mod tests {
             .unwrap()
             .into_event();
             let s = State::fold([&e]);
-            let got = s.hosts["h"].programs.as_ref().map(Vec::len);
-            assert_eq!(got, listed.map(|_| 1));
+            assert_eq!(s.hosts["h"].programs.len(), usize::from(listed.is_some()));
+            // A report without the list leaves the one before.
+            let mut bare = e.clone();
+            bare.id = ulid::Ulid::new().to_string();
+            if let Body::Known(Known::HostHealth(d)) = &mut bare.body {
+                d.programs = None;
+            }
+            let after = State::fold([&e, &bare]);
+            assert_eq!(after.hosts["h"].programs, s.hosts["h"].programs);
         }
     }
 

@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
 use crate::client::{Client, Refused, Sent};
+use crate::event::HostProgram;
 use crate::event::*;
 use crate::mux::Mux;
 use crate::mux::herdr_subscribe;
@@ -1200,7 +1201,7 @@ impl Host {
                 heavy_running: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: None,
-                programs: None,
+                programs: Some(programs()),
             }))))
             .await;
         if sent {
@@ -1354,7 +1355,7 @@ impl Host {
                     .and_then(crate::heavy::running_count),
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
-                programs: None,
+                programs: Some(programs()),
             })));
             let accepted = matches!(
                 self.publish_outcome(health).await,
@@ -3461,6 +3462,17 @@ impl<T> Job<T> {
     }
 }
 
+/// The programs this host knows, for its report (#2007).
+fn programs() -> Vec<HostProgram> {
+    let listed = crate::program::listed().into_iter();
+    listed
+        .map(|(kind, source)| HostProgram {
+            kind: kind.into(),
+            source: source.into(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     #[test]
@@ -4831,7 +4843,7 @@ pub(crate) mod tests {
                 .find(|c| c.contains("agent-fleet hook"));
             let argv = call.expect(command).split_whitespace();
             assert!(
-                <crate::Cli as clap::Parser>::try_parse_from(argv).is_ok(),
+                crate::Cli::try_parse_from(argv).is_ok(),
                 "`{command}` does not parse"
             );
         }
