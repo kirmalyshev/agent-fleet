@@ -193,6 +193,15 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
     let idle_rule = r.request.rule.as_deref() == Some(crate::idle::AUTO_RETIRE_RULE);
     let review_rule = r.request.rule.as_deref() == Some(crate::state::RECORDED_RETIRE_RULE);
     let ended_rule = r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE);
+    // No rule takes an agent that came back to a task its exit released (#2215); a retire by
+    // name still does.
+    if (idle_rule || review_rule || ended_rule)
+        && up.is_some_and(|a| crate::recommend::released_by_exit(state, agent, a) > 0)
+    {
+        return Some(format!(
+            "{agent} has an unfinished task its exit released and it has not claimed again"
+        ));
+    }
     // Judged over the whole idle stretch the rule relied on, not from `r.since`: work can
     // arrive between the decision and the request. The task.ended ask is re-judged on the
     // bound it was decided by — a lead tell unanswered past `idle::STALE_TELL` is not
@@ -1133,6 +1142,83 @@ mod tests {
         assert!(stale(&s, &asked(None, Some("up-1"))).is_none());
         let idle = Some(crate::idle::AUTO_RETIRE_RULE);
         assert!(stale(&s, &asked(idle, Some("up-1"))).is_some());
+    }
+
+    /// #2215: the second look of every rule, for an agent that came back to a released task.
+    #[test]
+    fn a_rules_retire_is_stale_on_a_task_the_agents_exit_released() {
+        let now = chrono::Utc::now();
+        let id = "agent:h/s/a";
+        let start = now - chrono::Duration::hours(1);
+        let mut s = crate::state::State::default();
+        for (min, kind, task, data) in [
+            (
+                0,
+                "agent.up",
+                None,
+                serde_json::json!({ "agent": id, "host": "h", "state": "idle" }),
+            ),
+            (
+                1,
+                "task.assigned",
+                Some("task:p/1"),
+                serde_json::json!({ "agent": id }),
+            ),
+            (2, "agent.down", None, serde_json::json!({ "agent": id })),
+            (
+                3,
+                "agent.up",
+                None,
+                serde_json::json!({ "agent": id, "host": "h", "state": "idle" }),
+            ),
+        ] {
+            let body = serde_json::from_value(serde_json::json!({ "type": kind, "data": data }));
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: id.into(),
+            };
+            let body: crate::event::Known = body.unwrap();
+            let mut e = crate::event::Envelope::new(actor, "p", body).into_event();
+            e.ts = start + chrono::Duration::minutes(min);
+            e.id = ulid::Ulid::from_parts(e.ts.timestamp_millis() as u64, min as u128).to_string();
+            e.task = task.map(str::to_string);
+            s.apply(&e);
+        }
+        let life = s.agents[id].life.clone();
+        for rule in [
+            crate::idle::AUTO_RETIRE_RULE,
+            crate::state::TASK_ENDED_RULE,
+            crate::state::RECORDED_RETIRE_RULE,
+        ] {
+            let ask = Retire::requested(
+                crate::event::RetireRequested {
+                    agent: id.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(rule.into()),
+                    replace_lead: None,
+                },
+                "host:h".into(),
+                "p".into(),
+                now,
+                Some(life.clone()),
+            );
+            assert!(stale(&s, &ask).is_some(), "{rule}");
+        }
+        let by_name = Retire::requested(
+            crate::event::RetireRequested {
+                agent: id.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "host:h".into(),
+            "p".into(),
+            now,
+            Some(life),
+        );
+        assert!(stale(&s, &by_name).is_none());
     }
 
     /// #712: a lead question that arrived after the review-rule ask voids that ask, even when
@@ -2120,7 +2206,7 @@ mod tests {
                     homebrew: false,
                     ts: now - chrono::Duration::minutes(ago),
                     started: None,
-                    programs: None,
+                    programs: Vec::new(),
                 },
             );
         }

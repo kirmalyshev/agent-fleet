@@ -85,22 +85,17 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
-    // About 1.4x the slowest Intel times seen (#1519, and the tests again on 25 Dec); together
-    // they fit the job's 44.
-    for (name, limit) in [("Clippy", 10), ("Run tests", 32)] {
-        assert!(
-            step(macos, name)
-                .lines()
-                .any(|line| line.trim() == format!("timeout-minutes: {limit}")),
-            "a hung macOS {name} step is bounded instead of holding a scarce runner"
-        );
-    }
-    // #2003: the Mac compiles for Clippy only for a version; `clippy-mac` covers every merge.
+    // About 1.4x the slowest Intel times seen (#1519, and the tests again on 25 Dec); it fits the
+    // job's 44.
     assert!(
-        step(macos, "Clippy")
+        step(macos, "Run tests")
             .lines()
-            .any(|line| line.trim() == "if: startsWith(github.ref, 'refs/tags/')")
+            .any(|line| line.trim() == "timeout-minutes: 32"),
+        "a hung macOS test step is bounded instead of holding a scarce runner"
     );
+    // #2003: the Mac lints for a release only (`release-build.yml`); the `clippy` job covers
+    // every merge.
+    assert!(!macos.contains("cargo clippy"));
 }
 
 #[test]
@@ -127,39 +122,6 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
     );
     // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
     assert!(!macos_job(&text).contains("tmux"));
-}
-
-/// #2003: a release tag is `0.1.2`. The three workflows a tag starts take the same pattern, which
-/// no `build-…` tag matches, so a condition only asks whether it was a tag.
-#[test]
-fn the_workflows_a_release_tag_starts_take_one_pattern_and_no_v() {
-    for name in ["rust", "desktop", "tmux-mac"] {
-        let path = format!(
-            "{}/.github/workflows/{name}.yml",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let text = std::fs::read_to_string(path).unwrap();
-        let tags: Vec<&str> = text
-            .lines()
-            .filter(|l| l.trim_start().starts_with("tags:"))
-            .collect();
-        assert_eq!(tags, ["    tags: [ \"[0-9]+.[0-9]+.[0-9]+\" ]"], "{name}");
-        assert!(!text.contains("refs/tags/v"), "{name}");
-    }
-}
-
-/// #2003: the programs Homebrew gets carry the number of the release, not `Cargo.toml`'s.
-#[test]
-fn a_release_tags_number_is_built_into_both_programs() {
-    let text = workflow();
-    for name in ["binary", "binary-macos"] {
-        assert!(
-            job(&text, name).contains(
-                "      AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}\n"
-            ),
-            "{name}"
-        );
-    }
 }
 
 /// #1370: a machine runs the published binary with its agents' rights.
@@ -189,12 +151,11 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         top.contains("\npermissions:\n  contents: read\n"),
         "without it the jobs take the repository's default rights"
     );
-    let release = job(&text, "release");
     let prune = job(&text, "prune-caches");
     assert!(prune.contains("    permissions:\n      actions: write\n    steps:\n"));
     assert_eq!(
         text.matches(": write").count(),
-        [publish, release, prune]
+        [publish, prune]
             .map(|j| j.matches(": write").count())
             .iter()
             .sum::<usize>(),
@@ -225,7 +186,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         assert!(binaries[1].contains(line), "{line}");
     }
     for own in ["checkout", "cargo ", "rustup"] {
-        for writer in [publish, release, prune] {
+        for writer in [publish, prune] {
             assert!(
                 !code(writer).contains(own),
                 "a job that can write must run no code of the crate: {own}"
@@ -234,7 +195,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     }
     assert!(!text.contains("write-all"));
     // A moved tag must not reach a binary the machines run.
-    for j in [binaries[0], binaries[1], publish, release] {
+    for j in [binaries[0], binaries[1], publish] {
         for uses in j.lines().filter_map(|l| l.split_once("uses: ")) {
             let (name, rev) = uses.1.split_once('@').expect("a pinned action");
             let rev = rev.split(' ').next().unwrap();
@@ -270,14 +231,36 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 6, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 5, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
     let bounded = jobs
         .lines()
         .filter(|l| l.starts_with("    timeout-minutes: "));
-    assert_eq!(names.count(), bounded.count(), "a job without a timeout");
+    // A job that calls another workflow takes no timeout: its bounds are in that file.
+    let called: Vec<&str> = jobs
+        .lines()
+        .filter_map(|l| l.strip_prefix("    uses: ./"))
+        .collect();
+    assert_eq!(
+        names.count(),
+        bounded.count() + called.len(),
+        "a job without a timeout"
+    );
+    for file in called {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        let jobs = text.split_once("\njobs:\n").expect("jobs").1;
+        let steps = jobs.split("\n    - ").count() - 1;
+        assert!(steps > 0, "{file}");
+        assert_eq!(
+            jobs.matches("\n      timeout-minutes: ").count(),
+            steps,
+            "{file}"
+        );
+        assert!(jobs.contains("\n    timeout-minutes: "), "{file}");
+    }
 }
 
 #[test]
@@ -291,14 +274,10 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     // The web tests' two machines are Linux.
     let shards = job(&text, "web-shard");
     assert!(shards.contains("    runs-on: ubuntu-latest\n"));
-    // A release's Homebrew proof is one job for both systems, after a tag only.
-    let proof = job(&text, "homebrew-proof");
-    assert!(proof.contains("needs.homebrew.result == 'success'"));
     assert!(
         !text
             .replace(binary, "")
             .replace(shards, "")
-            .replace(proof, "")
             .contains("matrix")
     );
     let lint = step(macos_job(&text), "Lint AGENTS.md rules");
@@ -311,8 +290,16 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
 fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     let text = workflow();
     let macos = macos_job(&text);
+    // `!cancelled()`: without it a cancelled run's Mac job ran on and held the next run back.
     assert!(macos.contains(
-        "\n    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')\n"
+        "\n    if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) }}\n"
+    ));
+    let desktop = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/desktop.yml"),
+    )
+    .unwrap();
+    assert!(desktop.contains(
+        "\n    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || contains(github.event.pull_request.labels.*.name, 'mac')) }}\n"
     ));
     assert!(!macos.contains("\n    needs:"));
     assert!(text.contains(
@@ -320,16 +307,36 @@ fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     ));
 }
 
-/// #1751: a PR takes no Mac, so what a Mac compiles is checked on Linux, beside the other jobs.
+/// #1751: a PR takes no Mac, so what a Mac compiles is checked on Linux, in the required job.
+/// #1563: one job holds every check that only reads the code, and a failure of one does not hide
+/// what the others say.
 #[test]
-fn a_pr_checks_the_mac_target_on_linux() {
+fn the_clippy_job_runs_every_code_check_whatever_failed_before() {
     let text = workflow();
-    let job = job(&text, "clippy-mac");
-    // No condition: a PR runs it, and main does to save the cache it restores.
+    let job = job(&text, "clippy");
+    // No condition on the job: a PR runs it, and main does to save the cache it restores.
     assert!(!job.contains("\n    if:") && !job.contains("needs:"));
     assert!(job.contains("\n    runs-on: ubuntu-latest\n"));
     assert!(job.contains("uses: ./.github/actions/rust-cache\n"));
-    assert!(job.contains("run: scripts/clippy-mac.sh\n"));
+    for (name, run) in [
+        ("Clippy", "cargo clippy --all-targets -- -D warnings"),
+        ("Clippy for the Mac target", "scripts/clippy-mac.sh"),
+        ("Lint the AGENTS.md rules", "scripts/lint-agents.sh"),
+    ] {
+        let step = step(job, name);
+        assert!(
+            step.contains("      if: ${{ !cancelled()"),
+            "{name}: {step}"
+        );
+        assert!(
+            step.contains(&format!("      run: {run}")),
+            "{name}: {step}"
+        );
+        assert!(!step.contains("continue-on-error"), "{name}");
+    }
+    // The lint compares with the PR's base, which needs the history.
+    assert!(job.contains("fetch-depth: 0\n"));
+    assert!(job.contains("AGENTS_LINT_BASE: origin/${{ github.base_ref }}\n"));
     let script = include_str!("../scripts/clippy-mac.sh");
     assert!(script.contains("cargo clippy --all-targets --target \"$target\" -- -D warnings\n"));
 }
@@ -572,103 +579,9 @@ fn publish_asks_github_first_and_skips_only_a_refusal_of_a_commit_behind_main() 
     assert_eq!(publish_step("a", "a", 1), (1, "create\n".into()));
 }
 
-/// The script of the step `name` of `release`, run in an empty folder with `gh` as told.
-fn release_step(name: &str, gh: &str, env: &[(&str, &str)]) -> (i32, String) {
-    let text = workflow();
-    let (_, step) = job(&text, "release")
-        .split_once(&format!("    - name: {name}\n"))
-        .expect("the step");
-    let (_, run) = step.split_once("      run: |\n").expect("its script");
-    let script: String = run
-        .lines()
-        .take_while(|l| l.is_empty() || l.starts_with("        "))
-        .map(|l| format!("{}\n", l.get(8..).unwrap_or_default()))
-        .collect();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("agent-fleet-x"), "program").unwrap();
-    let out = Command::new("bash")
-        .args(["-eo", "pipefail", "-c", &format!("{gh}\n{script}")])
-        .current_dir(dir.path())
-        .env("GITHUB_SHA", "0123456789abcdef")
-        .env("GITHUB_REPOSITORY", "o/r")
-        .envs(env.iter().copied())
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stderr).into_owned();
-    (out.status.code().unwrap(), said)
-}
-
+/// The cleanup of builds takes `build-*` only: a release is never deleted.
 #[test]
-fn a_tag_is_released_only_when_it_is_the_crates_version_on_main() {
-    let text = workflow();
-    let release = job(&text, "release");
-    assert!(
-        release
-            .contains("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&\n")
-    );
-    for need in [
-        "clippy",
-        "test",
-        "build-macos",
-        "web",
-        "host-install",
-        "binary",
-        "binary-macos",
-    ] {
-        assert!(
-            release.contains(&format!("needs.{need}.result == 'success'")),
-            "{need}"
-        );
-    }
-    // The real manifest, so that the version is read as it is written.
-    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-    let gh = r#"gh() { case "$*" in *Cargo.toml*) command cat "$MANIFEST" ;; *) echo "$STATUS" ;; esac; }"#;
-    let check = |tag: &str, status: &str| {
-        let env = [
-            ("MANIFEST", manifest),
-            ("STATUS", status),
-            ("GITHUB_REF_NAME", tag),
-        ];
-        release_step("The tag is the crate's version, on main", gh, &env).0
-    };
-    let tag = env!("CARGO_PKG_VERSION");
-    assert_eq!(check(tag, "behind"), 0);
-    assert_eq!(check(tag, "identical"), 0);
-    assert_eq!(check(tag, "ahead"), 1, "not merged");
-    assert_eq!(check(tag, "diverged"), 1, "not merged");
-    assert_eq!(check("999.0.0", "behind"), 1, "another version");
-    let v = concat!("v", env!("CARGO_PKG_VERSION"));
-    assert_eq!(check(v, "behind"), 1, "a release tag has no v");
-}
-
-#[test]
-fn a_release_has_its_sums_and_is_never_deleted_by_the_cleanup_of_builds() {
-    let gh = r#"gh() {
-      case "$1 $2" in
-        "release view") echo "$DRAFT"; [ -n "$DRAFT" ] ;;
-        *) echo "$*" >&2 ;;
-      esac
-    }"#;
-    let run = |draft: &str| {
-        release_step(
-            "Release",
-            gh,
-            &[("DRAFT", draft), ("GITHUB_REF_NAME", "v1.2.3")],
-        )
-    };
-    let (code, made) = run("");
-    assert_eq!(code, 0, "{made}");
-    assert!(
-        made.starts_with("release create v1.2.3 agent-fleet-x SHA256SUMS --verify-tag --latest "),
-        "{made}"
-    );
-    // Out already: left as it is. A draft of a cut-off run: made anew, its tag kept.
-    assert_eq!(run("false"), (0, String::new()));
-    let (code, again) = run("true");
-    assert!(
-        code == 0 && again.starts_with("release delete v1.2.3 --yes\nrelease create "),
-        "{again}"
-    );
+fn the_cleanup_of_builds_never_deletes_a_release() {
     assert!(job(&workflow(), "publish").contains("select(.tagName | startswith(\"build-\"))"));
 }
 
@@ -801,27 +714,6 @@ setsid sh -c "sleep 4; : >'$d/done'" & exec sleep 60"#;
     assert_eq!(browser_install(left), (0, "2".into()));
 }
 
-#[test]
-fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
-    let text = workflow();
-    let homebrew = job(&text, "homebrew");
-    assert!(homebrew.contains("startsWith(github.ref, 'refs/tags/')"));
-    // `current`, which the proof waits for: the address the formula script writes.
-    assert!(homebrew.contains("/releases/download/$version/"));
-    assert!(homebrew.contains("\n    environment: homebrew-tap\n"));
-    let (before, push) = homebrew
-        .split_once("    - name: Push it to the tap\n")
-        .expect("the step");
-    assert!(push.contains("KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}"));
-    assert!(push.contains("StrictHostKeyChecking=yes"));
-    // The other steps learn only whether there is a key.
-    assert!(!before.contains("${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}"));
-    assert_eq!(
-        text.matches("secrets.HOMEBREW_TAP_DEPLOY_KEY }}").count(),
-        1
-    );
-}
-
 /// #1563: only the newest 2 Rust caches of each job stay, so that the 10 GB do not fill and drop
 /// the Mac's. Deleting never fails main, and nothing waits for it.
 #[test]
@@ -831,7 +723,7 @@ fn superseded_rust_caches_are_deleted_and_main_never_waits_or_fails_for_it() {
     assert!(prune.contains("    continue-on-error: true\n"));
     assert!(prune.contains("github.ref == 'refs/heads/main'"));
     assert!(!prune.contains("uses:"), "it runs nothing but its own step");
-    for name in ["publish", "release", "web"] {
+    for name in ["publish", "web"] {
         assert!(!job(&text, name).contains("prune"), "{name} waits for it");
     }
     let (_, run) = prune.split_once("      run: |\n").expect("run");

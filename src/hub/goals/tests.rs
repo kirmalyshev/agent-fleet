@@ -1,0 +1,430 @@
+use chrono::{DateTime, Duration, Utc};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::event::*;
+
+const ROOT: &str = "agent:h/s/root";
+const LEAD: &str = "agent:h/s/lead";
+const IDLE: &str = "agent:h/s/idle";
+const WORKER: &str = "agent:h/s/worker";
+
+struct Log {
+    s: State,
+    at: DateTime<Utc>,
+}
+
+impl Log {
+    fn new() -> Self {
+        let mut l = Log {
+            s: State::default(),
+            at: "2026-01-05T10:00:00Z".parse().unwrap(),
+        };
+        for (agent, level, lead) in [
+            (ROOT, Level::RootCoordinator, None),
+            (LEAD, Level::DomainLead, Some(ROOT)),
+            (IDLE, Level::DomainLead, Some(ROOT)),
+            (WORKER, Level::Implementer, Some(LEAD)),
+        ] {
+            let up = Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: Some("w".into()),
+            });
+            l.say("host:h", up, None);
+            let role = Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(str::to_string),
+                domain: None,
+            });
+            l.say(ROOT, role, None);
+        }
+        l
+    }
+
+    fn say(&mut self, actor: &str, body: Known, task: Option<&str>) -> String {
+        self.at += Duration::minutes(1);
+        let kind = match actor.split(':').next() {
+            Some("human") => ActorKind::Human,
+            Some("host") => ActorKind::Host,
+            _ => ActorKind::Agent,
+        };
+        let actor = Actor {
+            kind,
+            id: actor.into(),
+        };
+        let mut e = Envelope::new(actor, "p", body);
+        e.id = ulid::Ulid::from_datetime(self.at.into()).to_string();
+        e.ts = self.at;
+        e.task = task.map(str::to_string);
+        let e = e.into_event();
+        self.s.apply(&e);
+        e.id
+    }
+
+    fn goal(&mut self, actor: &str, id: &str, text: &str, proposed: bool) {
+        let created = Known::GoalCreated(GoalCreated {
+            goal: id.into(),
+            project: "p".into(),
+            text: text.into(),
+            known: None,
+            proposed,
+        });
+        self.say(actor, created, None);
+    }
+
+    fn task(&mut self, id: &str, goal: Option<&str>) {
+        let created = Known::TaskCreated(TaskCreated {
+            title: id.into(),
+            url: Some("https://github.com/o/r/issues/7".into()),
+        });
+        self.say(LEAD, created, Some(id));
+        if let Some(goal) = goal {
+            let set = Known::TaskGoalSet(TaskGoalSet {
+                goal: Some(goal.into()),
+            });
+            self.say(LEAD, set, Some(id));
+        }
+    }
+
+    fn board(&self) -> Value {
+        serde_json::to_value(board(&self.s, self.at).unwrap()).unwrap()
+    }
+
+    fn page(&self, id: &str) -> Value {
+        serde_json::to_value(page(&self.s, id, self.at).unwrap()).unwrap()
+    }
+}
+
+#[test]
+fn with_no_goal_there_is_nothing_on_the_board() {
+    let mut l = Log::new();
+    l.task("task:p/1", None);
+    assert!(board(&l.s, l.at).is_none());
+    assert!(page(&l.s, "goal:none", l.at).is_none());
+}
+
+#[test]
+fn a_proposed_goal_is_counted_apart_and_waits_for_nothing() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(ROOT, "goal:b", "B", true);
+    let b = l.board();
+    let order: Vec<&Value> = b["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["id"])
+        .collect();
+    // The proposed goal stands above the one in work.
+    assert_eq!(order, ["goal:b", "goal:a"]);
+    assert_eq!(b["rows"][0]["waits"], json!({"n": 0, "ask": "accept"}));
+    assert_eq!(
+        b["counts"],
+        json!({"goals": 1, "proposed": 1, "waits": 0, "still": 0, "nobody": 0})
+    );
+    assert_eq!(b["inbox"], 0);
+    // A lead's own words are shown as new until the person accepts them.
+    assert_eq!(b["fresh"][0]["id"], "goal:a");
+    assert_eq!(b["fresh"].as_array().unwrap().len(), 1);
+    assert_eq!(l.page("goal:b")["words"]["canAccept"], true);
+}
+
+#[test]
+fn every_row_is_in_one_group_by_lead_and_an_idle_lead_is_listed() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(ROOT, "goal:b", "B", true);
+    l.at += Duration::hours(1);
+    let b = l.board();
+    let groups = b["byLead"].as_array().unwrap();
+    assert_eq!(groups[0]["goals"], json!(["goal:b"]));
+    assert!(groups[0].get("lead").is_none());
+    let of = |agent: &str| groups.iter().find(|g| g["lead"]["agent"] == agent).unwrap();
+    assert_eq!(of(LEAD)["goals"], json!(["goal:a"]));
+    assert_eq!(of(IDLE)["goals"], json!([]));
+    assert!(of(IDLE)["noGoalSince"].is_string());
+    assert_eq!(b["leads"], json!([IDLE, LEAD]));
+}
+
+#[test]
+fn the_tasks_of_a_goal_are_counted_and_the_rest_are_work_with_no_goal() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.task("task:p/1", Some("goal:a"));
+    l.task("task:p/2", None);
+    let b = l.board();
+    assert_eq!(
+        b["rows"][0]["tasks"],
+        json!({"done": 0, "all": 1, "blocked": 0})
+    );
+    assert_eq!(b["rows"][0]["mark"], "idle");
+    assert_eq!(b["projects"][0]["noGoal"], json!({"open": 1, "working": 0}));
+    let page = l.page("goal:a");
+    assert_eq!(page["tasks"][0]["kind"], "todo");
+    assert_eq!(page["tasks"][0]["ref"], "o/r#7");
+    assert_eq!(page["counts"]["todo"], 1);
+}
+
+#[test]
+fn a_change_asked_for_shows_its_words_beside_the_old_ones() {
+    let mut l = Log::new();
+    l.goal(BOARD_ACTOR, "goal:a", "Order in two minutes", false);
+    let given = Known::GoalGiven(GoalGiven {
+        goal: "goal:a".into(),
+        lead: LEAD.into(),
+    });
+    l.say(BOARD_ACTOR, given, None);
+    let proposed = Known::GoalChangeProposed(GoalChangeProposed {
+        goal: "goal:a".into(),
+        on: 1,
+        text: Some("Order in one minute".into()),
+        known: None,
+        why: "faster".into(),
+        again: None,
+    });
+    l.say(LEAD, proposed, None);
+    let b = l.board();
+    assert_eq!(b["rows"][0]["waits"], json!({"n": 1, "ask": "change"}));
+    assert_eq!(b["waiting"][0]["kind"], "change");
+    assert_eq!(b["inbox"], 1);
+    let change = &l.page("goal:a")["change"];
+    assert_eq!(
+        change["diff"]["text"],
+        json!({
+            "was": [{"text": "Order in"}, {"text": "two minutes", "mark": "gone"}],
+            "now": [{"text": "Order in"}, {"text": "one minute", "mark": "new"}],
+        })
+    );
+    assert!(change["diff"].get("known").is_none());
+}
+
+impl Log {
+    fn owned(&mut self, id: &str, goal: &str, owner: &str) {
+        self.task(id, Some(goal));
+        let assigned = Known::TaskAssigned(TaskAssigned {
+            agent: owner.into(),
+            lead: None,
+            expect: None,
+        });
+        self.say(LEAD, assigned, Some(id));
+    }
+
+    fn asks(&mut self, task: &str) {
+        let ask = Known::AskRaised(AskRaised {
+            question: "which?".into(),
+            options: vec![],
+            recommendation: None,
+            context: None,
+            cause: None,
+            note_options: vec![],
+            not_urgent: false,
+            lead: None,
+            reference: None,
+            rule: None,
+            why: None,
+            addressee: None,
+            passes: vec![],
+        });
+        self.say(LEAD, ask, Some(task));
+    }
+
+    fn open_pr(&mut self, n: u64, implementer: &str) {
+        let open = crate::pr_lifecycle::OpenPr {
+            implementer: Some(implementer.into()),
+            ..Default::default()
+        };
+        let life = PrLifecycle::Open(Box::new(open));
+        self.s.prs.insert(State::verdict_key("o/r", n), life);
+    }
+
+    fn down(&mut self, agent: &str) {
+        let down = Known::AgentDown(AgentDown {
+            agent: agent.into(),
+            reason: None,
+            session: None,
+        });
+        self.say("host:h", down, None);
+    }
+
+    fn given(&mut self, goal: &str, lead: &str) {
+        let given = Known::GoalGiven(GoalGiven {
+            goal: goal.into(),
+            lead: lead.into(),
+        });
+        self.say(BOARD_ACTOR, given, None);
+    }
+
+    fn confirmed(&mut self, goal: &str) {
+        let d = GoalConfirmed {
+            goal: goal.into(),
+            version: self.s.goals[goal].words.version,
+        };
+        self.say(LEAD, Known::GoalConfirmed(d), None);
+    }
+}
+
+#[test]
+fn a_real_question_under_a_proposed_goal_counts_as_anywhere() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(ROOT, "goal:b", "B", true);
+    l.task("task:p/1", Some("goal:b"));
+    l.task("task:p/2", None);
+    l.asks("task:p/1");
+    l.asks("task:p/2");
+    let b = l.board();
+    assert_eq!(b["rows"][0]["id"], "goal:b");
+    assert_eq!(b["rows"][0]["waits"], json!({"n": 1, "ask": "accept"}));
+    assert_eq!(l.page("goal:b")["waits"], 1);
+    // With the question that has no goal, what waits on goals is the Inbox's number.
+    assert_eq!(b["counts"]["waits"], 1);
+    assert_eq!(b["inbox"], 2);
+}
+
+#[test]
+fn a_gone_lead_is_said_with_its_time_only_where_the_log_has_one() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(BOARD_ACTOR, "goal:b", "B", false);
+    l.given("goal:b", "agent:h/s/ghost");
+    l.down(LEAD);
+    let went = l.at;
+    let lead_of = |b: &Value, id: &str| {
+        let rows = b["rows"].as_array().unwrap();
+        rows.iter().find(|r| r["id"] == id).unwrap()["lead"].clone()
+    };
+    // Not yet: it has not been down for `GONE_AFTER`.
+    assert!(lead_of(&l.board(), "goal:a").get("gone").is_none());
+    l.at += Duration::hours(1);
+    let b = l.board();
+    let a = lead_of(&b, "goal:a");
+    assert_eq!(a["gone"], true);
+    assert_eq!(a["goneSince"], serde_json::to_value(went).unwrap());
+    let ghost = json!({"agent": "agent:h/s/ghost", "gone": true});
+    assert_eq!(lead_of(&b, "goal:b"), ghost);
+    assert_eq!(b["counts"]["nobody"], 2);
+}
+
+#[test]
+fn a_goal_that_asks_to_be_closed_shows_what_is_left_and_why() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.confirmed("goal:a");
+    l.task("task:p/1", Some("goal:a"));
+    let proposed = Known::GoalCloseProposed(GoalCloseProposed {
+        goal: "goal:a".into(),
+        version: 1,
+        reached: vec!["it works".into()],
+        left: Some("one small thing".into()),
+    });
+    l.say(LEAD, proposed, None);
+    let b = l.board();
+    assert_eq!(b["rows"][0]["waits"], json!({"n": 1, "ask": "close"}));
+    assert_eq!(b["waiting"][0]["kind"], "close");
+    let closing = &l.page("goal:a")["closing"];
+    assert_eq!(closing["reached"], json!(["it works"]));
+    assert_eq!(closing["left"][0]["title"], "task:p/1");
+    assert_eq!(closing["why"], "one small thing");
+}
+
+#[test]
+fn a_wait_on_the_person_shows_its_pull_request_and_whether_its_agent_is_gone() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.open_pr(9, WORKER);
+    let wait = Known::GoalWaitAdded(GoalWaitAdded {
+        goal: "goal:a".into(),
+        what: "Look at it".into(),
+        on: "operator".into(),
+        pr: Some("o/r#9".into()),
+        since: None,
+    });
+    l.say(LEAD, wait, None);
+    let w = l.page("goal:a")["forYou"][0].clone();
+    assert_eq!(w["pr"]["url"], "https://github.com/o/r/pull/9");
+    assert!(w.get("agentGone").is_none());
+    l.down(WORKER);
+    // Down for a moment is not gone, as for a lead.
+    assert!(l.page("goal:a")["forYou"][0].get("agentGone").is_none());
+    l.at += Duration::hours(1);
+    assert_eq!(l.page("goal:a")["forYou"][0]["agentGone"], true);
+}
+
+#[test]
+fn a_reached_goal_leaves_the_rows_and_is_counted() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.goal(LEAD, "goal:b", "B", false);
+    let closed = Known::GoalClosed(GoalClosed {
+        goal: "goal:a".into(),
+        outcome: GoalOutcome::Reached,
+        why: None,
+    });
+    l.say(BOARD_ACTOR, closed, None);
+    let b = l.board();
+    assert_eq!(b["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(b["projects"][0]["reached"], 1);
+}
+
+#[test]
+fn a_task_shows_a_pull_request_only_when_it_is_certain() {
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    l.owned("task:p/1", "goal:a", WORKER);
+    l.open_pr(9, WORKER);
+    assert_eq!(l.page("goal:a")["tasks"][0]["pr"]["number"], 9);
+    l.open_pr(10, WORKER);
+    assert!(l.page("goal:a")["tasks"][0].get("pr").is_none());
+    l.s.prs.remove(&State::verdict_key("o/r", 10));
+    l.owned("task:p/2", "goal:a", WORKER);
+    for task in l.page("goal:a")["tasks"].as_array().unwrap() {
+        assert!(task.get("pr").is_none(), "{task}");
+    }
+}
+
+#[test]
+fn the_card_says_what_the_lead_confirmed() {
+    let mut l = Log::new();
+    l.goal(BOARD_ACTOR, "goal:a", "A", false);
+    l.given("goal:a", LEAD);
+    assert_eq!(l.page("goal:a")["behind"], json!({"notLooked": 0}));
+    l.confirmed("goal:a");
+    assert!(l.page("goal:a").get("behind").is_none());
+}
+
+#[tokio::test]
+async fn the_goal_page_is_the_operators_and_a_paired_phones() {
+    let mut h = crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap();
+    let mut l = Log::new();
+    l.goal(LEAD, "goal:a", "A", false);
+    h.state = l.s;
+    let shared: Shared = std::sync::Arc::new(std::sync::Mutex::new(h));
+    let dir = tempfile::tempdir().unwrap();
+    let table = dir.path().join("tokens");
+    std::fs::write(&table, "host:h hosttok\n").unwrap();
+    let tokens = crate::hub::Tokens::load("tok".into(), &table).unwrap();
+    let (peer, _phones) = crate::hub::phones::test_peer(dir.path());
+    let operator = Scope::Shared(Default::default());
+    let phone = crate::hub::phones::phone_router(shared.clone(), operator)
+        .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+    let board = crate::hub::router_shared(shared.clone(), tokens);
+    let client = reqwest::Client::new();
+    for (app, token) in [(board, "tok"), (phone, "")] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/board/goals/goal", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let get = async |id: &str, token: &str| {
+            let r = client.get(format!("{base}?id={id}")).bearer_auth(token);
+            r.send().await.unwrap().status().as_u16()
+        };
+        assert_eq!(get("goal:a", token).await, 200);
+        assert_eq!(get("goal:none", token).await, 404);
+        if !token.is_empty() {
+            assert_eq!(get("goal:a", "hosttok").await, 403);
+        }
+    }
+}

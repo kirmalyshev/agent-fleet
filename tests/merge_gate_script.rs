@@ -534,6 +534,28 @@ fn script(path: &Path, body: &str) {
     assert!(ok);
 }
 
+/// A reducer change that nothing replayed passes, and says so.
+#[test]
+fn a_skipped_replay_is_said_aloud_for_a_reducer_change_only() {
+    let t = tempfile::tempdir().unwrap();
+    let (work, head) = setup(t.path());
+    let base = git(&work, &["rev-parse", "main"]);
+    let (ok, err) = gate(t.path(), &work, &head, &base);
+    assert!(ok && !err.contains("REPLAY SKIPPED"), "{err}");
+
+    git(&work, &["checkout", "-q", "-b", "red", "pr"]);
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    let head = commit(&work, "src/state.rs", "x");
+    git(
+        &work,
+        &["push", "-q", "-f", "origin", "red:refs/pull/7/head"],
+    );
+    git(&work, &["checkout", "-q", "main"]);
+    let unset = [("AGENT_FLEET_REPLAY_DB", "")];
+    let (ok, err) = gate_with(t.path(), &work, &head, &base, &unset);
+    assert!(ok && err.contains("REPLAY SKIPPED"), "{err}");
+}
+
 /// PR #7 with `file` written on top, checked out back on main.
 fn pr_that_writes(work: &Path, file: &str) -> String {
     git(work, &["checkout", "-q", "-B", "page", "pr"]);

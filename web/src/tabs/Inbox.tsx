@@ -46,7 +46,7 @@ import {PhoneList} from '../PhoneInbox.tsx';
 import {useGrowing} from '../useGrowing.ts';
 import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
-import {Caps, Quiet} from '../KeyHint.tsx';
+import {Caps} from '../KeyHint.tsx';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const cardElements = () => [...document.querySelectorAll<HTMLElement>('[data-card]')];
@@ -330,9 +330,7 @@ export function Options({item, current, onChoose, isDisabled}: {item: Item; curr
                 style={isMobile ? {minHeight: 44, alignItems: detail ? undefined : 'center'} : undefined}
                 startContent={
                   isMobile ? undefined : (
-                    <Quiet>
-                      <Caps keys={String(i + 1)} />
-                    </Quiet>
+                    <Caps keys={String(i + 1)} />
                   )
                 }
                 label={

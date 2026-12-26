@@ -820,7 +820,7 @@ profile = "devin"
             homebrew: false,
             ts: Utc::now(),
             started: None,
-            programs: None,
+            programs: Vec::new(),
         };
         let c = cfg(CFG).unwrap();
         let mut s = State::default();

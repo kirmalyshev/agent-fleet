@@ -708,6 +708,49 @@ impl Registry<'_> {
         self.save(&claims)
     }
 
+    /// Keeps `root`, whose slot was freed, while the fleet has a data folder for its instance:
+    /// `prune` removes that folder once the worktree is gone (#1902).
+    fn note_released(&self, root: &str) -> Result<()> {
+        if !instance_of(self.dir, root).is_some_and(|d| d.is_dir()) {
+            return Ok(());
+        }
+        let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
+        let path = self.dir.join(RELEASED);
+        let mut roots: BTreeSet<String> = read_json(&path)?;
+        roots.insert(root.to_string());
+        write_json(&path, &roots)
+    }
+
+    /// Removes the data folder of each released worktree that is gone, where no claim has its
+    /// name and nothing is in it but the spool's lock: what it holds besides stays.
+    fn drop_instances(&self) -> Result<()> {
+        let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
+        let path = self.dir.join(RELEASED);
+        let mut roots: BTreeSet<String> = read_json(&path)?;
+        let claims = self.claims()?;
+        let before = roots.len();
+        roots.retain(|root| {
+            if !matches!(Path::new(root).try_exists(), Ok(false)) {
+                return true;
+            }
+            let id = id_of(Path::new(root));
+            let is_claimed = claims.keys().any(|r| id_of(Path::new(r)) == id);
+            if !is_claimed && let Some(dir) = instance_of(self.dir, root) {
+                let holds_more = fs::read_dir(&dir)
+                    .is_ok_and(|entries| entries.flatten().any(|e| e.file_name() != SPOOL_LOCK));
+                if !holds_more {
+                    let _ = fs::remove_file(dir.join(SPOOL_LOCK));
+                    let _ = fs::remove_dir(&dir);
+                }
+            }
+            false
+        });
+        if roots.len() == before {
+            return Ok(());
+        }
+        write_json(&path, &roots)
+    }
+
     /// Records that `root` uses the database `name`, and publishes it for the other users.
     fn use_db(&self, root: &str, name: &str) -> Result<()> {
         let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
@@ -969,6 +1012,19 @@ fn git(args: &[&str]) -> Result<String> {
 }
 
 /// A short stable name for the worktree: its directory name, lowercased, `_` for the rest.
+/// The file the CLI's spool leaves in an instance folder that holds nothing to send.
+const SPOOL_LOCK: &str = "spool.lock";
+
+/// The worktrees whose slot was freed and whose instance folder is still there.
+const RELEASED: &str = "released.json";
+
+/// The data folder of the fleet instance `dev-<id>` of the worktree at `root`, beside the
+/// registry's `dir`.
+fn instance_of(dir: &Path, root: &str) -> Option<PathBuf> {
+    let name = format!("dev-{}", id_of(Path::new(root)));
+    Some(client::instance_dir(dir.parent()?, &name))
+}
+
 fn id_of(root: &Path) -> String {
     root.file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -1300,6 +1356,7 @@ impl Worktree {
         self.stop_all(&mut rec, None);
         fs::remove_dir_all(&self.state)?;
         reg.release(&self.root.display().to_string())?;
+        reg.note_released(&self.root.display().to_string())?;
         println!("released slot {}", self.slot);
         Ok(())
     }
@@ -1678,6 +1735,7 @@ fn release_in(reg: &Registry, root: &Path) -> Result<Option<String>> {
         _ => {}
     }
     reg.release(&key)?;
+    reg.note_released(&key)?;
     let stopped = match stopped.is_empty() {
         true => String::new(),
         false => format!(", stopped {}", stopped.join(", ")),
@@ -1712,6 +1770,7 @@ fn prune(reg: &Registry) -> Result<Vec<(String, Gone)>> {
             out.push((root.clone(), gone));
         }
     }
+    reg.drop_instances()?;
     Ok(out)
 }
 
@@ -2482,6 +2541,46 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             started,
             env: BTreeMap::new(),
         });
+    }
+
+    #[test]
+    fn a_released_slots_instance_folder_goes_once_its_tree_is_gone() {
+        let (data, shared, trees) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = data.path().join("dev");
+        fs::create_dir(&dir).unwrap();
+        let reg = Registry {
+            dir: &dir,
+            shared: shared.path(),
+        };
+        let folder = |name: &str| data.path().join("instances").join(format!("dev-{name}"));
+        for (name, file) in [
+            ("empty", SPOOL_LOCK),
+            ("full", "brief.md"),
+            ("live", SPOOL_LOCK),
+        ] {
+            let tree = trees.path().join(name);
+            fs::create_dir(&tree).unwrap();
+            let root = tree.display().to_string();
+            let slot = reg.claim(&root, 5).unwrap();
+            served(&reg, &root, slot, None);
+            fs::create_dir_all(folder(name)).unwrap();
+            fs::write(folder(name).join(file), "").unwrap();
+            release_in(&reg, &tree).unwrap().unwrap();
+        }
+        prune(&reg).unwrap();
+        assert!(folder("empty").exists(), "its tree is there");
+        for name in ["empty", "full"] {
+            fs::remove_dir(trees.path().join(name)).unwrap();
+        }
+        prune(&reg).unwrap();
+        assert!(!folder("empty").exists());
+        assert!(folder("full").exists(), "it holds more than the lock");
+        assert!(folder("live").exists());
     }
 
     #[test]
