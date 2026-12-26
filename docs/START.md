@@ -215,9 +215,8 @@ watches this machine's agents) in herdr panes, connects the repository and start
 **coordinator**. It proves each step before the next, installs nothing and signs in nowhere. With
 no terminal of the person's own it asks nothing.
 
-- Each line must have a `✓` or a `!`. A `!` without a `✗` is a note, not a failure: read it, it may
-  name the reason for a `✗` below it, and tell the person only when it needs something from them,
-  in plain words.
+- Each line must have a `✓` or a `!`. A `!` is a note, not a failure: tell the person only when it
+  needs something from them, in plain words. With a `✗` below it, read it: it may name the reason.
   A `✗` says what fixes it: do that, and run the command again. The same `✗` a second time: stop
   and show the person the error. What is done stays.
 - The coordinator has not taken its role: ask the person to run the command that line names
