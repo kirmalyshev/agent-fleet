@@ -571,19 +571,21 @@ roots; each reports the count and bytes freed.
 
 ### What the fleet did
 
-The Flow tab of the board starts with the card **What the fleet did**, with the same filter by
+The Stats tab of the board starts with the card **What the fleet did**, with the same filter by
 time. It names the leads, leaves out the hours a lead stood while its team worked, and gives the
 hours with no reason in the log as one line.
 
 `agent-fleet stats --did` prints, for the last 7 days, the last 30 and all time: PRs merged; of the
 reviewed ones, those sent back with `CHANGES`; the time from the first `READY` to the merge; and
-the questions to you and to each lead; and the hours agents with a task stood still, waiting for you, CI, a lead or nobody the log
+the questions you answered and those taken back before an answer, each on the day it closed, and
+how many are open now; the questions to each lead; and the hours agents with a task stood still, waiting for you, CI, a lead or nobody the log
 names. A lead with none of those reasons is waiting for its team's work and has a row of its own. One that is done and whose PR is merged or closed, or that said `DONE`, waits for nobody. An hour counts once, in that order, and an agent released at `READY` holds no seat, so that wait is not in them. It counts only what the log records and says from which day.
 A question told to a lead has no id of its own, so the number says where it went, not who answered.
 
 ### What the cleanups freed
 
-The Hosts tab of the board has the card **Disk space cleared**. `agent-fleet stats --disk` prints
+The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
+for both. `agent-fleet stats --disk` prints
 the total, the days and the averages in a terminal.
 
 Both give the last 7 days, the last 30 and all time, in UTC days (#1995). The card keeps the one
@@ -1320,8 +1322,11 @@ Under each question a small line says why you are the one asked (`agent-fleet as
 --why <sentence>`, both required). A tick under the answer's field, **The asker should have answered this
 without me**, is on until you take it off and is saved with the answer; Undo and Change keep it,
 and a host's own escalation has none. It changes nothing in who decides what. When the answer came
-in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When someone else than the
-asker writes it, the hub tells the asker those words in the same step.
+in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
+someone else than the asker writes it, the hub tells the asker those words in the same step. That
+does not close another agent's card that has a command, comes from a host, or is about a merge, a
+deploy, money, deleting, sending outside, access or a login, or names no rule the fleet knows: such
+a card waits for your press on the board.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
@@ -1896,7 +1901,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `resource` | Capacity rules for the resources hosts report |
 | `unblock` | Resolve a blocker by its id |
 | `wait` | Declare this agent's own wait, with no task (`wait <reason> [--until <text>]`, `wait --clear`): ps shows it held and its lead is rung HELD, not IDLE |
-| `ask` | Raise a question for an operator (`ask <task> <question>`), or manage open asks: `ls` lists them, `withdraw` drops one that went stale without answering it |
+| `ask` | Raise a question for an operator (`ask <task> <question>`), or manage open asks: `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale without answering it |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
