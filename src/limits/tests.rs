@@ -1,0 +1,280 @@
+use super::*;
+
+const TOTAL: u64 = 64 * GB;
+
+#[test]
+fn nothing_is_limited_unless_switched_on() {
+    for off in [
+        "",
+        "[limits]\nagent_tasks = 9\n",
+        "[limits]\non = false\n",
+        "[limits]\non = []\n",
+    ] {
+        let l = of(off, TOTAL).unwrap();
+        assert!(l.off(), "{off}");
+        assert!(script(&l, false, Path::new("/d"), &[agent("s-1", None)]).is_none());
+    }
+}
+
+#[test]
+fn the_switch_turns_on_one_agent_by_name_or_profile() {
+    let agents = [
+        agent("s-1", Some("p:one")),
+        agent("s-2", None),
+        agent("s-3", Some("heavy")),
+    ];
+    let l = of("[limits]\non = [\"s-2\", \"heavy\"]\n", TOTAL).unwrap();
+    let text = script(&l, false, Path::new("/d"), &agents).unwrap();
+    assert!(!text.contains("s_s_1"), "{text}");
+    assert!(text.contains("s_s_2") && text.contains("s_s_3"), "{text}");
+    assert!(!l.covers(&[GATE_NAME]));
+}
+
+#[test]
+fn the_defaults_are_a_size_or_a_share_of_the_machine_and_a_setting_wins() {
+    let l = of("", TOTAL).unwrap();
+    assert_eq!((l.command.memory, l.agent.memory), (16 * GB, 24 * GB));
+    assert_eq!((l.command.tasks, l.agent.tasks), (Some(6000), Some(8192)));
+    assert_eq!(l.agent.swap, Some(2 * GB));
+    let small = of("", 16 * GB).unwrap();
+    assert_eq!(small.command.memory, 16 * GB / 100 * 60 / MB * MB);
+    assert_eq!(small.agent.memory, 16 * GB / 100 * 75 / MB * MB);
+    assert_eq!(l.all.memory, TOTAL / 100 * 85 / MB * MB);
+    let set = "[limits]\ncommand_memory_gb = 40\ncommand_tasks = 7\nagent_memory_gb = 50\n\
+               agent_swap_gb = 0\nagent_tasks = 100\nall_agents_memory_percent = 50\n";
+    let l = of(set, TOTAL).unwrap();
+    assert_eq!((l.command.memory, l.command.tasks), (40 * GB, Some(7)));
+    assert_eq!(
+        (l.agent.memory, l.agent.swap, l.agent.tasks),
+        (50 * GB, Some(0), Some(100))
+    );
+    assert_eq!(l.all.memory, TOTAL / 100 * 50 / MB * MB);
+}
+
+#[test]
+fn a_setting_that_cannot_work_or_is_misspelt_is_refused() {
+    for bad in [
+        "[limits]\nagent_memory = 3\n",
+        "[limits]\nagent_tasks = 0\n",
+        "[limits]\ncommand_memory_gb = 0\n",
+        "[limits]\nall_agents_memory_percent = 101\n",
+    ] {
+        assert!(of(bad, TOTAL).is_err(), "{bad}");
+    }
+}
+
+fn agent(name: &str, profile: Option<&str>) -> Agent {
+    Agent {
+        id: format!("agent:h/s/{name}"),
+        pane: Some(format!("w{name}:p1")),
+        profile: profile.map(str::to_string),
+    }
+}
+
+#[test]
+fn off_leaves_the_file_as_it_was_and_takes_the_limit_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = dir.path().join(COMMAND_ENV);
+    command_env_file(dir.path(), "/s").unwrap();
+    let plain = std::fs::read_to_string(&env).unwrap();
+    write_line(dir.path(), "/s", None).unwrap();
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), plain);
+    write_line(dir.path(), "/s", Some("limit-me\n".into())).unwrap();
+    // A spawn writes the file too, and keeps what the host switched on.
+    command_env_file(dir.path(), "/s").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&env).unwrap(),
+        format!("{plain}limit-me\n")
+    );
+    write_line(dir.path(), "/s", None).unwrap();
+    assert_eq!(std::fs::read_to_string(&env).unwrap(), plain);
+}
+
+/// The line in the shells a program may use, with a stand-in for `busctl`.
+#[cfg(target_os = "linux")]
+mod line {
+    use super::*;
+    use std::process::Command;
+
+    const SECRET: &str = "s3cr3t-token";
+
+    struct Ran {
+        out: String,
+        err: String,
+        calls: Vec<String>,
+    }
+
+    /// By full path: the line runs with a `PATH` of the test's own.
+    fn shells() -> Vec<PathBuf> {
+        ["sh", "bash", "zsh"]
+            .into_iter()
+            .filter_map(found)
+            .collect()
+    }
+
+    fn found(tool: &str) -> Option<PathBuf> {
+        ["/usr/bin", "/bin"]
+            .iter()
+            .map(|d| Path::new(d).join(tool))
+            .find(|p| p.exists())
+    }
+
+    /// `times` commands, each in a shell of its own that sources the line first, `busctl`
+    /// being `busctl` (`None`: there is none).
+    fn run(shell: &Path, dir: &Path, busctl: Option<&str>, times: usize) -> Ran {
+        run_after(shell, dir, busctl, times, "")
+    }
+
+    /// `run`, in shells that did `before` first.
+    fn run_after(
+        shell: &Path,
+        dir: &Path,
+        busctl: Option<&str>,
+        times: usize,
+        before: &str,
+    ) -> Ran {
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for tool in ["sleep", "timeout", "id"] {
+            let _ = std::os::unix::fs::symlink(found(tool).unwrap(), bin.join(tool));
+        }
+        let calls = dir.join("calls");
+        if let Some(body) = busctl {
+            let text = format!("#!/bin/sh\necho \"$*\" >>'{}'\n{body}\n", calls.display());
+            crate::write_script(&bin.join("busctl"), &text);
+        }
+        let l = of("[limits]\non = true\n", TOTAL).unwrap();
+        let line = dir.join("line.sh");
+        std::fs::write(
+            &line,
+            script(&l, false, dir, &[agent("s-1", None)]).unwrap(),
+        )
+        .unwrap();
+        // The test's `PATH` is set by the command: zsh reads the machine's own files first.
+        let (path, file) = (bin.display(), line.display());
+        let command = format!("{before}PATH='{path}'; . '{file}'; KEY={SECRET} && echo ran");
+        let (mut out, mut err) = (String::new(), String::new());
+        for _ in 0..times {
+            let got = Command::new(shell)
+                .args(["-c", &command])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HERDR_PANE_ID", "ws-1:p1")
+                .output()
+                .unwrap();
+            out += &String::from_utf8_lossy(&got.stdout);
+            err += &String::from_utf8_lossy(&got.stderr);
+        }
+        let calls = std::fs::read_to_string(&calls).unwrap_or_default();
+        Ran {
+            out,
+            err,
+            calls: calls.lines().map(str::to_string).collect(),
+        }
+    }
+
+    fn note(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join(format!("{FAILED}af-s_s_1.slice"))).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_command_runs_and_hears_nothing_when_busctl_is_gone_broken_or_hangs() {
+        for shell in &shells() {
+            for busctl in [
+                None,
+                Some("echo no such manager >&2; exit 1"),
+                Some("sleep 30"),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let ran = run(shell, dir.path(), busctl, 1);
+                assert_eq!(
+                    (ran.out.as_str(), ran.err.as_str()),
+                    ("ran\n", ""),
+                    "{shell:?} {busctl:?}"
+                );
+                assert!(note(dir.path()).starts_with("1 "), "{shell:?} {busctl:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_failures_in_a_row_stop_the_tries_for_a_while() {
+        for shell in &shells() {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = run(shell, dir.path(), Some("echo refused >&2; exit 1"), 4);
+            assert_eq!(ran.calls.len(), 2, "{shell:?}");
+            assert_eq!(ran.out, "ran\n".repeat(4), "{shell:?}");
+            let note = note(dir.path());
+            assert!(note.starts_with("2 ") && note.contains("refused"), "{note}");
+        }
+    }
+
+    #[test]
+    fn a_move_names_the_slice_and_the_caps_and_nothing_of_the_command() {
+        for shell in &shells() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(format!("{FAILED}af-s_s_1.slice")), "1 0\n").unwrap();
+            let ran = run(shell, dir.path(), Some("exit 0"), 1);
+            assert_eq!(ran.out, "ran\n", "{shell:?}");
+            let [call] = ran.calls.as_slice() else {
+                panic!("{shell:?}: {:?}", ran.calls);
+            };
+            assert!(
+                call.contains("StartTransientUnit") && call.contains(" afc-"),
+                "{call}"
+            );
+            assert!(call.contains("Slice s af-s_s_1.slice "), "{call}");
+            assert!(
+                call.contains(&format!("MemoryMax t {} ", 16 * GB)),
+                "{call}"
+            );
+            assert!(call.contains("TasksMax t 6000 0"), "{call}");
+            assert!(!call.contains(SECRET) && !call.contains("KEY="), "{call}");
+            // A move that went through forgets the one that failed.
+            assert_eq!(note(dir.path()), "0 0\n", "{shell:?}");
+        }
+    }
+
+    /// A note that is damaged stops no command, and is taken as none, so the limit comes back.
+    #[test]
+    fn a_damaged_note_stops_no_command_and_is_forgotten() {
+        let notes: [&[u8]; 9] = [
+            b"3 -\n",
+            b"3 12.5\n",
+            b"3 08\n",
+            b"09 1\n",
+            b"abc def\n",
+            b"3\n",
+            b"",
+            b"\x00\xff\xfe\n",
+            b"$(exit 7) x\n",
+        ];
+        for shell in &shells() {
+            for flags in ["", "set -eu; "] {
+                for bytes in notes {
+                    let dir = tempfile::tempdir().unwrap();
+                    let file = dir.path().join(format!("{FAILED}af-s_s_1.slice"));
+                    std::fs::write(file, bytes).unwrap();
+                    // One that refuses: after one that agrees the line waits for the move.
+                    let ran = run_after(shell, dir.path(), Some("exit 1"), 1, flags);
+                    let what = format!("{shell:?} {flags}{bytes:?}");
+                    assert_eq!(
+                        (ran.out.as_str(), ran.err.as_str()),
+                        ("ran\n", ""),
+                        "{what}"
+                    );
+                    assert_eq!(ran.calls.len(), 1, "{what}");
+                    assert!(note(dir.path()).starts_with("1 "), "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrap_that_cannot_start_is_not_put_before_a_gate() {
+        let gate = |w: &str| wrapped(vec![w.into()], Box::new(|| 0));
+        assert!(gate("false").is_none());
+        assert!(gate("no-such-program-here").is_none());
+        assert!(gate("env").is_some());
+    }
+}
