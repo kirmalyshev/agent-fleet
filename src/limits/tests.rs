@@ -12,7 +12,16 @@ fn nothing_is_limited_unless_switched_on() {
     ] {
         let l = of(off, TOTAL).unwrap();
         assert!(l.off(), "{off}");
-        assert!(script(&l, false, Path::new("/d"), &[agent("s-1", None)]).is_none());
+        assert!(
+            script(
+                &l,
+                false,
+                Path::new("/d"),
+                &Kernel::this(),
+                &[agent("s-1", None)]
+            )
+            .is_none()
+        );
     }
 }
 
@@ -24,9 +33,12 @@ fn the_switch_turns_on_one_agent_by_name_or_profile() {
         agent("s-3", Some("heavy")),
     ];
     let l = of("[limits]\non = [\"s-2\", \"heavy\"]\n", TOTAL).unwrap();
-    let text = script(&l, false, Path::new("/d"), &agents).unwrap();
-    assert!(!text.contains("s_s_1"), "{text}");
-    assert!(text.contains("s_s_2") && text.contains("s_s_3"), "{text}");
+    let text = script(&l, false, Path::new("/d"), &Kernel::this(), &agents).unwrap();
+    assert!(!text.contains("af-s:s_2d1"), "{text}");
+    assert!(
+        text.contains("af-s:s_2d2") && text.contains("af-s:s_2d3"),
+        "{text}"
+    );
     assert!(!l.covers(&[GATE_NAME]));
 }
 
@@ -90,6 +102,23 @@ fn off_leaves_the_file_as_it_was_and_takes_the_limit_back() {
     assert_eq!(std::fs::read_to_string(&env).unwrap(), plain);
 }
 
+#[test]
+fn no_two_agents_share_a_slice_and_no_session_takes_anothers() {
+    let slice = |of: &str| agent_slice(false, &format!("agent:h/{of}"));
+    for (one, other) in [("a/b_c", "a_b/c"), ("s/x-y", "s/x_y"), ("a/b-c", "a-b/c")] {
+        assert_ne!(slice(one), slice(other), "{one} {other}");
+    }
+    for longer in ["a_b/c", "a-b/c", "a:b/c", "ab/c"] {
+        assert!(
+            !slice(longer).starts_with(&session_slices(false, "a")),
+            "{longer}"
+        );
+    }
+    assert!(slice("a/b").starts_with(&session_slices(false, "a")));
+    // One part of a name alone: a `-` after `af-` would nest the slice.
+    assert_eq!(slice("a-b/s-1").matches('-').count(), 1);
+}
+
 /// The line in the shells a program may use, with a stand-in for `busctl`.
 #[cfg(target_os = "linux")]
 mod line {
@@ -135,9 +164,19 @@ mod line {
     ) -> Ran {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        for tool in ["sleep", "timeout", "id"] {
+        for tool in ["sleep", "timeout", "id", "mkdir"] {
             let _ = std::os::unix::fs::symlink(found(tool).unwrap(), bin.join(tool));
         }
+        let (groups, own) = (dir.join("cg"), dir.join("own"));
+        if !dir.join("older-layout").exists() {
+            std::fs::create_dir_all(&groups).unwrap();
+            std::fs::write(groups.join("cgroup.controllers"), "memory pids\n").unwrap();
+        }
+        std::fs::write(&own, "0::/login\n").unwrap();
+        let kernel = Kernel {
+            groups: crate::cmdline::sh_quote(&groups.to_string_lossy()),
+            own: crate::cmdline::sh_quote(&own.to_string_lossy()),
+        };
         let calls = dir.join("calls");
         if let Some(body) = busctl {
             let text = format!("#!/bin/sh\necho \"$*\" >>'{}'\n{body}\n", calls.display());
@@ -145,11 +184,8 @@ mod line {
         }
         let l = of("[limits]\non = true\n", TOTAL).unwrap();
         let line = dir.join("line.sh");
-        std::fs::write(
-            &line,
-            script(&l, false, dir, &[agent("s-1", None)]).unwrap(),
-        )
-        .unwrap();
+        let text = script(&l, false, dir, &kernel, &[agent("s-1", None)]).unwrap();
+        std::fs::write(&line, text).unwrap();
         // The test's `PATH` is set by the command: zsh reads the machine's own files first.
         let (path, file) = (bin.display(), line.display());
         let command = format!("{before}PATH='{path}'; . '{file}'; KEY={SECRET} && echo ran");
@@ -174,7 +210,69 @@ mod line {
     }
 
     fn note(dir: &Path) -> String {
-        std::fs::read_to_string(dir.join(format!("{FAILED}af-s_s_1.slice"))).unwrap_or_default()
+        std::fs::read_to_string(dir.join(format!("{FAILED}af-s:s_2d1.slice"))).unwrap_or_default()
+    }
+
+    /// A `busctl` that does what the manager does: the shell's file then names the scope.
+    fn moves(dir: &Path) -> String {
+        format!(
+            "for a; do case $a in afc-*) echo \"0::/x/$a\" >'{own}'; mkdir -p '{cg}/x/'\"$a\" ;; esac; done",
+            own = dir.join("own").display(),
+            cg = dir.join("cg").display(),
+        )
+    }
+
+    #[test]
+    fn with_the_older_layout_of_groups_no_move_is_tried() {
+        for shell in &shells() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("older-layout"), "").unwrap();
+            let ran = run(shell, dir.path(), Some("exit 0"), 3);
+            assert_eq!(
+                (ran.out, ran.calls.len()),
+                ("ran\n".repeat(3), 0),
+                "{shell:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wait_that_runs_out_is_a_failure_and_two_stop_the_tries() {
+        for shell in &shells() {
+            let dir = tempfile::tempdir().unwrap();
+            let ran = run(shell, dir.path(), Some("exit 0"), 3);
+            assert_eq!(
+                (ran.out, ran.calls.len()),
+                ("ran\n".repeat(3), 2),
+                "{shell:?}"
+            );
+            let note = note(dir.path());
+            assert!(
+                note.starts_with("2 ") && note.contains("did not move"),
+                "{note}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manager_without_oompolicy_gets_the_move_and_the_kernel_the_whole_command() {
+        for shell in &shells() {
+            let dir = tempfile::tempdir().unwrap();
+            let old = format!(
+                "case \"$*\" in *OOMPolicy*) echo 'Cannot set property OOMPolicy, or unknown property.' >&2; exit 1 ;; esac\n{}",
+                moves(dir.path())
+            );
+            let ran = run(shell, dir.path(), Some(&old), 1);
+            assert_eq!(
+                (ran.out.as_str(), ran.calls.len()),
+                ("ran\n", 2),
+                "{shell:?}"
+            );
+            assert!(ran.calls[1].contains(" fail 7 PIDs "), "{:?}", ran.calls);
+            let scope = std::fs::read_dir(dir.path().join("cg/x")).unwrap().next();
+            let group = scope.unwrap().unwrap().path().join("memory.oom.group");
+            assert_eq!(std::fs::read_to_string(group).unwrap(), "1\n", "{shell:?}");
+        }
     }
 
     #[test]
@@ -213,8 +311,12 @@ mod line {
     fn a_move_names_the_slice_and_the_caps_and_nothing_of_the_command() {
         for shell in &shells() {
             let dir = tempfile::tempdir().unwrap();
-            std::fs::write(dir.path().join(format!("{FAILED}af-s_s_1.slice")), "1 0\n").unwrap();
-            let ran = run(shell, dir.path(), Some("exit 0"), 1);
+            std::fs::write(
+                dir.path().join(format!("{FAILED}af-s:s_2d1.slice")),
+                "1 0\n",
+            )
+            .unwrap();
+            let ran = run(shell, dir.path(), Some(&moves(dir.path())), 1);
             assert_eq!(ran.out, "ran\n", "{shell:?}");
             let [call] = ran.calls.as_slice() else {
                 panic!("{shell:?}: {:?}", ran.calls);
@@ -223,7 +325,7 @@ mod line {
                 call.contains("StartTransientUnit") && call.contains(" afc-"),
                 "{call}"
             );
-            assert!(call.contains("Slice s af-s_s_1.slice "), "{call}");
+            assert!(call.contains("Slice s af-s:s_2d1.slice "), "{call}");
             assert!(
                 call.contains(&format!("MemoryMax t {} ", 16 * GB)),
                 "{call}"
@@ -253,7 +355,7 @@ mod line {
             for flags in ["", "set -eu; "] {
                 for bytes in notes {
                     let dir = tempfile::tempdir().unwrap();
-                    let file = dir.path().join(format!("{FAILED}af-s_s_1.slice"));
+                    let file = dir.path().join(format!("{FAILED}af-s:s_2d1.slice"));
                     std::fs::write(file, bytes).unwrap();
                     // One that refuses: after one that agrees the line waits for the move.
                     let ran = run_after(shell, dir.path(), Some("exit 1"), 1, flags);

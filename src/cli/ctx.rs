@@ -265,7 +265,7 @@ impl Ctx {
 
     /// The coordinator, when this is the shell of the chat it sits in (`seat::coordinator_chat`).
     fn chat_agent(&self) -> Option<Actor> {
-        let session = crate::seat::coordinator_chat(&self.paths.dir, crate::seat::var)?;
+        let session = crate::seat::coordinator_chat(&self.paths.dir, crate::seat::var)?.session;
         Some(Actor {
             kind: ActorKind::Agent,
             id: format!(

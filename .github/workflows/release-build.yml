@@ -26,8 +26,12 @@ jobs:
   guard:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      mac_tested: ${{ steps.mac.outputs.tested }}
     steps:
     - name: A candidate branch, at a commit of main
       id: version
@@ -49,6 +53,21 @@ jobs:
             ;;
         esac
         echo "version=$version" >>"$GITHUB_OUTPUT"
+    # Once is enough: a commit whose `build-macos` passed on `main` is not tested again.
+    - name: Did main pass the Mac tests of this commit
+      id: mac
+      timeout-minutes: 1
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        tested=false
+        runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/rust.yml/runs?head_sha=$GITHUB_SHA&event=push&branch=main" --jq '.workflow_runs[].id')
+        for run in $runs; do
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name == "build-macos" and .conclusion == "success") | .name')
+          if [ -n "$passed" ]; then tested=true; fi
+        done
+        echo "tested=$tested" >>"$GITHUB_OUTPUT"
 
   linux:
     needs: [guard]
@@ -63,10 +82,12 @@ jobs:
       timeout-minutes: 3
       with:
         persist-credentials: false
+    - name: Downloads, tried three times
+      timeout-minutes: 10
+      run: scripts/ci-downloads.sh "$TARGET"
     - name: Build
       timeout-minutes: 25
       run: |
-        rustup target add "$TARGET"
         cargo install --locked --path . --root out --target "$TARGET"
         mv out/bin/agent-fleet "agent-fleet-$TARGET"
     - name: It starts, as this version of this commit
@@ -98,6 +119,9 @@ jobs:
       timeout-minutes: 3
       with:
         persist-credentials: false
+    - name: Downloads, tried three times
+      timeout-minutes: 10
+      run: scripts/ci-downloads.sh "$TARGET"
     # The Mac's own lint, for a release only (#2003): the `clippy` job covers every merge.
     - name: Clippy
       timeout-minutes: 30
@@ -105,7 +129,6 @@ jobs:
     - name: Build
       timeout-minutes: 35
       run: |
-        rustup target add "$TARGET"
         cargo install --locked --path . --root out --target "$TARGET"
         file out/bin/agent-fleet | tee /dev/stderr | grep -qE 'Mach-O 64-bit .*arm64'
         mv out/bin/agent-fleet "agent-fleet-$TARGET"
@@ -192,12 +215,51 @@ jobs:
         echo "::error::$said"
         exit 1
 
+  # Where `main` did not pass them: before anything is published, so a red Mac leaves no trace.
+  mac-test:
+    needs: [guard]
+    if: needs.guard.outputs.mac_tested != 'true'
+    uses: ./.github/workflows/mac-test.yml
+
+  # The one retry, when no machine took the first.
+  mac-test-again:
+    needs: [guard, mac-test]
+    if: >-
+      !cancelled() && needs.guard.result == 'success' && needs.guard.outputs.mac_tested != 'true' &&
+      needs.mac-test.outputs.started != 'true'
+    uses: ./.github/workflows/mac-test.yml
+
+  mac-tested:
+    needs: [guard, mac-test, mac-test-again]
+    if: ${{ !cancelled() && needs.guard.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+    - name: The Mac tests of this commit passed
+      timeout-minutes: 1
+      env:
+        ON_MAIN: ${{ needs.guard.outputs.mac_tested }}
+        FIRST_STARTED: ${{ needs.mac-test.outputs.started }}
+        FIRST: ${{ needs.mac-test.result }}
+        AGAIN_STARTED: ${{ needs.mac-test-again.outputs.started }}
+        AGAIN: ${{ needs.mac-test-again.result }}
+      run: |
+        if [ "$ON_MAIN" = true ] || [ "$FIRST" = success ] || [ "$AGAIN" = success ]; then exit 0; fi
+        if [ "$FIRST_STARTED$AGAIN_STARTED" = "" ]; then
+          said="No Mac runner came for the tests: nothing was released, and pressing again is safe."
+        else
+          said="The Mac tests did not pass: nothing was released."
+        fi
+        echo "$said" >>"$GITHUB_STEP_SUMMARY"
+        echo "::error::$said"
+        exit 1
+
   # The one job that writes the release. It runs no code of the crate or its dependencies.
   publish:
-    needs: [guard, linux, mac-started]
+    needs: [guard, linux, mac-started, mac-tested]
     if: >-
       !cancelled() && needs.guard.result == 'success' && needs.linux.result == 'success' &&
-      needs.mac-started.result == 'success'
+      needs.mac-started.result == 'success' && needs.mac-tested.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -272,6 +334,28 @@ jobs:
         fi
         exit 1
 
+    # A Mac on releases takes one only when its commit has a `build-` tag (`update.rs`), and
+    # `main`'s run publishes none when its Mac job was thrown out. After the release, and never red:
+    # the release is out, and the jobs after it must still run. What is missing is said instead.
+    - name: The mark a Mac host takes it by
+      timeout-minutes: 3
+      continue-on-error: true
+      run: |
+        tag="build-$GITHUB_SHA"
+        draft() { gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true; }
+        # Made by `main`'s run, or by an earlier try.
+        if [ "$(draft)" = false ]; then exit 0; fi
+        if [ "$(draft)" = true ]; then gh release delete "$tag" --yes || true; fi
+        if gh release create "$tag" agent-fleet-* --target "$GITHUB_SHA" \
+          --prerelease --latest=false --title "Build of main at ${GITHUB_SHA::8}" \
+          --notes "The programs of the release $VERSION, under the mark a Mac host updates by."
+        then exit 0; fi
+        # `main`'s run may have made it meanwhile.
+        if [ "$(draft)" = false ]; then exit 0; fi
+        said="$VERSION is released, but $tag is missing, so no Mac on releases takes it. Make it: gh release download $VERSION -p 'agent-fleet-*' -D mark && gh release create $tag mark/* --target $GITHUB_SHA --prerelease --latest=false"
+        echo "$said" >>"$GITHUB_STEP_SUMMARY"
+        echo "::warning::$said"
+
   # A tag made by the workflow's token starts no run; a dispatch on the tag does.
   after:
     needs: [guard, publish]
@@ -296,7 +380,7 @@ jobs:
       run: gh workflow run tmux-mac.yml --ref "$VERSION"
 
   cleanup:
-    needs: [guard, linux, mac, mac-start, mac-start-again, mac-started, publish, after]
+    needs: [guard, linux, mac, mac-start, mac-start-again, mac-started, mac-test, mac-test-again, mac-tested, publish, after]
     if: ${{ always() && startsWith(github.ref, 'refs/heads/release-candidate/') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5

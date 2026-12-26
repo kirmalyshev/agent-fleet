@@ -331,26 +331,34 @@ checkout's file, and `spawn` says so.
 
 ### A repository with no forge
 
-A repository that is only a git remote, with no pull requests and no issues, is said so in the
-machine's `fleet.toml`, under a two-part name you choose, on every machine that serves it:
+A repository that is only a git remote, with no pull requests and no issues, is connected with
+`--no-forge`, under a two-part name you choose, on every machine that serves it:
+
+```sh
+agent-fleet repo add team/app <checkout> --no-forge    # or: agent-fleet setup --no-forge
+```
+
+That writes into the machine's `fleet.toml`:
 
 ```toml
 [forge."team/app"]
 kind = "none"          # "github" is what an address of github.com says by itself
 ```
 
-Then `agent-fleet repo add team/app <checkout>` takes a checkout with any `origin`. Start work
-with `spawn team/app --title "..."`. A worker pushes its branch and reports `tell DONE` with the
-branch and the head's sha; its lead reviews that sha and merges exactly it with git. `tell READY`,
-`verdict`, `reviewer`, `review-posted`, `merge` and `spawn team/app#1` refuse. `gh` is never
-asked about it, so nothing is proven merged by a pull request: a worktree goes once its commits
-are on a remote, and one with commits on no remote is kept until they are pushed.
+Without the flag an `origin` that is not on github.com is refused; `setup` asks a person instead.
+No other forge is known yet. `repo rm` removes the entry with the repository; to change what a
+connected one is, edit the entry. Start work with `spawn team/app --title "..."`. A worker pushes
+its branch and reports `tell DONE` with the branch and the head's sha; its lead reviews that sha
+and merges exactly it with git. `tell READY`, `verdict`, `reviewer`, `review-posted`, `merge` and
+`spawn team/app#1` refuse. `gh` is never asked about it, so nothing is proven merged by a pull
+request: a worktree goes once its commits are on a remote, and one with commits on no remote is
+kept until they are pushed.
 
 With no entry, `gh` is asked about a repository only when its checkout's `origin` is a github.com
 address; what proves work safe to delete reads the `origin` of the tree itself. A machine with no
 checkout of it asks GitHub for everything that deletes nothing, so give that machine the entry
-too. A build from before this setting refuses a fleet.toml with this table: add it only once the
-hub and every host run one that knows it, and remove it before you roll a machine back.
+too. A build from before this setting refuses a fleet.toml with this table: use `--no-forge` only once
+the hub and every host run one that knows it, and remove the table before you roll a machine back.
 
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:
@@ -913,14 +921,18 @@ gate, named `gate`, gets the limits of one agent; a gate the kernel ended for me
 
 Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
 the command runs, with no limit; after two failures in a row an agent's commands do not try for a
-minute, and the host logs why. With no user service manager (a container), and on macOS, there is
-no limit, and `setup` and `doctor` say so.
+minute, and the host logs why. With no user service manager (a container), with the older layout
+of control groups (v1 or hybrid), and on macOS, there is no limit, and `setup` and `doctor` say
+so. A manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the
+kernel itself to end it whole (`memory.oom.group`).
 
 What is not covered:
 
 - commands of programs other than Claude Code, and the agent's program itself;
-- a multiplexer, hub or host that an agent's command starts itself: it is in that command's scope,
-  under its cap, and ends with it (a later change moves these out);
+- a server an agent starts by hand (a plain `tmux`, `herdr server`, a web server of its own): it
+  is in that command's scope, under its cap, and ends with it. The fleet's own are moved out: a
+  hub, a host, and a herdr or tmux server `agent-fleet` starts. A scratch hub or host
+  (`agent-fleet dev up`, a data dir in `/tmp`) stays inside;
 - containers an agent starts, which the container daemon runs;
 - what a command leaves running (`setsid`, `&`) stays in its scope and ends when the service
   manager restarts;

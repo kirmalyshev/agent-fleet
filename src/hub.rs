@@ -71,7 +71,8 @@ pub struct Hub {
     goal_presses: goals::press::Presses,
     /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
     images_version: u64,
-    /// Events applied since the log opened, counted here instead of scanning SQLite per poll.
+    /// The events in the log: counted when it opened and at each append, so that no request
+    /// counts them under the lock (#2363).
     events: u64,
     /// This hub process's unique start, part of `/board`'s ETag across restarts.
     board_start: String,
@@ -528,14 +529,51 @@ impl Hub {
     /// per answer — only the `log` fold is shared from `stats_gate` (#774).
     fn stats_hub(&self) -> anyhow::Result<Value> {
         let mut vitals = self.vitals();
-        vitals["events"] = json!(self.store.len()?);
+        vitals["events"] = json!(self.events);
         vitals["db_bytes"] = json!(self.store.bytes()?);
         Ok(vitals)
     }
 
-    /// Validates and appends one event posted with a token of `scope`. Runs under the hub lock,
-    /// so the 409 check and the append are one step: this is the sequencer.
+    /// The agent a tell is to when the fold does not know it, so only the log can.
+    fn not_in_fold<'a>(&self, e: &'a event::Envelope<Known>) -> Option<&'a str> {
+        match &e.body {
+            Known::MsgSent(m)
+                if m.to.starts_with("agent:") && !self.state.knows_agent(&m.to, e.ts) =>
+            {
+                Some(&m.to)
+            }
+            _ => None,
+        }
+    }
+
+    /// What `submit_seen` will have to find in the log for `raw`: what to search for before
+    /// the lock is taken for it.
+    fn to_search(&self, raw: &Value) -> Option<String> {
+        // A replay is acknowledged by its id: nothing to search for.
+        let replay = |id| self.store.contains(id).unwrap_or(false);
+        if raw["type"] != "msg.sent" || raw["id"].as_str().is_some_and(replay) {
+            return None;
+        }
+        let mut e = event::parse_strict(raw).ok()?;
+        self.state.canonical(&mut e);
+        self.not_in_fold(&e).map(str::to_string)
+    }
+
+    /// `submit_seen` with no search made: the log is read here where it is needed.
+    #[cfg(test)]
     pub fn submit_as(&mut self, raw: &Value, scope: &Scope) -> Result<Accepted, Reject> {
+        self.submit_seen(raw, scope, None)
+    }
+
+    /// Validates and appends one event posted with a token of `scope`. Runs under the hub lock,
+    /// so the 409 check and the append are one step: this is the sequencer. `seen`: the search
+    /// of the log made before the lock was taken (`to_search`).
+    pub fn submit_seen(
+        &mut self,
+        raw: &Value,
+        scope: &Scope,
+        seen: Option<&Searched>,
+    ) -> Result<Accepted, Reject> {
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         // A known id is acknowledged before anything else, so replaying an event this hub
         // already accepted never fails, even if the rules have tightened since.
@@ -609,17 +647,11 @@ impl Hub {
         }
         // #456: a tell to an agent id the log never had can only dead-letter hours later; it
         // is refused at send time instead. One the fold has pruned still dead-letters.
-        if let Known::MsgSent(m) = &e.body
-            && m.to.starts_with("agent:")
-            && !self.state.knows_agent(&m.to, e.ts)
-            && !self
-                .store
-                .mentions(&m.to)
-                .map_err(|e| Reject::Internal(format!("{e:#}")))?
+        if let Some(to) = self.not_in_fold(&e)
+            && !self.logged(to, None, seen)?
         {
             return Err(Reject::BadRequest(format!(
-                "no agent {}: it never came up or was asked for here",
-                m.to
+                "no agent {to}: it never came up or was asked for here"
             )));
         }
         // A `CARD` tell is the fleet's word that a card waits (#2173): no agent or person
@@ -764,6 +796,35 @@ impl Hub {
                 .collect::<Result<_, _>>()?;
             if !events.is_empty() {
                 events.insert(0, e.into_event());
+                let id = events[0].id.clone();
+                self.append_all(events)?;
+                return Ok(Accepted {
+                    id,
+                    duplicate: false,
+                });
+            }
+        }
+        // A PR that ends takes the goals' waits on it along, in the same transaction.
+        if let Known::PrState(d) = &e.body
+            && !self
+                .store
+                .contains(&e.id)
+                .map_err(|e| Reject::Internal(format!("{e:#}")))?
+        {
+            let ended = self.state.waits_ended_by(d, e.ts);
+            if !ended.is_empty() {
+                let at = e.ts;
+                let mut events = vec![e.into_event()];
+                for (wait, project) in ended {
+                    let hub = event::Actor {
+                        kind: ActorKind::Hub,
+                        id: "hub".into(),
+                    };
+                    let body = Known::GoalWaitEnded(event::GoalWaitEnded {});
+                    let mut end = event::Envelope::new(hub, project, body).re(wait);
+                    end.ts = at;
+                    events.push(end.into_event());
+                }
                 let id = events[0].id.clone();
                 self.append_all(events)?;
                 return Ok(Accepted {
@@ -923,30 +984,62 @@ impl Hub {
         }
     }
 
-    /// The board's other human write (#1496): a `TASK` tell to whoever holds the
-    /// root-coordinator role. Its `ref` names the press, so the same press is one message: a
-    /// retry is found in the log, also after a restart or once the fold pruned the tell.
+    /// Whether any logged event holds `value`. `seen` is a search for it made outside the
+    /// lock: then only what was appended since is read here.
+    fn logged(
+        &self,
+        value: &str,
+        ty: Option<&str>,
+        seen: Option<&Searched>,
+    ) -> Result<bool, Reject> {
+        let after = match seen.filter(|s| s.value == value) {
+            Some(s) if s.found => return Ok(true),
+            Some(s) => s.to,
+            None => 0,
+        };
+        self.store
+            .mentions_after(value, ty, after)
+            .map_err(|e| Reject::Internal(format!("{e:#}")))
+    }
+
+    /// The board's task of the press `reference` names, while the fold keeps its tell.
+    fn press_held(&self, reference: &str) -> Option<&String> {
+        let mut mail = self.state.mail.iter();
+        mail.find(|(_, m)| m.msg.from == event::BOARD_ACTOR && m.msg.reference == reference)
+            .map(|(id, _)| id)
+    }
+
+    /// `give_after` with no search made: the whole log is read here.
+    #[cfg(test)]
     pub fn give(
         &mut self,
         text: &str,
         press: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Accepted, Reject> {
+        self.give_after(text, press, now, None)
+    }
+
+    /// The board's other human write (#1496): a `TASK` tell to whoever holds the
+    /// root-coordinator role. Its `ref` names the press, so the same press is one message: a
+    /// retry is found in the log, however old, also after a restart or once the fold pruned
+    /// the tell. `seen`: the search of the log made before the lock was taken.
+    pub fn give_after(
+        &mut self,
+        text: &str,
+        press: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        seen: Option<&Searched>,
+    ) -> Result<Accepted, Reject> {
         check_press(press)?;
         let reference = format!("{PRESS_REF}{press}");
-        let known = self
-            .state
-            .mail
-            .iter()
-            .find(|(_, m)| m.msg.from == event::BOARD_ACTOR && m.msg.reference == reference);
-        if let Some((id, _)) = known {
+        if let Some(id) = self.press_held(&reference) {
             return Ok(Accepted {
                 id: id.clone(),
                 duplicate: true,
             });
         }
-        let internal = |e: anyhow::Error| Reject::Internal(format!("{e:#}"));
-        if self.store.mentions(&reference).map_err(internal)? {
+        if self.logged(&reference, Some(PRESS_TYPE), seen)? {
             return Ok(Accepted {
                 id: String::new(),
                 duplicate: true,
@@ -1668,6 +1761,34 @@ const HOLD: chrono::Duration = chrono::Duration::seconds(5);
 /// How long the one who has an answer may leave it unread before it goes one higher (#1350).
 const HAND_ON: chrono::Duration = chrono::Duration::minutes(3);
 
+/// A search of the log made outside the hub lock (#2363): whether the log up to position `to`
+/// holds `value`. What was appended after `to` is for `Hub::logged` to read.
+pub struct Searched {
+    value: String,
+    to: i64,
+    found: bool,
+}
+
+impl Searched {
+    /// On a read-only twin of the log at `db`.
+    fn in_log(db: &Path, value: String, ty: Option<&str>) -> anyhow::Result<Self> {
+        let store = Store::open_readonly(db)?;
+        // The position first: a row appended during the search is read again, never missed.
+        let to = store.last_seq()?;
+        let found = store.mentions_after(&value, ty, 0)?;
+        Ok(Self { value, to, found })
+    }
+}
+
+/// `Searched::in_log` off the runtime and the lock. `None` with no file to open (tests) or a
+/// read that failed: the search then runs under the lock.
+async fn search_outside(hub: &Shared, value: String, ty: Option<&'static str>) -> Option<Searched> {
+    let db = hub.lock().unwrap().db.clone()?;
+    tokio::task::spawn_blocking(move || Searched::in_log(&db, value, ty).ok())
+        .await
+        .ok()?
+}
+
 /// The longest press id a page may send.
 const MAX_PRESS: usize = 64;
 
@@ -1682,6 +1803,9 @@ fn check_press(press: &str) -> Result<(), Reject> {
 
 /// The start of the `ref` of the tell the board's task field sends (#1496).
 const PRESS_REF: &str = "press:";
+/// The one event type `Hub::give` writes a press in: every earlier press is one of these, so
+/// only they are searched, all of them, however old the retry.
+const PRESS_TYPE: &str = "msg.sent";
 /// How many sent tasks the board lists.
 const GIVEN_SHOWN: usize = 3;
 /// How long a finished one stays listed (#1971).
@@ -3042,9 +3166,20 @@ async fn post_task(
     Extension(scope): Extension<Scope>,
     Json(b): Json<TaskBody>,
 ) -> Response {
+    let reference = format!("{PRESS_REF}{}", b.press);
+    // No search for a press that is refused or that the fold still holds.
+    let search = operator_only(&scope)
+        .and_then(|()| check_press(&b.press))
+        .is_ok()
+        && hub.lock().unwrap().press_held(&reference).is_none();
+    let seen = match search {
+        true => search_outside(&hub, reference, Some(PRESS_TYPE)).await,
+        false => None,
+    };
     let mut hub = hub.lock().unwrap();
     let now = chrono::Utc::now();
-    match operator_only(&scope).and_then(|()| hub.give(&b.text, &b.press, now)) {
+    match operator_only(&scope).and_then(|()| hub.give_after(&b.text, &b.press, now, seen.as_ref()))
+    {
         Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate, "now": now })).into_response(),
         Err(r) => board_reject(r, now, json!({})),
     }
@@ -3124,6 +3259,11 @@ async fn stamp_at_head(gh: &str, raw: &mut Value) -> Result<(), String> {
 /// Stamp, then sequence. The stamp runs before the lock: `gh` is a network call.
 async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<Accepted, Reject> {
     let stamped = stamp_at_head(gh, &mut raw).await;
+    let search = hub.lock().unwrap().to_search(&raw);
+    let seen = match search {
+        Some(to) => search_outside(hub, to, None).await,
+        None => None,
+    };
     let mut h = hub.lock().unwrap();
     if let Err(why) = stamped {
         // A replay of an event already in the log is still acknowledged.
@@ -3138,7 +3278,7 @@ async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<A
             return Err(Reject::Conflict(why));
         }
     }
-    h.submit_as(&raw, scope)
+    h.submit_seen(&raw, scope, seen.as_ref())
 }
 
 /// The event body, with extraction failures answered in the hub's own error shape. Without
@@ -4041,6 +4181,70 @@ mod tests {
         fn submit(&mut self, raw: &Value) -> Result<Accepted, Reject> {
             self.submit_as(raw, &Scope::Shared(Arc::default()))
         }
+    }
+
+    #[test]
+    fn a_pull_request_that_ends_takes_the_goals_waits_on_it_along() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let post = |h: &mut Hub, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: root.into(),
+            };
+            let e = serde_json::to_value(Envelope::new(actor, "p", body)).unwrap();
+            h.submit(&e).map(|_| ())
+        };
+        let role = Known::AgentRole(event::AgentRole {
+            agent: root.into(),
+            level: Some(event::Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        post(&mut h, role).unwrap();
+        let made = Known::GoalCreated(event::GoalCreated {
+            goal: "goal:a".into(),
+            project: "p".into(),
+            text: "A".into(),
+            known: None,
+            proposed: false,
+        });
+        post(&mut h, made).unwrap();
+        let wait = |pr: &str| {
+            Known::GoalWaitAdded(event::GoalWaitAdded {
+                goal: "goal:a".into(),
+                what: "w".into(),
+                on: "operator".into(),
+                pr: Some(pr.into()),
+                since: None,
+            })
+        };
+        let pr = |n: u64, state: event::PrPhase| {
+            Known::PrState(event::PrState {
+                repo: "o/r".into(),
+                pr: n,
+                state,
+                head: None,
+                checks: None,
+                review: None,
+                mergeable: None,
+                ci: None,
+            })
+        };
+        assert!(post(&mut h, wait("#1")).is_err());
+        for p in ["O/R#1", "o/r#2", "o/r#3"] {
+            post(&mut h, wait(p)).unwrap();
+        }
+        let open = |h: &Hub| h.state.goals["goal:a"].waits.len();
+        post(&mut h, pr(1, event::PrPhase::Merged)).unwrap();
+        assert_eq!(open(&h), 2);
+        post(&mut h, pr(2, event::PrPhase::Closed)).unwrap();
+        assert_eq!(open(&h), 1);
+        let events = h.events;
+        post(&mut h, pr(2, event::PrPhase::Closed)).unwrap();
+        assert_eq!(h.events, events + 1, "no second goal.wait_ended");
+        assert_eq!(open(&h), 1);
+        assert!(post(&mut h, wait("o/r#1")).is_err());
     }
 
     #[test]
@@ -8656,6 +8860,132 @@ console.log("ok");
         assert_eq!(waits(&h), Value::Null);
         h.give(text, "p2", chrono::Utc::now()).unwrap();
         assert_eq!(waits(&h), "p2");
+    }
+
+    /// Serves `shared` with the token `tok`; returns the base URL.
+    async fn serve_on(shared: Shared) -> String {
+        let app = router_shared(shared, Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    /// #2363: a press from the page is looked up outside the lock, the hub's own store never
+    /// reads the whole log for it, and it is still taken once: after a restart, once the fold
+    /// pruned its tell, and when it is appended between the search and the lock.
+    #[tokio::test]
+    async fn a_press_is_taken_once_without_reading_the_log_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let root = "agent:h/s/root";
+        let open = || Hub::new(Store::open(&db).unwrap()).unwrap();
+        let mut h = open();
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let base = serve_on(shared.clone()).await;
+        let press = |base: String| async move {
+            reqwest::Client::new()
+                .post(format!("{base}/board/task"))
+                .bearer_auth("tok")
+                .json(&json!({ "text": "do it", "press": "p1" }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        assert_eq!(press(base.clone()).await["duplicate"], false);
+        assert_eq!(press(base).await["duplicate"], true);
+        assert_eq!(
+            shared.lock().unwrap().store.scans.get(),
+            1,
+            "the count at the open"
+        );
+
+        // A restarted hub whose fold no longer holds the tell finds it in the log.
+        let mut h = open();
+        h.state.mail.clear();
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let base = serve_on(shared.clone()).await;
+        assert_eq!(press(base).await["duplicate"], true);
+        assert_eq!(
+            shared.lock().unwrap().store.scans.get(),
+            1,
+            "the count at the open"
+        );
+
+        // Appended after the search: the rows since are read under the lock.
+        let seen = Searched::in_log(&db, format!("{PRESS_REF}p2"), Some(PRESS_TYPE)).unwrap();
+        let mut h = shared.lock().unwrap();
+        let first = h.give("do it", "p2", chrono::Utc::now()).unwrap();
+        assert!(!first.duplicate);
+        h.state.mail.clear();
+        let again = h.give_after("do it", "p2", chrono::Utc::now(), Some(&seen));
+        assert!(again.unwrap().duplicate);
+    }
+
+    /// #2363: a posted tell to an agent the fold does not know is answered as before, and
+    /// the hub's own store never reads the whole log for it.
+    #[tokio::test]
+    async fn a_tell_to_an_unknown_agent_does_not_read_the_log_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        // An agent only the log still names: nothing of it is in the fold.
+        let old = "agent:h/s/old";
+        let mut named = task_event(0);
+        named.actor.id = old.into();
+        store.append(&named).unwrap();
+        let mut h = Hub::new(store).unwrap();
+        h.state = State::default();
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let base = serve_on(shared.clone()).await;
+        let tell = |to: &str| {
+            let e = Envelope::new(
+                agent("agent:h/s/a"),
+                "p",
+                Known::MsgSent(event::MsgSent {
+                    to: to.into(),
+                    kind: "INFO".into(),
+                    reference: "x".into(),
+                    text: "t".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            );
+            let post = reqwest::Client::new()
+                .post(format!("{base}/events"))
+                .bearer_auth("tok")
+                .json(&e);
+            async move { post.send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(tell("agent:h/s/nobody").await, 400);
+        assert_eq!(tell(old).await, 200);
+        assert_eq!(
+            shared.lock().unwrap().store.scans.get(),
+            1,
+            "the count at the open"
+        );
+    }
+
+    /// #2363: the vitals name the log's size as a count of it would, without counting.
+    #[test]
+    fn the_vitals_count_the_log_without_reading_it() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let role = serde_json::to_value(declares(root, Level::RootCoordinator, None)).unwrap();
+        h.submit(&role).unwrap();
+        // A replay is not another event.
+        h.submit(&role).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let scans = h.store.scans.get();
+        let said = h.stats_hub().unwrap()["events"].clone();
+        assert_eq!(h.store.scans.get(), scans);
+        assert_eq!(said, json!(h.store.len().unwrap()));
     }
 
     /// A task nothing rang for as long as `doctor` waits is said to be late.
