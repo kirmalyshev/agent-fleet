@@ -85,6 +85,16 @@ pub(crate) struct Memory {
     pub swap_total: u64,
 }
 
+/// What a slice of agents' commands says of its memory, each file's text as it is.
+pub(crate) struct SliceMemory {
+    /// `memory.events` and `memory.events.local`.
+    pub events: String,
+    pub local: String,
+    /// Its `memory.max`, and that of the group of all agents.
+    pub max: String,
+    pub all_max: String,
+}
+
 /// What one group of processes may hold (`groups`, #2216). `None`: not limited.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct GroupLimits {

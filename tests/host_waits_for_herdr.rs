@@ -70,12 +70,16 @@ fn a_host_with_no_herdr_waits_quietly_and_takes_it_up() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let early = read().lines().count();
-    // A host that does not pause would write thousands of lines in this time.
+    // A host that does not pause would write thousands of lines in this time. Only its repeated
+    // tries are held tight: a line of its start may come after the count, in any order (#2419).
     std::thread::sleep(Duration::from_secs(5));
     let said = read();
-    let more = said.lines().count() - early;
+    let more: Vec<&str> = said.lines().skip(early).collect();
+    let tries = more.iter().filter(|l| l.contains("; again in ")).count();
     assert!(ends.0[1].try_wait().unwrap().is_none(), "ended:\n{said}");
-    assert!(more <= 3, "{more} lines in 5 s:\n{said}");
+    // Doubling from 1 s there are three in 5 s; a loaded machine may sleep past a fourth.
+    assert!(tries <= 4, "{tries} tries in 5 s:\n{said}");
+    assert!(more.len() <= 40, "{} lines in 5 s:\n{said}", more.len());
 
     let listener = UnixListener::bind(&herdr).unwrap();
     let (tx, rx) = mpsc::channel();
