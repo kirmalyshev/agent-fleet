@@ -80,8 +80,15 @@ pub struct Slower<'a> {
 pub enum Why<'a> {
     /// The job whose median grew most, by half of the growth or more.
     Job { name: &'a str, more: u64, on: usize },
-    /// No job does: what the longest of them on each head grew by. The rest is waiting.
-    Waiting { jobs_more: u64 },
+    /// On more than half of the ten and not of those before (new, or renamed), and its time is
+    /// half of the growth or more.
+    New { name: &'a str, secs: u64, on: usize },
+    /// No job does: what the longest of those from before grew by. The rest is waiting, unless
+    /// there is a `new` job, the longest one: then nothing says where the rest is.
+    Other {
+        jobs_more: u64,
+        new: Option<(&'a str, u64, usize)>,
+    },
 }
 
 impl std::fmt::Display for Why<'_> {
@@ -90,11 +97,18 @@ impl std::fmt::Display for Why<'_> {
             Why::Job { name, more, on } => {
                 write!(f, "{name} grew most (+{more} s, on {on} of {RECENT})")
             }
-            Why::Waiting { jobs_more } => write!(
-                f,
-                "the jobs themselves +{jobs_more} s; the rest is waiting, for a machine or for \
-                 another job"
-            ),
+            Why::New { name, secs, on } => {
+                write!(f, "{name} is new, {secs} s, on {on} of {RECENT}")
+            }
+            Why::Other { jobs_more, new } => {
+                write!(f, "the jobs themselves +{jobs_more} s; ")?;
+                match new {
+                    Some((name, secs, on)) => {
+                        write!(f, "{name} is new, {secs} s, on {on} of {RECENT}")
+                    }
+                    None => f.write_str("the rest is waiting, for a machine or for another job"),
+                }
+            }
         }
     }
 }
@@ -112,11 +126,12 @@ fn why<'a>(recent: &'a [CiRun], base: &[CiRun], growth: u64) -> Option<Why<'a>> 
         let on = inside(runs, job);
         (on.len() * 2 > runs.len()).then_some(on)
     };
-    let jobs: std::collections::BTreeSet<&'a str> = recent
+    let (jobs, new): (std::collections::BTreeSet<&'a str>, _) = recent
         .iter()
         .flat_map(|r| r.times.jobs.keys().map(|j| &**j))
-        .filter(|j| usual(recent, j).is_some() && usual(base, j).is_some())
-        .collect();
+        .filter(|j| usual(recent, j).is_some())
+        .partition(|j| usual(base, j).is_some());
+    let new: std::collections::BTreeSet<&'a str> = new;
     let grew = jobs
         .iter()
         .filter_map(|j| {
@@ -126,10 +141,24 @@ fn why<'a>(recent: &'a [CiRun], base: &[CiRun], growth: u64) -> Option<Why<'a>> 
             Some((*j, more, on))
         })
         .max_by_key(|(_, more, _)| *more);
-    if let Some((name, more, on)) = grew
-        && more * 2 >= growth
-    {
-        return Some(Why::Job { name, more, on });
+    let new = new
+        .iter()
+        .filter_map(|j| {
+            let now = usual(recent, j)?;
+            let on = now.len();
+            Some((*j, median(now)?, on))
+        })
+        .max_by_key(|(_, secs, _)| *secs);
+    let explains = |more: u64| more * 2 >= growth;
+    let grew = grew.filter(|(_, more, _)| explains(*more));
+    match (grew, new) {
+        (grew, Some((name, secs, on)))
+            if explains(secs) && grew.is_none_or(|(_, more, _)| secs > more) =>
+        {
+            return Some(Why::New { name, secs, on });
+        }
+        (Some((name, more, on)), _) => return Some(Why::Job { name, more, on }),
+        _ => {}
     }
     let longest = |runs: &[CiRun]| {
         median(
@@ -145,7 +174,7 @@ fn why<'a>(recent: &'a [CiRun], base: &[CiRun], growth: u64) -> Option<Why<'a>> 
         )
     };
     let jobs_more = longest(recent)?.saturating_sub(longest(base)?);
-    Some(Why::Waiting { jobs_more })
+    Some(Why::Other { jobs_more, new })
 }
 
 impl Slower<'_> {
@@ -415,6 +444,23 @@ mod tests {
             said(&h).starts_with("the jobs themselves +5 s"),
             "{}",
             said(&h)
+        );
+    }
+
+    #[test]
+    fn a_new_job_is_named_and_the_rest_is_not_called_waiting() {
+        let mut h = CiHistory::default();
+        feed_jobs(&mut h, 0, 60, 100, &[("test", 90)]);
+        feed_jobs(&mut h, 100, 10, 200, &[("test", 90), ("e2e", 180)]);
+        assert_eq!(said(&h), "e2e is new, 180 s, on 10 of 10");
+
+        // Too short to be the growth: said, and nothing about the rest.
+        let mut h = CiHistory::default();
+        feed_jobs(&mut h, 0, 60, 100, &[("test", 90)]);
+        feed_jobs(&mut h, 100, 10, 200, &[("test", 90), ("lint", 20)]);
+        assert_eq!(
+            said(&h),
+            "the jobs themselves +0 s; lint is new, 20 s, on 10 of 10"
         );
     }
 
