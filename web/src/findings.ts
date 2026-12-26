@@ -47,6 +47,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   tmp: ["the host's sweep", "An agent's temp folder, with its size; the host's sweep removes it once its agent is down."],
   temp: ["the host's sweep", "A large folder in a temp root, with its owner if proven; reported only."],
   scratchpad: ["the host's sweep", "An agent's scratch folder, with its size and owner; reported only."],
+  bundles: ["nobody", "Commits that only a retired tree's reflog held, kept as files; nothing removes them. The detail has their size and how to bring one back."],
   cache: ["the host", "A down agent's cache; `doctor --apply` removes it once nothing has it open."],
   target: ["the worktree's agent", "A large build folder; the detail has the `cargo clean` that shrinks it."],
   // Hosts and the fleet itself
