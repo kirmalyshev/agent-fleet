@@ -4677,7 +4677,7 @@ transport messages, counted from 0 (the hub's 0 is message 4). The stream is HTT
 included.
 
 **What a paired phone reaches** is a router of its own: `/`, `/board/term.js`, `GET /board`,
-`POST /board/answer`, `/board/undo` and `/board/task`, `GET /board/goals/goal`, `GET /board/panes`, the WebSocket
+`POST /board/answer`, `/board/undo`, `/board/task`, `/board/dismiss` and `/board/retake`, `GET /board/goals/goal`, `GET /board/panes`, the WebSocket
 `/board/pane`, `POST` and `GET` of `/asks/<ask>/images`, `POST /files` and `GET /files/<file>`,
 each as under HTTP API. Every other path is `404`: no events, state, numbers (`/stats`, `/flow`,
 `/disk`, `/kept`) or anything about pairing, so what the board draws from those is absent on a
