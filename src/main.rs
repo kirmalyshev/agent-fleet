@@ -666,11 +666,14 @@ async fn main() -> Result<()> {
                 stuck_act: *stuck_act,
                 scratch,
             };
-            if let Err(e) = crate::fleet_config::note_flags(&cfg.data_dir, &cfg.checkouts) {
-                eprintln!(
-                    "agent-fleet host: --repo flags not noted, `merge --batch` misses them: {e:#}"
-                );
-            }
+            // Held while this host runs; the exec of a self-update lets it go and takes it anew.
+            let _served = crate::fleet_config::note_flags(&cfg.data_dir, &cfg.checkouts)
+                .await
+                .inspect_err(|e| {
+                    eprintln!(
+                        "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
+                    )
+                });
             host_loops::run(cfg, ctx.client()?).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,

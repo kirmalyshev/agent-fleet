@@ -4148,6 +4148,10 @@ dir).
   script that does not know stacks) stops the batch and blames nobody.
 - **The hub restarts** after each merge moved main. The runner waits up to 10 minutes for its
   state, never taking the replica's; what it writes meanwhile is spooled.
+- **Its gate runs on** in its own process group. The merge notes that group beside its lock, and
+  the next merge of the repository, single or batch, refuses while it still runs.
+- **No replay:** a gate that skips the replay of a reducer change because
+  `AGENT_FLEET_REPLAY_DB` is unset says `REPLAY SKIPPED`, and passes.
 - **A dead runner:** it holds a lock on `agent-fleet-batch.lock` in the checkout's git common dir
   while it lives. Its host ends an open batch of its own runners whose lock is free
   (`stopped`), and so does the next batch of the repository. A batch leaves nothing else on disk:
