@@ -677,6 +677,11 @@ impl Card {
         })
     }
 
+    /// Who asks and on which task, while the question is open.
+    pub fn open_by(&self) -> Option<(&str, Option<&str>)> {
+        (self.state == "open").then_some((&self.asker, self.task.as_deref()))
+    }
+
     pub fn text(&self) -> String {
         // A line of a card's text is indented, so that none passes for a label of this page.
         let body = |t: &str| format!("  {}\n", t.replace('\n', "\n  "));

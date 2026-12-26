@@ -208,8 +208,14 @@ computer. Nothing is installed there, and no port is opened on the server.
 
 Over ssh (`SSH_CONNECTION` is set; inside tmux, the session's current value) `agent-fleet ui` still
 runs `$BROWSER` when it is set: Cursor and VS Code set it to a helper that opens the page on your
-computer and forwards the port. That helper takes the signed-in address on its command line, which
-other users of the server can see while it runs. Without `$BROWSER`, or when it fails, `ui` opens no
+computer and forwards the port. That helper takes an address with a one-time sign-in code on its
+command line, which other users of the server can see while it runs: whoever uses it first is
+signed in for good, and you are not.
+
+The same holds at your own computer's screen. Who is concerned is another user of the same
+computer, not people on the network: they can read the code in
+the opener's arguments and use it before your browser does. That is one race within minutes,
+where before the token could be read at any time: better, not closed. Without `$BROWSER`, or when it fails, `ui` opens no
 browser and prints a line such as this and the board's address. It does the same on a Linux server
 with no screen (`DISPLAY`, `WAYLAND_DISPLAY` and `BROWSER` unset) and no `SSH_CONNECTION`, as under
 herdr run as a service, and leaves the address to you:
@@ -1033,6 +1039,8 @@ A repository with a `[merge] gate` whose default branch is red (a job of a workf
 push run and has not passed on a newer commit; a job GitHub cancelled or refused before it ran does not count; a branch that requires no status check is
 never called red) is told to the root and its leads at once, and `agent-fleet merge` takes only the PR
 whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
+Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
+match none of its files: the merge says which.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a
@@ -1586,6 +1594,15 @@ Start the hub with `agent-fleet hub --listen 127.0.0.1:<port>` and the host with
 an agent pane also needs to say who is writing: `AGENT_FLEET_AGENT=agent:<host>/<session>/<name>`
 or `--as` on each command, or it stops with `who is writing?`.
 
+`agent-fleet found` (`--json` for an agent) lists the agents that run already and the fleet does
+not know: the chats of every T3 Code project that are not in this host's ledger, and the programs
+the hosts' scan sees, newest change first. A chat and its own program on this machine are one entry, when one
+process alone can be that program: it runs the chat's program, is in no terminal pane, and names the
+chat.
+It only reads, and asks T3 Code for no text of a chat. A machine that does not
+run its agents on T3 Code is asked for its chats too when its `fleet.toml` has the `[t3code]` table;
+without one the answer says that T3 Code was not asked.
+
 ### Run on tmux
 
 To run a machine's agents in tmux, set `mux = "tmux"` at the top of the machine's `fleet.toml`
@@ -1737,7 +1754,9 @@ branch, so a PR cannot change the rules that route it).
    each open `CHANGES`.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its
    author: neither it nor the agent that replaces it can approve it (#1265). A lead that passes
-   its worker's `READY` on still can. When nobody sent a `READY` tell on a PR (a person's or a
+   its worker's `READY` on still can. Before the worker told it, `tell` refuses the lead's `READY`
+   when the head was in the tree of exactly one running worker below it, in the last day, and
+   never in the lead's own: that worker sends it (#2252). When nobody sent a `READY` tell on a PR (a person's or a
    bot's, say), its author is not known, and a lead's or the root's verdict counts only once
    another lead or the root has named it the reviewer; `merge` waits for a reviewer started or
    named with one of the two commands above.
@@ -1884,6 +1903,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run |
 | `api` | Protocol metadata |
 | `ps` | What every agent is doing, with the memory (RSS) and CPU of its whole process tree as its host last sampled it, a PARKED column for an agent held on a blocker or queued for a resource, and a SEATS table of busy, parked and idle agents per profile and repository |
+| `found` | The agents that run already and the fleet does not know: T3 Code's chats and the programs the hosts' scan sees. It only reads, and prints no text of a chat |
 | `top` | What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last. The host line shows free disk; an agent with cached disk use (its worktree or an attributed cache) shows it and its share of the disk |
 | `peek` | Print what is on an agent's screen, without opening its window. It only reads, and for an agent of this machine only |
 | `room` | How many more agents each host has room for, heavy and light, from its last health report and what its agents held in the last day; the line names what gave none. It changes nothing |
@@ -1907,6 +1927,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `resource` | Capacity rules for the resources hosts report |
 | `unblock` | Resolve a blocker by its id |
 | `wait` | Declare this agent's own wait, with no task (`wait <reason> [--until <text>]`, `wait --clear`): ps shows it held and its lead is rung HELD, not IDLE |
+| `hand-in` | From a chat outside the fleet: give the coordinator a task, in the person's own words (#2192). Prints its id and how to hear of it with `follow` |
+| `follow` | Wait for the next news of a task handed in with `hand-in`: a question, or the report. Ends by itself after 110 minutes without any, and prints the command that waits on |
 | `ask` | Raise a question for an operator (`ask <task> <question>`), or manage open asks: `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale without answering it |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
@@ -1924,7 +1946,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `merge` | Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` `ready` at the head sha (a READY at an ancestor sha carries across clean merges of the base), its head is still `sha`, a due independent reviewer has written `review.posted` (unless `--skip-review <reason>` overrides), no submodule pin moves backwards, and the repository's gate (`[merge] gate` in the base branch's fleet.toml) and its required checks pass (a required check cancelled before any step of its job ran is re-run once per merge), and, with `[merge] up_to_date = true` (default false; set it only once every host runs a binary that knows the key, as an older one refuses the table), the base has not moved past the head (update the branch, let its checks run again); then `gh pr merge --squash --match-head-commit`, never `--admin`. with no `.agent-fleet/fleet.toml` on the base branch, the merging host's machine fleet.toml `[merge]` applies instead (e.g. `gate = "scripts/merge-gate.sh"`, which builds and tests the PR head merged locally into the base tip, #1051, #1084; `[merge.repos."owner/repo"]` there gives one repository its own table instead, #1062). `[merge] host` names the host it runs on, asked through the hub. `merge --batch <owner/repo>` stacks the approved PRs, checks the stack once and merges each the check covers; a broken one is found by halving and its implementer told ([protocol](PROTOCOL.md#batches)) |
 | `tell` | Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`. A `READY` must name its pull request as `<owner/repo>#<pr>`, in the reference or in the text, and the PR's head sha in the text; else it is refused. One that does not move the PR, because another agent is its implementer, is sent with a note on stderr of what is missing |
 | `broadcast` | Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it), `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other agent it goes to its lead as one `ASK` carrying the audience, type and text. |
-| `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start |
+| `read` | Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered or not, oldest first with its original sender and time; each is then acked (`msg.read`), so it stops being rung again. Run it at every turn start, and never cut its output: what you cut away counts as read |
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks, and a line for each lead over its limits. The root gets the same text once a day as `DIGEST` |
 | `leads [--repo <owner/repo>] [--for <issue or words>]` | Each lead that is up: free, busy or overloaded, with its reports, what waits for it and how long, the agent-hours they waited in 4 h and its median answer time; and which lead is not needed. `--for` names the lead whose declared domain, or whose trees and tasks, match the issue (`owner/repo#12`, or `12` with `--repo`) or the words. A lead is overloaded with 10 reports or more and over 3 agent-hours waited, or 3 waiting and the oldest over 30 min, for 30 min; `[lead_limits."owner/repo"]` in the machine's `fleet.toml` (`reports`, `waited_hours`, `oldest_min`, `hold_min`) changes that, only once every host of the fleet knows the table. It starts nobody. When a lead is overloaded, the coordinator's host tells the coordinator and that lead (`ADVICE`): a second lead is worth it, with the lead's open tasks by the hours they waited; or hold new starts, because a free lead matches the work or no host has room; for the root coordinator only what waits. Each of these is told once, until the lead has been inside its limits for 6 h |

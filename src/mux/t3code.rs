@@ -207,6 +207,14 @@ impl Ledger {
             .cloned()
     }
 
+    /// The fleet name of the agent in `thread`, empty for one not named yet; `None` when the
+    /// fleet runs no such thread.
+    pub(crate) fn agent_in(&self, thread: &str) -> Option<String> {
+        let all = self.entries.lock().unwrap();
+        let entry = all.iter().find(|e| e.life.thread() == Some(thread));
+        entry.map(|e| e.name.clone().unwrap_or_default())
+    }
+
     /// Changes the fields of `key`'s entry other than its life.
     fn edit(&self, key: &str, f: impl FnOnce(&mut Entry)) -> Result<()> {
         let mut all = self.entries.lock().unwrap();
@@ -280,6 +288,32 @@ fn pane_of(e: &Entry, t: &Value) -> Pane {
         server: 0,
     }
 }
+
+/// A chat that is not the fleet's, as `agent-fleet found` shows it (#2193): no text of it.
+#[derive(Debug)]
+pub(crate) struct Chat {
+    pub id: String,
+    pub program: String,
+    pub title: Option<String>,
+    pub folder: Option<String>,
+    pub branch: Option<String>,
+    pub status: &'static str,
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    pub active: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// What `T3Code::chats` found.
+#[derive(Debug, Default)]
+pub(crate) struct Chats {
+    pub listed: Vec<Chat>,
+    /// The threads of this host's ledger, the fleet's own, each with the program it runs.
+    pub own: Vec<(String, String)>,
+    /// Why a chat that exists is not in `listed`.
+    pub unread: Vec<String>,
+}
+
+/// A position past every item: a read after it answers the thread's facts and none of its text.
+const PAST_THE_ITEMS: u64 = 1 << 40;
 
 /// A thread's items as the plain text `pane.read` answers: oldest first, one block each.
 pub(crate) fn render(items: &[Value]) -> String {
@@ -498,30 +532,104 @@ impl T3Code {
     /// Every thread of the fleet's project, newest first. An answer this reader cannot decode is
     /// an error, never a shorter list: a thread missing from the list is read as gone.
     async fn threads(&self) -> Result<Vec<Value>> {
+        let args = json!({"projectId": self.settings.project, "includeSubagents": false});
+        self.pages("t3_thread_list", args, "threads").await
+    }
+
+    /// Every item of the list `tool` answers under `of`, over its pages.
+    async fn pages(&self, tool: &str, mut args: Value, of: &str) -> Result<Vec<Value>> {
         let mut out = Vec::new();
-        let mut cursor = 0;
+        let mut at = 0;
+        args["limit"] = json!(100);
         loop {
-            let page = self
-                .tool(
-                    "t3_thread_list",
-                    json!({"projectId": self.settings.project, "includeSubagents": false, "limit": 100, "cursor": cursor}),
-                )
-                .await?;
-            let Some(items) = page["threads"].as_array() else {
-                return Err(anyhow::anyhow!(
-                    "t3_thread_list: no threads array in the answer"
-                ));
+            args["cursor"] = json!(at);
+            let page = self.tool(tool, args.clone()).await?;
+            let Some(items) = page[of].as_array() else {
+                return Err(anyhow::anyhow!("{tool}: no {of} array in the answer"));
             };
             out.extend(items.iter().cloned());
             match &page["nextCursor"] {
                 Value::Null => return Ok(out),
                 c => {
-                    cursor = c.as_u64().with_context(|| {
-                        format!("t3_thread_list: nextCursor {c} is not a number")
-                    })?;
+                    at = c
+                        .as_u64()
+                        .with_context(|| format!("{tool}: nextCursor {c} is not a number"))?;
                 }
             }
         }
+    }
+
+    /// The chats of every project that this host's ledger does not hold. Reads only.
+    pub(crate) async fn chats(&self) -> Result<Chats> {
+        let own: Vec<(String, String)> = self
+            .ledger
+            .snapshot()
+            .iter()
+            .filter_map(|e| {
+                let thread = e.life.thread()?.to_string();
+                Some((thread, e.kind.clone().unwrap_or_default()))
+            })
+            .collect();
+        let projects = self.pages("t3_project_list", json!({}), "projects").await?;
+        let args = json!({"allProjects": true, "includeSubagents": false});
+        let mut out = Vec::new();
+        let mut unread = Vec::new();
+        let threads = self.pages("t3_thread_list", args, "threads").await?;
+        for (at, t) in threads.iter().enumerate() {
+            let Some(id) = t["threadId"].as_str() else {
+                return Err(anyhow::anyhow!("t3_thread_list: a thread with no id"));
+            };
+            if own.iter().any(|(o, _)| o == id) {
+                continue;
+            }
+            let read = json!({"threadId": id, "afterPosition": PAST_THE_ITEMS, "limit": 1});
+            let now = match self.tool("t3_thread_read", read).await {
+                Ok(r) => r["thread"].clone(),
+                Err(e) if crate::mux::mux_gone(&e, &["pane_not_found"]) => continue,
+                // Each further read would only wait as long again.
+                Err(e) if e.downcast_ref::<Unanswered>().is_some() => {
+                    let left = threads.len() - at;
+                    unread.push(format!("{left} chats not read: {e:#}"));
+                    break;
+                }
+                Err(e) => {
+                    unread.push(format!("chat {id} not read: {e:#}"));
+                    continue;
+                }
+            };
+            if now["archived"] == json!(true) {
+                continue;
+            }
+            let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            let time = |v: &Value| v.as_str().and_then(|s| s.parse().ok());
+            let root = || {
+                let p = projects.iter().find(|p| p["id"] == t["projectId"])?;
+                text(&p["workspaceRoot"])
+            };
+            let provider = text(&t["providerInstanceId"]).unwrap_or_default();
+            let program = program::all()
+                .iter()
+                .find(|p| p.start.t3code == Some(provider.as_str()))
+                .map_or(provider.clone(), |p| p.kind.to_string());
+            out.push(Chat {
+                id: id.to_string(),
+                program,
+                title: text(&t["title"]),
+                folder: text(&now["worktreePath"]).or_else(root),
+                branch: text(&now["branch"]),
+                status: status_of(
+                    t["status"].as_str().unwrap_or_default(),
+                    t["waitingForInput"] == json!(true),
+                ),
+                since: time(&t["createdAt"]),
+                active: time(&t["updatedAt"]),
+            });
+        }
+        Ok(Chats {
+            listed: out,
+            own,
+            unread,
+        })
     }
 
     /// The thread of an entry as the server holds it now: from the list when listed, else from
@@ -1390,6 +1498,62 @@ pub(crate) mod tests {
         let url = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
         (url, seen)
+    }
+
+    /// #2193: `found` reads other people's chats and gets no text of them.
+    #[tokio::test]
+    async fn the_chats_listed_are_not_the_ledgers_and_no_text_is_asked_for() {
+        let (url, seen) = serve(|name, args| {
+            Some(match name {
+                "t3_project_list" => json!({"nextCursor": null,
+                    "projects": [{"id": "p", "workspaceRoot": "/repo"}]}),
+                "t3_thread_list" => json!({"nextCursor": null, "threads": [
+                    {"threadId": "mine", "projectId": "p", "title": "fleet:w"},
+                    {"threadId": "a", "projectId": "p", "title": "fix", "status": "running",
+                     "providerInstanceId": "claudeAgent", "createdAt": "2026-01-01T00:00:00Z"},
+                    {"threadId": "old", "projectId": "p", "title": "gone"},
+                    {"threadId": "broken", "projectId": "p", "title": "x"}]}),
+                _ => match args["threadId"].as_str()? {
+                    "broken" => json!({"isError": true, "content": [{"text": "{}"}]}),
+                    "old" => json!({"thread": {"archived": true}}),
+                    _ => json!({"thread": {"branch": "b", "worktreePath": null}, "items": []}),
+                },
+            })
+        })
+        .await;
+        let d = tempfile::tempdir().unwrap();
+        let t = t3(d.path(), &url);
+        t.ledger.add(entry("k", Life::Reserved)).unwrap();
+        t.ledger
+            .advance(
+                "k",
+                Life::Open {
+                    thread: "mine".into(),
+                },
+            )
+            .unwrap();
+        let got = t.chats().await.unwrap();
+        assert_eq!(got.own[0].0, "mine");
+        assert_eq!(got.listed.len(), 1, "one unreadable chat hides no other");
+        assert!(got.unread[0].starts_with("chat broken not read"), "{got:?}");
+        let c = &got.listed[0];
+        assert_eq!(c.id, "a");
+        // T3 Code's word for the program is turned into the fleet's.
+        let program = Program::of(&c.program).unwrap();
+        assert_eq!(program.start.t3code, Some("claudeAgent"));
+        assert_eq!(
+            c.folder.as_deref(),
+            Some("/repo"),
+            "no worktree: the project's"
+        );
+        assert_eq!((c.branch.as_deref(), c.status), (Some("b"), "working"));
+        for (name, args) in seen.lock().unwrap().iter() {
+            match name.as_str() {
+                "t3_project_list" | "t3_thread_list" => {}
+                "t3_thread_read" => assert_eq!(args["afterPosition"], json!(PAST_THE_ITEMS)),
+                other => panic!("{other} called: found only reads"),
+            }
+        }
     }
 
     fn t3(dir: &Path, url: &str) -> Arc<T3Code> {

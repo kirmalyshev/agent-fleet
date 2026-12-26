@@ -25,7 +25,7 @@ pub use crate::retire_state::Retire;
 pub use gates::GateRun;
 #[cfg(test)]
 pub use given::MAX_ANSWER;
-pub use given::{BOARD_TASK, GivenPhase, GivenWork, Outcome};
+pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
 pub use giveups::Giveup;
 pub(crate) use goals::*;
 pub use jobs::Job;
@@ -2842,6 +2842,8 @@ impl State {
             Known::SweepKept(_) => self.fold_sweeps(e, k),
             // The state keeps nothing of it: `freed::Tally` reads it off the log.
             Known::DiskFreed(_) => {}
+            // Likewise: `assess::records` reads it off the log.
+            Known::TaskAssessed(_) => {}
             Known::TokensUsed(_) => self.fold_tokens(e, k),
             Known::ProcessService(_) | Known::ProcessUnkept(_) | Known::ProcessKept(_) => {
                 self.fold_proofs(e, k)
