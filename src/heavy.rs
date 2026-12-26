@@ -1648,6 +1648,7 @@ mod tests {
             scope: "gate",
             cwd: "/w",
             token: "01JOB",
+            passed: Default::default(),
         };
         let r = take(root, &rule(), &me, &calm, &mut || Ok(j.pid()), &|| at(100));
         assert_eq!(r.unwrap(), Some(j.pid()));
