@@ -380,6 +380,15 @@ fn a_goal_is_given_moved_and_reopened_by_a_press() {
     press(&mut h, "p5", now(), to.clone()).unwrap();
     assert_eq!(h.state.goals["goal:a"].project, "project:q");
     why(press(&mut h, "p6", now(), to));
+    for name in ["  ", &"x".repeat(101)] {
+        let to = json!({"do": "move", "goal": "goal:a", "project": name});
+        assert_eq!(why(press(&mut h, "p6b", now(), to)), "name a project");
+    }
+    let padded = json!({"do": "move", "goal": "goal:a", "project": " project:q "});
+    assert_eq!(
+        why(press(&mut h, "p6c", now(), padded)),
+        "name another project"
+    );
 
     let reopen = json!({"do": "reopen", "goal": "goal:a"});
     why(press(&mut h, "p7", now(), reopen.clone()));
@@ -461,4 +470,21 @@ fn the_work_of_a_sent_text_moves_and_the_goal_it_made_is_dropped() {
     assert_eq!(h.state.goals[goal].words.text, "A");
     press(&mut h, "p6", now(), moved(json!("none"))).unwrap();
     assert_eq!(under(&h, "task:p/1"), None);
+}
+
+#[test]
+fn the_work_of_a_text_whose_goal_is_reached_stays() {
+    let mut h = hub();
+    lead_says(&mut h, created(false));
+    sent(&mut h, &[]);
+    h.state.goals.get_mut("goal:a").unwrap().start = Some("given".into());
+    let close = json!({"do": "close", "goal": "goal:a", "outcome": "reached"});
+    press(&mut h, "p1", now(), close).unwrap();
+    let refused = why(press(
+        &mut h,
+        "p2",
+        now(),
+        moved(json!({"new": "project:q"})),
+    ));
+    assert_eq!(refused, "goal:a is reached");
 }
