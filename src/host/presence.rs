@@ -993,9 +993,12 @@ impl Host {
         }
     }
 
-    /// What `stats` says of each taken chat the hub does not take in, as long as that is so.
+    /// What `stats` says of each taken chat the hub does not take in, while the file names it.
     pub(super) fn refused_adoption_errors(&self) -> Vec<crate::event::HostError> {
-        let refused = self.refused_adoptions.lock().unwrap();
+        let named = self.cfg.mux.taken_chats();
+        let mut refused = self.refused_adoptions.lock().unwrap();
+        // Given back, or taken out by `--take` after the refusal: nothing is left to say.
+        refused.retain(|_, r| named.iter().any(|c| c.name == r.chat.name));
         refused
             .iter()
             .map(|(agent, r)| crate::event::HostError {
@@ -1071,7 +1074,11 @@ impl Host {
         {
             return;
         }
-        eprintln!("agent-fleet host: {agent} is not taken in: {why}");
+        let name = &chat.name;
+        eprintln!(
+            "agent-fleet host: {agent} is not taken in: {why}. To try again: agent-fleet found \
+             --release {name}, then --take it anew"
+        );
         let at = Utc::now();
         let entry = RefusedAdoption {
             chat,
@@ -1683,8 +1690,6 @@ mod tests {
         );
     }
 
-    /// #2193: a taken chat is up and adopted in one pass, and goes down as released once the
-    /// file names it no more.
     /// A host that lists the chat `mine`, with the lead `agent:h/s/a` in a pane. `role` makes
     /// it a lead, in the hub too or only in the host's own log.
     async fn with_a_taken_chat(dir: &Path, hub: bool, role: Option<bool>) -> Arc<Host> {
@@ -1728,6 +1733,8 @@ mod tests {
         host
     }
 
+    /// #2193: a taken chat is up and adopted in one pass, and goes down as released once the
+    /// file names it no more.
     #[tokio::test]
     async fn a_taken_chat_is_adopted_in_the_pass_that_lists_it_and_released_from_the_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1782,6 +1789,10 @@ mod tests {
         }
         assert_eq!(writes_of_adoptions(&host), 1);
         assert_eq!(host.refused_adoption_errors().len(), 1);
+        // As `--take` does after the refusal: the entry is taken out, and it is said no more.
+        let none = json!({"version": 1, "chats": []}).to_string();
+        std::fs::write(crate::mux::taken::path(dir.path()), none).unwrap();
+        assert!(host.refused_adoption_errors().is_empty());
     }
 
     #[tokio::test]
