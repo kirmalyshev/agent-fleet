@@ -735,7 +735,15 @@ impl Hub {
         if to.is_some() && to == current.map(|c| c.0) {
             return Err(conflict("it is under that goal already"));
         }
-        if tasks.is_empty() && own.is_none() && made.is_none() {
+        // With no task to carry it, the text is only in its own goal: dropping that for another
+        // goal, or for a new one in the same project, would lose it.
+        let own_project = (own.as_deref()).and_then(|g| self.state.goals.get(g));
+        let lost = match (to, &made) {
+            (_, Some((_, project))) => own_project.is_some_and(|g| g.project == *project),
+            (Some(_), None) => true,
+            (None, None) => own.is_none(),
+        };
+        if tasks.is_empty() && lost {
             return Err(conflict("No task has been made of it yet"));
         }
         let mut events = Vec::new();
