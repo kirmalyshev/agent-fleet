@@ -488,3 +488,31 @@ fn the_work_of_a_text_whose_goal_is_reached_stays() {
     ));
     assert_eq!(refused, "goal:a is reached");
 }
+
+#[test]
+fn a_text_with_no_task_is_not_lost_when_it_is_moved() {
+    let mut h = hub();
+    sent(&mut h, &[]);
+    lead_says(&mut h, created(false));
+    let other = Known::GoalCreated(GoalCreated {
+        goal: "goal:b".into(),
+        project: "project:p".into(),
+        text: "B".into(),
+        known: None,
+        proposed: false,
+    });
+    lead_says(&mut h, other);
+    h.state.goals.get_mut("goal:a").unwrap().start = Some("given".into());
+    for (i, to) in [json!({"goal": "goal:b"}), json!({"new": "project:p"})]
+        .into_iter()
+        .enumerate()
+    {
+        let refused = why(press(&mut h, &format!("p{i}"), now(), moved(to)));
+        assert_eq!(refused, "No task has been made of it yet");
+    }
+    press(&mut h, "p2", now(), moved(json!({"new": "project:q"}))).unwrap();
+    let (goal, _) = h.state.goal_of_given("given").unwrap();
+    assert_eq!(h.state.goals[goal].project, "project:q");
+    assert_eq!(h.state.goals[goal].words.text, "A");
+    press(&mut h, "p3", now(), moved(json!("none"))).unwrap();
+}
