@@ -108,6 +108,7 @@ tick on your own.
 - On `Take them in`: `agent-fleet found --take` for each, then say that
   `agent-fleet found --release <name>` gives one back.
 - `Leave them`, or no answer: done. Do not ask again.
+- Either way, `task done` the card's task once it is answered.
 
 ## Routing and spawning
 

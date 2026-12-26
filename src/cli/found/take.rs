@@ -234,7 +234,12 @@ fn vet<'a>(
     let (fleet, file) = crate::fleet_config::load_in(Path::new(&folder), machine.as_deref())
         .context("the profile cannot be checked")?;
     if !fleet.profiles.contains_key(profile) {
-        bail!("{} has no profile {profile:?}", file.display());
+        let has: Vec<_> = fleet.profiles.keys().map(String::as_str).collect();
+        let has = has.join(", ");
+        bail!(
+            "{} has no profile {profile:?}; it has: {has}",
+            file.display()
+        );
     }
     Ok(Vetted {
         chat,
