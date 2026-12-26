@@ -65,6 +65,8 @@ pub struct Hub {
     /// The log's path when the store has one: `/stats` opens a read-only twin on it, so the
     /// whole-log fold never sits inside this lock (#774).
     db: Option<PathBuf>,
+    /// The presses of the goals page the hub remembers (#2191).
+    goal_presses: goals::press::Presses,
     /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
     images_version: u64,
     /// Events applied since the log opened, counted here instead of scanning SQLite per poll.
@@ -354,6 +356,7 @@ impl Hub {
             files: None,
             phones: None,
             fetchers: Default::default(),
+            goal_presses: Default::default(),
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
@@ -744,7 +747,7 @@ impl Hub {
             if !events.is_empty() {
                 events.insert(0, e.into_event());
                 let id = events[0].id.clone();
-                self.append_answer(events)?;
+                self.append_all(events)?;
                 return Ok(Accepted {
                     id,
                     duplicate: false,
@@ -790,7 +793,7 @@ impl Hub {
         tell.id = d.msg.clone();
         let tell = checked(tell)?;
         let id = answered.id.clone();
-        self.append_answer(vec![tell, answered])?;
+        self.append_all(vec![tell, answered])?;
         Ok(Accepted {
             id,
             duplicate: false,
@@ -845,7 +848,7 @@ impl Hub {
             Answerable::New { open, prior, said } => {
                 let events =
                     self.answer_events(ask, &open, prior.as_deref(), answer.trim(), said, now)?;
-                self.append_answer(events)
+                self.append_all(events)
             }
         }
     }
@@ -1368,13 +1371,13 @@ impl Hub {
         events.into_iter().map(checked).collect()
     }
 
-    /// Appends an answer's events together: the log has the answer and its tell, or neither.
-    fn append_answer(&mut self, events: Vec<event::Event>) -> Result<Accepted, Reject> {
+    /// Appends `events` in one transaction and folds them: the log has all of them or none.
+    fn append_all(&mut self, events: Vec<event::Event>) -> Result<Accepted, Reject> {
         self.store
             .bulk(&events)
             .map_err(|e| Reject::Internal(e.to_string()))?;
         self.events += events.len() as u64;
-        let mut last = Err(Reject::Internal("an answer writes no event".into()));
+        let mut last = Err(Reject::Internal("no event to write".into()));
         for e in events {
             last = self.applied(e);
         }
@@ -1519,7 +1522,7 @@ impl Hub {
                     },
                     now,
                 )
-                .and_then(|events| self.append_answer(events));
+                .and_then(|events| self.append_all(events));
             if let Err(e) = sent {
                 eprintln!("agent-fleet hub: the held answer to {ask} was not sent: {e:?}");
                 all = false;
@@ -1631,7 +1634,8 @@ async fn send_due_forever(hub: Shared) {
             let mut hub = hub.lock().unwrap();
             let now = chrono::Utc::now();
             hub.hand_on(now);
-            hub.send_due(now)
+            let closed = hub.close_held_goals(now);
+            hub.send_due(now) && closed
         };
         tokio::time::sleep(if all { SEND_POLL } else { SEND_RETRY }).await;
     }
@@ -2290,6 +2294,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
         .route("/board/dismiss", post(post_dismiss))
+        .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
         .route("/board/panes", get(panes::get_panes))
         .route(
@@ -2738,7 +2743,7 @@ fn board_json(
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
-    if let Some(goals) = goals::board(s, now) {
+    if let Some(goals) = goals::board(s, &hub.goal_presses.held, now) {
         put(&mut body, b",\"goals\":", &goals)?;
     }
     put(
