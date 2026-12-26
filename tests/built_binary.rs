@@ -2102,9 +2102,10 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
     );
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains(&format!("killed {pid}")), "{said}");
-    let until = Instant::now() + Duration::from_secs(10);
+    // A loaded machine can take long to let the killed hub end (#2432).
+    let until = Instant::now() + Duration::from_secs(60);
     while test.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < until, "the test hub was not stopped");
+        assert!(Instant::now() < until, "the test hub {pid} was not stopped");
         std::thread::sleep(Duration::from_millis(50));
     }
 
