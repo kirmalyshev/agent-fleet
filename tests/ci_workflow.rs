@@ -95,7 +95,7 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             "a hung macOS {name} step is bounded instead of holding a scarce runner"
         );
     }
-    // #2003: the Mac compiles for Clippy only for a version; `clippy-mac` covers every merge.
+    // #2003: the Mac compiles for Clippy only for a version; the `clippy` job covers every merge.
     assert!(
         step(macos, "Clippy")
             .lines()
@@ -270,14 +270,36 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 6, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 5, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
     let bounded = jobs
         .lines()
         .filter(|l| l.starts_with("    timeout-minutes: "));
-    assert_eq!(names.count(), bounded.count(), "a job without a timeout");
+    // A job that calls another workflow takes no timeout: its bounds are in that file.
+    let called: Vec<&str> = jobs
+        .lines()
+        .filter_map(|l| l.strip_prefix("    uses: ./"))
+        .collect();
+    assert_eq!(
+        names.count(),
+        bounded.count() + called.len(),
+        "a job without a timeout"
+    );
+    for file in called {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        let jobs = text.split_once("\njobs:\n").expect("jobs").1;
+        let steps = jobs.split("\n    - ").count() - 1;
+        assert!(steps > 0, "{file}");
+        assert_eq!(
+            jobs.matches("\n      timeout-minutes: ").count(),
+            steps,
+            "{file}"
+        );
+        assert!(jobs.contains("\n    timeout-minutes: "), "{file}");
+    }
 }
 
 #[test]
@@ -320,16 +342,36 @@ fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     ));
 }
 
-/// #1751: a PR takes no Mac, so what a Mac compiles is checked on Linux, beside the other jobs.
+/// #1751: a PR takes no Mac, so what a Mac compiles is checked on Linux, in the required job.
+/// #1563: one job holds every check that only reads the code, and a failure of one does not hide
+/// what the others say.
 #[test]
-fn a_pr_checks_the_mac_target_on_linux() {
+fn the_clippy_job_runs_every_code_check_whatever_failed_before() {
     let text = workflow();
-    let job = job(&text, "clippy-mac");
-    // No condition: a PR runs it, and main does to save the cache it restores.
+    let job = job(&text, "clippy");
+    // No condition on the job: a PR runs it, and main does to save the cache it restores.
     assert!(!job.contains("\n    if:") && !job.contains("needs:"));
     assert!(job.contains("\n    runs-on: ubuntu-latest\n"));
     assert!(job.contains("uses: ./.github/actions/rust-cache\n"));
-    assert!(job.contains("run: scripts/clippy-mac.sh\n"));
+    for (name, run) in [
+        ("Clippy", "cargo clippy --all-targets -- -D warnings"),
+        ("Clippy for the Mac target", "scripts/clippy-mac.sh"),
+        ("Lint the AGENTS.md rules", "scripts/lint-agents.sh"),
+    ] {
+        let step = step(job, name);
+        assert!(
+            step.contains("      if: ${{ !cancelled()"),
+            "{name}: {step}"
+        );
+        assert!(
+            step.contains(&format!("      run: {run}")),
+            "{name}: {step}"
+        );
+        assert!(!step.contains("continue-on-error"), "{name}");
+    }
+    // The lint compares with the PR's base, which needs the history.
+    assert!(job.contains("fetch-depth: 0\n"));
+    assert!(job.contains("AGENTS_LINT_BASE: origin/${{ github.base_ref }}\n"));
     let script = include_str!("../scripts/clippy-mac.sh");
     assert!(script.contains("cargo clippy --all-targets --target \"$target\" -- -D warnings\n"));
 }

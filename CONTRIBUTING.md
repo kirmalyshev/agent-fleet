@@ -305,7 +305,8 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
   `.agent-fleet/rebuild.sh --list` names; a machine that merges needs that Bun). `bun run dev`
   serves the page against the hub in `AGENT_FLEET_HUB` (the first URL of a list). Use Astryx
   components and theme tokens, no CSS of our own; `bun run --bun astryx component <Name>` prints a
-  component's props.
+    component's props. `web/test/look.test.ts` counts the raw controls, colours and corners that
+  stand outside them and refuses more.
 - **WebKit on a Linux machine without its libraries** runs in Playwright's own image, whose tag is
   the `playwright` version of `web/package.json`. After `bun install` in `web/`, from the checkout:
   `docker run --rm --init --ipc=host --network none -u $(id -u):$(id -g) -e HOME=/tmp -e AGENT_FLEET_REQUIRE_WEBKIT=1 -v "$PWD":/work -w /work/web mcr.microsoft.com/playwright:v1.64.1-noble node test/shards.ts webkit`.
@@ -383,8 +384,9 @@ merge for it where `[merge] label_checks` names the label (#1563).
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and on a release tag, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.
-A PR's `clippy-mac` job runs clippy for the Mac target on Linux (`scripts/clippy-mac.sh`): it
-finds what a Mac would not compile or lint, not what it would do differently.
+The `clippy` job holds every check that only reads the code: `cargo fmt --check`, clippy, clippy for
+the Mac target on Linux (`scripts/clippy-mac.sh`: it finds what a Mac would not compile or lint,
+not what it would do differently) and, on a PR, `scripts/lint-agents.sh`.
 While `main` is red, in a repository with a `[merge] gate` whose branch requires a status check, the leads and the coordinator are told, and `agent-fleet merge` takes only a PR
 whose body names the failed commit on a line `Fixes-main: <sha>`. A newer run for the same PR cancels the superseded one so stale runs do not compete for
 macOS runners. Each push to `main` runs its Linux jobs at once; `build-macos` there runs one at a
@@ -399,6 +401,9 @@ and `main` always runs them. Their checkout is sparse: a test that starts to rea
 A PR that changes `setup`, its scripts or the Homebrew formula also runs `setup-clean.yml`:
 `scripts/setup-brew.sh` in Homebrew's Linux container. Its Apple Silicon job runs only when the
 workflow is started by hand (`gh workflow run setup-clean.yml`). No publish waits for either.
+A PR that changes `docs/START.md`, and each release, run `start-commands.yml`: every `agent-fleet`
+command of that page must be one the program in the Homebrew formula knows
+(`scripts/start-commands.py`, which also says the mark for a command only a newer release has).
 The test browser is cached by the Playwright version, and `scripts/playwright-install.sh` gives its
 download two tries of 90 s each. A second try waits until what the first started has ended.
 On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (installed by the same
