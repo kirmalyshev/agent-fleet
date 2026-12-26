@@ -444,6 +444,9 @@ and `main` always runs them. Their checkout is sparse: a test that starts to rea
 A PR that changes `setup`, its scripts or the Homebrew formula also runs `setup-clean.yml`:
 `scripts/setup-brew.sh` in Homebrew's Linux container. Its Apple Silicon job runs only when the
 workflow is started by hand (`gh workflow run setup-clean.yml`). No publish waits for either.
+`gh workflow run setup-clean.yml -f program='the released program'` sets up on a Mac what
+`brew install` gives instead (`-f mac=macos-26` for the other runner), with
+`scripts/setup-e2e.sh` of that release's tag, and ends with the times and `setup --check`.
 A PR that changes `docs/START.md`, and each release, run `start-commands.yml`: every `agent-fleet`
 command of that page must be one the program in the Homebrew formula knows
 (`scripts/start-commands.py`, which also says the mark for a command only a newer release has).
