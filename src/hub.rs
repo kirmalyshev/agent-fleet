@@ -2332,7 +2332,7 @@ pub async fn serve(
         shown.join(", ")
     );
     // A supervisor's short PATH has no gh, and every verdict is then refused (#634): say so at start.
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     if !crate::forge::no_connected_repo_on_github()
         && let Err(e) =
             crate::forge::github::command(&gh, &["--version"]).and_then(|mut c| Ok(c.output()?))
@@ -2517,6 +2517,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/disk", get(get_disk))
         .route("/did", get(get_did))
         .route("/kept", get(get_kept))
+        .route("/tokens", get(get_tokens))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
@@ -2988,6 +2989,10 @@ fn board_json(
             "all": all_tasks,
         }),
     )?;
+    let today = now.date_naive();
+    if let Some(tokens) = crate::tokens::report::on_board(s, today, &projected.tasks) {
+        put(&mut body, b",\"tokens\":", &tokens)?;
+    }
     put(&mut body, b",\"state\":", &projected)?;
     body.extend_from_slice(b"}");
     Ok(body)
@@ -3333,7 +3338,7 @@ async fn post_event(
     EventJson(raw): EventJson,
 ) -> Response {
     let started = Instant::now();
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     let result = take(&hub, &gh, raw, &scope).await;
     let mut h = hub.lock().unwrap();
     let outcome = match &result {
@@ -3539,6 +3544,19 @@ async fn get_did(AxState(hub): AxState<Shared>) -> Response {
 async fn get_kept(AxState(hub): AxState<Shared>) -> Response {
     let kept = hub.lock().unwrap().state.sweep_kept.clone();
     Json(kept).into_response()
+}
+
+#[derive(Deserialize)]
+struct OfDays {
+    days: Option<u64>,
+}
+
+/// `GET /tokens?days=<n>`: the Stats card, `null` when nothing is counted in those days.
+async fn get_tokens(AxState(hub): AxState<Shared>, Query(q): Query<OfDays>) -> Response {
+    let days = q.days.unwrap_or(crate::state::TOKEN_DAYS as u64);
+    let today = chrono::Utc::now().date_naive();
+    let card = crate::tokens::report::card(&hub.lock().unwrap().state, today, days);
+    Json(card).into_response()
 }
 
 /// `GET /flow`: per project, READY→merged lead time, PRs waiting for review, idle seat time.

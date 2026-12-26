@@ -35,6 +35,9 @@ A fleet spawn gets this from `.agent-fleet/ready.sh` (`target-dir = "target"` in
 `.cargo/config.toml`, which also keeps it small); `CARGO_TARGET_DIR` in the environment still wins.
 
 `scripts/lint-agents.sh [head]` flags the mechanical cases of the AGENTS.md rules in your diff against `origin/main` (a new event field without `serde(default, skip_serializing_if)`, a new `Known` variant without its PROTOCOL row, a new signal or delete call site outside the modules that own the proofs, #902); CI runs it on both platforms. Silence a false positive with `// lint-allow(wire|event|proof): <reason>` on or above the line.
+On a PR it also asks for the label `mac` when `src/platform/macos.rs` changes: without the label
+nothing of that file runs on a Mac before it is on `main`. A test elsewhere that behaves
+differently on a Mac (an empty folder's size, say) is not caught.
 
 Try a change against a throwaway fleet, never against one you depend on. `./dev` gives each
 worktree its own, from `.agent-fleet/dev.toml` (details in [docs/DEV.md](docs/DEV.md#this-repositorys-own-devtoml)):
@@ -212,6 +215,8 @@ installers goes there.
 | `src/red_main/night.rs` | #2254: the scheduled runs of a gated repository's default branch; a red or three silent nights are told to the leads once and hold no merge. |
 | `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, the idle-tree pass's git proofs and removal (the rule is `worktree::idle_tree`), per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
 | `src/sweep/copies.rs` | The proof that a plain copy of a connected repository in a scratchpad (no `.git`) holds nothing a pushed commit does not (#1956). |
+| `src/sweep/deletions.rs` | The proof that a worktree with only deleted tracked files and untracked ignored directories holds nothing to lose, and what makes it clean again for removal (#2348). |
+| `src/merge/gate_trees.rs` | The removal of a gate script's own `merge-gate.XXXXXX` checkouts that nothing uses (#2348). |
 | `src/sweep/keep.rs` | Why a sweep keeps something, as a value: its class (who hears of it), the reason its dedupe key names, and the text. |
 | `src/tree.rs` | Who owns a worktree (`owners`), and its ownership as one explicit state: `Tree`, the transition table `next` (refuses unlisted moves and late results), pure. The host's dead-tree retire and kill scan, and `dev clean`, ask it. |
 | `src/treelock.rs` | The fleet's git lock on a worktree an agent has (#1544): the host scan puts it on and takes off a gone agent's where no removal would, every removal of the fleet's lifts it after its proofs (`lift`, back on if the tree stays). |

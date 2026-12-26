@@ -221,7 +221,7 @@ pub(crate) async fn verdict(ctx: &Ctx) -> Result<()> {
             "the verdict is not in the hub's fold yet; the event is logged — retry to confirm it lands"
         ),
     }
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     // The trail names only the agent's short name: the full id carries a hostname
     // this public repository must not get.
     let by = verdict_by(
@@ -410,7 +410,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
     if let Some(n) = (1..only.len()).find(|&i| only[..i].contains(&only[i])) {
         bail!("--only names #{} twice", only[n]);
     }
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
     let machine_cfg = merge::machine_config(machine.as_deref(), repo)?;
     if let Some(there) = machine_cfg.host.as_ref().filter(|h| **h != ctx.host_name()) {
@@ -524,7 +524,7 @@ async fn merge_one(
     skip_review: Option<&str>,
 ) -> Result<()> {
     let repo = repo.to_string();
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
     let machine_cfg = merge::machine_config(machine.as_deref(), &repo)?;
     let cfg = merge::plan(&gh, &repo, pr, &machine_cfg).await?;
@@ -581,7 +581,7 @@ async fn merge_one(
         machine: &machine_cfg,
         checkout: &co,
         tick: std::time::Duration::from_secs(1),
-        gh_limit: crate::forge::github::LIMIT,
+        gh_limit: crate::forge::LIMIT,
     };
     let merged = loop {
         let out = merge::run(&ask, &|l| eprintln!("{l}")).await;

@@ -490,14 +490,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let tmux = d.path().join("tmux");
         // Answers only for the folder in its unit, as a server does.
-        std::fs::write(
+        crate::write_script(
             &tmux,
             "#!/bin/sh\n[ \"$TMUX_TMPDIR\" = /srv/%$ ] || { echo no server >&2; exit 1; }\n\
              echo %1\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let unit = |env: &str| {
             let u = Unit {
                 role: "tmux",

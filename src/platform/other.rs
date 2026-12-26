@@ -22,7 +22,14 @@ pub(super) const FACTS: Facts = Facts {
     published_only: false,
     maxrss_unit: 1024,
     oom_score: None,
+    lower_shell: None,
+    lower_replaces_shell: false,
+    lower_check: "",
 };
+
+pub fn lower_command(program: &std::ffi::OsStr) -> std::process::Command {
+    std::process::Command::new(program)
+}
 
 pub fn processes() -> HashMap<u32, Proc> {
     HashMap::new()
@@ -121,13 +128,17 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
 pub(crate) mod groups {
     use anyhow::{Result, bail};
 
-    use crate::platform::GroupLimits;
+    use crate::platform::{GroupLimits, SliceMemory};
 
     const NONE: &str = "this system has no limits for groups of processes";
 
     /// No groups here: the line is never written.
     pub(crate) fn shell_view() -> (&'static str, &'static str) {
         ("", "")
+    }
+
+    pub(crate) fn slice_memory(_slice: &str) -> Option<SliceMemory> {
+        None
     }
 
     pub(crate) fn unavailable() -> Option<String> {
