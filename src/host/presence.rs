@@ -3158,9 +3158,12 @@ mod lost_server_tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let v = self.host.view().unwrap();
+            // What the host holds of each pane (#2369): a close it never heard of still reads
+            // as a running agent.
             panic!(
-                "not reached in 60 s: agents {:?}; panes: {}",
+                "not reached in 60 s: agents {:?}; the host's panes: {:?}; tmux's panes: {}",
                 v.state.agents.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                *self.host.panes.read(),
                 self.tmux(&[
                     "list-panes",
                     "-a",
