@@ -3,6 +3,7 @@
 //! presence loop that feed them.
 
 use super::*;
+use crate::mux::ServerId;
 use crate::state::MUX_SUBJECT;
 
 /// The workspace label a rename from `old` to `new` gives `label`, when the spawn made it: the
@@ -806,12 +807,10 @@ impl Host {
         }
     }
 
-    /// Records the server that lists `pane` now, if one answers the same before and after.
-    async fn note_server(&self, pane: &str) {
-        let Ok(before) = self.cfg.mux.server().await else {
-            return;
-        };
-        if matches!(self.cfg.mux.lists(pane).await, Ok(true))
+    /// Records `before` as the server that lists `pane`, if it still answers after its listing
+    /// did: then the listing was its own.
+    async fn note_server(&self, pane: &str, before: Option<ServerId>) {
+        if let Some(before) = before
             && self.cfg.mux.server().await.is_ok_and(|now| now == before)
         {
             self.pane_servers
@@ -840,6 +839,8 @@ impl Host {
                 "agent-fleet host: the server {pane} ran on does not confirm its close: nothing of its agent is removed"
             );
         }
+        // Handled: the next agent listed in this pane id is noted anew.
+        self.pane_servers.lock().unwrap().remove(pane);
         let reason = if proved { closed } else { "gone from herdr" };
         self.agent_down(pane, reason).await;
     }
@@ -1155,12 +1156,13 @@ impl Host {
         let sub = json!([{ "type": "pane.agent_status_changed", "pane_id": pane }]);
         let mut sub = herdr_subscribe(&self.cfg.mux, sub).await?;
         // Catch up on whatever changed before the subscription existed.
+        let server = self.cfg.mux.server().await.ok();
         let info = herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await?;
         self.answered(&self.subject_of(pane), WATCH_LOST);
         // Only a blank is filled: a later server's agent in a reused pane id is the inventory's
         // or a detection's to record, with the pane's record.
         if running_agent(&info).is_some() && !self.pane_servers.lock().unwrap().contains_key(pane) {
-            self.note_server(pane).await;
+            self.note_server(pane, server).await;
         }
         if running_agent(&info).is_none() && !self.restart_holds(pane) {
             self.agent_down_of(pane, Some(epoch), "agent left the pane")
@@ -1389,6 +1391,7 @@ impl Host {
             match ev["event"].as_str().unwrap_or_default() {
                 "pane_agent_detected" => {
                     let target = json!({ "target": pane });
+                    let server = self.cfg.mux.server().await.ok();
                     let got = herdr_call(&self.cfg.mux, "agent.get", target).await;
                     if got.is_ok() {
                         self.answered(&self.subject_of(&pane), PANE_UNREAD);
@@ -1398,7 +1401,7 @@ impl Host {
                         Ok(info) if running_agent(&info).is_none() => {}
                         Ok(info) => {
                             let epoch = self.agent_up(&pane, &info["agent"]).await;
-                            self.note_server(&pane).await;
+                            self.note_server(&pane, server).await;
                             self.watch_pane(pane, epoch);
                         }
                         Err(err) => {
@@ -2770,6 +2773,11 @@ mod close_proof_tests {
     use crate::host::tests::*;
     use serde_json::json;
 
+    async fn note(host: &crate::host::Host) {
+        let server = host.cfg.mux.server().await.ok();
+        host.note_server("w:1", server).await;
+    }
+
     #[tokio::test]
     async fn only_a_pane_its_server_no_longer_has_takes_the_scratch_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -2790,7 +2798,7 @@ mod close_proof_tests {
 
         // herdr still has the pane: whatever told of a close, it is none.
         again().await;
-        host.note_server("w:1").await;
+        note(&host).await;
         host.pane_close("w:1", "pane closed").await;
         assert!(!up() && scratch.exists());
 
@@ -2804,7 +2812,7 @@ mod close_proof_tests {
         // The same server, and it has the pane no more.
         fake.closed_panes.lock().unwrap().clear();
         again().await;
-        host.note_server("w:1").await;
+        note(&host).await;
         fake.closed_panes.lock().unwrap().insert("w:1".into());
         host.pane_close("w:1", "pane closed").await;
         assert!(!up() && !scratch.exists());

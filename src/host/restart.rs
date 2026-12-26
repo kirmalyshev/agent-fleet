@@ -881,7 +881,8 @@ mod tests {
                 }
                 "agent.rename" => json!({}),
                 "agent.list" => json!({ "agents": [self.agent()] }),
-                m => panic!("unexpected herdr call {m}"),
+                // Refused, not silence: a new call of the host fails its test at once.
+                _ => return Err("unknown_method"),
             })
         }
 

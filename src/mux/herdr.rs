@@ -130,17 +130,12 @@ async fn send_within(
 
 /// The process serving `sock`, by its pid and, where the system tells it, its start.
 pub(super) async fn server(sock: &Path) -> Result<String> {
-    let (_, sub) = send(sock, "ping", json!({})).await?;
-    let Sub::Herdr { _wr, .. } = sub else {
-        anyhow::bail!("herdr: no socket to ask who serves it");
-    };
-    let pid = _wr
-        .as_ref()
-        .peer_cred()?
-        .pid()
-        .context("herdr: no peer pid")?;
-    let started = crate::platform::started_exact(pid.try_into()?);
-    Ok(format!("{pid} {started:?}"))
+    // The peer of a connected socket is whoever listens on it: nothing is asked.
+    let stream = UnixStream::connect(sock).await?;
+    let pid = stream.peer_cred()?.pid().context("herdr: no peer pid")?;
+    let started = crate::platform::started_exact(pid.try_into()?)
+        .context("herdr: no start time of the server process")?;
+    Ok(format!("{pid} {started}"))
 }
 
 /// `pane.get`: herdr's own word on whether it has `pane`.
