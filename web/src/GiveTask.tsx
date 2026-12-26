@@ -75,7 +75,7 @@ function AgentRow({agent, depth}: {agent: Started; depth: number}) {
   );
 }
 
-function Sent({state, says, text, said, more, agents = [], onClear}: {state: Given['state']; says: Says; text: string; said: string; more?: string; agents?: Started[]; onClear?: (button: HTMLElement, isKeys: boolean) => void}) {
+function Sent({state, says, text, said, more, agents = [], under, onClear}: {state: Given['state']; says: Says; text: string; said: string; more?: string; agents?: Started[]; under?: ReactNode; onClear?: (button: HTMLElement, isKeys: boolean) => void}) {
   // A phone's line has no room for both: what came of the task stands under its words.
   const {isMobile} = useAppShellMobile();
   const came = (
@@ -106,6 +106,7 @@ function Sent({state, says, text, said, more, agents = [], onClear}: {state: Giv
       {startedTree(agents).map(({agent, depth}) => (
         <AgentRow key={agent.id} agent={agent} depth={depth} />
       ))}
+      {under}
     </VStack>
   );
 }
@@ -171,6 +172,7 @@ export function GiveTask({
   isAboveSteps,
   onSent,
   titleRow,
+  under,
 }: {
   given: NonNullable<Board['given']>;
   skew: number;
@@ -182,6 +184,8 @@ export function GiveTask({
   onSent?: () => void;
   /** The window's title row, drawn with what belongs in it: a phone's Send. */
   titleRow?: (send: ReactNode) => ReactNode;
+  /** What more stands under a sent text. */
+  under?: (given: Given) => ReactNode;
 }) {
   const {draft = '', files} = useKept().cards[NEW_TASK] ?? {};
   const mine = useAnswers()[NEW_TASK];
@@ -343,6 +347,7 @@ export function GiveTask({
               text={g.text}
               said={`${taskSays(g).word} · ${age(Date.now() + skew - Date.parse(g.since))} ago`}
               agents={g.agents}
+              under={under?.(g)}
               more={cleared[g.id] ? `Not cleared: ${cleared[g.id]}` : g.answer ? g.answer : g.state === 'late' || g.state === 'dead' ? SAID[g.state] : undefined}
               onClear={(button, isKeys) => clear(g.id, button, isKeys)}
             />

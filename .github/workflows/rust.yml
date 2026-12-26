@@ -232,6 +232,7 @@ jobs:
           /scripts/playwright-install.sh
           /scripts/web-shard-skip.sh
           /src/board-next.html
+          /src/board-late.js
           /src/board-term.js
           /src/board-next.licenses.md
           /src/board-csp.txt
@@ -272,7 +273,7 @@ jobs:
     - name: The committed page is fresh
       if: steps.change.outputs.skip != 'true' && matrix.shard == 3
       timeout-minutes: 1
-      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-next.licenses.md
+      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-late.js ../src/board-term.js ../src/board-next.licenses.md
     - uses: ./.github/actions/playwright-cache
       if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3

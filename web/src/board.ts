@@ -1,4 +1,5 @@
 import type {Tab} from './address.ts';
+import type {GivenGoal, GoalsBoard} from './goals.ts';
 import type {Item} from './inbox.ts';
 import {kanbanCards, type Fleet} from './kanban.ts';
 
@@ -26,6 +27,8 @@ export type Board = {
   };
   findings: Finding[];
   inbox?: Item[];
+  /** The goals (#2130); a hub that knows none sends none, and there is no Goals tab. */
+  goals?: GoalsBoard;
   /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
   given?: {coordinator: string | null; sent: Given[]; repos?: Served[]};
   /** `[hub] pane_message_field`: a computer has a message field under a pane's terminal (#2093). */
@@ -50,6 +53,8 @@ export type Given = {
   /** The coordinator's words on a task that needed no work (#1902). */
   answer?: string | null;
   agents?: Started[];
+  /** The goal it came to (#2130). */
+  goal?: GivenGoal;
 };
 
 /** A repository a host serves (#1902): the agent on its scripts, else the press of the task that waits for one. */
@@ -68,10 +73,12 @@ export function taskState({phase, state}: Task): string | undefined {
 }
 
 /** The number beside each tab. A tab without one has nothing to count. */
-export function tabCounts({state: s, findings, inbox, under = {}}: Board): Partial<Record<Tab, number>> {
+export function tabCounts({state: s, findings, inbox, under = {}, goals}: Board): Partial<Record<Tab, number>> {
   const count = <T>(of: Record<string, T>, keep: (item: T) => unknown) => Object.values(of).filter(keep).length;
   return {
-    inbox: (inbox ?? []).filter(item => !item.answer).length,
+    ...(goals && {goals: goals.counts.goals}),
+    // With goals the hub counts it: every question, and what else waits on them (`goals.ts`).
+    inbox: goals?.inbox ?? (inbox ?? []).filter(item => !item.answer).length,
     kanban: kanbanCards(s as unknown as Fleet, Date.now()).filter(card => card.col !== 'done' && card.col !== 'owner').length,
     tree: new Set(Object.values(s.worktrees).map(w => `${w.state.host}:${w.state.repo}`)).size,
     agents: Object.keys(s.agents).filter(id => !under[id]).length,
