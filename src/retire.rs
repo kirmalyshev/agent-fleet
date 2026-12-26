@@ -3625,6 +3625,18 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         Ready::Kept => (Outcome::Kept, Clean::default()),
         Ready::Refused(why) => (Outcome::Refused(why), Clean::default()),
         Ready::Go => {
+            if h.rule
+                && let Some(why) = rule_refuses(Path::new(&wt), &merged, crate::state::made(sp))
+            {
+                let why = rule_leaves(&wt, &why);
+                return Ok(Done {
+                    ok: false,
+                    outcome: RetireOutcome::Refused,
+                    blocked: Some(blocked(h.state, sp, &repo, issue, &why)),
+                    text: why,
+                    cleared: Cleared::default(),
+                });
+            }
             let pane = sp.result().and_then(|r| r.pane.clone());
             let up = h.state.agents.contains_key(&sp.request.agent);
             let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
@@ -4112,6 +4124,79 @@ async fn close_unrecorded(u: &Unrecorded, sock: Option<&Mux>, wt: &str) -> Resul
     Ok(())
 }
 
+/// Why a rule may not take the agent's own `tree` for what its HEAD holds, and what ends it.
+/// A repository that names no remote can push nothing, so there the checkout's branch is the
+/// proof; a local branch alone is none.
+fn rule_refuses(tree: &Path, merged: &MergedHead<'_>, reviewer: bool) -> Option<String> {
+    match git(tree, &["remote"]) {
+        Some(remotes) if remotes.trim().is_empty() => not_in_checkout(tree),
+        Some(_) => {
+            unpushed(tree, merged, reviewer).map(|why| format!("{why}: push, or merge the PR"))
+        }
+        None => Some("remotes git could not read".into()),
+    }
+}
+
+/// Why `tree`'s HEAD is not in the branch its main checkout is on, by ancestry or by content (a
+/// squash), and what ends it. `None` also for a tree with no commit of its own.
+fn not_in_checkout(tree: &Path) -> Option<String> {
+    let base = main_of(tree).and_then(|main| git(&main, &["symbolic-ref", "-q", "HEAD"]));
+    let Some(base) = base else {
+        return Some("no remote, and a checkout whose branch cannot be told".into());
+    };
+    let base = base.trim();
+    let name = base.strip_prefix("refs/heads/").unwrap_or(base);
+    // On that very branch (forced), the tree would be its own proof.
+    if git(tree, &["symbolic-ref", "-q", "HEAD"]).is_some_and(|own| own.trim() == base) {
+        return Some(format!(
+            "no remote, and it is on `{name}` itself, which proves nothing of its commits"
+        ));
+    }
+    let ahead = git(tree, &["rev-list", "--count", "HEAD", "--not", base]);
+    let diff = |range: &[&str]| {
+        git(
+            tree,
+            // A submodule's pointer is work too, whatever the config hides.
+            &[
+                &[
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    "--ignore-submodules=none",
+                ],
+                range,
+            ]
+            .concat(),
+        )
+    };
+    let n = match ahead.as_deref().map(str::trim) {
+        Some("0") => return None,
+        Some(n) => n,
+        None => return Some("commits git could not read".into()),
+    };
+    let since = format!("{base}...HEAD");
+    match (diff(&[&since]), diff(&[base, "HEAD"])) {
+        (Some(changed), Some(differs))
+            if crate::scan::own_changes(&changed, &differs)
+                .next()
+                .is_none() =>
+        {
+            None
+        }
+        _ => Some(format!(
+            "{n} commit{} not in `{name}`, and no remote: merge the branch into `{name}`",
+            if n == "1" { "" } else { "s" }
+        )),
+    }
+}
+
+/// What a rule's retire says when `rule_refuses` stops it.
+fn rule_leaves(wt: &str, why: &str) -> String {
+    format!(
+        "{wt} is left, and its pane: the rule takes no tree with {why}, or `retire` the agent by name"
+    )
+}
+
 /// The tree a retire leaves behind, and the merged-PR-head test its unpushed commits are
 /// judged by. A rule-driven retire (`retire.requested.rule`) may close the pane over it only
 /// once `live_work` proves it clean and pushed; a person's `retire <agent>` may still close
@@ -4128,19 +4213,8 @@ fn live_work(tree: &Path, merged: &MergedHead<'_>) -> Option<String> {
     if !tree.join(".git").exists() {
         return Some("it is no git worktree".into());
     }
-    let head = git(tree, &["rev-parse", "HEAD"]);
-    let ahead = git(tree, &["rev-list", "--count", "HEAD", "--not", "--remotes"]);
-    match (&head, &ahead) {
-        (Some(h), Some(n)) if n.trim() != "0" && !merged(tree, h.trim()) => {
-            let n = n.trim();
-            return Some(format!(
-                "{n} commit{} {}",
-                if n == "1" { "" } else { "s" },
-                crate::sweep::Phrase::NoRemote
-            ));
-        }
-        (Some(_), Some(_)) => {}
-        _ => return Some("git could not read its commits".into()),
+    if let Some(why) = unpushed(tree, merged, false) {
+        return Some(why);
     }
     match changes(tree, "origin/main", &branch_of(tree), false) {
         Ok(found) if found.is_empty() => None,
@@ -4151,6 +4225,31 @@ fn live_work(tree: &Path, merged: &MergedHead<'_>) -> Option<String> {
             if found.len() == 1 { "" } else { "s" }
         )),
         Err(e) => Some(format!("{e:#}")),
+    }
+}
+
+/// Why `tree`'s HEAD is work only this machine has: commits on no remote and in no merged PR,
+/// or git cannot say. A local branch is no proof here: `git worktree remove` keeps the commit,
+/// but nobody was asked to leave it unpushed (#2215). For a `reviewer`, a HEAD its remote
+/// advertises (a fork's PR head) counts as on it, as in `pushed_clean`.
+fn unpushed(tree: &Path, merged: &MergedHead<'_>, reviewer: bool) -> Option<String> {
+    let head = git(tree, &["rev-parse", "HEAD"]);
+    let ahead = git(tree, &["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+    match (&head, &ahead) {
+        (Some(h), Some(n))
+            if n.trim() != "0"
+                && !merged(tree, h.trim())
+                && !(reviewer && head_advertised(tree)) =>
+        {
+            let n = n.trim();
+            Some(format!(
+                "{n} commit{} {}",
+                if n == "1" { "" } else { "s" },
+                crate::sweep::Phrase::NoRemote
+            ))
+        }
+        (Some(_), Some(_)) => None,
+        _ => Some("git could not read its commits".into()),
     }
 }
 
@@ -4617,6 +4716,12 @@ async fn try_path(
         })
         .unwrap_or_default();
     let retiring = me;
+    if h.rule
+        && up.is_some()
+        && let Some(why) = rule_refuses(Path::new(&wt), &merged, reviewer)
+    {
+        return Ok(done(RetireOutcome::Refused, rule_leaves(&wt, &why)));
+    }
     if !superseded.is_empty() {
         // Every pane this retire closes is read at once, before the first one goes.
         let closing = Closing {
@@ -6605,6 +6710,8 @@ profile = "p"
         std::fs::write(f.co.join(".agent-fleet/fleet.toml"), FLEET_TOML).unwrap();
         let url = "https://github.com/o/r.git";
         sh(&f.co, &["remote", "add", "origin", url]);
+        // As pushed: a rule takes no tree whose commits no remote has.
+        sh(&f.co, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     }
 
     /// Appends `body` as written `age_min` ago; returns the event id.
@@ -6797,6 +6904,160 @@ profile = "p"
             names: None,
             rule: false,
         }
+    }
+
+    /// #2215: a commit that only a local branch holds is not finished work to a rule. The tree
+    /// is on another branch than its spawn's, clean, as an agent leaves it for a second PR.
+    #[tokio::test]
+    async fn a_rules_retire_refuses_a_tree_with_commits_on_no_remote() {
+        let retire = async |rule: bool, pushed: bool| {
+            let f = fx();
+            let (s, sp) = no_hook_spawn(&f);
+            sh(&f.wt, &["checkout", "-qb", "late"]);
+            std::fs::write(f.wt.join("new.txt"), "committed, pushed nowhere\n").unwrap();
+            sh(&f.wt, &["add", "new.txt"]);
+            sh(&f.wt, &["commit", "-qm", "work"]);
+            if pushed {
+                sh(&f.co, &["update-ref", "refs/remotes/origin/late", "late"]);
+            }
+            let (sock, calls) = herdr(f.co.parent().unwrap());
+            let nothing = || None;
+            let mut here = here_with(&f, &s, &sp, sock, &nothing);
+            here.rule = rule;
+            let d = run_here(&here).await;
+            let closed = calls.lock().unwrap().iter().any(|c| c == "pane.close");
+            (d, closed, f.wt.exists())
+        };
+        let (d, closed, there) = retire(true, false).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert!(d.text.contains("on no remote"), "{}", d.text);
+        assert!(d.blocked.is_some(), "the lead is told");
+        assert!(!closed && there, "pane and tree stay: {}", d.text);
+        for (rule, pushed) in [(true, true), (false, false)] {
+            let (d, closed, there) = retire(rule, pushed).await;
+            assert_eq!(d.outcome, RetireOutcome::Retired, "{rule}: {}", d.text);
+            assert!(closed && !there, "{rule}: {}", d.text);
+        }
+    }
+
+    /// What still passes: a HEAD a merged PR holds (squashed, its branch deleted), and for a
+    /// reviewer a fork's PR head, which the remote advertises under no branch. Git that cannot
+    /// answer refuses.
+    #[test]
+    fn a_merged_head_or_a_reviewers_advertised_head_is_not_unpushed() {
+        let f = fx();
+        let bare = f.co.parent().unwrap().join("origin.git");
+        sh(&f.co, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+        sh(&f.co, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        sh(&f.wt, &["checkout", "-q", "--detach"]);
+        std::fs::write(f.wt.join("new.txt"), "a fork's work\n").unwrap();
+        sh(&f.wt, &["add", "new.txt"]);
+        sh(&f.wt, &["commit", "-qm", "work"]);
+        let none: &MergedHead<'_> = &|_, _| false;
+        assert!(unpushed(&f.wt, none, true).is_some(), "not on the remote");
+        sh(&f.wt, &["push", "-q", "origin", "HEAD:refs/pull/1/head"]);
+        assert_eq!(unpushed(&f.wt, none, true), None);
+        assert!(
+            unpushed(&f.wt, none, false).is_some(),
+            "only for a reviewer"
+        );
+        assert_eq!(unpushed(&f.wt, &|_, _| true, false), None, "merged");
+        let gone = f.co.parent().unwrap().join("nowhere");
+        assert!(unpushed(&gone, &|_, _| true, true).is_some());
+    }
+
+    /// With no remote, the checkout's branch is the proof: by ancestry or by content.
+    #[tokio::test]
+    async fn a_rules_retire_with_no_remote_asks_the_checkouts_branch() {
+        for (case, taken) in [
+            ("no commit", true),
+            ("merged", true),
+            ("squashed", true),
+            ("local", false),
+            ("on the branch itself", false),
+        ] {
+            let f = fx();
+            let (mut s, sp) = spawned_in(&f, "agent:h/s/t-1");
+            unstoppable(&mut s, "agent:h/s/t-1");
+            // Whatever its name is.
+            sh(&f.co, &["branch", "-m", "trunk"]);
+            // With no remote to name it, the repository is found as a connected one.
+            let machine = tempfile::tempdir().unwrap();
+            std::fs::write(
+                machine.path().join("fleet.toml"),
+                format!("{FLEET_TOML}[repos]\n\"o/r\" = \"{}\"\n", f.co.display()),
+            )
+            .unwrap();
+            if case != "no commit" {
+                std::fs::write(f.wt.join("new.txt"), "work\n").unwrap();
+                sh(&f.wt, &["add", "new.txt"]);
+                sh(&f.wt, &["commit", "-qm", "work"]);
+            }
+            if case == "merged" {
+                sh(&f.co, &["merge", "-q", "--no-ff", "-m", "m", "feat"]);
+            }
+            if case == "squashed" {
+                sh(&f.co, &["merge", "-q", "--squash", "feat"]);
+                sh(&f.co, &["commit", "-qm", "squashed"]);
+            }
+            if case == "on the branch itself" {
+                sh(
+                    &f.wt,
+                    &["checkout", "-q", "--ignore-other-worktrees", "trunk"],
+                );
+            }
+            let (sock, calls) = herdr(f.co.parent().unwrap());
+            let nothing = || None;
+            let mut here = here_with(&f, &s, &sp, sock, &nothing);
+            here.rule = true;
+            here.machine = Some(machine.path().to_path_buf());
+            let d = run_here(&here).await;
+            if taken {
+                assert_eq!(d.outcome, RetireOutcome::Retired, "{case}: {}", d.text);
+                continue;
+            }
+            assert_eq!(d.outcome, RetireOutcome::Refused, "{case}: {}", d.text);
+            assert!(d.text.contains("`trunk`"), "{}", d.text);
+            assert!(!calls.lock().unwrap().iter().any(|c| c == "pane.close"));
+            assert!(f.wt.exists());
+            assert!(git(&f.co, &["rev-parse", "--verify", "feat"]).is_some());
+        }
+    }
+
+    /// The same for an agent with no spawn record, whose tree goes by its path.
+    #[tokio::test]
+    async fn a_rules_retire_by_path_refuses_a_tree_with_commits_on_no_remote() {
+        let id = "agent:h/s/t-1";
+        let f = fx();
+        f.mark(id);
+        // A remote, and no ref of it.
+        sh(
+            &f.co,
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        );
+        let mut s = up_in(id, f.wt());
+        unstoppable(&mut s, id);
+        std::fs::write(f.wt.join("new.txt"), "committed, pushed nowhere\n").unwrap();
+        sh(&f.wt, &["add", "new.txt"]);
+        sh(&f.wt, &["commit", "-qm", "work"]);
+        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let u = unrecorded(&s, id, "h").unwrap().unwrap();
+        let path = PathArgs {
+            state: &s,
+            wt: f.wt(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+            rule: true,
+            given_up: None,
+            prs: &|_| vec![],
+        };
+        let d = run_unrecorded(&u, &path, Some(&sock)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert!(d.text.contains("on no remote"), "{}", d.text);
+        assert!(calls.lock().unwrap().is_empty(), "the pane stayed up");
+        assert!(f.wt.exists());
     }
 
     #[tokio::test]
@@ -7077,6 +7338,7 @@ profile = "p"
         unstoppable(&mut s, "agent:h/s/t-1");
         let url = "https://github.com/o/r.git";
         sh(&f.co, &["remote", "add", "origin", url]);
+        sh(&f.co, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         crate::spawn::tests::fleet_toml(&f.co);
         (s, sp)
     }

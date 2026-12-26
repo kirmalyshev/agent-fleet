@@ -915,24 +915,7 @@ async fn main() -> Result<()> {
         Cmd::Leads { repo, work } => {
             return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
         }
-        Cmd::Assess {
-            issue,
-            title,
-            repo,
-            score,
-            db,
-            json,
-        } => {
-            let asked = cli::assess::Asked {
-                issue: issue.as_deref(),
-                title: title.as_deref(),
-                repo: repo.as_deref(),
-                score: *score,
-                db: db.as_deref(),
-                json: *json,
-            };
-            return cli::assess::run(&ctx, asked).await;
-        }
+        Cmd::Assess(args) => return cli::assess::run(&ctx, args).await,
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;
             let digest = crate::slow::digest(&state, chrono::Utc::now(), &|_| {

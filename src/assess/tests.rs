@@ -88,11 +88,60 @@ fn a_task_is_judged_only_by_what_had_ended_before_it_began() {
     let rules = Rules::shipped();
     let mut records = sweeps().to_vec();
     records.push(record(5, "sweep: tmp leftovers again", 50, 60));
-    let s = score(&rules, &records, 1);
+    let s = score(&rules, &records, 1, &BTreeMap::new());
     // Three had ended by minute 50; the one that ran to 90 had not.
     assert_eq!((s.judged, s.every.repo.n, s.with_alike.repo.n), (1, 1, 0));
     assert_eq!(s.with_expect.repo.n, 0);
     records[4].expect_s = Some(600);
-    let s = score(&rules, &records, 1);
+    let s = score(&rules, &records, 1, &BTreeMap::new());
     assert_eq!((s.with_expect.repo.n, s.with_expect.expect.n), (1, 1));
+}
+
+#[test]
+fn a_kind_is_said_only_by_a_rule_that_is_sure_enough_and_a_fix_has_its_own_time() {
+    let rules = Rules::shipped();
+    let records = [
+        record(1, "sweep: the tmp dir is never emptied", 0, 10),
+        record(2, "sweep: a stale lock is never freed", 0, 20),
+        record(3, "board: the count fails", 0, 30),
+        record(4, "a new tab", 0, 90),
+    ];
+    let say = |title: &str| render(&advise(&rules, &records, title, "o/r", None));
+    let out = say("sweep: tmp leftovers never go");
+    assert!(out.contains("kind: fix, right about 3 times in 4"), "{out}");
+    assert!(
+        out.contains("tasks of this kind here") || records.len() < 3,
+        "{out}"
+    );
+    let out = say("Review the hub");
+    assert!(
+        out.contains("perhaps research") && !out.contains("of this kind"),
+        "{out}"
+    );
+    // A feature, data and an operation are found by a rule and not said.
+    for title in ["a new tab", "schema of the log", "deploy the hub"] {
+        assert!(
+            say(title).contains("kind: not clear from the title"),
+            "{title}"
+        );
+    }
+    let out = say("remove the token file");
+    assert!(out.contains("names a secret and a deletion"), "{out}");
+}
+
+#[test]
+fn the_score_sets_the_said_kinds_against_a_sorted_sample() {
+    let rules = Rules::shipped();
+    let sorted = [("task:p/1", "fix"), ("task:p/4", "text-look")];
+    let sorted = sorted.map(|(t, k)| (t.to_string(), k.to_string())).into();
+    let s = score(&rules, &sweeps(), 1, &sorted);
+    // "board: a button" is text or look; "tmp leftovers stay behind" has no fix word.
+    let look = Sorted {
+        there: 1,
+        found: 1,
+        said: 1,
+        right: 1,
+    };
+    assert_eq!(s.sorted["text-look"], look);
+    assert_eq!((s.sorted["fix"].there, s.sorted["fix"].found), (1, 0));
 }
