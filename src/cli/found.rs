@@ -244,6 +244,28 @@ fn leave_out_taken(c: &mut Chats, data_dir: &Path) {
     }
 }
 
+/// A program that carries a taken chat's thread id and could not be proved its own stays
+/// listed, and says so.
+fn say_maybe_taken(
+    report: &mut Report,
+    data_dir: &Path,
+    here: &str,
+    env: impl Fn(u32, &str) -> Option<String>,
+) {
+    let crate::mux::taken::Read::Chats(taken) = crate::mux::taken::read(data_dir) else {
+        return;
+    };
+    for e in report.found.iter_mut().filter(|e| e.host == here) {
+        let thread = e
+            .process
+            .as_ref()
+            .and_then(|p| env(p.pid, "T3CODE_THREAD_ID"));
+        if e.source == "process" && thread.is_some_and(|t| taken.iter().any(|c| c.thread == t)) {
+            e.reach.no = Some("it may belong to a chat that is taken in already: not proved");
+        }
+    }
+}
+
 /// Each source on its own: one that fails is named and the others still answer. `env` reads a
 /// variable of a process of this machine.
 fn gather(
@@ -439,6 +461,7 @@ pub(crate) async fn run(ctx: &Ctx, json: bool) -> Result<()> {
         leave_out_taken(c, &ctx.paths.dir);
     }
     let mut report = gather(state, listed, &here, scan::env_value);
+    say_maybe_taken(&mut report, &ctx.paths.dir, &here, scan::env_value);
     put_in_windows(&mut report, &here, &ctx.cli.instance).await;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
@@ -494,6 +517,18 @@ mod tests {
             .status()
             .unwrap();
         assert!(ok.success(), "{args:?}");
+    }
+
+    #[test]
+    fn an_unproved_program_of_a_taken_chat_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
+            "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
+        std::fs::write(crate::mux::taken::path(dir.path()), chat.to_string()).unwrap();
+        let env = |_: u32, key: &str| (key == "T3CODE_THREAD_ID").then(|| "c".to_string());
+        let mut r = gather(Ok(scanned("h", 7, "/w")), None, "h", env);
+        say_maybe_taken(&mut r, dir.path(), "h", env);
+        assert!(r.found[0].reach.no.unwrap().contains("taken in already"));
     }
 
     #[test]
