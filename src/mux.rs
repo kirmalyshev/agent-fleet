@@ -35,6 +35,15 @@ pub(crate) use t3code::{
 };
 pub(crate) use tmux::Tmux;
 
+/// What a thread with no screen says of a question to the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Question {
+    Clear,
+    Open,
+    /// It cannot be read, or does not say: as good as open, and somebody must hear of it.
+    Unread,
+}
+
 /// Which run of a multiplexer's server answers: equal before and after means it did not end and
 /// come back in between. Compared, never read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,6 +192,17 @@ impl Mux {
     /// a readiness probe). T3 Code's is a thread: such a line would reach the agent as a prompt.
     pub fn has_shell(&self) -> bool {
         !matches!(self.agents(), Mux::T3Code(_))
+    }
+
+    /// Whether a send into `pane` could answer a question it has open. A terminal's dialog is
+    /// read from its screen instead.
+    pub(crate) async fn question(&self, pane: &str) -> Question {
+        match self {
+            Mux::T3Code(t) => t.question(pane).await,
+            // The coordinator's chat beside another multiplexer is only read (#2227): a send
+            // into it is refused, so none answers anything. The build that sends reads it here.
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::Joined(_) => Question::Clear,
+        }
     }
 
     /// What became of the run the brief started, on a multiplexer that runs the agent itself and
