@@ -45,6 +45,20 @@ pub struct Marks {
     pub does_not_move: bool,
 }
 
+impl Goal {
+    /// Whether an open task under this goal waits for the lead to look at it since the words
+    /// changed. A task put under the goal counts as looked at for the version of that day.
+    pub fn not_looked(&self, task: &Task) -> bool {
+        let (current, lead) = (self.words.version, self.answers.lead());
+        !task.state().is_terminal()
+            && task.goal.as_ref().is_some_and(|on| {
+                let looked = on.looked.as_ref();
+                on.since < current
+                    && !looked.is_some_and(|l| l.version == current && Some(l.by.as_str()) == lead)
+            })
+    }
+}
+
 impl State {
     /// The goal the work of `task` is under; `None`: no goal. A goal that ended leaves its open
     /// tasks as work with no goal, and a reopening brings them back.
@@ -93,7 +107,7 @@ impl State {
     }
 
     /// The goals of the operator's open questions, one item a question; `None`: with no goal.
-    fn operator_questions(&self) -> impl Iterator<Item = Option<&str>> {
+    pub fn operator_questions(&self) -> impl Iterator<Item = Option<&str>> {
         (self.asks.values())
             .filter_map(|a| self.operators_open(a))
             .map(|a| {
@@ -103,15 +117,18 @@ impl State {
     }
 
     /// What waits for the person on one goal, beside its task numbers: open questions of its
-    /// tasks, a proposal to close, a change asked for, and its waits on the operator.
+    /// tasks, and `goal_asks_operator`.
     pub fn goal_waits_for_operator(&self, goal: &str) -> usize {
         let questions = self.operator_questions().filter(|g| *g == Some(goal));
-        let own = self.goals.get(goal).map_or(0, |g| {
-            usize::from(matches!(g.phase, GoalPhase::Closing(_)))
-                + usize::from(!g.asked.is_none())
-                + g.waits.values().filter(|w| w.on == OPERATOR).count()
-        });
-        questions.count() + own
+        questions.count() + self.goals.get(goal).map_or(0, Self::goal_asks_operator)
+    }
+
+    /// What a goal itself asks of the person: a proposal to close, a change asked for, and its
+    /// waits on the operator.
+    pub fn goal_asks_operator(g: &Goal) -> usize {
+        usize::from(matches!(g.phase, GoalPhase::Closing(_)))
+            + usize::from(!g.asked.is_none())
+            + g.waits.values().filter(|w| w.on == OPERATOR).count()
     }
 
     /// The Inbox number: what waits on every goal, and the questions with no goal.
@@ -135,35 +152,34 @@ impl State {
 
     /// The open tasks of a goal that its lead has not looked at since the words changed. A task
     /// put under the goal counts as looked at for the version of that day.
-    pub fn goal_not_looked(&self, goal: &str) -> Vec<&str> {
+    pub fn goal_not_looked<'a>(&'a self, goal: &'a str) -> Vec<&'a str> {
         let Some(g) = self.goals.get(goal) else {
             return Vec::new();
         };
-        let (current, lead) = (g.words.version, g.answers.lead());
-        (self.tasks.iter())
-            .filter(|(_, t)| !t.state().is_terminal() && self.goal_of(t) == Some(goal))
-            .filter(|(_, t)| {
-                t.goal.as_ref().is_some_and(|on| {
-                    on.since < current
-                        && !on
-                            .looked
-                            .as_ref()
-                            .is_some_and(|l| l.version == current && Some(l.by.as_str()) == lead)
-                })
-            })
+        (self.tasks_of(goal))
+            .filter(|(_, t)| g.not_looked(t))
             .map(|(id, _)| id.as_str())
             .collect()
     }
 
-    fn goal_lead_gone(&self, lead: &str, now: DateTime<Utc>) -> bool {
+    /// Whether `agent` is gone: retired, or down `GONE_AFTER` with nobody in its place. The one
+    /// meaning for a lead and for who else had work on a goal. `None`: it is not. Gone holds
+    /// the time it went, or nothing where the log has none.
+    pub fn agent_gone(&self, agent: &str, now: DateTime<Utc>) -> Option<Option<DateTime<Utc>>> {
         use crate::presence::Life;
-        let lead = self.current(lead);
-        match self.life(lead, now) {
-            Life::Up | Life::Retiring | Life::Requested { .. } => false,
-            Life::Retired => true,
-            Life::Down { since } | Life::Gone { since } => now - since >= GONE_AFTER,
+        let agent = self.current(agent);
+        match self.life(agent, now) {
+            Life::Up | Life::Retiring | Life::Requested { .. } => None,
+            Life::Retired => {
+                let retires = self.retires.values();
+                let retired = retires.filter(|r| r.request.agent == agent && r.removed());
+                Some(retired.map(|r| r.since).max())
+            }
+            Life::Down { since } | Life::Gone { since } => {
+                (now - since >= GONE_AFTER).then_some(Some(since))
+            }
             // Booting, or nothing remembers it.
-            Life::Unknown => self.spawn_of(lead).is_none(),
+            Life::Unknown => self.spawn_of(agent).is_none().then_some(None),
         }
     }
 
@@ -178,7 +194,7 @@ impl State {
         };
         let no_lead = match g.answers.lead() {
             None => Some(NoLead::Nobody),
-            Some(lead) => self.goal_lead_gone(lead, now).then_some(NoLead::Gone),
+            Some(lead) => self.agent_gone(lead, now).map(|_| NoLead::Gone),
         };
         Marks {
             no_lead,

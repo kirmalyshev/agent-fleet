@@ -1006,7 +1006,7 @@ impl State {
 }
 
 /// The roles that answer for goals below the coordinator.
-fn is_lead_level(level: Level) -> bool {
+pub(crate) fn is_lead_level(level: Level) -> bool {
     matches!(level, Level::DomainLead | Level::ImplementationLead)
 }
 

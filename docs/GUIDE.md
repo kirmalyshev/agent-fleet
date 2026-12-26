@@ -121,7 +121,10 @@ into each other's panes. Edit the two files if you want other rules.
 `agent-fleet setup` does `init` and the rest
 ([step 3](START.md#step-3-set-the-fleet-up)): the hub and the host in panes of a `fleet hub` and a
 `fleet host` workspace, the repository, the coordinator, the board. Run by an agent on a machine
-with a screen and not over ssh, it opens the board signed in, once. Run it again after a restart of
+with a screen and not over ssh, it opens the board signed in, once. With herdr, a named fleet
+(`--instance`) gets a session of its own name unless `--session` says another: one session takes
+one `coordinator`, and `setup` stops before it starts anything in another fleet's. A fleet you
+built by hand: give `--session` the first time. Run it again after a restart of
 the machine: it starts what is down. `--check` only looks. `--remove` closes the panes `setup` made,
 each only while the process it started is proven to be in it (pid and start time), and the
 coordinator only after a yes typed in a terminal; the settings, log, token and worktrees stay.
@@ -445,8 +448,8 @@ A connected repository can hand the fleet its own scripts by their place, with n
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
 It also takes the checkout you stand in, so a repository a host serves through `--repo` alone is
 checked from its checkout.
-Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines:
-such a script likely repeats that tool. The scripts only wrap the repository's own tools.
+Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines
+with no `# agent-fleet:accepted <where>` line: such a script likely repeats that tool. The scripts only wrap the repository's own tools.
 `agent-fleet repo sample [owner/repo]` has one of your agents work on them, in two steps. First it
 analyses, read-only: what the repository already has for a worktree, what is particular there, what
 it tried on a throwaway tree, and what is missing, measured. Then it proposes changes to the
@@ -996,7 +999,9 @@ unset, the program starts where the shell stands. With `--pane` and in a rotatio
 is moved there first, and the program starts only when the OS says the shell stands there. A folder
 that is missing or no folder, one claude does not trust (run `claude` there once and accept) and a
 pane whose shell cannot be read are refused before anything starts; a rotation refuses before the
-old session is told to exit. If the `cd` still fails after the old session left, the rotation
+old session is told to exit. A coordinator resumed by hand (`claude --resume`) keeps neither the
+folder nor the lean start: `doctor`, on its host, shows a `coordinator` finding, and restarts
+nothing. If the `cd` still fails after the old session left, the rotation
 starts the new one in the old folder, says so in its prompt and sends one `BLOCKED`.
 
 In a folder above the checkouts the coordinator loads no repository's `CLAUDE.md`, settings or
@@ -1325,8 +1330,8 @@ and a host's own escalation has none. It changes nothing in who decides what. Wh
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a merge, a
-deploy, money, deleting, sending outside, access or a login, or names no rule the fleet knows: such
-a card waits for your press on the board.
+deploy, money, deleting, sending outside, access or a login, personal or customer data, the fleet's
+settings or guards, or names no rule the fleet knows: such a card waits for your press on the board.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
@@ -1922,6 +1927,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `sent` | Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not read yet), `read`, `dead-lettered` or `dropped` |
 | `digest` | Slow work now: per lead the five open tasks furthest past their expected time, the blocked chains and the open asks, and a line for each lead over its limits. The root gets the same text once a day as `DIGEST` |
 | `leads [--repo <owner/repo>] [--for <issue or words>]` | Each lead that is up: free, busy or overloaded, with its reports, what waits for it and how long, the agent-hours they waited in 4 h and its median answer time; and which lead is not needed. `--for` names the lead whose declared domain, or whose trees and tasks, match the issue (`owner/repo#12`, or `12` with `--repo`) or the words. A lead is overloaded with 10 reports or more and over 3 agent-hours waited, or 3 waiting and the oldest over 30 min, for 30 min; `[lead_limits."owner/repo"]` in the machine's `fleet.toml` (`reports`, `waited_hours`, `oldest_min`, `hold_min`) changes that, only once every host of the fleet knows the table. It starts nobody. When a lead is overloaded, the coordinator's host tells the coordinator and that lead (`ADVICE`): a second lead is worth it, with the lead's open tasks by the hours they waited; or hold new starts, because a free lead matches the work or no host has room; for the root coordinator only what waits. Each of these is told once, until the lead has been inside its limits for 6 h |
+| `assess <owner/repo#12>`, `assess --title <words> --repo <owner/repo>`, `assess --score` | How long a task may take, by rules from the record: the usual time and the time three in four stayed within, first of every finished task of the repository, then of the tasks whose titles are alike, with their numbers; with fewer than three alike, `no history for this`. A task's time runs from its assignment to the merge of its pull request, else to its completion. `--score` says how far these guesses were off over the newest third of the finished tasks, each judged only by what had ended before it began, beside the median of all tasks and `--expect`. It only advises. `--db <hub.db>` reads a log file instead of asking the hub. |
 | `stats` | Scorecard per routing profile (or agent program, or `--by agent` with the memory and CPU each agent's tree held): speed, quality and predictability, computed from the events the hub already logs. `--log` prints the fleet's own vitals instead: doorbell latency and loss, event lag, host and hub load. `--flow` prints per project the READY→merged lead time (7 days), the PRs waiting for a review and the idle seat-hours today. `--disk` prints the space the fleet cleared: total, since when, by day, removed worktrees and sweeps, the number of cleanups and the averages. What was recorded before files shared with a package cache were left out counts shared files too, so the real number is lower; `--disk` and the board's card say how much of the total that is |
 | `proc` | What the log says of a process on this host: `hung`, `kept` (an agent declared it intentional), `orphan`, `waiting` (in a lock's queue), `no report` (not hung, or not watched), or `gone` |
 | `doctor` | What needs a look: stale, hung or heavy agents, duplicate work, forgotten worktrees, unpushed commits, runaway process groups no agent or gate owns; `temp` lists temp-root folders (stray worktrees) over 500 MB (`[doctor] temp_min_mb`) with size, proven owner and whether it is up, report only; `heavy` is 4 GB or 200% CPU unless the machine's `[doctor] heavy_rss_gb` / `heavy_cpu_pct` say otherwise; a host past `[doctor] swap_used_gb` of swap (off unless set) is a `swap` finding (set `[doctor]` only after the hub and every host run a build that knows it: an older build refuses the machine file) |

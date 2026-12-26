@@ -75,6 +75,8 @@ const FINGER = {
     token: {'size:sm': {height: '1.25rem'}, 'size:md': {height: '1.5rem'}, 'size:lg': {height: '1.75rem'}},
     // A one-line field is a finger high too; the controls' size tokens do not reach a text area.
     'text-area-control': {base: {minHeight: '44px'}},
+    // A column sorted by its title is pressed there: the header of it is a finger high (#2090).
+    'table-header-cell': {base: {':has(button)': {height: '44px'}}},
     // The tick's words are a finger high to press (#1964).
     'checkbox-label': {base: {display: 'flex', alignItems: 'center', minHeight: 'var(--size-element-md)'}},
   },
@@ -173,7 +175,9 @@ export const fleetTheme = defineTheme({
     // screen clips what stands outside it.
     'chat-composer': {base: {borderRadius: 'var(--radius-chat)', border: 'var(--border-width) solid var(--color-border)'}},
     // A window has an edge against the dimmed page, in the dark too.
-    dialog: {base: {border: 'var(--border-width) solid light-dark(var(--color-border), var(--color-border-emphasized))'}},
+    // A window comes in over 150 ms: the library's own entrance, which also holds a finger's taps
+    // until it ends.
+    dialog: {base: {border: 'var(--border-width) solid light-dark(var(--color-border), var(--color-border-emphasized))', '--duration-medium-max': '150ms'}},
     'tab-indicator': {base: {borderRadius: 'var(--radius-element)'}},
     'resize-handle-pill': {base: {borderRadius: 'var(--radius-element)'}},
     // SideNavHeading takes its label as a string, so the face goes on the root

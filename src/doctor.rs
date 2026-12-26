@@ -1083,6 +1083,42 @@ pub fn tick_findings(
     ))
 }
 
+/// `coordinator`: the root coordinator's session is not as a coordinator start leaves it (#1965),
+/// as after a `--resume` typed by hand. `stands` is its folder and the configured one, where they
+/// differ; `bare`: it runs without the fleet's settings. Report only: nothing is restarted.
+pub fn coordinator_start_finding(
+    host: &str,
+    instance: &str,
+    stands: Option<(&std::path::Path, &std::path::Path)>,
+    bare: bool,
+) -> Option<Finding> {
+    let folder = stands.map(|(at, cwd)| {
+        format!(
+            "stands in {} and not in [coordinator] cwd {}",
+            at.display(),
+            cwd.display()
+        )
+    });
+    let settings = bare.then(|| "runs without the fleet's settings (the lean start)".to_string());
+    let lost: Vec<String> = [folder, settings].into_iter().flatten().collect();
+    if lost.is_empty() {
+        return None;
+    }
+    let flag = match instance {
+        crate::client::DEFAULT_INSTANCE => String::new(),
+        name => format!(" --instance {name}"),
+    };
+    Some(finding(
+        "coordinator",
+        format!("{host}:coordinator-start"),
+        format!(
+            "the coordinator {}: resumed by hand, or by its program's own restart? Put it right \
+             in its session: write the handover, then `agent-fleet coordinator rotate{flag}`",
+            lost.join(" and ")
+        ),
+    ))
+}
+
 /// `lead`: each standing lead the machine's fleet.toml declares (`[leads]`, #1265) that is not up,
 /// and that the hub has no slot for yet; once its host declared it, `standing::findings` tells.
 pub fn lead_findings(

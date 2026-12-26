@@ -4844,7 +4844,7 @@ pub(crate) mod tests {
                 .find(|c| c.contains("agent-fleet hook"));
             let argv = call.expect(command).split_whitespace();
             assert!(
-                <crate::Cli as clap::Parser>::try_parse_from(argv).is_ok(),
+                crate::Cli::try_parse_from(argv).is_ok(),
                 "`{command}` does not parse"
             );
         }
