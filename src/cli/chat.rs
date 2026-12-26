@@ -3,14 +3,16 @@
 //! The chat is never up and nothing is mailed to it: it reads the hub.
 
 use crate::event::{ActorKind, BOARD_ACTOR};
+use crate::state::AskState;
 use crate::state::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork};
 use crate::*;
 use std::time::Duration;
 
 /// How long `follow` waits for news before it ends: within the 2 hours a chat lets it run.
 const WAIT: Duration = Duration::from_secs(110 * 60);
-/// The state is megabytes on a busy fleet, and the chat is told nothing in between.
-const LOOK: Duration = Duration::from_secs(60);
+/// The longest wait on the hub's events before the state is read anyway, and the shortest.
+const LOOK: Duration = Duration::from_secs(10 * 60);
+const RETRY: Duration = Duration::from_secs(5);
 
 /// The fleet to hand `repo` in to when `--instance` does not say: the one that has it.
 /// None: the default stands.
@@ -38,11 +40,17 @@ pub(crate) fn instance_for(repo: &str) -> Result<Option<String>> {
     }
 }
 
+/// What a terminal program sets in its panes. A server started from a chat hands the chat's
+/// thread id on to every pane it opens (#2227), so a pane is never the chat of that id.
+const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PANE_KEY"];
+
 /// The chat's own id: the thread's, where the program says it.
 fn chat_id(var: impl Fn(&str) -> Option<String>) -> String {
+    let in_pane = PANE_MARKS.iter().any(|k| var(k).is_some());
     let thread = ["T3CODE_THREAD_ID", "CODEX_THREAD_ID"]
         .iter()
-        .find_map(|k| var(k));
+        .find_map(|k| var(k))
+        .filter(|_| !in_pane);
     let id: String = thread
         .unwrap_or_else(|| ulid::Ulid::new().to_string())
         .chars()
@@ -50,6 +58,49 @@ fn chat_id(var: impl Fn(&str) -> Option<String>) -> String {
         .collect();
     // The end: the start of a thread id is its time, which chats of one minute share.
     id[id.len().saturating_sub(12)..].to_ascii_lowercase()
+}
+
+/// `words`, or for `-` the standard input, so that no quote or `$` of the person's words passes
+/// through a shell. The last line break of a here-document is not theirs.
+pub(crate) fn words_or_stdin(words: String) -> Result<String> {
+    read_words(words, std::io::stdin().lock())
+}
+
+fn read_words(words: String, mut input: impl std::io::Read) -> Result<String> {
+    if words != "-" {
+        return Ok(words);
+    }
+    let mut read = String::new();
+    input
+        .read_to_string(&mut read)
+        .context("read the words from the standard input")?;
+    if read.ends_with('\n') {
+        read.pop();
+    }
+    Ok(read)
+}
+
+/// The command that tells the coordinator the person no longer wants `task`.
+fn call_off_line(ctx: &Ctx, chat: &str, task: &str) -> String {
+    let flag = instance_flag(ctx);
+    format!(
+        "the person no longer wants it: agent-fleet{flag} --as {chat} tell coordinator {CALL_OFF} {task} - <<'WORDS'\n<their words>\nWORDS"
+    )
+}
+
+/// The tell's kind for that: it rings, and is neither `STOP` (the merge brake) nor informational.
+const CALL_OFF: &str = "CHANGES";
+
+/// Why a chat's `CHANGES` about `task` is refused: it is over already, and here is its report.
+pub(crate) fn refuses_call_off(s: &State, kind: &str, task: &str) -> Option<String> {
+    let work = s.given_work.get(task).filter(|w| w.chat.is_some())?;
+    match &work.phase {
+        GivenPhase::Answered { words, .. } if kind == CALL_OFF => Some(format!(
+            "{task} is over already, nothing to call off. Its report:\n{}",
+            ui::visible(words)
+        )),
+        _ => None,
+    }
 }
 
 /// The person's words as they were said, apart from what the chat's agent adds.
@@ -73,7 +124,7 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let Cmd::HandIn { repo, note, words } = &ctx.cli.cmd else {
         unreachable!()
     };
-    let words = words.join(" ");
+    let words = words_or_stdin(words.join(" "))?;
     if words.trim().is_empty() {
         bail!("nothing to hand in: say what the person wants");
     }
@@ -100,7 +151,7 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         id: format!("agent:{}/chat/{id}", ctx.host_name()),
     };
     let mut e = Envelope::new(
-        actor,
+        actor.clone(),
         project,
         Known::MsgSent(event::MsgSent {
             to: event::COORDINATOR.into(),
@@ -118,6 +169,7 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     println!("handed to the fleet as task {task}");
     println!("how is it going: agent-fleet follow {task} --now{flag}");
     println!("wait for news (in the background): agent-fleet follow {task}{flag}");
+    println!("{}", call_off_line(ctx, &actor.id, task));
     Ok(())
 }
 
@@ -131,17 +183,27 @@ struct News {
     over: bool,
 }
 
-/// The open questions of the agents started for `work`, but those in `seen`.
+/// What waits on the person of the questions about `work`, but those in `seen`: asked by an agent
+/// started for it or about one of its tasks, or a card that passes such a question on. One that
+/// waits on a lead is the lead's to answer.
 fn questions(s: &State, work: &GivenWork, seen: &[String], now: DateTime<Utc>) -> News {
     let tasks = |t: &str| work.agents.values().any(|l| l.tasks.contains(t));
+    let is_of_work =
+        |by: &str, task: Option<&str>| work.agents.contains_key(by) || task.is_some_and(tasks);
+    let passes_one_on = |card: &str| {
+        s.asks.values().any(|a| match a {
+            AskState::Passed(p) => p.card == card && is_of_work(&p.ask.by, p.ask.task.as_deref()),
+            _ => false,
+        })
+    };
     let mut news = News::default();
     for ask in s.asks.keys().filter(|id| !seen.contains(id)) {
         let Some(card) = ui::Card::of(s, ask, now) else {
             continue;
         };
         if card
-            .open_by()
-            .is_some_and(|(by, task)| work.agents.contains_key(by) || task.is_some_and(tasks))
+            .waits_on_the_person()
+            .is_some_and(|(by, task)| is_of_work(by, task) || passes_one_on(ask))
         {
             news.text += &card.text();
             news.asked.push(ask.clone());
@@ -235,6 +297,41 @@ async fn logged_report(ctx: &Ctx, id: &str) -> Result<Option<String>> {
     }))
 }
 
+/// Whether `e` can bring a question or a report, or end the task's wait.
+fn can_be_news(e: &event::Event) -> bool {
+    let event::Body::Known(known) = &e.body else {
+        return false;
+    };
+    match known {
+        Known::MsgSent(m) => m.to == BOARD_ACTOR || m.kind == state::DEADLETTER || m.kind == "GO",
+        other => other.type_name().starts_with("ask.") || other.type_name() == "task.assigned",
+    }
+}
+
+/// Holds until the hub has an event after `after` that can be news, at most `limit`: the state is
+/// megabytes on a busy fleet, and is not read in between. `true`: such an event came.
+async fn wait_for_news(ctx: &Ctx, after: Option<&str>, limit: Duration) -> bool {
+    let Ok(client) = ctx.client() else {
+        tokio::time::sleep(RETRY).await;
+        return false;
+    };
+    // The error only ends the stream.
+    let woken = client.follow(after, |e| match can_be_news(&e) {
+        true => bail!("news"),
+        false => Ok(()),
+    });
+    let mut news = false;
+    let held = tokio::time::timeout(limit, async {
+        news = woken.await.is_err_and(|e| e.to_string() == "news");
+        // A hub that restarts, or ends the stream: waited out, not asked again at once.
+        if !news {
+            tokio::time::sleep(RETRY).await;
+        }
+    });
+    let _ = held.await;
+    news
+}
+
 pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
     let Cmd::Follow {
         task,
@@ -266,6 +363,9 @@ pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
             }
             print!("{}", found.text);
             if !found.over {
+                if let Some(chat) = state.given_work.get(task).and_then(|w| w.chat.as_deref()) {
+                    println!("\n{}", call_off_line(ctx, chat, task));
+                }
                 let shown: Vec<String> = seen.iter().chain(&found.asked).cloned().collect();
                 println!("\nwait for the next news: {}", again(&shown));
             }
@@ -275,7 +375,9 @@ pub(crate) async fn follow(ctx: &Ctx) -> Result<()> {
             println!("no news yet\nwait on: {}", again(seen));
             return Ok(());
         }
-        tokio::time::sleep(LOOK).await;
+        let left = WAIT.saturating_sub(started.elapsed()).min(LOOK);
+        // Read after either end: a lost hub may have had news meanwhile.
+        wait_for_news(ctx, state.last.as_deref(), left).await;
         // A hub that restarts is waited out.
         if let Ok(next) = ctx.state_to_show().await {
             state = next;
@@ -488,12 +590,185 @@ mod tests {
         assert!(!schema["schemas"]["state"]["$defs"]["GivenWork"]["properties"]["chat"].is_null());
     }
 
+    /// The person's words arrive as written: no shell between.
+    #[test]
+    fn words_from_the_standard_input_are_unchanged() {
+        let said = "say \"no\" to $(rm -rf x) `now`, it's\ntwo lines";
+        let read = read_words("-".into(), format!("{said}\n").as_bytes()).unwrap();
+        assert_eq!(read, said);
+        assert_eq!(read_words("as is".into(), &b""[..]).unwrap(), "as is");
+    }
+
+    /// A question a lead is to answer is not the person's; the card that passes it on is.
+    #[test]
+    fn only_what_waits_on_the_person_is_asked_also_when_passed_on() {
+        let mut s = State::default();
+        let role = Known::AgentRole(event::AgentRole {
+            agent: ROOT.into(),
+            level: Some(Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        apply(&mut s, ROOT, role);
+        let (task, for_lead) = worked(&mut s, "aa", "agent:h/s/a", "which port?");
+        let AskState::Open(ask) = s.asks.get_mut(&for_lead).unwrap() else {
+            unreachable!()
+        };
+        ask.addressee = Some(ROOT.into());
+        let up = Known::AgentUp(event::AgentUp {
+            agent: ROOT.into(),
+            host: "h".into(),
+            kind: None,
+            state: event::AgentState::Idle,
+            pane: None,
+        });
+        apply(&mut s, "host:h", up);
+        let now = Utc::now();
+        assert!(news(&s, &task, &[], None, now).unwrap().asked.is_empty());
+        let card = apply(&mut s, ROOT, question("may it use port 80?"));
+        let passed = match s.asks.remove(&for_lead).unwrap() {
+            AskState::Open(ask) => AskState::Passed(state::Passed {
+                ask,
+                card: card.clone(),
+            }),
+            other => other,
+        };
+        s.asks.insert(for_lead, passed);
+        let found = news(&s, &task, &[], None, now).unwrap();
+        assert_eq!(found.asked, vec![card]);
+        assert!(found.text.contains("port 80"));
+    }
+
+    /// A task that is over cannot be called off: said with its report.
+    #[test]
+    fn calling_off_a_task_that_is_over_is_refused_with_its_report() {
+        let mut s = State::default();
+        let role = Known::AgentRole(event::AgentRole {
+            agent: ROOT.into(),
+            level: Some(Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        apply(&mut s, ROOT, role);
+        let (task, _) = worked(&mut s, "aa", "agent:h/s/a", "q?");
+        assert_eq!(refuses_call_off(&s, CALL_OFF, &task), None);
+        apply(
+            &mut s,
+            ROOT,
+            tell(BOARD_ACTOR, ANSWERS, &task, "Done: added."),
+        );
+        let why = refuses_call_off(&s, CALL_OFF, &task).unwrap();
+        assert!(why.contains("Done: added."), "{why}");
+        assert_eq!(refuses_call_off(&s, "FYI", &task), None);
+    }
+
+    /// Forwards `listener`'s connections to `hub`; aborted, it cuts them all, as a hub that dies.
+    fn gate(
+        listener: tokio::net::TcpListener,
+        hub: std::net::SocketAddr,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut open = tokio::task::JoinSet::new();
+            while let Ok((mut from, _)) = listener.accept().await {
+                open.spawn(async move {
+                    let Ok(mut to) = tokio::net::TcpStream::connect(hub).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut from, &mut to).await;
+                });
+            }
+        })
+    }
+
+    /// The wait on the hub's events: it ends at news, not at another event, and neither hangs on a
+    /// hub that goes away nor misses what was written meanwhile.
+    #[tokio::test]
+    async fn the_wait_ends_at_news_and_outlives_a_hub_that_goes_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct = listener.local_addr().unwrap();
+        let store = crate::store::Store::open(&dir.path().join("hub.db")).unwrap();
+        let app = hub::router(hub::Hub::new(store).unwrap(), "tok".into());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let through = front.local_addr().unwrap();
+        let open = gate(front, direct);
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let ctx = |at: std::net::SocketAddr| {
+            let base = format!("http://{at}");
+            let args = ["agent-fleet", "--hub", &base, "--token-file"];
+            let mut args = args.to_vec();
+            args.extend([token.to_str().unwrap(), "follow", "x"]);
+            Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths {
+                    dir: dir.path().to_path_buf(),
+                },
+            }
+        };
+        let (waiter, writer) = (ctx(through), ctx(direct));
+        let write = async |body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: ROOT.into(),
+            };
+            let e = Envelope::new(actor, "s", body).task("task:s/q");
+            writer.client().unwrap().write_unspooled(&e).await.unwrap();
+            e.id
+        };
+        let other = || {
+            Known::AgentRole(event::AgentRole {
+                agent: ROOT.into(),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            })
+        };
+        let first = write(other()).await;
+        let soon = Duration::from_millis(300);
+        let limit = Duration::from_secs(30);
+
+        // Another event is no news: held to the limit.
+        let started = std::time::Instant::now();
+        let (news, _) = tokio::join!(wait_for_news(&waiter, Some(&first), 2 * soon), async {
+            write(other()).await
+        });
+        assert!(!news && started.elapsed() >= 2 * soon);
+
+        // News during the wait ends it.
+        let started = std::time::Instant::now();
+        let (news, asked) = tokio::join!(wait_for_news(&waiter, Some(&first), limit), async {
+            tokio::time::sleep(soon).await;
+            write(question("q?")).await
+        });
+        assert!(news && started.elapsed() < RETRY);
+
+        // The hub goes away during the wait: back to the caller after a pause, not held.
+        let started = std::time::Instant::now();
+        let (news, _) = tokio::join!(wait_for_news(&waiter, Some(&asked), limit), async {
+            tokio::time::sleep(soon).await;
+            open.abort();
+        });
+        assert!(!news && started.elapsed() < 2 * RETRY);
+
+        // What was written while it was away ends the first wait after it is back.
+        write(question("and?")).await;
+        let front = tokio::net::TcpListener::bind(through).await.unwrap();
+        let open = gate(front, direct);
+        assert!(wait_for_news(&waiter, Some(&asked), limit).await);
+        open.abort();
+        server.abort();
+    }
+
     #[test]
     fn a_chat_id_is_the_end_of_its_thread_and_the_person_s_words_stay_apart() {
         let thread = |k: &str| {
             (k == "T3CODE_THREAD_ID").then(|| "01890000-aaaa-7bbb-8ccc-0123456789AB".to_string())
         };
         assert_eq!(chat_id(thread), "0123456789ab");
+        let pane = |k: &str| thread(k).or_else(|| (k == "TMUX_PANE").then(|| "%1".into()));
+        assert_ne!(chat_id(pane), "0123456789ab");
         let text = task_text("o/r", "fix  it", Some("in src/a.rs"));
         assert!(text.contains("The person said:\nfix  it\n\nAdded by the chat's agent"));
     }

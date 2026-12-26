@@ -245,6 +245,8 @@ pub(crate) struct Host {
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
     pub(crate) restarts: Mutex<restart::Runs>,
+    /// The agents a program was started for since the start records were last looked at.
+    programs_started: Mutex<std::collections::BTreeSet<String>>,
     /// Guarded work a restart does not stop (a detached gate being followed, #1412).
     parked: Mutex<std::collections::BTreeSet<String>>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
@@ -676,6 +678,7 @@ impl Host {
             fetches: Default::default(),
             wake: Notify::new(),
             restarts,
+            programs_started: Mutex::default(),
             parked: Mutex::default(),
             typing: Default::default(),
             quiet: Default::default(),
@@ -1089,6 +1092,9 @@ impl Host {
             self.note_session(&agent, pane, a, asked);
             if self.owes_up(&agent) {
                 self.born_again(pane, a).await;
+            }
+            if !self.cfg.mux.has_processes(pane) {
+                continue;
             }
             let target = json!({ "pane_id": pane });
             let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
@@ -1777,6 +1783,9 @@ impl Host {
         let mut tops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for a in list["agents"].as_array().into_iter().flatten() {
             let pane = a["pane_id"].as_str().unwrap_or_default();
+            if !self.cfg.mux.has_processes(pane) {
+                continue;
+            }
             let cwd = a["foreground_cwd"]
                 .as_str()
                 .or(a["cwd"].as_str())
@@ -4391,7 +4400,8 @@ pub(crate) mod tests {
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            mux: crate::mux::Mux::herdr(sock),
+            // As `agent-fleet host` builds it: a test that writes a seat file first gets both.
+            mux: crate::mux::Mux::herdr(sock).with_seat(dir, "s", "i"),
             replica: dir.join("replica.db"),
             data_dir: dir.to_path_buf(),
             repos: Vec::new(),

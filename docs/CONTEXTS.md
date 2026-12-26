@@ -13,6 +13,7 @@ the others ask it and do not write it again. The file list is the
 | Spawns and handoffs | a request and its one answer, the trees it names; a profile held back because its agents never start | `Spawn::trees`, `landed`, `fleet_made`, `stands`; `handoff::next`; `State::profile_held`, `stall::next_breaker` |
 | Goals | what the fleet works towards: a goal's phase, lead, words and versions, the change asked for, its tasks' numbers, what waits for the person and its marks. Other contexts tell it what happened through `State::goals_hear` | `state/goals.rs`: who may change the words `words_rule`; numbers and marks `state/goals/marks.rs` |
 | Decisions | which answers and notes are decisions, and which holds. Read off the log, never kept in `State` | `decisions::Book::holds` (`state/decisions.rs`) |
+| Coordinator's seat | where the coordinator sits when not in the host's multiplexer, and whether the fleet may start one itself (#2227) | `seat::read`, `seat::may_start_coordinator` |
 | Tells | a message until it is read | `state/mail.rs` in the fold, `tell.rs` on the host |
 | Tokens | what a task or an agent spent; a total only grows | `state/tokens.rs` in the fold, `tokens.rs` on the host |
 | Lead load | what waits on a lead, when a reply settles it, when a lead is over its limits | `state/load.rs` in the fold, `lead_advice.rs` |
@@ -20,7 +21,7 @@ the others ask it and do not write it again. The file list is the
 | Platform | how one operating system answers; not every question stands there yet (`tests/platform_names.txt` counts the rest) | the functions of `platform.rs`, `FACTS` |
 | Agent programs | what is true of one program; not every answer stands there yet (`tests/program_names.txt` counts the rest) | `Program::of`, `Program::of_process`; a key's provider: `provider::of` |
 | Processes | what may be stopped | `proof.rs` |
-| Forge | whether a repository is on GitHub, and so whether `gh` is asked | `forge::for_proof` before a delete, `forge::to_ask` otherwise; every `gh` command is made by `gh::command` |
+| Forge | whether a repository is on GitHub, and so whether `gh` is asked | `forge::for_proof` before a delete, `forge::to_ask` otherwise; every `gh` command is made by `github::command` (`src/forge/github.rs`) |
 | Disk sweep | what goes and who hears of what stays; a reason to keep is made with its class (`sweep::Class`); only the words of a repository's own `retire` script are classed by their text (`Keep::hook_said`) | `sweep::Keep`, `sweep::select_told` |
 
 ## One word, several meanings

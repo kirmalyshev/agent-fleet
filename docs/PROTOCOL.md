@@ -818,14 +818,14 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept` (every size as written, measured or not: for a page from before), `high` (of them, what was counted before shared files were left out), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day` (with `high_cleanups`, those of the day's cleanups that are in `high`), and `cuts` (the same bytes by day, host, repository, whether a sweep wrote them and whether they are in `high` (`high`, left out when not), with cleanups, the largest one, `kinds` as `disk.freed` records name them and `unrecorded`, the bytes none accounts for beyond the rounding of the written size; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new. `measured` is the same report of only the measured bytes (#2102), the one the card and `stats --disk` show: what a record names as `measured=<bytes>` after a freed size (the disk blocks that came free, where no clone shares them: ext2, ext3, ext4 and tmpfs on Linux, never macOS; every pass writes it after each size, 0 where nothing was measured, and never counts Docker's own figure or the disk's difference around a repository's `clean`), and, before 2027-01-01, the tree of a retire's answer with `unshared` from a host none of whose retires name a path under `/Users/`. `mac_cleanups` counts by day the unmarked cleanups of the other hosts, whose sizes are in no measured sum |
 | `GET` | `/did` | what the fleet did (#2008), read off the log: `today`, `since` (the first day `merges`, `reviews`, `asked_operator`, `asked_leads` are recorded), `prs` (each `{repo, pr, merged, ready_min, reviewed, sent_back}`: merged by `merge.done` or `pr.state`, reviewed by a `CHANGES` tell, a `review.posted` or a `merge.done`, `sent_back` by a `CHANGES` tell, `ready_min` from the first `READY` tell) and `questions` (`{day, lead, n}`; `lead` null: an agent's `ask.raised` to the operator; else an `ASK`/`QUESTION` tell of one declared no lead to one an agent reports to, or an `ask.raised` to one, under the name now of the lead declared of a lead level: that one, else the first above it, else `Others`) and `waits` (`{day, on, lead, seconds}`, `lead`: the one that waited leads others: the time an agent was up, had a task that had not ended and was `idle`, `done` or `blocked`; `on` is the first of `operator` (its open question), `ci` (pending checks of its PR, which is the PR its tells first named), `lead` (its open question card to one, or a tell that waits on its lead as `agent-fleet leads` counts it, unsettled by a tell or the lead's `review.verdict` and with no merge), else `unknown`; nothing for one `idle` or `done` whose last tell is a `DONE` or whose PRs are all merged or closed, until its next task). `answers` (`{open, days}`, each `{day, answered, back}`): the operator's questions by the day they closed, `answered` by an `ask.answered` or by a withdrawal that records an answer in chat (`answer`, else a `reason` that speaks of a chat), `back` by another withdrawal, none for one whose `reason` says it was replaced; `open` is those not closed now. Absent from a hub from before, whose `questions` to the operator are every card raised. UTC days; the reader picks the period. Token as for `/disk` |
 | `GET` | `/kept` | `State.sweep_kept`: the newest record of each host and path disk sweeps kept (`at`, `first`?, `host`, `path`, `reason`, `bytes`?), oldest report first; the board's Worktrees tab reads it |
-| `GET` | `/assess` | the finished tasks as `assess` reads them (#2198): title, repository, start, end at the merge or completion, `--expect`, pull requests, issue; `?repo=owner/name` gives that repository's alone |
+| `GET` | `/assess` | the finished tasks as `assess` reads them (#2198): title, repository, start, end at the merge or completion, `--expect`, pull requests, issue; `?repo=owner/name` gives that repository's alone; after 5 min the old answer is given once more while they are read again |
 | `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
 
 A task found done already or needless is answered, not started: the root coordinator sends `msg.sent` to `human:board`, kind `DONE`, `ref` the task's `press:` ref or event id, at most 300 characters (#1902). It is mail to nobody: the fold keeps the words on the task's `phase` (`open` → `answered`, the end), the line reads `Answered` with them, and its `outcome` is `answered`. The hub answers `409` for another sender or kind, an unknown task, one an agent has taken on, or one that has ended; the first answer stands. A hub from before refuses it (`400`, not an agent id).
 
 `given` also leaves out what the operator cleared, and a task whose `outcome` has been `done` for 10 minutes, or `answered` for a day (the work's `finished_at`, set by the fold and cleared when the work goes on). An answered line's `since` is the answer's time.
 
-**A task from a chat** (#2192). `agent-fleet hand-in` writes, as `agent:<host>/chat/<id>` (the last 12 letters and digits of the thread's id), a `msg.sent` to `coordinator`, kind `TASK`, `ref` `chat:<id>`; the text holds the repository, the person's words as said and, apart from them, what the chat's agent added. The fold follows it as a board task and keeps the chat on `given_work.chat`. It carries no `press:` and counts as nobody's approval. Its report is the board answer with these differences: at most 2000 characters, taken once, also with agents linked and after their work ended. Nothing is mailed to the chat, which is never up: `agent-fleet follow` reads the state for the open questions of the linked agents and for the report, and the log for a report whose task is no longer kept. They are not in the board's `given.sent`. Chat tasks are kept up to 64 of their own, beside the board's 64, past the end of their tell until the report. `hand-in` first reads `/schema` and refuses a hub that does not know `given_work.chat`; a hub from before takes such a `TASK` as a plain tell and refuses the report. No new event type or field.
+**A task from a chat** (#2192). `agent-fleet hand-in` writes, as `agent:<host>/chat/<id>` (the last 12 letters and digits of the thread's id), a `msg.sent` to `coordinator`, kind `TASK`, `ref` `chat:<id>`; the text holds the repository, the person's words as said and, apart from them, what the chat's agent added. The fold follows it as a board task and keeps the chat on `given_work.chat`. It carries no `press:` and counts as nobody's approval. Its report is the board answer with these differences: at most 2000 characters, taken once, also with agents linked and after their work ended. Nothing is mailed to the chat, which is never up: `agent-fleet follow` reads the state for the open questions of the linked agents and for the report, and the log for a report whose task is no longer kept. They are not in the board's `given.sent`. `follow` tells only what waits on the operator: an ask of a linked agent or task, or a card that passes one on; it waits on `/events/stream` and reads the state after an event that can be news. Words may come from the standard input (`hand-in -`, `tell … -`, `ask withdraw --answer -`). A chat calls a task off with a `CHANGES` tell to `coordinator` naming it; the CLI refuses that for a reported task, with the report. `hand-in` takes no thread id where a pane mark is set (#2227). Chat tasks are kept up to 64 of their own, beside the board's 64, past the end of their tell until the report. `hand-in` first reads `/schema` and refuses a hub that does not know `given_work.chat`; a hub from before takes such a `TASK` as a plain tell and refuses the report. No new event type or field.
 
 **The work of a board task.** The `TASK`'s event id names it, and so does the `press:` ref it
 carries (#1971). A `msg.sent` of kind `GO` whose
@@ -1090,7 +1090,7 @@ digest folds (`digested` reads), so every member can end read without the digest
 Such a digest stands for nothing — it is spent — and never rings, first time or again, nor
 dead-letters (#456).
 
-A scheduler-run `agent-fleet coordinator tick` wakes the coordinator through an ordinary tell:
+`agent-fleet coordinator tick`, run by the host or a scheduler, wakes the coordinator through an ordinary tell:
 the host actor writes `msg.sent` to `coordinator` with kind `TICK` and ref `coordinator.tick`
 when its machine-local snapshot differs from the previous run. The snapshot file is an execution
 detail, not protocol state; the tell is the whole wake. The file is replaced only when that tell
@@ -1555,15 +1555,16 @@ sha, over merges of the last 7 days); two lists of PRs, oldest first; and the se
 agents spawned for the project spent `done` or `idle` while up, since UTC midnight. The tui
 reads `/flow` only while its Flow tab is shown, at most every 5 minutes, and so does the board. The hub reads only the last 7 days of the log (an id range) and serves one fold for 60 s to every caller, so a PR whose first READY, or an agent whose spawn, is older than 7 days has no lead time or project. No split by release mode yet: no such mode exists in the config.
 
-The two lists are of open PRs that have a READY, judged at its newest sha (#2126). `waiting`
+The two lists are of open PRs that have a READY, judged at its newest sha (#2126): the bound
+implementer's, or with none bound the newest one of a lead or the root that wrote the PR (#2139). `waiting`
 (for a review): no kept verdict and no posted review there; each `Ready` (no reviewer; the reason
 when the lifecycle is `Gone`) or `InReview`. `to_merge`: the kept verdict there is `READY`, the
 one `merge` reads, or GitHub's decision is `approved` (`merge` itself still wants the verdict).
 A standing `CHANGES` and a draft are in neither. GitHub's draft mark and decision come from
 `pr.state` and count only when its head is the READY sha; `changes_requested` puts a PR in
 neither list unless a new READY answered a `CHANGES` of the log. Each row carries the title of the
-PR's task when the log has one, the author agent, and who reviews or approved. A PR whose only
-READY is a lead's or the root's binds no implementer and is in neither list.
+PR's task when the log has one, the author agent, and who reviews or approved. A READY that
+names no sha puts a PR in neither list.
 
 `agent-fleet stats [--since 14d] [--by profile|kind] [--json]` is the scorecard: one row per
 routing profile (or agent program, from `agent.up`), read off the log by `src/scorecard.rs`. Spawns
@@ -1642,6 +1643,9 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `resource.released`; a host starting to watch a lock first releases it in full, so nothing it
   missed while down survives. The host only reads: the scripts keep doing the locking.
 
+  `agent-fleet run --heavy --list` prints what runs, who waits and what holds the next one. The
+  ticket of a waiter that was stopped is set aside (`heavy.left/`) until 5 minutes after its last look (each look stamps the ticket): it admits nothing
+  and blocks nobody, and the same command from the same tree takes its place back.
   `agent-fleet run --heavy` queues on one machine-wide lock of this shape: `<data root>/heavy`,
   next to `instances/`, shared by every fleet instance on the machine, which its host reports as
   `heavy` whenever the machine's root fleet.toml — the default instance's config dir — sets
@@ -3396,7 +3400,12 @@ with it, where a lone `kill` of the child used to orphan them. The `retire` hook
 the caller's process group instead: a signal sent to the caller's group (a Ctrl-C on
 `agent-fleet retire`) reaches it too, so an interrupted retire leaves no hook still holding
 the lock fd — and its timeout can only kill the hook itself. `[merge]` for `agent-fleet merge` (see Merging),
-`[vars]` for extra tokens, `[profiles]` —
+`[vars]` for extra tokens (and, in the machine's file alone, `host_tick = "off"`: the host does
+not run `coordinator tick` itself, which it else does every 5 minutes on the coordinator's machine,
+or with none up the hub's; with more than 8 repositories the interval grows with their number. A
+machine with no snapshot takes what it sees as its baseline, but for PRs that fail or conflict. A
+change line of a `TICK` that another machine told within two intervals is taken into the snapshot
+and not told again), `[profiles]` —
 a `kind` (the `agent.start` program), `args`, `unset_env`, `env` and `env_file`, a `prefix` for agent
 names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional profile-level
 `host` pin, an optional `review` profile (see Reviewer at READY) with its `review_ready`
@@ -4078,7 +4087,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    (with `prs` on) reads the same of the default branch of each connected repository whose
    effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
    the last green, the first and newest failed commit and the jobs waited for, again only for a new episode or once the tell has left
-   the mail.
+   the mail. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
+   last green run, scheduled or by hand (`workflow_dispatch`), rings the same agents once; so do three finished runs in a
+   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
    GitHub refuses a conflicting merge itself), or the conflict is only in built files and is
    rebuilt (#1459). A repository opts in with `.agent-fleet/rebuild.sh` on its base branch:

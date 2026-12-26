@@ -5,6 +5,7 @@ pub(crate) mod assess;
 pub(crate) mod chat;
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
+pub(crate) mod found;
 pub(crate) mod gate;
 pub(crate) mod kill;
 pub(crate) mod leads;
@@ -59,6 +60,32 @@ pub(crate) struct Cli {
     pub(crate) host_name: Option<String>,
     #[command(subcommand)]
     pub(crate) cmd: Cmd,
+}
+
+impl Cli {
+    /// The global flags as given, for a command this one starts, but for `--as`: each caller
+    /// says whose that command is. A new global flag is added here.
+    pub(crate) fn passed_on(&self) -> Vec<String> {
+        let mut v = vec![
+            "--instance".into(),
+            self.instance.clone(),
+            "--project".into(),
+            self.project.clone(),
+        ];
+        for (flag, val) in [
+            ("--hub", self.hub.clone()),
+            (
+                "--token-file",
+                self.token_file.as_ref().map(|p| p.display().to_string()),
+            ),
+            ("--host-name", self.host_name.clone()),
+        ] {
+            if let Some(val) = val {
+                v.extend([flag.to_string(), val]);
+            }
+        }
+        v
+    }
 }
 
 #[derive(Subcommand)]
@@ -157,6 +184,12 @@ pub(crate) enum Cmd {
     },
     /// What every agent is doing.
     Ps,
+    /// The agents that run already and the fleet does not know: T3 Code's chats and the programs
+    /// the hosts' scan sees. It only reads, and prints no text of a chat.
+    Found {
+        #[arg(long)]
+        json: bool,
+    },
     /// What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last.
     Top,
     /// Print what is on an agent's screen, without opening its window. It only reads, and for
@@ -385,8 +418,13 @@ pub(crate) enum Cmd {
         /// heavy job may run in the foreground.
         #[arg(long, required_unless_present = "heavy")]
         detach: bool,
+        /// With `--heavy`: print the queue instead: what runs, who waits and what holds the
+        /// next one.
+        #[arg(long, requires = "heavy", conflicts_with_all = ["detach", "cmd"])]
+        list: bool,
         /// The command to run, after `--`.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        // No `allow_hyphen_values`: an unknown flag here would be queued as a command.
+        #[arg(required_unless_present = "list", trailing_var_arg = true)]
         cmd: Vec<String>,
     },
     /// Hooks for agent harnesses.
@@ -414,6 +452,7 @@ pub(crate) enum Cmd {
         /// What the chat's agent adds (files, guesses, a summary), kept apart from the words.
         #[arg(long)]
         note: Option<String>,
+        /// `-` reads them from the standard input.
         #[arg(required = true)]
         words: Vec<String>,
     },
@@ -1220,7 +1259,7 @@ pub(crate) enum AskCmd {
         #[arg(long)]
         reason: String,
         /// What the operator answered in chat, when that is why. It is kept in the record and
-        /// decides nothing by itself.
+        /// decides nothing by itself. `-` reads it from the standard input.
         #[arg(long)]
         answer: Option<String>,
     },
@@ -1847,5 +1886,28 @@ mod tests {
         assert!(
             Cli::try_parse_from(["agent-fleet", "hook", "signal", "--bogus", "x", "-f"]).is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod run_flags {
+    #[test]
+    fn an_unknown_flag_of_run_is_refused_and_the_commands_own_pass() {
+        let parse = |line: &str| super::Cli::try_parse_from(line.split(' '));
+        for ok in [
+            "agent-fleet run --heavy -- cargo test --release",
+            "agent-fleet run --heavy cargo test --release",
+            "agent-fleet run --heavy --list",
+        ] {
+            assert!(parse(ok).is_ok(), "{ok}");
+        }
+        for refused in [
+            "agent-fleet run --heavy --lsit",
+            "agent-fleet run --heavy --verbose cargo test",
+            "agent-fleet run --heavy --list cargo",
+            "agent-fleet run --detach --list",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
     }
 }

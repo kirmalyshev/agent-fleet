@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::event::{Level, MsgSent};
 
 mod filters;
+pub mod night;
 
 /// One workflow with a failure on the branch that no newer commit has passed.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +111,8 @@ pub struct Ci {
     pub dropped: Vec<Dropped>,
     /// What was not read, where a failure could hide: said by whoever asked.
     pub unread: Vec<String>,
+    /// Scheduled runs with something to say; only [`read_gated`] reads them.
+    pub nights: Vec<night::Night>,
 }
 
 /// How many push runs are listed; older ones are not looked at.
@@ -152,7 +155,9 @@ impl Cache {
             Some(v) => v,
             None => {
                 let path = format!("repos/{repo}/actions/runs/{id}/jobs?per_page=100");
-                let out = crate::gh::text(bin, &["api", &path]).await.ok()?;
+                let out = crate::forge::github::text(bin, &["api", &path])
+                    .await
+                    .ok()?;
                 serde_json::from_str(&out).ok()?
             }
         };
@@ -303,7 +308,7 @@ async fn required(
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let context = |c: &Value| c["context"].as_str().map(String::from);
     let at = format!("repos/{repo}/branches/{branch}");
-    let v = json(crate::gh::text(bin, &["api", &at]).await?)?;
+    let v = json(crate::forge::github::text(bin, &["api", &at]).await?)?;
     let p = &v["protection"]["required_status_checks"];
     let mut any = false;
     let mut names = BTreeSet::new();
@@ -317,7 +322,7 @@ async fn required(
         return Ok((any, names));
     }
     let at = format!("repos/{repo}/rules/branches/{branch}");
-    match crate::gh::text(bin, &["api", &at]).await {
+    match crate::forge::github::text(bin, &["api", &at]).await {
         Ok(out) => {
             let rules = list(&json(out)?);
             let status = rules
@@ -358,7 +363,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         let mut all = vec!["run", "list", "-R", repo, "--limit", &limit];
         all.extend(args);
         all.extend(extra.iter().map(String::as_str));
-        let out = crate::gh::text(bin, &all).await?;
+        let out = crate::forge::github::text(bin, &all).await?;
         serde_json::from_str::<Value>(&out).context("gh run list: bad JSON")
     };
     let push = runs(
@@ -445,6 +450,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         red: judge(&push, &pulls, &jobs),
         dropped,
         unread,
+        nights: Vec::new(),
     })
 }
 
@@ -457,9 +463,15 @@ pub async fn read_gated(
     cache: &Cache,
 ) -> Result<Option<(String, Ci)>> {
     let path = format!("repos/{repo}");
-    let branch = crate::gh::text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
+    let branch =
+        crate::forge::github::text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
     let branch = branch.trim().to_string();
-    let ci = read(bin, repo, &branch, cache).await?;
+    let mut ci = read(bin, repo, &branch, cache).await?;
+    // #2254: a red night holds nothing, so only this reads them, not a merge.
+    match night::read(bin, repo, &branch, cache).await {
+        Ok(nights) => ci.nights = nights,
+        Err(e) => ci.unread.push(format!("scheduled runs: {e:#}")),
+    }
     // The config is read only when there is something to say.
     if ci == Ci::default()
         || crate::merge::config(bin, repo, &branch, machine)
@@ -530,7 +542,7 @@ async fn gone_past(
     let base_ref = crate::merge::enc(base);
     let compare = format!("repos/{repo}/compare/{base_ref}...{head}");
     let jq = ".files[] | [.filename, .previous_filename] | @json";
-    let out = crate::gh::text(bin, &["api", &compare, "--jq", jq]).await?;
+    let out = crate::forge::github::text(bin, &["api", &compare, "--jq", jq]).await?;
     let mut files = Vec::new();
     for line in out.lines().filter(|l| !l.trim().is_empty()) {
         let (name, before): (String, Option<String>) =
@@ -546,7 +558,7 @@ async fn gone_past(
     let folder = format!("repos/{repo}/contents/.github/workflows");
     let at = format!("{folder}?ref={base_ref}");
     let jq = ".[] | select(.type == \"file\") | .name";
-    let out = crate::gh::text(bin, &["api", &at, "--jq", jq]).await?;
+    let out = crate::forge::github::text(bin, &["api", &at, "--jq", jq]).await?;
     let mut texts = Vec::new();
     for name in out
         .lines()
@@ -554,7 +566,7 @@ async fn gone_past(
     {
         let file = format!("{folder}/{}?ref={base_ref}", crate::merge::enc(name));
         let accept = "Accept: application/vnd.github.raw+json";
-        texts.push(crate::gh::text(bin, &["api", "-H", accept, &file]).await?);
+        texts.push(crate::forge::github::text(bin, &["api", "-H", accept, &file]).await?);
     }
     let workflows: Vec<_> = texts.iter().map(|t| filters::read(t)).collect();
     Ok(reds
@@ -577,6 +589,20 @@ async fn gone_past(
             })
         })
         .collect())
+}
+
+/// The root and `repo`'s up leads: who hears of a red branch.
+fn recipients<'a>(s: &'a crate::state::State, repo: &str) -> BTreeSet<&'a str> {
+    let leads = s
+        .roles
+        .iter()
+        .filter(|(id, r)| {
+            matches!(r.level, Level::DomainLead | Level::ImplementationLead)
+                && s.agents.contains_key(id.as_str())
+                && s.leads_repo(id, repo) != Some(false)
+        })
+        .map(|(id, _)| id.as_str());
+    s.coordinator().into_iter().chain(leads).collect()
 }
 
 /// Whether `to` has the `CHECKS` tell of `reference` with all of `marks`, in its mail or spooled.
@@ -655,16 +681,7 @@ pub fn rings(
     spooled: &[MsgSent],
 ) -> Vec<MsgSent> {
     let reference = format!("{repo}@{branch}");
-    let leads = s
-        .roles
-        .iter()
-        .filter(|(id, r)| {
-            matches!(r.level, Level::DomainLead | Level::ImplementationLead)
-                && s.agents.contains_key(id.as_str())
-                && s.leads_repo(id, repo) != Some(false)
-        })
-        .map(|(id, _)| id.as_str());
-    let to: std::collections::BTreeSet<&str> = s.coordinator().into_iter().chain(leads).collect();
+    let to = recipients(s, repo);
     let mut out = Vec::new();
     for red in reds {
         let text = format!(
@@ -946,6 +963,7 @@ mod tests {
                 r#"#!/bin/sh
 case "$*" in
   "api repos/o/r --jq .default_branch") echo main ;;
+  *"--event schedule"*) echo '[]' ;;
   *"--event push"*) echo '[{{"workflowName":"ci","conclusion":"failure","headSha":"cccccccccc","databaseId":3}}]' ;;
   *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
   *contents*) cat {} 2>/dev/null || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
@@ -1001,6 +1019,7 @@ esac
             format!(
                 r#"#!/bin/sh
 case "$*" in
+  *"--event schedule"*) echo '[]' ;;
   *"--event push"*) echo '[{{"workflowName":"ci","conclusion":"failure","headSha":"cccccccccc","databaseId":3}}]' ;;
   *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
   "api repos/o/r/branches/main") echo '{none}' ;;
@@ -1190,6 +1209,7 @@ esac
             let script = format!(
                 r#"#!/bin/sh
 case "$*" in
+  *"--event schedule"*) echo '[]' ;;
   *"--event push"*) cat {at}/push ;;
   *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
   "api repos/o/r/branches/main") echo '{{"protection":{{"required_status_checks":{{"contexts":["build"]}}}}}}' ;;
@@ -1333,6 +1353,7 @@ esac
             format!(
                 r#"#!/bin/sh
 case "$*" in
+  *"--event schedule"*) echo '[]' ;;
   *"--event push"*) echo '{push}' ;;
   *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
   *runs/4/jobs*) echo '{dropped}' ;;
