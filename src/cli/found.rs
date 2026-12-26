@@ -17,7 +17,7 @@ struct Found {
     /// Where it is, in words only `source` reads: a chat's id, or `host:pid`.
     id: String,
     /// With `started`, the attempt a process is: a pid is used again. On a chat: its own
-    /// program, proven by the chat's id in that program's environment.
+    /// program (`own_of`).
     process: Option<Process>,
     host: String,
     program: String,
@@ -189,13 +189,50 @@ fn branch_of(dir: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// Each source on its own: one that fails is named and the others still answer. `thread_of`
-/// is the T3 Code chat a process of this machine says it belongs to.
+/// The variables a terminal program gives what runs in its panes.
+const PANE_MARKS: [&str; 3] = ["TMUX_PANE", "HERDR_PANE_ID", "ORCA_PANE_KEY"];
+
+/// For each chat of `chats` (id, program), the one process of this machine that is its own.
+/// The chat's id in an environment is inherited, by every window of a terminal program started
+/// from the chat too, so it proves nothing alone: the process must be in no such pane, run the
+/// chat's program, and be the only one of which all this is true.
+fn own_of<'a>(
+    chats: impl Iterator<Item = (&'a str, &'a str)>,
+    processes: &[Found],
+    here: &str,
+    env: impl Fn(u32, &str) -> Option<String>,
+) -> BTreeMap<String, String> {
+    let of_a_chat: Vec<(String, &Found)> = processes
+        .iter()
+        .filter(|p| p.host == here)
+        .filter_map(|p| {
+            let pid = p.process.as_ref()?.pid;
+            if PANE_MARKS.iter().any(|m| env(pid, m).is_some()) {
+                return None;
+            }
+            Some((env(pid, "T3CODE_THREAD_ID")?, p))
+        })
+        .collect();
+    chats
+        .filter_map(|(id, program)| {
+            let mut own = of_a_chat
+                .iter()
+                .filter(|(thread, p)| thread == id && p.program == program);
+            match (own.next(), own.next()) {
+                (Some((_, p)), None) => Some((id.to_string(), p.id.clone())),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Each source on its own: one that fails is named and the others still answer. `env` reads a
+/// variable of a process of this machine.
 fn gather(
     state: Result<State>,
     chats: Option<Result<Chats>>,
     here: &str,
-    thread_of: impl Fn(u32) -> Option<String>,
+    env: impl Fn(u32, &str) -> Option<String>,
 ) -> Report {
     let missing = |source, why: String| Missing { source, why };
     let mut found: Vec<Found> = Vec::new();
@@ -216,21 +253,22 @@ fn gather(
     }
     let state = match state {
         Ok(s) => {
-            for mut p in processes(&s) {
-                let pid = p.process.as_ref().map(|p| p.pid);
-                let thread = pid.filter(|_| p.host == here).and_then(&thread_of);
-                // The fleet's own chat's program: that chat is not listed, nor is this.
-                if thread.as_ref().is_some_and(|t| own.contains(t)) {
+            let mut scanned: Vec<Found> = processes(&s).collect();
+            let chats = found.iter().map(|c| (c.id.as_str(), c.program.as_str()));
+            let own_chats = own.iter().map(|(t, p)| (t.as_str(), p.as_str()));
+            let proven = own_of(chats.chain(own_chats), &scanned, here, env);
+            // Nothing the scan found is dropped without that proof.
+            for (chat, process) in proven {
+                let Some(at) = scanned.iter().position(|p| p.id == process) else {
                     continue;
-                }
-                let chat = found
-                    .iter_mut()
-                    .find(|c| c.source == "t3code" && Some(&c.id) == thread.as_ref());
-                match chat {
-                    Some(chat) => chat.process = chat.process.take().or(p.process.take()),
-                    None => found.push(p),
+                };
+                let p = scanned.remove(at);
+                // A listed chat takes its program; the fleet's own is not listed, nor is this.
+                if let Some(c) = found.iter_mut().find(|c| c.id == chat) {
+                    c.process = p.process;
                 }
             }
+            found.extend(scanned);
             Some(s)
         }
         Err(e) => {
@@ -340,8 +378,7 @@ async fn chats(ctx: &Ctx) -> Option<Result<Chats>> {
 
 pub(crate) async fn run(ctx: &Ctx, json: bool) -> Result<()> {
     let state = async { ctx.client()?.state().await }.await;
-    let thread_of = |pid| scan::env_value(pid, "T3CODE_THREAD_ID");
-    let report = gather(state, chats(ctx).await, &ctx.host_name(), thread_of);
+    let report = gather(state, chats(ctx).await, &ctx.host_name(), scan::env_value);
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -374,7 +411,7 @@ mod tests {
         }))
     }
 
-    fn none(_: u32) -> Option<String> {
+    fn none(_: u32, _: &str) -> Option<String> {
         None
     }
 
@@ -449,24 +486,58 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_and_the_program_that_names_it_are_one_agent() {
-        let gathered = |own: &str, here: &str| {
+    fn a_chat_takes_only_the_one_process_that_can_be_its_own() {
+        // `pids` carry the chat's id; `pane` is in a tmux window as well.
+        let gathered = |own: bool, here: &str, pids: &[u32], pane: Option<u32>| {
+            let mut c = chat("c", "/x", "t");
+            c.program = "codex".into();
             let chats = Chats {
-                listed: vec![chat("c", "/x", "t")],
-                own: vec![own.into()],
+                listed: if own { Vec::new() } else { vec![c] },
+                own: if own {
+                    vec![("c".into(), "codex".into())]
+                } else {
+                    Vec::new()
+                },
                 unread: Vec::new(),
             };
-            let thread_of = |_| Some("c".to_string());
-            gather(Ok(scanned("h", 7, "/x")), Some(Ok(chats)), here, thread_of)
+            let mut s = State::default();
+            for &pid in pids {
+                s.unmanaged.extend(scanned("h", pid, "/x").unmanaged);
+            }
+            let env = |pid: u32, key: &str| match key {
+                "T3CODE_THREAD_ID" => Some("c".to_string()),
+                "TMUX_PANE" if Some(pid) == pane => Some("%1".to_string()),
+                _ => None,
+            };
+            gather(Ok(s), Some(Ok(chats)), here, env)
         };
-        let r = gathered("", "h");
-        assert_eq!(r.found.len(), 1);
+        let ids = |r: Report| r.found.into_iter().map(|e| e.id).collect::<Vec<_>>();
+
+        let r = gathered(false, "h", &[7], None);
         assert_eq!(r.found[0].process.as_ref().map(|p| p.pid), Some(7));
         assert!(r.found[0].shares_folder.is_empty());
+        assert_eq!(ids(r), ["c"]);
+        // In a pane: it may have the id from whoever started the terminal program.
+        assert_eq!(ids(gathered(false, "h", &[7], Some(7))), ["h:7", "c"]);
+        // Two that could be it: neither is taken.
+        assert_eq!(
+            ids(gathered(false, "h", &[7, 8], None)),
+            ["h:7", "h:8", "c"]
+        );
         // Another machine's process: its environment is not this machine's to read.
-        assert_eq!(gathered("", "g").found.len(), 2);
-        // The program of the fleet's own chat.
-        assert_eq!(gathered("c", "h").found.len(), 1);
+        assert_eq!(ids(gathered(false, "g", &[7], None)).len(), 2);
+        // The fleet's own chat, by the same rule.
+        assert!(ids(gathered(true, "h", &[7], None)).is_empty());
+        assert_eq!(ids(gathered(true, "h", &[7, 8], None)), ["h:7", "h:8"]);
+        assert_eq!(ids(gathered(true, "h", &[7], Some(7))), ["h:7"]);
+    }
+
+    #[test]
+    fn a_process_of_another_program_is_not_the_chats() {
+        let chats = listed(vec![chat("c", "/x", "t")]);
+        let env = |_, key: &str| (key == "T3CODE_THREAD_ID").then(|| "c".to_string());
+        let r = gather(Ok(scanned("h", 7, "/x")), chats, "h", env);
+        assert_eq!(r.found.len(), 2, "a codex started from a claude chat");
     }
 
     #[test]

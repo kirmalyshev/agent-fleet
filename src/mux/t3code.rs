@@ -298,8 +298,8 @@ pub(crate) struct Chat {
 #[derive(Debug, Default)]
 pub(crate) struct Chats {
     pub listed: Vec<Chat>,
-    /// The threads of this host's ledger: the fleet's own.
-    pub own: Vec<String>,
+    /// The threads of this host's ledger, the fleet's own, each with the program it runs.
+    pub own: Vec<(String, String)>,
     /// Why a chat that exists is not in `listed`.
     pub unread: Vec<String>,
 }
@@ -553,11 +553,14 @@ impl T3Code {
 
     /// The chats of every project that this host's ledger does not hold. Reads only.
     pub(crate) async fn chats(&self) -> Result<Chats> {
-        let own: Vec<String> = self
+        let own: Vec<(String, String)> = self
             .ledger
             .snapshot()
             .iter()
-            .filter_map(|e| e.life.thread().map(str::to_string))
+            .filter_map(|e| {
+                let thread = e.life.thread()?.to_string();
+                Some((thread, e.kind.clone().unwrap_or_default()))
+            })
             .collect();
         let projects = self.pages("t3_project_list", json!({}), "projects").await?;
         let args = json!({"allProjects": true, "includeSubagents": false});
@@ -568,7 +571,7 @@ impl T3Code {
             let Some(id) = t["threadId"].as_str() else {
                 return Err(anyhow::anyhow!("t3_thread_list: a thread with no id"));
             };
-            if own.iter().any(|o| o == id) {
+            if own.iter().any(|(o, _)| o == id) {
                 continue;
             }
             let read = json!({"threadId": id, "afterPosition": PAST_THE_ITEMS, "limit": 1});
@@ -1501,7 +1504,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         let got = t.chats().await.unwrap();
-        assert_eq!(got.own, ["mine"]);
+        assert_eq!(got.own[0].0, "mine");
         assert_eq!(got.listed.len(), 1, "one unreadable chat hides no other");
         assert!(got.unread[0].starts_with("chat broken not read"), "{got:?}");
         let c = &got.listed[0];
