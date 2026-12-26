@@ -376,7 +376,14 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     let out = home.setup(&[]);
     assert!(out.status.success(), "{out:?}");
     let other = which();
-    assert!(other.contains(&format!("{me} asked for it")), "{other}");
+    assert!(
+        other.contains("by setup or by hand: which of the two is not recorded"),
+        "{other}"
+    );
+    assert!(
+        other.contains(" UTC, ") && other.contains(" ago\n"),
+        "{other}"
+    );
     assert!(!other.contains("setup started it"), "{other}");
 
     let said = home.remove_in_a_terminal();

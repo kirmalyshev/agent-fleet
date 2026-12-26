@@ -1810,11 +1810,19 @@ fn which(
     };
     let since = pane.program.map_or_else(
         || "unknown".to_string(),
-        |p| p.started.format("%Y-%m-%d %H:%M UTC").to_string(),
+        |p| {
+            let at = p.started.format("%Y-%m-%d %H:%M UTC");
+            format!("{at}, {} ago", crate::ui::ago(Utc::now(), p.started))
+        },
     );
     let asked = match known.and_then(|s| start_of(s, id)) {
         _ if pane.typed => "setup started it".to_string(),
         Some((request, _)) if made.asked.as_ref() == Some(request) => "setup started it".into(),
+        // This fleet's own `/me` is `setup` and a person at this computer alike.
+        Some((_, spawn)) if id.strip_suffix("coordinator") == spawn.by.strip_suffix("me") => {
+            "started from this computer, by setup or by hand: which of the two is not recorded"
+                .into()
+        }
         Some((_, spawn)) => format!("{} asked for it", spawn.by),
         None => "who asked for it: unknown".into(),
     };
