@@ -1397,7 +1397,9 @@ mod tests {
     #[test]
     fn a_folder_above_the_repository_does_not_make_it_trusted() {
         let t = tempfile::tempdir().unwrap();
-        let at = |p: &str| t.path().join(p);
+        // A Mac's temporary folder is reached through a symlink; a linked worktree names real paths.
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let at = |p: &str| base.join(p);
         let dir = |p: &str| std::fs::create_dir_all(at(p)).unwrap();
         let file = |p: &str, text: &str| std::fs::write(at(p), text).unwrap();
         let link = |tree: &str, gitdir: &str, common: &str| {
