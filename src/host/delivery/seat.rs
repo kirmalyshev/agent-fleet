@@ -16,8 +16,9 @@ pub(super) struct Due {
 }
 
 /// The line for `due`: a single tell's own doorbell; more are named, not shown. `program` is
-/// how the chat is to call the fleet.
-fn line(due: &[Due], program: &str) -> String {
+/// how the chat is to call the fleet. A chat with no hook to read its tells (`hooked`) is
+/// told to read every one.
+fn line(due: &[Due], program: &str, hooked: bool) -> String {
     if let [one] = due {
         let m = &one.msg;
         let bell = doorbell(
@@ -27,7 +28,7 @@ fn line(due: &[Due], program: &str) -> String {
             &m.reference,
             &one.text,
             &one.id,
-            one.cycle.is_some(),
+            !hooked || one.cycle.is_some(),
         );
         // Only the fleet's own end of the line, not the tell's words.
         return match bell.strip_suffix("; run agent-fleet read)") {
@@ -108,7 +109,7 @@ impl Host {
             return;
         };
         let to = first.key.to.clone();
-        let text = line(&left, &self.cfg.mux.chat_command());
+        let text = line(&left, &self.cfg.mux.chat_command(), seat);
         // A restart would cut the send and its record apart.
         let Some(_busy) = self.ring_guard(format!("doorbell {}", first.id)) else {
             return;
