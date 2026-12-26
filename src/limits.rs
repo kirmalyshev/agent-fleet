@@ -19,7 +19,7 @@ use crate::platform::{GroupLimits, groups};
 mod outside;
 pub(crate) use outside::{DEV_SERVICE, leave, start_outside};
 mod word;
-pub(crate) use word::word;
+pub(crate) use word::{has_job, job_ended, note_job, sweep_jobs, word};
 
 const GB: u64 = 1 << 30;
 const MB: u64 = 1 << 20;

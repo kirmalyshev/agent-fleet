@@ -419,6 +419,10 @@ pub(crate) mod groups {
 
     /// `program --user args`, ended after [`CALL`].
     fn bounded(program: &str, args: &[&str]) -> Result<String> {
+        bounded_within(program, args, CALL)
+    }
+
+    fn bounded_within(program: &str, args: &[&str], within: Duration) -> Result<String> {
         let mut child = Command::new(program)
             .arg("--user")
             .args(args)
@@ -428,7 +432,7 @@ pub(crate) mod groups {
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("run {program}"))?;
-        let deadline = Instant::now() + CALL;
+        let deadline = Instant::now() + within;
         while child
             .try_wait()
             .with_context(|| format!("wait for {program}"))?
@@ -438,7 +442,7 @@ pub(crate) mod groups {
                 // The child started above; its end is waited for below.
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("{program} did not answer in {CALL:?}");
+                bail!("{program} did not answer in {within:?}");
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -465,6 +469,36 @@ pub(crate) mod groups {
             "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{}.slice",
             slice.split_once('-')?.0
         ))
+    }
+
+    /// The scope of an agent's command this process is in, by name.
+    pub(crate) fn own_command_scope() -> Option<String> {
+        let groups = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        groups
+            .lines()
+            .flat_map(|l| l.split('/'))
+            .find(|part| command_scope(part))
+            .map(str::to_string)
+    }
+
+    /// Whether the manager says it ended `scope` for memory since `since` (unix seconds): its
+    /// journal keeps that when the scope and its files are gone. `false` too when there is no
+    /// journal to read or it does not answer in time: not known. Blocks.
+    pub(crate) fn scope_ended_for_memory(scope: &str, since: i64) -> bool {
+        let unit = format!("USER_UNIT={scope}");
+        let since = format!("--since=@{since}");
+        let ask = [
+            "-q",
+            "-n",
+            "1",
+            "-o",
+            "cat",
+            "_COMM=systemd",
+            unit.as_str(),
+            "UNIT_RESULT=oom-kill",
+            since.as_str(),
+        ];
+        bounded_within("journalctl", &ask, Duration::from_secs(3)).is_ok_and(|out| !out.is_empty())
     }
 
     /// The most memory `slice` has held since the kernel made it.
