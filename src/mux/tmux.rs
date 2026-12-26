@@ -973,6 +973,14 @@ impl Tmux {
                 let (r, _) = self.pane(&s("pane_id")).await?;
                 Ok(json!({ "process_info": { "shell_pid": r.pid, "window_id": r.window } }))
             }
+            // herdr lists its workspaces with their labels; here the window of a pane has one.
+            "pane.window_name" => {
+                let (r, _) = self.pane(&s("pane_id")).await?;
+                let name = self
+                    .run(&["display-message", "-p", "-t", &r.window, "#{window_name}"])
+                    .await?;
+                Ok(json!({ "window_name": name.trim() }))
+            }
             "workspace.create" => self.window_in(&s("cwd"), &s("label")).await,
             "worktree.create" => {
                 let root = crate::scan::herdr_worktrees()
