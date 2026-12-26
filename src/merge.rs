@@ -23,6 +23,7 @@ use crate::fleet_config::MergeConfig as Config;
 use crate::git::{answer as git, scrub_git_env};
 use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
+mod gate_trees;
 mod labels;
 mod rebuild;
 mod serve;
@@ -1014,7 +1015,8 @@ pub(crate) fn is_gate_tree(repo: &str, path: &str) -> bool {
 }
 
 /// Every `merge-gate.base.*` worktree still registered once the repository lock is held is a
-/// crashed gate's, never a live one's. Remove it before making this run's own.
+/// crashed gate's, never a live one's. Remove it before making this run's own. Then the gate
+/// script's own temporary trees that nothing uses (`gate_trees`).
 async fn reap_scratch(checkout: &Path) -> Result<()> {
     let list = git(checkout, &["worktree", "list", "--porcelain"])
         .await
@@ -1037,6 +1039,12 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
                 .map_err(|e| anyhow!("a previous merge gate's {} is left: {e}", path.display()))?;
         }
     }
+    gate_trees::reap_all(
+        checkout,
+        crate::sweep::real_probe,
+        std::time::SystemTime::now(),
+    )
+    .await;
     Ok(())
 }
 
@@ -1120,13 +1128,21 @@ async fn gate_output(
     note: &Path,
     limit: Option<&crate::limits::Gate>,
 ) -> Result<std::process::Output> {
+    // A gate builds and tests: below the person's own programs (#2367). The limit's wrap goes
+    // inside the lower class, which all it starts inherits.
+    let lower = crate::fleet_config::lowers();
     let mut cmd = match limit.and_then(|l| l.wrap.split_first()) {
         Some((first, rest)) => {
-            let mut c = tokio::process::Command::new(first);
+            let mut c = tokio::process::Command::from(crate::platform::class_command(
+                first.as_ref(),
+                lower,
+            ));
             c.args(rest).arg(script);
             c
         }
-        None => tokio::process::Command::new(script),
+        None => {
+            tokio::process::Command::from(crate::platform::class_command(script.as_os_str(), lower))
+        }
     };
     cmd.arg(head)
         .current_dir(cwd)
@@ -1502,7 +1518,10 @@ pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync
         tick: Duration::from_secs(1),
         gh_limit: crate::forge::github::LIMIT,
     };
-    let say = |l| println!("{l}");
+    // Not `println!`: a job goes on when its log cannot be written (#2272).
+    let say = |l| {
+        let _ = std::io::Write::write_fmt(&mut std::io::stdout(), format_args!("{l}\n"));
+    };
     run_gate(&ask, &s.gate, &s.base, &s.head, None, &say, on)
         .await
         .map(drop)

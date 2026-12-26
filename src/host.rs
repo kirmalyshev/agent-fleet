@@ -29,6 +29,7 @@ use crate::state::State;
 use crate::store::{Standing, Store, UnknownCursor};
 
 mod behind_restart;
+mod comeback;
 mod delivery;
 mod disk;
 mod failures;
@@ -70,6 +71,9 @@ pub struct Config {
     /// The heavy queue's data root, when the machine's fleet.toml sets `[heavy]`: its running
     /// jobs are counted into `host.health` (#1646).
     pub heavy_root: Option<PathBuf>,
+    /// Whether agent programs start below the person's own programs
+    /// (`fleet_config::lower_priority`).
+    pub lower: bool,
     /// Minutes an agent may idle/block after working before its lead is told it's stalled.
     pub stall_min: u64,
     /// Minutes an agent's BLOCKED/QUESTION may go unanswered while it idles before the lead is re-rung.
@@ -285,6 +289,8 @@ pub(crate) struct Host {
     pane_servers: Mutex<HashMap<String, crate::mux::ServerId>>,
     /// The server each pane's agent was last seen running under (`ran.rs`).
     ran: Mutex<ran::Ran>,
+    /// Held over each read and write of `mux-up.json` (`comeback.rs`).
+    comeback_file: Mutex<()>,
     /// Test: how often the panes are re-read, when not `presence`'s own interval.
     #[cfg(test)]
     pub(crate) slow_reread: Mutex<Option<Duration>>,
@@ -300,6 +306,8 @@ pub(crate) struct Host {
     pub(crate) reject_rings: Mutex<HashSet<String>>,
     /// Spawns whose adoption answer the hub refused for good: never offered again (#755).
     pub(crate) adopt_refused: Mutex<HashSet<String>>,
+    /// Spawns wait for tmux's unit to have its server, and that has been said.
+    pub(crate) awaits_server: std::sync::atomic::AtomicBool,
 }
 
 /// While held, the drain does not wait for the guarded work named `what`.
@@ -707,6 +715,7 @@ impl Host {
             stream: Mutex::new(None),
             pane_servers: Mutex::default(),
             ran,
+            comeback_file: Mutex::default(),
             #[cfg(test)]
             slow_reread: Mutex::default(),
             folded: Default::default(),
@@ -714,6 +723,7 @@ impl Host {
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
             adopt_refused: Mutex::default(),
+            awaits_server: Default::default(),
         }
     }
 
@@ -4171,6 +4181,8 @@ pub(crate) mod tests {
         pub(super) bare: Mutex<Vec<Value>>,
         /// The pid of a `claude` in front of each pane's shell, for `pane.process_info`.
         pub(super) front: Mutex<Option<u64>>,
+        /// The `claude` of `front` runs under another command, which leads the group.
+        pub(super) wrapped: Mutex<bool>,
         /// pane → `shell_pid` for `pane.process_info`.
         pub(super) shell_pids: Mutex<HashMap<String, u64>>,
         /// What `worktree.list` lists.
@@ -4367,10 +4379,15 @@ pub(crate) mod tests {
                             let delay = *fake.delay.lock().unwrap();
                             tokio::time::sleep(Duration::from_millis(delay)).await;
                             let mut info = json!({ "shell_pid": pid });
+                            info["foreground_process_group_id"] = json!(pid);
                             if let Some(front) = *fake.front.lock().unwrap() {
                                 info["foreground_process_group_id"] = json!(front);
-                                info["foreground_processes"] =
-                                    json!([{ "pid": front, "argv": ["claude"] }]);
+                                info["foreground_processes"] = if *fake.wrapped.lock().unwrap() {
+                                    json!([{ "pid": front, "argv": ["sh"] },
+                                        { "pid": front + 1, "argv": ["claude"] }])
+                                } else {
+                                    json!([{ "pid": front, "argv": ["claude"] }])
+                                };
                             }
                             wr.write_all(
                                 reply(json!({ "type": "pane_process_info",
@@ -4562,6 +4579,7 @@ pub(crate) mod tests {
             config_dir,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -4768,6 +4786,7 @@ pub(crate) mod tests {
                 config_dir: None,
                 locks: Vec::new(),
                 heavy_root: None,
+                lower: false,
                 stall_min: 15,
                 waiting_min: 10,
                 stuck_act: false,
@@ -4883,6 +4902,7 @@ pub(crate) mod tests {
                 config_dir: None,
                 locks: Vec::new(),
                 heavy_root: None,
+                lower: false,
                 stall_min: 15,
                 waiting_min: 10,
                 stuck_act: false,
@@ -5126,6 +5146,11 @@ pub(crate) mod tests {
         for (event, matcher, command) in [
             ("PostToolUse", None, "agent-fleet hook mail || true"),
             ("PostToolUse", None, "agent-fleet hook unread || true"),
+            (
+                "PostToolUseFailure",
+                None,
+                "agent-fleet hook unread || true",
+            ),
             (
                 "PreToolUse",
                 Some("Bash|exec"),
@@ -5708,6 +5733,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5777,6 +5803,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5837,6 +5864,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -5964,6 +5992,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -6012,6 +6041,7 @@ pub(crate) mod tests {
             stuck_act: false,
             scratch: None,
             heavy_root: None,
+            lower: false,
         };
         let client = Client::new(&base, "t".into(), dir.path().join("spool.jsonl"));
         let replica = Store::open(&cfg.replica).unwrap();
@@ -6066,6 +6096,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
@@ -6114,6 +6145,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

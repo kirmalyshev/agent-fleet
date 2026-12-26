@@ -133,7 +133,7 @@ fn save_sessions(dir: &Path, s: &BTreeMap<String, Session>) -> Result<()> {
 
 /// The session herdr reports for a pane's agent (`agent_session.value`); a pane back at its
 /// shell keeps its last one.
-fn session_of(info: &Value) -> Option<&str> {
+pub(super) fn session_of(info: &Value) -> Option<&str> {
     info["agent_session"]["value"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -894,8 +894,14 @@ impl Host {
             self.hand_over_ordered(&l, report, &mut write);
             return;
         }
+        let booked = if unsure { "gone from herdr" } else { reason };
         // Every attempt made on it is an older one now.
         self.ended(&l.agent);
+        if booked != "gone from herdr" {
+            self.comeback_ended(&l.agent);
+        } else if unsure {
+            self.comeback_at_shell(&l.agent);
+        }
         // Read before `agent.down` is applied: it drops the agent, and its spawn record with it
         // once that is 24 h old. Only a real close retires; a pane its agent merely left, or a
         // herdr listing gap, leaves a live shell in the tree.
@@ -905,7 +911,7 @@ impl Host {
             .publish(self.presence(Known::AgentDown(AgentDown {
                 session: Some(l.session.clone()),
                 agent: l.agent.clone(),
-                reason: Some(if unsure { "gone from herdr" } else { reason }.into()),
+                reason: Some(booked.into()),
             })))
             .await;
         // A written down the fold did not take: a newer incarnation holds the name.
@@ -1030,6 +1036,10 @@ impl Host {
             .filter(|p| !self.restart_holds(p))
             .collect();
 
+        if let Some(s) = &server {
+            self.comeback_look(&known, s);
+        }
+
         // The whole reconciliation is one ordered report: absence, detections, downs and shell
         // reports are decided against one pane state, with no watcher or adoption in between.
         let mut write = self.panes.write().await;
@@ -1134,6 +1144,10 @@ impl Host {
             }
             self.at_shell_ordered(pane, a, &was_up, report, &mut write)
                 .await;
+        }
+        if let Some(server) = server {
+            let up = write.agents().into_iter();
+            self.comeback_listed(server, up.map(|(p, l)| (l.agent, p)).collect());
         }
         Ok(watch)
     }
@@ -3114,6 +3128,7 @@ mod lost_server_tests {
                 config_dir: None,
                 locks: Vec::new(),
                 heavy_root: None,
+                lower: false,
                 stall_min: 15,
                 waiting_min: 10,
                 stuck_act: false,

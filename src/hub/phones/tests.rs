@@ -440,7 +440,9 @@ fn paths_the_page_asks() -> std::collections::BTreeSet<String> {
 /// A paired phone is answered every path the page asks, and a removed one is refused all of them.
 #[tokio::test]
 async fn the_page_asks_a_phone_has_and_a_removed_phone_has_not() {
-    let asked = paths_the_page_asks();
+    let mut asked = paths_the_page_asks();
+    // The Stats card builds `/tokens?days=` from a template string, which the scan does not read.
+    asked.insert("/tokens".to_string());
     for path in ["/stats", "/flow", "/did", "/disk", "/kept", "/board/panes"] {
         assert!(asked.contains(path), "the scan missed {path}: {asked:?}");
     }
