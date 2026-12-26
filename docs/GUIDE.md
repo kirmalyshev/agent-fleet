@@ -363,7 +363,7 @@ the hub and every host run one that knows it, and remove the table before you ro
 ### A repository on OneDev
 
 Not ready to work with: the fleet can only look (`doctor`, and `dev prs`, which lists the open pull
-requests with their conflicts and builds). In the machine's `fleet.toml`:
+requests with their conflicts and builds, each parameter set of a job on its own). In the machine's `fleet.toml`:
 
 ```toml
 [forge."team/app"]
@@ -375,8 +375,8 @@ token_file = "~/.config/agent-fleet/onedev-token"
 `token_file` holds one access token of the account the fleet acts as, and nothing else; keep it
 `chmod 600`. The token is sent to that server only, never over `http://` to another machine.
 `agent-fleet doctor` says whether the server answers, the token signs in and the project is there.
-`agent-fleet dev prs` lists your pull requests there once the checkout is in `[repos]` under the same
-name (`"team/app" = "/path/to/checkout"`). Both only read. No pull request is opened, reviewed or merged there yet. And when it
+`agent-fleet dev prs` lists your pull requests there, and `dev agents` shows them beside your agents,
+once the checkout is in `[repos]` under the same name (`"team/app" = "/path/to/checkout"`). Both only read. No pull request is opened, reviewed or merged there yet. And when it
 is: OneDev does not tell which checks are required, has no merge queue, and a branch that requires
 a review is merged by a person.
 

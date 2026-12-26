@@ -207,9 +207,11 @@ fn pulls(at: &str) -> (u16, &'static str) {
         // Run again: the newer of one job's builds is the check.
         (
             200,
-            r#"[{"number":3,"jobName":"check","status":"SUCCESSFUL"},
-                {"number":1,"jobName":"check","status":"FAILED"}]"#,
+            r#"[{"id":13,"number":3,"jobName":"check","status":"SUCCESSFUL"},
+                {"id":11,"number":1,"jobName":"check","status":"FAILED"}]"#,
         )
+    } else if at == "/~api/builds/13/params" || at == "/~api/builds/11/params" {
+        (200, r#"[{"name":"kind","value":"red"}]"#)
     } else if at.starts_with("/~api/builds?") {
         (
             200,
@@ -265,4 +267,78 @@ fn a_build_still_to_end_or_of_an_unknown_status_is_not_passed() {
         assert_eq!(c.conclusion, None, "{status}");
         assert_eq!(c.status.as_deref(), Some("IN_PROGRESS"), "{status}");
     }
+}
+
+/// One job with an older failed and a newer passed build on one commit, each with its
+/// parameters.
+fn two_builds(at: &str, red: &'static str, green: &'static str) -> (u16, &'static str) {
+    if at.starts_with("/~api/pulls?") {
+        (
+            200,
+            r#"[{"id":5,"number":1,"title":"t","sourceBranch":"feat"}]"#,
+        )
+    } else if at == "/~api/pulls/5/merge-preview" {
+        (200, r#"{"headCommitHash":"a1","mergeCommitHash":"m1"}"#)
+    } else if at.starts_with("/~api/builds?") {
+        (
+            200,
+            r#"[{"id":4,"number":4,"jobName":"check","status":"SUCCESSFUL"},
+                {"id":2,"number":1,"jobName":"check","status":"FAILED"}]"#,
+        )
+    } else if at == "/~api/builds/4/params" {
+        (200, green)
+    } else if at == "/~api/builds/2/params" {
+        (200, red)
+    } else {
+        (404, "HTTP 404 Not Found")
+    }
+}
+
+async fn health_of(answer: fn(&str) -> (u16, &'static str)) -> crate::prs::Health {
+    let (url, _) = serve(answer).await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(&format!("{url}/team/app"), dir.path(), "t");
+    crate::prs::health(&s.open_prs(false).await.unwrap()[0])
+}
+
+#[tokio::test]
+async fn a_red_parameter_set_is_not_hidden_by_a_newer_passed_one() {
+    let health = health_of(|at| {
+        two_builds(
+            at,
+            r#"[{"name":"kind","type":"Text","value":"red"}]"#,
+            r#"[{"name":"kind","type":"Text","value":"green"}]"#,
+        )
+    });
+    assert_eq!(health.await, crate::prs::Health::Failing);
+}
+
+#[tokio::test]
+async fn values_that_are_no_string_are_told_apart() {
+    let null = health_of(|at| {
+        two_builds(
+            at,
+            r#"[{"name":"kind","type":"Text","value":null}]"#,
+            r#"[{"name":"kind","type":"Text","value":""}]"#,
+        )
+    });
+    assert_eq!(null.await, crate::prs::Health::Failing);
+    let lists = health_of(|at| {
+        two_builds(
+            at,
+            r#"[{"name":"kind","type":"Choice","value":["a"]}]"#,
+            r#"[{"name":"kind","type":"Choice","value":["b"]}]"#,
+        )
+    });
+    assert_eq!(lists.await, crate::prs::Health::Failing);
+}
+
+/// The server answers every secret as `*****` (`BuildParam.getMaskedValue`).
+#[tokio::test]
+async fn builds_with_a_secret_parameter_never_hide_each_other() {
+    let health = health_of(|at| {
+        let masked = r#"[{"name":"key","type":"Secret","value":"*****"}]"#;
+        two_builds(at, masked, masked)
+    });
+    assert_eq!(health.await, crate::prs::Health::Failing);
 }

@@ -853,8 +853,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     let Some(repo) = here else {
                         bail!("not in a git checkout");
                     };
-                    // No GitHub origin: there is no pull request to show beside an agent.
-                    let prs = match crate::fleet_config::slug_of(&repo) {
+                    // A repository GitHub does not name is known by its `[repos]` entry; with
+                    // neither there is no pull request to show beside an agent.
+                    let name = crate::fleet_config::slug_of(&repo)
+                        .or_else(|| worktree::name_of(&registered, &repo));
+                    let prs = match name {
                         Some(slug) => prs::open_prs(&slug, false).await.unwrap_or_else(|e| {
                             eprintln!("agent-fleet: PRs unknown: {e:#}");
                             Vec::new()
