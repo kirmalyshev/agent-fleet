@@ -569,6 +569,13 @@ the path, its owner uid when proven and the repo retire hook that can make it re
 cache's), and the word `unshared` after a size says it was counted that way. A tree that is still
 there after its removal is named, with nothing counted for it.
 
+A retired agent's tree takes its `HEAD` reflog with it. Commits only that reflog (or
+`refs/worktree`) holds are first written to `bundles/<date>-<agent>.bundle` in the host's data
+dir: `git fetch <file> 'refs/kept/*:refs/restored/*'` in the repository brings them back. The
+bundle leaves out what the remote's default branch has, so it opens where that history is. Where
+it cannot be written or checked, the tree stays. Uncommitted work, submodules and repositories
+inside the tree keep it as before. Nothing removes a bundle; `doctor` says their number and size.
+
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
@@ -1449,6 +1456,10 @@ key refuses a `[hub]` that has it, so remove the line before you roll a machine 
 off, a message left unsent in it is offered once above its terminal, to paste or to drop.
 Shift+Enter in the terminal makes a new line in a program whose input box takes one (`newline` in
 [EXTENDING](EXTENDING.md#an-agent-program)).
+Enter pressed in the terminal while a file uploads waits for the file's path, with what is typed
+after it behind it. Escape, Ctrl+C or removing the file takes that Enter back (such an Escape or
+Ctrl+C does that alone: the program does not get it), and an upload that
+fails sends none.
 
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
 asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
