@@ -178,6 +178,8 @@ export type Decision = {
   words: string;
   /** Written down by an agent; absent: the person's press on a card. */
   noted?: {by: string; said: 'chat' | 'start'};
+  /** A lead's answer to its team (`who=leads`): the agent id. */
+  answeredBy?: string;
   at: string;
   /** Only when it is not the goal's current version. */
   version?: number;

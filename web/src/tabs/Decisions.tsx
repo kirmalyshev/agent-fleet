@@ -52,13 +52,12 @@ function Press({body, label, token}: {body: {do: 'strike'; note: string} | {do: 
 }
 
 /** Who said it, how it was written down, and when. */
-function said(d: Decision, isLeads?: boolean): string {
-  // An answer of the leads' list names nobody (`goals.ts`), and it was not the person.
-  const who = d.noted ? `said in ${d.noted.said === 'chat' ? 'chat' : 'Start new'}, written down by ${short(d.noted.by)}` : isLeads ? 'Answered by a lead' : 'You';
+function said(d: Decision): string {
+  const who = d.noted ? `said in ${d.noted.said === 'chat' ? 'chat' : 'Start new'}, written down by ${short(d.noted.by)}` : d.answeredBy ? `Answered by ${short(d.answeredBy)}` : 'You';
   return `${who} · ${dayTime(d.at)}${d.version ? ` · made for version ${d.version}` : ''}`;
 }
 
-function DecisionRow({d, token, mark, markedBy, isLeads}: {d: Decision; token: string; /** Marked as no decision. */ mark?: boolean; markedBy?: string; isLeads?: boolean}) {
+function DecisionRow({d, token, mark, markedBy}: {d: Decision; token: string; /** Marked as no decision. */ mark?: boolean; markedBy?: string}) {
   const {isMobile} = useAppShellMobile();
   const [hasWas, setWas] = useState(false);
   const press = mark
@@ -79,7 +78,7 @@ function DecisionRow({d, token, mark, markedBy, isLeads}: {d: Decision; token: s
       description={
         <VStack gap={0.5} hAlign="start">
           {d.changes && <Dim>{`Changes what you decided on ${day(d.changes.at)}: ${d.changes.question ? `${d.changes.question} ` : ''}${d.changes.words}`}</Dim>}
-          <Dim>{markedBy ? `${said(d)} · marked as no decision by ${short(markedBy)}` : said(d, isLeads)}</Dim>
+          <Dim>{markedBy ? `${said(d)} · marked as no decision by ${short(markedBy)}` : said(d)}</Dim>
           {d.struck && <Dim>{`struck out by you · ${dayTime(d.struck.at)}`}</Dim>}
           {d.was !== undefined && <Button size={isMobile ? 'md' : 'sm'} variant="ghost" label={hasWas ? 'Hide the earlier words' : 'Show the earlier words'} aria-expanded={hasWas} onClick={() => setWas(!hasWas)} />}
           {hasWas && <Dim>{`“${d.was}”`}</Dim>}
@@ -92,13 +91,13 @@ function DecisionRow({d, token, mark, markedBy, isLeads}: {d: Decision; token: s
 }
 
 /** A card of decisions; the older ones are one press away. */
-function Rows({decisions, token, isWhole, isLeads}: {decisions: Decision[]; token: string; isWhole?: boolean; isLeads?: boolean}) {
+function Rows({decisions, token, isWhole}: {decisions: Decision[]; token: string; isWhole?: boolean}) {
   const [isOpen, setOpen] = useState(false);
   const shown = isOpen || isWhole ? decisions : decisions.slice(0, CAP);
   return (
     <Card padding={0}>
       <List hasDividers density="balanced">
-        {shown.map(d => <DecisionRow key={d.id} d={d} token={token} isLeads={isLeads} />)}
+        {shown.map(d => <DecisionRow key={d.id} d={d} token={token} />)}
         {decisions.length > shown.length && <ListItem label={<Text color="secondary">{`${decisions.length - shown.length} older`}</Text>} endContent={<Icon icon={ChevronDown} color="secondary" size="sm" />} onClick={() => setOpen(true)} />}
       </List>
     </Card>
@@ -167,12 +166,12 @@ export function DecisionsPage({project, board, token, skew, askedAt, paneOf}: {p
     ? {open: questions.length + asks.length, made: made.filter(d => !d.struck).length, struck: made.filter(d => d.struck).length}
     : page.counts;
 
-  const group = (g: NonNullable<Decisions['groups']>[number], isLeads?: boolean) => (
+  const group = (g: NonNullable<Decisions['groups']>[number]) => (
     <Under
       key={g.goal?.id ?? ''}
       title={g.goal ? <Link href={goalAddress(g.goal.id)} color="primary">{g.goal.text}</Link> : `No goal: for all of ${project}`}
       tag={g.goal?.reached ? <Token size="sm" color="green" label="Reached" /> : undefined}>
-      <Rows decisions={g.decisions} token={token} isWhole={!!filter.trim()} isLeads={isLeads} />
+      <Rows decisions={g.decisions} token={token} isWhole={!!filter.trim()} />
     </Under>
   );
 
@@ -221,7 +220,7 @@ export function DecisionsPage({project, board, token, skew, askedAt, paneOf}: {p
           {!made.length && !comments.length && !questions.length && !asks.length && (
             <EmptyState headingLevel={2} isCompact title={filter.trim() ? 'Nothing matches the filter' : 'No decision yet'} />
           )}
-          {groups.length > 0 && <Section title="Made"><VStack gap={5}>{groups.map(g => group(g))}</VStack></Section>}
+          {groups.length > 0 && <Section title="Made"><VStack gap={5}>{groups.map(group)}</VStack></Section>}
           {comments.length > 0 && (
             <VStack gap={2}>
               <More says={`${plural(comments.length, 'answer was', 'answers were')} only a question or a comment, not a decision.`} isShown={hasComments} onClick={() => setComments(!hasComments)} />
@@ -237,7 +236,7 @@ export function DecisionsPage({project, board, token, skew, askedAt, paneOf}: {p
           {page.byLeads > 0 && (
             <VStack gap={4}>
               <More says={`${plural(page.byLeads, 'more question was', 'more questions were')} answered by leads, without you.`} isShown={hasLeads} onClick={() => setLeads(!hasLeads)} />
-              {hasLeads && (leads ? groupsOf(leads).map(g => group(g, true))
+              {hasLeads && (leads ? groupsOf(leads).map(group)
                 : isSettled(GOAL_PATHS.byLeads(project), token) ? <Dim>{refused(GOAL_PATHS.byLeads(project))}</Dim>
                 : <Skeleton height={20} width="100%" />)}
             </VStack>

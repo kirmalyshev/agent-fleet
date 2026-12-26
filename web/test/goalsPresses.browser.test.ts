@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Page, Route} from 'playwright';
 import type {Board} from '../src/board.ts';
-import {agent, change, CHECKOUT, closing, GIFT, GIFT_ID, decisions, goalPage, history, noGoal, proposedPage, reached, WORDS, withGoals} from './goalsFixture.ts';
+import {agent, change, CHECKOUT, closing, GIFT, GIFT_ID, byLeads, decisions, goalPage, history, noGoal, proposedPage, reached, WORDS, withGoals} from './goalsFixture.ts';
 import {fakeHub, overflow} from './harness.ts';
 
 let board: Board = withGoals();
@@ -15,7 +15,7 @@ const {open} = fakeHub((path, query) => {
   if (path === '/board/goals/history') return history();
   if (path === '/board/goals/reached') return reached();
   if (path === '/board/goals/none') return noGoal();
-  if (path === '/board/goals/decisions') return decisions();
+  if (path === '/board/goals/decisions') return query?.get('who') === 'leads' ? byLeads() : decisions();
   if (path === '/board/goals/goal') return query?.get('id') === GIFT_ID ? gift : page;
 });
 beforeEach(() => {
@@ -484,7 +484,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       assert.deepEqual(without(sent[2]), {do: 'is-decision', answer: 'c1'});
       // The leads' answers name nobody, and are not said to be the person's.
       await tab.getByRole('button', {name: 'Show them'}).click();
-      await tab.getByText('Answered by a lead', {exact: false}).first().waitFor();
+      await tab.getByText('Answered by checkout-lead', {exact: false}).waitFor();
       await fits(tab);
       await tab.getByPlaceholder('Filter').fill('holidays');
       await tab.getByText('0 open, 1 made, 0 struck out with “holidays”.', {exact: false}).waitFor();

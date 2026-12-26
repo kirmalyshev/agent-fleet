@@ -136,6 +136,11 @@ export function goalPage(): GoalPage {
   };
 }
 
+/** The leads' own answers, as `who=leads` gives them. */
+export function byLeads(): Decisions {
+  return {...decisions(), groups: [{goal: {id: CHECKOUT, text: WORDS}, decisions: [{id: 'l1', question: 'Which tax table do we read?', words: 'The shared one.', answeredBy: agent('checkout-lead'), at: ago(2 * D)}]}]};
+}
+
 /** A project's decisions page. */
 export function decisions(): Decisions {
   const made = goalPage().decisions!;
