@@ -44,12 +44,9 @@ pub(crate) async fn run(ctx: &crate::cli::ctx::Ctx, asked: &Args) -> Result<()> 
         let what = asked.issue.as_deref().unwrap_or_default();
         let (repo, n) = cli::leads::issue(what, asked.repo.as_deref())
             .with_context(|| format!("\"{what}\" is no issue: owner/name#12, or 12 with --repo"))?;
-        let number = n.to_string();
-        let args = ["issue", "view", &number, "--repo", repo, "--json", "title"];
-        let out = gh::text(&gh::bin(), &args).await?;
-        let v: serde_json::Value = serde_json::from_str(&out).context("read gh's answer")?;
-        let title = v["title"].as_str().context("gh gave no title")?;
-        Some((repo.to_string(), Some(n), title.to_string()))
+        let title = crate::forge::issue(repo, n).await?.title;
+        anyhow::ensure!(!title.is_empty(), "{repo}#{n}: the forge gave no title");
+        Some((repo.to_string(), Some(n), title))
     };
     let records = match &asked.db {
         Some(db) => assess::records(&store::Store::open_readonly(db)?.all()?),

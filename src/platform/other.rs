@@ -19,6 +19,7 @@ pub(super) const FACTS: Facts = Facts {
     unpacked_debuginfo: false,
     published_only: false,
     maxrss_unit: 1024,
+    oom_score: None,
 };
 
 pub fn processes() -> HashMap<u32, Proc> {

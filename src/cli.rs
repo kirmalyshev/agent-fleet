@@ -5,6 +5,7 @@ pub(crate) mod assess;
 pub(crate) mod chat;
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
+pub(crate) mod found;
 pub(crate) mod gate;
 pub(crate) mod kill;
 pub(crate) mod leads;
@@ -59,6 +60,32 @@ pub(crate) struct Cli {
     pub(crate) host_name: Option<String>,
     #[command(subcommand)]
     pub(crate) cmd: Cmd,
+}
+
+impl Cli {
+    /// The global flags as given, for a command this one starts, but for `--as`: each caller
+    /// says whose that command is. A new global flag is added here.
+    pub(crate) fn passed_on(&self) -> Vec<String> {
+        let mut v = vec![
+            "--instance".into(),
+            self.instance.clone(),
+            "--project".into(),
+            self.project.clone(),
+        ];
+        for (flag, val) in [
+            ("--hub", self.hub.clone()),
+            (
+                "--token-file",
+                self.token_file.as_ref().map(|p| p.display().to_string()),
+            ),
+            ("--host-name", self.host_name.clone()),
+        ] {
+            if let Some(val) = val {
+                v.extend([flag.to_string(), val]);
+            }
+        }
+        v
+    }
 }
 
 #[derive(Subcommand)]
@@ -157,6 +184,12 @@ pub(crate) enum Cmd {
     },
     /// What every agent is doing.
     Ps,
+    /// The agents that run already and the fleet does not know: T3 Code's chats and the programs
+    /// the hosts' scan sees. It only reads, and prints no text of a chat.
+    Found {
+        #[arg(long)]
+        json: bool,
+    },
     /// What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last.
     Top,
     /// Print what is on an agent's screen, without opening its window. It only reads, and for

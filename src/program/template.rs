@@ -57,6 +57,7 @@ pub(super) const PROGRAM: Program = Program {
         // With `screen.typed`, what `agent-fleet restart` needs.
         resume: None,
         resume_word: "--resume",
+        command_env: None,
         // `Args` lets `agent-fleet coordinator <kind>` start it.
         coordinator: Coordinator::No,
         strongest: &[],
@@ -167,12 +168,14 @@ fn the_template_answers_as_an_unknown_program_does() {
         log_flag,
         resume,
         resume_word,
+        command_env,
         coordinator,
         strongest,
         t3code,
     } = start;
     assert!(setup == setup_of(none) && before == before_brief(none));
     assert!(home.is_none() && args.is_none() && log_flag.is_none() && t3code.is_none());
+    assert!(command_env.is_none());
     assert!(resume.is_none() && resume_args(none, "s", &[]).is_none());
     assert_eq!(resume_command(none, "s"), format!("{none} {resume_word} s"));
     assert!(matches!(coordinator, Coordinator::No));
