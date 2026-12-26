@@ -74,6 +74,7 @@ async fn requests_loop(host: Arc<Host>) {
         crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
         crate::stuck::devin_logs(&host, state, &mut devin_logs).await;
+        host.run_failures(state).await;
         host.program_screens(state).await;
         host.background_jobs(state).await;
         crate::stuck::handoffs(&host, state, events, &mut warned).await;

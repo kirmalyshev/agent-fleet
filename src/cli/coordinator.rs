@@ -7,10 +7,12 @@ use std::path::PathBuf;
 
 /// The end of `init`: what an agent that installs for somebody tells them (#1419). Printed to
 /// everyone; who runs `init` is not detected.
-fn for_the_person() -> String {
-    format!(
+fn for_the_person(instance: &str) -> String {
+    let text = format!(
         "\nInstalling for somebody? Bring them to the web board, not the TUI. Tell them:\n  \
-         1. The board: <the address `agent-fleet ui --url` prints>. `agent-fleet ui` opens it signed in.\n  \
+         1. The board: run `agent-fleet ui` for them: on their computer it opens their browser, signed \
+         in, and prints no token. Do not hand over the bare address of `agent-fleet ui --url`: that \
+         page asks for a token.\n  \
          2. Inbox: agents ask you their questions there.\n  \
          3. Panes: you talk to the coordinator and the leads there.\n  \
          4. An agent on an issue, from a herdr pane in the repository's checkout: \
@@ -18,7 +20,8 @@ fn for_the_person() -> String {
          5. The guide: https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md\n\
          Board on another machine than theirs? The hub on your own server:\n{}\n",
         crate::cli::remote_board::STEPS
-    )
+    );
+    crate::cli::remote_board::in_fleet(&text, instance)
 }
 
 /// `init` and `repo`: the instance's config dir only; no hub.
@@ -64,7 +67,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                  the host and the coordinator, and opens the board.\n\
                  To change what the agents are told, read fleet.toml and brief.md."
             );
-            print!("{}", for_the_person());
+            print!("{}", for_the_person(instance));
             let found = setup::terminal_skills(&setup::user_skill_dirs());
             print!("{}", setup::skills_report(&found));
         }
@@ -650,6 +653,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     let mut observed = (Vec::new(), Vec::new());
     // #848: the agents whose PR's checks ended while they wait.
     let mut rings = Vec::new();
+    // #2012: the times of the open PRs' checks, and the heads they were read of.
+    let mut timed = Vec::new();
     if cfg.prs {
         let gh = crate::gh::bin();
         let slugs: Vec<String> = crate::fleet_config::registered(&dir)?
@@ -659,15 +664,16 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         let watch = crate::fleet_config::watch_prs(&dir);
         let listed = tick::list_watched(&gh, &state, slugs, &watch).await;
         let results = &listed.results;
-        // An agent whose branch is unknown might own any PR: then none is unowned.
-        let (live, unknown) = orphanpr::live_branches(&state);
+        // An agent whose branch is unknown might own a PR of its repository.
+        let (live, unknown) = orphanpr::live_and_unknown(&state, |_| true);
+        let host = ctx.host_name();
         for (slug, result) in results {
             match result {
                 Ok(prs) => {
-                    for pr in prs {
-                        let owned = unknown || live.contains(&pr.branch);
-                        snap.add_pr_of(slug, pr, Some(&before), owned);
-                    }
+                    let unsure = orphanpr::may_hold(&unknown, &host, slug, |checkout| {
+                        crate::fleet_config::slug_of(std::path::Path::new(checkout))
+                    });
+                    snap.add_listed(slug, prs, &before, &live, unsure);
                 }
                 Err(e) => {
                     // A network or gh blip is not fleet state. Keep the previous entries
@@ -679,8 +685,18 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             }
         }
         observed = listed.observations(&state);
+        let greens: Vec<_> = results
+            .iter()
+            .filter_map(|(repo, prs)| Some((repo, prs.as_ref().ok()?)))
+            .flat_map(|(repo, prs)| prs.iter().map(move |pr| ci_time::Green { repo, pr }))
+            .collect();
+        if !*dry_run && replica.is_none() {
+            ci_time::attach(&gh, &dir, &state, &greens, &mut observed.0).await;
+            timed = greens.iter().map(|g| g.pr.head.clone()).collect();
+        }
         let spooled = tick::spooled_tells(&ctx.paths.spool());
         rings = tick::checks_rings(&state, results, &spooled);
+        rings.extend(ci_time::rings(&state, chrono::Utc::now(), &spooled));
         // #1433: a red default branch, asked for all repositories at once.
         let jobs_file = dir.join("ci-jobs.json");
         let jobs = red_main::Cache::load(&jobs_file);
@@ -859,7 +875,19 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     .await;
     let gh = crate::gh::bin();
     let mut observed = observed;
-    observed.extend(tick::ended_observations(&gh, &ended).await);
+    let ended = tick::ended_observations(&gh, &ended).await;
+    let greens: Vec<_> = ended
+        .iter()
+        .filter(|e| !timed.contains(&e.pr.head))
+        .map(|e| ci_time::Green {
+            repo: &e.state.repo,
+            pr: &e.pr,
+        })
+        .collect();
+    let mut ends: Vec<_> = ended.iter().map(|e| e.state.clone()).collect();
+    // Only what was asked of the hub's state is ended, so this is no dry run and no replica.
+    ci_time::attach(&gh, &dir, &state, &greens, &mut ends).await;
+    observed.extend(ends);
     let host = Actor {
         kind: ActorKind::Host,
         id: format!("host:{}", ctx.host_name()),

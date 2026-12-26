@@ -40,6 +40,9 @@ pub(crate) struct Program {
     /// The limit its own notice ends a turn with, for good or for longer than the stall grace:
     /// waiting that out would only leave the work parked.
     pub ends_turn_with: Option<StuckCause>,
+    /// The tell that was the prompt of the turn its `Stop` hook just ended, read from the
+    /// session's transcript (#2160); `None`: it does not prove that, so the tell is rung again.
+    pub turn_prompt: Option<fn(&std::path::Path) -> Option<String>>,
     /// How its screen is read.
     pub screen: screen::ProgramScreen,
     /// How it is started, resumed and made the coordinator.
@@ -131,6 +134,12 @@ pub(crate) fn all() -> &'static [&'static Program] {
 /// The process name of every program: anything running one outside a pane is unmanaged.
 pub(crate) fn processes() -> &'static [&'static str] {
     &file::registry().processes
+}
+
+/// Every program this machine knows, and where it comes from: `built-in`, `shipped` or `local`.
+pub(crate) fn listed() -> Vec<(&'static str, &'static str)> {
+    let source = |p: &&Program| (p.kind, file::source(p.kind));
+    all().iter().map(source).collect()
 }
 
 /// The programs of this machine's own folder, with their files.

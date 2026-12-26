@@ -323,6 +323,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         },
         (None, None) => bail!("{repo} names no issue: say what the work is with --title"),
     };
+    if let Some((slug, _)) = &reviews {
+        crate::forge::require_github(slug)?;
+    }
     let (mut cfg, cfg_dir) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
     if reviews.is_some() {
         // A reviewer drains the review backlog, so the backlog never holds one (#565).
@@ -538,6 +541,13 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             std::fs::read_to_string(f).with_context(|| format!("read brief {}", f.display()))?
         }
         None => setup::brief_for(d.level, brief, &machine)?,
+    };
+    // Said after a brief of the spawner's own too: it may not know.
+    let brief = match crate::forge::to_ask(&repo) {
+        crate::forge::Forge::None if d.level != Level::RootCoordinator => {
+            format!("{brief}\n\n{}", crate::brief::no_forge(d.level, &branch))
+        }
+        _ => brief,
     };
     if brief.trim().is_empty() {
         bail!("the brief is empty");

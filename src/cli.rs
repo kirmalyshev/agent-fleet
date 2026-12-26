@@ -1,6 +1,7 @@
 //! The command line: the clap definitions of every command and subcommand, and the parsers of
 //! their argument values.
 
+pub(crate) mod assess;
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
 pub(crate) mod gate;
@@ -197,6 +198,10 @@ pub(crate) enum Cmd {
     /// Does only what is not done yet, so run it again after a restart. Never installs or signs
     /// in. Without a terminal it asks nothing.
     Setup {
+        /// Only print the steps for the agent that sets the fleet up for a person, as this
+        /// version does it. Looks at nothing and changes nothing.
+        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed"])]
+        guide: bool,
         /// Only look: each thing in one line. Changes nothing; exits 1 while something is to fix.
         #[arg(long, conflicts_with_all = ["remove", "repo", "checkout", "program", "port"])]
         check: bool,
@@ -213,13 +218,18 @@ pub(crate) enum Cmd {
         /// The agent program that runs the coordinator.
         #[arg(long)]
         program: Option<String>,
-        /// The herdr or tmux session [default: the one you are in, else `default`, or `fleet`
-        /// with tmux].
+        /// The herdr or tmux session [default: the one `setup` used before; else with herdr a
+        /// named fleet's own name; else the one you are in, else `default`, or `fleet` with
+        /// tmux].
         #[arg(long)]
         session: Option<String>,
         /// The hub's port on this machine, when the usual one (7710) is taken.
         #[arg(long)]
         port: Option<u16>,
+        /// What the person said yes to; repeatable. Recorded with the time and version. setup
+        /// knows it only from whoever passes this: it cannot prove that a person said it.
+        #[arg(long, value_enum, conflicts_with_all = ["check", "remove"])]
+        agreed: Vec<onboard::Agreed>,
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
@@ -384,7 +394,8 @@ pub(crate) enum Cmd {
         note: Option<String>,
     },
     /// Raise a question for an operator (`ask <task> <question>`), or manage open asks:
-    /// `ls` lists them, `withdraw` drops one that went stale without answering it.
+    /// `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale
+    /// without answering it.
     Ask {
         #[command(subcommand)]
         cmd: Option<AskCmd>,
@@ -728,6 +739,9 @@ pub(crate) enum Cmd {
         /// The most PRs one batch takes.
         #[arg(long, default_value_t = 4, requires = "batch")]
         max: usize,
+        /// The batch's PRs, merged in this order; one that may not is said and left out.
+        #[arg(long, value_delimiter = ',', value_name = "PR", requires = "batch")]
+        only: Vec<u64>,
         /// Print the batch this run would take, and do nothing.
         #[arg(long, requires = "batch")]
         dry_run: bool,
@@ -806,6 +820,28 @@ pub(crate) enum Cmd {
         /// An issue (`owner/name#12`, or `12` with `--repo`), or what is to be done, in words.
         #[arg(long = "for", value_name = "WHAT")]
         work: Option<String>,
+    },
+    /// How long a task may take, by rules from the record (#2198): the usual time and the slow
+    /// quarter of its repository, and of the tasks alike it.
+    Assess {
+        /// An issue: `owner/name#12`, or `12` with `--repo`.
+        #[arg(required_unless_present_any = ["title", "score"])]
+        issue: Option<String>,
+        /// What is to be done, in words, instead of an issue.
+        #[arg(long, requires = "repo", conflicts_with = "issue")]
+        title: Option<String>,
+        /// The repository, `owner/name`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// How good the advice is over the newest third of the finished tasks, each judged only
+        /// by what had ended before it began.
+        #[arg(long, conflicts_with_all = ["issue", "title", "repo"])]
+        score: bool,
+        /// Read this event log instead of asking the hub.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Scorecard per routing profile (or agent program): speed, quality and predictability,
     /// computed from the events the hub already logs. `--log` prints the fleet's own vitals
@@ -1121,6 +1157,16 @@ pub(crate) enum TaskCmd {
 pub(crate) enum AskCmd {
     /// The open asks: id, age, task, asker and the head of each question.
     Ls,
+    /// One question for reading: who asks, the choices, the recommendation, the context, and
+    /// its answer once it has one. Changes nothing and marks nothing as read. Exit code 1 for
+    /// an id the state does not hold.
+    Show {
+        /// The `ask.raised` id, as `ask ls` prints it.
+        ask: String,
+        /// The same as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Answer a question that is for you: an implementer's to its lead, or any such question as
     /// the root coordinator. The asker is told it is yours, not the operator's.
     Answer { ask: String, text: String },
@@ -1414,13 +1460,10 @@ mod tests {
         found
     }
 
-    #[test]
-    fn each_command_on_the_start_and_use_pages_exists() {
+    /// Fails on a command that this command line does not accept.
+    fn accepted(commands: Vec<Vec<String>>) {
         use clap::error::ErrorKind;
-        let (start, used) = (commands_on(START), commands_on(USE));
-        assert!(start.len() > 15, "{start:?}");
-        assert!(used.len() > 12, "{used:?}");
-        for words in start.into_iter().chain(used) {
+        for words in commands {
             let Err(e) = <Cli as CommandFactory>::command().try_get_matches_from(&words) else {
                 continue;
             };
@@ -1433,6 +1476,43 @@ mod tests {
                     | ErrorKind::DisplayVersion
             );
             assert!(named_only, "{words:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn each_command_on_the_start_and_use_pages_exists() {
+        let (start, used) = (commands_on(START), commands_on(USE));
+        assert!(start.len() > 15, "{start:?}");
+        assert!(used.len() > 12, "{used:?}");
+        accepted(start.into_iter().chain(used).collect());
+    }
+
+    #[test]
+    fn each_command_and_flag_of_the_setup_guide_exists() {
+        let guide = cli::onboard::GUIDE;
+        let commands = commands_on(guide);
+        // A command written where `commands_on` does not look would go unchecked.
+        let written = guide.matches("agent-fleet ").count();
+        assert_eq!(commands.len(), written, "{commands:?}");
+        accepted(commands);
+        let cli = <Cli as CommandFactory>::command();
+        let setup = cli.find_subcommand("setup").expect("setup");
+        let flags: Vec<String> = setup
+            .get_arguments()
+            .filter_map(|a| Some(format!("--{}", a.get_long()?)))
+            .collect();
+        // The guide names a flag on its own too: each is one of setup's or of every command, and
+        // none of setup's is left out.
+        for span in guide.split('`').filter(|s| s.starts_with("--")) {
+            let flag = span.split(' ').next().unwrap_or(span);
+            let global = cli.get_arguments().any(|a| {
+                a.is_global_set() && a.get_long().is_some_and(|l| flag == format!("--{l}"))
+            });
+            let known = global || flags.iter().any(|f| f == flag);
+            assert!(known, "{flag} is no flag of setup");
+        }
+        for flag in &flags {
+            assert!(guide.contains(flag.as_str()), "the guide leaves out {flag}");
         }
     }
 

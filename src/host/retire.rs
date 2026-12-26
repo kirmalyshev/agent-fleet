@@ -498,6 +498,29 @@ struct DeadScan<'a> {
     prs: HashMap<String, Result<Vec<crate::worktree::Pr>, String>>,
 }
 
+/// The PRs of `slug` that may prove `tree`'s commits. The list is the name's, asked once a pass;
+/// whether it says anything of a tree is that tree's own answer (`forge::for_proof`), never cached.
+async fn proving_prs<'a>(
+    cache: &'a mut HashMap<String, Result<Vec<crate::worktree::Pr>, String>>,
+    slug: &str,
+    tree: &Path,
+    ask: impl FnOnce(&str) -> anyhow::Result<Vec<crate::worktree::Pr>> + Send + 'static,
+) -> Result<&'a [crate::worktree::Pr], &'a String> {
+    if crate::forge::for_proof(slug, tree) != crate::forge::Forge::GitHub {
+        return Ok(&[]);
+    }
+    if !cache.contains_key(slug) {
+        // `gh` blocks for up to a minute: off the executor (#925).
+        let s = slug.to_string();
+        let got = tokio::task::spawn_blocking(move || ask(&s))
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+            .map_err(|e| format!("{e:#}"));
+        cache.insert(slug.to_string(), got);
+    }
+    cache[slug].as_deref()
+}
+
 /// How one tree is claimed for a guarded retire (`retire_dead`'s own trees, `reap_extras`'s
 /// attributed ones, #442): the agents owning it, the marker's name when there is one, how long
 /// the tree's state (`tree::tree_of`; `Dead` only once every owner is down) against the `after` the caller requires, the earliest
@@ -1055,16 +1078,7 @@ impl Host {
                 .await;
                 return;
             };
-            if !cx.prs.contains_key(&slug) {
-                // `gh` blocks for up to a minute: off the executor (#925).
-                let s = slug.clone();
-                let got = tokio::task::spawn_blocking(move || crate::worktree::prs(&s))
-                    .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
-                    .map_err(|e| format!("{e:#}"));
-                cx.prs.insert(slug.clone(), got);
-            }
-            match &cx.prs[&slug] {
+            match proving_prs(&mut cx.prs, &slug, tree, crate::worktree::prs).await {
                 Ok(l) => list = l,
                 Err(e) => {
                     self.keep_retired_tree(
@@ -1404,6 +1418,7 @@ impl Host {
                 };
                 let freed = clean.freed.unwrap_or(0) + clean.extra_freed + clean.cache_freed;
                 rep.freed += freed;
+                rep.measured += clean.measured + clean.extra_measured + clean.cache_measured;
                 rep.cleared.absorb(&clean.cleared);
                 let tail = clean.text();
                 rep.removed.push(format!(
@@ -3757,6 +3772,36 @@ mod tests {
                 .any(|p| p.contains("live-wt") || p.contains("lead-wt")),
             "a live owner or a lead is skipped without a line: {rep:?}"
         );
+    }
+
+    /// #2141: the cached list is the name's; a tree whose origin is elsewhere gets none of it,
+    /// whichever tree of that name was asked about first.
+    #[tokio::test]
+    async fn a_cached_pr_list_proves_only_a_tree_whose_own_origin_is_github() {
+        let dir = tempfile::tempdir().unwrap();
+        let (there, here) = (dir.path().join("there"), dir.path().join("here"));
+        for (tree, url) in [
+            (&there, "https://github.com/o/r"),
+            (&here, "/srv/git/o/r.git"),
+        ] {
+            std::fs::create_dir(tree).unwrap();
+            crate::forge::tests::checkout(tree, url);
+        }
+        let ask = |_: &str| {
+            Ok(vec![crate::worktree::Pr {
+                branch: "feat".into(),
+                state: "MERGED".into(),
+                tip: "a".repeat(40),
+                number: 7,
+            }])
+        };
+        for order in [[&there, &here], [&here, &there]] {
+            let mut cache = Default::default();
+            for tree in order {
+                let got = super::proving_prs(&mut cache, "o/r", tree, ask).await;
+                assert_eq!(got.unwrap().len(), usize::from(tree == &there), "{tree:?}");
+            }
+        }
     }
 
     /// #903: a dead tree no spawn record owns still retires on the fleet's own records — the

@@ -47,7 +47,7 @@ The same board works on a phone.
 
 <img width="260" alt="The Inbox on a phone" src="docs/images/board-inbox-phone.png">
 
-The Hosts tab also shows how much disk space the fleet cleared: in total, by repository, kind of
+The Stats tab shows what the fleet did, and how much disk space it cleared: in total, by repository, kind of
 data and machine, and by day ([what it counts](docs/GUIDE.md#what-the-cleanups-freed)).
 
 <img width="828" alt="The board's card Disk space cleared, in the dark theme, with invented figures: 320 GB cleared on 2 machines, measured since 2 March, a split by repository with recipes-app the largest at 161 GB beside a column a day, 28 cleanups at 11 GB each and 15 GB a day, and a line that of 30 cleanups since 1 March 28 have a measured size and are the ones counted" src="docs/images/disk-card.png">

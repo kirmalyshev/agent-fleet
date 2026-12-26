@@ -281,7 +281,7 @@ pub fn before_remove(f: impl Fn(&Path) + Send + Sync + 'static) {
 /// The folder `dir` — an exact `<root>/<enc>` — removed, returning the bytes it held; `None`
 /// when it is absent or a path the name encodes still exists (a main checkout, a dash-named
 /// sibling, a live agent's tree).
-pub fn remove_dead(dir: &Path) -> Option<u64> {
+pub fn remove_dead(dir: &Path) -> Option<crate::tmpdir::Sizes> {
     let name = dir.file_name()?.to_string_lossy().into_owned();
     if !dir.is_dir() || exists(&name) {
         return None;
@@ -289,8 +289,9 @@ pub fn remove_dead(dir: &Path) -> Option<u64> {
     if let Some(f) = BEFORE_REMOVE.get() {
         f(dir);
     }
-    let bytes = crate::tmpdir::sizes(dir).freed;
-    std::fs::remove_dir_all(dir).ok().map(|_| bytes)
+    let sizes = crate::tmpdir::sizes(dir);
+    // lint-allow(proof): the same removal under the same proof as before; only its answer changed.
+    std::fs::remove_dir_all(dir).ok().map(|_| sizes)
 }
 
 /// The leftovers a retire of `wt` takes under `[retire] transcripts = "delete"`: the exact
@@ -455,6 +456,8 @@ pub fn project_dirs_here<'a>(
 pub struct Swept {
     pub count: usize,
     pub bytes: u64,
+    /// Of `bytes`, what `Sizes::measured` vouches for.
+    pub measured: u64,
 }
 
 /// The leftover pass of the disk sweep: each `dirs` entry is a claude `projects` dir to scan.
@@ -496,7 +499,8 @@ pub fn sweep(
             }
             if let Some(b) = remove_dead(&path) {
                 out.count += 1;
-                out.bytes += b;
+                out.bytes += b.disk;
+                out.measured += b.measured();
             }
         }
     }
@@ -677,13 +681,21 @@ profile = "sonnet"
         std::fs::create_dir_all(&folder).unwrap();
         for live in ["a_b", "a b"] {
             std::fs::create_dir_all(root.join(live)).unwrap();
-            assert_eq!(remove_dead(&folder), None, "{live} lives: kept");
+            assert_eq!(
+                remove_dead(&folder).map(|s| s.freed),
+                None,
+                "{live} lives: kept"
+            );
             std::fs::remove_dir_all(root.join(live)).unwrap();
         }
         std::fs::create_dir_all(root.join("a/b")).unwrap();
-        assert_eq!(remove_dead(&folder), None);
+        assert_eq!(remove_dead(&folder).map(|s| s.freed), None);
         std::fs::remove_dir_all(root.join("a")).unwrap();
-        assert_eq!(remove_dead(&folder), Some(0), "every decoding gone");
+        assert_eq!(
+            remove_dead(&folder).map(|s| s.freed),
+            Some(0),
+            "every decoding gone"
+        );
     }
 
     #[test]
@@ -698,18 +710,18 @@ profile = "sonnet"
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("session.jsonl"), "x".repeat(100)).unwrap();
         // While the worktree itself lives, its transcripts stay.
-        assert_eq!(remove_dead(&folder), None);
+        assert_eq!(remove_dead(&folder).map(|s| s.freed), None);
         assert!(folder.is_dir());
         // A dash-named sibling the same name encodes keeps it too.
         std::fs::remove_dir_all(&wt).unwrap();
         std::fs::create_dir_all(root.join("a-b")).unwrap();
-        assert_eq!(remove_dead(&folder), None);
+        assert_eq!(remove_dead(&folder).map(|s| s.freed), None);
         std::fs::remove_dir_all(root.join("a-b")).unwrap();
         // Now every decoding is gone: the folder goes and its bytes are reported.
-        assert_eq!(remove_dead(&folder), Some(100));
+        assert_eq!(remove_dead(&folder).map(|s| s.freed), Some(100));
         assert!(!folder.exists());
         // Absent is a no-op.
-        assert_eq!(remove_dead(&folder), None);
+        assert_eq!(remove_dead(&folder).map(|s| s.freed), None);
     }
 
     #[test]
@@ -726,7 +738,7 @@ profile = "sonnet"
         let shared = projects.join(enc(&root.join("a-b")));
         std::fs::create_dir_all(&gone).unwrap();
         std::fs::create_dir_all(&shared).unwrap();
-        assert_eq!(remove_dead(&gone), Some(0));
+        assert_eq!(remove_dead(&gone).map(|s| s.freed), Some(0));
         assert!(shared.is_dir());
     }
 
@@ -760,13 +772,9 @@ profile = "sonnet"
             std::slice::from_ref(&fleet_root),
             &std::collections::HashSet::new(),
         );
-        assert_eq!(
-            got,
-            Swept {
-                count: 2,
-                bytes: 30
-            }
-        );
+        // Two folders, counted in the disk blocks they held.
+        assert_eq!(got.count, 2);
+        assert!(got.bytes >= 30 && got.measured <= got.bytes, "{got:?}");
         assert!(!projects.join(enc(&fleet_root.join("dead-a"))).exists());
         assert!(!projects.join(enc(&fleet_root.join("dead/b"))).exists());
         assert!(projects.join(enc(&fleet_root.join("live"))).is_dir());
@@ -785,15 +793,17 @@ profile = "sonnet"
         // prefix: only a `-` boundary decodes a path under the root.
         let inside = projects.join(enc(&fleet_root.join("dead")));
         let outside = projects.join(enc(&root.join("scratchx/dead")));
+        // With a file in each: an empty folder holds no bytes on APFS.
         for f in [&inside, &outside] {
             std::fs::create_dir_all(f).unwrap();
+            std::fs::write(f.join("t.jsonl"), "x").unwrap();
         }
         let got = sweep(
             std::slice::from_ref(&projects),
             std::slice::from_ref(&fleet_root),
             &std::collections::HashSet::new(),
         );
-        assert_eq!(got, Swept { count: 1, bytes: 0 });
+        assert_eq!((got.count, got.bytes > 0), (1, true));
         assert!(!inside.exists());
         assert!(outside.is_dir(), "outside the root's dash boundary: kept");
     }

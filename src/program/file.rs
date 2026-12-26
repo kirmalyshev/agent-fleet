@@ -75,6 +75,7 @@ const CAREFUL: Program = Program {
     compaction: Compaction::Before,
     cache_dir: None,
     ends_turn_with: None,
+    turn_prompt: None,
     screen: ProgramScreen {
         blocking: None,
         state: StateReader::Unread,
@@ -286,6 +287,17 @@ pub(super) struct Registry {
     pub refused: Vec<(PathBuf, String)>,
 }
 
+/// Where the program of `kind` comes from, which the registry holds.
+pub(super) fn source(kind: &str) -> &'static str {
+    if super::IN_CODE.iter().any(|p| p.kind == kind) {
+        "built-in"
+    } else if SHIPPED.iter().any(|(k, _)| *k == kind) {
+        "shipped"
+    } else {
+        "local"
+    }
+}
+
 /// This machine's own folder of programs.
 pub(super) fn folder() -> Option<PathBuf> {
     crate::tmpdir::config_dir().map(|d| d.join("programs"))
@@ -393,6 +405,7 @@ mod tests {
             compaction,
             cache_dir,
             ends_turn_with,
+            turn_prompt,
             screen,
             start,
             account,
@@ -402,6 +415,7 @@ mod tests {
         } = parse(kind, text, true).unwrap();
         assert_eq!((k, process), ("omp", "omp"));
         assert!(offered == Offer::Alone && !queues_input);
+        assert!(turn_prompt.is_none());
         assert!(compaction == Compaction::Before);
         assert!(cache_dir.is_none() && ends_turn_with.is_none() && sign_in.is_none());
         assert!(version_of.is_none());
@@ -569,6 +583,13 @@ mod tests {
         assert!(word_of_a_file(Some("opencode")));
         for kind in ["claude", "codex", "omp", "no-such-program"] {
             assert!(!word_of_a_file(Some(kind)), "{kind}");
+        }
+    }
+
+    #[test]
+    fn each_program_says_where_it_comes_from() {
+        for (kind, from) in [("claude", "built-in"), ("omp", "shipped"), ("pi", "local")] {
+            assert_eq!(source(kind), from, "{kind}");
         }
     }
 

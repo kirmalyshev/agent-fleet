@@ -802,8 +802,8 @@ fn closed_in(json: &[u8]) -> Option<bool> {
 /// Whether the entry's issue is closed, asked of `gh` (`AGENT_FLEET_GH` names it), 20 s at most.
 async fn issue_closed(e: &Entry, gh: &str) -> Option<bool> {
     let (repo, n) = e.target.split_once('#')?;
-    let mut c = tokio::process::Command::new(gh);
-    c.args(["issue", "view", n, "-R", repo, "--json", "state"]);
+    let args = ["issue", "view", n, "-R", repo, "--json", "state"];
+    let c = tokio::process::Command::from(crate::gh::command(gh, &args).ok()?);
     let out = crate::kill::limited(c, Wait::from_secs(20)).await.ok()?;
     out.status.success().then(|| closed_in(&out.stdout))?
 }
@@ -853,7 +853,12 @@ async fn queue(
     let (live, pending) = issue_sets(s, now);
     let cold = cooling(s, now);
     // An entry in flight or cooling holds its line but not a seat: the next one goes first.
-    let entries = parse_queue(&text, &cfg.aliases);
+    // Its entries name issues, which a repository that is not on GitHub does not have.
+    let mut entries = parse_queue(&text, &cfg.aliases);
+    entries.retain(|e| {
+        let repo = e.target.split_once('#').map_or("", |(r, _)| r);
+        crate::forge::to_ask(repo) == crate::forge::Forge::GitHub
+    });
     let slots = seen
         .slots
         .entry(file.clone())
@@ -1047,8 +1052,8 @@ pub(crate) async fn record_states(
         let owner = format!("owner={o}");
         let name = format!("name={n}");
         let query = format!("query={}", records_query(chunk));
-        let mut c = tokio::process::Command::new(gh);
-        c.args(["api", "graphql", "-f", &owner, "-f", &name, "-f", &query]);
+        let args = ["api", "graphql", "-f", &owner, "-f", &name, "-f", &query];
+        let c = tokio::process::Command::from(crate::gh::command(gh, &args)?);
         let got = crate::kill::limited(c, Wait::from_secs(30))
             .await
             .with_context(|| format!("gh api graphql for {repo}"))?;
@@ -1128,7 +1133,10 @@ async fn close_ended(
         let Some(rec) = record_of(id, t.url.as_deref(), checkouts) else {
             continue;
         };
-        if checkouts.contains_key(&rec.repo) && ends_repo(s, &host.cfg.host, &rec.repo, now) {
+        if checkouts.contains_key(&rec.repo)
+            && ends_repo(s, &host.cfg.host, &rec.repo, now)
+            && crate::forge::to_ask(&rec.repo) == crate::forge::Forge::GitHub
+        {
             by_repo
                 .entry(rec.repo.clone())
                 .or_default()

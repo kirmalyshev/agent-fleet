@@ -27,6 +27,7 @@ pub use gates::GateRun;
 pub use given::MAX_ANSWER;
 pub use given::{BOARD_TASK, GivenPhase, GivenWork, Outcome};
 pub use giveups::Giveup;
+pub(crate) use goals::*;
 pub use jobs::Job;
 #[cfg(test)]
 pub(crate) use leads::CLAIM_LAPSE;
@@ -43,11 +44,14 @@ pub use restarts::Restart;
 mod asks;
 mod batches;
 mod ci;
+mod decisions;
+pub use ci::CI_TELL;
 mod episodes;
 mod first_steps;
 mod gates;
 mod given;
 mod giveups;
+mod goals;
 mod jobs;
 mod leads;
 mod load;
@@ -363,6 +367,9 @@ pub struct State {
     /// named. Kept for good: it proves whose the records under a name are (#1533).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub up_in: BTreeMap<String, Option<String>>,
+    /// Goals by `goal:<slug>` (#2130), ended ones too: a name is used once in the fleet.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub goals: BTreeMap<String, Goal>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -422,10 +429,10 @@ pub struct Host {
     /// The commit its binary was built from, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
-    /// The agent programs it knows, as its last `host.health` said; absent from a host that does
-    /// not say.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub programs: Option<Vec<crate::event::HostProgram>>,
+    /// The agent programs it knows, as the last `host.health` that listed them said; empty for a
+    /// host that does not say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub programs: Vec<KnownProgram>,
     /// Since when that commit has been behind `origin/main`, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_since: Option<DateTime<Utc>>,
@@ -455,6 +462,15 @@ pub struct Host {
     /// When the host process started: that report's time less its `uptime_s`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
+}
+
+/// One program of a host. The state's own type, not the event's: an older binary loads a newer
+/// snapshot, so this one takes fields it does not know.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct KnownProgram {
+    pub kind: String,
+    /// `built-in`, `shipped` or `local`.
+    pub source: String,
 }
 
 /// The subject of the `herdr` entry a host lists while it does not reach its multiplexer.
@@ -1894,6 +1910,7 @@ impl State {
                     // A size is one incarnation's: a rotated lead's old size must not hand off
                     // its fresh session. A same-life re-up (a host restart) keeps it.
                     self.drop_context(&d.agent, ts);
+                    self.goals_hear(Heard::NewSession(&d.agent));
                     self.idle.remove(&d.agent);
                     self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
                     if self.never_started_move(
@@ -2369,7 +2386,16 @@ impl State {
                             .clone()
                             .or_else(|| before.map(|h| h.with_cleanup.clone()))
                             .unwrap_or_default(),
-                        programs: d.programs.clone(),
+                        programs: match &d.programs {
+                            Some(listed) => listed
+                                .iter()
+                                .map(|p| KnownProgram {
+                                    kind: p.kind.clone(),
+                                    source: p.source.clone(),
+                                })
+                                .collect(),
+                            None => before.map(|h| h.programs.clone()).unwrap_or_default(),
+                        },
                         ts,
                         started: d
                             .stats
@@ -2850,6 +2876,29 @@ impl State {
                 }
             }
             Known::TreeClaim(_) => self.fold_retire(e, k),
+            Known::GoalCreated(_)
+            | Known::GoalChanged(_)
+            | Known::GoalChangeProposed(_)
+            | Known::GoalChangeAccepted(_)
+            | Known::GoalChangeRefused(_)
+            | Known::GoalAccepted(_)
+            | Known::GoalGiven(_)
+            | Known::GoalConfirmed(_)
+            | Known::GoalMoved(_)
+            | Known::GoalSaid(_)
+            | Known::GoalWaitAdded(_)
+            | Known::GoalWaitEnded(_)
+            | Known::GoalCloseProposed(_)
+            | Known::GoalReturned(_)
+            | Known::GoalClosed(_)
+            | Known::GoalReopened(_)
+            | Known::TaskGoalSet(_)
+            | Known::TaskLooked(_) => self.fold_goals(e, k),
+            // Decisions would grow the state for ever: `decisions::Book` reads them off the log.
+            Known::AnswerMarked(_)
+            | Known::DecisionNoted(_)
+            | Known::DecisionStruck(_)
+            | Known::DecisionRestored(_) => {}
             // A detached group: the agent it names records it, from its own host only —
             // an agent must not write another host's pids — and a key another agent
             // holds is never stolen. Only its host clears it (the leader is gone or its
@@ -3098,6 +3147,7 @@ impl State {
             // report of an old incarnation — so the fold leaves it in the log but changes no
             // rotation state.
             Known::PrState(d) => {
+                self.goals_hear(Heard::Pr(d, ts));
                 self.ci_observed(d, ts);
                 let key = Self::verdict_key(&d.repo, d.pr);
                 // A late older observation, or a move GitHub never makes, is refused.
@@ -3117,9 +3167,11 @@ impl State {
                 }
             }
         }
+        self.goals_hear(Heard::Event(e, k));
         self.apply_pr_lifecycle(e, k, agent_down_counted);
         self.apply_leads(e, k, agent_down_counted, retire_was);
         self.follow_given(e, k);
+        self.ci_told(e, k);
         self.mark_finished(k, e.ts);
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
@@ -7298,7 +7350,7 @@ mod tests {
             homebrew: false,
             ts: now,
             started: None,
-            programs: None,
+            programs: Vec::new(),
         };
         let res = |h: &str, ok: bool, commit: Option<&str>| {
             let r = if ok {
@@ -7544,8 +7596,15 @@ mod tests {
             .unwrap()
             .into_event();
             let s = State::fold([&e]);
-            let got = s.hosts["h"].programs.as_ref().map(Vec::len);
-            assert_eq!(got, listed.map(|_| 1));
+            assert_eq!(s.hosts["h"].programs.len(), usize::from(listed.is_some()));
+            // A report without the list leaves the one before.
+            let mut bare = e.clone();
+            bare.id = ulid::Ulid::new().to_string();
+            if let Body::Known(Known::HostHealth(d)) = &mut bare.body {
+                d.programs = None;
+            }
+            let after = State::fold([&e, &bare]);
+            assert_eq!(after.hosts["h"].programs, s.hosts["h"].programs);
         }
     }
 
@@ -8138,6 +8197,7 @@ mod tests {
             include_str!("state/episodes.rs"),
             include_str!("state/gates.rs"),
             include_str!("state/giveups.rs"),
+            include_str!("state/goals.rs"),
             include_str!("state/jobs.rs"),
             include_str!("state/leads.rs"),
             include_str!("state/org.rs"),

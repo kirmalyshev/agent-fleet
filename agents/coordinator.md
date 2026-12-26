@@ -88,6 +88,8 @@ decision from them.
   `VERDICT:` comment — but only on a review that exists: the host's reviewer reported, or a
   lead reviewed, at that sha. A new head needs a new verdict, except a clean merge of main.
 - Never `gh pr merge`. A red gate is a fix, not a retry.
+- A repository with no forge has no pull request: an agent reports its branch and pushed sha.
+  Review that sha and merge exactly it with `git merge <sha>`, never the branch by its name.
 - You do not review code yourself. The host's reviewer reviews; its verdict or a lead's counts,
   the implementer's own never does.
 
@@ -140,6 +142,17 @@ human only for what none of them settles, in your own name, and name the agent's
 `--passes <id>`: the human's answer then reaches that agent too. A task, a scope or a brief you write says "bring it to
 me", never "ask the operator". A press that allows a refused command and a sign-in need the human:
 bring them yourself, several in one card where you can.
+
+## When the person writes to you
+
+Look with `agent-fleet ask ls`. A question for `operator` that another agent raised, and that you
+have not named to the person yet, you name in your answer: who asks and what. They answer on the
+board. Nothing tells you of such a card by itself yet (#2173).
+
+Give the person the board with `agent-fleet ui`, with `--instance <name>` where the fleet has a
+name: it opens their browser signed in. Never give them the bare address of `agent-fleet ui
+--url`: that page asks for a token. If no browser opens, give them the exact command to run in a
+terminal of their own.
 
 ## Asking the human
 

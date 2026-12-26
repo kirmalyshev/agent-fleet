@@ -92,6 +92,17 @@ pub struct PhonesConfig {
     /// What a pairing code names instead, when phones reach the hub at another address.
     #[serde(default)]
     pub address: Option<String>,
+    /// What the app calls this hub; the machine's host name when absent.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// The most a hub's name in a pairing link has.
+pub(crate) const MAX_HUB_NAME: usize = 32;
+
+/// What a hub's name is made of: what goes into a link as it is, and what the app accepts.
+pub(crate) fn in_hub_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._-".contains(c)
 }
 
 /// The machine's `[phones]`; `None` when there is no fleet.toml or no section.
@@ -115,6 +126,11 @@ pub fn phones_config(dir: &Path) -> Result<Option<PhonesConfig>> {
         if !a.chars().all(plain) || !port.is_some_and(|p| p != 0) {
             bail!("phones.address = {a:?}: a host or an address, a colon and a port");
         }
+    }
+    if let Some(n) = &c.name
+        && (n.is_empty() || n.len() > MAX_HUB_NAME || !n.chars().all(in_hub_name))
+    {
+        bail!("phones.name = {n:?}: 1 to {MAX_HUB_NAME} letters, digits, `.`, `_` or `-`");
     }
     Ok(Some(c))
 }
@@ -438,6 +454,9 @@ struct Machine {
     /// Raw for the same reason (`idle_repos`).
     #[serde(default)]
     idle: Option<toml::Value>,
+    /// Raw for the same reason (`forge_kinds`).
+    #[serde(default)]
+    forge: Option<toml::Value>,
     /// Raw for the same reason (`phones_config`).
     #[serde(default)]
     phones: Option<toml::Value>,
@@ -601,6 +620,22 @@ pub fn watch_prs(dir: &Path) -> Result<WatchPrs> {
             .try_into()
             .with_context(|| file(dir).display().to_string()),
     }
+}
+
+/// The `kind` of each `[forge."owner/repo"]` of the machine's file. Its other keys are read by no
+/// version yet (`url`, of a server still to come).
+pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
+    #[derive(Deserialize)]
+    struct Entry {
+        kind: String,
+    }
+    let Some(v) = machine(dir)?.and_then(|m| m.forge) else {
+        return Ok(Default::default());
+    };
+    let entries: BTreeMap<String, Entry> = v
+        .try_into()
+        .with_context(|| file(dir).display().to_string())?;
+    Ok(entries.into_iter().map(|(n, e)| (n, e.kind)).collect())
 }
 
 /// The machine's `[idle.repos]`, none when there is no fleet.toml or no table. All of `[idle]`

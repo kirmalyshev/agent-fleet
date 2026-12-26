@@ -134,6 +134,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
+    /// `[forge."owner/repo"]` (`fleet_config::forge_kinds`): where a repository is, when its
+    /// checkout's origin does not say it. Read only from the machine's own fleet.toml; raw, and
+    /// accepted and ignored in a checkout's, as `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub forge: Option<toml::Value>,
     /// `[update]` (`fleet_config::update_follows`): what this machine's self-update takes. Read
     /// only from the machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as
     /// `phones` is.
@@ -240,10 +246,26 @@ pub struct MergeConfig {
     /// host runs a binary that knows the key: an older one refuses the whole table.
     #[serde(default)]
     pub up_to_date: bool,
+    /// Checks a PR's labels ask for (#1563). Set it only once every machine that merges runs a
+    /// binary that knows the key: an older one refuses the whole `[merge]`, so before a rollback
+    /// the key comes out.
+    #[serde(default)]
+    pub label_checks: Vec<LabelCheck>,
     /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
     /// in place of the machine-wide keys. A repository's file refuses it.
     #[serde(default)]
     pub repos: BTreeMap<String, MergeConfig>,
+}
+
+/// A PR with `label` merges only when the newest run, at the head that merges, of `check` succeeded.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelCheck {
+    pub label: String,
+    pub check: String,
+    /// A head with no run of the check passes: one the label starts only for some changes.
+    #[serde(default)]
+    pub if_run: bool,
 }
 
 /// `[idle]` in fleet.toml.
@@ -2182,6 +2204,22 @@ profile = "devin"
         }
         // A bad section fails its own reader, not the others of the machine file.
         assert!(registered(dir.path()).unwrap().is_empty());
+        for (name, ok) in [
+            ("home-mac_2.lan", true),
+            (&"n".repeat(32), true),
+            (&"n".repeat(33), false),
+            ("", false),
+            ("home mac", false),
+            ("a&c=1", false),
+            ("büro", false),
+        ] {
+            std::fs::write(
+                dir.path().join("fleet.toml"),
+                format!("[phones]\nlisten = \"127.0.0.1:1\"\nname = \"{name}\"\n"),
+            )
+            .unwrap();
+            assert_eq!(phones_config(dir.path()).is_ok(), ok, "{name:?}");
+        }
     }
 
     /// The machine's file is also the fleet config of a checkout with none, so `[phones]`, and
