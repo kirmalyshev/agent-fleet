@@ -121,8 +121,8 @@ use cli::coordinator::machine_config;
 use cli::ctx::{Ctx, host_name, short};
 use cli::tells::{read_ack, read_acks};
 use cli::{
-    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, HookCmd, RepoCmd, ResourceCmd, TaskCmd,
-    WorktreeCmd,
+    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, GoalCmd, HookCmd, RepoCmd, ResourceCmd,
+    TaskCmd, WorktreeCmd,
 };
 use client::{Client, Paths, Sent};
 use event::*;

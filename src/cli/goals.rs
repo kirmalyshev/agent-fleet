@@ -3,6 +3,8 @@
 //! The fold drops a goal event its writer may not write, in silence. So each is folded on the
 //! hub's state first, and written only if it changes what it is about.
 
+use std::collections::BTreeSet;
+
 use crate::*;
 
 /// `x` or `goal:x`.
