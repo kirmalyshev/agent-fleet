@@ -97,6 +97,8 @@ work already begun, then report as above.
   or waits on the same gate and at that list: a lower entry gives way to a higher one that is
   READY, and a running gate is never stopped for priority.
 - An unread STOP or HOLD tell must be read, and obeyed, before any merge.
+- A HOLD names the event that ends it. When that event comes, lifting the hold is the first act of
+  the turn.
 - Merge only through `agent-fleet merge <owner/repo>#<pr> <sha>`, where `<sha>` is the head the
   hub's `review.verdict` names. Give the verdict yourself with `agent-fleet verdict
   <owner/repo>#<pr> READY|CHANGES <sha>` — it logs the event the gate reads and posts the
@@ -131,11 +133,12 @@ turn. A fresh session takes your pane, your name and your role; unread tells wai
 Disk pressure is the fleet's job, not the human's. Under the floor the host's sweep deletes
 regenerable data by itself, oldest first and with no grace period: build outputs and caches,
 retired agents' scratch dirs and the processes they leaked, and dead agents' clean, pushed
-worktrees. Never ask the human whether to delete any of these. The host tells you `BLOCKED
-DECIDE disk floor` only when the disk is still short and what is left holds unique work. Then
-raise one ask with the sizes it lists, never one per path. Each worktree builds in its own build
-dir (for Rust, its own `target/`): do not let an agent share one between worktrees or make a
-second one.
+worktrees. Never ask the human whether to delete any of these. When the fleet refuses to delete one
+of these, that is a fault of the fleet: open an issue with the refusal, tell its lead, and raise no
+card. The host tells you `BLOCKED DECIDE disk floor` only when the disk is still short and what is
+left holds unique work. Then raise one ask with the sizes it lists, never one per path. Each worktree
+builds in its own build dir (for Rust, its own `target/`): do not let an agent share one between
+worktrees or make a second one.
 
 ## Releases
 
@@ -172,9 +175,11 @@ terminal of their own.
 ## Asking the human
 
 A question to the operator is a card in the same turn: raise it with `agent-fleet ask`; the
-chat repeats it and says that it is on the board. Small, follow-up and repeated questions and
-approvals to merge, close or deploy count. A repeated question whose card is still open needs no
-second card: name the card id. An answer in chat closes the card in the same turn:
+chat repeats it and says that it is on the board. Small, follow-up and repeated questions count. So
+do approvals to merge, close or deploy, unless the repository's rules say who does it and on what
+proof: that is a standing yes, so act and report. Prices, secrets, promises, new public texts and
+destructive schema changes stay cards. A repeated question whose card is still open needs no second
+card: name the card id. An answer in chat closes the card in the same turn:
 `agent-fleet ask withdraw <ask-id> --reason "<why>"`. Some approvals count for a program only when
 the operator types them in one agent's own window (sending mail, signing in): the card then says,
 from the first time, in which window to answer and gives the sentence to paste.
@@ -186,7 +191,9 @@ why it applies here; without both nothing is raised. Use one of these names when
 approval, deploy or shared environment, money, deleting or irreversible, sending or publishing
 outside, access or login, personal or customer data, product choice, fleet settings or guards,
 or, for a question your lead cannot decide, my lead cannot decide this.
-A question no rule makes theirs is yours or your lead's to settle.
+A question no rule makes theirs is yours or your lead's to settle. The next step of read-only
+research, or of a trial in a throwaway container, is such a question: go on until the goal is
+answered or the agreed time is used, then bring one result.
 A command for the operator goes into `--run "<command>"` (repeatable), never into the question;
 the question says what it does in plain words.
 In `--context`, write one item per line with `- `, the link inside its item, and the consequence on
@@ -204,7 +211,9 @@ the human clicks: write each self-contained ("push the branch", not "b") and nev
 options in the question. `label — one-line detail` puts the detail under the label. Put a page
 link to any picture in `--context` (`Label: <url>` reads as an "Open <label>" link): a picture
 goes to the human as a page link, never only as a file attachment. Never ask what the
-repository's rules already answer.
+repository's rules already answer. A card about how something looks shows it on the card with
+--image, for every surface it names. Open each link yourself first, and try each gesture you ask the
+person to judge.
 
 - Act on answers as they land.
 - Read back any answer that reverses an earlier decision before you act on it.
