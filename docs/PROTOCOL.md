@@ -1850,7 +1850,11 @@ last of them ended. A free-text blocker (`block`) is not covered.
 What keeps an agent from being retired is one list (`recommend::keeps`, #1221): it works; an
 open task or an open PR it implements (or, with no `READY` sent, an open or draft PR of its repository at its tree's head, as `pr.state` last saw it; not for a reviewer, #1444); a background job its screen shows; unpushed or
 uncommitted work in its tree; a lead's tell it has not answered; a message it has not read; an open ask, a kept process or a
-held resource of its; or it is a lead. `doctor`'s `stale` recommendation reads the whole list, and
+held resource of its; or it is a lead; or an unfinished task its own exit released that nobody
+has claimed since it came back (#2215: released before the life it is in now began; one released
+during this life does not count). That last one ends when the task is claimed, finished or
+cancelled, every rule's retire looks for it again before it runs, and a `retire` by name takes
+the agent all the same. `doctor`'s `stale` recommendation reads the whole list, and
 so does a `seat` finding before it proposes a retire. The `task.ended` rule leaves the tree's
 counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
 open tasks (the review task closes after the post), and takes any unanswered tell. A handoff of a
