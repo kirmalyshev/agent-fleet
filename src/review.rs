@@ -2267,6 +2267,48 @@ mod tests {
         );
     }
 
+    /// #2215: a worker whose multiplexer went for over a day comes back with its repository
+    /// known, and its READY still starts a reviewer. A closed one's record is dropped as before.
+    #[test]
+    fn a_worker_back_after_its_multiplexer_went_still_gets_its_reviewer() {
+        let asked = |reason: &str| {
+            let mut s = worker("devin");
+            let ago = |hours| chrono::Utc::now() - chrono::Duration::hours(hours);
+            // Spawned long ago: its age alone keeps no record.
+            for sp in s.spawns.values_mut() {
+                sp.since = ago(72);
+                sp.set_answered_for_test(Some(ago(72)));
+            }
+            let mut down = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                Known::AgentDown(crate::event::AgentDown {
+                    agent: "agent:h/s/dv-7".into(),
+                    reason: Some(reason.into()),
+                    session: None,
+                }),
+            )
+            .into_event();
+            down.ts = ago(30);
+            s.apply(&down);
+            apply(
+                &mut s,
+                ActorKind::Host,
+                "host:h",
+                up("agent:h/s/dv-7", AgentState::Working),
+            );
+            tell(&mut s, "READY", "o/r#12", SHA);
+            due(&s, "h", "s", &repos(TOML, None))
+        };
+        let lost = asked("gone from herdr");
+        assert!(matches!(lost[..], [Ok(_)]), "{lost:?}");
+        let closed = asked("pane closed");
+        assert!(!closed.iter().any(Result::is_ok), "{closed:?}");
+    }
+
     /// #569: no new worktree for review. The reviewer opens in the tree its author's spawn
     /// was answered with, on the author's host, on the author's branch.
     #[test]
