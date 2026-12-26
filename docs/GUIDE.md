@@ -1737,7 +1737,9 @@ branch, so a PR cannot change the rules that route it).
    each open `CHANGES`.
    A lead or the root that sent the `READY` tell on its own PR, one no worker announced, is its
    author: neither it nor the agent that replaces it can approve it (#1265). A lead that passes
-   its worker's `READY` on still can. When nobody sent a `READY` tell on a PR (a person's or a
+   its worker's `READY` on still can. Before the worker told it, `tell` refuses the lead's `READY`
+   when the head was in the tree of exactly one running worker below it, in the last day, and
+   never in the lead's own: that worker sends it (#2252). When nobody sent a `READY` tell on a PR (a person's or a
    bot's, say), its author is not known, and a lead's or the root's verdict counts only once
    another lead or the root has named it the reviewer; `merge` waits for a reviewer started or
    named with one of the two commands above.

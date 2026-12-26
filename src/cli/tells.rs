@@ -312,6 +312,39 @@ fn ready_text(slug: &str, pr: u64, said: &str, head: Option<&str>) -> Result<Str
     ))
 }
 
+/// `State::ready_owner` over the trees reported in the last day, not the whole log. `None` also
+/// when the hub does not give them: the tell goes on.
+async fn owner_of_ready(
+    ctx: &Ctx,
+    state: &state::State,
+    slug: &str,
+    pr: u64,
+    me: &str,
+    said: &str,
+) -> Option<String> {
+    if !state.lead_or_root(me) {
+        return None;
+    }
+    let sha = state::sha_of(said)?;
+    let since = chrono::Utc::now() - chrono::Duration::days(1);
+    let events = ctx
+        .client()
+        .ok()?
+        .events_of(&["worktree.state"], crate::room::cursor(state, since))
+        .await
+        .ok()?;
+    let seen: Vec<_> = events
+        .into_iter()
+        .filter_map(|e| match e.body {
+            event::Body::Known(Known::WorktreeState(w)) => Some(w),
+            _ => None,
+        })
+        .collect();
+    state
+        .ready_owner(slug, pr, me, &sha, &seen)
+        .map(str::to_string)
+}
+
 pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     let Cmd::Tell {
         agent,
@@ -426,6 +459,15 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         }
         let head = crate::merge::live_head(&gh, &slug, n).await.ok();
         said = ready_text(&slug, n, &said, head.as_deref()).map_err(anyhow::Error::msg)?;
+        // #2252: a lead that tells a worker's READY before the worker did becomes the author.
+        if replica.is_none()
+            && let Some(owner) = owner_of_ready(ctx, &state, &slug, n, &me.id, &said).await
+        {
+            anyhow::bail!(
+                "READY refused: the head stands in {}'s tree: the READY is theirs to send; pass it on as INFO",
+                short(&owner)
+            );
+        }
         if replica.is_none() {
             note = state.ready_note(&slug, n, &me.id, chrono::Utc::now());
         }

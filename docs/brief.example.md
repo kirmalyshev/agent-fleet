@@ -59,3 +59,6 @@ Rules:
 - Start a test hub or host of agent-fleet with `./dev up hub host` in its checkout and end it with
   `./dev down --release`, never by hand: `agent-fleet kill` may refuse one started by hand.
 - Commit on `@@BRANCH@@`, push it, and open a pull request. Never push to the default branch.
+- Then tell @@LEAD@@ `READY <owner/repo>#<pr> <what is done> <full head sha>`. Your own READY is
+  what records you as the pull request's implementer: an INFO does not, and your lead's READY
+  would make your lead its author.
