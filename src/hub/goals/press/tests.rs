@@ -304,3 +304,15 @@ fn refused_presses_write_nothing() {
     why(press(&mut h, "p7", now(), accept(1)));
     assert_eq!(told(&h).len(), 1);
 }
+
+#[test]
+fn a_held_drop_that_is_refused_frees_the_goal() {
+    let mut h = hub();
+    proposed_goal(&mut h);
+    press(&mut h, "p1", now(), not_a_goal()).unwrap();
+    // No event of a goal with no project parses.
+    h.state.goals.get_mut("goal:a").unwrap().project.clear();
+    assert!(h.close_held_goals(now() + HOLD));
+    assert!(h.goal_presses.held.is_empty());
+    assert_eq!(*h.state.goals["goal:a"].phase(), GoalPhase::Proposed);
+}

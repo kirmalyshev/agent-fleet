@@ -270,6 +270,15 @@ impl Store {
             .exists([quoted])?)
     }
 
+    /// As `mentions`, of the newest `newest` events only.
+    pub fn mentions_newest(&self, value: &str, newest: u32) -> Result<bool> {
+        let quoted = serde_json::to_string(value)?;
+        let sql = "SELECT 1 FROM (SELECT json FROM events ORDER BY seq DESC LIMIT ?2) \
+                   WHERE instr(json, ?1) > 0 LIMIT 1";
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        Ok(stmt.exists(params![quoted, newest])?)
+    }
+
     /// Events in log order after the event `after` (from the start when `None`).
     /// The cursor is an id, but ordering is by arrival, so a late-replayed old ULID is not skipped.
     pub fn after(&self, after: Option<&str>, limit: usize) -> Result<Vec<Event>> {
