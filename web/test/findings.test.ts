@@ -14,6 +14,14 @@ test('a finding says who handles it, and only a person’s job is red', () => {
   }
 });
 
+test('the coordinator’s seat and a profile’s seat are explained apart', () => {
+  const file = findingPlain('coordinator-seat');
+  assert.match(file.next, /where the coordinator sits/);
+  assert.equal(file.you, true);
+  assert.notEqual(file.next, findingPlain('seat').next);
+  assert.match(findingPlain('away').next, /Open T3 Code/);
+});
+
 test('the words’ backticks mark code', () => {
   assert.deepEqual(codeParts('run `dev clean` now'), ['run ', 'dev clean', ' now']);
 });

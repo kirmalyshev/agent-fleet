@@ -810,6 +810,7 @@ profile = "devin"
             }),
             repos: vec!["o/r".into()],
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,

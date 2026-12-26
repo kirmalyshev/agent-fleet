@@ -423,6 +423,10 @@ pub struct Host {
     /// (#1644). Only where a spawn goes reads it; the host is otherwise up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mux_down: Option<String>,
+    /// The coordinator there sits in a chat whose app is not open, as its last report said it
+    /// (#2227): a sentence for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub away: Option<String>,
     /// Of those, the ones Claude Code would ask to trust there (#487); absent from an older host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_untrusted: Option<Vec<String>>,
@@ -477,6 +481,17 @@ pub struct KnownProgram {
 pub const MUX_SUBJECT: &str = "presence";
 /// How a host's sentence about that begins.
 pub const NO_START: &str = "no agent can start here: ";
+
+/// The kind of the `HostStats.recent` entry that says the coordinator is away, and its words.
+pub const AWAY_KIND: &str = "away";
+pub const AWAY: &str = "T3 Code is not open: nobody hands out work; open T3 Code";
+
+/// `Host.away` of one report: its entry of that kind.
+fn away(d: &crate::event::HostHealth) -> Option<String> {
+    let recent = &d.stats.as_ref()?.recent;
+    let e = recent.iter().find(|e| e.kind == AWAY_KIND)?;
+    Some(e.text.clone())
+}
 
 /// `Host.mux_down` of one report: an entry of that kind and subject that has not recovered. Its
 /// words are only shown; a host of another version words them otherwise, and gets a sentence
@@ -2348,6 +2363,7 @@ impl State {
                 };
                 let starting = !known && d.disk.is_none() && d.stats.is_none();
                 let mux_down = mux_down(d, &e.project);
+                let away = away(d);
                 let agents = match before {
                     Some(h) if starting => h.agents,
                     _ => d.agents,
@@ -2372,6 +2388,7 @@ impl State {
                         disk,
                         repos,
                         mux_down,
+                        away,
                         claude_untrusted,
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
@@ -7340,6 +7357,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,

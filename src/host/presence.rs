@@ -1435,6 +1435,7 @@ impl Host {
 mod tests {
     use super::*;
     use crate::host::tests::*;
+    use std::sync::atomic::AtomicBool;
 
     /// #504: a new session in place (`/clear`) is a new `agent.up`, so a report sent for the
     /// old one is refused.
@@ -1582,6 +1583,46 @@ mod tests {
         // With no chat seated nobody says the last one is over.
         std::fs::remove_file(crate::seat::path(dir.path())).unwrap();
         assert!(mux.lists("t3seat").await.is_err());
+    }
+
+    /// #2227: a T3 Code that stays silent is said in the host's report, and from there by
+    /// `doctor` and `ps`; the first answer takes it back.
+    #[tokio::test]
+    async fn a_t3code_silent_for_long_is_said_and_taken_back_when_it_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let shut = Arc::new(AtomicBool::new(true));
+        let now = shut.clone();
+        let (url, _) = crate::mux::serve(move |_, _| {
+            (!now.load(Ordering::Relaxed)).then(|| json!({"thread": {"status": "idle"}}))
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+            "program": "claude", "url": url, "token_file": dir.path().join("tok"),
+            "thread": "mcp:chat"});
+        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let report = || async {
+            host.inventory().await.unwrap();
+            let health = json!({"host": "h", "disk_free": 1, "disk_total": 2, "agents": 1,
+                "stats": host.stats()});
+            let health = serde_json::from_value(health).unwrap();
+            host.publish(host.presence(Known::HostHealth(health))).await;
+            let state = host.view().unwrap().state.clone();
+            let now = Utc::now();
+            let found = crate::doctor::findings(&state, now);
+            let said = found.iter().any(|f| f.kind == "away");
+            assert_eq!(
+                crate::ui::hosts(&state, now).contains(crate::state::AWAY),
+                said
+            );
+            said
+        };
+        assert!(!report().await, "a restart of the app is not said");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(report().await);
+        shut.store(false, Ordering::Relaxed);
+        assert!(!report().await);
     }
 
     /// #548: an `agent.up` that could not be written after a session change is written later.

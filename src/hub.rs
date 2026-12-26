@@ -6173,6 +6173,7 @@ console.log("ok");
                 disk: None,
                 repos: vec!["o/r".into()],
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,

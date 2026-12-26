@@ -8844,6 +8844,13 @@
               "minimum": 0,
               "type": "integer"
             },
+            "away": {
+              "description": "The coordinator there sits in a chat whose app is not open, as its last report said it\n(#2227): a sentence for the person.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "behind_since": {
               "description": "Since when that commit has been behind `origin/main`, as its last `host.health` said.",
               "format": "date-time",

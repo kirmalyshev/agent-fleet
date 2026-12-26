@@ -95,6 +95,12 @@ impl Mux {
         matches!(self.agents(), Mux::Herdr(_))
     }
 
+    /// Whether the coordinator sits in a chat whose server has been silent for long: nobody
+    /// hands out work until it is open again.
+    pub(crate) fn coordinator_away(&self) -> bool {
+        matches!(self, Mux::Joined(j) if j.away())
+    }
+
     /// This port with the coordinator's seat beside it, for a host of `session` that finds a
     /// seat file in `data_dir`; with no file, this port itself.
     pub(crate) fn with_seat(self, data_dir: &Path, session: &str, instance: &str) -> Mux {

@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -26,6 +26,9 @@ const COORDINATOR: &str = "coordinator";
 /// The most one question to the chat's server may hold up the list: a server that hangs, unlike
 /// one that is closed, never refuses, and the agents' multiplexer is listed in the same call.
 const LIMIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2_000 });
+/// How long the chat's server may give no answer before the host says T3 Code is not open: a
+/// restart or an update of the app is over well inside it.
+const AWAY_AFTER: Duration = Duration::from_millis(if cfg!(test) { 500 } else { 600_000 });
 
 #[derive(Debug)]
 pub struct Joined {
@@ -42,6 +45,8 @@ struct SeatSide {
     server: Mutex<Option<(Place, Arc<T3Code>)>>,
     /// The last answer of a readable file: an unreadable one changes nothing.
     last: Mutex<Option<(Place, String)>>,
+    /// Since when the chat's server has given no answer about the chat.
+    silent: Mutex<Option<Instant>>,
     feed: OnceLock<watch::Sender<Shot>>,
     /// What is wrong now with the file, the server, or a second coordinator: each is read every
     /// two seconds and said when it begins or changes, not each time.
@@ -79,6 +84,7 @@ impl Joined {
                 instance: instance.into(),
                 server: Mutex::new(None),
                 last: Mutex::new(None),
+                silent: Mutex::new(None),
                 feed: OnceLock::new(),
                 file_wrong: Said::default(),
                 server_wrong: Said::default(),
@@ -119,6 +125,11 @@ impl Joined {
             return self.seat.lists().await;
         }
         Box::pin(self.agents.lists(pane)).await
+    }
+
+    pub(super) fn away(&self) -> bool {
+        let silent = self.seat.silent.lock().unwrap();
+        silent.is_some_and(|since| since.elapsed() >= AWAY_AFTER)
     }
 
     pub(super) async fn subscribe(&self, subs: &Value) -> Result<super::herdr::Sub> {
@@ -187,6 +198,7 @@ impl SeatSide {
     /// with its state unknown.
     async fn panes(&self) -> Panes {
         let Some((place, thread)) = self.chat() else {
+            *self.silent.lock().unwrap() = None;
             return Panes::new();
         };
         let status = match self.server(&place) {
@@ -195,6 +207,13 @@ impl SeatSide {
         };
         self.server_wrong
             .say(status.as_ref().err().map(|e| format!("T3 Code: {e:#}")));
+        {
+            let mut silent = self.silent.lock().unwrap();
+            match &status {
+                Ok(_) => *silent = None,
+                Err(_) => _ = silent.get_or_insert_with(Instant::now),
+            }
+        }
         let status = match status {
             Ok(Some(status)) => status,
             // Archived, or not found: proof that the chat is over.
