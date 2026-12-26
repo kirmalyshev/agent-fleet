@@ -348,9 +348,12 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
     // Any other failure to get a code ends `ui`: what is wrong, the next step, and no token.
     let refused = hub_answering("401 Unauthorized", r#"{"error":"no"}"#);
     let scoped = hub_answering("403 Forbidden", r#"{"error":"no"}"#);
-    // Bound and dropped: nothing listens there.
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let gone = format!("http://{}", gone.local_addr().unwrap());
+    // Bound and closed: nothing listens there. A listener that stays open takes the connection and
+    // never answers, and `ui` waits its 30 s for each such call.
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
     for (hub, instance, want) in [
         (&gone, None, "does not answer: run `agent-fleet setup`"),
         (
@@ -1547,6 +1550,86 @@ fn a_cut_read_still_names_its_tells_and_shows_them_again() {
     );
     assert!(!again.contains("msg.read"), "{again}");
     assert_eq!(fleet.state()["mail"], before);
+}
+
+/// #2012: a repository this machine's host serves by its `--repo` flag alone has its CI read by
+/// the coordinator's tick, a red main rings and a green head is timed, and its open PRs are no
+/// part of what wakes the coordinator. One that `[repos]` names keeps its PRs there.
+#[test]
+fn the_tick_reads_ci_but_no_prs_of_a_repository_known_by_the_hosts_flag() {
+    let fleet = ReviewHub::start(&[]);
+    let h = fleet.home.path();
+    let root = "agent:h/s/root";
+    let up =
+        serde_json::json!({ "agent": root, "host": "h", "kind": "claude", "state": "working" });
+    fleet.post(1, "host:h", "agent.up", up, None);
+    let role = serde_json::json!({ "agent": root, "level": "root-coordinator" });
+    fleet.post(2, "host:h", "agent.role", role, None);
+    let gh = h.join("gh");
+    write_script(
+        &gh,
+        r#"#!/bin/sh
+case "$*" in
+  "pr list -R o/r "*) echo '[{"number":5,"title":"t","headRefName":"a","headRefOid":"1111","isCrossRepository":false,"isDraft":false,"url":"u","mergeable":"CONFLICTING","baseRefName":"main","statusCheckRollup":[]},{"number":6,"title":"t","headRefName":"b","headRefOid":"2222","isCrossRepository":false,"isDraft":false,"url":"u","mergeable":"MERGEABLE","baseRefName":"main","statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS","startedAt":"2026-01-01T00:00:00Z","completedAt":"2026-01-01T00:02:00Z"}]}]' ;;
+  "api repos/o/r --jq .default_branch") echo main ;;
+  "run list "*"--event push"*) echo '[{"workflowName":"ci","conclusion":"failure","status":"completed","attempt":1,"headSha":"cccccccccc","databaseId":3,"createdAt":"2026-01-01T00:00:00Z"}]' ;;
+  "run list "*"--event pull_request"*) echo '[{"workflowName":"ci"}]' ;;
+  "api repos/o/r/branches/main") echo '{"protection":{"required_status_checks":{"enforcement_level":"everyone","contexts":["test"]}}}' ;;
+  "api repos/o/r/rules/branches/main") echo '[]' ;;
+  *runs/3/jobs*) exit 1 ;;
+  *contents*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  *) echo '[]' ;;
+esac
+"#,
+    );
+    let config = "[merge.repos.\"o/r\"]\ngate = \"gate.sh\"\n";
+    std::fs::create_dir_all(h.join("cfg")).unwrap();
+    std::fs::write(h.join("cfg/fleet.toml"), config).unwrap();
+    // Both places the data folder can be, XDG's and a Mac's; only the platform's own is read.
+    let flags = serde_json::json!({ "o/r": h.join("repo") });
+    for data in [
+        h.join("data/agent-fleet"),
+        h.join("Library/Application Support/agent-fleet"),
+    ] {
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("served-repos.json"), flags.to_string()).unwrap();
+    }
+    let tick = |args: &[&str]| {
+        let out = fleet
+            .cli()
+            .args(["--as", root, "coordinator", "tick"])
+            .args(args)
+            .env("AGENT_FLEET_GH", &gh)
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{err}");
+        err
+    };
+    // What a tick sees of the fleet, as `--baseline` records it.
+    let seen = || {
+        tick(&["--baseline"]);
+        std::fs::read_to_string(h.join("cfg/coordinator-tick.json")).unwrap()
+    };
+    let err = tick(&[]);
+    let state = fleet.state();
+    let mail = state["mail"].to_string();
+    assert!(mail.contains("o/r@main"), "a red main rings: {mail}\n{err}");
+    assert!(!mail.contains("o/r#"), "{mail}");
+    let snapshot = seen();
+    assert!(!snapshot.contains("o/r#"), "{snapshot}");
+    assert_eq!(
+        state["ci"]["o/r"].to_string().matches("2222").count(),
+        2,
+        "the green head is timed: {}\n{err}",
+        state["ci"]
+    );
+    assert!(state["pr_states"]["o/r#5"].is_null(), "{state}");
+
+    let listed = format!("{config}[repos]\n\"o/r\" = {:?}\n", h.join("repo"));
+    std::fs::write(h.join("cfg/fleet.toml"), listed).unwrap();
+    let snapshot = seen();
+    assert!(snapshot.contains("o/r#5"), "{snapshot}");
 }
 
 /// #1415: `ask` refuses a long question before anything is raised, and says where the rest goes.

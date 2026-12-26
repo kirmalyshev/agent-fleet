@@ -690,12 +690,15 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     let mut unheld = tick::Snapshot::default();
     if cfg.prs {
         let gh = crate::forge::github::bin();
-        let slugs: Vec<String> = crate::fleet_config::registered(&dir)?
-            .keys()
-            .cloned()
+        // CI is also read of what this machine's host serves by its `--repo` flag (#2012): the
+        // coordinator hears of its red main and slow checks. Its PRs are nothing to wake for.
+        let mine = crate::fleet_config::registered(&dir)?;
+        let slugs: Vec<String> = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir)?
+            .into_keys()
             .collect();
         let watch = crate::fleet_config::watch_prs(&dir);
-        let listed = tick::list_watched(&gh, &state, slugs, &watch).await;
+        let mut listed = tick::list_watched(&gh, &state, slugs, &watch).await;
+        let others = listed.split_off(|slug| !mine.contains_key(slug));
         let results = &listed.results;
         // An agent whose branch is unknown might own a PR of its repository.
         let (live, unknown) = orphanpr::live_and_unknown(&state, |_| true);
@@ -720,8 +723,17 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             }
         }
         observed = listed.observations(&state);
+        // Of the others only the PRs that ended: a time is read of one merged between two ticks,
+        // and the `pr.state` a time was written on does not stay open.
+        observed.1.extend(others.observations(&state).1);
+        for (slug, result) in &others.results {
+            if let Err(e) = result {
+                eprintln!("agent-fleet: tick: CI of {slug} unknown: {e:#}");
+            }
+        }
         let greens: Vec<_> = results
             .iter()
+            .chain(&others.results)
             .filter_map(|(repo, prs)| Some((repo, prs.as_ref().ok()?)))
             .flat_map(|(repo, prs)| prs.iter().map(move |pr| ci_time::Green { repo, pr }))
             .collect();
@@ -735,7 +747,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         // #1433: a red default branch, asked for all repositories at once.
         let jobs_file = dir.join("ci-jobs.json");
         let jobs = red_main::Cache::load(&jobs_file);
-        let reds = futures_util::future::join_all(results.iter().map(|(slug, _)| {
+        let ci_of = results.iter().chain(&others.results);
+        let reds = futures_util::future::join_all(ci_of.map(|(slug, _)| {
             let (gh, dir, jobs) = (&gh, &dir, &jobs);
             async move {
                 let read = async {
@@ -854,7 +867,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         // #2233: a cron job on another machine reads the same fleet: what its tick told lately
         // is taken into this machine's baseline, not told again.
         if !*dry_run && !*baseline {
-            let repos = crate::fleet_config::registered(&dir)?.len();
+            let repos = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir)?.len();
             let window = 2 * tick::scheduled::every(repos);
             let told;
             (changes, told) = tick::scheduled::told_elsewhere(
