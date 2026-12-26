@@ -1674,7 +1674,7 @@ mod tests {
     async fn after_the_exit_dialog_no_new_exit_is_typed_for_half_an_hour() {
         let (f, _repo) = bare(|f| {
             f.stays = true;
-            f.dialog = true;
+            f.below = "dialog-after-exit".into();
         })
         .await;
         let mut looked = Default::default();

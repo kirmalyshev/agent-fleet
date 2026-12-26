@@ -193,6 +193,15 @@ mod tests {
             (Some(gave("w")), 6, None),
             (Some(due(0)), 12, Some(running(0))),
             (Some(running(0)), 10, Some(held.clone())),
+            (
+                Some(running(2)),
+                10,
+                Some(S::Due {
+                    tries: 2,
+                    since: at,
+                    not_before: Some(later),
+                }),
+            ),
             (Some(held.clone()), 12, Some(running(0))),
             (Some(held.clone()), 6, None),
         ];
