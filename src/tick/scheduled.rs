@@ -144,7 +144,7 @@ pub async fn loop_on(host: Arc<crate::host::Host>, hub_db: std::path::PathBuf, a
             continue;
         }
         let run = match crate::cmdline::this_exe() {
-            Ok(exe) => one(&exe, &dir, &args, &mut tried).await,
+            Ok(exe) => one(&exe, &host.cfg.data_dir, &dir, &args, &mut tried).await,
             Err(e) => Err(e),
         };
         if let Err(e) = run {
@@ -163,6 +163,7 @@ pub async fn loop_on(host: Arc<crate::host::Host>, hub_db: std::path::PathBuf, a
 /// Runs `exe args` when a tick is due.
 async fn one(
     exe: &Path,
+    data_dir: &Path,
     dir: &Path,
     args: &[String],
     tried: &mut Option<DateTime<Utc>>,
@@ -170,7 +171,8 @@ async fn one(
     if !crate::fleet_config::host_tick(dir)? {
         return Ok(());
     }
-    let repos = crate::fleet_config::registered(dir)?.len();
+    // Those CI is read of count too: the reads of each are what the interval keeps in hand.
+    let repos = crate::fleet_config::ci_repos(data_dir, dir)?.len();
     let completed = read_completed(&completed_path(dir))?;
     let now = Utc::now();
     if !due(completed, *tried, now, every(repos)) {
@@ -228,14 +230,20 @@ mod tests {
         let runs = || std::fs::read_to_string(&ran).map_or(0, |t| t.lines().count());
         let sh = Path::new("/bin/sh");
         let mut tried = None;
-        one(sh, dir.path(), &args, &mut tried).await.unwrap();
+        one(sh, dir.path(), dir.path(), &args, &mut tried)
+            .await
+            .unwrap();
         // The stand-in wrote no completion, as a tick that fails writes none.
-        one(sh, dir.path(), &args, &mut tried).await.unwrap();
+        one(sh, dir.path(), dir.path(), &args, &mut tried)
+            .await
+            .unwrap();
         assert_eq!(runs(), 1);
         // A cron job's tick completed lately; this host has tried none.
         let stamp = completed_path(dir.path());
         super::super::write_completed(&stamp, Utc::now()).unwrap();
-        one(sh, dir.path(), &args, &mut None).await.unwrap();
+        one(sh, dir.path(), dir.path(), &args, &mut None)
+            .await
+            .unwrap();
         assert_eq!(runs(), 1);
         super::super::write_completed(&stamp, Utc::now() - TimeDelta::minutes(6)).unwrap();
         std::fs::write(
@@ -243,13 +251,19 @@ mod tests {
             "[vars]\nhost_tick = \"off\"\n",
         )
         .unwrap();
-        one(sh, dir.path(), &args, &mut None).await.unwrap();
+        one(sh, dir.path(), dir.path(), &args, &mut None)
+            .await
+            .unwrap();
         assert_eq!(runs(), 1);
         std::fs::remove_file(dir.path().join("fleet.toml")).unwrap();
-        one(sh, dir.path(), &args, &mut None).await.unwrap();
+        one(sh, dir.path(), dir.path(), &args, &mut None)
+            .await
+            .unwrap();
         assert_eq!(runs(), 2);
         let bad: Vec<String> = ["-c".into(), "echo no hub >&2; exit 1".into()].into();
-        let err = one(sh, dir.path(), &bad, &mut None).await.unwrap_err();
+        let err = one(sh, dir.path(), dir.path(), &bad, &mut None)
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "no hub");
     }
 
