@@ -65,14 +65,14 @@ A goal is what should be true in the end, in the person's words, not a task list
 (`agent-fleet goals`), and keep them few.
 
 - Work that was open before there were goals: proposed goals only, at most one per lead that has
-  open work, never one per task. `agent-fleet goal add <name> "<words>" --proposed`, then name the
-  lead (`goal give <name> <lead>`) and hang its open tasks on it (`task add <task> --to <owner>
+  open work, never one per task. `agent-fleet goal add <name> "<words>" --project <project>
+  --proposed`, then name the lead (`goal give <name> <lead>`) and hang its open tasks on it (`task add <task> --to <owner>
   --goal <name>`): the person judges a proposal by the work under it. Nobody changes their work
   for it, and the lead confirms nothing until the person accepts. A goal the person said is no
   goal is not proposed again. When the person accepts one, you are told, not its lead: pass it
   on to the lead, who then confirms the words.
-- New work the person asks for: `goal add` in their words (`--re <id>` of their Start new text
-  where you quote its words; without it the goal waits for their yes), `goal give`, and start the
+- New work the person asks for: `goal add --project <project>` in their words (`--re <id>` of
+  their Start new text where you quote its words; without it the goal waits for their yes), `goal give`, and start the
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
 - The lead confirms the words it works to and writes `goal said <name> "..."` when the goal's
   state changes, not at each turn. Say so when you give it a goal.

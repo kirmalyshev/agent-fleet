@@ -55,6 +55,9 @@ pub(crate) struct Cli {
         default_value = "default"
     )]
     pub(crate) project: String,
+    /// `--project` was typed: `default` and the variable are not the writer's word for one.
+    #[arg(skip)]
+    pub(crate) project_given: bool,
     /// This machine's name in agent and host ids; `agent-fleet host` and the CLI must agree on it
     /// [default: the system hostname].
     #[arg(long, global = true, env = "AGENT_FLEET_HOST")]
@@ -1242,6 +1245,9 @@ pub(crate) enum RepoCmd {
 #[derive(Subcommand)]
 pub(crate) enum GoalCmd {
     /// Write down a goal: a lead, the coordinator or the person.
+    ///
+    /// Without --project: the project of your open work, else of this folder's repository. The
+    /// coordinator writes a goal for a lead, so only a connected repository's folder says it.
     Add {
         name: String,
         /// What should be true, in one or two sentences.
@@ -1259,6 +1265,8 @@ pub(crate) enum GoalCmd {
     },
     /// Give a goal to a lead.
     Give { goal: String, agent: String },
+    /// Move a goal to another project: its lead or the coordinator.
+    Move { goal: String, project: String },
     /// Say you work to this version of the goal's words: its lead.
     Confirm { goal: String, version: u32 },
     /// One line on where the goal stands: its lead.
