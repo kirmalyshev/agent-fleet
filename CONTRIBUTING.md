@@ -84,6 +84,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/cli/chat.rs` | `hand-in` and `follow` (#2192): a task from a chat outside the fleet, and waiting for its questions and report. |
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
 | `src/cli/peek.rs` | `peek`: the visible screen of an agent of this machine, read through the multiplexer and printed with no control characters. Nothing on the wire (#1884). |
+| `src/cli/found.rs` | `found` (#2193): the agents the fleet does not know, from T3 Code's chats and the hosts' scan, reading only. `found/windows.rs` says which tmux pane or Orca terminal a process of this machine sits in, by proof. |
 | `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `onboard/skill.rs` writes the `fleet` skill (`skills/fleet/SKILL.md`) into the person's own folders after a yes, and takes it away. `scripts/setup-e2e.sh` runs it all on a clean HOME. |
 | `src/cli/phones.rs` | `pair` (the QR code and link, only for a person's terminal) and `devices` (#1853). |
 | `src/cli/remote_board.rs` | `ui` over ssh: who is at the other end (`SSH_CONNECTION`, tmux's current one), whether a person reads the output, the `ssh -N -L` line, and the steps `init`, README and GUIDE share. |
@@ -99,6 +100,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
 | `src/batch.rs` | A batch merge (#2006): its phases, its PRs' states and the one table that moves them, pure. |
 | `src/agent_id.rs` | Agent ids, `agent:<host>/<session>/<name>`: `short` (the part after the last `/`, or the whole id when it has none), `agent_host` (the part between `agent:` and the first `/`; `None` without the `agent:` prefix) and `agent_prefix` (`agent:<host>/<session>/`, the prefix of one session's ids); `session_here`, the herdr session the environment puts us in. A leaf: pure fns that use no crate module. |
+| `src/state/cards.rs` | The operator's cards in the coordinator's conversation (#2173): the `CARD` tell and the mark that each was shown. |
 | `src/state/batches.rs` | The reducer's batch merges: opens one, gives each later step to `batch.rs`, and keeps each repository's last 10 ended ones. |
 | `src/state/asks.rs` | The reducer's asks: an ask's state and transition table (a held answer and its Undo too), its wire maps, `may_withdraw`, and the lead-level inbox. |
 | `src/state/episodes.rs` | The reducer's episodes, each with its transition table: an agent's stop and signals, the coordinator rotation, the stall and never-started ladders, hot and hung process reports; and limits: the reset a limit line names (`retry_in`), when a limit stop lifts (`reset_of`), whether a limit holds an agent (`limited`). |
@@ -156,7 +158,8 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/host/retire.rs` | The host's side of retiring a tree: who claims a tree (a spawn, a marker, a name), the ground a process may stand in (`Ground`), a retire's own claim (`claim_tree`, `LiveRetire`) and its end, the recovery of a retire nothing runs, a closed pane's retire, the dead-tree retire (`retire_dead`, `retire_tree`, `kept_patches`) and its per-lead report, and the reap of a retired agent's extra trees and clones (`reap_extras`, `CloneScan`). |
 | `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, Orca, tmux or T3 Code), the pane model the Orca and tmux sides share, and the shared poller (`feed`) for their events. |
 | `src/mux/herdr.rs` | The herdr side of the port: the socket transport, `herdr_call` and the subscribe every multiplexer answers, `NotTaken` and `mux_gone`. |
-| `src/mux/joined.rs` | The agents' multiplexer and the coordinator's seat behind one port (#2227): the chat is one more pane, only read, and never gone because T3 Code does not answer. |
+| `src/mux/joined.rs` | The agents' multiplexer and the coordinator's seat behind one port (#2227): the chat is one more pane, only read, and never gone because T3 Code does not answer; the taken chats are more. |
+| `src/mux/taken.rs` | Chats taken in from T3 Code (#2193): their own file in the data dir, and each as a pane that is listed and never changed or read. |
 | `src/mux/orca.rs` | The Orca side of the port: herdr's RPC vocabulary answered through Orca's CLI. |
 | `src/mux/view.rs` | One pane for the board's Panes tab: occupant check, size, output stream, typing, history and the held size. herdr's half is `src/mux/herdr/view.rs` (`terminal session observe` and `control`), tmux's `src/mux/tmux/view.rs` (a control mode client nothing is written to, paste buffers, `resize-window`), Orca's `src/mux/orca/view.rs` (the screen read once a second). No process they hold stays the hub's child. |
 | `src/mux/t3code.rs` | The T3 Code side of the port: herdr's vocabulary answered through T3 Code's MCP endpoint (a pane is a thread), and the ledger of the threads the fleet launched, the only proof one is its own. Research: [docs/mux-t3code.md](docs/mux-t3code.md). |
@@ -172,7 +175,8 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/cmdline.rs` | Command lines: a word quoted for a shell, a line cut for a notice, the end of an output (`tail`), a word found in a text, the path of this program to start it again, the commit it was built from. |
 | `src/lock.rs` | File locks between programs of this machine: taken at once, within a time limit, or waited for. |
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
-| `src/forge.rs` | Which forge a repository is on: `[forge."owner/repo"]`, else its checkout's `origin`. `for_proof` before a delete, `to_ask` for every other call. |
+| `src/forge/open.rs` | An open pull request and its checks, as every forge's answer is read into. |
+| `src/forge.rs` | Which forge a repository is on: `[forge."owner/repo"]`, else its checkout's `origin`. `for_proof` before a delete, `to_ask` for every other call. And what a forge is asked (issues, pull requests), answered in `src/forge/`. |
 | `src/git.rs` | How the fleet starts `git` on a repository it names: which of the caller's variables reach it, and no optional lock. |
 | `src/heavy.rs` | The machine-wide heavy-job queue (`run --heavy`): the `[heavy]` config, the ticket and running-mark lock-dir layout, and the flock-guarded admission rule (memory and swap floor, load, spacing). |
 | `src/scan/open_files.rs` | What a process has open or stands in: the `lsof` or `/proc` probe, the wait for a tree to come free, each process's cwd. |
@@ -201,7 +205,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/standin.rs` | A test stand-in (#1801): whether a tmux tree in an agent's own scratch is proven that agent's, so `kill` and `retire` may end what goes by an agent's name; read from the processes, again before each signal. Linux only. |
 | `src/tempscan.rs` | `doctor`'s temp-dir report (#1179): folders in the temp roots over a limit, with size, proven owner and whether it is up. Report only. |
 | `src/starts.rs` | The record of how each agent was started (#2215): one file per agent in the data dir, its readers' three answers, its move on a rename and its removal. No secret in it. |
-| `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal, size. |
+| `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal (folders this user locked inside too), size. |
 | `src/tokens.rs` | The token ledger (#1721), `tokens.db` in the host's data dir: which session and tasks each agent had, one row per answer, the incremental reading of transcripts, the totals due, and the count before a claude folder is removed. |
 | `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
 | `src/sweep/tmp.rs` | The disk sweep's pass over old leftovers directly under `/tmp` and, on Linux, `$TMPDIR` (#1477), and when a tmpfs is pressure. |
@@ -276,6 +280,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/freed.rs` | `stats --disk` and `GET /disk`: the space retires and sweeps freed, read off the text they logged; pure, a tally that only grows. |
 | `src/cleared.rs` | What one cleanup removed, by repository and kind, as measured where it was removed: the `disk.freed` records. |
 | `src/files.rs` | The files the operator attaches (#1713): the kinds taken, the `[file "name" af:<ulid>.<ext>]` reference a text carries and its swap for a local path, a copy's bring, and the 7-day cleanup. Hub side `src/hub/files.rs`, host side `src/host/files.rs`. |
+| `src/tokens.rs`, `src/tokens/report.rs` | the tokens each task costs (#1721): a host counts them from the Claude transcripts into `tokens.used`; `report.rs` is `stats --tokens` |
 | `src/did.rs` | `stats --did` and `GET /did` (#2008): PRs merged and sent back, READY to merged, the questions to leads and to the operator; pure, a tally that only grows. `src/did/waiting.rs`: the time lost waiting, and for whom. |
 | `src/flow.rs` | `stats --flow`, the board's and tui's Flow panel: READY→merged lead time, PRs waiting for review and for merge, idle seat-hours per project; pure over the log and the PR lifecycles. |
 | `src/scorecard.rs` | `stats`: the per-profile scorecard (speed, quality, predictability), pure over the event log. |
@@ -428,6 +433,7 @@ host takes only a commit that it passed on. A PR that wants it before the merge 
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check. `agent-fleet merge` holds the
 merge for it where `[merge] label_checks` names the label (#1563).
+On a pull request the `test` job also fails when a test prints that it has been running for over 60 seconds.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and at each release, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.

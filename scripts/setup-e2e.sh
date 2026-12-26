@@ -182,6 +182,15 @@ exits 0
 opens 1
 [ "$(panes)" -eq "$before" ]
 
+# The skill for the person's own chats (#2192): not without a yes, then where Claude Code reads it.
+skill="$t/home/.claude/skills/fleet/SKILL.md"
+said "agent-fleet setup --agreed chat-skill"
+[ ! -e "$skill" ]
+show --agreed chat-skill
+exits 0
+grep -q '^name: fleet$' "$skill"
+grep -q '"chat-skill"' "$data/setup-record.json"
+
 show --check
 exits 0
 said "Nothing to fix."
@@ -351,4 +360,6 @@ show --remove
 exits 0
 said "stopped the herdr server"
 [ ! -e "$data/setup.json" ]
+# The last `--remove` also takes the skill away, unchanged as it is.
+[ ! -e "$skill" ]
 echo "setup-e2e: ok"

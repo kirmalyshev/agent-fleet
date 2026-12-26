@@ -1094,7 +1094,7 @@ async fn steps(
             println!("  sign in to {kind}");
         }
         for line in skill {
-            println!("  {line}");
+            println!("  {}", named(&line));
         }
         println!();
     }

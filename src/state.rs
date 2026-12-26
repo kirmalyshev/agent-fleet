@@ -44,6 +44,7 @@ pub use restarts::Restart;
 
 mod asks;
 mod batches;
+mod cards;
 mod ci;
 mod decisions;
 pub use ci::CI_TELL;
@@ -77,7 +78,9 @@ pub(crate) use retire::*;
 pub(crate) use spawns::*;
 pub(crate) use succession::*;
 pub(crate) use tasks::*;
-pub use tokens::TOKEN_DAYS;
+#[cfg(test)]
+pub use tokens::TokenEntry;
+pub use tokens::{TOKEN_DAYS, TokenCount};
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct State {
@@ -108,6 +111,10 @@ pub struct State {
     /// Undelivered doorbells by the id of their `msg.sent`.
     /// Required: an older hub's `/state` must fail to parse, not read as an empty inbox.
     pub mail: BTreeMap<String, Mail>,
+    /// Which session of the coordinator (`Agent::life`) each card was shown to, by ask id
+    /// (#2173): folded from `CARD` tells, which outlive neither their reading nor a rotation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cards: BTreeMap<String, String>,
     /// Spares the reducer a scan of `mail` after every event; no part of the state.
     #[serde(skip)]
     pub(crate) mail_due: MailDue,
@@ -2461,6 +2468,9 @@ impl State {
             | Known::AnswerHeld(_)
             | Known::AnswerUndone(_) => self.fold_asks(e, k),
             Known::MsgSent(d) => {
+                if e.actor.kind == ActorKind::Host {
+                    self.note_cards(d);
+                }
                 if d.kind == "HANDOFF?"
                     && let Some((target, _)) = self.spawn_entry_of(&d.reference)
                 {
@@ -2725,8 +2735,12 @@ impl State {
                                         || from_coordinator && m.msg.expired(ts))
                                 // a host's status line drops unrung when it expires (#1162)
                                 || m.msg.silent() && m.msg.expired(ts) && (from_host || from_coordinator)
+                                || m.msg.kind == crate::event::TellKind::Card.wire()
+                                    && m.msg.expired(ts)
+                                    && (from_host || from_coordinator)
                         });
                     if drop_unrung {
+                        self.unmark_dead_card(re);
                         self.move_mail(re, MailEvent::Drop { at: ts });
                     } else {
                         let shown = d.ack && d.attempts != Some(0);

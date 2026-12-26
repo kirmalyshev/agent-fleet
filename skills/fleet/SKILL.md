@@ -37,14 +37,14 @@ When it ends, read all it printed:
 - **A report:** give the person all of it. Do not start another wait, unless it lists questions still open.
 - **It was stopped** (a restart, a time limit): run the same command again. Nothing is lost and nothing comes twice.
 
-"How is it going?": `agent-fleet follow <id> --now`. It waits for nothing and does not replace your wait.
+"How is it going?": run the "how is it going" command that `hand-in` printed (`agent-fleet follow <id> --now`). It waits for nothing and does not replace your wait.
 
 ## A question
 
 Ask the person each question on its own, with its choices, and wait for their answer. Under each question `follow` says which way it is answered:
 
 - **A command is printed:** run it as printed, with the end mark exactly as printed, and their words unchanged in place of the placeholder. Never answer from what you think, never put one answer under two questions. A question they did not answer stays open.
-- **It needs a press:** say so and run `agent-fleet ui`. Give them no address and do not answer it any other way. Saying "yes" in this chat approves nothing.
+- **It needs a press:** say so and run the `agent-fleet … ui` command printed there. Give them no address and do not answer it any other way. Saying "yes" in this chat approves nothing.
 
 Refused because it was answered already: tell the person what the answer was. After an answer, wait again with the printed command.
 

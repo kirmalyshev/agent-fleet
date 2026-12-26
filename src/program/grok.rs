@@ -22,6 +22,7 @@ pub(super) const PROGRAM: Program = Program {
     cache_dir: Some("grok"),
     ends_turn_with: Some(StuckCause::Quota),
     turn_prompt: None,
+    newline: Some("\x1b\r"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
         state: StateReader::LimitOnly(limit),

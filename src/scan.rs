@@ -2876,6 +2876,16 @@ pub(crate) mod tests {
         child.wait().unwrap();
         let live = std::process::id();
         let path = |name: String| t.path().join(name);
+        // A locked folder left behind would keep the temp folder for good, also after a failed
+        // assertion (#2288).
+        struct Unlock(std::path::PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let owner = std::fs::Permissions::from_mode(0o700);
+                let _ = std::fs::set_permissions(&self.0, owner);
+            }
+        }
+        let _unlock = Unlock(path(format!("sandbox-blocked-dir.{live}")));
         for pid in [ended, live] {
             std::fs::write(path(format!("sandbox-blocked.{pid}")), "").unwrap();
             let dir = path(format!("sandbox-blocked-dir.{pid}"));
