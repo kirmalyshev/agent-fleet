@@ -230,14 +230,20 @@ mod tests {
         let runs = || std::fs::read_to_string(&ran).map_or(0, |t| t.lines().count());
         let sh = Path::new("/bin/sh");
         let mut tried = None;
-        one(sh, dir.path(), &args, &mut tried).await.unwrap();
+        one(sh, dir.path(), dir.path(), &args, &mut tried)
+            .await
+            .unwrap();
         // The stand-in wrote no completion, as a tick that fails writes none.
-        one(sh, dir.path(), &args, &mut tried).await.unwrap();
+        one(sh, dir.path(), dir.path(), &args, &mut tried)
+            .await
+            .unwrap();
         assert_eq!(runs(), 1);
         // A cron job's tick completed lately; this host has tried none.
         let stamp = completed_path(dir.path());
         super::super::write_completed(&stamp, Utc::now()).unwrap();
-        one(sh, dir.path(), &args, &mut None).await.unwrap();
+        one(sh, dir.path(), dir.path(), &args, &mut None)
+            .await
+            .unwrap();
         assert_eq!(runs(), 1);
         super::super::write_completed(&stamp, Utc::now() - TimeDelta::minutes(6)).unwrap();
         std::fs::write(
@@ -245,13 +251,19 @@ mod tests {
             "[vars]\nhost_tick = \"off\"\n",
         )
         .unwrap();
-        one(sh, dir.path(), &args, &mut None).await.unwrap();
+        one(sh, dir.path(), dir.path(), &args, &mut None)
+            .await
+            .unwrap();
         assert_eq!(runs(), 1);
         std::fs::remove_file(dir.path().join("fleet.toml")).unwrap();
-        one(sh, dir.path(), &args, &mut None).await.unwrap();
+        one(sh, dir.path(), dir.path(), &args, &mut None)
+            .await
+            .unwrap();
         assert_eq!(runs(), 2);
         let bad: Vec<String> = ["-c".into(), "echo no hub >&2; exit 1".into()].into();
-        let err = one(sh, dir.path(), &bad, &mut None).await.unwrap_err();
+        let err = one(sh, dir.path(), dir.path(), &bad, &mut None)
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "no hub");
     }
 
