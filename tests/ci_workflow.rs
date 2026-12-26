@@ -385,7 +385,7 @@ fn the_required_rust_jobs_run_on_every_pr() {
             .unwrap();
     for part in [
         "cargo test --no-fail-fast --test '*' >\"$log\" 2>&1 &\n",
-        "{ cargo test --no-fail-fast --bins 2>&1 || echo",
+        "{ if cargo test --no-fail-fast --bins 2>&1; then echo ok >\"$passed\"; fi; } |",
         "wait \"$others\" || failed=1\n",
         "exit \"$failed\"\n",
     ] {
@@ -450,6 +450,8 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
     assert!(run_on("push", slow, fine).0, "a push is not red for it");
     assert!(!run_on("push", "exit 101", fine).0);
     assert!(!run("exit 101", fine).0);
+    // Killed in the middle of a line, as for want of memory.
+    assert!(!run("printf 'test a::half'; exit 137", fine).0);
     assert!(!run(fine, "exit 101").0);
 }
 

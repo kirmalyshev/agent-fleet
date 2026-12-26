@@ -6,14 +6,15 @@ set -eu
 cargo test --no-run
 log=$(mktemp)
 binlog=$(mktemp)
-trap 'rm -f "$log" "$binlog"' EXIT
+passed=$(mktemp)
+trap 'rm -f "$log" "$binlog" "$passed"' EXIT
 cargo test --no-fail-fast --test '*' >"$log" 2>&1 &
 others=$!
 failed=0
 # Through `tee`, so that a run cut by its time limit has shown what it ran. A pipe hides the
-# status: the word in the log says it.
-{ cargo test --no-fail-fast --bins 2>&1 || echo "ci-test: the crate's tests failed"; } | tee "$binlog"
-! grep -qx "ci-test: the crate's tests failed" "$binlog" || failed=1
+# status: only a success leaves a mark, and no mark is a failure.
+{ if cargo test --no-fail-fast --bins 2>&1; then echo ok >"$passed"; fi; } | tee "$binlog"
+[ -s "$passed" ] || failed=1
 wait "$others" || failed=1
 echo "--- the tests of tests/ ---"
 cat "$log"
