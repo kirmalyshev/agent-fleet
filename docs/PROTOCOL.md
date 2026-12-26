@@ -2563,7 +2563,20 @@ Beside it, `claude-context/<agent>.session` holds `session_id`, the pid of the n
 program above the hook, and when it was written (#2215): written with no tokens too, so a
 `/clear` moves it before the first answer, and again after a minute. Where herdr names no
 session, the start record takes this one, and only if that pid is the pane's program, the file
-was written after that program started and within 10 min. It is removed with the start record.
+was written after that program started and within 10 min. It is removed with the start record,
+and when the host starts a program for the agent.
+
+A program of a herdr pane that runs without the record's settings file, as after the
+multiplexer resumed the session by itself, is put right (#2215): only when its session is the
+one proved the fleet's and it rests (no turn, dialog, draft or background shell). The host
+sends `/exit`, sets the shell up as at a spawn and starts the same session with the record's
+arguments, the profile's as they read now and the record's model; a coordinator only while its
+seat says it may be started. At most three are between that last proof and their end at once. A
+run the host stopped before `/exit` spends no try. A session herdr does not name is said only on
+a second scan. It holds the pane as a restart does, tries three starts, then
+gives up. The agent gets one `INFO`; its leads get one message a pass naming every agent that
+is not put right and why, once each. No `restart.requested` or `restart.result` is written.
+The stages are in `<data dir>/right.json`.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it
