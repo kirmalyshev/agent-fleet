@@ -24,6 +24,7 @@ import {setCard, useAnswers, useKept} from './inboxStore.ts';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
+import {useInboxGoals} from './Late.tsx';
 import {Answered, AskerMark, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
   useCardGuards, WhyYou} from './tabs/Inbox.tsx';
 
@@ -105,7 +106,8 @@ function Agents({board, skew}: {board: Board; skew: number}) {
   );
 }
 
-export function PhoneList({board, skew, askedAt}: Props) {
+export function PhoneList({board, token, skew, askedAt}: Props) {
+  const onGoals = useInboxGoals(board, token, skew);
   const mine = useAnswers();
   const actions = useActions();
   const kept = useKept();
@@ -116,7 +118,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
   const {live, sent} = inboxItems(all, '', Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const heading = (item: Item) => headingFor(item, board).heading;
   const {now, later, gone} = inboxOrder(live);
-  const isEmpty = !!board.given && !live.length && !sent.length;
+  const isEmpty = !!board.given && !live.length && !sent.length && !onGoals.count;
   const open = (items: Item[]) => items.filter(i => !folded(i, mine[i.id]));
   const waiting = open(live).length;
   const rows = (items: Item[]) =>
@@ -142,7 +144,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
       <Heading level={1}>Inbox</Heading>
       {/* Nothing above the field but the title: with a keyboard up, Send has to stay over it. */}
       {board.given && (
-        <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
+        <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} under={onGoals.under} />
       )}
       <FirstSteps board={board} hasField={isEmpty} />
       {/* What was just chosen, with its Undo, and what did not go through. */}
@@ -179,7 +181,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
       {isEmpty ? (
         <Text type="supporting" color="secondary" display="block" justify="center">No questions for you right now.</Text>
       ) : (
-        !waiting && <Text color="secondary">Nothing is waiting for you.</Text>
+        !waiting && !onGoals.waiting && <Text color="secondary">Nothing is waiting for you.</Text>
       )}
       {groups.map(
         ([title, items, mark]) =>
@@ -189,6 +191,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
             </Group>
           ),
       )}
+      {onGoals.sections}
       <Agents board={board} skew={skew} />
     </VStack>
   );

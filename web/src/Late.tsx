@@ -2,7 +2,8 @@
 import {Button} from '@astryxdesign/core/Button';
 import {HStack} from '@astryxdesign/core/Layout';
 import {Text} from '@astryxdesign/core/Text';
-import type {State} from './loadLate.ts';
+import type {Board, Given} from './board.ts';
+import {useLate, type State} from './loadLate.ts';
 
 /** Said in the place of what is on its way. */
 export function Loading({what, error}: {what: string; error: State['error']}) {
@@ -14,4 +15,18 @@ export function Loading({what, error}: {what: string; error: State['error']}) {
       {error === 'other-build' && <Button size="sm" label="Reload" onClick={() => location.reload()} />}
     </HStack>
   );
+}
+
+/** The Inbox's part of goals, which is in the late file; `count` is what stands in it. */
+export function useInboxGoals(board: Board, token: string, skew: number) {
+  const {late, error} = useLate(!!board.goals);
+  const {goals} = board;
+  const count = (goals?.waiting.length ?? 0) + (goals?.fresh.length ?? 0);
+  return {
+    count,
+    /** Things on goals that wait for the person. */
+    waiting: goals?.waiting.length ?? 0,
+    sections: !goals || !count ? null : late ? <late.GoalsInbox goals={goals} token={token} now={Date.now() + skew} /> : <Loading what="Goals" error={error} />,
+    under: (given: Given) => (given.goal && late ? <late.GivenGoalLine goal={given.goal} token={token} /> : null),
+  };
 }

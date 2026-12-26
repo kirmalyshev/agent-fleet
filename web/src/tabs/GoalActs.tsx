@@ -95,13 +95,15 @@ export const Foot = ({onClose, label, press, isOff, onPress}: {onClose: () => vo
 export const Note = ({children}: {children: string}) => <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{children}</Text>;
 
 /** Whether a lead is there to be told: not on a goal with none, or with one that is gone. */
-export const hasLead = (goal: GoalPage) => !!goal.lead && !goal.lead.gone;
+export const hasLead = (goal: Pick<GoalPage, 'lead'>) => !!goal.lead && !goal.lead.gone;
 
 type WindowProps = {goal: GoalPage; token: string; onClose: () => void};
+/** What rewording and accepting read of a goal: a goal's page has it, and so can a line of the Inbox. */
+export type Wording = Pick<GoalPage, 'id' | 'phase' | 'lead'> & {words: {version: number; text: string; known?: string}};
 
 /** It stands on the words it was opened with: what somebody else writes meanwhile is shown here,
  *  and only a refusal that showed the newest words moves it on to them. */
-export function Reword({goal, token, onClose}: WindowProps) {
+export function Reword({goal, token, onClose}: {goal: Wording; token: string; onClose: () => void}) {
   const [opened] = useState(goal.words);
   const [text, setText] = useState(opened.text);
   const [known, setKnown] = useState(opened.known ?? '');
@@ -192,12 +194,12 @@ export function ChangeGoal({goal, projects, token, onReword}: {goal: GoalPage; p
   );
 }
 
-export function Accept({goal, token}: {goal: GoalPage; token: string}) {
+export function Accept({goal, token, isQuiet}: {goal: Wording; token: string; /** Among many lines, not the page's one press. */ isQuiet?: boolean}) {
   const {isMobile} = useAppShellMobile();
   const press = usePress(token);
   return (
     <>
-      <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Accept" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'accept', goal: goal.id, version: goal.words.version})} />
+      <Button size={isMobile ? 'md' : 'sm'} variant={isQuiet ? 'secondary' : 'primary'} label="Accept" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'accept', goal: goal.id, version: goal.words.version})} />
       <Failed press={press} />
     </>
   );

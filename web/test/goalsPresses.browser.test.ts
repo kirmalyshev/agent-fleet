@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
 import type {Page, Route} from 'playwright';
 import type {Board} from '../src/board.ts';
-import {change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, history, noGoal, proposedPage, reached, WORDS, withGoals} from './goalsFixture.ts';
+import {agent, change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, history, noGoal, proposedPage, reached, WORDS, withGoals} from './goalsFixture.ts';
 import {fakeHub, overflow} from './harness.ts';
 
 let board: Board = withGoals();
@@ -308,7 +308,7 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       await tab.getByRole('button', {name: 'Give', exact: true}).click();
       await until(tab, () => sent.length === 1);
       assert.deepEqual(without(sent[0]), {do: 'give', goal: CHECKOUT});
-      await tab.getByText('The coordinator was asked').waitFor();
+      await tab.getByText('The coordinator was asked').first().waitFor();
       await tab.getByRole('button', {name: 'Give to another'}).click();
       await tab.getByRole('dialog').getByRole('combobox').click();
       await tab.getByRole('option', {name: 'search-lead'}).click();
@@ -363,3 +363,30 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       assert.deepEqual(without(sent[1]), {do: 'task', task: goalPage().tasks.find(t => t.title.startsWith('Card field'))!.id});
     }));
 }
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`the Inbox shows the goals that wait and a lead's new one, which is accepted, on ${name}`, () =>
+    at('inbox', size, async (tab, sent) => {
+      board.goals!.waiting = [
+        {kind: 'close', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead')},
+        {kind: 'wait', goal: {id: GIFT_ID, text: GIFT}, what: 'Check addresses in Ireland', pr: {number: 221, url: 'https://example.test/pr/221'}, since: new Date(Date.now() - 3 * 86_400_000).toISOString()},
+      ];
+      board.goals!.fresh = [{id: 'goal:sold-out', project: 'storefront', text: 'Nobody orders a thing we do not have.', known: 'For four weeks no order is cancelled for it.', version: 1, by: agent('stock-lead'), at: new Date(Date.now() - 12 * 60_000).toISOString()}];
+      await tab.getByText(/Goals that wait for you \d/).waitFor();
+      await tab.getByText('New goals, written by a lead 1').waitFor();
+      await fits(tab);
+      await tab.getByRole('button', {name: 'Accept', exact: true}).click();
+      await until(tab, () => sent.length === 1);
+      assert.equal(sent[0].do, 'accept');
+      assert.equal(sent[0].goal, 'goal:sold-out');
+    }));
+}
+
+test('a phone’s bar has Goals and the coordinator where the hub sends goals, and Agents is in More', () =>
+  at('goals', PHONE, async tab => {
+    const bar = tab.getByRole('navigation', {name: 'Views'});
+    for (const name of [/^Inbox/, 'Goals', 'Coordinator', 'Panes', 'More']) await bar.getByRole('link', {name}).waitFor();
+    assert.equal(await bar.getByRole('link', {name: 'Agents'}).count(), 0);
+    await bar.getByRole('link', {name: 'More'}).click();
+    await tab.getByRole('link', {name: /Agents/}).waitFor();
+  }));

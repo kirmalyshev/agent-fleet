@@ -47,6 +47,8 @@ import {useGrowing} from '../useGrowing.ts';
 import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
 import {Caps} from '../KeyHint.tsx';
+import {useInboxGoals} from '../Late.tsx';
+import {plural} from '../goalsView.ts';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const cardElements = () => [...document.querySelectorAll<HTMLElement>('[data-card]')];
@@ -755,6 +757,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   const mine = useAnswers();
   useAnchor();
   const paneOf = usePanes(token, all.length > 0);
+  const onGoals = useInboxGoals(board, token, skew);
 
   useBoardTruth(board, askedAt);
 
@@ -783,7 +786,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   const {live, sent} = inboxItems(all, kept.filter, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const {now, later, gone} = inboxOrder(live);
   // With nothing in it the prompt is the page; a hub without the prompt has the empty state.
-  const isEmpty = !!board.given && isEmptyInbox(all, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
+  const isEmpty = !!board.given && !onGoals.count && isEmptyInbox(all, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const waiting = live.filter(i => !folded(i, mine[i.id])).length;
   // A card is long: a few now, the rest after the paint. A link to one has them all at once.
   let left = useGrowing(live.length + sent.length, 4, address.card !== null);
@@ -812,7 +815,9 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
             <Heading level={1}>Inbox</Heading>
             {!isEmpty && (
               <Text color="secondary">
-                {waiting === 1 ? '1 question waits' : `${waiting} questions wait`}, blockers first.
+                {onGoals.waiting
+                  ? `${plural(waiting, 'question')} and ${plural(onGoals.waiting, 'thing')} on goals wait for you.`
+                  : `${waiting === 1 ? '1 question waits' : `${waiting} questions wait`}, blockers first.`}
               </Text>
             )}
           </VStack>
@@ -823,7 +828,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       {/* One element, empty or not, so a question that arrives takes nothing from under the person typing. */}
       {board.given && (
         <div style={{width: '100%', maxWidth: isEmpty ? 680 : 'none', marginInline: 'auto', marginTop: isEmpty ? '16vh' : 0}}>
-          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
+          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} under={onGoals.under} />
         </div>
       )}
       <FirstSteps board={board} hasField={isEmpty} />
@@ -831,7 +836,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
         <Text type="supporting" color="secondary" display="block" justify="center">
           No questions for you right now.
         </Text>
-      ) : !live.length && !sent.length ? (
+      ) : !live.length && !sent.length && !onGoals.count ? (
         kept.filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" />
         ) : (
@@ -842,6 +847,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
           {live.length > 0 && waiting === 0 && <Text color="secondary">Nothing else is waiting for you.</Text>}
           {cards(take(now))}
           {section('Not urgent', take(later))}
+          {onGoals.sections}
           {section('Answered', take(sent))}
           {section('The agent that asked is gone', take(gone))}
         </VStack>
