@@ -133,8 +133,46 @@ fn own_service(ctx: &Ctx, path: &str, role: &str, args: &[&str]) -> Result<()> {
     command.extend(args.iter().map(|a| a.to_string()));
     let mut env = vec![("PATH".to_string(), path.to_string())];
     env.extend(fleet_env());
+    if role == "host" {
+        env.extend(tmux_env());
+    }
     let unit = Unit { role, command, env };
     units::start(&ctx.paths.dir, &ctx.cli.instance, &unit)
+}
+
+/// `TMUX_TMPDIR` for a unit, where one is needed; [`wants_services`] has refused one that
+/// does not last.
+fn tmux_env() -> Option<(String, String)> {
+    let dir = units::tmux_dir(std::env::var_os("TMUX_TMPDIR"));
+    Some(("TMUX_TMPDIR".to_string(), dir.ok()??))
+}
+
+/// What would leave a service dead after a restart.
+fn lasting(kind: MuxKind) -> Result<()> {
+    let exe = crate::cmdline::this_exe()?;
+    if units::is_temporary(&exe) {
+        return Err(Halt::failed(
+            format!(
+                "this program runs from a temporary folder ({}), so a service would not find it \
+                 after a restart; nothing was changed",
+                exe.display()
+            ),
+            "install agent-fleet first, then run `agent-fleet setup --service` with that one",
+        ));
+    }
+    if kind == MuxKind::Tmux
+        && let Err(dir) = units::tmux_dir(std::env::var_os("TMUX_TMPDIR"))
+    {
+        return Err(Halt::failed(
+            format!(
+                "TMUX_TMPDIR is a temporary folder ({}), where the services would not find the \
+                 tmux server after a restart; nothing was changed",
+                dir.display()
+            ),
+            "unset TMUX_TMPDIR, or set it to a folder that lasts, and run this again",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether this run makes services: asked for, or made before. Everything that would stop it is
@@ -181,6 +219,7 @@ fn wants_services(
             return Ok(false);
         }
     }
+    lasting(kind)?;
     if made {
         return Ok(true);
     }
@@ -203,7 +242,9 @@ fn wants_services(
         MuxKind::Tmux => "the hub, the host and tmux's server",
         _ => "the hub and the host",
     };
-    let what = format!("{names} become services that start with the computer");
+    let what = format!(
+        "{names} become services that start with the computer (and so do your other services)"
+    );
     if person && ask(&format!("Shall {what} (yes/no)"), "no")? == "yes" {
         answers.agreed.push(Agreed::Services);
         return Ok(true);
@@ -1178,7 +1219,8 @@ async fn steps(
             tmux.server_name().into(),
             "-D".into(),
         ];
-        let env = vec![("PATH".to_string(), path.clone())];
+        let mut env = vec![("PATH".to_string(), path.clone())];
+        env.extend(tmux_env());
         let unit = Unit {
             role: "tmux",
             command,
@@ -1276,8 +1318,8 @@ fn after_restart(at_boot: Option<bool>, kind: MuxKind) -> &'static str {
              The coordinator does not yet: run `agent-fleet setup` again."
         }
         (Some(true), _) => {
-            "After a restart of this computer the hub and the host come back by themselves, the \
-             agents when you open herdr."
+            "After a restart of this computer the hub and the host come back by themselves. The \
+             agents do not yet: one that herdr brings back runs without the fleet's settings."
         }
         (Some(false), _) => {
             "After a restart of this computer the services come back when you sign in."

@@ -722,10 +722,10 @@ such a writer lands in `spool.rejected.jsonl` and is lost, so update every write
 
 **A new fleet on Linux** can have these made for it: `agent-fleet setup --service` asks for your
 yes (without a terminal: `--agreed services`), writes units for the hub, the host and, with tmux,
-its server, with the `PATH` of your login shell, and turns lingering on. A unit that stops after
+its server, with the `PATH` of your login shell, and turns lingering on, so that all your services start with the computer. A unit that stops after
 five faults in five minutes stays down, and `setup --check` names it. `setup --remove` takes away
-the units it wrote and you did not change. herdr's server is not a service yet: after a restart the
-agents come back when you open herdr. A fleet that already runs is not moved. Where
+the units it wrote and you did not change. herdr's server is not a service yet, and an agent that
+herdr brings back after a restart runs without the fleet's settings. A fleet that already runs is not moved. Where
 `systemd-oomd` runs, it can still end a whole service at once.
 
 **By hand, systemd `--user`.** `Restart=on-failure` restarts on any non-zero exit, 75 included.

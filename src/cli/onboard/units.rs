@@ -266,6 +266,24 @@ fn temporary() -> Vec<PathBuf> {
     all
 }
 
+/// Whether `file` is in a folder that may be gone after a restart.
+pub(super) fn is_temporary(file: &Path) -> bool {
+    temporary().iter().any(|t| file.starts_with(t))
+}
+
+/// The `TMUX_TMPDIR` that tmux's and the host's units need to find the server `setup` sees;
+/// `None` where tmux's own `/tmp` does. `Err`: one that may be gone after a restart.
+pub(super) fn tmux_dir(set: Option<std::ffi::OsString>) -> Result<Option<String>, PathBuf> {
+    let Some(dir) = set.filter(|d| !d.is_empty()).map(PathBuf::from) else {
+        return Ok(None);
+    };
+    match dir.as_path() {
+        d if d == Path::new("/tmp") => Ok(None),
+        d if is_temporary(d) => Err(dir),
+        d => Ok(Some(d.to_string_lossy().into_owned())),
+    }
+}
+
 const MARK: &str = "__agent_fleet_path__";
 
 /// The `PATH` of the person's login shell, asked with nothing of the caller's own: `setup` is
@@ -376,6 +394,17 @@ mod tests {
         assert!(post.contains("until \\\"$$0\\\""), "{post}");
         assert!(post.ends_with("\"/bin/tmux\" \"-L\" \"s\""), "{post}");
         assert_eq!(role_name(DEFAULT_INSTANCE, "hub"), "hub");
+    }
+
+    #[test]
+    fn a_lasting_tmux_dir_goes_into_the_units_and_a_temporary_one_is_refused() {
+        let set = |v: &str| tmux_dir(Some(v.into()));
+        assert_eq!(tmux_dir(None), Ok(None));
+        assert_eq!(set(""), Ok(None));
+        assert_eq!(set("/tmp"), Ok(None));
+        assert_eq!(set("/srv/tmux"), Ok(Some("/srv/tmux".into())));
+        assert_eq!(set("/tmp/x"), Err("/tmp/x".into()));
+        assert_eq!(set("/run/user/1000"), Err("/run/user/1000".into()));
     }
 
     #[test]

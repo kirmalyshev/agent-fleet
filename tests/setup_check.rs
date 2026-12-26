@@ -179,6 +179,54 @@ fn services_for_a_fleet_that_already_runs_are_refused_and_nothing_changes() {
     assert_eq!(unit, "by hand\n");
 }
 
+/// #1901: what would leave a service dead after a restart is said, and nothing changes.
+#[cfg(target_os = "linux")]
+#[test]
+fn services_are_refused_for_a_temporary_tmux_dir_and_a_temporary_program() {
+    if !std::path::Path::new("/run/systemd/system").is_dir() {
+        return;
+    }
+    let t = tempfile::tempdir_in("/tmp").unwrap();
+    let (bin, config, data) = (
+        t.path().join("bin"),
+        t.path().join("config"),
+        t.path().join("data"),
+    );
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("fleet.toml"), "mux = \"tmux\"\n").unwrap();
+    for name in ["git", "gh", "tmux", "lsof", "claude", "systemctl"] {
+        common::write_script(&bin.join(name), "#!/bin/sh\nexit 0\n");
+    }
+    let run = |program: &std::path::Path, tmux_dir: Option<&std::path::Path>| {
+        let mut c = Command::new(program);
+        c.args(["setup", "--service", "--agreed", "services"])
+            .env_clear()
+            .env("PATH", &bin)
+            .env("HOME", t.path())
+            .env("AGENT_FLEET_CONFIG_DIR", &config)
+            .env("AGENT_FLEET_HOME", &data)
+            .env("AGENT_FLEET_HUB", "http://127.0.0.1:9");
+        if let Some(d) = tmux_dir {
+            c.env("TMUX_TMPDIR", d);
+        }
+        let out = c.output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(!data.exists() && !t.path().join(".config").exists());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let copy = t.path().join("agent-fleet");
+    std::fs::copy(env!("CARGO_BIN_EXE_agent-fleet"), &copy).unwrap();
+    let said = run(&copy, None);
+    assert!(said.contains("runs from a temporary folder"), "{said}");
+    // The built program itself lasts, unless the tree is in a temporary folder too.
+    let built = std::path::Path::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    if !built.starts_with("/tmp") {
+        let said = run(built, Some(t.path()));
+        assert!(said.contains("TMUX_TMPDIR is a temporary folder"), "{said}");
+    }
+}
+
 /// `await_gone` of scripts/setup-e2e.sh, run alone against `port` and the processes `pids`, with
 /// one second to wait. Whether it returned success, and what it said.
 fn await_gone(port: u16, pids: &[u32]) -> (bool, String) {
