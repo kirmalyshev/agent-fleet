@@ -55,6 +55,7 @@ pub struct HubConfig {
     /// The message field under a terminal of the board's Panes tab on a computer (#2093). A phone,
     /// and a touch screen without a mouse, have it either way.
     #[serde(default)]
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
     pub pane_message_field: bool,
 }
 
