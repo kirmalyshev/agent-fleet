@@ -697,6 +697,10 @@ days; and on the Stats tab the card **Tokens**, over the period picked there (al
 days kept). A paired phone and an older hub have no card. `unknown` stands where nothing could be
 counted, never 0.
 
+Once anything has a price, the board shows it in the same three places, with a line that says the
+day of the list prices and that it is not a bill; the tokens not at list price are said on the card
+and in the task's details. A change of `[prices]` takes a restart of the hub.
+
 ### What the cleanups freed
 
 The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
