@@ -848,11 +848,6 @@ impl Host {
     /// Forgets `pane`. `agent.down` is published only if that agent is not alive in another pane
     /// (a moved pane, or herdr restored with the agent elsewhere).
     pub(crate) async fn agent_down(self: &Arc<Self>, pane: &str, reason: &str) {
-        let reason = if self.cfg.mux.released(pane) {
-            "released"
-        } else {
-            reason
-        };
         self.agent_down_of(pane, None, reason).await;
     }
 
@@ -863,6 +858,7 @@ impl Host {
         if epoch.is_some_and(|e| !write.running(pane).is_some_and(|l| l.epoch == e)) {
             return;
         }
+        let reason = self.reason_of(Some(pane), reason);
         let ran = write.running(pane);
         let left = reason == "agent left the pane";
         // A restart emptied it and fills it again.
@@ -990,6 +986,15 @@ impl Host {
 
     /// `inventory`; `keep` leaves the epoch of an agent still up under its session, so the
     /// watcher it already has stays current (the slow re-read, #725).
+    /// Why the agent of `pane` goes down: `reason`, unless it is a taken chat given back.
+    fn reason_of<'a>(&self, pane: Option<&str>, reason: &'a str) -> &'a str {
+        if pane.is_some_and(|p| self.cfg.mux.released(p)) {
+            "released"
+        } else {
+            reason
+        }
+    }
+
     /// A chat taken in (#2193) is up once it is listed; only then does the hub take its
     /// adoption. Written in the same pass, and again at each pass until it is in the log.
     async fn adopt_taken(&self, pane: &str) {
@@ -1143,10 +1148,12 @@ impl Host {
             }
             // A legacy record with no session: a down must name one (#574).
             let Some(session) = session else { continue };
+            let pane = known.agents.get(&agent).and_then(|a| a.pane.as_deref());
+            let reason = self.reason_of(pane, "gone from herdr").to_string();
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 session: Some(session),
                 agent,
-                reason: Some("gone from herdr".into()),
+                reason: Some(reason),
             })))
             .await;
         }
