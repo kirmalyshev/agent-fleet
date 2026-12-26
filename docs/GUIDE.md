@@ -1312,7 +1312,8 @@ agent-fleet coordinator move --to t3code   # asks for a yes: the chat runs with 
 agent-fleet coordinator move --to herdr    # the way back
 ```
 
-Then pin the chat in T3 Code; after the way back, archive it. While the app is closed nobody hands
+Then pin the chat in T3 Code. The way back waits for the chat to be at rest; after it, archive the
+chat, which still believes it is the coordinator. While the app is closed nobody hands
 out work, and nothing starts the app after the computer restarts. The move needs the hub and every
 host on the same build. **Before you go back to an older agent-fleet, move the coordinator back
 first:** an older version does not see the chat and may start a second coordinator.

@@ -165,6 +165,9 @@ pub(crate) fn read(data_dir: &Path) -> Read {
 
 const LOCK: &str = "coordinator-seat.lock";
 const CLAIM: &str = "coordinator-claim.json";
+/// The token the host reads the chat with, and the id T3 Code ends it by.
+pub(crate) const TOKEN: &str = "coordinator-t3.token";
+pub(crate) const SESSION: &str = "coordinator-t3.session";
 const HOOKED: &str = "coordinator-hook.json";
 
 /// Taken by whoever writes the first state of a move, and by whoever starts a coordinator after
@@ -198,6 +201,8 @@ pub(crate) fn write(data_dir: &Path, seat: &Seat) -> Result<()> {
 pub(crate) fn remove(data_dir: &Path) -> Result<()> {
     gone(&data_dir.join(CLAIM))?;
     gone(&data_dir.join(HOOKED))?;
+    gone(&data_dir.join(TOKEN))?;
+    gone(&data_dir.join(SESSION))?;
     gone(&path(data_dir))
 }
 
@@ -236,6 +241,23 @@ pub(crate) fn hooked(data_dir: &Path, var: impl Fn(&str) -> Option<String>) {
     {
         eprintln!("agent-fleet: {e:#}");
     }
+}
+
+/// The chat gives up waiting to be seated. Under the lock the host seats under: either it is
+/// seated by now, and the role is its own (`true`), or its claim is gone and nothing seats it.
+pub(crate) fn withdraw(data_dir: &Path, var: impl Fn(&str) -> Option<String>) -> Result<bool> {
+    let thread = chat_shell(&var)?;
+    let _held = lock(data_dir)?;
+    if let Read::Seat(Seat {
+        at: At::Seated { thread: seated, .. },
+        ..
+    }) = read(data_dir)
+        && seated == thread
+    {
+        return Ok(true);
+    }
+    gone(&data_dir.join(CLAIM))?;
+    Ok(false)
 }
 
 /// Takes `word` for the chat this process runs in. Refused for a chat of an earlier move, and
@@ -319,8 +341,10 @@ fn server_of(
         .context("T3 Code's server address has no port")?;
     let pid = listener(port)
         .context("T3 Code is not running, or its server's process cannot be found")?;
-    let env =
-        environ(pid).context("cannot read how T3 Code's server was started: open the app anew")?;
+    // No process has none: an empty answer is one the system held back.
+    let env = environ(pid)
+        .filter(|e| e.iter().any(|b| *b != 0))
+        .context("cannot read how T3 Code's server was started: open the app anew")?;
     let marked = env.split(|b| *b == 0).any(|entry| {
         PANE_MARKS.iter().any(|mark| {
             entry
@@ -452,11 +476,14 @@ mod claim_tests {
             assert_eq!(said.to_string(), STARTED_IN_A_PANE);
         }
         assert!(server_of(runtime, |_| Some(7), |_| None).is_err());
-        assert!(server_of(runtime, |_| None, |_| Some(Vec::new())).is_err());
+        assert!(server_of(runtime, |_| None, |_| Some(b"A=b".to_vec())).is_err());
+        for empty in [&b""[..], b"\0\0"] {
+            assert!(server_of(runtime, |_| Some(7), |_| Some(empty.to_vec())).is_err());
+        }
         // Started anew meanwhile, from a pane: the next look reads the new process.
         let env = |pid| {
             Some(match pid {
-                7 => Vec::new(),
+                7 => b"A=b".to_vec(),
                 _ => b"TMUX_PANE=%1".to_vec(),
             })
         };
@@ -500,6 +527,9 @@ mod claim_tests {
         hooked(data, |k| (k == THREAD_VAR).then(|| "another".to_string()));
         assert!(claim(data, "w", chat).is_err());
         hooked(data, chat);
+        claim(data, "w", chat).unwrap();
+        assert!(!withdraw(data, chat).unwrap(), "not seated yet: taken back");
+        assert_eq!(claimed(data, &starting.attempt), None);
         claim(data, "w", chat).unwrap();
         assert_eq!(claimed(data, &starting.attempt).as_deref(), Some("th"));
         assert_eq!(claimed(data, "another"), None);

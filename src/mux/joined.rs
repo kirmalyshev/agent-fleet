@@ -647,6 +647,23 @@ pub(super) async fn within_limit<T>(asked: impl Future<Output = Result<T>>) -> R
         .unwrap_or_else(|_| Err(NoAnswer.into()))
 }
 
+/// Whether the chat `thread` of `place` is at work or waits for the person, for a command that
+/// has no port of its own. False when its server does not answer.
+pub(crate) async fn chat_at_work(data_dir: &std::path::Path, place: &Place, thread: &str) -> bool {
+    let settings = T3Settings {
+        url: place.url.clone(),
+        token_file: place.token_file.clone(),
+        project: String::new(),
+        data_dir: data_dir.to_path_buf(),
+    };
+    let Ok(t3) = T3Code::new(settings, "") else {
+        return false;
+    };
+    tokio::time::timeout(LOOK_LIMIT, t3.at_work(thread))
+        .await
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,6 +736,43 @@ mod tests {
             Ok(v) => format!("{v:?}"),
             Err(e) => format!("refused={} {e:#}", e.is::<NotTaken>()),
         }
+    }
+
+    #[tokio::test]
+    async fn a_chat_at_work_or_in_a_question_is_told_from_one_that_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        for (status, asks, pending, busy) in [
+            ("completed", false, 0, false),
+            ("running", false, 0, true),
+            ("completed", true, 0, true),
+            ("completed", false, 1, true),
+        ] {
+            let thread = json!({ "threadId": "th", "status": status,
+                "waitingForInput": asks, "pendingRequestCount": pending });
+            let (url, _) = serve(move |tool, _| {
+                Some(match tool {
+                    "t3_thread_list" => json!({ "threads": [thread.clone()] }),
+                    _ => json!({ "thread": thread.clone() }),
+                })
+            })
+            .await;
+            let place = Place {
+                session: "s".into(),
+                program: "claude".into(),
+                url,
+                token_file: dir.path().join("tok"),
+            };
+            let got = chat_at_work(dir.path(), &place, "th").await;
+            assert_eq!(got, busy, "{status} {asks} {pending}");
+        }
+        let silent = Place {
+            session: "s".into(),
+            program: "claude".into(),
+            url: "http://127.0.0.1:1".into(),
+            token_file: dir.path().join("tok"),
+        };
+        assert!(!chat_at_work(dir.path(), &silent, "th").await);
     }
 
     /// Every host has the joined port: without the two files it is the multiplexer's own.

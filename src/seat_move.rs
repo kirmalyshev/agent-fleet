@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::seat::At;
 
 /// What the command leaves for the host, beside the seat.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Notes {
     pub attempt: String,
     /// The old coordinator's pane. It is closed before the old one counts as ended: the
@@ -23,6 +23,12 @@ pub(crate) struct Notes {
     /// T3 Code's server as it was checked at the yes: process id and start.
     #[serde(default)]
     pub server: Option<(u32, Option<chrono::DateTime<chrono::Utc>>)>,
+    /// The old coordinator was asked to `/exit`: from here its end counts, however late.
+    #[serde(default)]
+    pub asked: bool,
+    /// A pane on the way back whose start is not yet seen to have left one coordinator or none.
+    #[serde(default)]
+    pub home_pane: Option<String>,
 }
 
 const NOTES: &str = "coordinator-move.json";
@@ -37,6 +43,22 @@ pub(crate) fn note(data_dir: &Path, notes: &Notes) -> Result<()> {
 pub(crate) fn noted(data_dir: &Path) -> Option<Notes> {
     let text = std::fs::read_to_string(data_dir.join(NOTES)).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// Changes the notes of the move `attempt`.
+pub(crate) fn update(
+    data_dir: &Path,
+    attempt: &str,
+    change: impl FnOnce(&mut Notes),
+) -> Result<()> {
+    let mut notes = noted(data_dir)
+        .filter(|n| n.attempt == attempt)
+        .unwrap_or_else(|| Notes {
+            attempt: attempt.to_string(),
+            ..Notes::default()
+        });
+    change(&mut notes);
+    note(data_dir, &notes)
 }
 
 /// In the line that says the host gave up on a step: a command that watches stops there.
@@ -65,6 +87,16 @@ pub(crate) const REST_LIMIT: Duration = Duration::from_secs(30 * 60);
 /// How long the new chat may take to claim the role.
 pub(crate) const CLAIM_LIMIT: Duration = Duration::from_secs(10 * 60);
 
+/// What became of the `/exit` the old coordinator was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Leaving {
+    NotAsked,
+    /// Asked, and not proved to stay: it may leave late.
+    Asked,
+    /// Its exit dialog is open and was not answered: it stays.
+    Stays,
+}
+
 /// The old coordinator, as the multiplexer says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Old {
@@ -80,10 +112,13 @@ pub(crate) struct Facts {
     /// Whether this host can do the rest: its T3 Code answers, and `t3` is there.
     pub ready: Result<(), String>,
     pub old: Old,
+    pub leaving: Leaving,
     /// The thread that claimed this attempt and that the host itself has listed.
     pub claimed: Option<String>,
     /// A coordinator runs in the multiplexer.
     pub home_up: bool,
+    /// None has, for long enough to believe it.
+    pub home_gone: bool,
     /// Since the seat was last written.
     pub age: Duration,
 }
@@ -108,6 +143,10 @@ pub(crate) fn due(at: &At, facts: &Facts) -> Step {
         At::Home => Step::Done,
         At::Agreed(_) => match (&facts.old, &facts.ready) {
             (Old::Gone, _) => Step::OldEnded,
+            _ if facts.leaving == Leaving::Stays => {
+                Step::Abort("the coordinator did not leave: its exit dialog is open".into())
+            }
+            _ if facts.leaving == Leaving::Asked => Step::Wait,
             (_, Err(why)) => Step::Abort(why.clone()),
             (Old::Resting, Ok(())) => Step::EndOld,
             _ if facts.age > REST_LIMIT => Step::Abort("the coordinator never came to rest".into()),
@@ -126,7 +165,8 @@ pub(crate) fn due(at: &At, facts: &Facts) -> Step {
         },
         At::Seated { .. } => Step::Wait,
         At::Returning { .. } if facts.home_up => Step::Done,
-        At::Returning { .. } => Step::StartHome,
+        At::Returning { .. } if facts.home_gone => Step::StartHome,
+        At::Returning { .. } => Step::Wait,
     }
 }
 
@@ -148,8 +188,10 @@ mod tests {
         Facts {
             ready: Ok(()),
             old: Old::Resting,
+            leaving: Leaving::NotAsked,
             claimed: None,
             home_up: false,
+            home_gone: true,
             age: Duration::ZERO,
         }
     }
@@ -157,6 +199,7 @@ mod tests {
     #[test]
     fn a_host_that_starts_in_any_state_knows_what_is_due() {
         let agreed = At::Agreed(place());
+        let agreed_asked = At::Agreed(place());
         let old_ended = At::OldEnded(place());
         let starting = At::Starting {
             place: place(),
@@ -192,6 +235,28 @@ mod tests {
                 }),
                 Step::Abort("the coordinator never came to rest".into()),
             ),
+            // Asked to leave: watched, past every limit, until it is gone or proved to stay.
+            (
+                agreed_asked.clone(),
+                with(|f| {
+                    f.leaving = Leaving::Asked;
+                    f.age = REST_LIMIT + Duration::from_secs(1);
+                }),
+                Step::Wait,
+            ),
+            (
+                agreed_asked.clone(),
+                with(|f| {
+                    f.leaving = Leaving::Asked;
+                    f.old = Old::Gone;
+                }),
+                Step::OldEnded,
+            ),
+            (
+                agreed_asked,
+                with(|f| f.leaving = Leaving::Stays),
+                Step::Abort("the coordinator did not leave: its exit dialog is open".into()),
+            ),
             (old_ended.clone(), facts(), Step::StartChat),
             (old_ended, down(), Step::Return("no T3 Code".into())),
             (starting.clone(), facts(), Step::Wait),
@@ -208,6 +273,8 @@ mod tests {
             (seated, down(), Step::Wait),
             (returning.clone(), facts(), Step::StartHome),
             (returning.clone(), down(), Step::StartHome),
+            // One look that lists nobody starts nobody.
+            (returning.clone(), with(|f| f.home_gone = false), Step::Wait),
             (returning, with(|f| f.home_up = true), Step::Done),
         ] {
             assert_eq!(due(&at, &facts), step, "{at:?} {facts:?}");

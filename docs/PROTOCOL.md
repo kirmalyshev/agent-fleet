@@ -2520,19 +2520,24 @@ command at a terminal: it checks, asks for a `yes` that names full access, and w
 `agreed`. It is refused unless the hub (the `x-agent-fleet-build` header of `/state`) and every
 live host run the command's build, the agents are in herdr, no rotation or crash return is under
 way, and the T3 Code app runs, started outside a terminal pane: the process that listens on its
-port is read (`/proc` on Linux, `sysctl` and `lsof` on a Mac), at the yes and again by the host
+port is read (`/proc` on Linux, `sysctl` and `lsof` on a Mac; an empty answer is one that cannot be read), at
+the yes and again by the host
 before the old coordinator is ended. The chat's claim counts only from a shell with no pane mark,
 without `--as`, after a hook of the chat's folder ran in it. The running host does the rest and
 is the only writer of the seat from then on:
 
 | Seat | The host does | Next |
 | --- | --- | --- |
-| `agreed` | checks T3 Code answers, waits for rest, `/exit` | `old_ended`; `home` if it cannot |
+| `agreed` | checks T3 Code answers, waits for rest, `/exit`; then watches the old one's pane until it has held nobody for 30 s | `old_ended`; `home` if it cannot ask, or the exit dialog stays open |
 | `old_ended` | pane closed; writes the chat's folder, a one-time word, `t3 thread start` | `starting`; `returning` |
 | `starting` | waits for `coordinator claim <word>` from the chat, and lists the chat itself | `seated`; `returning` after 10 min |
-| `returning` | starts the coordinator in herdr, as a person does | the file is removed |
+| `returning` | once none is listed for 30 s, starts the coordinator in herdr, as a person does; after a start that did not end, names the agent in its pane or closes the pane; three starts a move | the file is removed |
 
-`coordinator move --to herdr` is the way back and asks no build. `coordinator-move.log` in the
+`coordinator move --to herdr` is the way back and asks no build; it refuses while the chat is at
+work or in a question (a T3 Code that does not answer refuses nothing). `coordinator rotate` is
+refused while the seat is anything but `home`, and a chat that gives up waiting to be seated (90 s)
+takes its claim back. The host's T3 Code token reads only, and its session is revoked when the file
+is removed. `coordinator-move.log` in the
 data dir says what the host did; a state that stands for 45 min is a `coordinator-move` finding
 of `doctor`. Before a rollback to an older agent-fleet, move back first.
 

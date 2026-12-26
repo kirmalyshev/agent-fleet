@@ -18,7 +18,8 @@ use crate::*;
 
 /// How long the command watches; the host goes on without it.
 const WATCH: Duration = Duration::from_secs(20 * 60);
-const TOKEN: &str = "coordinator-t3.token";
+/// How long the new chat waits to be seated: under the two minutes its own tool call has.
+const CLAIM_WAIT: Duration = Duration::from_secs(90);
 
 pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     person_at_a_terminal()?;
@@ -99,8 +100,8 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
 
     // The yes may have come an hour later.
     same_build(ctx, &host).await?;
-    let token_file = data.join(TOKEN);
-    mint(&t3, &token_file).await?;
+    let token_file = data.join(seat::TOKEN);
+    mint(&t3, &data).await?;
     let place = Place {
         session,
         program: kind,
@@ -111,6 +112,12 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     {
         let _held = seat::lock(&data)?;
         // One lock for both: a return after a crash begins only while no move does.
+        if matches!(
+            crate::rotate::read_rotation(&config).await?,
+            crate::rotate::Rotation::Rotating { .. }
+        ) {
+            bail!("the coordinator is being rotated: try again when that is done");
+        }
         if crash_return_under_way(&data, &root) {
             bail!("the fleet is putting the coordinator right after a crash: try again after it");
         }
@@ -128,6 +135,7 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
                 pane: Some(pane),
                 model,
                 server: Some((server.pid, server.started)),
+                ..Notes::default()
             },
         )?;
         seat::write(&data, &seat)?;
@@ -139,6 +147,17 @@ pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
     person_at_a_terminal()?;
     let data = ctx.paths.dir.clone();
     let before = seat_move::said(&data).len();
+    if let Read::Seat(Seat {
+        at: At::Seated { place, thread },
+        ..
+    }) = seat::read(&data)
+        && crate::mux::chat_at_work(&data, &place, &thread).await
+    {
+        bail!(
+            "the chat {thread} is at work or waits for an answer, and would go on beside the new \
+             coordinator: wait until it rests, or stop it in T3 Code"
+        );
+    }
     {
         let _held = seat::lock(&data)?;
         let seat = match seat::read(&data) {
@@ -148,13 +167,24 @@ pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
         };
         let next = match seat.at.clone() {
             At::Home | At::Returning { .. } => None,
-            At::Agreed(_) => Some(At::Home),
+            At::Agreed(_) => {
+                if seat_move::noted(&data).is_some_and(|n| n.attempt == seat.attempt && n.asked) {
+                    println!(
+                        "The coordinator was asked to /exit. If it still leaves, start it with \
+                         `agent-fleet coordinator claude`."
+                    );
+                }
+                Some(At::Home)
+            }
             At::OldEnded(place) | At::Starting { place, .. } => Some(At::Returning {
                 place,
                 thread: None,
             }),
             At::Seated { place, thread } => {
-                println!("Archive the chat {thread} in T3 Code: it is the coordinator no more.");
+                println!(
+                    "Archive the chat {thread} in T3 Code: it still believes it is the \
+                     coordinator, and with full access it may go on acting as one."
+                );
                 Some(At::Returning {
                     place,
                     thread: Some(thread),
@@ -173,7 +203,8 @@ pub(crate) async fn claim(ctx: &Ctx, word: &str) -> Result<()> {
     not_as(ctx.cli.me.as_deref())?;
     let data = &ctx.paths.dir;
     seat::claim(data, word, seat::var).context("refused: stop here and do nothing")?;
-    for _ in 0..60 {
+    let began = tokio::time::Instant::now();
+    while began.elapsed() < CLAIM_WAIT {
         tokio::time::sleep(Duration::from_secs(2)).await;
         match seat::read(data) {
             Read::Seat(Seat {
@@ -189,6 +220,10 @@ pub(crate) async fn claim(ctx: &Ctx, word: &str) -> Result<()> {
             }) => {}
             _ => bail!("the move was taken back: stop here and do nothing"),
         }
+    }
+    if seat::withdraw(data, seat::var)? {
+        println!("the role is yours");
+        return Ok(());
     }
     bail!("the host did not seat this chat: stop here and do nothing")
 }
@@ -296,8 +331,8 @@ fn model(config: &Path, instance: &str, kind: &str) -> Result<String> {
         .context("name the chat's model: `model` under `[coordinator]` in fleet.toml")
 }
 
-/// A token the host reads the chat with. It may not write to it.
-async fn mint(t3: &PathBuf, file: &Path) -> Result<()> {
+/// A token the host reads the chat with, for reading only, and the id that ends it.
+async fn mint(t3: &PathBuf, data: &Path) -> Result<()> {
     let out = tokio::process::Command::new(t3)
         .args([
             "auth",
@@ -305,7 +340,9 @@ async fn mint(t3: &PathBuf, file: &Path) -> Result<()> {
             "issue",
             "--subject",
             "mcp-client",
-            "--token-only",
+            "--scope",
+            "orchestration:read",
+            "--json",
         ])
         .stdin(std::process::Stdio::null())
         .output()
@@ -317,14 +354,22 @@ async fn mint(t3: &PathBuf, file: &Path) -> Result<()> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    let mut written = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(file)
-        .with_context(|| format!("write {}", file.display()))?;
-    written.write_all(&out.stdout)?;
+    let issued: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .context("`t3 auth session issue` did not answer with JSON")?;
+    for (name, key) in [(seat::SESSION, "sessionId"), (seat::TOKEN, "token")] {
+        let value = issued[key]
+            .as_str()
+            .with_context(|| format!("`t3` named no {key}"))?;
+        let file = data.join(name);
+        let mut written = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&file)
+            .with_context(|| format!("write {}", file.display()))?;
+        written.write_all(value.as_bytes())?;
+    }
     Ok(())
 }
 

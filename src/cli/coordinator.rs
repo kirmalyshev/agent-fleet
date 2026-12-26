@@ -507,6 +507,15 @@ fn refuse_unstartable(current: &rotate::Rotation, me: &str, session: &str) -> Re
 /// The checks and the first state-write of the detached finish child. Everything here happens
 /// before the attempt exists in the rotation file, so a failure has no `rotate.failed` shape:
 /// the caller reports it as a tell instead.
+/// A coordinator that is moved, or on its way, is not rotated: the pane would be taken from
+/// under the move.
+fn refuse_while_moved(data_dir: &std::path::Path) -> Result<()> {
+    if crate::seat::may_start_coordinator(data_dir) != crate::seat::MayStart::Yes {
+        bail!("the coordinator is being moved, or sits in a chat: not rotating");
+    }
+    Ok(())
+}
+
 async fn rotation_start(
     ctx: &Ctx,
     me: &Actor,
@@ -562,6 +571,10 @@ async fn rotation_start(
         handover: handover.clone(),
         pane: pane.to_string(),
     };
+    // Under the seat's lock: a move's first write reads the rotation under it too, so that
+    // one of the two is always seen by the other.
+    let _held = crate::seat::lock(&ctx.paths.dir)?;
+    refuse_while_moved(&ctx.paths.dir)?;
     if let Err(e) = rotate::update_rotation(dir, &start).await {
         bail!("the rotation state refused this attempt: {e:#}");
     }
@@ -1344,6 +1357,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         report(reason, to, true, at_shell).await;
         return Err(e);
     }
+    refuse_while_moved(&ctx.paths.dir)?;
     let state = ctx.state().await?;
     rotate::refuse_unless_coordinator(&state, &me.id)?;
     rotate::name_of(&me.id, &pane)?;
@@ -1567,6 +1581,31 @@ mod tests {
 
     /// A rotation reader that recovers a dead finish child puts that failure on the fleet
     /// record itself. Otherwise a retry before the host's next minute would make the failure
+    #[tokio::test]
+    async fn a_coordinator_that_is_moved_is_not_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, me, _seed, _server, _) = rotation_rig(&dir).await;
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
+        std::fs::create_dir_all(&ctx.paths.dir).unwrap();
+        let seat = crate::seat::Seat::begin(crate::seat::Place {
+            session: "s".into(),
+            program: "claude".into(),
+            url: "http://127.0.0.1:1".into(),
+            token_file: "t".into(),
+        });
+        crate::seat::write(&ctx.paths.dir, &seat).unwrap();
+        let refused = rotation_start(&ctx, &me, &cfg, "w:1", &mux::Mux::herdr("/missing")).await;
+        let Err(e) = refused else {
+            panic!("refused");
+        };
+        let said = format!("{e:#}");
+        assert!(said.contains("being moved"), "{said}");
+        let now = rotate::read_rotation(&cfg).await.unwrap();
+        assert_eq!(now.last_attempt(), 0, "no rotation was recorded");
+    }
+
     /// vanish into the local file.
     #[tokio::test]
     async fn a_recovered_dead_rotation_is_reported_by_the_reader() {
