@@ -956,6 +956,23 @@ impl State {
         }
     }
 
+    /// What the hub refuses of a goal event before it is logged; the fold takes it, so that a
+    /// log reads the same everywhere.
+    pub(crate) fn refuses_goal(&self, k: &Known) -> Option<String> {
+        match k {
+            Known::GoalCreated(d) if d.project.trim().is_empty() => {
+                Some("goal.created needs a project".into())
+            }
+            Known::GoalGiven(d)
+                if !(self.roles.get(self.current(&d.lead)))
+                    .is_some_and(|r| is_lead_level(r.level)) =>
+            {
+                Some(format!("{} is no lead: a goal is given to a lead", d.lead))
+            }
+            _ => None,
+        }
+    }
+
     fn set_task_goal(&mut self, e: &Event, goal: Option<&str>) {
         let Some(id) = e.task.as_deref() else { return };
         if !(self.tasks.get(id)).is_some_and(|t| self.may_set_goal(&e.actor, t)) {
