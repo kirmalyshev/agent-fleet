@@ -1330,6 +1330,18 @@ no spawn is refused.
   nothing: the `agent.down` says `gone from herdr` and nothing is removed for it then. Such an
   agent's scratch dir and tree go later, by the rules for any agent that stays down: the disk
   sweep, after an hour (`tree::DEAD_AFTER`), or a `retire` by name.
+- A shell under another server is a lost agent (#2215). The host keeps on disk
+  (`ran-under.json`) the server each agent was last seen running under: seen as its program in
+  front of the pane's shell, not as the multiplexer's word, for herdr names a restored agent
+  before its program runs and goes on naming one whose resume ended. Where a pane is back at its
+  shell and another server answers than the noted one, the `agent.down` says `gone from herdr`,
+  not `agent left the pane`, and the agent is kept as lost. The host looks every 10 s. A new
+  server takes the note only once the same program has stayed in front for 30 s, so 30 to 40 s
+  after it is up; a `/exit` sooner than that counts as lost. An agent not noted yet (the first
+  10 s of its life) is booked as before. Where
+  the server is not proved another one (none noted, or one that names no id), a down is booked as
+  before: otherwise every plain `/exit` on a multiplexer without a server id would count as lost.
+  The price: a real crash there still books left.
 - The host keeps one state per pane — an agent running, left (the program exited, the shell is
   alive), at its shell after a herdr restart, or nothing. One ordered writer applies every herdr
   report whole before the next begins; every report carries a sequence, so an older inventory,
