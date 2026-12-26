@@ -307,19 +307,31 @@ impl Store {
     }
 
     /// Whether an event after position `after` (0: any) holds `value` as a whole JSON string
-    /// (an id in any field). It reads every row after `after`: under the hub's lock only the
-    /// rows appended since a search made outside it (`hub::Searched`).
-    pub fn mentions_after(&self, value: &str, after: i64) -> Result<bool> {
+    /// (an id in any field). `ty`: only events of that type, found by the type index; `None`
+    /// reads every row after `after`. Under the hub's lock only the rows appended since a
+    /// search made outside it (`hub::Searched`).
+    pub fn mentions_after(&self, value: &str, ty: Option<&str>, after: i64) -> Result<bool> {
         #[cfg(test)]
         if after == 0 {
             self.scans.set(self.scans.get() + 1);
         }
         let quoted = serde_json::to_string(value)?;
-        Ok(self
-            .conn
-            .prepare_cached("SELECT 1 FROM events WHERE seq > ?2 AND instr(json, ?1) > 0 LIMIT 1")?
-            .exists(params![quoted, after])?)
+        Ok(match ty {
+            Some(ty) => self
+                .conn
+                .prepare_cached(Self::TYPE_MENTIONS_SQL)?
+                .exists(params![quoted, after, ty])?,
+            None => self
+                .conn
+                .prepare_cached(
+                    "SELECT 1 FROM events WHERE seq > ?2 AND instr(json, ?1) > 0 LIMIT 1",
+                )?
+                .exists(params![quoted, after])?,
+        })
     }
+
+    const TYPE_MENTIONS_SQL: &str =
+        "SELECT 1 FROM events WHERE type = ?3 AND seq > ?2 AND instr(json, ?1) > 0 LIMIT 1";
 
     /// The position of the newest event, 0 for an empty log.
     pub fn last_seq(&self) -> Result<i64> {
@@ -686,6 +698,7 @@ mod tests {
             (Store::TAIL_SQL, params![0, i64::MAX]),
             (Store::CURSOR_SQL, params![""]),
             (Store::TIMED_SQL, params![1]),
+            (Store::TYPE_MENTIONS_SQL, params!["", 0, "msg.sent"]),
         ] {
             let detail: Vec<String> = s
                 .conn

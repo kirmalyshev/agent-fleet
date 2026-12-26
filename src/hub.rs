@@ -644,7 +644,7 @@ impl Hub {
         // #456: a tell to an agent id the log never had can only dead-letter hours later; it
         // is refused at send time instead. One the fold has pruned still dead-letters.
         if let Some(to) = self.not_in_fold(&e)
-            && !self.logged(to, seen)?
+            && !self.logged(to, None, seen)?
         {
             return Err(Reject::BadRequest(format!(
                 "no agent {to}: it never came up or was asked for here"
@@ -901,14 +901,19 @@ impl Hub {
 
     /// Whether any logged event holds `value`. `seen` is a search for it made outside the
     /// lock: then only what was appended since is read here.
-    fn logged(&self, value: &str, seen: Option<&Searched>) -> Result<bool, Reject> {
+    fn logged(
+        &self,
+        value: &str,
+        ty: Option<&str>,
+        seen: Option<&Searched>,
+    ) -> Result<bool, Reject> {
         let after = match seen.filter(|s| s.value == value) {
             Some(s) if s.found => return Ok(true),
             Some(s) => s.to,
             None => 0,
         };
         self.store
-            .mentions_after(value, after)
+            .mentions_after(value, ty, after)
             .map_err(|e| Reject::Internal(format!("{e:#}")))
     }
 
@@ -949,7 +954,7 @@ impl Hub {
                 duplicate: true,
             });
         }
-        if self.logged(&reference, seen)? {
+        if self.logged(&reference, Some(PRESS_TYPE), seen)? {
             return Ok(Accepted {
                 id: String::new(),
                 duplicate: true,
@@ -1681,20 +1686,20 @@ pub struct Searched {
 
 impl Searched {
     /// On a read-only twin of the log at `db`.
-    fn in_log(db: &Path, value: String) -> anyhow::Result<Self> {
+    fn in_log(db: &Path, value: String, ty: Option<&str>) -> anyhow::Result<Self> {
         let store = Store::open_readonly(db)?;
         // The position first: a row appended during the search is read again, never missed.
         let to = store.last_seq()?;
-        let found = store.mentions_after(&value, 0)?;
+        let found = store.mentions_after(&value, ty, 0)?;
         Ok(Self { value, to, found })
     }
 }
 
 /// `Searched::in_log` off the runtime and the lock. `None` with no file to open (tests) or a
 /// read that failed: the search then runs under the lock.
-async fn search_outside(hub: &Shared, value: String) -> Option<Searched> {
+async fn search_outside(hub: &Shared, value: String, ty: Option<&'static str>) -> Option<Searched> {
     let db = hub.lock().unwrap().db.clone()?;
-    tokio::task::spawn_blocking(move || Searched::in_log(&db, value).ok())
+    tokio::task::spawn_blocking(move || Searched::in_log(&db, value, ty).ok())
         .await
         .ok()?
 }
@@ -1713,6 +1718,9 @@ fn check_press(press: &str) -> Result<(), Reject> {
 
 /// The start of the `ref` of the tell the board's task field sends (#1496).
 const PRESS_REF: &str = "press:";
+/// The one event type `Hub::give` writes a press in: every earlier press is one of these, so
+/// only they are searched, all of them, however old the retry.
+const PRESS_TYPE: &str = "msg.sent";
 /// How many sent tasks the board lists.
 const GIVEN_SHOWN: usize = 3;
 /// How long a finished one stays listed (#1971).
@@ -3064,7 +3072,7 @@ async fn post_task(
         .is_ok()
         && hub.lock().unwrap().press_held(&reference).is_none();
     let seen = match search {
-        true => search_outside(&hub, reference).await,
+        true => search_outside(&hub, reference, Some(PRESS_TYPE)).await,
         false => None,
     };
     let mut hub = hub.lock().unwrap();
@@ -3152,7 +3160,7 @@ async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<A
     let stamped = stamp_at_head(gh, &mut raw).await;
     let search = hub.lock().unwrap().to_search(&raw);
     let seen = match search {
-        Some(to) => search_outside(hub, to).await,
+        Some(to) => search_outside(hub, to, None).await,
         None => None,
     };
     let mut h = hub.lock().unwrap();
@@ -8606,7 +8614,7 @@ console.log("ok");
         );
 
         // Appended after the search: the rows since are read under the lock.
-        let seen = Searched::in_log(&db, format!("{PRESS_REF}p2")).unwrap();
+        let seen = Searched::in_log(&db, format!("{PRESS_REF}p2"), Some(PRESS_TYPE)).unwrap();
         let mut h = shared.lock().unwrap();
         let first = h.give("do it", "p2", chrono::Utc::now()).unwrap();
         assert!(!first.duplicate);
