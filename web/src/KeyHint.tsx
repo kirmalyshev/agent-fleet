@@ -1,54 +1,15 @@
 // The small keys beside a thing they do, drawn from the table (`keys.ts`). A phone shows none.
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
+import {Kbd} from '@astryxdesign/core/Kbd';
 import {HStack} from '@astryxdesign/core/Layout';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
-import type {CSSProperties, ReactNode} from 'react';
+import type {ReactNode} from 'react';
 import type {Key} from './keys.ts';
 
-const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
-/** What a key is painted as, and what it is called: a glyph says nothing to a screen reader. */
-const CAPS: Record<string, [string, string]> = {
-  mod: isMac ? ['⌘', 'Command'] : ['Ctrl', 'Control'],
-  ctrl: ['Ctrl', 'Control'],
-  shift: ['Shift', 'Shift'],
-  enter: ['↵', 'Enter'],
-  escape: ['Esc', 'Escape'],
-  up: ['↑', 'Up'],
-  down: ['↓', 'Down'],
-  alt: isMac ? ['⌥', 'Option'] : ['Alt', 'Alt'],
-  backquote: ['`', 'Backquote'],
-};
-const capOf = (key: string): [string, string] => CAPS[key] ?? [key.toUpperCase(), key.toUpperCase()];
-
-/** Small and quiet. It takes its colour from the words around it, so it reads on any surface. */
-const CAP: CSSProperties = {
-  display: 'inline-flex',
-  alignItems: 'center',
-  justifyContent: 'center',
-  boxSizing: 'border-box',
-  minWidth: 22,
-  height: 20,
-  paddingInline: 3,
-  borderRadius: 'var(--radius-inner)',
-  border: '1px solid color-mix(in srgb, currentColor 22%, transparent)',
-  background: 'color-mix(in srgb, currentColor 6%, transparent)',
-  fontFamily: 'var(--font-family-body)',
-  fontSize: 11,
-  lineHeight: 1,
-};
-
-/** One press: `mod+k` is two caps. */
+/** One press: `mod+k` is two caps. The library's, which names each key to a screen reader. */
 export function Caps({keys}: {keys: string}) {
-  const caps = keys.split('+').map(capOf);
-  return (
-    <span role="img" aria-label={caps.map(([, name]) => name).join(' + ')} style={{display: 'inline-flex', gap: 3}}>
-      {caps.map(([painted], i) => (
-        <kbd key={i} aria-hidden="true" style={CAP}>
-          {painted}
-        </kbd>
-      ))}
-    </span>
-  );
+  // The library spells `backquote` out.
+  return <Kbd keys={keys.replace('backquote', '`')} />;
 }
 
 /** `G` then `I`, or `1` to `9`. */

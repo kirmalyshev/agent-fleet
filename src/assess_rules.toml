@@ -1,0 +1,11 @@
+# The rules `agent-fleet assess` judges a task by (#2198). Each says why it is here.
+
+# A task is alike when its title shares enough rare words with this one: no other text of it is
+# in the record.
+[alike]
+# Fewer than this many alike earlier tasks: "no history for this".
+min = 3
+# The most alike ones it goes by.
+take = 5
+# The share of the two titles' word weight they have in common.
+similarity = 0.12

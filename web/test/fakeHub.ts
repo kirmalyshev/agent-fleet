@@ -89,7 +89,7 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   const tasks: {press: string; text: string}[] = [];
   const given: NonNullable<Board['given']> = {coordinator: 'agent:studio/acme/coordinator', sent: []};
   const timers = new Set<NodeJS.Timeout>();
-  const csp = /const BOARD_CSP: &str = "([^"]+)"/.exec(read('../../src/hub.rs'))![1];
+  const csp = read('../../src/board-csp.txt');
   const find = (id: unknown) => items.find(i => i.id === id)!;
   const deliver = (id: string, held: string) => {
     const item = find(id);

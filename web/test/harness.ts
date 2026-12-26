@@ -12,7 +12,7 @@ const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf
 /** `answers` gives the body for a path such as `/board`; `undefined` is a 404. */
 export function fakeHub(answers: (path: string, query?: URLSearchParams) => unknown) {
   const page = read('../../src/board-next.html');
-  const csp = /const BOARD_CSP: &str = "([^"]+)"/.exec(read('../../src/hub.rs'))![1];
+  const csp = read('../../src/board-csp.txt');
   const asked: string[] = [];
   const server = createServer((request, reply) => {
     const {pathname, searchParams} = new URL(request.url!, 'http://hub');
