@@ -17,6 +17,7 @@ import {ChevronLeft, CircleCheck, Columns2, Info, MessageCircleQuestion, Rows2, 
 import {folded} from '../answers.ts';
 import {age, type Board} from '../board.ts';
 import {offerTalk, openPanel} from '../BoardKeys.tsx';
+import {CommandBlock} from '../CommandBlock.tsx';
 import {inboxItems, inboxOrder, type Item} from '../inbox.ts';
 import {cardOf, setCard, useAnswers, useKept} from '../inboxStore.ts';
 import {plain} from '../attach.ts';
@@ -143,6 +144,7 @@ function Shown({slot, token, split, about, below, isPhone, hasField, stateAt, co
           )}
           {about}
           <Text color="secondary">{`No terminal: ${why}`}</Text>
+          {!isGone && seat.commands?.map(of => <CommandBlock key={of.command} of={of} />)}
           {below}
         </>
       ) : (

@@ -160,10 +160,8 @@ async fn locate(
     orca: &OrcaPanes,
 ) -> Result<View, String> {
     if seat.host != local.host {
-        return Err(format!(
-            "it runs on host {}; this view reaches only the hub's machine",
-            seat.host
-        ));
+        let why = elsewhere(&seat.host);
+        return Err(format!("{why}: {}", peek(&seat.agent)));
     }
     let pane = seat.pane.as_deref().ok_or("it has no pane")?;
     let (session, name) = session_and_name(&seat.agent).ok_or("its id names no session")?;
@@ -179,6 +177,18 @@ async fn locate(
     let sock = sessions.as_ref().map_err(Clone::clone)?.get(session);
     let sock = sock.ok_or_else(|| format!("no herdr session {session} runs here"))?;
     Ok(View::herdr(&local.herdr, sock, session, pane))
+}
+
+/// Why the view has no terminal of an agent of another machine (#2500), and what shows its screen.
+fn elsewhere(host: &str) -> String {
+    format!(
+        "it runs on host {host}, another computer; this command there shows its screen, and only reads"
+    )
+}
+
+/// The command for that machine, quoted: a person pastes it into a shell.
+fn peek(agent: &str) -> String {
+    format!("agent-fleet peek {}", crate::cmdline::sh_quote(agent))
 }
 
 fn seat_of(hub: &Shared, agent: &str) -> (Local, Option<String>, Option<Seat>) {
@@ -206,6 +216,11 @@ pub(super) async fn get_panes(
         let mut v = json!(s);
         let found = locate(&local, fleet.as_deref(), s, &sessions, &orca).await;
         v["reason"] = json!(found.err());
+        // The page shows the command apart, with Copy.
+        if s.host != local.host {
+            v["reason"] = json!(elsewhere(&s.host));
+            v["commands"] = json!([{ "machine": s.host, "command": peek(&s.agent) }]);
+        }
         panes.push(v);
     }
     Json(json!({ "panes": panes })).into_response()
