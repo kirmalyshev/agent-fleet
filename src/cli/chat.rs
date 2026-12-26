@@ -4,7 +4,7 @@
 
 use crate::event::{ActorKind, BOARD_ACTOR};
 use crate::state::AskState;
-use crate::state::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork};
+use crate::state::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, chat_task_text};
 use crate::*;
 use std::time::Duration;
 
@@ -103,15 +103,6 @@ pub(crate) fn refuses_call_off(s: &State, kind: &str, task: &str) -> Option<Stri
     }
 }
 
-/// The person's words as they were said, apart from what the chat's agent adds.
-fn task_text(repo: &str, words: &str, note: Option<&str>) -> String {
-    let mut text = format!("Repository: {repo}\n\nThe person said:\n{words}");
-    if let Some(note) = note {
-        text += &format!("\n\nAdded by the chat's agent, not the person's words:\n{note}");
-    }
-    text
-}
-
 /// ` --instance <name>` for the commands printed, where one is needed.
 fn instance_flag(ctx: &Ctx) -> String {
     match ctx.cli.instance.as_str() {
@@ -157,7 +148,7 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             to: event::COORDINATOR.into(),
             kind: BOARD_TASK.into(),
             reference: format!("{CHAT_REF}{id}"),
-            text: task_text(repo, &words, note.as_deref()),
+            text: chat_task_text(repo, &words, note.as_deref()),
             closes: Vec::new(),
             group: None,
         }),
@@ -206,10 +197,26 @@ fn questions(s: &State, work: &GivenWork, seen: &[String], now: DateTime<Utc>) -
             .is_some_and(|(by, task)| is_of_work(by, task) || passes_one_on(ask))
         {
             news.text += &card.text();
+            news.text += &how_to_answer(s, work, ask);
             news.asked.push(ask.clone());
         }
     }
     news
+}
+
+/// What the chat does with the question `ask`: pass the person's words on, or send them to the
+/// board. The words go through the standard input, so the shell reads none of them.
+fn how_to_answer(s: &State, work: &GivenWork, ask: &str) -> String {
+    let Some(chat) = &work.chat else {
+        return String::new();
+    };
+    // `x` stands for the words to come: what is asked here is whether the card takes any.
+    if s.refuses_chat_answer(chat, ask, Some("x")).is_some() {
+        return "needs the person's press on the board: `agent-fleet ui`\n\n".into();
+    }
+    format!(
+        "ask the person, wait for their answer, and pass on their words:\nagent-fleet --as {chat} ask withdraw {ask} --reason \"answered in the chat\" --answer - <<'WORDS'\n<the person's words>\nWORDS\n\n"
+    )
 }
 
 /// The news of the chat task `id` since the questions in `seen` were shown. `logged` is the
@@ -769,7 +776,7 @@ mod tests {
         assert_eq!(chat_id(thread), "0123456789ab");
         let pane = |k: &str| thread(k).or_else(|| (k == "TMUX_PANE").then(|| "%1".into()));
         assert_ne!(chat_id(pane), "0123456789ab");
-        let text = task_text("o/r", "fix  it", Some("in src/a.rs"));
+        let text = chat_task_text("o/r", "fix  it", Some("in src/a.rs"));
         assert!(text.contains("The person said:\nfix  it\n\nAdded by the chat's agent"));
     }
 }

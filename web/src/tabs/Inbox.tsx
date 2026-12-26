@@ -1,4 +1,5 @@
 import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {ChatAnswered, FromChats} from '../FromChats.tsx';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -33,7 +34,7 @@ import {
   currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, takesTick, tickOf, urlsIn, webUrl, whyYou,
   type Ask, type Item,
 } from '../inbox.ts';
-import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
+import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept, dismissTask, retakeAsk} from '../inboxStore.ts';
 import {codeParts} from '../findings.ts';
 import {named} from '../keys.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
@@ -804,6 +805,19 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       </>
     );
 
+  const chats = board.given?.chats;
+  const fromChats = <FromChats tasks={chats?.tasks ?? []} skew={skew} onClear={id => void dismissTask(id)} />;
+  const chatAnswers = chats?.answered ?? [];
+  const answered = (items: Item[]) =>
+    items.length + chatAnswers.length > 0 && (
+      <>
+        <Heading level={4} accessibilityLevel={2} color="secondary">Answered</Heading>
+        {cards(items)}
+        {chatAnswers.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={ask => void retakeAsk(ask)} />)}
+      </>
+    );
+  const hasNone = !live.length && !sent.length && !chatAnswers.length;
+
   return (
     <VStack gap={6}>
       <HStack gap={3} vAlign="start" wrap="wrap">
@@ -827,22 +841,29 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
         </div>
       )}
       <FirstSteps board={board} hasField={isEmpty} />
-      {isEmpty ? (
-        <Text type="supporting" color="secondary" display="block" justify="center">
-          No questions for you right now.
-        </Text>
-      ) : !live.length && !sent.length ? (
-        kept.filter.trim() ? (
-          <EmptyState headingLevel={2} title="Nothing matches the filter" />
-        ) : (
-          <EmptyState headingLevel={2} title="Nothing is waiting for you" description="Questions from agents and the root coordinator (agent-fleet ask) show up here." />
-        )
+      {isEmpty && hasNone ? (
+        <>
+          <Text type="supporting" color="secondary" display="block" justify="center">
+            No questions for you right now.
+          </Text>
+          {fromChats}
+        </>
+      ) : hasNone ? (
+        <>
+          {kept.filter.trim() ? (
+            <EmptyState headingLevel={2} title="Nothing matches the filter" />
+          ) : (
+            <EmptyState headingLevel={2} title="Nothing is waiting for you" description="Questions from agents and the root coordinator (agent-fleet ask) show up here." />
+          )}
+          {fromChats}
+        </>
       ) : (
         <VStack gap={4}>
           {live.length > 0 && waiting === 0 && <Text color="secondary">Nothing else is waiting for you.</Text>}
           {cards(take(now))}
           {section('Not urgent', take(later))}
-          {section('Answered', take(sent))}
+          {fromChats}
+          {answered(take(sent))}
           {section('The agent that asked is gone', take(gone))}
         </VStack>
       )}

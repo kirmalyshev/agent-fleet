@@ -51,11 +51,11 @@ export type Given = {
 };
 
 /** Work handed in from a chat (#2192); absent from an older hub. `tasks`: open ones first. */
-export type Chats = {tasks: ChatTask[]; more: number; answered: ChatAnswer[]};
+export type Chats = {tasks: ChatTask[]; answered: ChatAnswer[]};
 /** `words`: the first line of the person's. `report`: what the coordinator said of the end. */
-export type ChatTask = {id: string; words: string; repo: string; since: string; outcome: 'unlinked' | 'working' | 'done' | 'failed' | 'answered'; report: string | null; agents: Started[]};
+export type ChatTask = {id: string; words: string; repo: string; since: string; state: Given['state']; outcome: NonNullable<Given['outcome']>; report: string | null; agents: Started[]};
 /** A question a chat closed with the person's words, listed for a day. */
-export type ChatAnswer = {ask: string; question: string; answer: string; chat: string; at: string; again: boolean};
+export type ChatAnswer = {ask: string; question: string; answer: string; chat: string; again: boolean};
 
 /** A repository a host serves (#1902): the agent on its scripts, else the press of the task that waits for one. */
 export type Served = {repo: string; hosts: string[]; agent: string | null; waits: string | null; has?: boolean};

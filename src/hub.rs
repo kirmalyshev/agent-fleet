@@ -35,6 +35,7 @@ use crate::state::{AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
+mod chats;
 mod files;
 mod goals;
 mod panes;
@@ -659,10 +660,24 @@ impl Hub {
                 }
             }
         }
+        // The chat that handed a task in closes a question of it with the person's words
+        // (#2192), and nothing else.
+        let from_chat = matches!(e.body, Known::AskWithdrawn(_)) && self.state.is_chat(&e.actor.id);
+        if from_chat && let (Known::AskWithdrawn(d), Some(ask)) = (&e.body, &e.re) {
+            if let Some(how) = self.closed_how(ask) {
+                return Err(Reject::Conflict(format!("{ask} {how}")));
+            }
+            let answer = d.answer.as_deref();
+            if let Some(why) = self.state.refuses_chat_answer(&e.actor.id, ask, answer) {
+                return Err(Reject::Forbidden(format!("{ask} {WAITS_FOR_PRESS}: {why}")));
+            }
+        }
         // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
         // agent on its lead chain or the root coordinator may write it, and only while the ask
         // is undecided.
-        if let (Known::AskWithdrawn(_), Some(ask)) = (&e.body, &e.re) {
+        if let (Known::AskWithdrawn(_), Some(ask)) = (&e.body, &e.re)
+            && !from_chat
+        {
             match self.state.asks.get(ask) {
                 Some(crate::state::AskState::Answered(_)) => {
                     return Err(Reject::Conflict(format!("{ask} is already answered")));
@@ -688,6 +703,7 @@ impl Hub {
         // (#2173). Without an answer a stale one is still withdrawn.
         if let (Known::AskWithdrawn(d), Some(ask)) = (&e.body, &e.re)
             && d.answer.is_some()
+            && !from_chat
             && self.state.needs_press(&e.actor.id, ask)
         {
             return Err(Reject::Forbidden(format!(
@@ -731,10 +747,15 @@ impl Hub {
             let mut events: Vec<event::Event> = hear
                 .into_iter()
                 .map(|(id, q, what)| {
-                    let text = format!(
-                        "the operator answered your {what} \"{}\" in chat, as {by} reports it: {answer}",
-                        q.question
-                    );
+                    let question = &q.question;
+                    let text = match from_chat {
+                        true => format!(
+                            "your {what} \"{question}\" was answered from the chat {by}, in the person's words, which approve nothing: {answer}"
+                        ),
+                        false => format!(
+                            "the operator answered your {what} \"{question}\" in chat, as {by} reports it: {answer}"
+                        ),
+                    };
                     let mut tell = board_event(q, e.ts, answer_tell(&q.by, id, "ANSWER", text));
                     tell.actor = e.actor.clone();
                     checked(tell)
@@ -751,6 +772,20 @@ impl Hub {
             }
         }
         self.append(e.into_event())
+    }
+
+    /// What became of an ask that is no longer open, for a chat to tell the person (#2192).
+    fn closed_how(&self, id: &str) -> Option<String> {
+        use crate::state::AskState;
+        Some(match self.state.asks.get(id)? {
+            AskState::Answered(a) => format!("is already answered on the board: {}", a.answer),
+            AskState::Pending(p) => format!("is being answered on the board: {}", p.answer),
+            AskState::Withdrawn(w) => match &w.answer {
+                Some(answer) => format!("is already answered in chat by {}: {answer}", w.by),
+                None => format!("is already withdrawn: {}", w.reason),
+            },
+            AskState::Open(_) | AskState::Passed(_) => return None,
+        })
     }
 
     /// An agent's `ask.answered`, already checked (#1750), with the doorbell to the asker that it
@@ -975,7 +1010,13 @@ impl Hub {
                 })
             })
             .collect();
-        json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos })
+        let mut given =
+            json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos });
+        // Absent when there is nothing of a chat, so an older page sees what it saw.
+        if let Some(chats) = self.chats(now, &dismissed) {
+            given["chats"] = chats;
+        }
+        given
     }
 
     /// The kept tells of tasks given on the board, by id.
@@ -1101,9 +1142,10 @@ impl Hub {
             return Ok(());
         }
         let listed = self.given(now);
-        let is_listed = listed["sent"]
-            .as_array()
-            .is_some_and(|sent| sent.iter().any(|g| g["id"] == id));
+        let is_listed = [&listed["sent"], &listed["chats"]["tasks"]]
+            .iter()
+            .filter_map(|l| l.as_array())
+            .any(|l| l.iter().any(|g| g["id"] == id));
         if !is_listed {
             return Err(Reject::BadRequest(format!("no sent task {id}")));
         }
@@ -2278,6 +2320,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
         .route("/board/dismiss", post(post_dismiss))
+        .route("/board/retake", post(chats::post_retake))
         .route("/board/goals/goal", get(goals::get_goal))
         .route("/board/panes", get(panes::get_panes))
         .route(
@@ -8091,6 +8134,271 @@ console.log("ok");
             .map(|t| &t["text"])
             .collect();
         assert_eq!(texts, ["mine", "mine", "mine"]);
+    }
+
+    /// #2192: the chat that handed a task in closes a question of it with the person's words; the
+    /// list of what it may close, one field at a time.
+    #[test]
+    fn a_chat_closes_only_an_allowed_question_of_its_own_task() {
+        let mut h = hub();
+        let (root, lead) = ("agent:h/s/root", "agent:h/s/lead");
+        let (chat, other) = ("agent:h/chat/abc", "agent:h/chat/xyz");
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str| {
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: reference.into(),
+                text: "work".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            let e = Envelope::new(agent(from), "p", body);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let task = tell(&mut h, chat, event::COORDINATOR, BOARD_TASK, "chat:abc");
+        tell(&mut h, other, event::COORDINATOR, BOARD_TASK, "chat:xyz");
+        presence(&mut h, lead, Some(AgentState::Idle));
+        tell(&mut h, root, lead, "GO", &task);
+        let card = |extra: serde_json::Value| {
+            let mut card = serde_json::json!({ "question": "which?", "rule": "product choice" });
+            for (k, v) in extra.as_object().unwrap() {
+                card[k] = v.clone();
+            }
+            card
+        };
+        let close = |h: &mut Hub, by: &str, ask: &str, answer: Option<&str>| {
+            let body = Known::AskWithdrawn(AskWithdrawn {
+                answer: answer.map(str::to_string),
+                reason: "r".into(),
+            });
+            let e = Envelope::new(agent(by), "p", body).re(ask);
+            h.submit(&serde_json::to_value(e).unwrap())
+        };
+        let raise = |h: &mut Hub, who: &str, card: serde_json::Value| {
+            let body = Known::AskRaised(serde_json::from_value(card).unwrap());
+            let e = Envelope::new(agent(who), "p", body).task("task:p/1");
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let refused = |result: Result<Accepted, Reject>| match result {
+            Err(Reject::Forbidden(why)) => why,
+            r => panic!("not refused: {:?}", r.map(|a| a.id)),
+        };
+        for (extra, why) in [
+            (serde_json::json!({ "rule": "merge approval" }), "rule"),
+            (serde_json::json!({ "rule": "money" }), "rule"),
+            (
+                serde_json::json!({ "rule": "deleting or irreversible" }),
+                "rule",
+            ),
+            (serde_json::json!({ "rule": "deploy or release" }), "rule"),
+            (serde_json::json!({ "rule": "a rule of my own" }), "rule"),
+            (serde_json::json!({ "rule": null }), "rule"),
+            (
+                serde_json::json!({ "context": "- x\n$ h: rm x" }),
+                "command",
+            ),
+            (
+                serde_json::json!({ "note_options": ["yes"], "options": ["yes"] }),
+                "note",
+            ),
+        ] {
+            let id = raise(&mut h, lead, card(extra.clone()));
+            let said = refused(close(&mut h, chat, &id, Some("blue")));
+            assert!(
+                said.contains(WAITS_FOR_PRESS) && said.contains(why),
+                "{extra}: {said}"
+            );
+            // Without the words it is not withdrawn by a chat either.
+            refused(close(&mut h, chat, &id, None));
+        }
+        let id = raise(&mut h, lead, card(serde_json::json!({})));
+        for blank in [None, Some(""), Some("  \n")] {
+            assert!(refused(close(&mut h, chat, &id, blank)).contains("words"));
+        }
+        assert!(refused(close(&mut h, other, &id, Some("blue"))).contains("not a question of"));
+        // Another agent's question is not of this task.
+        let stranger = raise(&mut h, "agent:h/s/other", card(serde_json::json!({})));
+        refused(close(&mut h, chat, &stranger, Some("blue")));
+        // One that waits on an agent is that agent's.
+        let asked = raise(&mut h, lead, card(serde_json::json!({ "addressee": root })));
+        assert!(refused(close(&mut h, chat, &asked, Some("blue"))).contains("an agent"));
+
+        // A card about a pull request, however the repository is written.
+        h.state.prs.insert("o/r#7".into(), Default::default());
+        let about = raise(
+            &mut h,
+            lead,
+            card(serde_json::json!({ "reference": "O/R#7" })),
+        );
+        assert!(refused(close(&mut h, chat, &about, Some("blue"))).contains("pull request"));
+        // A host's card, about work of this task.
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let body = Known::AskRaised(serde_json::from_value(card(serde_json::json!({}))).unwrap());
+        let e = Envelope::new(host, "p", body).task("task:p/1");
+        let of_host = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
+        refused(close(&mut h, chat, &of_host, Some("blue")));
+        assert!(
+            h.state
+                .refuses_chat_answer(chat, &of_host, Some("x"))
+                .is_some()
+        );
+
+        close(&mut h, chat, &id, Some("blue, \"like\" $HOME")).unwrap();
+        let Some(crate::state::AskState::Withdrawn(w)) = h.state.asks.get(&id) else {
+            panic!("open");
+        };
+        assert_eq!(
+            (w.by.as_str(), w.answer.as_deref()),
+            (chat, Some("blue, \"like\" $HOME"))
+        );
+        let heard: Vec<_> = h
+            .state
+            .mail
+            .values()
+            .filter(|m| m.msg.reference == id)
+            .collect();
+        let [heard] = heard.as_slice() else {
+            panic!("{} tells", heard.len());
+        };
+        assert_eq!(
+            (heard.msg.to.as_str(), heard.msg.kind.as_str()),
+            (lead, "ANSWER")
+        );
+        let text = &heard.msg.text;
+        assert!(
+            text.contains("answered from the chat agent:h/chat/abc"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("blue, \"like\" $HOME") && !text.contains("operator"),
+            "{text}"
+        );
+        let Err(Reject::Conflict(why)) = close(&mut h, chat, &id, Some("green")) else {
+            panic!("answered twice");
+        };
+        assert!(
+            why.contains("already answered in chat") && why.contains("blue"),
+            "{why}"
+        );
+    }
+
+    /// #2192: the board's list of chats, and "This was not me".
+    #[test]
+    fn the_person_takes_back_an_answer_a_chat_gave() {
+        let mut h = hub();
+        let (root, lead, chat) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/chat/abc");
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let now = chrono::Utc::now();
+        assert!(h.given(now).get("chats").is_none(), "nothing of a chat");
+        let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str, text: &str| {
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: reference.into(),
+                text: text.into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            let e = Envelope::new(agent(from), "p", body);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let text = crate::state::chat_task_text("o/shop", "dark mode\nplease", Some("n"));
+        let task = tell(
+            &mut h,
+            chat,
+            event::COORDINATOR,
+            BOARD_TASK,
+            "chat:abc",
+            &text,
+        );
+        let listed = h.given(now)["chats"]["tasks"][0].clone();
+        assert_eq!(
+            (listed["words"].as_str(), listed["repo"].as_str()),
+            (Some("dark mode"), Some("o/shop"))
+        );
+        presence(&mut h, lead, Some(AgentState::Idle));
+        tell(&mut h, root, lead, "GO", &task, "go");
+        // The asker was never up: its card goes to the coordinator.
+        let gone = "agent:h/s/gone";
+        let body = Known::AskRaised(
+            serde_json::from_value(
+                serde_json::json!({ "question": "which?", "rule": "product choice" }),
+            )
+            .unwrap(),
+        );
+        for asker in [lead, gone] {
+            let e = Envelope::new(agent(asker), "p", body.clone()).task("task:p/1");
+            let card = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
+            if asker == gone {
+                tell(&mut h, root, gone, "GO", &task, "go");
+            }
+            let words = Known::AskWithdrawn(AskWithdrawn {
+                answer: Some("blue".into()),
+                reason: "r".into(),
+            });
+            let e = Envelope::new(agent(chat), "p", words).re(&card);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+            let of = |h: &Hub| {
+                h.given(chrono::Utc::now())["chats"]["answered"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["ask"] == card.as_str())
+                    .unwrap()
+                    .clone()
+            };
+            assert_eq!(of(&h)["again"], false);
+            h.retake(&card, chrono::Utc::now()).unwrap();
+            assert_eq!(of(&h)["again"], true);
+            let mail = h.state.mail.len();
+            h.retake(&card, chrono::Utc::now()).unwrap();
+            assert_eq!(h.state.mail.len(), mail, "a second press writes nothing");
+            let line = format!("to the card {card}");
+            let new: Vec<_> = h
+                .state
+                .asks
+                .iter()
+                .filter_map(|(id, a)| match a {
+                    crate::state::AskState::Open(a)
+                        if a.context.as_deref().is_some_and(|c| c.ends_with(&line)) =>
+                    {
+                        Some((id.clone(), a.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let [(id, again)] = new.as_slice() else {
+                panic!("{} cards", new.len());
+            };
+            assert_eq!(again.by, if asker == gone { root } else { lead });
+            assert_eq!(again.rule, None);
+            assert!(
+                h.state.needs_press("agent:h/s/other", id),
+                "waits for the person"
+            );
+            assert!(
+                h.state.refuses_chat_answer(chat, id, Some("x")).is_some(),
+                "nor may the chat close it again"
+            );
+            let heard = h.state.mail.values().filter(|m| m.msg.reference == *id);
+            let heard: Vec<_> = heard.map(|m| (&m.msg.kind, &m.msg.text)).collect();
+            assert!(!heard.is_empty() && heard.iter().all(|(k, _)| *k == "CHANGES"));
+            assert!(
+                heard[0].1.contains("stop what rests on it"),
+                "{}",
+                heard[0].1
+            );
+        }
+        h.dismiss(&task, now).unwrap();
+        assert_eq!(h.given(now)["chats"]["tasks"], serde_json::json!([]));
     }
 
     /// #1902: the board's offer for a repository follows the press, then the agent `repo sample`

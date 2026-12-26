@@ -59,6 +59,12 @@ export async function dismissTask(id: string) {
   if (status !== 200) throw refusal(status, said);
 }
 
+/** The person says an answer given from a chat was not theirs: the question is asked again (#2192). */
+export async function retakeAsk(ask: string) {
+  const {status, said} = await call('/board/retake', {ask});
+  if (status !== 200) throw refusal(status, said);
+}
+
 async function post(press: Press): Promise<Reply> {
   if (press.ask === NEW_TASK || press.ask.startsWith(SETUP)) return give(press);
   // The hub holds it for Undo; one that does not (a rollback past #1276) sends it at once.

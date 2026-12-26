@@ -1,5 +1,6 @@
 // The Inbox on a phone (#1504): a list, and one question a screen at the card's own address,
 // `#inbox/<id>`. The same board, presses and drafts as the cards of a wide screen.
+import {ChatAnswered, FromChats} from './FromChats.tsx';
 import {useLayoutEffect, useRef, type ReactNode} from 'react';
 import {FirstSteps} from './FirstSteps.tsx';
 import {firstSteps} from './firstSteps.ts';
@@ -20,7 +21,7 @@ import {GiveTask} from './GiveTask.tsx';
 import {OpenPane, usePanes} from './OpenPane.tsx';
 import {PlainWords} from './PlainWords.tsx';
 import {headingOf, inboxItems, inboxOrder, isShort, refLabel, webUrl, type Item} from './inbox.ts';
-import {setCard, useAnswers, useKept} from './inboxStore.ts';
+import {setCard, useAnswers, useKept, dismissTask, retakeAsk} from './inboxStore.ts';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
@@ -162,6 +163,20 @@ export function PhoneList({board, skew, askedAt}: Props) {
         if (late) return <Text key={item.id} wordBreak="break-word">{late}</Text>;
         return null;
       })}
+      {isEmpty ? (
+        <Text type="supporting" color="secondary" display="block" justify="center">No questions for you right now.</Text>
+      ) : (
+        !waiting && <Text color="secondary">Nothing is waiting for you.</Text>
+      )}
+      {groups.map(
+        ([title, items, mark]) =>
+          items.length > 0 && (
+            <Group key={title} title={title} count={items.length} mark={mark}>
+              {rows(items)}
+            </Group>
+          ),
+      )}
+      <FromChats tasks={board.given?.chats?.tasks ?? []} skew={skew} onClear={id => void dismissTask(id)} />
       {sent
         .filter(item => !folded(item, mine[item.id]) && mine[item.id]?.phase !== 'failed')
         .map(item => (
@@ -176,19 +191,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
             }}
           />
         ))}
-      {isEmpty ? (
-        <Text type="supporting" color="secondary" display="block" justify="center">No questions for you right now.</Text>
-      ) : (
-        !waiting && <Text color="secondary">Nothing is waiting for you.</Text>
-      )}
-      {groups.map(
-        ([title, items, mark]) =>
-          items.length > 0 && (
-            <Group key={title} title={title} count={items.length} mark={mark}>
-              {rows(items)}
-            </Group>
-          ),
-      )}
+      {board.given?.chats?.answered.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={ask => void retakeAsk(ask)} />)}
       <Agents board={board} skew={skew} />
     </VStack>
   );

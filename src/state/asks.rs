@@ -580,6 +580,73 @@ impl State {
         writer == ask.by || self.chain(&ask.by).contains(&writer) || root
     }
 
+    /// Whether `writer` is a chat that handed a task in (#2192), and no agent that is up.
+    pub fn is_chat(&self, writer: &str) -> bool {
+        !self.agents.contains_key(writer)
+            && self
+                .given_work
+                .values()
+                .any(|w| w.chat.as_deref() == Some(writer))
+    }
+
+    /// Why the chat `writer` may not close the ask `id` with the person's words (#2192); `None`:
+    /// it may. A list of what is allowed, field by field: whatever it does not name waits for a
+    /// press. It reads fields only: what a question's text asks for is not seen.
+    pub fn refuses_chat_answer(
+        &self,
+        writer: &str,
+        id: &str,
+        answer: Option<&str>,
+    ) -> Option<&'static str> {
+        let Some(AskState::Open(card)) = self.asks.get(id) else {
+            return Some("it is not an open card");
+        };
+        let passed: Vec<&Ask> = self
+            .asks
+            .values()
+            .filter_map(|a| match a {
+                AskState::Passed(p) if p.card == id => Some(&p.ask),
+                _ => None,
+            })
+            .collect();
+        let of_task = |ask: &Ask| {
+            self.given_work
+                .values()
+                .filter(|w| w.chat.as_deref() == Some(writer))
+                .any(|w| {
+                    w.agents.iter().filter(|(_, l)| !l.ended).any(|(who, l)| {
+                        self.current(who) == self.current(&ask.by)
+                            || ask.task.as_ref().is_some_and(|t| l.tasks.contains(t))
+                    })
+                })
+        };
+        let has_command = |ask: &Ask| {
+            let lines = ask.context.iter().flat_map(|c| c.lines());
+            lines.into_iter().any(|l| parse_command_line(l).is_some())
+        };
+        let rule = card.rule.as_deref().map(str::trim).unwrap_or_default();
+        let of_a_pr = |r: &String| self.prs.contains_key(&r.to_ascii_lowercase());
+        if answer.is_none_or(|a| a.trim().is_empty()) {
+            Some("a chat closes a question only with the person's words")
+        } else if !of_task(card) && !passed.iter().any(|a| of_task(a)) {
+            Some("it is not a question of a task this chat handed in")
+        } else if self.answerer(card).is_some() {
+            Some("it waits on an agent, not on the person")
+        } else if card.by.starts_with("host:") || card.cause.is_some() {
+            Some("it comes from a host")
+        } else if has_command(card) || passed.iter().any(|a| has_command(a)) {
+            Some("it has a command to run")
+        } else if !card.note_options.is_empty() {
+            Some("it has a choice that needs a note on the board")
+        } else if card.reference.as_ref().is_some_and(of_a_pr) {
+            Some("it is about a pull request")
+        } else if !CHAT_RULES.iter().any(|r| r.eq_ignore_ascii_case(rule)) {
+            Some("its rule is not one a chat may answer under")
+        } else {
+            None
+        }
+    }
+
     /// Whether the ask `id` waits for a press on the board (#2173): `writer` may not close it
     /// with a chat answer. Its own ask and a question that waits on an agent never do. Else it
     /// does when the card (for a question passed on, the card that carries it) has a command to
