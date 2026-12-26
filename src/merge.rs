@@ -11,6 +11,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::forge::Via;
+pub(crate) use crate::forge::enc;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -292,8 +294,23 @@ pub struct Ask<'a> {
 }
 
 impl Ask<'_> {
+    fn via(&self) -> Via<'_> {
+        Via {
+            program: self.gh,
+            limit: self.gh_limit,
+        }
+    }
+
     async fn run_gh(&self, args: &[&str], ok_codes: &[i32]) -> Result<String> {
         gh_within(self.gh, args, ok_codes, self.gh_limit).await
+    }
+}
+
+/// The forge asked through `gh`, with the usual time limit.
+fn forge_of(gh: &str) -> Via<'_> {
+    Via {
+        program: gh,
+        limit: crate::forge::LIMIT,
     }
 }
 
@@ -308,22 +325,6 @@ pub struct Merged {
     pub already: bool,
 }
 
-/// GitHub answered 404 (`gh` says `(HTTP 404)` on stderr).
-#[derive(Debug)]
-struct NotFound;
-
-impl std::fmt::Display for NotFound {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("HTTP 404")
-    }
-}
-
-impl std::error::Error for NotFound {}
-
-fn not_found(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<NotFound>().is_some()
-}
-
 /// `gh args`' stdout; Err carries its stderr. `ok_codes` are exit codes that still answer
 /// (`gh pr checks` exits 8 while checks are pending).
 async fn gh(bin: &str, args: &[&str], ok_codes: &[i32]) -> Result<String> {
@@ -331,89 +332,22 @@ async fn gh(bin: &str, args: &[&str], ok_codes: &[i32]) -> Result<String> {
 }
 
 async fn gh_within(bin: &str, args: &[&str], ok_codes: &[i32], limit: Duration) -> Result<String> {
-    let out = crate::forge::github::output(bin, args, limit).await?;
-    let code = out.status.code().unwrap_or(-1);
-    // An allowed failure still has to answer: empty stdout is the plain failure it looks like.
-    if !out.status.success() && (!ok_codes.contains(&code) || out.stdout.is_empty()) {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let what = format!("gh {}: {err}", args.join(" "));
-        // Only gh's own words decide a 404, never the arguments (a branch named `fix-404`).
-        if err.contains("(HTTP 404)") {
-            return Err(anyhow::Error::new(NotFound).context(what));
-        }
-        bail!("{what}");
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    crate::forge::github::answer(bin, args, ok_codes, limit).await
 }
 
-struct Pr {
-    state: String,
-    head: String,
-    base: String,
-    mergeable: String,
-    commit: Option<String>,
-}
+use crate::forge::MergeView as Pr;
 
 async fn pr_view(a: &Ask<'_>) -> Result<Pr> {
-    let n = a.pr.to_string();
-    let out = a
-        .run_gh(
-            &[
-                "pr",
-                "view",
-                &n,
-                "-R",
-                a.repo,
-                "--json",
-                "state,headRefOid,baseRefName,mergeable,mergeCommit",
-            ],
-            &[],
-        )
-        .await?;
-    let v: Value = serde_json::from_str(&out).context("gh pr view: bad JSON")?;
-    let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-    let pr = Pr {
-        state: s("state"),
-        head: s("headRefOid"),
-        base: s("baseRefName"),
-        mergeable: s("mergeable"),
-        commit: v["mergeCommit"]["oid"].as_str().map(str::to_string),
-    };
-    if pr.head.is_empty() || pr.base.is_empty() {
-        bail!(
-            "gh pr view {n} -R {}: no head or base branch in {out}",
-            a.repo
-        );
-    }
-    Ok(pr)
+    crate::forge::merge_view(a.via(), a.repo, a.pr).await
 }
 
 /// fleet.toml on `base` (the default branch when `base` is empty); `None` only when GitHub says
 /// it is not there.
 async fn fleet_toml(gh_bin: &str, repo: &str, base: &str) -> Result<Option<String>> {
-    let path = if base.is_empty() {
-        format!("repos/{repo}/contents/.agent-fleet/fleet.toml")
-    } else {
-        format!(
-            "repos/{repo}/contents/.agent-fleet/fleet.toml?ref={}",
-            enc(base)
-        )
-    };
-    match gh(
-        gh_bin,
-        &[
-            "api",
-            "-H",
-            "Accept: application/vnd.github.raw+json",
-            &path,
-        ],
-        &[],
-    )
-    .await
-    {
+    let path = ".agent-fleet/fleet.toml";
+    match crate::forge::file(forge_of(gh_bin), repo, path, base).await {
         // One that only adds to the machine's file has no `[merge]` or routing to win with.
-        Ok(src) => Ok(Some(src).filter(|s| !crate::fleet_config::is_addition(s))),
-        Err(e) if not_found(&e) => Ok(None),
+        Ok(found) => Ok(found.filter(|s| !crate::fleet_config::is_addition(s))),
         Err(e) => Err(e.context(format!("read {repo}'s fleet.toml on {base}"))),
     }
 }
@@ -486,18 +420,8 @@ async fn base_config(gh_bin: &str, repo: &str, base: &str, machine: &Config) -> 
 
 /// The PR's base branch and its `[merge]`: where `agent-fleet merge` decides which host runs.
 pub async fn plan(gh_bin: &str, repo: &str, pr: u64, machine: &Config) -> Result<Config> {
-    let n = pr.to_string();
-    let out = gh(
-        gh_bin,
-        &["pr", "view", &n, "-R", repo, "--json", "baseRefName"],
-        &[],
-    )
-    .await?;
-    let v: Value = serde_json::from_str(&out).context("gh pr view: bad JSON")?;
-    let Some(base) = v["baseRefName"].as_str().filter(|b| !b.is_empty()) else {
-        bail!("gh pr view {n} -R {repo}: no base branch in {out}");
-    };
-    config(gh_bin, repo, base, machine).await
+    let base = crate::forge::base_branch(forge_of(gh_bin), repo, pr).await?;
+    config(gh_bin, repo, &base, machine).await
 }
 
 /// The verdict check: the hub's kept `review.verdict` (a comment never proves one, #434). Ok
@@ -978,79 +902,30 @@ async fn carried(
 }
 
 /// `s` safe in a URL query value.
-pub(crate) fn enc(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-/// The contents API URL of `path` at `base`: the path percent-encoded (keeping `/`), so a `?`,
-/// `#`, `%` or `&` in it cannot corrupt the query or the `ref` that pins the lookup.
-fn contents_url(repo: &str, path: &str, base: &str) -> String {
-    format!("repos/{repo}/contents/{}?ref={}", enc(path), enc(base))
-}
-
 /// Every submodule pin the PR moves must move forward from the base branch's: the base's pin
 /// is an ancestor of the PR's. A pin that cannot be proved forward is refused like a rewind.
 async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
-    let files = format!("repos/{}/pulls/{}/files", a.repo, a.pr);
-    let out = a.run_gh(&[
-            "api",
-            "--paginate",
-            &files,
-            "--jq",
-            ".[] | select((.patch // \"\") | startswith(\"@@ -1 +1 @@\\n-Subproject commit \")) | [.filename, .patch] | @json",
-        ],
-        &[],
-    )
-    .await
-    .context("the PR's files are unreadable, so its pins are")?;
-    for line in out.lines().filter(|l| !l.trim().is_empty()) {
-        let (path, patch): (String, String) =
-            serde_json::from_str(line).context("gh api pulls/files: bad JSON")?;
+    let moved = crate::forge::submodule_patches(a.via(), a.repo, a.pr)
+        .await
+        .context("the PR's files are unreadable, so its pins are")?;
+    for (path, patch) in moved {
         let Some((_, new)) = pin_change(&patch) else {
             bail!(
                 "#{}: {path} looks like a submodule change, but its patch does not parse: {patch:?}",
                 a.pr
             );
         };
-        let at_base = contents_url(a.repo, &path, base);
         // A `-1 +1` patch is a pin the merge base had: one the base branch lacks (removed there,
         // or a token that cannot read it) is not provably forward, so it refuses too.
-        let main = a
-            .run_gh(
-                &[
-                    "api",
-                    &at_base,
-                    "--jq",
-                    "[.type, .sha, (.submodule_git_url // \"\")] | @json",
-                ],
-                &[],
-            )
+        let (kind, old, url) = crate::forge::entry_at(a.via(), a.repo, &path, base)
             .await
             .with_context(|| format!("#{}: {path}'s pin on {base} is unreadable", a.pr))?;
-        let (kind, old, url): (String, String, String) =
-            serde_json::from_str(main.trim()).context("gh api contents: bad JSON")?;
         if kind != "submodule" || old == new {
             continue;
         }
         let forward = match github_slug(&url, a.repo) {
             None => Err(format!("{url} is not on GitHub")),
-            Some(sub) => a
-                .run_gh(
-                    &[
-                        "api",
-                        &format!("repos/{sub}/compare/{old}...{new}"),
-                        "--jq",
-                        ".status",
-                    ],
-                    &[],
-                )
+            Some(sub) => crate::forge::compare(a.via(), &sub, &old, &new)
                 .await
                 .map_err(|e| format!("{e:#}"))
                 .and_then(|st| match st.trim() {
@@ -1774,12 +1649,7 @@ async fn main_gate(
     let Some(red) = holds.first() else {
         return Ok(());
     };
-    let pr = n.to_string();
-    let args = [
-        "pr", "view", &pr, "-R", a.repo, "--json", "body", "--jq", ".body",
-    ];
-    let body = a
-        .run_gh(&args, &[])
+    let body = crate::forge::pr_body(a.via(), a.repo, n)
         .await
         .with_context(|| format!("#{n}: {base} is red and the PR body is unreadable"))?;
     if crate::red_main::fix_named(&body, &reds) {
@@ -1811,17 +1681,6 @@ async fn required_checks(
     pushed: bool,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
-    let n = a.pr.to_string();
-    let args = [
-        "pr",
-        "checks",
-        &n,
-        "-R",
-        a.repo,
-        "--required",
-        "--json",
-        "name,bucket,link",
-    ];
     // Checks re-run because they were cancelled before any step ran (once each per merge), and
     // the jobs re-run: a poll still showing one of those jobs is the old attempt, not news.
     let mut rerun = Rerun::default();
@@ -1830,7 +1689,7 @@ async fn required_checks(
     let mut required = None;
     let mut unlisted: Vec<String> = Vec::new();
     for poll in 0..polls {
-        let out = match a.run_gh(&args, &[1, 8]).await {
+        let out = match crate::forge::required_checks(a.via(), a.repo, a.pr).await {
             Ok(out) => out,
             // A repository with no checks at all: gh exits 1, empty stdout, and says so on stderr.
             Err(e)
@@ -2033,20 +1892,13 @@ pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> Resul
 
 /// The PR's head sha on GitHub right now. Err: why it could not be read.
 pub async fn live_head(gh_bin: &str, repo: &str, pr: u64) -> Result<String, String> {
-    let n = pr.to_string();
-    let args = [
-        "pr",
-        "view",
-        &n,
-        "-R",
-        repo,
-        "--json",
-        "headRefOid",
-        "-q",
-        ".headRefOid",
-    ];
     // Well inside the client's 10 s write timeout.
-    match tokio::time::timeout(std::time::Duration::from_secs(5), gh(gh_bin, &args, &[])).await {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::forge::head_sha(forge_of(gh_bin), repo, pr),
+    )
+    .await
+    {
         Ok(Ok(head)) if !head.trim().is_empty() => Ok(head.trim().to_string()),
         Ok(Ok(_)) => Err("gh answered no head sha".into()),
         Ok(Err(e)) => Err(format!("{e:#}")),
@@ -2235,16 +2087,7 @@ pub(crate) async fn run_detaching(
     // their own can break each other (#595). So the base must not have moved past the head.
     // The base can still move between this read and `gh pr merge`; the check narrows the window.
     if cfg.merge.up_to_date {
-        let st = a
-            .run_gh(
-                &[
-                    "api",
-                    &format!("repos/{}/compare/{}...{head}", a.repo, pr.base),
-                    "--jq",
-                    ".status",
-                ],
-                &[],
-            )
+        let st = crate::forge::compare(a.via(), a.repo, &pr.base, &head)
             .await
             .with_context(|| format!("#{n}: cannot tell whether the head contains {}", pr.base))?;
         if !matches!(st.trim(), "ahead" | "identical") {
@@ -5557,14 +5400,6 @@ prefix = \"s-\"
         let full = "brief = \"b.md\"\n[merge]\ngate = \"g.sh\"\n[profiles.x]\nkind = \"claude\"\n[[rules]]\nprofile = \"x\"\n";
         crate::fleet_config::FleetConfig::parse(full)
             .expect("spawn reads a fleet.toml with [merge]");
-    }
-
-    #[test]
-    fn the_contents_url_encodes_a_path_with_query_significant_characters() {
-        assert_eq!(
-            contents_url("o/r", "vendor/a?b#c%d&ref=x", "main"),
-            "repos/o/r/contents/vendor/a%3Fb%23c%25d%26ref%3Dx?ref=main"
-        );
     }
 
     #[test]
