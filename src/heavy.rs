@@ -9,7 +9,7 @@
 //! on `heavy.flock`. The oldest live waiter goes first, but for the merge gate (`next`). No job is admitted while the machine is
 //! under the memory floor (little memory available, or swap nearly full), except one: a waiter
 //! of 15 minutes goes while no heavy job runs. A job beyond the first also needs the 1-minute
-//! load per core under `[heavy] max_load_per_core` and the last admission at least 60 s old
+//! load per core under `[heavy] max_load_per_core` (the merge gate: `GATE_OVER_LOAD` more) and the last admission at least 60 s old
 //! (the load already shows that job), 20 s with half the memory available. A dead ticket — its pid gone, or its recorded start no longer matching — is
 //! pruned by whichever process next takes the lock.
 
@@ -31,6 +31,9 @@ const ADMIT_EVERY_S: i64 = 60;
 const ADMIT_EVERY_ROOMY_S: i64 = 20;
 /// How long the oldest waiter, with room for it, leaves its turn to the one picked ahead of it.
 const PASSED_OVER_S: i64 = 60;
+/// How far over `max_load_per_core` the merge gate still starts, in load per core: it holds up
+/// every merge behind it (#2224). The memory floor, the gap and one gate at a time stay.
+const GATE_OVER_LOAD: f64 = 1.0;
 /// A waiter this old goes under the memory floor while no heavy job runs, so a machine that
 /// stays short of memory still works through its queue.
 const RELEASE_AFTER_S: i64 = 15 * 60;
@@ -263,10 +266,10 @@ pub(crate) fn take(
     let m = measure();
     let low = m.under_floor(rule);
     // Under the floor the oldest goes, gate or not: the release after 15 minutes is its own.
-    let head = if low {
-        waiting.first()
+    let (head, ceiling) = if low {
+        (waiting.first(), rule.max_load_per_core)
     } else {
-        next(root, &waiting)
+        next(root, rule, m.load_per_core, &waiting, now.timestamp())
     };
     let picked = head.is_some_and(|t| t.pid == me.pid);
     let oldest = waiting.first().filter(|t| t.pid == me.pid);
@@ -284,7 +287,14 @@ pub(crate) fn take(
     let admit = if running(root).is_empty() {
         !low || now.timestamp() - mine.at >= RELEASE_AFTER_S
     } else {
-        !low && m.load_per_core < rule.max_load_per_core
+        // The gate's ceiling is for the gate whose turn it is, not for one that only waited
+        // longest.
+        let ceiling = if picked {
+            ceiling
+        } else {
+            rule.max_load_per_core
+        };
+        !low && m.load_per_core < ceiling
             && last_admission(root).is_none_or(|t| {
                 // A `last` in the future — the clock stepped back — reads as spaced, never
                 // as a wall the queue sits behind until real time catches up.
@@ -364,22 +374,43 @@ fn is_gate(scope: &str) -> bool {
         && words.next() == Some("merge")
 }
 
-/// The waiter whose turn it is while there is room: the oldest, but the oldest merge gate goes
-/// ahead of the others, one at a time (#2224). Right after a gate was admitted the oldest other
-/// waiter goes, so gates back to back starve nobody.
-fn next<'a>(root: &Path, waiting: &'a [Ticket]) -> Option<&'a Ticket> {
-    let after_gate = after_gate_path(root).exists();
+/// The waiter whose turn it is while there is room, and the load per core it starts under: the
+/// oldest, but the oldest merge gate goes ahead of the others, one at a time (#2224). Right after
+/// a gate was admitted the oldest other waiter goes, so gates back to back starve nobody. While
+/// the load holds that one the next gate goes instead, up to its own higher ceiling; once it has
+/// waited `RELEASE_AFTER_S` the gates wait for it.
+fn next<'a>(
+    root: &Path,
+    rule: &Rule,
+    load: f64,
+    waiting: &'a [Ticket],
+    now: i64,
+) -> (Option<&'a Ticket>, f64) {
+    let usual = rule.max_load_per_core;
     let gate_runs = running(root)
         .iter()
         .any(|r| r.scope.as_deref().is_some_and(is_gate));
-    let first = if after_gate {
-        waiting.iter().find(|t| !t.gate)
+    let gate = waiting.iter().find(|t| t.gate);
+    let first = if after_gate_path(root).exists() {
+        waiting
+            .iter()
+            .find(|t| !t.gate)
+            .filter(|t| load < usual || now - t.at >= RELEASE_AFTER_S)
+            .or(gate)
     } else if gate_runs {
         None
     } else {
-        waiting.iter().find(|t| t.gate)
+        gate
     };
-    first.or_else(|| waiting.first())
+    let first = first.or_else(|| waiting.first());
+    // No ceiling (0) is one job at a time, for the gate too.
+    let raised = usual > 0.0 && !gate_runs && first.is_some_and(|t| t.gate);
+    let ceiling = if raised {
+        usual + GATE_OVER_LOAD
+    } else {
+        usual
+    };
+    (first, ceiling)
 }
 
 /// Stop a job whose seat could not be written. The detached child is its own session's
@@ -420,14 +451,20 @@ pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<Strin
     let gap = last_admission(root)
         .filter(|t| *t <= now)
         .map_or(0, |t| m.gap() - (now - t));
+    let (_, ceiling) = next(root, rule, m.load_per_core, &waiting, now);
     out.push(if waiting.is_empty() {
         format!("{} running, nothing waits", run.len())
     } else if m.under_floor(rule) {
         format!("next is held by memory: {}", m.why(rule))
-    } else if !run.is_empty() && m.load_per_core >= rule.max_load_per_core {
+    } else if !run.is_empty() && m.load_per_core >= ceiling {
+        let whose = if ceiling > rule.max_load_per_core {
+            " (the merge gate's)"
+        } else {
+            ""
+        };
         format!(
-            "next is held by load: {:.2} a core, ceiling {:.2}",
-            m.load_per_core, rule.max_load_per_core
+            "next is held by load: {:.2} a core, ceiling {ceiling:.2}{whose}",
+            m.load_per_core
         )
     } else if !run.is_empty() && gap > 0 {
         format!("next is held by the gap between starts: {gap} s left")
@@ -980,6 +1017,57 @@ mod tests {
         std::fs::write(dir(root).join("last"), "900\n").unwrap();
         assert!(!look(1000 + PASSED_OVER_S));
         assert!(look(1000 + 2 * PASSED_OVER_S));
+    }
+
+    /// One job runs beside, and the load is over the usual ceiling (2.0) but under the gate's.
+    #[test]
+    fn the_merge_gate_starts_over_the_ceiling_and_back_to_back_gates_starve_nobody() {
+        const GATE: &str = "agent-fleet merge x";
+        let load = |load_per_core| Measure {
+            load_per_core,
+            ..calm()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let w: Vec<Sleeper> = (0..5).map(|_| Sleeper::new()).collect();
+        let jobs: Vec<Sleeper> = (0..5).map(|_| Sleeper::new()).collect();
+        std::fs::create_dir_all(dir(root).join("running")).unwrap();
+        let text = mark(w[4].pid(), "s", "/w", at(1), "t");
+        std::fs::write(dir(root).join("running").join("1"), text).unwrap();
+        enqueue(root, w[0].pid(), "a", "/w", at(1000)).unwrap();
+        for (i, gate) in (1..).zip(&w[1..4]) {
+            enqueue(root, gate.pid(), GATE, "/w", at(1000 + i)).unwrap();
+        }
+        let ends = |i: usize| {
+            std::fs::remove_file(dir(root).join("running").join(jobs[i].pid().to_string())).unwrap()
+        };
+        let said = |l: f64, s: i64| list(root, &rule(), &load(l), s).unwrap().pop().unwrap();
+        assert!(said(3.0, 1100).contains("ceiling 3.00 (the merge gate's)"));
+        assert!(!pass(root, &w[1], GATE, &jobs[1], load(3.0), 1100));
+        assert!(!pass(root, &w[0], "a", &jobs[0], load(2.5), 1100));
+        assert!(pass(root, &w[1], GATE, &jobs[1], load(2.5), 1100));
+        // A second gate does not use the higher ceiling while the first runs.
+        assert!(!pass(root, &w[2], GATE, &jobs[2], load(2.5), 1200));
+        ends(1);
+        // After a gate, the load holds the other waiter: the next gate goes, not nobody.
+        assert!(pass(root, &w[2], GATE, &jobs[2], load(2.5), 1300));
+        ends(2);
+        // Fifteen minutes in the queue: now the gates wait for it, and it for the load.
+        let late = 1000 + RELEASE_AFTER_S;
+        let held = said(2.5, late);
+        assert!(held.ends_with("ceiling 2.00"), "{held}");
+        assert!(!pass(root, &w[3], GATE, &jobs[3], load(2.5), late));
+        assert!(!pass(root, &w[0], "a", &jobs[0], load(2.5), late));
+        assert!(!pass(
+            root,
+            &w[3],
+            GATE,
+            &jobs[3],
+            load(2.5),
+            late + 2 * PASSED_OVER_S
+        ));
+        assert!(pass(root, &w[0], "a", &jobs[0], load(1.5), late + 200));
+        assert!(pass(root, &w[3], GATE, &jobs[3], load(2.5), late + 300));
     }
 
     #[test]

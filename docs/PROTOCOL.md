@@ -1694,7 +1694,10 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   local, never through the hub: every waiter re-runs the same rule under a flock on
   `heavy.flock`, every 5 s. The oldest live ticket goes first, but for the merge gate (a ticket whose
   command is `agent-fleet merge …`, #2224): with memory free it goes ahead of the others, one at
-  a time, and right after one was admitted the oldest other ticket goes (`heavy.after-gate`). The oldest ticket,
+  a time, and right after one was admitted the oldest other ticket goes (`heavy.after-gate`). The gate
+  whose turn it is starts under a load ceiling 1.0 a core higher than the machine's, while no gate runs and
+  the machine has a ceiling at all; the other ticket's turn after a gate counts only while the load is under
+  the usual ceiling, or once that ticket is 15 minutes old, when the gates wait for it. The oldest ticket,
   passed over for 60 s with room for it, goes all the same: the one picked may run an older binary,
   which goes only as the oldest, or be stopped. No job is
   admitted while the machine is under the memory floor — less available than the report's floor,
