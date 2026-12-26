@@ -397,6 +397,7 @@ impl Host {
             && let (Some(kind), Some(id)) = (info["agent"].as_str(), session_of(info))
         {
             self.remember_session(agent, kind, id);
+            self.session_seen(agent, pane, id);
         }
     }
 
@@ -474,7 +475,7 @@ impl Host {
     /// Records `agent`'s session on disk when it changed. A session is one agent's: an agent
     /// that ran it before (an `adopt` under another name) no longer does.
     // ponytail: one entry per named agent ever run here, never pruned; prune by age if it grows.
-    fn remember_session(&self, agent: &str, kind: &str, id: &str) {
+    pub(super) fn remember_session(&self, agent: &str, kind: &str, id: &str) {
         let new = Session {
             id: id.into(),
             kind: kind.into(),

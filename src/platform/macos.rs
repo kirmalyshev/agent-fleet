@@ -312,6 +312,10 @@ pub(crate) mod groups {
         ("", "")
     }
 
+    pub(crate) fn peak(_slice: &str) -> Option<u64> {
+        None
+    }
+
     pub(crate) fn slice_memory(_slice: &str) -> Option<SliceMemory> {
         None
     }
