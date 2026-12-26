@@ -47,6 +47,7 @@ pub(super) const AGY: Program = Program {
         strongest: &[],
         t3code: None,
     },
+    skills: None,
     account: Account {
         quota: Quota::Probe(QuotaProbe {
             run: Run {

@@ -445,7 +445,7 @@ fn a_release_publishes_only_after_the_mac_tests_of_its_commit() {
         };
         assert_eq!(of(main), of(ours), "{name}");
     }
-    for same in ["runs-on: macos-26-intel\n", "timeout-minutes: 44\n"] {
+    for same in ["runs-on: macos-26-intel\n", "timeout-minutes: 52\n"] {
         assert!(main.contains(same) && ours.contains(same), "{same}");
     }
     let build = workflow("release-build");

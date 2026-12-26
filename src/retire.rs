@@ -8576,15 +8576,7 @@ profile = "p"
         assert_eq!(outcome, Outcome::Retired);
         assert!(!f.wt.exists());
         assert!(clean.stopped.contains(&stray.to_string()), "{clean:?}");
-        // The signalled leftover is a zombie for a breath before init reaps it.
-        for _ in 0..50 {
-            // SAFETY: kill(0) sends no signal, it only probes.
-            if unsafe { libc::kill(stray, 0) } == -1 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("the leftover outlived the retire");
+        crate::wait_gone(stray.try_into().unwrap());
     }
 
     /// The retire's stop honors the protection proof it is handed: another agent's live keep

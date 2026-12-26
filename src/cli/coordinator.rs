@@ -12,7 +12,9 @@ fn for_the_person(instance: &str) -> String {
         "\nInstalling for somebody? Bring them to the web board, not the TUI. Tell them:\n  \
          1. The board: run `agent-fleet ui` for them: on their computer it opens their browser, signed \
          in, and prints no token. Do not hand over the bare address of `agent-fleet ui --url`: that \
-         page asks for a token.\n  \
+         page asks for a token. Where you cannot open the board for them, give them the address of \
+         `agent-fleet ui --link`, to open on the computer where the fleet runs: it works once, for \
+         10 minutes.\n  \
          2. Inbox: agents ask you their questions there.\n  \
          3. Panes: you talk to the coordinator and the leads there.\n  \
          4. An agent on an issue, from a herdr pane in the repository's checkout: \

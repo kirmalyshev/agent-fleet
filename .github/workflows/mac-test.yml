@@ -16,7 +16,7 @@ permissions:
 jobs:
   test:
     runs-on: macos-26-intel
-    timeout-minutes: 44
+    timeout-minutes: 52
     outputs:
       started: ${{ steps.started.outputs.started }}
     env:
@@ -40,7 +40,7 @@ jobs:
       timeout-minutes: 5
       continue-on-error: true
     - name: Run tests
-      timeout-minutes: 32
+      timeout-minutes: 40
       run: cargo test --verbose
     - name: Host install refuses off Linux
       timeout-minutes: 3

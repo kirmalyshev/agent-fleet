@@ -58,6 +58,8 @@ function Fresh({goal, token, now}: {goal: GoalsBoard['fresh'][number]; token: st
 }
 
 export function GoalsInbox({goals, token, now}: {goals: GoalsBoard; token: string; now: number}) {
+  // One line for all of them: each is read and accepted on the Goals page.
+  const proposed = goals.counts.proposed ?? 0;
   return (
     <>
       {goals.waiting.length > 0 && (
@@ -89,6 +91,13 @@ export function GoalsInbox({goals, token, now}: {goals: GoalsBoard; token: strin
             </List>
           </Card>
         </VStack>
+      )}
+      {proposed > 0 && (
+        <Card padding={0}>
+          <List density="balanced">
+            <ListItem href="#goals" label={proposed === 1 ? '1 proposed goal waits for your yes' : `${proposed} proposed goals wait for your yes`} endContent={<Icon icon={ChevronRight} />} />
+          </List>
+        </Card>
       )}
       {goals.noted.length > 0 && (
         <VStack gap={2}>

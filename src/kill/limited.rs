@@ -317,18 +317,7 @@ mod tests {
         if wrote.is_empty() {
             return;
         }
-        let pid: i32 = wrote.trim().parse().unwrap();
-        // The signalled grandchild is a zombie for a breath before init reaps it.
-        for _ in 0..50 {
-            // SAFETY: kill(0) sends no signal, it only probes.
-            if unsafe { libc::kill(pid, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        panic!("the backgrounded grandchild outlived its process group");
+        crate::wait_gone(wrote.trim().parse().unwrap());
     }
 
     #[tokio::test]
@@ -344,21 +333,8 @@ mod tests {
             limited(cmd, std::time::Duration::from_secs(60)),
         )
         .await;
-        let pid: i32 = std::fs::read_to_string(&mark)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        for _ in 0..50 {
-            // SAFETY: kill(0) sends no signal, it only probes.
-            if unsafe { libc::kill(pid, 0) } == -1
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        panic!("the grandchild outlived a dropped limited call");
+        let pid = std::fs::read_to_string(&mark).unwrap();
+        crate::wait_gone(pid.trim().parse().unwrap());
     }
 
     #[tokio::test]

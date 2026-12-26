@@ -1216,12 +1216,7 @@ mod tests {
         assert!(!still_under(me, 0), "none remembered");
         agent.kill().unwrap();
         // Not reaped: a zombie once the signal has landed.
-        for _ in 0..500 {
-            if !still_under(me, agent.id()) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        crate::wait_gone(agent.id());
         assert!(!still_under(me, agent.id()), "exited and not yet reaped");
         agent.wait().unwrap();
         assert!(!still_under(me, agent.id()), "gone");

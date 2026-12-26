@@ -7,22 +7,11 @@ mod common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(90);
-
-struct Ends(Vec<Child>);
-
-impl Drop for Ends {
-    fn drop(&mut self) {
-        for child in &mut self.0 {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
 
 #[test]
 fn a_host_with_no_herdr_waits_quietly_and_takes_it_up() {
@@ -42,6 +31,8 @@ fn a_host_with_no_herdr_waits_quietly_and_takes_it_up() {
     for sub in ["h", "cfg", "data"] {
         std::fs::create_dir(at(sub)).unwrap();
     }
+    let watch = common::Watch::new();
+    watch.folder(dir.path());
     assert!(command().arg("init").output().unwrap().status.success());
 
     let socket = common::HubSocket::new();
@@ -50,10 +41,10 @@ fn a_host_with_no_herdr_waits_quietly_and_takes_it_up() {
     hub.args(["hub", "--listen", &socket.addr])
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let mut ends = Ends(vec![socket.spawn(&mut hub)]);
+    watch.keep(socket.spawn(&mut hub, &watch));
     let log = std::fs::File::create(at("host.log")).unwrap();
     let herdr = at("herdr.sock");
-    let host = command()
+    let mut host = command()
         .args(["host", "--session", "default", "--hub", &url])
         .arg("--herdr-socket")
         .arg(&herdr)
@@ -61,7 +52,7 @@ fn a_host_with_no_herdr_waits_quietly_and_takes_it_up() {
         .stderr(log)
         .spawn()
         .unwrap();
-    ends.0.push(host);
+    watch.process(host.id());
 
     let read = || std::fs::read_to_string(at("host.log")).unwrap();
     let started = Instant::now();
@@ -76,7 +67,7 @@ fn a_host_with_no_herdr_waits_quietly_and_takes_it_up() {
     let said = read();
     let more: Vec<&str> = said.lines().skip(early).collect();
     let tries = more.iter().filter(|l| l.contains("; again in ")).count();
-    assert!(ends.0[1].try_wait().unwrap().is_none(), "ended:\n{said}");
+    assert!(host.try_wait().unwrap().is_none(), "ended:\n{said}");
     // Doubling from 1 s there are three in 5 s; a loaded machine may sleep past a fourth.
     assert!(tries <= 4, "{tries} tries in 5 s:\n{said}");
     assert!(more.len() <= 40, "{} lines in 5 s:\n{said}", more.len());
@@ -94,5 +85,6 @@ fn a_host_with_no_herdr_waits_quietly_and_takes_it_up() {
         }
     });
     let asked = rx.recv_timeout(LIMIT);
+    watch.keep(host);
     assert!(asked.is_ok(), "the host never asked herdr:\n{said}");
 }

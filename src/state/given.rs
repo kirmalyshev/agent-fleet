@@ -247,7 +247,7 @@ impl State {
         }
         if m.kind != ANSWERS {
             return Some(format!(
-                "the board takes only a {ANSWERS}, not a {}",
+                "the board takes only a {ANSWERS}, not a {:?}",
                 m.kind
             ));
         }

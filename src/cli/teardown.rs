@@ -6,7 +6,7 @@ use crate::*;
 /// Who asks for a sweep or a restart: any agent, and a person outside a pane as this machine's
 /// host. In a pane, and in a chat that is nobody (#2193), a failed identity lookup is an error:
 /// the ask must not be written as the host (#527).
-async fn asker(ctx: &Ctx) -> Result<Actor> {
+pub(crate) async fn asker(ctx: &Ctx) -> Result<Actor> {
     let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"));
     match ctx.me().await {
         Ok(a) => Ok(a),

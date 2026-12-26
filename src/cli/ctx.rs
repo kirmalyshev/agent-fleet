@@ -132,10 +132,15 @@ pub(crate) fn read_token(ctx: &Ctx) -> Result<String> {
 
 /// A one-time code that signs a browser in to `hub`'s board; `None` when the hub is older
 /// than these codes. Every other failure says what is wrong and what to do, and no token.
-pub(crate) async fn sign_in_code(hub: &str, token: &str, instance: &str) -> Result<Option<String>> {
+pub(crate) async fn sign_in_code(
+    hub: &str,
+    token: &str,
+    instance: &str,
+    here: bool,
+) -> Result<Option<String>> {
     // The client spools events only, and this is none.
     let client = Client::new(hub, token.to_string(), PathBuf::new());
-    let e = match client.post_json("/ui/code", &json!({})).await {
+    let e = match client.post_json("/ui/code", &json!({ "here": here })).await {
         Ok(answer) => {
             let code = answer["code"].as_str().context("the hub sent no code")?;
             return Ok(Some(code.into()));
@@ -168,7 +173,10 @@ pub(crate) async fn sign_in_code(hub: &str, token: &str, instance: &str) -> Resu
 /// fragment, which the browser never sends to a server: the opener's arguments are visible to
 /// every local user. A hub older than the codes gets the token there, as before (#2170).
 pub(crate) async fn signed_in_address(hub: &str, token: &str, instance: &str) -> Result<String> {
-    Ok(match sign_in_code(hub, token, instance).await? {
+    // For the browser here: the code is then this user's alone (#2209). Under WSL the browser
+    // is Windows', whose connection the Linux side cannot name.
+    let here = std::env::var_os("WSL_DISTRO_NAME").is_none();
+    Ok(match sign_in_code(hub, token, instance, here).await? {
         Some(code) => format!("{hub}/#code={code}"),
         None => format!("{hub}/#token={token}"),
     })
