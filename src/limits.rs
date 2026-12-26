@@ -181,7 +181,9 @@ pub(crate) struct Agent {
 
 /// The part of the file sourced before each command that puts the command's shell in a scope of
 /// its own in its agent's slice. `None`: no agent of `agents` is limited. It runs in bash, zsh
-/// and sh, says nothing, and whatever fails in it the command runs, with no limit.
+/// and sh, says nothing, and whatever fails in it the command runs, with no limit: it is a
+/// subshell, so an error that ends a shell ends only it, and `$$` there still names the shell
+/// of the command.
 fn script(l: &Limits, scratch: bool, data_dir: &Path, agents: &[Agent]) -> Option<String> {
     let quote = |s: &str| crate::cmdline::sh_quote(s);
     let mut arms = String::new();
@@ -208,13 +210,17 @@ fn script(l: &Limits, scratch: bool, data_dir: &Path, agents: &[Agent]) -> Optio
     let c = &l.command;
     let (memory, swap, tasks) = (c.memory, c.swap.unwrap_or(0), c.tasks.unwrap_or(0));
     Some(format!(
-        r#"{{ af_a=
+        r#"(
+af_a=
 case "${{AGENT_FLEET_AGENT:-}}|${{HERDR_PANE_ID:-}}" in
 {arms}esac
 if [ -n "$af_a" ]; then
     af_m={data}/{FAILED}$af_a
     af_n=0 af_then=0
     [ -r "$af_m" ] && read -r af_n af_then <"$af_m"
+    # What is not a plain number counts as none: `08` is one the shells refuse to add.
+    case "$af_n" in ''|0?*|*[!0-9]*) af_n=0 af_then=0 ;; esac
+    case "$af_then" in ''|0?*|*[!0-9]*) af_n=0 af_then=0 ;; esac
     read -r af_t af_x </proc/uptime
     af_t=${{af_t%.*}}${{af_t#*.}}
     # After two failures in a row, no try for a minute (the clock is in hundredths).
@@ -238,8 +244,7 @@ if [ -n "$af_a" ]; then
         fi
     fi
 fi
-unset af_a af_m af_n af_then af_t af_x af_s af_e af_i af_c
-}} >/dev/null 2>&1 || :
+) >/dev/null 2>&1 || :
 "#
     ))
 }
@@ -301,7 +306,7 @@ pub(crate) fn tick(host: &Host, agents: &[Agent], kept: &[String]) -> Vec<(Strin
     };
     let mut say = Vec::new();
     if let Err(e) = pass(host, score, agents, kept, &mut say) {
-        say.push(("error".into(), format!("limits: {e:#}")));
+        say_once(&mut say, &format!("limits: {e:#}"));
     }
     say
 }
@@ -315,17 +320,11 @@ fn pass(
 ) -> Result<()> {
     let l = read(host.config_dir, crate::platform::memory().total)?;
     let in_use = host.data_dir.join(IN_USE);
-    let why = if l.off() {
-        Some("switched off ([limits] on in fleet.toml)".to_string())
-    } else {
-        groups::unavailable()
-    };
-    if let Some(why) = &why {
-        say.push((why.clone(), format!("agents have no memory limit: {why}")));
-    }
-    let script = match &why {
-        None => script(&l, host.scratch, host.data_dir, agents),
-        Some(_) => None,
+    // The line goes by the switch and the agents alone: a manager that is slow to answer, as
+    // when memory is short, takes no limit away. Where it is gone the line does nothing.
+    let script = match l.off() {
+        false => script(&l, host.scratch, host.data_dir, agents),
+        true => None,
     };
     let limited: Vec<String> = agents
         .iter()
@@ -337,47 +336,78 @@ fn pass(
         })
         .collect();
     // A scratch host leaves the gate alone: whoever runs a gate reads the live fleet's slice.
-    let gate = why.is_none() && l.covers(&[GATE_NAME]) && !host.scratch;
+    let gate = !l.off() && l.covers(&[GATE_NAME]) && !host.scratch;
     if !limited.is_empty() || gate {
         replace(&in_use, "")?;
-        groups::limit(&format!("{}.slice", top(host.scratch)), &l.all)?;
-        for slice in &limited {
-            groups::limit(slice, &l.agent)?;
-        }
     }
     write_line(host.data_dir, score, script)?;
-    if gate {
-        groups::limit(GATE_SLICE, &l.agent)?;
+    if l.off() {
+        say_once(
+            say,
+            "agents have no memory limit: switched off ([limits] on in fleet.toml)",
+        );
     }
     if !in_use.exists() {
         return Ok(());
     }
     failures(host, agents, say);
+    if let Some(why) = groups::unavailable() {
+        say_once(say, &format!("limits are not set: {why}"));
+        return Ok(());
+    }
+    if !limited.is_empty() || gate {
+        let all = format!("{}.slice", top(host.scratch));
+        let mut set = vec![(all.as_str(), &l.all)];
+        set.extend(limited.iter().map(|s| (s.as_str(), &l.agent)));
+        if gate {
+            set.push((GATE_SLICE, &l.agent));
+        }
+        for (slice, limits) in set {
+            if let Err(e) = groups::limit(slice, limits) {
+                say_once(say, &format!("limits: {slice}: {e:#}"));
+            }
+        }
+    }
     // Slices of this host's session alone: another host of this machine has its own.
     let own = format!("{}-{}_", top(host.scratch), part(host.session));
     let kept: BTreeSet<String> = kept.iter().map(|a| agent_slice(host.scratch, a)).collect();
     let mut left = !limited.is_empty() || gate;
     // Switched off since: the gate's slice goes, unless a gate runs in it.
+    let mut gone = Vec::new();
     if !gate && !host.scratch && groups::limited(GATE_SLICE) {
-        left |= groups::drop_if_empty(GATE_SLICE)?.is_none();
+        gone.push(GATE_SLICE.to_string());
     }
     for slice in groups::list(&own)? {
-        match (!kept.contains(&slice)).then(|| groups::drop_if_empty(&slice)) {
-            Some(Ok(Some(peak))) => say.push((
-                format!("dropped {slice} {peak}"),
-                format!(
+        match kept.contains(&slice) {
+            true => left = true,
+            false => gone.push(slice),
+        }
+    }
+    for slice in gone {
+        match groups::drop_if_empty(&slice) {
+            Ok(Some(peak)) => say_once(
+                say,
+                &format!(
                     "limits: {slice} is empty and dropped; it held at most {} MB",
                     peak / MB
                 ),
-            )),
-            Some(Err(e)) => return Err(e),
-            Some(Ok(None)) | None => left = true,
+            ),
+            Ok(None) => left = true,
+            Err(e) => {
+                say_once(say, &format!("limits: {slice}: {e:#}"));
+                left = true;
+            }
         }
     }
     if !left {
         std::fs::remove_file(&in_use).context("remove the limits' note")?;
     }
     Ok(())
+}
+
+/// A line the host says once, told from the others by its whole text.
+fn say_once(say: &mut Vec<(String, String)>, line: &str) {
+    say.push((line.to_string(), line.to_string()));
 }
 
 /// What the lines said of moves that failed, and the notes of gone agents removed.
@@ -442,25 +472,37 @@ pub(crate) struct Gate {
     pub ended: Box<dyn Fn() -> u64 + Send + Sync>,
 }
 
-/// The limit a merge gate runs under; `None`: the host set none.
+/// The limit a merge gate runs under; `None`: the host set none, or no scope can be made now.
 pub(crate) fn gate() -> Option<Gate> {
     if cfg!(test) || !groups::limited(GATE_SLICE) {
         return None;
     }
-    let slice = format!("--slice={GATE_SLICE}");
-    let wrap = [
-        "systemd-run",
-        "--user",
-        "--scope",
-        "--quiet",
-        "--collect",
-        &slice,
-        "--",
-    ];
-    Some(Gate {
-        wrap: wrap.map(String::from).to_vec(),
-        ended: Box::new(|| groups::ended_for_memory(GATE_SLICE)),
-    })
+    wrapped(
+        groups::scope_in(GATE_SLICE),
+        Box::new(|| groups::ended_for_memory(GATE_SLICE)),
+    )
+}
+
+/// `wrap` tried with `true` first: a wrap that cannot start would fail the gate as if its
+/// script had, which is a verdict on the code.
+fn wrapped(wrap: Vec<String>, ended: Box<dyn Fn() -> u64 + Send + Sync>) -> Option<Gate> {
+    let tried = std::process::Command::new("timeout")
+        .arg("10")
+        .args(&wrap)
+        .arg("true")
+        .stdin(std::process::Stdio::null())
+        .output();
+    match tried {
+        Ok(out) if out.status.success() => Some(Gate { wrap, ended }),
+        other => {
+            let why = other.map_or_else(
+                |e| e.to_string(),
+                |o| String::from_utf8_lossy(&o.stderr).trim().to_string(),
+            );
+            eprintln!("agent-fleet: the merge gate runs with no limit: {why}");
+            None
+        }
+    }
 }
 
 #[cfg(test)]

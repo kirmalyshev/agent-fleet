@@ -261,10 +261,34 @@ pub(crate) mod groups {
     /// The most one call of `systemctl` may take.
     const CALL: Duration = Duration::from_secs(10);
 
+    /// Where the user's bus is, for a process that was not told: `None` when it was.
+    fn runtime_dir() -> Option<String> {
+        if std::env::var_os("XDG_RUNTIME_DIR").is_some() {
+            return None;
+        }
+        // SAFETY: no arguments, no failure.
+        let uid = unsafe { libc::getuid() };
+        Some(format!("/run/user/{uid}"))
+    }
+
+    /// The command that runs what follows it in a scope of its own inside `slice`.
+    pub(crate) fn scope_in(slice: &str) -> Vec<String> {
+        let mut all: Vec<String> = Vec::new();
+        if let Some(dir) = runtime_dir() {
+            all = vec!["env".into(), format!("XDG_RUNTIME_DIR={dir}")];
+        }
+        let slice = format!("--slice={slice}");
+        let run = ["systemd-run", "--user", "--scope", "--quiet", "--collect"];
+        all.extend(run.map(String::from));
+        all.extend([slice, "--".into()]);
+        all
+    }
+
     fn systemctl(args: &[&str]) -> Result<String> {
         let mut child = Command::new("systemctl")
             .arg("--user")
             .args(args)
+            .envs(runtime_dir().map(|d| ("XDG_RUNTIME_DIR", d)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

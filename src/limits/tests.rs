@@ -122,6 +122,17 @@ mod line {
     /// `times` commands, each in a shell of its own that sources the line first, `busctl`
     /// being `busctl` (`None`: there is none).
     fn run(shell: &Path, dir: &Path, busctl: Option<&str>, times: usize) -> Ran {
+        run_after(shell, dir, busctl, times, "")
+    }
+
+    /// `run`, in shells that did `before` first.
+    fn run_after(
+        shell: &Path,
+        dir: &Path,
+        busctl: Option<&str>,
+        times: usize,
+        before: &str,
+    ) -> Ran {
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for tool in ["sleep", "timeout", "id"] {
@@ -141,7 +152,7 @@ mod line {
         .unwrap();
         // The test's `PATH` is set by the command: zsh reads the machine's own files first.
         let (path, file) = (bin.display(), line.display());
-        let command = format!("PATH='{path}'; . '{file}'; KEY={SECRET} && echo ran");
+        let command = format!("{before}PATH='{path}'; . '{file}'; KEY={SECRET} && echo ran");
         let (mut out, mut err) = (String::new(), String::new());
         for _ in 0..times {
             let got = Command::new(shell)
@@ -222,5 +233,46 @@ mod line {
             // A move that went through forgets the one that failed.
             assert_eq!(note(dir.path()), "0 0\n", "{shell:?}");
         }
+    }
+
+    /// A note that is damaged stops no command, and is taken as none, so the limit comes back.
+    #[test]
+    fn a_damaged_note_stops_no_command_and_is_forgotten() {
+        let notes: [&[u8]; 9] = [
+            b"3 -\n",
+            b"3 12.5\n",
+            b"3 08\n",
+            b"09 1\n",
+            b"abc def\n",
+            b"3\n",
+            b"",
+            b"\x00\xff\xfe\n",
+            b"$(exit 7) x\n",
+        ];
+        for shell in &shells() {
+            for flags in ["", "set -eu; "] {
+                for bytes in notes {
+                    let dir = tempfile::tempdir().unwrap();
+                    let file = dir.path().join(format!("{FAILED}af-s_s_1.slice"));
+                    std::fs::write(file, bytes).unwrap();
+                    let ran = run_after(shell, dir.path(), Some("exit 0"), 1, flags);
+                    let what = format!("{shell:?} {flags}{bytes:?}");
+                    assert_eq!(
+                        (ran.out.as_str(), ran.err.as_str()),
+                        ("ran\n", ""),
+                        "{what}"
+                    );
+                    assert_eq!(ran.calls.len(), 1, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrap_that_cannot_start_is_not_put_before_a_gate() {
+        let gate = |w: &str| wrapped(vec![w.into()], Box::new(|| 0));
+        assert!(gate("false").is_none());
+        assert!(gate("no-such-program-here").is_none());
+        assert!(gate("env").is_some());
     }
 }

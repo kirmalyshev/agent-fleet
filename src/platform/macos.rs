@@ -279,6 +279,10 @@ pub(crate) mod groups {
         bail!(NONE)
     }
 
+    pub(crate) fn scope_in(_group: &str) -> Vec<String> {
+        Vec::new()
+    }
+
     pub(crate) fn limited(_group: &str) -> bool {
         false
     }
