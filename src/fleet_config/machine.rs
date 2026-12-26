@@ -878,6 +878,14 @@ pub(crate) async fn note_flags(
     Ok(held)
 }
 
+/// Whether a host of this instance is proved to run on this computer: it holds the lock of its
+/// flags for as long as it runs. A free lock proves nothing: a host of 0.1.2 takes none, and one
+/// that could not note its flags goes on without it.
+pub(crate) fn host_runs(data_dir: &Path) -> Result<bool> {
+    let lock = data_dir.join("served-repos.lock");
+    Ok(lock.exists() && crate::lock::try_lock(&lock)?.is_none())
+}
+
 /// The checkouts the host of this instance serves, as another process reads them: `[repos]`
 /// under the flags it noted, as `host::Config::checkouts_now` has them.
 pub(crate) fn served(

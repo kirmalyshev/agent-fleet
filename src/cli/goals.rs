@@ -97,7 +97,8 @@ fn listed(state: &State, mine: Option<&str>) -> String {
         if g.phase().ended() || mine.is_some_and(|me| g.answers().lead() != Some(me)) {
             continue;
         }
-        out += &format!("{id} ({})\n  {}\n", stands(g), g.words.text);
+        let (stands, text) = (stands(g), &g.words.text);
+        out += &format!("{id} in {} ({stands})\n  {text}\n", g.project);
         if let Some(known) = &g.words.known {
             out += &format!("  known when: {known}\n");
         }
@@ -158,20 +159,85 @@ fn new_project(state: &State, me: &str, folder: Option<&str>, connected: bool) -
     }
 }
 
+/// The projects the fleet knows: of a connected repository, of a task, of a goal.
+fn projects<'a>(state: &'a State, repos: &'a [String]) -> BTreeSet<&'a str> {
+    let of_tasks =
+        (state.tasks.keys()).filter_map(|id| Some(id.strip_prefix("task:")?.split_once('/')?.0));
+    (repos.iter().map(|slug| crate::state::task_project(slug)))
+        .chain(of_tasks)
+        .chain(state.goals.values().map(|g| g.project.as_str()))
+        .collect()
+}
+
+/// A typed project that nothing has is most likely a typing slip, and a goal there would stand
+/// in a section of its own on the page: refused, with the names that are nearest.
+fn known_project(known: &BTreeSet<&str>, project: &str) -> Result<()> {
+    if known.contains(project) {
+        return Ok(());
+    }
+    let mut near: Vec<&str> = known.iter().copied().collect();
+    near.sort_by_key(|name| (apart(name, project), *name));
+    near.truncate(3);
+    let near = match near.is_empty() {
+        true => String::new(),
+        false => format!(" The nearest are: {}.", near.join(", ")),
+    };
+    bail!(
+        "no connected repository, task or goal is in a project `{project}`.{near} For a new \
+         project, add --new-project"
+    )
+}
+
+/// How many letters to add, drop, change or swap with the next to make `a` into `b`.
+fn apart(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0; b.len() + 1]; a.len() + 1];
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            d[i][j] = if i == 0 || j == 0 {
+                i + j
+            } else {
+                let change = d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+                let one = change.min(d[i - 1][j] + 1).min(d[i][j - 1] + 1);
+                match i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                    true => one.min(d[i - 2][j - 2] + 1),
+                    false => one,
+                }
+            };
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// The slugs of the repositories connected on this machine.
+fn connected_repos(ctx: &Ctx) -> Result<Vec<String>> {
+    Ok(match crate::fleet_config::machine_dir(&ctx.cli.instance) {
+        Some(dir) => crate::fleet_config::registered(&dir)?.into_keys().collect(),
+        None => Vec::new(),
+    })
+}
+
 /// The project of something new that `me` writes: the typed `--project`, else what
-/// [`new_project`] makes of the open work and of this folder, or its refusal.
-pub(crate) async fn writers_project(ctx: &Ctx, state: &State, me: &str) -> Result<String> {
+/// [`new_project`] makes of the open work and of this folder, or its refusal. A typed project
+/// nothing has yet is refused unless `insist` (`--new-project`).
+pub(crate) async fn writers_project(
+    ctx: &Ctx,
+    state: &State,
+    me: &str,
+    insist: bool,
+) -> Result<String> {
+    let repos = connected_repos(ctx)?;
     if ctx.cli.project_given {
+        if !insist {
+            known_project(&projects(state, &repos), &ctx.cli.project)?;
+        }
         return Ok(ctx.cli.project.clone());
     }
     let cwd = std::env::current_dir()?;
     let slug = scan::repo_of(&cwd.to_string_lossy())
         .await
         .and_then(|top| crate::fleet_config::slug_of(std::path::Path::new(&top)));
-    let connected = match (&slug, crate::fleet_config::machine_dir(&ctx.cli.instance)) {
-        (Some(slug), Some(dir)) => crate::fleet_config::registered(&dir)?.contains_key(slug),
-        _ => false,
-    };
+    let connected = slug.as_ref().is_some_and(|slug| repos.contains(slug));
     let folder = slug.as_deref().map(crate::state::task_project);
     new_project(state, me, folder, connected)
 }
@@ -263,13 +329,14 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             text,
             known,
             proposed,
+            new_project,
             re: _,
         } => {
             let goal = goal_id(name);
             if state.goals.contains_key(&goal) {
                 bail!("there is a {goal} already");
             }
-            let project = writers_project(ctx, &state, &me.id).await?;
+            let project = writers_project(ctx, &state, &me.id, *new_project).await?;
             added = Some(project.clone());
             let created = GoalCreated {
                 goal: goal.clone(),
@@ -293,11 +360,18 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             }
             (goal, Known::GoalGiven(given))
         }
-        GoalCmd::Move { goal, project } => {
+        GoalCmd::Move {
+            goal,
+            project,
+            new_project,
+        } => {
             let goal = goal_id(goal);
             if open_goal(&state, &goal)?.project == *project {
                 println!("{goal} is in {project} already");
                 return Ok(());
+            }
+            if !new_project {
+                known_project(&projects(&state, &connected_repos(ctx)?), project)?;
             }
             let moved = GoalMoved {
                 goal: goal.clone(),
@@ -450,6 +524,16 @@ mod tests {
         state.apply(&e.into_event());
     }
 
+    fn leads(state: &mut State, lead: &str) {
+        let role = Known::AgentRole(AgentRole {
+            agent: lead.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        says(state, lead, role, None);
+    }
+
     fn goal(state: &mut State, lead: &str, id: &str) {
         let created = Known::GoalCreated(GoalCreated {
             goal: id.into(),
@@ -459,6 +543,36 @@ mod tests {
             proposed: false,
         });
         says(state, lead, created, None);
+    }
+
+    #[test]
+    fn a_project_nothing_has_is_refused_with_the_nearest_names() {
+        let mut s = State::default();
+        leads(&mut s, "agent:h/s/lead");
+        goal(&mut s, "agent:h/s/lead", "goal:a");
+        own(&mut s, "agent:h/s/lead", "task:web/1");
+        let repos = vec!["owner/shop".to_string(), "owner/docs".to_string()];
+        let known = projects(&s, &repos);
+        // Of a connected repository, of a task, of a goal.
+        for name in ["shop", "web", "p"] {
+            known_project(&known, name).unwrap();
+        }
+        let why = known_project(&known, "shpo").unwrap_err().to_string();
+        assert!(why.contains("a project `shpo`"), "{why}");
+        assert!(why.contains("nearest are: shop,"), "{why}");
+        assert!(why.ends_with("add --new-project"), "{why}");
+        let first = known_project(&BTreeSet::new(), "shop").unwrap_err();
+        assert!(!first.to_string().contains("nearest"), "{first}");
+        assert_eq!(apart("shpo", "shop"), 1);
+        assert_eq!(apart("", "web"), 3);
+    }
+
+    #[test]
+    fn the_list_of_goals_names_each_ones_project() {
+        let mut s = State::default();
+        leads(&mut s, "agent:h/s/lead");
+        goal(&mut s, "agent:h/s/lead", "goal:a");
+        assert!(listed(&s, None).starts_with("goal:a in p (version 1, open,"));
     }
 
     #[test]
@@ -494,7 +608,9 @@ mod tests {
         });
         says(&mut s, lead, hung, Some("task:p/1"));
         assert_eq!(inherited(&s, lead).as_deref(), Some("goal:b"));
-        assert!(listed(&s, Some(lead)).contains("goal:a (version 1, open, lead agent:h/s/lead)"));
+        assert!(
+            listed(&s, Some(lead)).contains("goal:a in p (version 1, open, lead agent:h/s/lead)")
+        );
         assert!(
             brief_head(&s, "goal:b", true)
                 .unwrap()

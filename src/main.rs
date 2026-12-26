@@ -81,12 +81,14 @@ mod repo_scripts;
 mod restart;
 mod retire;
 mod retire_state;
+mod returns;
 mod review;
 mod right;
 mod room;
 mod rotate;
 mod run_mode;
 mod scan;
+mod scan_held;
 mod scorecard;
 mod scratch_host;
 mod seat;
@@ -141,8 +143,8 @@ use cli::coordinator::machine_config;
 use cli::ctx::{Ctx, host_name, short};
 use cli::tells::{read_ack, read_acks};
 use cli::{
-    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, GoalCmd, HookCmd, RepoCmd, ResourceCmd,
-    TaskCmd, WorktreeCmd,
+    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, GoalCmd, HookCmd, PrCmd, RepoCmd,
+    ResourceCmd, TaskCmd, WorktreeCmd,
 };
 use client::{Client, Paths, Sent};
 use event::*;
@@ -1301,7 +1303,32 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         ),
                     }),
             );
+            // Only a program that runs the fleet's line before its commands is moved by it.
+            let moved: Vec<&str> = state
+                .agents
+                .iter()
+                .filter(|(_, a)| {
+                    let program = a.kind.as_deref().and_then(program::Program::of);
+                    program.is_some_and(|p| p.start.command_env.is_some())
+                })
+                .map(|(id, _)| id.as_str())
+                .collect();
+            f.extend(
+                limits::never_held(&ctx.paths.dir, &moved)
+                    .into_iter()
+                    .map(|agent| doctor::Finding {
+                        kind: "limit",
+                        subject: agent.to_string(),
+                        detail: format!(
+                            "no command of {agent} has been in its group yet; if it has run \
+                             commands since the limits went on, start it again or /clear"
+                        ),
+                    }),
+            );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
+            let host = ctx.host_name();
+            let scanned = state.hosts.get(&host).and_then(|h| h.scanned_at);
+            f.extend(scan_held::findings(&ctx.paths.dir, &host, scanned, now));
             let kept = ctx.paths.dir.join(retire::KEPT_DIR);
             f.extend(doctor::bundle_findings(&ctx.host_name(), &kept));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
@@ -1608,6 +1635,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
         Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
+        Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
         Cmd::Hook { .. } | Cmd::Worktree { .. } => unreachable!("handled before the context"),

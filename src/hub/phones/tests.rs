@@ -2,6 +2,7 @@
 
 use axum::routing::get;
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use super::*;
@@ -404,6 +405,124 @@ fn a_hub_with_no_name_of_its_own_goes_by_the_hosts_short_one() {
     assert_eq!(default_name("Büro &1"), "Bro1");
     assert_eq!(default_name(&"n".repeat(40)), "n".repeat(MAX_HUB_NAME));
     assert_eq!(default_name("…"), "");
+}
+
+/// Every path of the hub's port, and whether a paired phone has it: `None`, it does; else why
+/// not. A new path of the hub fails the test below until it is put here.
+const PATHS: &[(&str, Option<&str>)] = &[
+    ("/", None),
+    ("/board", None),
+    ("/board/term.js", None),
+    ("/board/late.js", None),
+    ("/board/font/{file}", None),
+    ("/board/answer", None),
+    ("/board/undo", None),
+    ("/board/task", None),
+    ("/board/dismiss", None),
+    ("/board/retake", None),
+    ("/board/goals", None),
+    ("/board/goals/goal", None),
+    ("/board/goals/history", None),
+    ("/board/goals/none", None),
+    ("/board/goals/reached", None),
+    ("/board/panes", None),
+    ("/board/pane", None),
+    ("/stats", None),
+    ("/flow", None),
+    ("/disk", None),
+    ("/did", None),
+    ("/kept", None),
+    ("/tokens", None),
+    ("/asks/{ask}/images", None),
+    ("/asks/{ask}/images/{name}", None),
+    ("/files", None),
+    ("/files/{file}", None),
+    (
+        "/events",
+        Some("the log itself, which agents and hosts write"),
+    ),
+    ("/events/stream", Some("the log as it grows")),
+    (
+        "/state",
+        Some("the whole state; the board has its own view"),
+    ),
+    (
+        "/assess",
+        Some("for a lead's planning; the page draws none"),
+    ),
+    ("/schema", Some("for programs")),
+    ("/phones/pair", Some("pairing is done at the hub's machine")),
+    (
+        "/phones/devices",
+        Some("pairing is done at the hub's machine"),
+    ),
+    (
+        "/phones/remove",
+        Some("pairing is done at the hub's machine"),
+    ),
+    ("/ui/code", Some("a browser's sign-in; a phone has its key")),
+    (
+        "/ui/sign-in",
+        Some("a browser's sign-in; a phone has its key"),
+    ),
+    (
+        "/ui/fleet",
+        Some("a browser's sign-in; a phone has its key"),
+    ),
+];
+
+/// The paths `source` routes, between `from` and the next item.
+fn routed<'a>(source: &'a str, from: &str) -> Vec<&'a str> {
+    let body = &source[source.find(from).unwrap()..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    let routes = body.split(".route(").skip(1);
+    routes.map(|r| r.split('"').nth(1).unwrap()).collect()
+}
+
+#[test]
+fn every_path_of_the_hub_says_whether_a_phone_has_it() {
+    let hub = include_str!("../../hub.rs");
+    let api = routed(hub, "fn router_shared(");
+    let pairing = routed(include_str!("routes.rs"), "fn operator_routes()");
+    let served: BTreeSet<&str> = api.into_iter().chain(pairing).collect();
+    let listed: BTreeSet<&str> = PATHS.iter().map(|(path, _)| *path).collect();
+    assert_eq!(served, listed);
+    assert_eq!(listed.len(), PATHS.len(), "a path listed twice");
+}
+
+/// The phone's router has exactly the paths the list allows, and a removed phone none.
+#[tokio::test]
+async fn a_phone_has_the_listed_paths_and_a_removed_phone_has_none() {
+    let shared: crate::hub::Shared = Arc::new(std::sync::Mutex::new(
+        crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap(),
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let (peer, phones) = test_peer(dir.path());
+    let operator = crate::hub::Scope::Shared(Default::default());
+    let app =
+        phone_router(shared, operator).layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // A method no path takes: `405` where the path is routed, `404` where it is not.
+    let client = reqwest::Client::new();
+    let ask = |path: &str| {
+        let path = path.replace(['{', '}'], "");
+        client.patch(format!("http://{addr}{path}")).send()
+    };
+    for (path, left_out) in PATHS {
+        let code = ask(path).await.unwrap().status().as_u16();
+        let expected = if left_out.is_none() { 405 } else { 404 };
+        assert_eq!(code, expected, "{path}: {left_out:?}");
+    }
+    assert!(phones.remove("pocket").unwrap());
+    for (path, left_out) in PATHS {
+        if left_out.is_none() {
+            let code = ask(path).await.unwrap().status().as_u16();
+            assert_eq!(code, 401, "{path} answers a removed phone");
+        }
+    }
 }
 
 /// #2192: a phone that may answer may take back and clear as well. `400` is the hub's own word

@@ -971,13 +971,33 @@ impl Tmux {
             }
             "pane.process_info" => {
                 let (r, _) = self.pane(&s("pane_id")).await?;
-                Ok(json!({ "process_info": { "shell_pid": r.pid } }))
+                Ok(json!({ "process_info": { "shell_pid": r.pid, "window_id": r.window } }))
             }
             "workspace.create" => self.window_in(&s("cwd"), &s("label")).await,
             "worktree.create" => {
                 let root = crate::scan::herdr_worktrees()
                     .context("no worktree directory (herdr's) for tmux worktrees")?;
                 self.worktree_create_in(&root, &p).await
+            }
+            // tmux ends its server with its last window again, at once when it has none.
+            "server.end_when_empty" => {
+                self.run(&["set-option", "-s", "exit-empty", "on"]).await?;
+                Ok(json!({}))
+            }
+            "server.pid" => {
+                let pid = self.run(&["display-message", "-p", "#{pid}"]).await?;
+                Ok(json!({ "pid": pid.trim().parse::<u32>()? }))
+            }
+            // The windows the fleet opened that are still there, and the server's own socket.
+            "server.fleet_windows" => {
+                let fmt = format!("#{{{OPT_FLEET}}}{SEP}#{{window_id}}{SEP}#{{socket_path}}");
+                let list = self.run(&["list-windows", "-a", "-F", &fmt]).await?;
+                let ours: Vec<Value> = list
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("1")?.strip_prefix(SEP)?.split_once(SEP))
+                    .map(|(window, socket)| json!({ "window": window, "socket": socket }))
+                    .collect();
+                Ok(json!({ "windows": ours }))
             }
             "pane.send_input" => {
                 let (pane, text) = (s("pane_id"), s("text"));

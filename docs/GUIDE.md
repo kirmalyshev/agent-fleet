@@ -362,8 +362,9 @@ the hub and every host run one that knows it, and remove the table before you ro
 
 ### A repository on OneDev
 
-Not ready to work with: the fleet can only look (`doctor`, and `dev prs`, which lists the open pull
-requests with their conflicts and builds, each parameter set of a job on its own). In the machine's `fleet.toml`:
+Not ready to work with: the fleet looks (`doctor`, and `dev prs`, which lists the open pull
+requests with their conflicts and builds, each parameter set of a job on its own), and an agent can
+open a pull request and comment on one (below). In the machine's `fleet.toml`:
 
 ```toml
 [forge."team/app"]
@@ -376,7 +377,20 @@ token_file = "~/.config/agent-fleet/onedev-token"
 `chmod 600`. The token is sent to that server only, never over `http://` to another machine.
 `agent-fleet doctor` says whether the server answers, the token signs in and the project is there.
 `agent-fleet dev prs` lists your pull requests there, and `dev agents` shows them beside your agents,
-once the checkout is in `[repos]` under the same name (`"team/app" = "/path/to/checkout"`). Both only read. No pull request is opened, reviewed or merged there yet. And when it
+once the checkout is in `[repos]` under the same name (`"team/app" = "/path/to/checkout"`). Both only read.
+
+Two commands write there, both under the token's account:
+
+- `agent-fleet pr open team/app --title "..." [--body-file f] [--base branch]`, run in the worktree
+  of the branch: the branch must be pushed, with the server at your commit. A branch that already
+  has an open pull request gets that one back, not a second.
+- `agent-fleet pr comment team/app 3 [--body-file f]`, the text from the file or stdin, with the
+  agent's name under it.
+
+A write is never sent twice: where the answer is lost, the server is asked whether it arrived. On a
+GitHub repository both refuse; use `gh`.
+
+No pull request is reviewed or merged there by the fleet yet. And when it
 is: OneDev does not tell which checks are required, has no merge queue, and a branch that requires
 a review is merged by a person.
 
@@ -1052,7 +1066,11 @@ command's shell into a scope of its own, inside a slice of that agent, inside on
 agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A
 command past its tasks starts no new ones. The agent's program is not moved: it lives on, and so
 does it when the service manager restarts, which ends the commands then running. A change takes
-effect within about two seconds, for agents that already run too; no agent is restarted. The merge
+effect at an agent's next command, about two seconds after the change; no agent is restarted. The
+exception is an agent that was up when this build of the host arrived: Claude Code read the old
+text at its first command and pastes it before every one since, so neither switching on nor off
+reaches it until it is started again or told `/clear`. `doctor` names an agent the switch covers
+whose group no command has been in. The merge
 gate, named `gate`, gets the limits of one agent; a gate the kernel ended for memory answers
 `did not finish: memory limit`, which is not a failed gate, and the merge may be run again.
 
@@ -2228,6 +2246,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `task` | Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases, `rename` changes the slug or title |
 | `goal` | Goals: what should be true in the end. A name is `x` or `goal:x` (a-z, 0-9, -) |
 | `goals` | The goals that are not closed: words, version, lead, state, what they wait for |
+| `pr` | Open a pull request, or comment on one, on a OneDev server. On GitHub use `gh` |
 | `dep` | Dependencies between tasks: <task> is blocked by <on> |
 | `block` | Raise a blocker on a task. Prints the blocker id |
 | `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. A refusal kills nothing and is logged |

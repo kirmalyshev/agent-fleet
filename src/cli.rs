@@ -14,6 +14,7 @@ pub(crate) mod merges;
 pub(crate) mod onboard;
 pub(crate) mod peek;
 pub(crate) mod phones;
+pub(crate) mod prs;
 pub(crate) mod remote_board;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
@@ -352,6 +353,11 @@ pub(crate) enum Cmd {
         /// Only those you lead.
         #[arg(long)]
         mine: bool,
+    },
+    /// Open a pull request, or comment on one, on a OneDev server. On GitHub use `gh`.
+    Pr {
+        #[command(subcommand)]
+        cmd: PrCmd,
     },
     /// Dependencies between tasks: <task> is blocked by <on>.
     Dep {
@@ -1246,6 +1252,32 @@ pub(crate) enum RepoCmd {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum PrCmd {
+    /// The pull request of the branch you stand on, made if none is open. The branch must be
+    /// pushed, with the server at your commit.
+    Open {
+        /// As in `[forge]`, e.g. team/app.
+        repo: String,
+        #[arg(long)]
+        title: String,
+        /// The description, from a file; `-` reads stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        /// The branch it goes into; the default branch unless said.
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Comment on a pull request, under your agent's name.
+    Comment {
+        repo: String,
+        number: u64,
+        /// The text, from a file; `-` or nothing reads stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 pub(crate) enum GoalCmd {
     /// Write down a goal: a lead, the coordinator or the person.
     ///
@@ -1265,6 +1297,9 @@ pub(crate) enum GoalCmd {
         /// it: without it the goal waits for the person's yes.
         #[arg(long)]
         re: Option<String>,
+        /// Take a typed --project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
     },
     /// Give a goal to a lead.
     Give { goal: String, agent: String },
@@ -1273,6 +1308,9 @@ pub(crate) enum GoalCmd {
         goal: String,
         /// At most 100 characters.
         project: String,
+        /// Take a project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
     },
     /// Say you work to this version of the goal's words: its lead.
     Confirm { goal: String, version: u32 },
