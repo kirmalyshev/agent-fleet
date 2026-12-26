@@ -667,16 +667,25 @@ impl Ledger {
             )?;
         }
         drop(held);
-        // A program that tells no counts: each task it held says its total is partial.
+        // Work the ledger may not have counted makes its task's total partial: of a program that
+        // tells no counts, or of one whose file is found by folder and was not. A transcript is
+        // found by the session the agent reported, so those programs are left out.
         self.db.execute(
             "INSERT OR IGNORE INTO answers (id, at, gap, agent, task, project)
              SELECT 'program:' || h.event, h.since, 'program', h.agent, h.task, h.project
              FROM holds h JOIN kinds k ON k.agent = h.agent
-             WHERE k.kind NOT IN (SELECT value FROM json_each(?2)) AND h.since >= ?1",
+             WHERE k.kind NOT IN (SELECT value FROM json_each(?2)) AND h.since >= ?1
+               AND NOT EXISTS (SELECT 1 FROM answers a WHERE a.agent = h.agent AND a.gap IS NULL)",
             params![
                 (now - chrono::Duration::days(KEEP_DAYS)).timestamp_millis(),
-                serde_json::to_string(&counted_kinds())?
+                serde_json::to_string(&transcript_kinds())?
             ],
+        )?;
+        // Its file was found after all: the total is sent again without the gap.
+        self.db.execute(
+            "UPDATE answers SET gap = 'found' WHERE gap = 'program'
+             AND agent IN (SELECT agent FROM answers WHERE gap IS NULL)",
+            [],
         )?;
         tx.commit()?;
         Ok(())
@@ -772,7 +781,7 @@ impl Ledger {
         }
         // A session with an unread part makes every total it is in partial.
         let mut q = self.db.prepare_cached(&format!(
-            "SELECT gap FROM answers WHERE {KEY} AND gap IS NOT NULL
+            "SELECT gap FROM answers WHERE {KEY} AND gap IN ('program', 'unread')
              UNION SELECT u.gap FROM answers u WHERE u.gap = 'unread' AND u.session IN
                  (SELECT session FROM answers WHERE {KEY})"
         ))?;
@@ -785,14 +794,12 @@ impl Ledger {
                 _ => TokenGap::Unread,
             })
             .collect();
-        if models.is_empty() && gaps.is_empty() {
+        // Nothing to count is still a report where a gap was taken back.
+        let q = format!("SELECT project FROM answers WHERE {KEY} LIMIT 1");
+        let project: Option<String> = self.db.query_row(&q, range, |r| r.get(0)).optional()?;
+        let Some(project) = project else {
             return Ok(None);
-        }
-        let project: String = self.db.query_row(
-            &format!("SELECT project FROM answers WHERE {KEY} LIMIT 1"),
-            range,
-            |r| r.get(0),
-        )?;
+        };
         let used = TokensUsed {
             host: host.into(),
             agent: agent.into(),
@@ -864,14 +871,11 @@ impl Ledger {
     }
 }
 
-/// The kinds whose programs the ledger counts; any other's work makes a total partial.
-fn counted_kinds() -> Vec<&'static str> {
-    let counted = |p: &&&Program| !matches!(p.token_log, TokenLog::No);
-    crate::program::all()
-        .iter()
-        .filter(counted)
-        .map(|p| p.kind)
-        .collect()
+/// The kinds whose sessions are found by the id the agent reports.
+fn transcript_kinds() -> Vec<&'static str> {
+    let read = |p: &&&Program| matches!(p.token_log, TokenLog::Transcripts);
+    let programs = crate::program::all().iter().filter(read);
+    programs.map(|p| p.kind).collect()
 }
 
 /// Where this host's programs leave their rollout files.

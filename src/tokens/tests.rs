@@ -526,3 +526,28 @@ fn a_rollout_counts_what_each_total_grew_by_and_a_fork_not_its_parents() {
     let folder: String = f.ledger.db.query_row(q, [], |r| r.get(0)).unwrap();
     assert_eq!(folder, "-w-a");
 }
+
+#[test]
+fn a_codex_agent_whose_file_is_not_found_makes_its_task_partial_until_it_is() {
+    let mut f = Fx::new();
+    let up = serde_json::json!({ "agent": A, "host": "h", "kind": "codex", "state": "working" });
+    let up: AgentUp = serde_json::from_value(up).unwrap();
+    f.event("08:00:00", None, Known::AgentUp(up));
+    f.assign("09:00:00", "task:p/1", A);
+    let task = Some("task:p/1".to_string());
+    let partial = vec![(task.clone(), A.to_string(), None, vec![TokenGap::Program])];
+    assert_eq!(f.pass("11:00:00"), partial);
+    // Found later: an answer of its own takes the gap back, on the day it was on.
+    f.ledger
+        .db
+        .execute(
+            "INSERT INTO answers (id, session, at, model, output, agent, task, project)
+             VALUES ('codex:x', 'x', ?1, 'gpt-x', 7, ?2, 'task:p/1', 'p')",
+            rusqlite::params![at("10:00:00").timestamp_millis(), A],
+        )
+        .unwrap();
+    assert_eq!(
+        f.pass("13:00:00"),
+        vec![(task, A.to_string(), Some(7), vec![])]
+    );
+}
