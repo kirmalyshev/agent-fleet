@@ -106,6 +106,83 @@ pub(super) async fn issue_closed(bin: &str, repo: &str, n: &str) -> Option<bool>
     out.status.success().then(|| closed_in(&out.stdout))?
 }
 
+/// Whether `gh`'s error says the number is no pull request: an issue, or nothing.
+pub fn no_such_pr(stderr: &str) -> bool {
+    stderr.contains("Could not resolve to a PullRequest")
+}
+
+/// Whether `gh`'s error says there is no such repository, or none this account may see.
+pub(super) fn no_such_repo(stderr: &str) -> bool {
+    stderr.contains("Could not resolve to a Repository")
+}
+
+/// As [`crate::forge::not_a_pr`] answers it.
+pub(super) async fn not_a_pr(bin: &str, repo: &str, n: u64) -> Option<super::NotAPr> {
+    let n = n.to_string();
+    let args = ["pr", "view", &n, "-R", repo, "--json", "state"];
+    let cmd = tokio::process::Command::from(command(bin, &args).ok()?);
+    let out = crate::kill::limited(cmd, Duration::from_secs(15))
+        .await
+        .ok()
+        .filter(|out| !out.status.success())?;
+    let said = String::from_utf8_lossy(&out.stderr);
+    if no_such_pr(&said) {
+        Some(super::NotAPr::Number)
+    } else {
+        no_such_repo(&said).then_some(super::NotAPr::Repository)
+    }
+}
+
+/// As [`crate::forge::pr_open`] answers it.
+pub(super) async fn pr_open(bin: &str, repo: &str, pr: u64) -> Result<bool> {
+    let n = pr.to_string();
+    let args = ["pr", "view", &n, "-R", repo, "--json", "state"];
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::from(command(bin, &args)?)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .with_context(|| format!("gh pr view {n} -R {repo}: timed out"))?
+    .with_context(|| format!("run gh pr view {n} -R {repo}"))?;
+    if !out.status.success() {
+        bail!(
+            "gh pr view {n} -R {repo}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).context("gh pr view: bad JSON")?;
+    Ok(v["state"].as_str() == Some("OPEN"))
+}
+
+/// As [`crate::forge::pr_commits`] answers it.
+pub(super) async fn pr_commits(bin: &str, repo: &str, pr: u64) -> Result<super::PrCommits> {
+    let n = pr.to_string();
+    let args = ["pr", "view", &n, "-R", repo, "--json", "headRefOid,commits"];
+    let cmd = tokio::process::Command::from(command(bin, &args)?);
+    let out = crate::kill::limited(cmd, Duration::from_secs(10)).await?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).context("gh pr view: bad JSON")?;
+    let head = v["headRefOid"].as_str().unwrap_or_default().to_string();
+    let listed = v["commits"].as_array().map_or(&[][..], Vec::as_slice);
+    if head.is_empty() || listed.is_empty() {
+        bail!("gh answered no head or no commits");
+    }
+    Ok(super::PrCommits {
+        head,
+        commits: listed
+            .iter()
+            .filter_map(|c| c["oid"].as_str().map(str::to_string))
+            .collect(),
+        // GitHub lists the first 100 commits.
+        cut: listed.len() >= 100,
+    })
+}
+
 /// Whether `e` is a `gh` that gave no answer in time: a write it was asked for may have happened.
 pub fn timed_out(e: &anyhow::Error) -> bool {
     e.downcast_ref::<crate::kill::TimedOut>().is_some()

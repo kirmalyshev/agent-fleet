@@ -824,7 +824,7 @@ A task found done already or needless is answered, not started: the root coordin
 
 `given` also leaves out what the operator cleared, and a task whose `outcome` has been `done` for 10 minutes, or `answered` for a day (the work's `finished_at`, set by the fold and cleared when the work goes on). An answered line's `since` is the answer's time.
 
-**A task from a chat** (#2192). `agent-fleet hand-in` writes, as `agent:<host>/chat/<id>` (the last 12 letters and digits of the thread's id), a `msg.sent` to `coordinator`, kind `TASK`, `ref` `chat:<id>`; the text holds the repository, the person's words as said and, apart from them, what the chat's agent added. The fold follows it as a board task and keeps the chat on `given_work.chat`. It carries no `press:` and counts as nobody's approval. Its report is the board answer with these differences: at most 2000 characters, taken once, also with agents linked and after their work ended. Nothing is mailed to the chat, which is never up: `agent-fleet follow` reads the state for the open questions of the linked agents and for the report, and the log for a report whose task is no longer kept. They are not in the board's `given.sent`. Chat tasks are kept up to 64 of their own, beside the board's 64, past the end of their tell until the report. `hand-in` first reads `/schema` and refuses a hub that does not know `given_work.chat`; a hub from before takes such a `TASK` as a plain tell and refuses the report. No new event type or field.
+**A task from a chat** (#2192). `agent-fleet hand-in` writes, as `agent:<host>/chat/<id>` (the last 12 letters and digits of the thread's id), a `msg.sent` to `coordinator`, kind `TASK`, `ref` `chat:<id>`; the text holds the repository, the person's words as said and, apart from them, what the chat's agent added. The fold follows it as a board task and keeps the chat on `given_work.chat`. It carries no `press:` and counts as nobody's approval. Its report is the board answer with these differences: at most 2000 characters, taken once, also with agents linked and after their work ended. Nothing is mailed to the chat, which is never up: `agent-fleet follow` reads the state for the open questions of the linked agents and for the report, and the log for a report whose task is no longer kept. They are not in the board's `given.sent`. `follow` tells only what waits on the operator: an ask of a linked agent or task, or a card that passes one on; it waits on `/events/stream` and reads the state after an event that can be news. Words may come from the standard input (`hand-in -`, `tell … -`, `ask withdraw --answer -`). A chat calls a task off with a `CHANGES` tell to `coordinator` naming it; the CLI refuses that for a reported task, with the report. `hand-in` takes no thread id where a pane mark is set (#2227). Chat tasks are kept up to 64 of their own, beside the board's 64, past the end of their tell until the report. `hand-in` first reads `/schema` and refuses a hub that does not know `given_work.chat`; a hub from before takes such a `TASK` as a plain tell and refuses the report. No new event type or field.
 
 **The work of a board task.** The `TASK`'s event id names it, and so does the `press:` ref it
 carries (#1971). A `msg.sent` of kind `GO` whose
@@ -1642,6 +1642,9 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `resource.released`; a host starting to watch a lock first releases it in full, so nothing it
   missed while down survives. The host only reads: the scripts keep doing the locking.
 
+  `agent-fleet run --heavy --list` prints what runs, who waits and what holds the next one. The
+  ticket of a waiter that was stopped is set aside (`heavy.left/`) until 5 minutes after its last look (each look stamps the ticket): it admits nothing
+  and blocks nobody, and the same command from the same tree takes its place back.
   `agent-fleet run --heavy` queues on one machine-wide lock of this shape: `<data root>/heavy`,
   next to `instances/`, shared by every fleet instance on the machine, which its host reports as
   `heavy` whenever the machine's root fleet.toml — the default instance's config dir — sets
@@ -4083,7 +4086,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    (with `prs` on) reads the same of the default branch of each connected repository whose
    effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
    the last green, the first and newest failed commit and the jobs waited for, again only for a new episode or once the tell has left
-   the mail.
+   the mail. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
+   last green run, scheduled or by hand (`workflow_dispatch`), rings the same agents once; so do three finished runs in a
+   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge.
 7. `mergeable` is not `CONFLICTING` (`UNKNOWN` is read again 5 times, 6 s apart, then let through:
    GitHub refuses a conflicting merge itself), or the conflict is only in built files and is
    rebuilt (#1459). A repository opts in with `.agent-fleet/rebuild.sh` on its base branch:
