@@ -160,6 +160,17 @@ pub(crate) fn resume_command(kind: &str, session: &str) -> String {
     format!("{kind} {word} {session}")
 }
 
+pub(crate) fn can_resume(kind: &str) -> bool {
+    Program::of(kind).is_some_and(|p| p.start.resume.is_some())
+}
+
+/// The session `args` resume, as the program's own line says it.
+pub(crate) fn resumed<'a>(kind: &str, args: &'a [String]) -> Option<&'a str> {
+    let word = Program::of(kind)?.start.resume_word;
+    let pair = args.windows(2).find(|w| w[0] == word)?;
+    Some(&pair[1])
+}
+
 /// Whether the program can hand the coordinator's role to a fresh session of itself.
 pub(crate) fn rotates(kind: Option<&str>) -> bool {
     kind.and_then(Program::of)

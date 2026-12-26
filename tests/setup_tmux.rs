@@ -46,7 +46,10 @@ impl Home {
         let bin = self.at("bin");
         let mut c = Command::new(program);
         c.env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin{tmux}", bin.display()))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin:/usr/sbin{tmux}", bin.display()),
+            )
             .env("HOME", self.at("h"))
             .env("AGENT_FLEET_CONFIG_DIR", self.at("cfg"))
             .env("AGENT_FLEET_HOME", self.at("data"))
@@ -93,11 +96,15 @@ fn git(dir: &Path, args: &[&str]) {
 /// no tmux here.
 fn tmux_machine() -> Option<Home> {
     if Command::new("tmux").arg("-V").output().is_err() {
-        eprintln!("skipped: no tmux");
+        assert!(
+            std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+            "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
+        );
+        eprintln!("tmux unavailable: skipped");
         return None;
     }
     // A short folder: tmux's socket path has a limit.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .unwrap()

@@ -6,10 +6,11 @@ import type {AddressInfo} from 'node:net';
 import {after, before} from 'node:test';
 import type {Browser, BrowserContextOptions, Page} from 'playwright';
 import {engine, isWebKit} from './engine.ts';
+import {fontAt} from './fontFiles.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
-/** `answers` gives the body for a path such as `/board`; `undefined` is a 404. */
+/** `answers` gives the body for a path such as `/board`; `undefined` is a 404, and `false` one even for a path with a default. */
 export function fakeHub(answers: (path: string, query?: URLSearchParams) => unknown) {
   const page = read('../../src/board-next.html');
   const csp = read('../../src/board-csp.txt');
@@ -17,6 +18,9 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
   const server = createServer((request, reply) => {
     const {pathname, searchParams} = new URL(request.url!, 'http://hub');
     if (pathname === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
+    // The fonts, not among the data a test counts.
+    const font = fontAt(pathname);
+    if (font) return reply.writeHead(200, {'content-type': 'font/woff2'}).end(font);
     asked.push(pathname);
     // Only a script stands in for one: a test may answer every `/board…` path with its board.
     const script = (path: string) => {
@@ -28,7 +32,8 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
     if (pathname === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-term.js'));
     // A tab asks for it beside `/board`; a test that does not care gets an empty list. The sign-in
     // page asks for the fleet's name.
-    const body = answers(pathname, searchParams) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : pathname === '/ui/fleet' ? {} : undefined);
+    const given = answers(pathname, searchParams);
+    const body = given === false ? undefined : given ?? (pathname === '/tokens' ? null : pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : pathname === '/ui/fleet' ? {} : undefined);
     if (body === undefined) return reply.writeHead(404).end();
     return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(body));
   });

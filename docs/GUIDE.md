@@ -629,6 +629,12 @@ tasks included. A lead's row holds the rows of the leads under it. A reviewer's 
 row. A `*` marks a partial total, and the lines under the tables say why. Claude Code and Codex are the
 programs counted so far.
 
+The board shows the same counts, once there are any: on each task, its output and all input over
+the 90 days kept; under a lead's row on the Agents tab, the lead and its team over the last 7
+days; and on the Stats tab the card **Tokens**, over the period picked there (all time is the 90
+days kept). A paired phone and an older hub have no card. `unknown` stands where nothing could be
+counted, never 0.
+
 ### What the cleanups freed
 
 The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
@@ -763,7 +769,20 @@ become the attempts new writers name.
 A refusal for a missing `re` says the writer predates task attempts; a spooled `task done` from
 such a writer lands in `spool.rejected.jsonl` and is lost, so update every writer before the hub.
 
-**Linux, systemd `--user`.** `Restart=on-failure` restarts on any non-zero exit, 75 included.
+**A new fleet on Linux** can have these made for it: `agent-fleet setup --service` asks for your yes
+(without a terminal: `--agreed services`), writes units for the hub, the host and, with tmux, its
+server, with the `PATH` of your login shell, and turns lingering on, so that all your services start
+with the computer. A unit that stops after five faults in five minutes stays down, and `setup
+--check` names it. `setup --remove` takes away the units it wrote and you did not change. herdr's
+server is not a service yet, and an agent that herdr brings back after a restart runs without the
+fleet's settings. A fleet that already runs is not moved. Where `systemd-oomd` runs, it can still
+end a whole service at once. All of them, and so every agent, end when your user's service manager
+(`user@<uid>.service`) ends, and systemd does not start that one again by itself: a new sign-in, a
+restart of the computer or `sudo systemctl start user@<uid>.service` does. With tmux only its unit
+starts the server: the host waits for it, a spawn asked meanwhile waits too and is refused, with the
+command, while the unit is down.
+
+**By hand, systemd `--user`.** `Restart=on-failure` restarts on any non-zero exit, 75 included.
 Put both files in `~/.config/systemd/user/`. `%h` is your home directory; take the socket and
 session from `herdr session list`.
 
@@ -924,6 +943,11 @@ of control groups (v1 or hybrid), and on macOS, there is no limit, and `setup` a
 so. A manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the
 kernel itself to end it whole (`memory.oom.group`).
 
+A command ended for memory shows only `Killed` and exit 137, so `hook unread` tells the agent at
+its next tool call: a limit ended it, run it smaller or in parts. It names the agent's own limit
+when the kernel says that one ran out. A background command gets no hook of its own when it ends:
+its word comes with the next tool call. The tasks limit ends no command: a fork in it fails.
+
 What is not covered:
 
 - commands of programs other than Claude Code, and the agent's program itself;
@@ -1009,6 +1033,7 @@ file) or to `~/.claude/settings.json`:
       "command": "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash" } ] } ],
     "PostToolUse":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook mail || true" } ] },
                           { "hooks": [ { "type": "command", "command": "agent-fleet hook unread || true" } ] } ],
+    "PostToolUseFailure": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook unread || true" } ] } ],
     "Stop":             [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "StopFailure":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "Notification":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],

@@ -850,7 +850,8 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
             static SHAPE: std::sync::Once = std::sync::Once::new();
             SHAPE.call_once(|| {
                 eprintln!(
-                    "agent-fleet host: agent.read {target}: no read.text in herdr's reply {v}"
+                    "agent-fleet host: agent.read {target}: no read.text in herdr's reply, {}",
+                    crate::cmdline::unlogged(&v.to_string())
                 )
             });
         }

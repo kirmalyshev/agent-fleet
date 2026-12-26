@@ -192,6 +192,10 @@ pub fn program_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
+pub(crate) fn user_services() -> super::UserServices {
+    super::UserServices::NotYet
+}
+
 pub fn service_files(home: &Path, _config: Option<PathBuf>, role: &str) -> Vec<(PathBuf, String)> {
     let file = home.join(format!("Library/LaunchAgents/agent-fleet.{role}.plist"));
     let start = format!("launchctl load '{}'", file.display());
@@ -271,13 +275,17 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
 pub(crate) mod groups {
     use anyhow::{Result, bail};
 
-    use crate::platform::GroupLimits;
+    use crate::platform::{GroupLimits, SliceMemory};
 
     const NONE: &str = "macOS has no limits for groups of processes";
 
     /// No groups here: the line is never written.
     pub(crate) fn shell_view() -> (&'static str, &'static str) {
         ("", "")
+    }
+
+    pub(crate) fn slice_memory(_slice: &str) -> Option<SliceMemory> {
+        None
     }
 
     pub(crate) fn unavailable() -> Option<String> {

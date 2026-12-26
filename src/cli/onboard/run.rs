@@ -18,12 +18,15 @@ use crate::lock;
 pub(crate) enum Agreed {
     /// The fleet's agents work without a question before each step.
     WorkWithoutAsking,
+    /// The hub, the host and tmux's server are services that start with the computer.
+    Services,
 }
 
 impl Agreed {
     fn word(self) -> &'static str {
         match self {
             Agreed::WorkWithoutAsking => "work-without-asking",
+            Agreed::Services => "services",
         }
     }
 }
@@ -173,6 +176,34 @@ pub(crate) struct Wrote {
     pub blake2s: String,
 }
 
+impl Wrote {
+    pub(super) fn of(file: &Path) -> Result<Self> {
+        let blake2s = sum(file).with_context(|| format!("read {}", file.display()))?;
+        Ok(Wrote {
+            file: file.to_path_buf(),
+            blake2s,
+        })
+    }
+
+    /// Whether the file is as `setup` left it.
+    pub(super) fn unchanged(&self) -> bool {
+        sum(&self.file).is_some_and(|s| s == self.blake2s)
+    }
+}
+
+/// The services `setup` made (#1901).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Services {
+    #[serde(default)]
+    pub units: Vec<Wrote>,
+    /// The `PATH` written into them.
+    #[serde(default)]
+    pub path: String,
+    /// `setup` turned on that the user's services start with the computer.
+    #[serde(default)]
+    pub linger: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Record {
     #[serde(default)]
@@ -181,6 +212,8 @@ pub(crate) struct Record {
     pub yes: Vec<Yes>,
     #[serde(default)]
     pub settings: Vec<Wrote>,
+    #[serde(default)]
+    pub services: Services,
     /// What a later binary added: kept through a save.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
@@ -229,6 +262,22 @@ impl Record {
         self.run = run;
         true
     }
+}
+
+pub(super) fn services(data_dir: &Path) -> Result<Services> {
+    Ok(Record::load(data_dir)?.services)
+}
+
+pub(super) fn change_services(data_dir: &Path, with: impl FnOnce(&mut Services)) -> Result<()> {
+    Record::change(data_dir, |r| with(&mut r.services))
+}
+
+/// Whether the person said yes to `what` in a run before.
+pub(super) fn said_yes(data_dir: &Path, what: Agreed) -> Result<bool> {
+    Ok(Record::load(data_dir)?
+        .yes
+        .iter()
+        .any(|y| y.what == what.word()))
 }
 
 fn sum(file: &Path) -> Option<String> {
@@ -323,11 +372,10 @@ impl Journal {
     /// The listed settings files that are still as `setup` left them.
     pub(crate) fn unchanged(&self) -> Result<Vec<PathBuf>> {
         let record = Record::load(&self.data_dir)?;
-        let same = |w: &Wrote| sum(&w.file).is_some_and(|s| s == w.blake2s);
         Ok(record
             .settings
             .into_iter()
-            .filter(same)
+            .filter(Wrote::unchanged)
             .map(|w| w.file)
             .collect())
     }

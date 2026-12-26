@@ -85,6 +85,16 @@ pub(crate) struct Memory {
     pub swap_total: u64,
 }
 
+/// What a slice of agents' commands says of its memory, each file's text as it is.
+pub(crate) struct SliceMemory {
+    /// `memory.events` and `memory.events.local`.
+    pub events: String,
+    pub local: String,
+    /// Its `memory.max`, and that of the group of all agents.
+    pub max: String,
+    pub all_max: String,
+}
+
 /// What one group of processes may hold (`groups`, #2216). `None`: not limited.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct GroupLimits {
@@ -185,6 +195,21 @@ pub(crate) use os::services;
 /// The service files a person may have written for the hub or the host (`role`), as the guide
 /// has them, and the command that starts the one of each. `config` is `$XDG_CONFIG_HOME`.
 pub(crate) use os::service_files;
+
+/// Whether `setup` makes services of the user on this platform, and can here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum UserServices {
+    Here,
+    /// This platform has them, and `setup` does not make them yet.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    NotYet,
+    /// The system runs no service manager, as in a container.
+    Absent,
+    /// It runs one, and this user's does not answer.
+    NoManager,
+}
+pub(crate) use os::user_services;
 
 pub(crate) use os::memory;
 
