@@ -82,6 +82,34 @@ pub(crate) fn doctor_config(dir: &Path) -> Result<DoctorConfig> {
     Ok(c)
 }
 
+/// `[log]` in the machine's fleet.toml: the hub's and the host's own log file (#2272).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LogConfig {
+    /// Write `log/<hub|host>.log` in the data dir. Off by default.
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub file: bool,
+    /// A part is renamed once it is this large; one old part is kept.
+    pub max_mb: u64,
+    /// Neither part is kept longer than this.
+    pub keep_days: u64,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        LogConfig {
+            file: false,
+            max_mb: 10,
+            keep_days: 7,
+        }
+    }
+}
+
+/// The machine's `[log]`, or its defaults when there is no fleet.toml.
+pub(crate) fn log_config(dir: &Path) -> Result<LogConfig> {
+    Ok(machine(dir)?.map(|m| m.log).unwrap_or_default())
+}
+
 /// The machine's `[hub]`, or its defaults when there is no fleet.toml.
 pub fn hub_config(dir: &Path) -> Result<HubConfig> {
     Ok(machine(dir)?.map(|m| m.hub).unwrap_or_default())
@@ -425,10 +453,15 @@ impl TickConfig {
 
 #[derive(Deserialize)]
 struct Machine {
+    /// Raw for the same reason as `watch_prs` (`prices_override`).
+    #[serde(default)]
+    prices: Option<toml::Value>,
     #[serde(default)]
     repos: BTreeMap<String, PathBuf>,
     #[serde(default)]
     hub: HubConfig,
+    #[serde(default)]
+    log: LogConfig,
     #[serde(default)]
     tells: TellsConfig,
     #[serde(default)]
@@ -631,6 +664,11 @@ pub fn watch_prs(dir: &Path) -> Result<WatchPrs> {
             .try_into()
             .with_context(|| file(dir).display().to_string()),
     }
+}
+
+/// The machine's `[prices]`: its own rows of the price table (`prices::Table::load`).
+pub fn prices_override(dir: &Path) -> Result<Option<toml::Value>> {
+    Ok(machine(dir)?.and_then(|m| m.prices))
 }
 
 /// The `kind` of each `[forge."owner/repo"]` of the machine's file. A key of one kind alone is read
@@ -838,6 +876,14 @@ pub(crate) async fn note_flags(
     let held = crate::lock::lock_file(&lock, wait, "another host of this instance").await?;
     crate::files::write_private(data_dir, SERVED, &serde_json::to_vec(flags)?)?;
     Ok(held)
+}
+
+/// Whether a host of this instance is proved to run on this computer: it holds the lock of its
+/// flags for as long as it runs. A free lock proves nothing: a host of 0.1.2 takes none, and one
+/// that could not note its flags goes on without it.
+pub(crate) fn host_runs(data_dir: &Path) -> Result<bool> {
+    let lock = data_dir.join("served-repos.lock");
+    Ok(lock.exists() && crate::lock::try_lock(&lock)?.is_none())
 }
 
 /// The checkouts the host of this instance serves, as another process reads them: `[repos]`

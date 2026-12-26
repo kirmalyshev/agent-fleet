@@ -147,6 +147,10 @@ pub(crate) struct Facts {
 
 pub(crate) const FACTS: Facts = os::FACTS;
 
+/// The user who holds the TCP connection from `peer` to `local`, both ends on this machine;
+/// `None` when this system does not say, or has no such connection.
+pub(crate) use os::peer_user;
+
 /// Every process on this machine at one moment. Empty where it cannot be read.
 pub(crate) use os::processes;
 

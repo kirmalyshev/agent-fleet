@@ -57,8 +57,9 @@ impl HubSocket {
 /// ended: also by `SIGKILL`, where no `drop` runs (#1901, #2395). An `sh` reads a pipe that only
 /// this program holds, so the pipe ends when the program does, and dropping this closes it too.
 /// It ends each process named, if the number is still the one that started when it was named,
-/// then each tmux server by its socket, then removes each folder.
-#[allow(dead_code)] // Not every test binary names all three.
+/// then runs each `dev down --release` named, then ends each tmux server by its socket, then
+/// removes each folder.
+#[allow(dead_code)] // Not every test binary names every kind.
 pub struct Watch {
     sh: Option<Child>,
     /// Waited for once the watcher has ended them, so that none stays a zombie.
@@ -68,11 +69,13 @@ pub struct Watch {
 const WATCH: &str = r#"
 # Unquoted, to squeeze the spaces: compared with a value `read` has trimmed.
 born() { echo $(ps -o lstart= -p "$1" 2>/dev/null); }
-pids= servers= folders= nl='
+pids= devs= servers= folders= nl='
 '
+tab=$(printf '\t')
 while IFS=' ' read -r what value; do
   case $what in
     process) b=$(born "$value"); [ -n "$b" ] && pids="$pids$value $b$nl" ;;
+    dev) case "$nl$devs" in *"$nl$value$nl"*) ;; *) devs="$devs$value$nl" ;; esac ;;
     tmux) servers="$servers$value$nl" ;;
     folder) folders="$folders$value$nl" ;;
     end) break ;;
@@ -92,6 +95,20 @@ for pid in $killed; do
     n=$((n + 1)); sleep 0.05
   done
 done
+# A test's own `dev down`, for what `dev up` started and the test has no number of. Only while
+# the repository, its HOME and its data dir are all there, each given outright: with one gone,
+# `dev` could fall back to a person's own fleet.
+while IFS=$tab read -r exe repo home; do
+  [ -n "$exe" ] && [ -d "$repo" ] && [ -d "$home" ] && [ -d "$home/data" ] || continue
+  (
+    cd "$repo" || exit
+    unset AGENT_FLEET_INSTANCE
+    HOME="$home" AGENT_FLEET_HOME="$home/data" AGENT_FLEET_DEV_SHARED="$home/shared" \
+      "$exe" dev down --release </dev/null
+  )
+done <<EOF
+$devs
+EOF
 # A tmux server one of them was starting may not listen yet.
 [ -n "$killed" ] && [ -n "$servers" ] && sleep 1
 # By the socket's whole path: with `-L`, tmux goes to `/tmp` when the folder is gone, and would
@@ -136,6 +153,13 @@ impl Watch {
     pub fn keep(&self, child: Child) {
         self.process(child.id());
         self.kept.lock().unwrap().push(child);
+    }
+
+    /// A repository of this test's own where it runs `dev up`: `exe dev down --release` is run
+    /// there, with `home` as HOME and `home/data` as the data dir.
+    pub fn dev(&self, exe: &Path, repo: &Path, home: &Path) {
+        let all = [exe, repo, home].map(|p| p.to_str().unwrap()).join("\t");
+        self.say("dev", &all);
     }
 
     /// The server of the socket at this whole path, whether it runs yet or not.

@@ -54,6 +54,19 @@ pub fn open_prs_now(repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
     github::open_prs_now(&github::bin(), repo, mine)
 }
 
+/// The open PRs `dev prs` shows of `repo`: its forge's, none where it has none or one the fleet
+/// cannot ask.
+pub async fn open_prs_listed(repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    match to_ask(repo) {
+        Forge::GitHub => open_prs_now(repo, mine),
+        Forge::None => Ok(Vec::new()),
+        Forge::Elsewhere => match sources().onedev(repo)? {
+            Some(server) => server.open_prs(mine).await,
+            None => Ok(Vec::new()),
+        },
+    }
+}
+
 /// The open PR `n` of `repo`.
 pub async fn open_pr(gh: &str, repo: &str, n: u64) -> Result<OpenPr> {
     github::open_pr(gh, repo, n).await
@@ -261,7 +274,7 @@ async fn onedev_looked(
         Ok((branch, warning)) => {
             out.extend(warning.map(|w| (true, repo.clone(), w)));
             let what = format!(
-                "OneDev answers and the token signs in{branch}. The fleet reads nothing else there yet: it opens, reviews and merges no pull request. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
+                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests; the fleet opens, reviews and merges none yet. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
             );
             (false, what)
         }
@@ -271,14 +284,21 @@ async fn onedev_looked(
     out
 }
 
+fn onedev_server(
+    entry: &crate::fleet_config::ForgeServer,
+    home: Option<&Path>,
+) -> Result<onedev::Server> {
+    let (Some(url), Some(token_file)) = (&entry.url, &entry.token_file) else {
+        bail!("its [forge] entry needs url (server and project) and token_file");
+    };
+    onedev::Server::new(url, token_file, home)
+}
+
 async fn onedev_checked(
     entry: &crate::fleet_config::ForgeServer,
     home: Option<&Path>,
 ) -> Result<(String, Option<String>)> {
-    let (Some(url), Some(token_file)) = (&entry.url, &entry.token_file) else {
-        bail!("its [forge] entry needs url (server and project) and token_file");
-    };
-    let server = onedev::Server::new(url, token_file, home)?;
+    let server = onedev_server(entry, home)?;
     let found = server.check().await?;
     let open_to_others = std::fs::metadata(server.token_file())
         .is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0);
@@ -312,6 +332,19 @@ impl Sources {
             // An entry that cannot be read is not no entry.
             Err(_) => Some(Forge::Elsewhere),
         }
+    }
+
+    /// The server of `repo`'s entry of kind `onedev`, when it has one.
+    fn onedev(&self, repo: &str) -> Result<Option<onedev::Server>> {
+        let Some(dir) = self.config_dir.as_deref() else {
+            return Ok(None);
+        };
+        let entries = crate::fleet_config::onedev_entries(dir)?;
+        let Some((_, entry)) = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo)) else {
+            return Ok(None);
+        };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        onedev_server(entry, home.as_deref()).map(Some)
     }
 
     fn connected(&self) -> BTreeMap<String, PathBuf> {
