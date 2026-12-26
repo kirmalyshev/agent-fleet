@@ -31,9 +31,10 @@ test('it waits for every file that was uploading then, and a later Enter for wha
   assert.deepEqual(second.held, {waits: ['late'], queue: [enter, typed('y')]});
 });
 
-test('Escape and Ctrl+C take the Enter back, and no later Enter submits', () => {
+test('Escape and Ctrl+C take the Enter back and go no further, the next one does, and no later Enter submits', () => {
   for (const key of ['\x1b', '\x03']) {
-    assert.deepEqual(after(['\r', 'a', '\r', key], ['f']), {held: null, send: [typed('a'), typed(key)]});
+    assert.deepEqual(after(['\r', 'a', '\r', key], ['f']), {held: null, send: [typed('a')]});
+    assert.deepEqual(after(['\r', key, key], ['f']), {held: null, send: [typed(key)]});
   }
   assert.deepEqual(letGo(after(['\r', 'a', '\r'], ['f']).held), [typed('a')]);
 });

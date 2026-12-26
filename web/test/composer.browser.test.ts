@@ -595,17 +595,23 @@ test1440('Enter waits for the file that uploads, then goes after its path, with 
   await page.locator('[data-held-enter]').waitFor({state: 'detached'});
 });
 
-test1440('Escape takes the held Enter back, and the file still goes with no Enter', async page => {
-  const {pane, sent, enter, uploaded} = await uploadingA(page);
-  await enter();
-  await page.keyboard.press('Escape');
-  await arrived(pane.said, 3);
-  assert.deepEqual(sent(), ['x', 'y', '\x1b']);
-  uploaded();
-  await arrived(pane.said, 4);
-  await page.waitForTimeout(200);
-  assert.deepEqual(sent(), ['x', 'y', '\x1b', 'file']);
-});
+for (const [name, key, byte] of [['Escape', 'Escape', '\x1b'], ['Ctrl+C', 'Control+c', '\x03']]) {
+  test1440(`${name} takes the held Enter back and goes no further, the next one goes, and the file still goes with no Enter`, async page => {
+    const {pane, sent, enter, uploaded} = await uploadingA(page);
+    await enter();
+    await page.keyboard.press(key);
+    await arrived(pane.said, 2);
+    await page.locator('[data-held-enter]').waitFor({state: 'detached'});
+    await page.waitForTimeout(200);
+    assert.deepEqual(sent(), ['x', 'y']);
+    await page.keyboard.press(key);
+    await arrived(pane.said, 3);
+    uploaded();
+    await arrived(pane.said, 4);
+    await page.waitForTimeout(200);
+    assert.deepEqual(sent(), ['x', 'y', byte, 'file']);
+  });
+}
 
 test1440('removing the file takes the held Enter back', async page => {
   const {pane, sent, enter} = await uploadingA(page);

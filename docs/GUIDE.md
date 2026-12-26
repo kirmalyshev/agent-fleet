@@ -1429,7 +1429,8 @@ off, a message left unsent in it is offered once above its terminal, to paste or
 Shift+Enter in the terminal makes a new line in a program whose input box takes one (`newline` in
 [EXTENDING](EXTENDING.md#an-agent-program)).
 Enter pressed in the terminal while a file uploads waits for the file's path, with what is typed
-after it behind it. Escape, Ctrl+C or removing the file takes that Enter back, and an upload that
+after it behind it. Escape, Ctrl+C or removing the file takes that Enter back (such an Escape or
+Ctrl+C does that alone: the program does not get it), and an upload that
 fails sends none.
 
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that

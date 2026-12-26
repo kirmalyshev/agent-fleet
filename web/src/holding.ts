@@ -6,7 +6,7 @@ import type {Input} from './panes.ts';
 export type Held = {waits: string[]; queue: Input[]} | null;
 
 const isEnter = (input: Input) => input.type === 'text' && input.text === '\r';
-/** Escape and Ctrl+C take the held Enter back. */
+/** Escape and Ctrl+C take the held Enter back, and that is all they do then (#2093). */
 const isCancel = (input: Input) => input.type === 'text' && (input.text === '\x1b' || input.text === '\x03');
 
 /**
@@ -18,7 +18,8 @@ export const letGo = (held: Held): Input[] => held?.queue.filter(input => !isEnt
 /** `input` typed while the files `uploading` are on their way: what goes now, and what is held. */
 export function typedInto(held: Held, input: Input, uploading: string[]): {held: Held; send: Input[]} {
   if (!held) return isEnter(input) && uploading.length ? {held: {waits: uploading, queue: [input]}, send: []} : {held, send: [input]};
-  if (isCancel(input)) return {held: null, send: [...letGo(held), input]};
+  // Not to the program too: there an Escape stops the running turn, and Ctrl+C clears the line.
+  if (isCancel(input)) return {held: null, send: letGo(held)};
   return {held: {...held, queue: [...held.queue, input]}, send: []};
 }
 
