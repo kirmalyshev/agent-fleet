@@ -671,7 +671,7 @@ function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Boa
       <WaitsForOthers others={goal.others} />
       {isReword && <Reword goal={goal} token={token} onClose={() => setReword(false)} />}
       <Tasks tasks={goal.tasks} lead={goal.lead} board={board} paneOf={paneOf} now={now} goal={isEnded ? undefined : goal.id} token={token} />
-      <GoalDecisions project={goal.project} decisions={goal.decisions} all={goal.decisionsAll} token={token} />
+      <GoalDecisions project={goal.project} decisions={goal.decisions} all={goal.decisionsAll} failed={goal.decisionsFailed} token={token} />
     </VStack>
   );
 }

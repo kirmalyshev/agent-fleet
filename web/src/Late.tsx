@@ -22,12 +22,15 @@ export function useInboxGoals(board: Board, token: string, skew: number) {
   const {late, error} = useLate(!!board.goals);
   const {goals} = board;
   const proposed = goals?.counts.proposed ?? 0;
-  const count = (goals?.waiting.length ?? 0) + (goals?.fresh.length ?? 0) + (goals?.noted.length ?? 0) + proposed;
+  // Decisions that cannot be read are a line in the Inbox too: it is not empty then.
+  const failed = !!goals?.decisionsFailed;
+  const count = (goals?.waiting.length ?? 0) + (goals?.fresh.length ?? 0) + (goals?.noted.length ?? 0) + proposed + Number(failed);
   return {
     count,
     /** Things on goals that wait for the person. */
     waiting: goals?.waiting.length ?? 0,
     proposed,
+    failed,
     sections: !goals || !count ? null : late ? <late.GoalsInbox goals={goals} token={token} now={Date.now() + skew} /> : <Loading what="Goals" error={error} />,
     under: (given: Given) => (given.goal && late ? <late.GivenGoalLine given={given} goal={given.goal} goals={goals!} token={token} /> : null),
   };
