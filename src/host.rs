@@ -5085,6 +5085,11 @@ pub(crate) mod tests {
             ("PostToolUse", None, "agent-fleet hook mail || true"),
             ("PostToolUse", None, "agent-fleet hook unread || true"),
             (
+                "PostToolUseFailure",
+                None,
+                "agent-fleet hook unread || true",
+            ),
+            (
                 "PreToolUse",
                 Some("Bash|exec"),
                 "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash",

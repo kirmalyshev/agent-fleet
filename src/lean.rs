@@ -66,10 +66,10 @@ fn fleet_hooks(config_root: &Path) -> Value {
     ] {
         hooks.insert(ev.into(), cmd("agent-fleet hook signal || true"));
     }
-    hooks.insert(
-        "PostToolUse".into(),
-        cmd(&guard("agent-fleet hook unread || true")),
-    );
+    // A tool call that failed runs only the second (2.1.358).
+    for ev in ["PostToolUse", "PostToolUseFailure"] {
+        hooks.insert(ev.into(), cmd(&guard("agent-fleet hook unread || true")));
+    }
     hooks.insert(
         "PreToolUse".into(),
         json!([{ "matcher": "Bash|exec", "hooks": [{ "type": "command", "command": guard("agent-fleet hook bash") }] }]),
@@ -1071,11 +1071,12 @@ mod tests {
                 "{ev}"
             );
         }
-        assert!(
-            fleet["hooks"]["PostToolUse"]
-                .to_string()
-                .contains("hook unread")
-        );
+        for ev in ["PostToolUse", "PostToolUseFailure"] {
+            assert!(
+                fleet["hooks"][ev].to_string().contains("hook unread"),
+                "{ev}"
+            );
+        }
         assert!(
             fleet["hooks"]["PreToolUse"]
                 .to_string()

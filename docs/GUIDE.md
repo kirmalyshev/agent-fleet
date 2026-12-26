@@ -916,6 +916,11 @@ of control groups (v1 or hybrid), and on macOS, there is no limit, and `setup` a
 so. A manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the
 kernel itself to end it whole (`memory.oom.group`).
 
+A command ended for memory shows only `Killed` and exit 137, so `hook unread` tells the agent at
+its next tool call: a limit ended it, run it smaller or in parts. It names the agent's own limit
+when the kernel says that one ran out. A background command gets no hook of its own when it ends:
+its word comes with the next tool call. The tasks limit ends no command: a fork in it fails.
+
 What is not covered:
 
 - commands of programs other than Claude Code, and the agent's program itself;
@@ -1001,6 +1006,7 @@ file) or to `~/.claude/settings.json`:
       "command": "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash" } ] } ],
     "PostToolUse":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook mail || true" } ] },
                           { "hooks": [ { "type": "command", "command": "agent-fleet hook unread || true" } ] } ],
+    "PostToolUseFailure": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook unread || true" } ] } ],
     "Stop":             [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "StopFailure":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "Notification":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],

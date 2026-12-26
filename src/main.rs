@@ -362,8 +362,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         paths,
                         cli.hub.as_deref(),
                         cli.token_file.as_deref(),
-                        &cli.project,
-                        &host_name(&cli),
+                        signal::Here {
+                            project: &cli.project,
+                            host: &host_name(&cli),
+                            config_dir: crate::fleet_config::machine_dir(&cli.instance).as_deref(),
+                        },
                         &input,
                         |k| std::env::var(k).ok(),
                     )

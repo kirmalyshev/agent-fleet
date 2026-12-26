@@ -561,11 +561,15 @@ pub async fn unread_hook(
     paths: &Paths,
     hub: Option<&str>,
     token_file: Option<&Path>,
-    project: &str,
-    host: &str,
+    here: Here<'_>,
     input: &str,
     var: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
+    let Here {
+        project,
+        host,
+        config_dir,
+    } = here;
     // Outside Claude Code (a devin wired the same settings) there is no claude to read for.
     if var("CLAUDECODE").is_none_or(|v| v.is_empty()) {
         return None;
@@ -575,7 +579,10 @@ pub async fn unread_hook(
         return None;
     }
     let stamp = unread_stamp(paths, &var("HERDR_PANE_ID")?);
-    if fresh(&stamp) {
+    // After a failed tool call Claude Code runs this hook as `PostToolUseFailure`, and takes
+    // only an answer that says so. A failure is looked at at once.
+    let failed = input["hook_event_name"] == FAILURE_EVENT;
+    if !failed && fresh(&stamp) {
         return None;
     }
     let (agent, program) = tokio::time::timeout(HOOK_BUDGET, who_with(host, var))
@@ -584,26 +591,55 @@ pub async fn unread_hook(
     if program != "claude" {
         return None;
     }
-    let token = cli_token(paths, token_file)?;
-    let client = crate::client::Client::new(
-        hub.map(str::to_string)
-            .unwrap_or_else(|| paths.hub_url())
-            .as_str(),
-        token,
-        paths.spool(),
-    );
+    // Read on this machine: a hub that does not answer keeps it from nobody.
+    let ended = crate::limits::word(config_dir, &paths.dir, &agent);
     let me = Actor {
         kind: ActorKind::Agent,
         id: agent,
     };
-    let lock = unread_lock(paths, &me.id);
-    let handed = handed_file(paths, &me.id);
-    let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
-    let out = unread_with(&client, &me, project, &lock, &handed, transcript).await;
+    let tells = async {
+        let token = cli_token(paths, token_file)?;
+        let client = crate::client::Client::new(
+            hub.map(str::to_string)
+                .unwrap_or_else(|| paths.hub_url())
+                .as_str(),
+            token,
+            paths.spool(),
+        );
+        let lock = unread_lock(paths, &me.id);
+        let handed = handed_file(paths, &me.id);
+        let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
+        unread_with(&client, &me, project, &lock, &handed, transcript).await
+    };
+    let mut out = tells.await;
     if out.is_none() {
         let _ = std::fs::write(&stamp, "");
     }
-    out
+    if let Some(word) = ended {
+        out = Some(with_context(out, &word.text));
+        word.told();
+    }
+    match failed {
+        true => out.map(|o| named(&o, FAILURE_EVENT)),
+        false => out,
+    }
+}
+
+const FAILURE_EVENT: &str = "PostToolUseFailure";
+
+/// The hook's answer `out` as one of `event`.
+fn named(out: &str, event: &str) -> String {
+    let mut v: Value = serde_json::from_str(out).unwrap_or_default();
+    v["hookSpecificOutput"]["hookEventName"] = event.into();
+    v.to_string()
+}
+
+/// What `hook unread` is told of where it runs.
+pub struct Here<'a> {
+    pub project: &'a str,
+    pub host: &'a str,
+    /// The machine's fleet.toml, for the numbers of its limits.
+    pub config_dir: Option<&'a Path>,
 }
 
 /// The statusline's own signal: `context_window.used_percentage` at CONTEXT_FULL_PCT or more,
@@ -969,6 +1005,17 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_after_a_failed_call_names_that_event_and_keeps_its_text() {
+        let out = with_context(None, "word");
+        let v: Value = serde_json::from_str(&named(&out, FAILURE_EVENT)).unwrap();
+        assert_eq!(
+            v["hookSpecificOutput"]["hookEventName"],
+            "PostToolUseFailure"
+        );
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], "word");
+    }
+
+    #[test]
     fn unread_output_is_post_tool_use_additional_context_with_the_acks() {
         let (_, b, es) = tell_to_b("push gated: wait for review");
         let s = fold(&es);
@@ -1275,6 +1322,14 @@ mod tests {
         task.abort();
     }
 
+    fn here() -> Here<'static> {
+        Here {
+            project: "p",
+            host: "h",
+            config_dir: None,
+        }
+    }
+
     #[tokio::test]
     async fn a_hook_outside_claude_code_never_asks_herdr() {
         // A devin wires `hook unread` too (#583): it must cost no herdr call per tool (#593).
@@ -1297,7 +1352,7 @@ mod tests {
         };
         let asked = || tokio::time::timeout(Duration::from_millis(200), herdr.accept());
         assert!(
-            unread_hook(&paths, None, None, "p", "h", "{}", env(false))
+            unread_hook(&paths, None, None, here(), "{}", env(false))
                 .await
                 .is_none()
         );
@@ -1305,14 +1360,14 @@ mod tests {
         // A Claude Code subagent (its input has `agent_id`) never takes the pane agent's tells.
         let sub = r#"{"hook_event_name":"PostToolUse","agent_id":"sub1"}"#;
         assert!(
-            unread_hook(&paths, None, None, "p", "h", sub, env(true))
+            unread_hook(&paths, None, None, here(), sub, env(true))
                 .await
                 .is_none()
         );
         assert!(asked().await.is_err(), "a subagent's tool call asked herdr");
         // Under Claude Code it does ask: the seam reaches herdr.
         let (_, got) = tokio::join!(
-            unread_hook(&paths, None, None, "p", "h", "{}", env(true)),
+            unread_hook(&paths, None, None, here(), "{}", env(true)),
             asked()
         );
         assert!(got.is_ok(), "a claude's tool call never asked herdr");

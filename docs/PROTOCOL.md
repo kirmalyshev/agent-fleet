@@ -2523,7 +2523,8 @@ none, outside herdr or on any error it prints nothing and exits 0.
 queued tell reaches a busy `claude` only at its turn boundary, and a turn can last minutes: at
 each tool call the hook reads the hub's `/state` once (1 s cap), and if the pane's agent (found as
 `hook signal` finds it) is a `claude` with unread tells, it prints them as
-`hookSpecificOutput.additionalContext` (`hookEventName: PostToolUse`), the oldest first and at
+`hookSpecificOutput.additionalContext` (`hookEventName`: the hook's own, `PostToolUse`, or
+`PostToolUseFailure` after a failed call, where it is wired too), the oldest first and at
 most 8000 bytes, since Claude Code keeps only a 2 KB preview of a hook's output over about 10 KB.
 Printed is not read (#1270): the harness also drops the text of a call it moved to the background.
 The hook keeps what it printed in `unread.handed.<agent>` in the data dir, with the length of the
@@ -2546,6 +2547,12 @@ busy `claude`, which reads it at the turn boundary: it points at tells mostly re
 indistinguishable from it and would take the tells. Codex and Antigravity (`agy`) expose no
 tool-call hook that adds context for the agent, so their tells keep arriving by the mailbox and
 `agent-fleet read`.
+
+On an agent with limits (#2216) the same hook reads the `memory.events` and `memory.events.local`
+of the agent's slice, with no call of the service manager: when `oom_group_kill` rose since the
+look before (kept as `ended-<slice>` in the data dir, removed with the agent), it adds that a
+command was ended for memory and which limit can hold it. It needs no hub, and marks the count
+as told only once the text is in its answer: two copies of the hook may both say it.
 
 ```json
 { "hooks": { "PostToolUse": [ { "hooks": [ { "type": "command",

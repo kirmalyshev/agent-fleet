@@ -403,6 +403,19 @@ pub(crate) mod groups {
         ("/sys/fs/cgroup", "/proc/$$/cgroup")
     }
 
+    /// The `memory.events` and `memory.events.local` of a slice of this user's manager, read
+    /// where the manager keeps it (`a-b.slice` is in `a.slice`): no call of the manager.
+    pub(crate) fn events(slice: &str) -> Option<(String, String)> {
+        // SAFETY: getuid has no precondition and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let top = slice.split_once('-')?.0;
+        let dir = format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{top}.slice/{slice}"
+        );
+        let text = |file: &str| std::fs::read_to_string(format!("{dir}/{file}")).ok();
+        Some((text("memory.events")?, text("memory.events.local")?))
+    }
+
     /// Why no group can be limited here.
     pub(crate) fn unavailable() -> Option<String> {
         if !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {

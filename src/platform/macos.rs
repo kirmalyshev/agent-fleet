@@ -280,6 +280,10 @@ pub(crate) mod groups {
         ("", "")
     }
 
+    pub(crate) fn events(_slice: &str) -> Option<(String, String)> {
+        None
+    }
+
     pub(crate) fn unavailable() -> Option<String> {
         Some(NONE.into())
     }
