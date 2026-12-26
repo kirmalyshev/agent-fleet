@@ -5,3 +5,5 @@ src/board-next.licenses.md linguist-generated
 web/src/theme/fleet.css linguist-generated
 web/src/theme/fleet.js linguist-generated
 web/bun.lock linguist-generated
+# Run by Git Bash on the Windows runner, which cannot read CRLF.
+scripts/desktop-skip.sh text eol=lf
