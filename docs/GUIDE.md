@@ -448,8 +448,8 @@ A connected repository can hand the fleet its own scripts by their place, with n
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
 It also takes the checkout you stand in, so a repository a host serves through `--repo` alone is
 checked from its checkout.
-Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines:
-such a script likely repeats that tool. The scripts only wrap the repository's own tools.
+Where the repository's `./dev`, or a script of the checkout it `exec`s, has `clean`, it also warns of a `.agent-fleet/*.sh` over 30 lines
+with no `# agent-fleet:accepted <where>` line: such a script likely repeats that tool. The scripts only wrap the repository's own tools.
 `agent-fleet repo sample [owner/repo]` has one of your agents work on them, in two steps. First it
 analyses, read-only: what the repository already has for a worktree, what is particular there, what
 it tried on a throwaway tree, and what is missing, measured. Then it proposes changes to the
@@ -999,7 +999,9 @@ unset, the program starts where the shell stands. With `--pane` and in a rotatio
 is moved there first, and the program starts only when the OS says the shell stands there. A folder
 that is missing or no folder, one claude does not trust (run `claude` there once and accept) and a
 pane whose shell cannot be read are refused before anything starts; a rotation refuses before the
-old session is told to exit. If the `cd` still fails after the old session left, the rotation
+old session is told to exit. A coordinator resumed by hand (`claude --resume`) keeps neither the
+folder nor the lean start: `doctor`, on its host, shows a `coordinator` finding, and restarts
+nothing. If the `cd` still fails after the old session left, the rotation
 starts the new one in the old folder, says so in its prompt and sends one `BLOCKED`.
 
 In a folder above the checkouts the coordinator loads no repository's `CLAUDE.md`, settings or
@@ -1328,8 +1330,8 @@ and a host's own escalation has none. It changes nothing in who decides what. Wh
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a merge, a
-deploy, money, deleting, sending outside, access or a login, or names no rule the fleet knows: such
-a card waits for your press on the board.
+deploy, money, deleting, sending outside, access or a login, personal or customer data, the fleet's
+settings or guards, or names no rule the fleet knows: such a card waits for your press on the board.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.
