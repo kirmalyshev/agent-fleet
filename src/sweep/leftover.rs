@@ -243,9 +243,15 @@ pub(crate) struct Row {
 /// Every condition of `dir`, read now. Nothing in it is changed, not even rights.
 pub(crate) async fn judge(g: &Ground<'_>, s: &State, dir: &Path, id: &str) -> Row {
     let now = Utc::now();
-    // SAFETY: no arguments, never fails.
-    let mut found = Found::new(unsafe { libc::geteuid() });
-    let read = walk(dir, &mut found);
+    // A big folder takes seconds: off the runtime the host's other loops run on.
+    let at = dir.to_path_buf();
+    let walked = tokio::task::spawn_blocking(move || {
+        // SAFETY: no arguments, never fails.
+        let mut found = Found::new(unsafe { libc::geteuid() });
+        let read = walk(&at, &mut found);
+        (found, read)
+    });
+    let (found, read) = walked.await.expect("walk panicked");
     let repos: Vec<&PathBuf> = found.clones.iter().chain(&found.trees).collect();
     let mut kept = owned(g, s, dir, id, now);
     if kept.is_none() {
