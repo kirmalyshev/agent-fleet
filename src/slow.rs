@@ -937,6 +937,7 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
         let mut repos: Vec<&str> = card.held.iter().filter_map(|h| h.repo).collect();
         repos.sort();
         repos.dedup();
+        let each = if repos.len() > 1 { "each: " } else { "" };
         let repos = if repos.is_empty() {
             "the repository".to_string()
         } else {
@@ -953,7 +954,7 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             "claude-trust" => (
                 format!("Claude Code asks whether to trust {repos}"),
                 format!(
-                    "on {host}, start claude once in a worktree of {repos} and accept 'Yes, I trust this folder and its repository'"
+                    "on {host}, run `claude` once in the checkout of {each}{repos} and accept that you trust the folder"
                 ),
             ),
             "codex-hooks" => (
