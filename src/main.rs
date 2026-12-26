@@ -52,6 +52,7 @@ mod merge;
 mod mux;
 mod orphanpr;
 mod pane;
+mod pane_shell;
 mod platform;
 mod pr_lifecycle;
 mod presence;
@@ -1419,7 +1420,7 @@ async fn main() -> Result<()> {
         } => print!("{}", bench::run(*events, *concurrency).await?),
         Cmd::State { .. } => println!("{}", serde_json::to_string_pretty(&ctx.state().await?)?),
         Cmd::Ui { text: true, .. } => print!("{}", ui::board(&ctx.state().await?, now)),
-        Cmd::Ui { url, .. } => {
+        Cmd::Ui { url, link, .. } => {
             let mut hub = tui::Fleet::hub(&ctx);
             // A browser takes one address: of a list, the one that answers.
             if hub.contains(',') {
@@ -1427,8 +1428,10 @@ async fn main() -> Result<()> {
             }
             if *url {
                 println!("{hub}/");
+            } else if *link {
+                cli::remote_board::link(&ctx, &hub).await?;
             } else {
-                cli::remote_board::show(&ctx, &hub)?;
+                cli::remote_board::show(&ctx, &hub).await?;
             }
         }
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
@@ -1674,7 +1677,7 @@ async fn main() -> Result<()> {
         Cmd::Reviewer { .. } => return cli::merges::name_reviewer(&ctx).await,
         Cmd::ReviewPosted { .. } => return cli::merges::review_posted(&ctx).await,
         Cmd::Merge { .. } => return cli::merges::merge(&ctx).await,
-        Cmd::Read => return cli::tells::read(&ctx).await,
+        Cmd::Read { .. } => return cli::tells::read(&ctx).await,
         Cmd::Sent => return cli::tells::sent(&ctx).await,
         Cmd::Broadcast { .. } => return cli::tells::broadcast(&ctx).await,
         Cmd::Tell { .. } => return cli::tells::tell(&ctx).await,

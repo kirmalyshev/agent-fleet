@@ -349,6 +349,11 @@ pub async fn localized(
     (text, !waits)
 }
 
+/// `text` with the files it names said as they are on this machine, bringing nothing.
+pub fn named(dir: &Path, text: &str, now: DateTime<Utc>) -> String {
+    swap(text, |f| said(dir, f, None, now))
+}
+
 /// The unread tells of `me` that name a file, by id.
 fn mail_with_files(state: &State, me: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
     state

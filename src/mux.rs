@@ -28,7 +28,9 @@ pub(crate) use herdr::{
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
 #[cfg(test)]
 pub(crate) use t3code::tests::{SIGNED_OUT, signed_out};
-pub(crate) use t3code::{FirstRun, RunFailures, Settings as T3Settings, T3Code};
+pub(crate) use t3code::{
+    FirstRun, Ledger as T3Ledger, RunFailures, Settings as T3Settings, T3Code,
+};
 pub(crate) use tmux::Tmux;
 
 /// Which run of a multiplexer's server answers: equal before and after means it did not end and
