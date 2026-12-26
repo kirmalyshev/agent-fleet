@@ -235,8 +235,9 @@ pub(crate) async fn screen_text(sock: &Mux, pane: &str) -> Result<String> {
         .context("no read.text in herdr's reply")
 }
 
-/// #2237, with a real `/bin/sh` on a terminal of the test's own: `dash` drops a line that
-/// arrives with the ctrl-c, and a `bash` named `sh` (macOS) loses its first character.
+/// #2237, with a real `/bin/sh` on a terminal of the test's own. On Linux `dash` drops a line
+/// that arrives with the ctrl-c, and `bash` on a terminal loses its first character (25 of 25,
+/// measured on the issue; never on a Mac). The Mac's `sh` lost nothing in five tries in CI.
 #[cfg(test)]
 mod interrupt_tests {
     use std::io::Read;
@@ -348,8 +349,14 @@ mod interrupt_tests {
         }
     }
 
+    /// How often `what` stands on the terminal as a whole line.
+    fn lines_of(said: &Mutex<Vec<u8>>, what: &str) -> usize {
+        let said = String::from_utf8_lossy(&said.lock().unwrap()).into_owned();
+        said.split(['\r', '\n']).filter(|l| *l == what).count()
+    }
+
     #[tokio::test]
-    async fn a_command_typed_after_the_proof_runs_where_one_typed_with_the_ctrl_c_is_lost() {
+    async fn a_command_typed_after_the_proof_runs_once_and_whole() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sock");
         let shell = Arc::new(Mutex::new(Shell::start()));
@@ -359,18 +366,43 @@ mod interrupt_tests {
         run("echo $((1+40000))");
         assert!(Shell::says(&said, "40001").await, "the shell is up");
 
-        // Without the proof. A shell may get the processor between the two writes, so one
-        // loss in a few tries shows the gap.
-        let mut lost = false;
+        for n in 1..=5 {
+            pane_interrupt(&sock, "p", "w").await.unwrap();
+            run(&format!("echo $(({n}+7000000000))"));
+            let sum = (7_000_000_000u64 + n).to_string();
+            assert!(Shell::says(&said, &sum).await, "try {n} never ran");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(lines_of(&said, &sum), 1, "try {n}");
+        }
+    }
+
+    /// The gap itself, so that the test above tests something. Asserted only of `dash`, as
+    /// the shell and the file say it: what another `sh` does here is printed.
+    #[tokio::test]
+    async fn dash_loses_a_command_typed_with_the_ctrl_c() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sock");
+        let shell = Arc::new(Mutex::new(Shell::start()));
+        tokio::spawn(serve(shell.clone(), UnixListener::bind(&path).unwrap()));
+        let (sock, said) = (Mux::herdr(&path), shell.lock().unwrap().said.clone());
+        let run = |line: &str| shell.lock().unwrap().type_line(line);
+        // The typed line holds the names, so only the answer reads `v:[]`.
+        run("echo \"v:[$BASH_VERSION$ZSH_VERSION$KSH_VERSION]\"");
+        let dash = Shell::says(&said, "v:[]").await
+            && std::fs::canonicalize("/bin/sh").is_ok_and(|p| p.ends_with("dash"));
+
+        // A shell may get the processor between the two writes, so one loss in a few tries
+        // shows the gap.
+        let mut lost = 0;
         for n in 1..=5 {
             pane_ctrl_c_retried(&sock, "p").await.unwrap();
             run(&format!("echo $(({n}+50000))"));
-            lost |= !Shell::says(&said, &format!("{}", 50000 + n)).await;
+            lost += usize::from(!Shell::says(&said, &format!("{}", 50000 + n)).await);
         }
-        assert!(lost, "this shell loses nothing: the test proves nothing");
-
-        pane_interrupt(&sock, "p", "w").await.unwrap();
-        run("echo $((1+60000))");
-        assert!(Shell::says(&said, "60001").await);
+        if dash {
+            assert!(lost > 0, "dash lost nothing: the other test proves nothing");
+        } else {
+            eprintln!("this sh is not dash; it lost {lost} of 5");
+        }
     }
 }
