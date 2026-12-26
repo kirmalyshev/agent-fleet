@@ -40,13 +40,9 @@ pub(crate) fn instance_for(repo: &str) -> Result<Option<String>> {
     }
 }
 
-/// What a terminal program sets in its panes. A server started from a chat hands the chat's
-/// thread id on to every pane it opens (#2227), so a pane is never the chat of that id.
-const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PANE_KEY"];
-
 /// The chat's own id: the thread's, where the program says it.
 fn chat_id(var: impl Fn(&str) -> Option<String>) -> String {
-    let in_pane = PANE_MARKS.iter().any(|k| var(k).is_some());
+    let in_pane = crate::seat::PANE_MARKS.iter().any(|k| var(k).is_some());
     let thread = ["T3CODE_THREAD_ID", "CODEX_THREAD_ID"]
         .iter()
         .find_map(|k| var(k))
@@ -147,7 +143,7 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             "nothing handed in: no coordinator is up; `agent-fleet coordinator claude` starts one"
         );
     };
-    let id = chat_id(|k| std::env::var(k).ok());
+    let id = chat_id(crate::seat::var);
     let actor = event::Actor {
         kind: ActorKind::Agent,
         id: format!("agent:{}/chat/{id}", ctx.host_name()),

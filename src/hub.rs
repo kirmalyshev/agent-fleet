@@ -59,6 +59,8 @@ pub struct Hub {
     images: Option<PathBuf>,
     /// Where the board's uploaded files are kept (#1713); `None`: nowhere.
     files: Option<PathBuf>,
+    /// `[hub] pane_message_field`, told to the board's page.
+    pane_message_field: bool,
     /// The phones this hub listens for (#1853); `None`: none.
     phones: Option<phones::Door>,
     /// The hosts that said they bring those files to their agents, and when.
@@ -369,6 +371,7 @@ impl Hub {
             stats_folds: 0,
             local: panes::Local::default(),
             instance: None,
+            pane_message_field: false,
         })
     }
 
@@ -2073,7 +2076,7 @@ pub async fn serve(
     db: &Path,
     hub_file: Option<&Path>,
     tokens: Tokens,
-    open_asks: bool,
+    switches: crate::fleet_config::HubConfig,
     host: String,
     instance: String,
     phones: Option<crate::fleet_config::PhonesConfig>,
@@ -2120,6 +2123,7 @@ pub async fn serve(
         .with_images(images)
         .with_files(db.with_file_name("files"));
     hub.local.host = host;
+    hub.pane_message_field = switches.pane_message_field;
     hub.instance = Some(instance);
     // A held answer whose time ran out while no hub ran goes out before any request (#1269).
     hub.send_due(chrono::Utc::now());
@@ -2159,7 +2163,7 @@ pub async fn serve(
     let local = format!("http://{}", hub_file_addr(&bound)?);
     // No token in the URL: it would sit in the opener's argv, which every local user can read.
     // The browser has it from `agent-fleet ui`; without it the page asks for it.
-    let opener = open_asks.then(|| format!("{local}/#tab=inbox"));
+    let opener = switches.open_asks.then(|| format!("{local}/#tab=inbox"));
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
@@ -2776,6 +2780,9 @@ fn board_json(
     put(&mut body, b",\"given\":", &hub.given(now))?;
     if let Some(goals) = goals::board(s, now) {
         put(&mut body, b",\"goals\":", &goals)?;
+    }
+    if hub.pane_message_field {
+        put(&mut body, b",\"pane_message_field\":", &true)?;
     }
     put(
         &mut body,
@@ -5786,6 +5793,19 @@ mod tests {
         let app = router(h, "tok".into());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, reqwest::Client::new())
+    }
+
+    /// #2093: the page reads the setting off `/board`, and an unset one is not sent.
+    #[tokio::test]
+    async fn the_board_says_when_the_fleet_sets_the_pane_message_field() {
+        for set in [false, true] {
+            let mut h = hub();
+            h.pane_message_field = set;
+            let (base, http) = board_server(h).await;
+            let board = http.get(format!("{base}/board")).bearer_auth("tok");
+            let body: Value = board.send().await.unwrap().json().await.unwrap();
+            assert_eq!(body.get("pane_message_field"), set.then_some(&json!(true)));
+        }
     }
 
     #[tokio::test]
@@ -8970,7 +8990,7 @@ console.log("ok");
                 &db,
                 Some(&hf),
                 Tokens::new("t".into()),
-                false,
+                Default::default(),
                 "h".into(),
                 "i".into(),
                 None,
@@ -9099,7 +9119,7 @@ console.log("ok");
                 &db,
                 own_db.then_some(hub_file.as_path()),
                 Tokens::new("t".into()),
-                false,
+                Default::default(),
                 "h".into(),
                 "i".into(),
                 phones,
@@ -9140,7 +9160,7 @@ console.log("ok");
                 &dir.path().join("h.db"),
                 Some(&dir.path().join("hub")),
                 Tokens::new("t".into()),
-                false,
+                Default::default(),
                 "h".into(),
                 "i".into(),
                 None,

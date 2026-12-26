@@ -164,7 +164,7 @@ pub(crate) async fn link(ctx: &Ctx, hub: &str) -> Result<()> {
 /// `--as` or `AGENT_FLEET_AGENT` and outside herdr, it is no agent the fleet knows.
 async fn fleet_agent_here(ctx: &Ctx) -> Result<bool> {
     // T3 Code gives an agent no identity in its environment, only its thread.
-    if let Ok(thread) = std::env::var("T3CODE_THREAD_ID") {
+    if let Some(thread) = crate::seat::var("T3CODE_THREAD_ID") {
         let ledger = T3Ledger::load(&ctx.paths.dir.join("t3code-ledger.json"))?;
         if let Some(name) = ledger.agent_in(&thread) {
             let state = ctx.state().await?;
