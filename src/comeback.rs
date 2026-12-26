@@ -1,0 +1,268 @@
+//! Who comes back after the multiplexer's server ended, how, and in what order (#2215): one
+//! table over what is known of each agent. No I/O, no clock; `host/comeback.rs` gathers the
+//! facts and the log and `doctor` show the answer. Nothing here starts anything.
+
+use serde::{Deserialize, Serialize};
+
+use crate::seat::MayStart;
+use crate::starts::{Origin, Read, Source};
+
+/// The order of a return: who is brought back first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Rank {
+    Coordinator,
+    Lead,
+    /// Any other with a task open.
+    Working,
+    Other,
+}
+
+/// What is in the pane it was in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spot {
+    Shell,
+    /// The pane is gone, or another program sits there.
+    Taken,
+}
+
+pub(crate) struct Facts<'a> {
+    /// Why it is not one of those to come back: retired, ended before the server did.
+    pub(crate) ended: Option<&'a str>,
+    pub(crate) record: &'a Read,
+    /// Why its profile cannot be started from as it reads now.
+    pub(crate) profile: Option<String>,
+    /// Whether its program has a way to resume a session.
+    pub(crate) resumes: bool,
+    /// The coordinator's seat; asked for an agent started from `[coordinator]` only.
+    pub(crate) seat: MayStart,
+    /// Its session runs already, somewhere.
+    pub(crate) running: bool,
+    pub(crate) spot: Spot,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Way {
+    SamePane,
+    NewPane,
+    /// Its session runs: nothing to start.
+    Runs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Back(Way),
+    /// Rightly not brought back.
+    Stays(String),
+    /// It should come back and the fleet cannot: somebody has to hear of it.
+    Cannot(String),
+}
+
+pub(crate) fn decide(f: &Facts) -> Verdict {
+    use Verdict::{Back, Cannot, Stays};
+    if let Some(why) = f.ended {
+        return Stays(why.into());
+    }
+    let record = match f.record {
+        Read::Found(r) => r,
+        Read::Missing => return Cannot("it has no start record".into()),
+        Read::Unreadable(why) => {
+            return Cannot(format!("its start record cannot be read: {why}"));
+        }
+    };
+    match record.origin {
+        Origin::Fleet | Origin::TakenIn { may_return: true } => {}
+        Origin::TakenIn { may_return: false } => {
+            return Stays("taken in, and nobody agreed to a return".into());
+        }
+        Origin::Unknown => return Cannot("its record says not whose it is".into()),
+    }
+    if record.fleet_session.is_none() {
+        return Cannot("no session of it was ever proved the fleet's".into());
+    }
+    if f.running {
+        return Back(Way::Runs);
+    }
+    match record.source {
+        Source::Unknown => {
+            return Cannot("its record says not what it was started from".into());
+        }
+        Source::Coordinator => match &f.seat {
+            MayStart::Yes => {}
+            MayStart::No => return Stays("the coordinator sits in a chat".into()),
+            MayStart::Unreadable(why) => return Cannot(why.clone()),
+        },
+        Source::Profile { .. } => {}
+    }
+    if let Some(why) = &f.profile {
+        return Cannot(why.clone());
+    }
+    if !f.resumes {
+        return Cannot(format!("{} cannot resume a session", record.kind));
+    }
+    if record.mux != "herdr" {
+        return Cannot(format!("on {} a return is not built yet", record.mux));
+    }
+    Back(match f.spot {
+        Spot::Shell => Way::SamePane,
+        Spot::Taken => Way::NewPane,
+    })
+}
+
+/// The whole answer as one block of the log: those to come back first, in their order.
+pub(crate) fn block(mut all: Vec<(Rank, String, Verdict)>) -> String {
+    all.sort_by(|a, b| {
+        let out = |v: &Verdict| !matches!(v, Verdict::Back(_));
+        (out(&a.2), a.0, &a.1).cmp(&(out(&b.2), b.0, &b.1))
+    });
+    let mut place = 0;
+    let lines = all.iter().map(|(rank, agent, verdict)| {
+        let rank = match rank {
+            Rank::Coordinator => "coordinator",
+            Rank::Lead => "lead",
+            Rank::Working => "open work",
+            Rank::Other => "no open work",
+        };
+        let what = match verdict {
+            Verdict::Back(way) => {
+                place += 1;
+                let way = match way {
+                    Way::SamePane => "same pane",
+                    Way::NewPane => "new pane",
+                    Way::Runs => "runs already",
+                };
+                return format!("  {place:>3}. {agent} ({rank}): {way}");
+            }
+            Verdict::Stays(why) => format!("stays away: {why}"),
+            Verdict::Cannot(why) => format!("NOT: {why}"),
+        };
+        format!("    -. {agent} ({rank}): {what}")
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::starts::Record;
+
+    fn record() -> Record {
+        Record {
+            kind: "claude".into(),
+            origin: Origin::Fleet,
+            fleet_session: Some("s".into()),
+            source: Source::Profile {
+                profile: "p".into(),
+                repo: "o/r".into(),
+            },
+            mux: "herdr".into(),
+            ..Default::default()
+        }
+    }
+
+    fn of(change: impl FnOnce(&mut Record)) -> Read {
+        let mut r = record();
+        change(&mut r);
+        Read::Found(Box::new(r))
+    }
+
+    fn facts(record: &Read) -> Facts<'_> {
+        Facts {
+            ended: None,
+            record,
+            profile: None,
+            resumes: true,
+            seat: MayStart::Yes,
+            running: false,
+            spot: Spot::Shell,
+        }
+    }
+
+    #[test]
+    fn who_comes_back_and_how() {
+        use Verdict::{Back, Cannot, Stays};
+        let ok = of(|_| {});
+        assert_eq!(decide(&facts(&ok)), Back(Way::SamePane));
+        let taken = Facts {
+            spot: Spot::Taken,
+            ..facts(&ok)
+        };
+        assert_eq!(decide(&taken), Back(Way::NewPane));
+        let runs = Facts {
+            running: true,
+            spot: Spot::Taken,
+            ..facts(&ok)
+        };
+        assert_eq!(decide(&runs), Back(Way::Runs));
+        let ended = Facts {
+            ended: Some("retired"),
+            running: true,
+            ..facts(&ok)
+        };
+        assert_eq!(decide(&ended), Stays("retired".into()));
+        let coordinator = of(|r| r.source = Source::Coordinator);
+        let chat = Facts {
+            seat: MayStart::No,
+            ..facts(&coordinator)
+        };
+        assert!(matches!(decide(&chat), Stays(_)));
+        let not_asked = of(|r| r.origin = Origin::TakenIn { may_return: false });
+        assert!(matches!(decide(&facts(&not_asked)), Stays(_)));
+        let agreed = of(|r| r.origin = Origin::TakenIn { may_return: true });
+        assert_eq!(decide(&facts(&agreed)), Back(Way::SamePane));
+    }
+
+    #[test]
+    fn what_cannot_come_back_says_why() {
+        let broken = [
+            (Read::Missing, "no start record"),
+            (Read::Unreadable("torn".into()), "torn"),
+            (of(|r| r.origin = Origin::Unknown), "whose"),
+            (of(|r| r.fleet_session = None), "ever proved"),
+            (of(|r| r.source = Source::Unknown), "started from"),
+            (of(|r| r.mux = "tmux".into()), "not built"),
+        ];
+        for (record, part) in &broken {
+            let got = decide(&facts(record));
+            assert!(
+                matches!(&got, Verdict::Cannot(why) if why.contains(part)),
+                "{part}: {got:?}"
+            );
+        }
+        let ok = of(|_| {});
+        let profile = Facts {
+            profile: Some("its profile cannot be read".into()),
+            ..facts(&ok)
+        };
+        assert!(matches!(decide(&profile), Verdict::Cannot(_)));
+        let mute = Facts {
+            resumes: false,
+            ..facts(&ok)
+        };
+        assert!(matches!(decide(&mute), Verdict::Cannot(_)));
+        let coordinator = of(|r| r.source = Source::Coordinator);
+        let unread = Facts {
+            seat: MayStart::Unreadable("bad seat".into()),
+            ..facts(&coordinator)
+        };
+        assert_eq!(decide(&unread), Verdict::Cannot("bad seat".into()));
+    }
+
+    #[test]
+    fn the_block_has_those_to_come_back_first_and_in_order() {
+        let got = block(vec![
+            (Rank::Other, "d".into(), Verdict::Back(Way::Runs)),
+            (Rank::Lead, "x".into(), Verdict::Cannot("why".into())),
+            (Rank::Working, "c".into(), Verdict::Back(Way::NewPane)),
+            (Rank::Coordinator, "z".into(), Verdict::Back(Way::SamePane)),
+            (Rank::Lead, "b".into(), Verdict::Back(Way::SamePane)),
+            (Rank::Other, "a".into(), Verdict::Stays("retired".into())),
+        ]);
+        assert_eq!(
+            got,
+            "    1. z (coordinator): same pane\n    2. b (lead): same pane\n    \
+             3. c (open work): new pane\n    4. d (no open work): runs already\n    \
+             -. x (lead): NOT: why\n    -. a (no open work): stays away: retired"
+        );
+    }
+}

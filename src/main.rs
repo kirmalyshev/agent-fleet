@@ -18,6 +18,7 @@ mod cleared;
 mod cli;
 mod client;
 mod cmdline;
+mod comeback;
 mod context_snapshot;
 mod dev;
 mod devin;
@@ -1281,6 +1282,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
             f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
+            f.extend(doctor::comeback_findings(&ctx.paths.dir));
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(

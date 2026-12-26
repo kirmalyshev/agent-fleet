@@ -2620,6 +2620,12 @@ is not put right and why, once each. No `restart.requested` or `restart.result` 
 The stages are in `<data dir>/right.json`. After claude's exit dialog, which it shows for background
 work, no new `/exit` is typed for 30 minutes.
 
+The host keeps in `<data dir>/mux-up.json` which run of the multiplexer's server listed who is up.
+When another one answers, its log says in one block who of them would come back, in which order
+(coordinator, leads, those with open work, the rest), how (runs already, same pane, new pane) or
+why not; nothing is started. A shell in a pane of another server is a lost agent (`gone from
+herdr`), not one that left its pane. `doctor` names the agents up that could not come back.
+
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it
 stands, then go on (#1883). It reads the snapshot of the session whose transcript the hook names,

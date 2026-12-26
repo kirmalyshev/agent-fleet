@@ -142,11 +142,14 @@ impl Host {
         let Some(session) = &record.fleet_session else {
             return cannot("no session of it was ever proved the fleet's".into());
         };
-        if run.session.as_ref() != Some(session) {
+        // herdr may name none, as just after its server came back: the program's own line does.
+        let named = run.session.as_deref();
+        let named = named.or_else(|| crate::program::start::resumed(&run.kind, &run.args));
+        if named != Some(session.as_str()) {
             return cannot(format!(
                 "its pane runs a session ({}) that is not the one proved the fleet's; a \
                  person's is not touched",
-                run.session.as_deref().unwrap_or("herdr names none")
+                named.unwrap_or("herdr names none")
             ));
         }
         if crate::scan::real(&run.cwd) != crate::scan::real(&record.folder) {
@@ -177,23 +180,10 @@ impl Host {
                 MayStart::Unreadable(why) => return cannot(why),
             },
             Source::Profile { profile, repo } => {
-                let prof = match self.profile_now(profile, repo) {
+                let prof = match self.profile_of(&record.kind, profile, repo) {
                     Ok(p) => p,
-                    Err(e) => return cannot(format!("its profile cannot be read: {e:#}")),
+                    Err(why) => return cannot(why),
                 };
-                if prof.kind != record.kind {
-                    return cannot(format!(
-                        "profile {profile:?} now starts {}, not {}",
-                        prof.kind, record.kind
-                    ));
-                }
-                if !prof.env_file.is_empty()
-                    && let Err(e) = home()
-                        .context("no home directory")
-                        .and_then(|h| check_env_files(&prof.env_file, &h))
-                {
-                    return cannot(format!("{e:#}"));
-                }
                 theirs = prof.args;
                 start.profile = profile.clone();
                 start.unset_env = prof.unset_env;
@@ -287,6 +277,31 @@ impl Host {
             }
             Look::Ready(_) => Ok(self.right_due(agent, pane).map(Some)),
         }
+    }
+
+    /// The profile as it reads now, if a start of `kind` can be made from it.
+    pub(in crate::host) fn profile_of(
+        &self,
+        kind: &str,
+        profile: &str,
+        repo: &str,
+    ) -> Result<crate::fleet_config::Profile, String> {
+        let prof = self
+            .profile_now(profile, repo)
+            .map_err(|e| format!("its profile cannot be read: {e:#}"))?;
+        if prof.kind != kind {
+            return Err(format!(
+                "profile {profile:?} now starts {}, not {kind}",
+                prof.kind
+            ));
+        }
+        if !prof.env_file.is_empty() {
+            home()
+                .context("no home directory")
+                .and_then(|h| check_env_files(&prof.env_file, &h))
+                .map_err(|e| format!("{e:#}"))?;
+        }
+        Ok(prof)
     }
 
     /// Starts a run for `agent`, unless it was given up. Says why its lead is to hear of it.

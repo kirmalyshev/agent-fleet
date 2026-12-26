@@ -63,6 +63,7 @@ impl Host {
             // under its name is the one of the coordinator before the move: left as it is.
             .filter(|(p, _)| self.cfg.mux.has_processes(p))
             .collect();
+        let up: Vec<String> = panes.iter().map(|(_, agent)| agent.clone()).collect();
         // Why each agent cannot be put right, and those seen with nothing to put right.
         let mut cannot: BTreeMap<String, String> = BTreeMap::new();
         let mut fine: BTreeSet<String> = BTreeSet::new();
@@ -107,6 +108,7 @@ impl Host {
         self.right_given_up(&view.state, &mut cannot);
         self.tell_unrecorded(&view.state, looked, cannot, &fine)
             .await;
+        self.comeback_could(&view.state, &up);
     }
 
     /// A record made while the spawn record was lost says no source. Once that record is known

@@ -29,6 +29,7 @@ use crate::state::State;
 use crate::store::{Standing, Store, UnknownCursor};
 
 mod behind_restart;
+mod comeback;
 mod delivery;
 mod disk;
 mod failures;
@@ -37,6 +38,7 @@ mod presence;
 mod quota;
 mod ran;
 mod restart;
+pub(crate) use comeback::could_come_back;
 mod retire;
 mod starts;
 mod succession;

@@ -133,7 +133,7 @@ fn save_sessions(dir: &Path, s: &BTreeMap<String, Session>) -> Result<()> {
 
 /// The session herdr reports for a pane's agent (`agent_session.value`); a pane back at its
 /// shell keeps its last one.
-fn session_of(info: &Value) -> Option<&str> {
+pub(super) fn session_of(info: &Value) -> Option<&str> {
     info["agent_session"]["value"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -896,6 +896,9 @@ impl Host {
         }
         // Every attempt made on it is an older one now.
         self.ended(&l.agent);
+        if reason != "gone from herdr" {
+            self.comeback_ended(&l.agent);
+        }
         // Read before `agent.down` is applied: it drops the agent, and its spawn record with it
         // once that is 24 h old. Only a real close retires; a pane its agent merely left, or a
         // herdr listing gap, leaves a live shell in the tree.
@@ -1030,6 +1033,10 @@ impl Host {
             .filter(|p| !self.restart_holds(p))
             .collect();
 
+        if let Some(s) = &server {
+            self.comeback_look(&known, s, &entries).await;
+        }
+
         // The whole reconciliation is one ordered report: absence, detections, downs and shell
         // reports are decided against one pane state, with no watcher or adoption in between.
         let mut write = self.panes.write().await;
@@ -1134,6 +1141,10 @@ impl Host {
             }
             self.at_shell_ordered(pane, a, &was_up, report, &mut write)
                 .await;
+        }
+        if let Some(server) = server {
+            let up = write.agents().into_iter();
+            self.comeback_listed(server, up.map(|(p, l)| (l.agent, p)).collect());
         }
         Ok(watch)
     }
