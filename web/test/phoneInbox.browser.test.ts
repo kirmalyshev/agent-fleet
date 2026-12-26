@@ -356,6 +356,34 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
     }));
 
 
+  // A finger's taps are held while a window comes in: 150 ms of that, not the theme's 400 (#2090).
+  // By the entrance's own duration and end, not by the clock: a loaded machine starts it late.
+  test('Start new comes in within 150 ms and then takes a tap', () =>
+    open(async page => {
+      await page.getByRole('button', {name: 'Start new'}).tap();
+      const dialog = page.getByRole('dialog');
+      const seconds = await dialog.evaluate(el => parseFloat(getComputedStyle(el).animationDuration));
+      assert.ok(seconds > 0 && seconds <= 0.15, `the entrance takes ${seconds} s`);
+      await dialog.evaluate(el => Promise.allSettled(el.getAnimations().map(a => a.finished)).then(() => undefined));
+      // The cover that holds taps goes just after; a tap on the words waits for it.
+      await dialog.getByText('Build an iOS app for my recipes').tap();
+      assert.equal(await dialog.getByRole('textbox').inputValue(), 'Build an iOS app for my recipes');
+    }));
+
+  test('with reduced motion Start new only fades in', () =>
+    open(async page => {
+      await page.emulateMedia({reducedMotion: 'reduce'});
+      // The fade is made to last: it takes 150 ms, a busy machine can be later than that, and then
+      // there is nothing to read (#2345). So it is still running whenever it is looked at.
+      await page.addStyleTag({content: 'dialog, [role=dialog] { animation-duration: 600s !important; transition-duration: 600s !important; }'});
+      await page.getByRole('button', {name: 'Start new'}).tap();
+      const dialog = page.getByRole('dialog');
+      await dialog.waitFor();
+      const moves = await dialog.evaluate(el => el.getAnimations().flatMap(a => (a.effect as KeyframeEffect).getKeyframes().flatMap(k => Object.keys(k))));
+      assert.ok(moves.includes('opacity'), `no fade: ${moves}`);
+      assert.deepEqual(moves.filter(k => /transform|translate|scale|rotate/.test(k)), []);
+    }));
+
   test('the toast after Send comes once the window has gone, and a moment later (#1683)', () =>
     open(async page => {
       await page.getByRole('button', {name: 'Start new'}).click();

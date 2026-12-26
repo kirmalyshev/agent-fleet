@@ -373,7 +373,7 @@ const COMPILED_IN: [&str; 6] = [
 
 /// Whether this path changes what `cargo install` builds, the pinned toolchain included. `Cargo.*`
 /// is the root glob: this is one crate, and a manifest in a subdirectory is not its own.
-fn affects_binary(path: &str) -> bool {
+pub(crate) fn affects_binary(path: &str) -> bool {
     path == "build.rs"
         || path == "rust-toolchain.toml"
         || path == "src"
@@ -4012,6 +4012,7 @@ chmod +x "$root/bin/agent-fleet"
                     disk: None,
                     repos: Vec::new(),
                     mux_down: None,
+                    away: None,
                     claude_untrusted: None,
                     commit: commit.map(String::from),
                     behind_since: None,
@@ -4022,7 +4023,7 @@ chmod +x "$root/bin/agent-fleet"
                     homebrew: false,
                     ts,
                     started: None,
-                    programs: None,
+                    programs: Vec::new(),
                 },
             );
         }

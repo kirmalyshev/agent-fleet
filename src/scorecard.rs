@@ -228,7 +228,8 @@ pub fn compute(events: &[Event], now: DateTime<Utc>, window: Duration, by: By) -
                     merges.insert(&e.id, i);
                 }
             }
-            Known::MergeResult(r) if !r.ok => {
+            // A gate ended for memory judged nothing.
+            Known::MergeResult(r) if !r.ok && !r.text.contains(crate::limits::UNFINISHED) => {
                 if let Some(i) = e.re.as_deref().and_then(|re| merges.get(re)) {
                     runs[*i].gate_reds += 1;
                 }
@@ -546,6 +547,11 @@ pub fn render(s: &Scorecard) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pr_form_of_a_forge_that_numbers_apart_names_no_number() {
+        assert!(pr_numbers("merged team/app#pr2, see #pr2").is_empty());
+    }
     use serde_json::{Value, json};
 
     const T0: &str = "2026-11-20T10:00:00Z";

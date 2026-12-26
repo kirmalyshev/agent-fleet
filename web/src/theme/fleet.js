@@ -665,7 +665,8 @@ export const fleetTheme = {
     },
     "dialog": {
       "base": {
-        "border": "var(--border-width) solid light-dark(var(--color-border), var(--color-border-emphasized))"
+        "border": "var(--border-width) solid light-dark(var(--color-border), var(--color-border-emphasized))",
+        "--duration-medium-max": "150ms"
       }
     },
     "tab-indicator": {
@@ -762,9 +763,22 @@ export const fleetTheme = {
                 "height": "1.75rem"
               }
             },
+            "segmented-control-item": {
+              "base": {
+                "fontSize": "var(--text-label-size)",
+                "height": "44px"
+              }
+            },
             "text-area-control": {
               "base": {
                 "minHeight": "44px"
+              }
+            },
+            "table-header-cell": {
+              "base": {
+                ":has(button)": {
+                  "height": "44px"
+                }
               }
             },
             "checkbox-label": {
@@ -802,9 +816,22 @@ export const fleetTheme = {
                 "height": "1.75rem"
               }
             },
+            "segmented-control-item": {
+              "base": {
+                "fontSize": "var(--text-label-size)",
+                "height": "44px"
+              }
+            },
             "text-area-control": {
               "base": {
                 "minHeight": "44px"
+              }
+            },
+            "table-header-cell": {
+              "base": {
+                ":has(button)": {
+                  "height": "44px"
+                }
               }
             },
             "checkbox-label": {

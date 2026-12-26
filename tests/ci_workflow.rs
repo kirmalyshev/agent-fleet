@@ -85,22 +85,17 @@ fn macos_ci_runs_without_debug_info_cancels_superseded_runs_and_bounds_work() {
             .any(|line| line.trim().starts_with("run: cargo build")),
         "cargo test already builds the crate; a separate build wastes scarce macOS runner time"
     );
-    // About 1.4x the slowest Intel times seen (#1519, and the tests again on 25 Dec); together
-    // they fit the job's 44.
-    for (name, limit) in [("Clippy", 10), ("Run tests", 32)] {
-        assert!(
-            step(macos, name)
-                .lines()
-                .any(|line| line.trim() == format!("timeout-minutes: {limit}")),
-            "a hung macOS {name} step is bounded instead of holding a scarce runner"
-        );
-    }
-    // #2003: the Mac compiles for Clippy only for a version; `clippy-mac` covers every merge.
+    // About 1.4x the slowest Intel times seen (#1519, and the tests again on 25 Dec); it fits the
+    // job's 44.
     assert!(
-        step(macos, "Clippy")
+        step(macos, "Run tests")
             .lines()
-            .any(|line| line.trim() == "if: startsWith(github.ref, 'refs/tags/')")
+            .any(|line| line.trim() == "timeout-minutes: 32"),
+        "a hung macOS test step is bounded instead of holding a scarce runner"
     );
+    // #2003: the Mac lints for a release only (`release-build.yml`); the `clippy` job covers
+    // every merge.
+    assert!(!macos.contains("cargo clippy"));
 }
 
 #[test]
@@ -127,39 +122,6 @@ fn the_linux_job_installs_tmux_and_requires_it_for_the_live_tmux_tests() {
     );
     // Homebrew builds tmux from source on macOS: too slow for the scarce runner.
     assert!(!macos_job(&text).contains("tmux"));
-}
-
-/// #2003: a release tag is `0.1.2`. The three workflows a tag starts take the same pattern, which
-/// no `build-…` tag matches, so a condition only asks whether it was a tag.
-#[test]
-fn the_workflows_a_release_tag_starts_take_one_pattern_and_no_v() {
-    for name in ["rust", "desktop", "tmux-mac"] {
-        let path = format!(
-            "{}/.github/workflows/{name}.yml",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let text = std::fs::read_to_string(path).unwrap();
-        let tags: Vec<&str> = text
-            .lines()
-            .filter(|l| l.trim_start().starts_with("tags:"))
-            .collect();
-        assert_eq!(tags, ["    tags: [ \"[0-9]+.[0-9]+.[0-9]+\" ]"], "{name}");
-        assert!(!text.contains("refs/tags/v"), "{name}");
-    }
-}
-
-/// #2003: the programs Homebrew gets carry the number of the release, not `Cargo.toml`'s.
-#[test]
-fn a_release_tags_number_is_built_into_both_programs() {
-    let text = workflow();
-    for name in ["binary", "binary-macos"] {
-        assert!(
-            job(&text, name).contains(
-                "      AGENT_FLEET_RELEASE: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}\n"
-            ),
-            "{name}"
-        );
-    }
 }
 
 /// #1370: a machine runs the published binary with its agents' rights.
@@ -189,12 +151,11 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         top.contains("\npermissions:\n  contents: read\n"),
         "without it the jobs take the repository's default rights"
     );
-    let release = job(&text, "release");
     let prune = job(&text, "prune-caches");
     assert!(prune.contains("    permissions:\n      actions: write\n    steps:\n"));
     assert_eq!(
         text.matches(": write").count(),
-        [publish, release, prune]
+        [publish, prune]
             .map(|j| j.matches(": write").count())
             .iter()
             .sum::<usize>(),
@@ -225,7 +186,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         assert!(binaries[1].contains(line), "{line}");
     }
     for own in ["checkout", "cargo ", "rustup"] {
-        for writer in [publish, release, prune] {
+        for writer in [publish, prune] {
             assert!(
                 !code(writer).contains(own),
                 "a job that can write must run no code of the crate: {own}"
@@ -234,7 +195,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     }
     assert!(!text.contains("write-all"));
     // A moved tag must not reach a binary the machines run.
-    for j in [binaries[0], binaries[1], publish, release] {
+    for j in [binaries[0], binaries[1], publish] {
         for uses in j.lines().filter_map(|l| l.split_once("uses: ")) {
             let (name, rev) = uses.1.split_once('@').expect("a pinned action");
             let rev = rev.split(' ').next().unwrap();
@@ -270,14 +231,36 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
             assert!(step.contains(&"continue-on-error: true"), "{step:?}");
         }
     }
-    assert!(steps > 20 && caches == 6, "{steps} steps, {caches} caches");
+    assert!(steps > 20 && caches == 5, "{steps} steps, {caches} caches");
     let names = jobs.lines().filter(|l| {
         l.starts_with("  ") && !l.starts_with("   ") && !l.starts_with("  #") && l.ends_with(':')
     });
     let bounded = jobs
         .lines()
         .filter(|l| l.starts_with("    timeout-minutes: "));
-    assert_eq!(names.count(), bounded.count(), "a job without a timeout");
+    // A job that calls another workflow takes no timeout: its bounds are in that file.
+    let called: Vec<&str> = jobs
+        .lines()
+        .filter_map(|l| l.strip_prefix("    uses: ./"))
+        .collect();
+    assert_eq!(
+        names.count(),
+        bounded.count() + called.len(),
+        "a job without a timeout"
+    );
+    for file in called {
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        let jobs = text.split_once("\njobs:\n").expect("jobs").1;
+        let steps = jobs.split("\n    - ").count() - 1;
+        assert!(steps > 0, "{file}");
+        assert_eq!(
+            jobs.matches("\n      timeout-minutes: ").count(),
+            steps,
+            "{file}"
+        );
+        assert!(jobs.contains("\n    timeout-minutes: "), "{file}");
+    }
 }
 
 #[test]
@@ -291,14 +274,10 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     // The web tests' two machines are Linux.
     let shards = job(&text, "web-shard");
     assert!(shards.contains("    runs-on: ubuntu-latest\n"));
-    // A release's Homebrew proof is one job for both systems, after a tag only.
-    let proof = job(&text, "homebrew-proof");
-    assert!(proof.contains("needs.homebrew.result == 'success'"));
     assert!(
         !text
             .replace(binary, "")
             .replace(shards, "")
-            .replace(proof, "")
             .contains("matrix")
     );
     let lint = step(macos_job(&text), "Lint AGENTS.md rules");
@@ -311,8 +290,16 @@ fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
 fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     let text = workflow();
     let macos = macos_job(&text);
+    // `!cancelled()`: without it a cancelled run's Mac job ran on and held the next run back.
     assert!(macos.contains(
-        "\n    if: github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')\n"
+        "\n    if: ${{ !cancelled() && (github.event_name == 'push' || contains(github.event.pull_request.labels.*.name, 'mac')) }}\n"
+    ));
+    let desktop = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/desktop.yml"),
+    )
+    .unwrap();
+    assert!(desktop.contains(
+        "\n    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/') || contains(github.event.pull_request.labels.*.name, 'mac')) }}\n"
     ));
     assert!(!macos.contains("\n    needs:"));
     assert!(text.contains(
@@ -320,16 +307,36 @@ fn a_pr_takes_the_macos_build_only_when_its_label_asks() {
     ));
 }
 
-/// #1751: a PR takes no Mac, so what a Mac compiles is checked on Linux, beside the other jobs.
+/// #1751: a PR takes no Mac, so what a Mac compiles is checked on Linux, in the required job.
+/// #1563: one job holds every check that only reads the code, and a failure of one does not hide
+/// what the others say.
 #[test]
-fn a_pr_checks_the_mac_target_on_linux() {
+fn the_clippy_job_runs_every_code_check_whatever_failed_before() {
     let text = workflow();
-    let job = job(&text, "clippy-mac");
-    // No condition: a PR runs it, and main does to save the cache it restores.
+    let job = job(&text, "clippy");
+    // No condition on the job: a PR runs it, and main does to save the cache it restores.
     assert!(!job.contains("\n    if:") && !job.contains("needs:"));
     assert!(job.contains("\n    runs-on: ubuntu-latest\n"));
     assert!(job.contains("uses: ./.github/actions/rust-cache\n"));
-    assert!(job.contains("run: scripts/clippy-mac.sh\n"));
+    for (name, run) in [
+        ("Clippy", "cargo clippy --all-targets -- -D warnings"),
+        ("Clippy for the Mac target", "scripts/clippy-mac.sh"),
+        ("Lint the AGENTS.md rules", "scripts/lint-agents.sh"),
+    ] {
+        let step = step(job, name);
+        assert!(
+            step.contains("      if: ${{ !cancelled()"),
+            "{name}: {step}"
+        );
+        assert!(
+            step.contains(&format!("      run: {run}")),
+            "{name}: {step}"
+        );
+        assert!(!step.contains("continue-on-error"), "{name}");
+    }
+    // The lint compares with the PR's base, which needs the history.
+    assert!(job.contains("fetch-depth: 0\n"));
+    assert!(job.contains("AGENTS_LINT_BASE: origin/${{ github.base_ref }}\n"));
     let script = include_str!("../scripts/clippy-mac.sh");
     assert!(script.contains("cargo clippy --all-targets --target \"$target\" -- -D warnings\n"));
 }
@@ -378,7 +385,7 @@ fn the_required_rust_jobs_run_on_every_pr() {
             .unwrap();
     for part in [
         "cargo test --no-fail-fast --test '*' >\"$log\" 2>&1 &\n",
-        "cargo test --no-fail-fast --bins || failed=1\n",
+        "{ if cargo test --no-fail-fast --bins 2>&1; then echo ok >\"$passed\"; fi; } |",
         "wait \"$others\" || failed=1\n",
         "exit \"$failed\"\n",
     ] {
@@ -390,6 +397,81 @@ fn the_required_rust_jobs_run_on_every_pr() {
             !Path::new(env!("CARGO_MANIFEST_DIR")).join(other).exists(),
             "scripts/ci-test.sh does not run the tests of {other}"
         );
+    }
+}
+
+/// #1563: a test that waits a minute makes its pull request red, from either run; a failure of
+/// either run is red as before.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
+    // `cargo` says `bins` for the crate's tests and `others` for those of tests/.
+    // `chmod` is what the script's `chmod` does; none keeps the machine's.
+    let run_with = |event: &str, bins: &str, others: &str, chmod: Option<&str>| {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*--bins) {bins} ;;\n*\"--test *\") {others} ;;\nesac\n"
+        );
+        // A child writes it: a descriptor held here would be shared by another test's fork.
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &cargo,
+            ])
+            .arg(dir.path().join("cargo"))
+            .status()
+            .unwrap();
+        assert!(written.success());
+        if let Some(chmod) = chmod {
+            // A link to a program no test writes, so no held descriptor can refuse the exec.
+            std::os::unix::fs::symlink(chmod, dir.path().join("chmod")).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap();
+        let out = Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
+            .env("PATH", format!("{}:{path}", dir.path().display()))
+            .env("GITHUB_EVENT_NAME", event)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let run_on = |event: &str, bins: &str, others: &str| run_with(event, bins, others, None);
+    let run = |bins: &str, others: &str| run_on("pull_request", bins, others);
+    let fine = "echo 'test a::quick ... ok'";
+    let slow = "echo 'test a::waits has been running for over 60 seconds'";
+    assert!(run(fine, fine).0);
+    // A clean-up that fails, as when a process removes a file just then, is no red run.
+    let failing = run_with("pull_request", fine, fine, Some("/bin/false"));
+    assert!(failing.0, "{}", failing.1);
+    for (bins, others) in [(slow, fine), (fine, slow)] {
+        let (ok, said) = run(bins, others);
+        assert!(!ok, "{said}");
+        assert!(
+            said.contains("::error::a::waits ran for over 60 s. Find"),
+            "{said}"
+        );
+    }
+    assert!(run_on("push", slow, fine).0, "a push is not red for it");
+    assert!(!run_on("push", "exit 101", fine).0);
+    assert!(!run("exit 101", fine).0);
+    // Killed in the middle of a line, as for want of memory.
+    assert!(!run("printf 'test a::half'; exit 137", fine).0);
+    assert!(!run(fine, "exit 101").0);
+    // #2306: what a test leaves in its TMPDIR is red, from either run, and is named.
+    let leaves = "mkdir \"$TMPDIR/left-by-a-test\"";
+    for (bins, others) in [(leaves, fine), (fine, leaves)] {
+        let (ok, said) = run(bins, others);
+        assert!(!ok && said.contains("::error::the tests left"), "{said}");
+        assert!(said.contains("left-by-a-test"), "{said}");
+        // Named, and not red: a red `main` holds every merge.
+        let (ok, said) = run_on("push", bins, others);
+        assert!(ok && said.contains("::warning::the tests left"), "{said}");
+        assert!(said.contains("left-by-a-test"), "{said}");
     }
 }
 
@@ -412,20 +494,26 @@ fn only_a_push_to_main_saves_the_rust_cache() {
     let main = "github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.of == ''";
     let other = "github.event_name != 'push' || github.ref != 'refs/heads/main' || inputs.of != ''";
     let all: Vec<&str> = action.split("\n  - ").skip(1).collect();
-    assert_eq!(all.len(), 5);
-    // The toolchain downloads beside the restore, and is waited for even when that failed.
+    assert_eq!(all.len(), 6);
+    // The job's own cargo settings come first.
     assert!(
-        all[0].contains("rustup toolchain install || true; touch \"$RUNNER_TEMP/rustup.done\""),
+        all[0].starts_with("if: inputs.config != ''\n"),
         "{}",
         all[0]
     );
+    // The toolchain downloads beside the restore, and is waited for even when that failed.
     assert!(
-        all[4].starts_with("if: always()\n")
-            && all[4].contains("while [ ! -e \"$RUNNER_TEMP/rustup.done\" ]"),
+        all[1].contains("rustup toolchain install || true; touch \"$RUNNER_TEMP/rustup.done\""),
         "{}",
-        all[4]
+        all[1]
     );
-    let steps = &all[1..3];
+    assert!(
+        all[5].starts_with("if: always()\n")
+            && all[5].contains("while [ ! -e \"$RUNNER_TEMP/rustup.done\" ]"),
+        "{}",
+        all[5]
+    );
+    let steps = &all[2..4];
     for (step, (condition, uses)) in steps.iter().zip([
         (main, "uses: actions/cache@"),
         (other, "uses: actions/cache/restore@"),
@@ -445,7 +533,9 @@ fn only_a_push_to_main_saves_the_rust_cache() {
         let (_, keys) = step.split_once("restore-keys: |\n").expect("restore-keys");
         keys.lines()
             .take_while(|l| l.starts_with("        rust2-"))
-            .map(|l| l.contains("hashFiles('Cargo.toml', 'Cargo.lock')"))
+            .map(|l| {
+                l.contains("hashFiles('Cargo.toml', 'Cargo.lock', inputs.config || 'Cargo.lock')")
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(fallbacks(steps[0]), [true]);
@@ -459,7 +549,7 @@ fn a_rust_cache_over_its_limit_is_named_and_main_does_not_save_it_again() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/actions/rust-cache/action.yml"),
     )
     .unwrap();
-    let step = action.split("\n  - ").nth(4).unwrap();
+    let step = action.split("\n  - ").nth(5).unwrap();
     assert!(step.contains("LIMIT_MB: \""), "{step}");
     let (_, run) = step.split_once("run: |\n").expect("run");
     let script: String = run
@@ -564,103 +654,9 @@ fn publish_asks_github_first_and_skips_only_a_refusal_of_a_commit_behind_main() 
     assert_eq!(publish_step("a", "a", 1), (1, "create\n".into()));
 }
 
-/// The script of the step `name` of `release`, run in an empty folder with `gh` as told.
-fn release_step(name: &str, gh: &str, env: &[(&str, &str)]) -> (i32, String) {
-    let text = workflow();
-    let (_, step) = job(&text, "release")
-        .split_once(&format!("    - name: {name}\n"))
-        .expect("the step");
-    let (_, run) = step.split_once("      run: |\n").expect("its script");
-    let script: String = run
-        .lines()
-        .take_while(|l| l.is_empty() || l.starts_with("        "))
-        .map(|l| format!("{}\n", l.get(8..).unwrap_or_default()))
-        .collect();
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("agent-fleet-x"), "program").unwrap();
-    let out = Command::new("bash")
-        .args(["-eo", "pipefail", "-c", &format!("{gh}\n{script}")])
-        .current_dir(dir.path())
-        .env("GITHUB_SHA", "0123456789abcdef")
-        .env("GITHUB_REPOSITORY", "o/r")
-        .envs(env.iter().copied())
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stderr).into_owned();
-    (out.status.code().unwrap(), said)
-}
-
+/// The cleanup of builds takes `build-*` only: a release is never deleted.
 #[test]
-fn a_tag_is_released_only_when_it_is_the_crates_version_on_main() {
-    let text = workflow();
-    let release = job(&text, "release");
-    assert!(
-        release
-            .contains("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') &&\n")
-    );
-    for need in [
-        "clippy",
-        "test",
-        "build-macos",
-        "web",
-        "host-install",
-        "binary",
-        "binary-macos",
-    ] {
-        assert!(
-            release.contains(&format!("needs.{need}.result == 'success'")),
-            "{need}"
-        );
-    }
-    // The real manifest, so that the version is read as it is written.
-    let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
-    let gh = r#"gh() { case "$*" in *Cargo.toml*) command cat "$MANIFEST" ;; *) echo "$STATUS" ;; esac; }"#;
-    let check = |tag: &str, status: &str| {
-        let env = [
-            ("MANIFEST", manifest),
-            ("STATUS", status),
-            ("GITHUB_REF_NAME", tag),
-        ];
-        release_step("The tag is the crate's version, on main", gh, &env).0
-    };
-    let tag = env!("CARGO_PKG_VERSION");
-    assert_eq!(check(tag, "behind"), 0);
-    assert_eq!(check(tag, "identical"), 0);
-    assert_eq!(check(tag, "ahead"), 1, "not merged");
-    assert_eq!(check(tag, "diverged"), 1, "not merged");
-    assert_eq!(check("999.0.0", "behind"), 1, "another version");
-    let v = concat!("v", env!("CARGO_PKG_VERSION"));
-    assert_eq!(check(v, "behind"), 1, "a release tag has no v");
-}
-
-#[test]
-fn a_release_has_its_sums_and_is_never_deleted_by_the_cleanup_of_builds() {
-    let gh = r#"gh() {
-      case "$1 $2" in
-        "release view") echo "$DRAFT"; [ -n "$DRAFT" ] ;;
-        *) echo "$*" >&2 ;;
-      esac
-    }"#;
-    let run = |draft: &str| {
-        release_step(
-            "Release",
-            gh,
-            &[("DRAFT", draft), ("GITHUB_REF_NAME", "v1.2.3")],
-        )
-    };
-    let (code, made) = run("");
-    assert_eq!(code, 0, "{made}");
-    assert!(
-        made.starts_with("release create v1.2.3 agent-fleet-x SHA256SUMS --verify-tag --latest "),
-        "{made}"
-    );
-    // Out already: left as it is. A draft of a cut-off run: made anew, its tag kept.
-    assert_eq!(run("false"), (0, String::new()));
-    let (code, again) = run("true");
-    assert!(
-        code == 0 && again.starts_with("release delete v1.2.3 --yes\nrelease create "),
-        "{again}"
-    );
+fn the_cleanup_of_builds_never_deletes_a_release() {
     assert!(job(&workflow(), "publish").contains("select(.tagName | startswith(\"build-\"))"));
 }
 
@@ -727,6 +723,22 @@ fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
     assert!(!webkit.contains("playwright-cache"));
     let script = include_str!("../scripts/playwright-install.sh");
     assert!(script.contains("limit=${PLAYWRIGHT_TRY_SECONDS:-90}\n"));
+    // A try is run again, so the script only installs: a test run until green would prove nothing.
+    for line in script
+        .lines()
+        .filter(|l| !l.starts_with('#') && l.contains(" bun "))
+    {
+        assert!(line.contains("bun run --bun playwright install"), "{line}");
+    }
+    // Both halves, both tries and the repair fit in the step, and the step and tests in the job.
+    let minutes = |from: &str| -> u64 {
+        let (_, rest) = from.split_once("timeout-minutes: ").unwrap();
+        rest.lines().next().unwrap().parse().unwrap()
+    };
+    let (_, install) = webkit.split_once("- name: Install WebKit\n").unwrap();
+    let step = minutes(install);
+    assert!(step * 60 >= 4 * (150 + 10) + 60, "{step}");
+    assert!(minutes(webkit) >= step + 3 + 2);
 }
 
 /// The install script with a `bun` that runs `body`, where `$n` is the try. Returns the exit
@@ -745,18 +757,25 @@ fn browser_install_of(args: &[&str], body: &str) -> (i32, String) {
         "#!/bin/sh\necho x >>'{0}/tries'\nn=$(wc -l <'{0}/tries')\n{body}\n",
         dir.display()
     );
-    // A child writes it: a descriptor held here would be shared by another test's fork.
-    let written = Command::new("sh")
-        .args([
-            "-c",
-            "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
-            "sh",
-            &bun,
-        ])
-        .arg(dir.join("bun"))
-        .status()
-        .unwrap();
-    assert!(written.success());
+    // The root's commands are written down, and only what `env` starts is run.
+    let sudo = format!(
+        "#!/bin/sh\necho \"$*\" >>'{0}/root'\n[ \"$1\" != env ] || exec \"$@\"\n",
+        dir.display()
+    );
+    for (name, body) in [("bun", bun), ("sudo", sudo)] {
+        // A child writes it: a descriptor held here would be shared by another test's fork.
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &body,
+            ])
+            .arg(dir.join(name))
+            .status()
+            .unwrap();
+        assert!(written.success());
+    }
     let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
     let status = Command::new("bash")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/playwright-install.sh"))
@@ -783,35 +802,20 @@ fn a_hung_or_failed_browser_download_gets_one_more_try_and_a_second_failure_is_r
     assert_eq!(browser_install("exit 7"), (1, "2".into()));
     let chromium = r#"[ "$*" = "run --bun playwright install --only-shell chromium" ]"#;
     assert_eq!(browser_install(chromium), (0, "1".into()));
-    let webkit = r#"[ "$*" = "run --bun playwright install --with-deps webkit" ]"#;
+    // With the system packages: they are one install, the browser another.
     let args = ["--with-deps", "webkit"];
-    assert_eq!(browser_install_of(&args, webkit), (0, "1".into()));
+    let webkit = r#"case "$*" in "run --bun playwright install-deps webkit"|"run --bun playwright install webkit") ;; *) exit 1 ;; esac"#;
+    assert_eq!(browser_install_of(&args, webkit), (0, "2".into()));
+    // The packages' first try hangs: the second starts, and the browser follows.
+    let hung = "[ $n != 1 ] || exec sleep 60";
+    assert_eq!(browser_install_of(&args, hung), (0, "3".into()));
+    // Both fail: red, and no download.
+    assert_eq!(browser_install_of(&args, "exit 3"), (1, "2".into()));
     // #1859: `apt-get` runs as root, out of the try's reach, and holds a lock the next try needs.
     // The first try leaves such a child; the second passes only once it is gone.
     let left = r#"d=${0%/*}; [ $n = 2 ] && { test -e "$d/done"; exit; }
 setsid sh -c "sleep 4; : >'$d/done'" & exec sleep 60"#;
     assert_eq!(browser_install(left), (0, "2".into()));
-}
-
-#[test]
-fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
-    let text = workflow();
-    let homebrew = job(&text, "homebrew");
-    assert!(homebrew.contains("startsWith(github.ref, 'refs/tags/')"));
-    // `current`, which the proof waits for: the address the formula script writes.
-    assert!(homebrew.contains("/releases/download/$version/"));
-    assert!(homebrew.contains("\n    environment: homebrew-tap\n"));
-    let (before, push) = homebrew
-        .split_once("    - name: Push it to the tap\n")
-        .expect("the step");
-    assert!(push.contains("KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}"));
-    assert!(push.contains("StrictHostKeyChecking=yes"));
-    // The other steps learn only whether there is a key.
-    assert!(!before.contains("${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}"));
-    assert_eq!(
-        text.matches("secrets.HOMEBREW_TAP_DEPLOY_KEY }}").count(),
-        1
-    );
 }
 
 /// #1563: only the newest 2 Rust caches of each job stay, so that the 10 GB do not fill and drop
@@ -823,7 +827,7 @@ fn superseded_rust_caches_are_deleted_and_main_never_waits_or_fails_for_it() {
     assert!(prune.contains("    continue-on-error: true\n"));
     assert!(prune.contains("github.ref == 'refs/heads/main'"));
     assert!(!prune.contains("uses:"), "it runs nothing but its own step");
-    for name in ["publish", "release", "web"] {
+    for name in ["publish", "web"] {
         assert!(!job(&text, name).contains("prune"), "{name} waits for it");
     }
     let (_, run) = prune.split_once("      run: |\n").expect("run");
@@ -1104,4 +1108,19 @@ fn a_skipping_shard_runs_no_later_step_and_checks_out_what_the_script_calls_read
     for file in read.split('|').map(str::trim) {
         assert!(before.contains(&format!("          /{file}\n")), "{file}");
     }
+}
+
+/// #1563: the dependencies are optimised for the `test` job alone, by a config its cache is keyed on.
+#[test]
+fn only_the_test_job_optimises_the_dependencies() {
+    let text = workflow();
+    assert!(job(&text, "test").contains(
+        "uses: ./.github/actions/rust-cache\n      with:\n        config: .github/cargo-test.toml\n"
+    ));
+    assert_eq!(text.matches("config: .github/").count(), 1);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = std::fs::read_to_string(root.join(".github/cargo-test.toml")).unwrap();
+    assert!(config.contains("[profile.dev.package.\"*\"]\nopt-level = 2\n"));
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(!manifest.contains("opt-level"), "not for every build");
 }

@@ -85,6 +85,19 @@ pub(crate) struct Memory {
     pub swap_total: u64,
 }
 
+/// What one group of processes may hold (`groups`, #2216). `None`: not limited.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GroupLimits {
+    /// Bytes of memory, past which the kernel ends a process of the group.
+    pub memory: u64,
+    pub swap: Option<u64>,
+    /// Processes and threads, past which none more starts.
+    pub tasks: Option<u64>,
+}
+
+/// Groups of processes the system limits, named as the system names them.
+pub(crate) use os::groups;
+
 /// What is so on a platform, whatever machine it is.
 pub(crate) struct Facts {
     /// `expr` by its full path.
@@ -108,6 +121,9 @@ pub(crate) struct Facts {
     /// Whether a host takes only a commit CI published a build of (#1751): CI publishes once
     /// every check is green, the macOS one too, so no Mac runs code no Mac has tested.
     pub published_only: bool,
+    /// Where a shell writes how early the kernel is to take it when memory runs out, as that
+    /// shell names the file; what it starts inherits the number. `None`: no such thing here.
+    pub oom_score: Option<&'static str>,
     /// The bytes in one unit of `getrusage`'s peak memory.
     pub maxrss_unit: u64,
 }
@@ -145,6 +161,7 @@ pub(crate) use os::argvs;
 /// `pid`'s working directory.
 pub(crate) use os::cwd;
 pub(crate) use os::terminal_input;
+pub(crate) use os::terminal_of;
 
 /// `pid`'s environment, NUL-separated.
 pub(crate) use os::environ;
@@ -170,6 +187,10 @@ pub(crate) use os::services;
 pub(crate) use os::service_files;
 
 pub(crate) use os::memory;
+
+/// Gives `owner`'s rights on the folder `name` in the open folder `parent` back to it, also when
+/// it has none. Never through a link, and only on a folder `owner` owns.
+pub(crate) use os::open_to_owner;
 
 /// Every mount point on this machine but `/`, from the table the kernel keeps, without asking a
 /// filesystem anything; empty if it cannot be read.
@@ -253,6 +274,11 @@ pub(crate) mod pty {
                 stays()
             });
             assert!(set, "something keeps reading the test's terminal");
+        }
+
+        /// What the terminal shows, as it comes.
+        pub(crate) fn output(&self) -> File {
+            self.master.try_clone().unwrap()
         }
 
         pub(crate) fn type_in(&mut self, text: &str) {

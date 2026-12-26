@@ -21,9 +21,11 @@ const flowNow = (): Flow => ({
 });
 let flow = flowNow();
 const data = rest();
-const {open} = fakeHub(path => ({'/board': data, '/flow': flow, '/did': didOfDays()})[path]);
+let board: object = data;
+const {open} = fakeHub(path => ({'/board': board, '/flow': flow, '/did': didOfDays()})[path]);
 beforeEach(() => {
   flow = flowNow();
+  board = data;
 });
 
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true};
@@ -56,6 +58,18 @@ for (const options of [PHONE, DESK]) {
             return range.getBoundingClientRect().left - a.closest('dd')!.parentElement!.querySelector('dt')!.getBoundingClientRect().left;
           });
           assert.ok(Math.abs(offset) <= 1, `${offset} px from its label`);
+          // And as near under its label as a plain value is.
+          const [mine, plain] = await link.evaluate(a => {
+            const gap = (dd: Element) => {
+              // The words themselves: the link's box is taller than they are.
+              const range = document.createRange();
+              range.selectNodeContents(document.createTreeWalker(dd, NodeFilter.SHOW_TEXT).nextNode()!);
+              return range.getBoundingClientRect().top - dd.parentElement!.querySelector('dt')!.getBoundingClientRect().bottom;
+            };
+            const own = a.closest('dd')!;
+            return [gap(own), gap(own.closest('dl')!.querySelector('dd')!)];
+          });
+          assert.ok(Math.abs(mine - plain) <= 2, `${mine} px under its label, a plain value ${plain}`);
         }
         await link.focus();
         await tab.keyboard.press('Enter');
@@ -141,4 +155,51 @@ for (const options of [PHONE, DESK]) {
       await widen(tab);
       await fits(tab);
     }));
+}
+
+test('at 390 px the table fits, wraps its reason and says each state in words', () =>
+  open('#tab=flow&token=good', PHONE, async tab => {
+    await tab.getByText('In review').waitFor();
+    await widen(tab);
+    const wider = await tab.getByRole('table').first().evaluate(table => {
+      const over: string[] = [];
+      for (let el: Element | null = table; el; el = el.parentElement) if (el.scrollWidth > el.clientWidth + 1) over.push(`${el.tagName} ${el.scrollWidth} > ${el.clientWidth}`);
+      return over;
+    });
+    assert.deepEqual(wider, []);
+  }));
+
+for (const options of [PHONE, DESK]) {
+  test(`at ${options.viewport.width} px a list opens at the very top of the page`, () => {
+    flow[SHOP].waiting = Array.from({length: 30}, (_, i) => ({pr: 100 + i, state: 'Ready', age_s: 300}));
+    return open('#tab=flow&token=good', options, async tab => {
+      const link = number(tab, 'review', 'acme/docs');
+      await link.scrollIntoViewIfNeeded();
+      const scrolled = () => tab.evaluate(() => [document.scrollingElement!, ...document.querySelectorAll('*')].reduce((sum, el) => sum + el.scrollTop, 0));
+      assert.ok((await scrolled()) > 0);
+      await tab.evaluate(project => (location.hash = `#flow/review/${project}`), SHOP);
+      await tab.getByRole('heading', {level: 1, name: 'PRs waiting for review'}).waitFor();
+      assert.equal(await scrolled(), 0);
+    });
+  });
+}
+
+for (const [what, given] of [['the light or dark button', undefined], ['the start button too', {coordinator: null, sent: []}]] as const) {
+  test(`at 390 px a long title wraps before the corner: ${what}`, () => {
+    board = {...data, given};
+    return open('#tab=flow&token=good', PHONE, async tab => {
+      await number(tab, 'review').click();
+      const title = tab.getByRole('heading', {level: 1, name: 'PRs waiting for review'});
+      await title.waitFor();
+      await tab.evaluate(() => document.fonts.ready);
+      const buttons = [tab.getByRole('button', {name: /^Switch to /}), ...(given ? [tab.getByRole('button', {name: 'Start new'})] : [])];
+      const mine = (await title.boundingBox())!;
+      for (const button of buttons) {
+        const box = (await button.boundingBox())!;
+        assert.ok(mine.x + mine.width <= box.x || mine.y >= box.y + box.height, `title ${JSON.stringify(mine)} meets ${JSON.stringify(box)}`);
+      }
+      // And no word of it sticks out of its own box.
+      assert.equal(await title.evaluate(h => h.scrollWidth <= h.clientWidth + 1), true);
+    });
+  });
 }

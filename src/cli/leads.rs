@@ -6,7 +6,7 @@ use crate::*;
 
 /// The `(repository, number)` `work` names, when it is an issue: `owner/name#12`, or a number
 /// with `repo` given. Anything else is words.
-fn issue<'a>(work: &'a str, repo: Option<&'a str>) -> Option<(&'a str, u64)> {
+pub(crate) fn issue<'a>(work: &'a str, repo: Option<&'a str>) -> Option<(&'a str, u64)> {
     let (repo, n) = match work.split_once('#') {
         Some((r, n)) if r.contains('/') && !r.contains(' ') => (r, n),
         _ => (repo?, work.strip_prefix('#').unwrap_or(work)),
@@ -38,15 +38,8 @@ pub(crate) async fn run(
     };
     let text = match issue(work, repo) {
         Some((r, n)) => {
-            let n = n.to_string();
-            let args = ["issue", "view", &n, "--repo", r, "--json", "title,body"];
-            let out = gh::text(&gh::bin(), &args).await?;
-            let v: serde_json::Value = serde_json::from_str(&out).context("read gh's answer")?;
-            format!(
-                "{}\n{}",
-                v["title"].as_str().unwrap_or_default(),
-                v["body"].as_str().unwrap_or_default()
-            )
+            let issue = crate::forge::issue(r, n).await?;
+            format!("{}\n{}", issue.title, issue.body)
         }
         None => work.to_string(),
     };

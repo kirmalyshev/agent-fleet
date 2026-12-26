@@ -43,6 +43,9 @@ pub(crate) struct Program {
     /// The tell that was the prompt of the turn its `Stop` hook just ended, read from the
     /// session's transcript (#2160); `None`: it does not prove that, so the tell is rung again.
     pub turn_prompt: Option<fn(&std::path::Path) -> Option<String>>,
+    /// What Shift+Enter in its pane types (#2093): the bytes its input box takes for a new line;
+    /// `None`: not known, and the terminal's own Enter goes to it.
+    pub newline: Option<&'static str>,
     /// How its screen is read.
     pub screen: screen::ProgramScreen,
     /// How it is started, resumed and made the coordinator.
@@ -56,6 +59,19 @@ pub(crate) struct Program {
     pub commands: Commands,
     /// How `setup --check` asks it whether it is signed in; `None`: the fleet cannot tell.
     pub sign_in: Option<SignIn>,
+    /// Where a host counts the tokens it spent (#1721).
+    pub token_log: TokenLog,
+}
+
+/// Where a program writes down what its answers cost.
+#[derive(Clone, Copy)]
+pub(crate) enum TokenLog {
+    /// Nowhere the fleet reads: the totals its work is in say they are partial.
+    No,
+    /// Claude Code's transcripts, under each config dir's `projects`.
+    Transcripts,
+    /// Codex's rollout files, under the folder this gives for the user's home.
+    Rollouts(fn(&std::path::Path) -> std::path::PathBuf),
 }
 
 /// A run of the program that only says whether it is signed in.
@@ -134,6 +150,12 @@ pub(crate) fn all() -> &'static [&'static Program] {
 /// The process name of every program: anything running one outside a pane is unmanaged.
 pub(crate) fn processes() -> &'static [&'static str] {
     &file::registry().processes
+}
+
+/// Every program this machine knows, and where it comes from: `built-in`, `shipped` or `local`.
+pub(crate) fn listed() -> Vec<(&'static str, &'static str)> {
+    let source = |p: &&Program| (p.kind, file::source(p.kind));
+    all().iter().map(source).collect()
 }
 
 /// The programs of this machine's own folder, with their files.

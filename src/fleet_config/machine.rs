@@ -52,6 +52,11 @@ pub struct HubConfig {
     /// Open the board's Inbox in this machine's browser when an ask lands there (#761).
     #[serde(default)]
     pub open_asks: bool,
+    /// The message field under a terminal of the board's Panes tab on a computer (#2093). A phone,
+    /// and a touch screen without a mouse, have it either way.
+    #[serde(default)]
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub pane_message_field: bool,
 }
 
 fn file(dir: &Path) -> PathBuf {
@@ -460,6 +465,9 @@ struct Machine {
     /// Raw for the same reason (`phones_config`).
     #[serde(default)]
     phones: Option<toml::Value>,
+    /// Raw for the same reason (`host_tick`).
+    #[serde(default)]
+    vars: Option<toml::Value>,
 }
 
 impl Machine {
@@ -650,6 +658,21 @@ pub fn idle_repos(dir: &Path) -> Result<IdleRepos> {
     }
 }
 
+/// Whether this machine's host runs `coordinator tick` (#2233): yes, unless `[vars] host_tick` is
+/// `"off"`. In `[vars]` because every other table refuses a key an older binary does not know.
+pub fn host_tick(dir: &Path) -> Result<bool> {
+    let vars = machine(dir)?.and_then(|m| m.vars);
+    match vars.as_ref().and_then(|v| v.get("host_tick")) {
+        None => Ok(true),
+        Some(v) if v.as_str() == Some("on") => Ok(true),
+        Some(v) if v.as_str() == Some("off") => Ok(false),
+        Some(v) => bail!(
+            "{}: [vars] host_tick is {v}: it takes \"on\" or \"off\"",
+            file(dir).display()
+        ),
+    }
+}
+
 /// The machine's coordinator tell digest window, or its default when there is no fleet.toml.
 pub fn tell_digest_sec(dir: &Path) -> Result<u64> {
     let c = machine(dir)?.map(|m| m.tells).unwrap_or_default();
@@ -751,10 +774,20 @@ pub fn registered(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
 /// the host does: the flags are known to no other process.
 const SERVED: &str = "served-repos.json";
 
-/// Written at each start of the host, with no flags too: an older start's must not stay.
-pub(crate) fn note_flags(data_dir: &Path, flags: &BTreeMap<String, PathBuf>) -> Result<()> {
+/// Written at each start of the host, with no flags too: an older start's must not stay. Only
+/// the host that holds the lock writes, for as long as it keeps what this returns: a second
+/// host of the instance must not put its flags over the first one's.
+pub(crate) async fn note_flags(
+    data_dir: &Path,
+    flags: &BTreeMap<String, PathBuf>,
+) -> Result<crate::lock::Held> {
+    std::fs::create_dir_all(data_dir)?;
+    // Waited for a moment: at a self-update a child forked just before may hold it still.
+    let lock = data_dir.join("served-repos.lock");
+    let wait = std::time::Duration::from_secs(5);
+    let held = crate::lock::lock_file(&lock, wait, "another host of this instance").await?;
     crate::files::write_private(data_dir, SERVED, &serde_json::to_vec(flags)?)?;
-    Ok(())
+    Ok(held)
 }
 
 /// The checkouts the host of this instance serves, as another process reads them: `[repos]`
@@ -777,6 +810,16 @@ pub(crate) fn served(
         Err(e) => return Err(e).with_context(bad),
     }
     Ok(all)
+}
+
+/// The repositories `coordinator tick` reads CI of: `served`, or `[repos]` alone when the note
+/// of the host's flags cannot be read, which is said. A damaged note must not stop the tick, the
+/// fleet's alarm path (#2012).
+pub(crate) fn ci_repos(data_dir: &Path, config_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    served(data_dir, Some(config_dir)).or_else(|e| {
+        eprintln!("agent-fleet: tick: the host's repositories unknown: {e:#}");
+        registered(config_dir)
+    })
 }
 
 /// The multiplexer this machine's host runs its agents in: its fleet.toml's `mux`.
@@ -844,8 +887,8 @@ mod served_tests {
     use super::*;
 
     /// A flag wins over `[repos]`, and a start without flags takes the older ones back.
-    #[test]
-    fn what_a_host_notes_of_its_flags_is_served_over_repos() {
+    #[tokio::test]
+    async fn what_a_host_notes_of_its_flags_is_served_over_repos() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("fleet.toml"),
@@ -854,10 +897,14 @@ mod served_tests {
         .unwrap();
         let read = || served(dir.path(), Some(dir.path())).unwrap();
         let flags = [("o/r".to_string(), PathBuf::from("/flag"))].into();
-        note_flags(dir.path(), &flags).unwrap();
+        let first = note_flags(dir.path(), &flags).await.unwrap();
         assert_eq!(read()["o/r"], PathBuf::from("/flag"));
+        let second = note_flags(dir.path(), &BTreeMap::new()).await;
+        assert!(second.is_err(), "the first host still holds it");
+        assert_eq!(read()["o/r"], PathBuf::from("/flag"));
+        drop(first);
         assert_eq!(read()["o/t"], PathBuf::from("/t"));
-        note_flags(dir.path(), &BTreeMap::new()).unwrap();
+        note_flags(dir.path(), &BTreeMap::new()).await.unwrap();
         assert_eq!(read()["o/r"], PathBuf::from("/from-toml"));
     }
 }

@@ -20,6 +20,8 @@ export type Host = {
   agents: number; ts: string; disk_total: number; disk_free: number;
   machine?: {cores: number; load1: number; load5: number; load15: number; memory_used: number; memory_total: number} | null;
   disk?: {breakdown?: {path: string; bytes: number}[]} | null;
+  /** The agent programs it knows; absent for a host that sent no list. */
+  programs?: {kind: string; source: string}[];
 };
 type Percentiles = {p50?: number | null; p90?: number | null};
 export type LostTell = {id: string; from: string; to: string; kind: string; text: string; since: string; why: string};
@@ -116,6 +118,9 @@ export function hubFacts(stats: Stats | null): Fact[] {
   ];
 }
 
+/** `Waiting.state` of `src/flow.rs`, in words. */
+export const STATE_WORDS: Record<string, string> = {Ready: 'Ready', InReview: 'In review', Approved: 'Approved'};
+
 /** The two numbers that open a list of their PRs, by the word their address has. */
 export const LISTS = {
   review: {field: 'waiting', label: 'PRs waiting for review', summary: 'Open, not a draft, and no verdict or review at the newest READY.', none: 'No PR waits for a review.', who: 'reviewer'},
@@ -151,6 +156,17 @@ export function toDo({kind, recovered_at}: HostError) {
 
 /** A report this old stands out: a host sends one every minute. */
 const LATE_MS = 180_000;
+
+const SOURCES: Record<string, string> = {'built-in': 'built in', shipped: 'shipped with the fleet', local: 'added on this machine'};
+
+/** A machine's agent programs by where they came from, on one line; '' when it sent no list. */
+export function programsLine(programs: Host['programs'] = []) {
+  const order = [...new Set([...Object.keys(SOURCES), ...programs.map(p => p.source)])];
+  return order.flatMap(source => {
+    const kinds = programs.filter(p => p.source === source).map(p => p.kind);
+    return kinds.length ? [`${SOURCES[source] ?? source}: ${kinds.join(', ')}`] : [];
+  }).join(' · ');
+}
 const gb = (bytes: number) => (bytes / 1e9).toFixed(1);
 
 export function hostRows({state}: Rest, stats: Stats | null, filter: string, now = Date.now()) {
@@ -165,6 +181,7 @@ export function hostRows({state}: Rest, stats: Stats | null, filter: string, now
       return {
         key: name, agents: host.agents, ts: host.ts,
         cannotStart: host.mux_down,
+        programs: programsLine(host.programs),
         load: m ? `${m.load1.toFixed(1)} / ${m.load5.toFixed(1)} / ${m.load15.toFixed(1)} · ${m.cores}c` : '',
         isLoaded: !!m && m.cores > 0 && m.load5 > 2 * m.cores,
         memory: m ? `${gb(m.memory_used)} of ${gb(m.memory_total)} GB` : '',

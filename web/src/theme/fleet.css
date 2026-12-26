@@ -815,6 +815,7 @@
 
   .astryx-dialog {
     border: var(--border-width) solid light-dark(var(--color-border), var(--color-border-emphasized));
+    --duration-medium-max: 150ms;
   }
 
   .astryx-tab-indicator {
@@ -1019,8 +1020,17 @@
     height: 1.75rem;
   }
 
+    .astryx-segmented-control-item {
+    font-size: var(--text-label-size);
+    height: 44px;
+  }
+
     .astryx-text-area-control {
     min-height: 44px;
+  }
+
+    .astryx-table-header-cell:has(button) {
+    height: 44px;
   }
 
     .astryx-checkbox-label {
@@ -1052,8 +1062,17 @@
     height: 1.75rem;
   }
 
+    .astryx-segmented-control-item {
+    font-size: var(--text-label-size);
+    height: 44px;
+  }
+
     .astryx-text-area-control {
     min-height: 44px;
+  }
+
+    .astryx-table-header-cell:has(button) {
+    height: 44px;
   }
 
     .astryx-checkbox-label {

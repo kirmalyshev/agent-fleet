@@ -320,7 +320,7 @@ async fn migrate_tasks(
         // removed it and it is not up again — a kept retire outlives a same-id respawn.
         let owner_gone = match t.owner_or_last_owner() {
             Some(owner) => {
-                !state.agents.remembers(owner)
+                !state.agents.may_be_remembered(owner, chrono::Utc::now())
                     || (!state.agents.contains_key(owner) && state.retire_removed(owner))
             }
             None => t.state() != TaskState::Submitted,
@@ -529,7 +529,7 @@ pub(crate) async fn migrate(ctx: &Ctx) -> Result<()> {
     let Cmd::Migrate { apply } = &ctx.cli.cmd else {
         unreachable!()
     };
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     migrate_tasks(
         ctx,
         &gh,
@@ -909,11 +909,13 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             answer,
         }) => {
             let id = ctx.ask_id(ask).await?;
+            let answer = answer.clone();
+            let answer = answer.map(cli::chat::words_or_stdin).transpose()?;
             let e = Envelope::new(
                 ctx.me().await?,
                 &ctx.cli.project,
                 Known::AskWithdrawn(AskWithdrawn {
-                    answer: answer.clone(),
+                    answer,
                     reason: reason.clone(),
                 }),
             );
@@ -1423,7 +1425,7 @@ mod tests {
     /// #1498: agents are shown the example the refusal shows.
     #[test]
     fn the_help_and_the_shipped_texts_show_the_context_example() {
-        let help = <crate::cli::Cli as clap::CommandFactory>::command()
+        let help = crate::cli::Cli::command()
             .find_subcommand_mut("ask")
             .unwrap()
             .render_long_help()

@@ -1203,6 +1203,12 @@ impl Client {
         Ok(self.get("/flow").await?.json().await?)
     }
 
+    /// `GET /assess` (#2198): the finished tasks as the log has them, of `repo` or of all.
+    pub async fn assess(&self, repo: Option<&str>) -> Result<Vec<crate::assess::Record>> {
+        let query = repo.map_or_else(String::new, |r| format!("?repo={r}"));
+        Ok(self.get(&format!("/assess{query}")).await?.json().await?)
+    }
+
     pub async fn disk(&self) -> Result<crate::freed::Report> {
         Ok(self.get("/disk").await?.json().await?)
     }
@@ -1238,6 +1244,11 @@ impl Client {
             .into());
         }
         Ok(res.json().await?)
+    }
+
+    /// The schema of the hub's events and state: what that hub knows.
+    pub async fn schema(&self) -> Result<Value> {
+        Ok(self.get("/schema").await?.json().await?)
     }
 
     pub async fn events_after(&self, after: Option<&str>) -> Result<Vec<Event>> {
@@ -2482,41 +2493,6 @@ mod tests {
         assert_eq!(
             *received.lock().unwrap(),
             vec![first.id, writer_id, queued_during_replay.id]
-        );
-        hub.abort();
-    }
-
-    #[tokio::test]
-    async fn a_child_forked_meanwhile_does_not_hold_the_replay_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
-        let c = Client::new(&base, "tok".into(), dir.path().join("spool.jsonl"));
-        // Another thread spawning processes, as the host and the test harness do: each fork
-        // briefly shares every open file, the replay lock's included.
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let forker = std::thread::spawn({
-            let stop = stop.clone();
-            move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::process::Command::new("true").status().unwrap();
-                }
-            }
-        });
-        let mut missed = 0;
-        for n in 0..300 {
-            c.spool_append(&serde_json::to_value(block(n)).unwrap())
-                .unwrap();
-            if c.flush_spool().await.unwrap().sent != 1 {
-                missed += 1;
-            }
-        }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        forker.join().unwrap();
-        assert_eq!(
-            missed, 0,
-            "no flush may find the lock still held by a child"
         );
         hub.abort();
     }

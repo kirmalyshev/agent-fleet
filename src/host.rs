@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
 use crate::client::{Client, Refused, Sent};
+use crate::event::HostProgram;
 use crate::event::*;
 use crate::mux::Mux;
 use crate::mux::herdr_subscribe;
@@ -36,6 +37,7 @@ mod presence;
 mod quota;
 mod restart;
 mod retire;
+mod starts;
 mod succession;
 mod tokens;
 
@@ -243,6 +245,8 @@ pub(crate) struct Host {
     pub(crate) wake: Notify,
     /// The restarts this host runs (`restart.rs`).
     pub(crate) restarts: Mutex<restart::Runs>,
+    /// The agents a program was started for since the start records were last looked at.
+    programs_started: Mutex<std::collections::BTreeSet<String>>,
     /// Guarded work a restart does not stop (a detached gate being followed, #1412).
     parked: Mutex<std::collections::BTreeSet<String>>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
@@ -275,6 +279,12 @@ pub(crate) struct Host {
     /// Since when the hub's event stream is followed; `None` while it is not. A hub cannot be
     /// stopped, restored or changed for another without ending it (`disk::Listed`).
     stream: Mutex<Option<Instant>>,
+    /// The server that last listed the agent of each pane: the only one whose close of that
+    /// pane counts (#2215).
+    pane_servers: Mutex<HashMap<String, crate::mux::ServerId>>,
+    /// Test: how often the panes are re-read, when not `presence`'s own interval.
+    #[cfg(test)]
+    pub(crate) slow_reread: Mutex<Option<Duration>>,
     /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
     /// long fold that moves is never taken for a hang.
     folded: std::sync::atomic::AtomicU64,
@@ -478,6 +488,9 @@ fn unmanaged_wire(
 
 /// How often the host samples agents' processes and the worktrees.
 pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(300);
+/// How often the limits are looked at, and how often they are set anew though nothing changed.
+const LIMITS_EVERY: Duration = Duration::from_secs(2);
+const LIMITS_AGAIN: Duration = Duration::from_secs(30);
 
 /// An agent up here whose tree is gone from disk (#1544).
 struct Vanished {
@@ -668,6 +681,7 @@ impl Host {
             fetches: Default::default(),
             wake: Notify::new(),
             restarts,
+            programs_started: Mutex::default(),
             parked: Mutex::default(),
             typing: Default::default(),
             quiet: Default::default(),
@@ -687,6 +701,9 @@ impl Host {
             health_at: Mutex::default(),
             health_step: Mutex::new("waiting for its first tick"),
             stream: Mutex::new(None),
+            pane_servers: Mutex::default(),
+            #[cfg(test)]
+            slow_reread: Mutex::default(),
             folded: Default::default(),
             versions: Default::default(),
             rejects: Mutex::default(),
@@ -934,6 +951,22 @@ impl Host {
     fn stats(&self) -> HostStats {
         let (max_rss_kb, cpu_ms) = crate::stats::self_usage();
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let mut recent = self.n.recent.lock().unwrap().clone();
+        // Made for each report, not kept: it is no failure of a call, and ten others must not
+        // push it out.
+        if let Some(why) = self.cfg.mux.coordinator_away() {
+            let text = match why {
+                crate::mux::Away::Silent => crate::state::AWAY,
+                crate::mux::Away::Refused => crate::state::AWAY_REFUSED,
+            };
+            recent.push(crate::event::HostError {
+                at: Utc::now(),
+                kind: crate::state::AWAY_KIND.into(),
+                subject: "coordinator".into(),
+                text: text.into(),
+                recovered_at: None,
+            });
+        }
         HostStats {
             uptime_s: self.started.elapsed().as_secs(),
             max_rss_kb,
@@ -943,7 +976,7 @@ impl Host {
             herdr_errors: get(&self.n.herdr_errors),
             write_failures: get(&self.n.write_failures),
             spooled: get(&self.n.spooled),
-            recent: self.n.recent.lock().unwrap().clone(),
+            recent,
         }
     }
 
@@ -1079,6 +1112,9 @@ impl Host {
             if self.owes_up(&agent) {
                 self.born_again(pane, a).await;
             }
+            if !self.cfg.mux.has_processes(pane) {
+                continue;
+            }
             let target = json!({ "pane_id": pane });
             let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
                 Ok(info) => {
@@ -1200,7 +1236,7 @@ impl Host {
                 heavy_running: None,
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: None,
-                programs: None,
+                programs: Some(programs()),
             }))))
             .await;
         if sent {
@@ -1354,7 +1390,7 @@ impl Host {
                     .and_then(crate::heavy::running_count),
                 homebrew: crate::cmdline::homebrew().map(|_| true),
                 with_cleanup: cleanup.lock().unwrap().clone(),
-                programs: None,
+                programs: Some(programs()),
             })));
             let accepted = matches!(
                 self.publish_outcome(health).await,
@@ -1382,10 +1418,12 @@ impl Host {
         let mut qt = tokio::time::interval_at(start, QUOTA_EVERY);
         let mut vt = tokio::time::interval_at(start, VANISHED_EVERY);
         let mut vanished = HashSet::new();
+        let mut looked = Default::default();
         loop {
             tokio::select! {
                 _ = vt.tick() => self.watch_trees(&mut vanished).await,
                 _ = tick.tick() => {
+                    self.keep_starts(&mut looked).await;
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
                         eprintln!("agent-fleet host: {line}");
                     }
@@ -1731,6 +1769,84 @@ impl Host {
         Ok(())
     }
 
+    /// The limits on this host's agents (`limits::tick`, #2216), in a loop of its own: a new
+    /// agent, or a switch turned off, must not wait for a scan. A pass when the agents or the
+    /// machine's fleet.toml changed, and every [`LIMITS_AGAIN`] for what was lost since.
+    async fn limits_loop(self: Arc<Self>) {
+        // A test sets no limit on the machine that runs it.
+        if cfg!(test) {
+            std::future::pending::<()>().await;
+        }
+        let mut said = HashSet::new();
+        let (mut last, mut at) = (String::new(), Instant::now());
+        let mut every = tokio::time::interval(LIMITS_EVERY);
+        loop {
+            every.tick().await;
+            let view = match self.view() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("agent-fleet host: limits: {e:#}");
+                    continue;
+                }
+            };
+            let (agents, kept) = self.limited_agents(&view.state);
+            let file = self.cfg.config_dir.as_ref().map(|d| d.join("fleet.toml"));
+            let toml = file.and_then(|f| std::fs::read_to_string(f).ok());
+            let now = format!("{agents:?}{kept:?}{toml:?}");
+            if now == last && at.elapsed() < LIMITS_AGAIN {
+                continue;
+            }
+            (last, at) = (now, Instant::now());
+            let (config_dir, data_dir) = (self.cfg.config_dir.clone(), self.cfg.data_dir.clone());
+            let (session, scratch) = (self.cfg.session.clone(), self.cfg.scratch.is_some());
+            let lines = tokio::task::spawn_blocking(move || {
+                let host = crate::limits::Host {
+                    config_dir: config_dir.as_deref(),
+                    data_dir: &data_dir,
+                    session: &session,
+                    scratch,
+                };
+                crate::limits::tick(&host, &agents, &kept)
+            })
+            .await
+            .unwrap_or_default();
+            for (key, line) in lines {
+                if said.insert(key) {
+                    eprintln!("agent-fleet host: {line}");
+                }
+            }
+        }
+    }
+
+    /// This host's agents as the limits tell them apart, and the ids whose slices stay: those
+    /// up and those being spawned.
+    fn limited_agents(&self, state: &State) -> (Vec<crate::limits::Agent>, Vec<String>) {
+        let panes: HashMap<String, String> = self
+            .panes
+            .read()
+            .agents()
+            .map(|(pane, l)| (l.agent.clone(), pane.clone()))
+            .collect();
+        let here = |id: &str| crate::agent_id::agent_host(id) == Some(self.cfg.host.as_str());
+        let agents: Vec<crate::limits::Agent> = state
+            .agents
+            .keys()
+            .filter(|id| here(id))
+            .map(|id| crate::limits::Agent {
+                id: id.clone(),
+                pane: panes.get(id).cloned(),
+                profile: state.profile_of(id).map(str::to_string),
+            })
+            .collect();
+        let spawning = state.spawns.values().filter(|s| s.result().is_none());
+        let kept = agents
+            .iter()
+            .map(|a| a.id.clone())
+            .chain(spawning.map(|s| s.request.agent.clone()))
+            .collect();
+        (agents, kept)
+    }
+
     /// `scan_once`, in order: each herdr pane's agent: its process tree sampled and published, the
     /// repos its cwd names, its trees' git toplevels.
     async fn scan_agents(
@@ -1764,6 +1880,9 @@ impl Host {
         let mut tops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for a in list["agents"].as_array().into_iter().flatten() {
             let pane = a["pane_id"].as_str().unwrap_or_default();
+            if !self.cfg.mux.has_processes(pane) {
+                continue;
+            }
             let cwd = a["foreground_cwd"]
                 .as_str()
                 .or(a["cwd"].as_str())
@@ -3200,6 +3319,7 @@ where
         r = tokio::spawn(host.clone().delivery_loop()) => bail!("doorbell delivery stopped: {r:?}"),
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
+        r = tokio::spawn(host.clone().limits_loop()) => bail!("limits stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
         r = tokio::spawn(host.clone().tokens_loop()) => bail!("token counts stopped: {r:?}"),
         r = above(host.clone()) => r,
@@ -3459,6 +3579,17 @@ impl<T> Job<T> {
         };
         Some(handle.await)
     }
+}
+
+/// The programs this host knows, for its report (#2007).
+fn programs() -> Vec<HostProgram> {
+    let listed = crate::program::listed().into_iter();
+    listed
+        .map(|(kind, source)| HostProgram {
+            kind: kind.into(),
+            source: source.into(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -3981,6 +4112,8 @@ pub(crate) mod tests {
         pub(super) keys: Mutex<Vec<(String, Value)>>,
         /// `agent.rename` answers with an error.
         pub(super) refuse_rename: Mutex<bool>,
+        /// The panes `pane.get` no longer has.
+        pub(super) closed_panes: Mutex<HashSet<String>>,
         /// `workspace.get`: id -> label; absent answers `workspace_not_found`.
         pub(super) workspaces: Mutex<HashMap<String, String>>,
         /// The `(workspace_id, label)` of each `workspace.rename`.
@@ -4236,6 +4369,18 @@ pub(crate) mod tests {
                             .await
                             .unwrap();
                         }
+                        "pane.get" => {
+                            let pane = req["params"]["pane_id"].as_str().unwrap_or_default();
+                            let answer = if fake.closed_panes.lock().unwrap().contains(pane) {
+                                json!({ "id": "fleet", "error": {
+                                    "code": "pane_not_found", "message": "no such pane" } })
+                            } else {
+                                json!({ "id": "fleet", "result": { "pane": { "pane_id": pane } } })
+                            };
+                            wr.write_all(format!("{answer}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
                         m => panic!("unexpected herdr call {m}"),
                     }
                 });
@@ -4341,8 +4486,21 @@ pub(crate) mod tests {
         dir: &Path,
         status: &str,
         program: &str,
+        screen_echo: (&str, bool),
+        config_dir: Option<PathBuf>,
+    ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
+        let roomy = crate::sweep::roomy_fs;
+        fake_host_fs(dir, status, program, screen_echo, config_dir, roomy).await
+    }
+
+    /// As `fake_host_cfg`, reading free space with `fs`.
+    pub(super) async fn fake_host_fs(
+        dir: &Path,
+        status: &str,
+        program: &str,
         (screen, echo): (&str, bool),
         config_dir: Option<PathBuf>,
+        fs: crate::sweep::FsReader,
     ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
         let sock = dir.join("herdr.sock");
         let fake = Arc::new(FakeHerdr::default());
@@ -4353,7 +4511,8 @@ pub(crate) mod tests {
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            mux: crate::mux::Mux::herdr(sock),
+            // As `agent-fleet host` builds it: a test that writes a seat file first gets both.
+            mux: crate::mux::Mux::herdr(sock).with_seat(dir, "s", "i"),
             replica: dir.join("replica.db"),
             data_dir: dir.to_path_buf(),
             repos: Vec::new(),
@@ -4367,11 +4526,9 @@ pub(crate) mod tests {
             scratch: None,
         };
         let client = Client::new("http://127.0.0.1:1", "t".into(), dir.join("spool.jsonl"));
-        let host = Arc::new(Host::new(
-            cfg,
-            client,
-            Store::open(&dir.join("replica.db")).unwrap(),
-        ));
+        let mut host = Host::new(cfg, client, Store::open(&dir.join("replica.db")).unwrap());
+        host.fs = fs;
+        let host = Arc::new(host);
         let info = json!({ "name": "a", "agent": program, "agent_status": status });
         let epoch = host.agent_up("w:1", &info).await;
         host.watch_pane("w:1".into(), epoch);
@@ -4548,6 +4705,122 @@ pub(crate) mod tests {
         format!(
             "{above}\n{r}\n❭ {input}\n{r}\nSWE-2.1 Medium · bypass   Context: 1k / 262k tokens (1%)\n"
         )
+    }
+
+    /// #2173: the coordinator in a T3 Code chat hears of a card once, and not while its thread
+    /// waits for an answer.
+    #[tokio::test]
+    async fn a_card_reaches_a_t3code_coordinator_once_and_never_over_an_open_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let (t3, status, seen) = crate::mux::signed_out(dir.path()).await;
+        let host = Arc::new(Host::new(
+            Config {
+                host: "h".into(),
+                session: "s".into(),
+                // As every host has it: behind the joined port.
+                mux: crate::mux::Mux::T3Code(t3.clone()).with_seat(dir.path(), "s", "i"),
+                replica: dir.path().join("replica.db"),
+                data_dir: dir.path().to_path_buf(),
+                repos: Vec::new(),
+                checkouts: Default::default(),
+                config_dir: None,
+                locks: Vec::new(),
+                heavy_root: None,
+                stall_min: 15,
+                waiting_min: 10,
+                stuck_act: false,
+                scratch: None,
+            },
+            Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let made = t3
+            .call("workspace.create", json!({"cwd": "/trees/a"}))
+            .await
+            .unwrap();
+        let pane = made["root_pane"]["pane_id"].as_str().unwrap().to_string();
+        let start =
+            json!({"pane_id": pane, "name": "a", "kind": "claude", "args": ["--model", "m"]});
+        t3.call("agent.start", start).await.unwrap();
+        t3.call("agent.prompt", json!({"target": "a", "text": "brief"}))
+            .await
+            .unwrap();
+        *status.lock().unwrap() = "waiting";
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "blocked" });
+        host.agent_up(&pane, &info).await;
+        let root = host
+            .view()
+            .unwrap()
+            .state
+            .agents
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        let actor = |id: &str| Actor {
+            kind: ActorKind::Agent,
+            id: id.into(),
+        };
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: root.clone(),
+            level: Some(crate::event::Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        tests::put(&host, actor(&root), role);
+        let card = serde_json::from_value(json!({"question": "ship it?"})).unwrap();
+        let ago = chrono::Utc::now() - chrono::Duration::minutes(1);
+        tests::put_at(&host, actor("agent:h/s/dev"), Known::AskRaised(card), ago);
+        let sends = || {
+            let seen = seen.lock().unwrap();
+            let texts = seen.iter().filter(|(n, _)| n == "t3_thread_send");
+            texts
+                .map(|(_, a)| a["message"].as_str().unwrap_or_default().to_string())
+                .filter(|t| t.contains("ship it?"))
+                .count()
+        };
+        let cards = || host.view().unwrap().state.cards.len();
+        tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..3 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!((cards(), sends()), (1, 0), "held over the question");
+        let kinds = || {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            let kind = |e: &crate::event::Event| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m.kind.clone()),
+                _ => None,
+            };
+            all.iter().filter_map(kind).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(), ["CARD"], "an open question is nobody's alarm");
+
+        // A thread that does not say: held the same, and heard of once it lasts.
+        *status.lock().unwrap() = "unsaid";
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
+        host.agent_up(&pane, &info).await;
+        for _ in 0..8 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(sends(), 0);
+        assert_eq!(kinds(), ["CARD", "STALLED"]);
+
+        *status.lock().unwrap() = "completed";
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
+        host.agent_up(&pane, &info).await;
+        for _ in 0..20 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(sends(), 1, "{:?}", types(&host));
+        let cards = kinds().iter().filter(|k| *k == "CARD").count();
+        assert_eq!(cards, 1, "written once");
     }
 
     /// #2157: a run that fails after the spawn leaves T3 Code's thread at rest with no screen.
@@ -4831,7 +5104,7 @@ pub(crate) mod tests {
                 .find(|c| c.contains("agent-fleet hook"));
             let argv = call.expect(command).split_whitespace();
             assert!(
-                <crate::Cli as clap::Parser>::try_parse_from(argv).is_ok(),
+                crate::Cli::try_parse_from(argv).is_ok(),
                 "`{command}` does not parse"
             );
         }

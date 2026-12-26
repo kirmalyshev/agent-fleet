@@ -2019,7 +2019,7 @@
               "description": "The machine's load, core count and memory. Absent in reports from before host-load\nheartbeats, or when the platform cannot read them."
             },
             "programs": {
-              "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host; no writer sends it yet (wire phase 1).",
+              "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host: the list reported before stands.",
               "items": {
                 "$ref": "#/$defs/HostProgram"
               },
@@ -4205,6 +4205,67 @@
           ],
           "type": "object"
         },
+        "TaskAssessed": {
+          "additionalProperties": false,
+          "description": "What `assess` said of the task when it was given out, and the kind a person or an agent gave\nit (#2198). The log alone keeps it: the fold holds nothing of it. No title and no text.",
+          "properties": {
+            "alike": {
+              "description": "The tasks alike it: their issue or pull request, else their id.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "alike_times": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Times"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "That of the tasks alike it."
+            },
+            "kind": {
+              "description": "The kind its writer gave: they know the work. The last one given counts.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind_times": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Times"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "That of the tasks of its kind."
+            },
+            "repo_times": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Times"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The repository's usual time, as said."
+            },
+            "rule_kind": {
+              "description": "The kind the rules read off the title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "TaskAssigned": {
           "additionalProperties": false,
           "properties": {
@@ -4346,12 +4407,41 @@
           },
           "type": "object"
         },
+        "Times": {
+          "additionalProperties": false,
+          "description": "The usual time of some finished tasks.",
+          "properties": {
+            "n": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "slow_s": {
+              "description": "Three in four took no longer than this.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "usual_s": {
+              "description": "The median, in seconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "n",
+            "usual_s",
+            "slow_s"
+          ],
+          "type": "object"
+        },
         "TokenGap": {
           "description": "Why a token count is partial.",
           "oneOf": [
             {
               "const": "program",
-              "description": "A program that does not tell its counts did some of the work.",
+              "description": "Some of the work is in no file the host counts.",
               "type": "string"
             },
             {
@@ -5226,6 +5316,22 @@
             },
             "type": {
               "const": "pane.refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TaskAssessed"
+            },
+            "type": {
+              "const": "task.assessed",
               "type": "string"
             }
           },
@@ -8298,6 +8404,13 @@
               "default": {},
               "type": "object"
             },
+            "chat": {
+              "description": "The chat that handed it in (#2192); none for a task from the board. Its `answer` is the\nreport, taken once from the root coordinator, also after agents took it on. It approves\nnothing.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "finished_at": {
               "description": "Since when the work reads `Done` (#1971); none again once it goes on.",
               "format": "date-time",
@@ -8844,6 +8957,13 @@
               "minimum": 0,
               "type": "integer"
             },
+            "away": {
+              "description": "The coordinator there sits in a chat whose app is not open, as its last report said it\n(#2227): a sentence for the person.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "behind_since": {
               "description": "Since when that commit has been behind `origin/main`, as its last `host.health` said.",
               "format": "date-time",
@@ -8922,14 +9042,11 @@
               ]
             },
             "programs": {
-              "description": "The agent programs it knows, as its last `host.health` said; absent from a host that does\nnot say.",
+              "description": "The agent programs it knows, as the last `host.health` that listed them said; empty for a\nhost that does not say.",
               "items": {
-                "$ref": "#/$defs/HostProgram"
+                "$ref": "#/$defs/KnownProgram"
               },
-              "type": [
-                "array",
-                "null"
-              ]
+              "type": "array"
             },
             "renames": {
               "description": "Its last `host.health` said it follows `agent-fleet rename` (#711).",
@@ -8983,23 +9100,6 @@
             "disk_total",
             "agents",
             "ts"
-          ],
-          "type": "object"
-        },
-        "HostProgram": {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "type": "string"
-            },
-            "source": {
-              "description": "`built-in`, `shipped` or `local`.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "source"
           ],
           "type": "object"
         },
@@ -9272,6 +9372,23 @@
             "agent",
             "started",
             "since"
+          ],
+          "type": "object"
+        },
+        "KnownProgram": {
+          "description": "One program of a host. The state's own type, not the event's: an older binary loads a newer\nsnapshot, so this one takes fields it does not know.",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },
@@ -13945,7 +14062,7 @@
           "oneOf": [
             {
               "const": "program",
-              "description": "A program that does not tell its counts did some of the work.",
+              "description": "Some of the work is in no file the host counts.",
               "type": "string"
             },
             {
@@ -14820,6 +14937,13 @@
           "type": "array",
           "uniqueItems": true
         },
+        "cards": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Which session of the coordinator (`Agent::life`) each card was shown to, by ask id\n(#2173): folded from `CARD` tells, which outlive neither their reading nor a rotation.",
+          "type": "object"
+        },
         "ci": {
           "additionalProperties": {
             "$ref": "#/$defs/CiHistory"
@@ -15127,6 +15251,14 @@
           "default": {},
           "description": "Capacity rules by `<host>:<name>`.",
           "type": "object"
+        },
+        "lost": {
+          "description": "Of `gone`, those no close was proved of (`agent.down` \"gone from herdr\"), until something\nends the wait for them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
         },
         "mail": {
           "additionalProperties": {
