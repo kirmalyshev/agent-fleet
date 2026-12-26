@@ -1020,7 +1020,16 @@
     height: 1.75rem;
   }
 
+    .astryx-segmented-control-item {
+    font-size: var(--text-label-size);
+    height: 44px;
+  }
+
     .astryx-text-area-control {
+    min-height: 44px;
+  }
+
+    .astryx-dropdown-menu-item {
     min-height: 44px;
   }
 
@@ -1057,7 +1066,16 @@
     height: 1.75rem;
   }
 
+    .astryx-segmented-control-item {
+    font-size: var(--text-label-size);
+    height: 44px;
+  }
+
     .astryx-text-area-control {
+    min-height: 44px;
+  }
+
+    .astryx-dropdown-menu-item {
     min-height: 44px;
   }
 

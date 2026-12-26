@@ -18,17 +18,19 @@ use crate::cli::ctx::{Ctx, open_board, other_instances, read_token};
 use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::cmdline::sh_quote;
+use crate::fleet_config::FleetConfig;
 use crate::fleet_config::{self, MuxKind};
 use crate::mux::{self, Mux, herdr_call};
 use crate::program::Program;
 use crate::program::start::Coordinator;
 use crate::state::State;
-use crate::{agent_id, kill, lean, rotate, setup};
+use crate::{agent_id, forge, kill, lean, orphanpr, rotate, setup};
 
 /// What a person gives on the command line in place of an answer.
 pub(crate) struct Answers {
     pub repo: Option<String>,
     pub checkout: Option<PathBuf>,
+    pub no_forge: bool,
     pub program: Option<String>,
     pub session: Option<String>,
     pub port: Option<u16>,
@@ -281,7 +283,19 @@ fn run_own(ctx: &Ctx, cwd: &Path, socket: Option<&Path>, args: &[&str]) -> Resul
 
 /// The `herdr` CLI for `session`, whatever pane this runs in.
 fn herdr_cli(session: &str) -> Command {
-    let mut c = Command::new("herdr");
+    herdr_cli_in(Vec::new(), session)
+}
+
+/// `herdr_cli`, run through `wrap`, a command that runs what follows it.
+fn herdr_cli_in(wrap: Vec<String>, session: &str) -> Command {
+    let mut c = match wrap.split_first() {
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            c.args(rest).arg("herdr");
+            c
+        }
+        None => Command::new("herdr"),
+    };
     c.env_remove("HERDR_SOCKET_PATH")
         .env_remove("HERDR_SESSION")
         .stdin(Stdio::null());
@@ -312,7 +326,9 @@ fn to_open(mux: &Mux, session: &str) -> (String, &'static str) {
     match mux {
         Mux::Tmux(tmux) => (tmux.attach_command(), "window"),
         // `setup` starts panes in no other multiplexer than these two.
-        Mux::Herdr(_) | Mux::Orca(_) | Mux::T3Code(_) => (herdr_command(session), "workspace"),
+        Mux::Herdr(_) | Mux::Orca(_) | Mux::T3Code(_) | Mux::Joined(_) => {
+            (herdr_command(session), "workspace")
+        }
     }
 }
 
@@ -341,7 +357,8 @@ async fn herdr_server(session: &str, made: &mut Made, data_dir: &Path) -> Result
         return Ok(socket);
     }
     use std::os::unix::process::CommandExt;
-    let child = herdr_cli(session)
+    // Outside the scope of a limited agent's command, when this is one (#2216).
+    let child = herdr_cli_in(crate::limits::start_outside(Some(data_dir)), session)
         .arg("server")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -362,6 +379,7 @@ async fn herdr_server(session: &str, made: &mut Made, data_dir: &Path) -> Result
 }
 
 fn session_of(
+    dir: &Path,
     answers: &Answers,
     made: &Made,
     running: Option<&str>,
@@ -372,9 +390,14 @@ fn session_of(
         MuxKind::Herdr => agent_id::session_here(|k| std::env::var(k).ok()),
         _ => None,
     };
+    // tmux's agents learn the session from fleet.toml alone.
+    let record = match kind {
+        MuxKind::Tmux if made.session.is_empty() => setup::named_session(dir).unwrap_or_default(),
+        _ => made.session.clone(),
+    };
     session::of(
         answers.session.as_deref(),
-        &made.session,
+        &record,
         running,
         kind,
         instance,
@@ -390,6 +413,28 @@ async fn other_fleets(ctx: &Ctx) -> Result<Vec<(String, State)>> {
         .into_iter()
         .filter_map(|(name, state)| Some((name, state.ok()?)))
         .collect())
+}
+
+/// Stops before anything starts where `--session` and fleet.toml name different sessions: the
+/// agents' spawns go by the file's.
+fn check_named(dir: &Path, asked: Option<&str>) -> Result<()> {
+    let (Some(asked), Some(named)) = (asked, setup::named_session(dir)) else {
+        return Ok(());
+    };
+    if asked == named {
+        return Ok(());
+    }
+    Err(Halt::failed(
+        format!(
+            "`--session {asked}`, but {}/fleet.toml names the session `{named}`; nothing was \
+             changed",
+            dir.display()
+        ),
+        format!(
+            "change its line to `session = \"{asked}\"`, or run `agent-fleet setup` without \
+             --session"
+        ),
+    ))
 }
 
 /// Stops before anything starts where `session` cannot take this fleet: its panes are in
@@ -468,11 +513,56 @@ async fn multiplexer(
     Ok((mux, socket))
 }
 
+/// The profile of `program` on its strongest model, by `Program`'s list; one that names no
+/// model, or another, comes after those.
+fn strongest_profile(fleet: &FleetConfig, program: &str, wanted: Option<&str>) -> Option<String> {
+    let order = Program::of(program).map_or(&[][..], |p| p.start.strongest);
+    let rank = |p: &fleet_config::Profile| {
+        let model = model_of(&p.args);
+        let strength = model
+            .and_then(|m| order.iter().position(|s| m.contains(s)))
+            .unwrap_or(order.len());
+        // `[coordinator] model` comes before strength.
+        (wanted.is_none() || model != wanted, strength)
+    };
+    fleet
+        .profiles
+        .iter()
+        .filter(|(_, p)| p.kind == program)
+        .min_by_key(|(_, p)| rank(p))
+        .map(|(name, _)| name.clone())
+}
+
+/// The model a profile's `args` name, in either spelling.
+fn model_of(args: &[String]) -> Option<&str> {
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        if a == "--model" {
+            return args.next().map(String::as_str);
+        }
+        if let Some(m) = a.strip_prefix("--model=") {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// What the coordinator runs on, and the line that changes it: it works all day, on a model that
+/// may cost more than the person expects.
+fn say_model(dir: &Path, on: &str) {
+    say(note(format!(
+        "the coordinator runs on {on}; to change it, set `model` under `[coordinator]` in \
+         {}/fleet.toml",
+        dir.display()
+    )));
+}
+
 /// The agent program to run the coordinator, and the repository with its checkout: everything a
 /// person is asked, before anything is changed.
 struct Choice {
     program: &'static str,
     repo: Option<(String, PathBuf)>,
+    no_forge: bool,
 }
 
 fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Result<Choice> {
@@ -507,7 +597,10 @@ fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Resu
         None => std::env::current_dir()?,
     };
     let top = setup::toplevel(&cwd);
-    let here = top.as_deref().and_then(fleet_config::slug_of);
+    // Off GitHub the name is a label: the last two segments of the origin are offered.
+    let here = top.as_deref().and_then(|top| {
+        fleet_config::slug_of(top).or_else(|| orphanpr::slug_of(&forge::origin(top)?))
+    });
     let repo = match &answers.repo {
         Some(r) => Some(r.clone()),
         // One is connected and no other was asked for: nothing to ask.
@@ -537,7 +630,24 @@ fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Resu
         }
         None => None,
     };
-    Ok(Choice { program, repo })
+    let mut no_forge = answers.no_forge;
+    if let Some((slug, checkout)) = &repo
+        && !no_forge
+        && person
+        && setup::unknown_forge(dir, slug, checkout)
+    {
+        let said = ask(
+            "This origin is not on github.com, and the fleet knows no other forge yet. Connect it \
+             with no forge, only git: no pull requests, issues or checks (y/n)",
+            "n",
+        )?;
+        no_forge = said.eq_ignore_ascii_case("y") || said.eq_ignore_ascii_case("yes");
+    }
+    Ok(Choice {
+        program,
+        repo,
+        no_forge,
+    })
 }
 
 async fn hub(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
@@ -656,7 +766,7 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
 /// Connected before the host starts, so that its first report has it.
 fn connect(dir: &Path, choice: &Choice) -> Result<String> {
     if let Some((slug, checkout)) = &choice.repo {
-        let (top, _) = setup::add(dir, slug, checkout)?;
+        let (top, _) = setup::add(dir, slug, checkout, choice.no_forge)?;
         say(good(format!("connected {slug} ({})", top.display())));
         return Ok(slug.clone());
     }
@@ -722,6 +832,19 @@ async fn coordinator(
     let (open, place) = to_open(&panes.mux, &session);
     if !panes.running(Role::Coordinator) {
         if matches!(how, Some(Coordinator::PromptFile)) && lean::root_would_ask_trust(&folder) {
+            // With no herdr pane the host starts it, and it opens none that would ask.
+            if socket.is_none() {
+                return Err(Halt::person(
+                    format!(
+                        "{program} has not been told to trust {}, and only you can",
+                        folder.display()
+                    ),
+                    format!(
+                        "run `{program}` there once, accept its question about the folder and \
+                         leave it"
+                    ),
+                ));
+            }
             say(note(format!(
                 "{program} will ask whether to trust {}: the answer is yours. Run `{open}`, open \
                  the {place} `coordinator` and answer",
@@ -739,6 +862,14 @@ async fn coordinator(
         match how {
             Some(Coordinator::PromptFile) if socket.is_some() => {
                 let pane = panes.start(Role::Coordinator, &folder, &env).await?;
+                let model = fleet_config::coordinator_model(dir)?;
+                say_model(
+                    dir,
+                    &match &model {
+                        Some(m) => format!("the model `{m}`"),
+                        None => format!("{program}'s own default model"),
+                    },
+                );
                 let args = ["coordinator", program, "--pane", &pane];
                 let ran = run_own(ctx, &folder, socket, &args);
                 let exe = Program::of(program).map_or(program, |p| p.process);
@@ -757,12 +888,19 @@ async fn coordinator(
             // The host starts it, in a pane of its own.
             _ => {
                 let (fleet, _) = fleet_config::load(checkout, &ctx.cli.instance)?;
-                let profile = fleet
-                    .profiles
-                    .iter()
-                    .find(|(_, p)| p.kind == program)
-                    .map(|(name, _)| name.clone())
+                let wanted = fleet_config::coordinator_model(dir)?;
+                let profile = strongest_profile(&fleet, program, wanted.as_deref())
                     .with_context(|| format!("no profile of {program} in fleet.toml"))?;
+                let model = fleet.profiles.get(&profile).and_then(|p| model_of(&p.args));
+                say_model(
+                    dir,
+                    &match model {
+                        Some(m) => format!("the model `{m}` (profile `{profile}`)"),
+                        None => {
+                            format!("the profile `{profile}`, on {program}'s own default model")
+                        }
+                    },
+                );
                 let me = format!("agent:{}/{session}/me", ctx.host_name());
                 let spawned = run_own(
                     ctx,
@@ -831,19 +969,23 @@ async fn coordinator(
 
 /// The end of a good run: the board opens signed in. For a person at the terminal it is `ui`;
 /// for an agent it opens once, and the token stays out of its output.
-fn show_board(ctx: &Ctx, url: &str, person: bool) -> Result<()> {
+async fn show_board(ctx: &Ctx, url: &str, person: bool) -> Result<()> {
     println!();
     if person {
-        remote_board::show(ctx, url)?;
+        remote_board::show(ctx, url).await?;
         if remote_board::screen_here() {
             board::remember(&ctx.paths.dir);
         }
         return Ok(());
     }
-    let said = board::open_once(&ctx.paths.dir, remote_board::screen_here(), || {
+    let said = board::open_once(&ctx.paths.dir, remote_board::screen_here(), async || {
         // As `ui` opens it: its error names the token file, so it is not passed on.
-        read_token(ctx).is_ok_and(|t| open_board(url, &t).is_ok())
-    });
+        match read_token(ctx) {
+            Ok(t) => open_board(url, &t, &ctx.cli.instance).await.is_ok(),
+            Err(_) => false,
+        }
+    })
+    .await;
     println!("{}", named(said));
     Ok(())
 }
@@ -892,7 +1034,7 @@ async fn steps(
         ));
     }
     // Without these nothing can start; the rest is said and left to the person.
-    let (needed, rest): (Vec<_>, Vec<_>) = missing
+    let (needed, mut rest): (Vec<_>, Vec<_>) = missing
         .into_iter()
         .partition(|(p, _)| !matches!(*p, "gh" | "lsof"));
     let mut lacks: Vec<String> = needed.into_iter().map(|(_, line)| line).collect();
@@ -916,7 +1058,8 @@ async fn steps(
         .and_then(|s| agent_id::agent_place(s.coordinator()?))
         .filter(|(host, _)| *host == ctx.host_name())
         .map(|(_, session)| session);
-    let session = session_of(&answers, &before, running, kind, &ctx.cli.instance);
+    let session = session_of(dir, &answers, &before, running, kind, &ctx.cli.instance);
+    check_named(dir, answers.session.as_deref())?;
     check_session(ctx, kind, &session, &before).await?;
     let found: Vec<&str> = agents.iter().map(|a| a.kind).collect();
     std::fs::create_dir_all(&ctx.paths.dir)
@@ -956,6 +1099,12 @@ async fn steps(
     // Connecting may change a settings file: one still as setup left it is listed anew.
     let ours = journal.unchanged()?;
     let slug = connect(dir, &choice)?;
+    if forge::no_connected_repo_on_github() {
+        rest.retain(|(program, _)| *program != "gh");
+    }
+    if kind == MuxKind::Tmux {
+        setup::name_session(dir, &panes.session)?;
+    }
     journal.wrote(&ours)?;
     journal.doing = Step::HostUp;
     let started = host(ctx, &mut panes, &home).await?;
@@ -966,7 +1115,7 @@ async fn steps(
     journal.doing = Step::CoordinatorUp;
     coordinator(ctx, dir, &mut panes, choice.program, person, started).await?;
     journal.reached(Step::CoordinatorUp)?;
-    show_board(ctx, &url, person)?;
+    show_board(ctx, &url, person).await?;
     println!();
     let signed_out: Vec<&str> = agents
         .iter()
@@ -1161,6 +1310,30 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_coordinator_gets_the_strongest_profile_not_the_first_by_name() {
+        let src = "brief = \"b.md\"\n\
+                   [profiles.haiku]\nkind = \"claude\"\nargs = [\"--model\", \"haiku\"]\n\
+                   [profiles.mine]\nkind = \"claude\"\n\
+                   [profiles.opus]\nkind = \"claude\"\nargs = [\"--model\", \"claude-opus-5\"]\n\
+                   [profiles.sonnet]\nkind = \"claude\"\nargs = [\"--model\", \"sonnet\"]\n\
+                   [[rules]]\nprofile = \"haiku\"\n";
+        let mut fleet = FleetConfig::parse(src).unwrap();
+        let pick = |f: &FleetConfig| strongest_profile(f, "claude", None);
+        let wanted = strongest_profile(&fleet, "claude", Some("sonnet"));
+        assert_eq!(wanted.as_deref(), Some("sonnet"));
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(model_of(&args(&["-x", "--model=opus"])), Some("opus"));
+        assert_eq!(model_of(&args(&["--model", "opus"])), Some("opus"));
+        assert_eq!(model_of(&args(&["--model"])), None);
+        assert_eq!(pick(&fleet).as_deref(), Some("opus"));
+        fleet.profiles.remove("opus");
+        assert_eq!(pick(&fleet).as_deref(), Some("sonnet"));
+        // One that names no model comes after those that name a known one.
+        fleet.profiles.remove("sonnet");
+        assert_eq!(pick(&fleet).as_deref(), Some("haiku"));
+    }
 
     #[test]
     fn the_command_a_person_is_told_opens_the_session_setup_uses() {

@@ -7,7 +7,7 @@ use super::screen::{
     draft,
 };
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
-use super::{Commands, Compaction, Offer, OneShot, Program, SignIn};
+use super::{Commands, Compaction, Offer, OneShot, Program, SignIn, TokenLog};
 use crate::event::{AgentState, Level};
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -18,10 +18,12 @@ pub(super) const CLAUDE: Program = Program {
     process: "claude",
     offered: Offer::Rules,
     queues_input: true,
+    token_log: TokenLog::Transcripts,
     compaction: Compaction::Before,
     cache_dir: Some("claude"),
     ends_turn_with: None,
     turn_prompt: Some(crate::shown::prompted),
+    newline: Some("\n"),
     screen: ProgramScreen {
         blocking: Some(Blocking::Code(blocking)),
         state: StateReader::Plain(state),
@@ -38,7 +40,9 @@ pub(super) const CLAUDE: Program = Program {
         log_flag: None,
         resume: Some(resume),
         resume_word: "--resume",
+        command_env: Some("CLAUDE_ENV_FILE"),
         coordinator: Coordinator::PromptFile,
+        strongest: &["fable", "opus", "sonnet", "haiku"],
         t3code: Some("claudeAgent"),
     },
     account: Account {

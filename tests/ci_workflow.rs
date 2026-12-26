@@ -137,7 +137,6 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         "web",
         "host-install",
         "binary",
-        "binary-macos",
     ];
     let green = needs.map(|n| format!("      needs.{n}.result == 'success'"));
     let condition = format!(
@@ -165,7 +164,11 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         let lines = job.lines().filter(|l| !l.trim_start().starts_with('#'));
         lines.collect::<Vec<_>>().join("\n")
     };
-    let binaries = [job(&text, "binary"), job(&text, "binary-macos")];
+    let nightly = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/mac-binary.yml"),
+    )
+    .unwrap();
+    let binaries = [job(&text, "binary"), job(&nightly, "binary")];
     for binary in binaries {
         assert!(
             binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
@@ -177,14 +180,12 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
             "the shipped binary is not built incrementally"
         );
     }
-    // The macOS one only for a commit whose macOS tests passed. A skipped or replaced
-    // `build-macos` skips it, and `publish` asks for both programs.
-    for line in [
-        "    needs: build-macos\n",
-        "    if: ${{ !cancelled() && github.event_name == 'push' && needs.build-macos.result == 'success' }}\n",
-    ] {
-        assert!(binaries[1].contains(line), "{line}");
+    // #1563: the Mac one holds no push up: nightly, or by hand, and the leads hear of a red one.
+    for line in ["\n  schedule:\n", "\n  workflow_dispatch:\n"] {
+        assert!(nightly.contains(line), "{line}");
     }
+    assert!(!nightly.contains(": write"));
+    assert!(publish.contains("It holds no Mac program"));
     for own in ["checkout", "cargo ", "rustup"] {
         for writer in [publish, prune] {
             assert!(
@@ -266,9 +267,7 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 #[test]
 fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
     let text = workflow();
-    assert_eq!(text.matches("runs-on: macos").count(), 2);
-    // The arm64 binary takes the second place, on a push only and after the first.
-    assert!(job(&text, "binary-macos").contains("    needs: build-macos\n"));
+    assert_eq!(text.matches("runs-on: macos").count(), 1);
     let binary = job(&text, "binary");
     assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
     // The web tests' two machines are Linux.
@@ -351,7 +350,7 @@ fn the_rebuild_script_names_every_file_the_web_job_proves() {
         .output()
         .unwrap();
     let listed = String::from_utf8(out.stdout).unwrap();
-    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-next.licenses.md";
+    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-late.js ../src/board-term.js ../src/board-next.licenses.md";
     assert!(
         workflow().contains(proved),
         "the web job changed: check --list"
@@ -385,7 +384,8 @@ fn the_required_rust_jobs_run_on_every_pr() {
             .unwrap();
     for part in [
         "cargo test --no-fail-fast $tests >\"$log\" 2>&1 &\n",
-        "cargo test --no-fail-fast --bins || failed=1\n",
+        "first=--bins\n",
+        "{ if cargo test --no-fail-fast $first 2>&1; then echo ok >\"$passed\"; fi; } |",
         "wait \"$others\" || failed=1\n",
         "exit \"$failed\"\n",
     ] {
@@ -398,6 +398,88 @@ fn the_required_rust_jobs_run_on_every_pr() {
             "scripts/ci-test.sh does not run the tests of {other}"
         );
     }
+}
+
+/// #1563: a test that waits a minute makes its pull request red, from either run; a failure of
+/// either run is red as before.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
+    // `cargo` says `bins` for the crate's tests and `others` for those of tests/.
+    // `chmod` is what the script's `chmod` does; none keeps the machine's.
+    let run_with = |event: &str, bins: &str, others: &str, chmod: Option<&str>, mode: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = format!(
+            "#!/bin/sh\ncase \"$*\" in\n*--bins) {bins} ;;\n*\"--test \"*) {others} ;;\nesac\n"
+        );
+        // A child writes it: a descriptor held here would be shared by another test's fork.
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &cargo,
+            ])
+            .arg(dir.path().join("cargo"))
+            .status()
+            .unwrap();
+        assert!(written.success());
+        if let Some(chmod) = chmod {
+            // A link to a program no test writes, so no held descriptor can refuse the exec.
+            std::os::unix::fs::symlink(chmod, dir.path().join("chmod")).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap();
+        let out = Command::new("sh")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
+            .arg(mode)
+            .env("PATH", format!("{}:{path}", dir.path().display()))
+            .env("GITHUB_EVENT_NAME", event)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let run_on = |event: &str, bins: &str, others: &str| run_with(event, bins, others, None, "");
+    let run = |bins: &str, others: &str| run_on("pull_request", bins, others);
+    let fine = "echo 'test a::quick ... ok'";
+    let slow = "echo 'test a::waits has been running for over 60 seconds'";
+    assert!(run(fine, fine).0);
+    // A clean-up that fails, as when a process removes a file just then, is no red run.
+    let failing = run_with("pull_request", fine, fine, Some("/bin/false"), "");
+    assert!(failing.0, "{}", failing.1);
+    for (bins, others) in [(slow, fine), (fine, slow)] {
+        let (ok, said) = run(bins, others);
+        assert!(!ok, "{said}");
+        assert!(
+            said.contains("::error::a::waits ran for over 60 s. Find"),
+            "{said}"
+        );
+    }
+    assert!(run_on("push", slow, fine).0, "a push is not red for it");
+    assert!(!run_on("push", "exit 101", fine).0);
+    assert!(!run("exit 101", fine).0);
+    // Killed in the middle of a line, as for want of memory.
+    assert!(!run("printf 'test a::half'; exit 137", fine).0);
+    assert!(!run(fine, "exit 101").0);
+    // #2306: what a test leaves in its TMPDIR is red, from either run, and is named.
+    let leaves = "mkdir \"$TMPDIR/left-by-a-test\"";
+    for (bins, others) in [(leaves, fine), (fine, leaves)] {
+        let (ok, said) = run(bins, others);
+        assert!(!ok && said.contains("::error::the tests left"), "{said}");
+        assert!(said.contains("left-by-a-test"), "{said}");
+        // Named, and not red: a red `main` holds every merge.
+        let (ok, said) = run_on("push", bins, others);
+        assert!(ok && said.contains("::warning::the tests left"), "{said}");
+        assert!(said.contains("left-by-a-test"), "{said}");
+    }
+    // What runs in `setup-e2e` is under the same checks.
+    for red in ["exit 101", slow, leaves] {
+        let (ok, said) = run_with("pull_request", fine, red, None, "elsewhere");
+        assert!(!ok, "{said}");
+    }
+    assert!(run_with("pull_request", "exit 101", fine, None, "elsewhere").0);
 }
 
 /// #1563: what a pull request built must never be what `main` restores.
@@ -588,6 +670,19 @@ fn the_cleanup_of_builds_never_deletes_a_release() {
     assert!(job(&workflow(), "publish").contains("select(.tagName | startswith(\"build-\"))"));
 }
 
+/// A Mac takes a release only when its commit has a `build-` tag (`update.rs`).
+#[test]
+fn the_cleanup_of_builds_keeps_that_of_every_released_commit() {
+    let text = workflow();
+    let publish = job(&text, "publish");
+    for part in [
+        "| .commit.sha')",
+        "case \"$released\" in *\"${tag#build-}\"*) continue ;; esac",
+    ] {
+        assert!(publish.contains(part), "{part}");
+    }
+}
+
 /// #1563: a closed PR's run is cancelled through its own concurrency group, never a run of main.
 #[test]
 fn a_closed_pr_cancels_its_run_and_runs_no_job() {
@@ -651,6 +746,22 @@ fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
     assert!(!webkit.contains("playwright-cache"));
     let script = include_str!("../scripts/playwright-install.sh");
     assert!(script.contains("limit=${PLAYWRIGHT_TRY_SECONDS:-90}\n"));
+    // A try is run again, so the script only installs: a test run until green would prove nothing.
+    for line in script
+        .lines()
+        .filter(|l| !l.starts_with('#') && l.contains(" bun "))
+    {
+        assert!(line.contains("bun run --bun playwright install"), "{line}");
+    }
+    // Both halves, both tries and the repair fit in the step, and the step and tests in the job.
+    let minutes = |from: &str| -> u64 {
+        let (_, rest) = from.split_once("timeout-minutes: ").unwrap();
+        rest.lines().next().unwrap().parse().unwrap()
+    };
+    let (_, install) = webkit.split_once("- name: Install WebKit\n").unwrap();
+    let step = minutes(install);
+    assert!(step * 60 >= 4 * (150 + 10) + 60, "{step}");
+    assert!(minutes(webkit) >= step + 3 + 2);
 }
 
 /// The install script with a `bun` that runs `body`, where `$n` is the try. Returns the exit
@@ -669,18 +780,25 @@ fn browser_install_of(args: &[&str], body: &str) -> (i32, String) {
         "#!/bin/sh\necho x >>'{0}/tries'\nn=$(wc -l <'{0}/tries')\n{body}\n",
         dir.display()
     );
-    // A child writes it: a descriptor held here would be shared by another test's fork.
-    let written = Command::new("sh")
-        .args([
-            "-c",
-            "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
-            "sh",
-            &bun,
-        ])
-        .arg(dir.join("bun"))
-        .status()
-        .unwrap();
-    assert!(written.success());
+    // The root's commands are written down, and only what `env` starts is run.
+    let sudo = format!(
+        "#!/bin/sh\necho \"$*\" >>'{0}/root'\n[ \"$1\" != env ] || exec \"$@\"\n",
+        dir.display()
+    );
+    for (name, body) in [("bun", bun), ("sudo", sudo)] {
+        // A child writes it: a descriptor held here would be shared by another test's fork.
+        let written = Command::new("sh")
+            .args([
+                "-c",
+                "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
+                "sh",
+                &body,
+            ])
+            .arg(dir.join(name))
+            .status()
+            .unwrap();
+        assert!(written.success());
+    }
     let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
     let status = Command::new("bash")
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/playwright-install.sh"))
@@ -707,9 +825,15 @@ fn a_hung_or_failed_browser_download_gets_one_more_try_and_a_second_failure_is_r
     assert_eq!(browser_install("exit 7"), (1, "2".into()));
     let chromium = r#"[ "$*" = "run --bun playwright install --only-shell chromium" ]"#;
     assert_eq!(browser_install(chromium), (0, "1".into()));
-    let webkit = r#"[ "$*" = "run --bun playwright install --with-deps webkit" ]"#;
+    // With the system packages: they are one install, the browser another.
     let args = ["--with-deps", "webkit"];
-    assert_eq!(browser_install_of(&args, webkit), (0, "1".into()));
+    let webkit = r#"case "$*" in "run --bun playwright install-deps webkit"|"run --bun playwright install webkit") ;; *) exit 1 ;; esac"#;
+    assert_eq!(browser_install_of(&args, webkit), (0, "2".into()));
+    // The packages' first try hangs: the second starts, and the browser follows.
+    let hung = "[ $n != 1 ] || exec sleep 60";
+    assert_eq!(browser_install_of(&args, hung), (0, "3".into()));
+    // Both fail: red, and no download.
+    assert_eq!(browser_install_of(&args, "exit 3"), (1, "2".into()));
     // #1859: `apt-get` runs as root, out of the try's reach, and holds a lock the next try needs.
     // The first try leaves such a child; the second passes only once it is gone.
     let left = r#"d=${0%/*}; [ $n = 2 ] && { test -e "$d/done"; exit; }
@@ -939,6 +1063,7 @@ fn the_web_shards_skip_only_a_change_of_files_they_are_known_not_to_read() {
         "web/src/a.ts",
         "web/new",
         "src/board-next.html",
+        "src/board-late.js",
         "src/board-term.js",
         "src/board-next.licenses.md",
         "src/board-csp.txt",

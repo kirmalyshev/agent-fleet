@@ -723,6 +723,10 @@ moves its HEAD — the deployed binary and every in-place agent share it. Work i
 /// person started by hand; both are guarded. With no socket the marks `spawn` gave an Orca
 /// pane decide (`AGENT_FLEET_AGENT` and `AGENT_FLEET_INSTANCE`, both).
 async fn agent_pane_env(env: &impl Fn(&str) -> Option<String>) -> bool {
+    // The coordinator's chat is an agent's shell with no pane (#2227).
+    if crate::seat::noted_chat().is_some() {
+        return true;
+    }
     if let (Some(sock), Some(pane)) = (env("HERDR_SOCKET_PATH"), env("HERDR_PANE_ID")) {
         return pane_is_agents(&std::path::PathBuf::from(sock), &pane).await;
     }

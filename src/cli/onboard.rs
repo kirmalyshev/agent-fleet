@@ -451,7 +451,12 @@ pub(crate) async fn setup_fleet(ctx: Ctx, remove: bool, answers: Answers) -> Res
     if crate::forge::no_connected_repo_on_github() {
         missing.retain(|(program, _)| *program != "gh");
     }
-    steps::run(ctx, &dir, answers, agents, missing).await
+    let config = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let done = steps::run(ctx, &dir, answers, agents, missing).await;
+    if let Some(line) = crate::limits::off_line(config.as_deref()) {
+        println!("{line}");
+    }
+    done
 }
 
 /// `setup --check`. Ends the process with 1 while something is to fix.
@@ -461,14 +466,14 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
     // A fleet.toml that cannot be read is said under Settings; the default one is looked for.
     let mux = fleet_config::mux_kind(&dir).unwrap_or_default();
     let looked = look_at_fleet(ctx, &dir).await?;
+    let mut needed = setup::needed(Some(mux));
+    if crate::forge::no_connected_repo_on_github() {
+        needed.retain(|program| *program != "gh");
+    }
     let mut report = Report(vec![
         (
             "Programs",
-            programs(
-                &setup::needed(Some(mux)),
-                &setup::missing(&path, Some(mux)),
-                &agents,
-            ),
+            programs(&needed, &setup::missing(&path, Some(mux)), &agents),
         ),
         ("Settings", settings(&dir)),
         ("Fleet", fleet(&looked)),
@@ -487,6 +492,11 @@ pub(crate) async fn check(ctx: &Ctx) -> Result<()> {
     }
     if looked.hub == Hub::Up {
         report.0.push(("Health", health(&looked.findings)));
+    }
+    // A fact, not something `setup` can fix.
+    let config = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    if let Some(line) = crate::limits::off_line(config.as_deref()) {
+        report.0.push(("Limits", vec![note(line)]));
     }
     print!("{}", report.render(std::io::stdout().is_terminal()));
     if report.to_fix() > 0 {

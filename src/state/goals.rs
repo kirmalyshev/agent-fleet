@@ -956,6 +956,68 @@ impl State {
         }
     }
 
+    /// What the hub refuses of a goal event before it is logged; the fold takes it, so that a
+    /// log reads the same everywhere.
+    pub(crate) fn refuses_goal(&self, k: &Known) -> Option<String> {
+        match k {
+            Known::GoalCreated(d) if d.project.trim().is_empty() => {
+                Some("goal.created needs a project".into())
+            }
+            Known::GoalGiven(d)
+                if !(self.roles.get(self.current(&d.lead)))
+                    .is_some_and(|r| is_lead_level(r.level)) =>
+            {
+                Some(format!("{} is no lead: a goal is given to a lead", d.lead))
+            }
+            Known::GoalWaitAdded(d)
+                if (self.goals.get(&d.goal)).is_some_and(|g| g.waits.len() >= MAX_WAITS) =>
+            {
+                Some(format!("{} has {MAX_WAITS} open waits already", d.goal))
+            }
+            Known::GoalWaitAdded(d) => self.refuses_wait_pr(d.pr.as_deref()?),
+            _ => None,
+        }
+    }
+
+    /// The wait ends with its PR, so the PR has to be one that can still end.
+    fn refuses_wait_pr(&self, pr: &str) -> Option<String> {
+        let number = |(repo, n): (&str, &str)| {
+            let (owner, name) = repo.split_once('/')?;
+            let named = !owner.is_empty() && !name.is_empty() && !name.contains('/');
+            n.parse()
+                .ok()
+                .filter(|_| named)
+                .map(|n| (repo.to_string(), n))
+        };
+        let Some((repo, n)) = pr.split_once('#').and_then(number) else {
+            return Some(format!("{pr} is no pull request: write owner/repo#n"));
+        };
+        let seen = self.pr_states.get(&Self::verdict_key(&repo, n))?;
+        match seen.state.state {
+            PrPhase::Merged => Some(format!("{pr} is merged already")),
+            PrPhase::Closed => Some(format!("{pr} is closed already")),
+            _ => None,
+        }
+    }
+
+    /// The open waits that `d` ends, each as (the wait, its goal's project): the PR was merged or
+    /// closed. Empty for an observation the fold refuses as late.
+    pub fn waits_ended_by(&self, d: &PrState, at: DateTime<Utc>) -> Vec<(String, String)> {
+        let key = Self::verdict_key(&d.repo, d.pr);
+        if !matches!(d.state, PrPhase::Merged | PrPhase::Closed) || !self.takes_pr_state(d, at) {
+            return Vec::new();
+        }
+        let on_it =
+            |w: &&GoalWait| (w.pr.as_deref()).is_some_and(|pr| pr.eq_ignore_ascii_case(&key));
+        self.goals
+            .values()
+            .flat_map(|g| {
+                let ids = g.waits.iter().filter(|(_, w)| on_it(w));
+                ids.map(|(id, _)| (id.clone(), g.project.clone()))
+            })
+            .collect()
+    }
+
     fn set_task_goal(&mut self, e: &Event, goal: Option<&str>) {
         let Some(id) = e.task.as_deref() else { return };
         if !(self.tasks.get(id)).is_some_and(|t| self.may_set_goal(&e.actor, t)) {
@@ -1004,6 +1066,9 @@ impl State {
         }
     }
 }
+
+/// The most open waits of one goal.
+const MAX_WAITS: usize = 20;
 
 /// The roles that answer for goals below the coordinator.
 pub(crate) fn is_lead_level(level: Level) -> bool {

@@ -2,7 +2,10 @@
 //! hub client and fleet state reads and writes built on them.
 
 pub(crate) use crate::agent_id::short;
+use crate::client::{DEFAULT_INSTANCE, Refused};
+use crate::cmdline::sh_quote;
 use crate::*;
+use reqwest::StatusCode;
 
 /// How long a command waits for the state of a hub that took its connection.
 const SLOW_HUB: std::time::Duration =
@@ -67,26 +70,10 @@ impl tui::Fleet for Ctx {
             |_| "agent-fleet".to_string(),
             |p| p.to_string_lossy().into_owned(),
         );
-        let c = &self.cli;
-        let mut v = vec![
-            exe,
-            "--instance".into(),
-            c.instance.clone(),
-            "--project".into(),
-            c.project.clone(),
-        ];
-        for (flag, val) in [
-            ("--hub", c.hub.clone()),
-            (
-                "--token-file",
-                c.token_file.as_ref().map(|p| p.display().to_string()),
-            ),
-            ("--as", c.me.clone()),
-            ("--host-name", c.host_name.clone()),
-        ] {
-            if let Some(val) = val {
-                v.extend([flag.to_string(), val]);
-            }
+        let mut v = vec![exe];
+        v.extend(self.cli.passed_on());
+        if let Some(me) = &self.cli.me {
+            v.extend(["--as".into(), me.clone()]);
         }
         v
     }
@@ -143,10 +130,58 @@ pub(crate) fn read_token(ctx: &Ctx) -> Result<String> {
     client::read_token(&file)
 }
 
-/// Opens the hub's board in the default browser, signed in: the token rides in the URL fragment,
-/// which the browser never sends to a server, and the page drops it from the address bar.
-pub(crate) fn open_board(hub: &str, token: &str) -> Result<()> {
-    match ui::open_in_browser(&format!("{hub}/#token={token}")) {
+/// A one-time code that signs a browser in to `hub`'s board; `None` when the hub is older
+/// than these codes. Every other failure says what is wrong and what to do, and no token.
+pub(crate) async fn sign_in_code(hub: &str, token: &str, instance: &str) -> Result<Option<String>> {
+    // The client spools events only, and this is none.
+    let client = Client::new(hub, token.to_string(), PathBuf::new());
+    let e = match client.post_json("/ui/code", &json!({})).await {
+        Ok(answer) => {
+            let code = answer["code"].as_str().context("the hub sent no code")?;
+            return Ok(Some(code.into()));
+        }
+        Err(e) => e,
+    };
+    match e.downcast_ref::<Refused>().map(|r| r.status) {
+        Some(StatusCode::NOT_FOUND) => Ok(None),
+        Some(StatusCode::UNAUTHORIZED) => {
+            bail!("the hub at {hub} refuses the token: this token file is not this hub's")
+        }
+        Some(StatusCode::FORBIDDEN) => bail!(
+            "this token is a scoped one: only the operator's token can open the board signed in"
+        ),
+        Some(_) => Err(e.context(format!("the hub at {hub} gave no sign-in code"))),
+        None => {
+            let named = match instance {
+                DEFAULT_INSTANCE => String::new(),
+                name => format!("--instance {} ", sh_quote(name)),
+            };
+            Err(e.context(format!(
+                "the hub at {hub} does not answer: run `agent-fleet {named}setup`, it starts \
+                 what is down"
+            )))
+        }
+    }
+}
+
+/// The address that signs a browser in to `hub`'s board. A one-time code rides in the URL
+/// fragment, which the browser never sends to a server: the opener's arguments are visible to
+/// every local user. A hub older than the codes gets the token there, as before (#2170).
+pub(crate) async fn signed_in_address(hub: &str, token: &str, instance: &str) -> Result<String> {
+    Ok(match sign_in_code(hub, token, instance).await? {
+        Some(code) => format!("{hub}/#code={code}"),
+        None => format!("{hub}/#token={token}"),
+    })
+}
+
+/// Opens the hub's board in the default browser, signed in.
+pub(crate) async fn open_board(hub: &str, token: &str, instance: &str) -> Result<()> {
+    open_address(hub, &signed_in_address(hub, token, instance).await?)
+}
+
+/// Gives the browser `address`, one of `signed_in_address`'s for `hub`.
+pub(crate) fn open_address(hub: &str, address: &str) -> Result<()> {
+    match ui::open_in_browser(address) {
         Ok(()) => {
             println!("opened {hub}/ in the browser");
             Ok(())
@@ -220,7 +255,21 @@ impl Ctx {
         self.pane_agent().await
     }
 
-    /// The agent this herdr pane holds, answered by herdr itself.
+    /// The coordinator, when this is the shell of the chat it sits in (`seat::coordinator_chat`).
+    fn chat_agent(&self) -> Option<Actor> {
+        let session = crate::seat::coordinator_chat(&self.paths.dir, crate::seat::var)?.session;
+        Some(Actor {
+            kind: ActorKind::Agent,
+            id: format!(
+                "agent:{}/{session}/{}",
+                self.host_name(),
+                crate::seat::COORDINATOR
+            ),
+        })
+    }
+
+    /// The agent this herdr pane holds, answered by herdr itself; in no pane, the coordinator
+    /// in its chat.
     async fn pane_agent(&self) -> Result<Actor> {
         if let (Ok("1"), Ok(pane), Ok(sock)) = (
             std::env::var("HERDR_ENV").as_deref(),
@@ -244,6 +293,9 @@ impl Ctx {
                 id: format!("agent:{}/{session}/{name}", self.host_name()),
             });
         }
+        if let Some(chat) = self.chat_agent() {
+            return Ok(chat);
+        }
         bail!("who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT")
     }
 
@@ -254,7 +306,7 @@ impl Ctx {
         let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"))
             && std::env::var("HERDR_PANE_ID").is_ok()
             && std::env::var("HERDR_SOCKET_PATH").is_ok();
-        if !in_pane {
+        if !in_pane && self.chat_agent().is_none() {
             return self.me().await;
         }
         let pane = self.pane_agent().await?;

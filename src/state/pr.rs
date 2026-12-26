@@ -160,6 +160,13 @@ impl State {
             .max_by_key(|sp| sp.since)
     }
 
+    /// Whether the fold takes this observation: not a late older one, nor a move GitHub never
+    /// makes.
+    pub fn takes_pr_state(&self, d: &crate::event::PrState, at: DateTime<Utc>) -> bool {
+        (self.pr_states.get(&Self::verdict_key(&d.repo, d.pr)))
+            .is_none_or(|o| o.at <= at && o.state.state.may_become(d.state))
+    }
+
     /// The `<repo>#<pr>` key `verdicts` keeps a verdict under: repo slugs are
     /// case-insensitive, so one written as `O/R#7` is the one `o/r#7` reads.
     pub fn verdict_key(repo: &str, pr: u64) -> String {
@@ -260,6 +267,41 @@ impl State {
                 let named = open.named_reviewer.as_ref();
                 named.is_some_and(|n| n.reviewer == id)
             })
+    }
+
+    /// #2252: the worker whose READY on `<repo>#<pr>` at `sha` it is, when `teller`, a lead or
+    /// the root, would tell it in that worker's place and so become the PR's author: no
+    /// implementer is bound, exactly one agent up below the teller has a tree that `seen` reported
+    /// at `sha`, and the teller's own tree never was. Else `None`.
+    pub fn ready_owner(
+        &self,
+        repo: &str,
+        pr: u64,
+        teller: &str,
+        sha: &str,
+        seen: &[crate::event::WorktreeState],
+    ) -> Option<&str> {
+        if !self.lead_or_root(teller) || self.implementer_of(repo, pr).is_some() {
+            return None;
+        }
+        let had = |id: &str| {
+            let (Some(tree), Some(agent)) = (self.tree_path(id), self.agents.get(id)) else {
+                return false;
+            };
+            seen.iter().any(|w| {
+                w.host == agent.host
+                    && w.path == tree
+                    && crate::pr_lifecycle::same_sha(&w.head, sha)
+            })
+        };
+        if had(teller) {
+            return None;
+        }
+        let mut below = self.agents.keys().filter(|id| {
+            self.chain(id).contains(&teller) && self.tells_own_ready(repo, pr, id) && had(id)
+        });
+        let one = below.next()?;
+        below.next().is_none().then_some(one.as_str())
     }
 
     /// The move of `key` to a worker whose READY took it over, when there is one.
@@ -1454,6 +1496,24 @@ pub(crate) fn sha_of(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `<owner>/<repo>#pr<n>` is how a pull request of a forge that numbers apart will be written
+    /// (#2141). A program that does not know the form must read it as no reference.
+    #[test]
+    fn the_pr_form_of_a_forge_that_numbers_apart_is_no_reference_yet() {
+        for word in [
+            "team/app#pr2",
+            "`team/app#pr2`",
+            "(team/app#pr2).",
+            "#pr2",
+            "app#PR2",
+        ] {
+            assert_eq!(pr_of(word, &format!("READY {word} done")), None, "{word}");
+        }
+        for key in ["team/app#2", "#2"] {
+            assert!(!names_pr("review team/app#pr2", key), "{key}");
+        }
+    }
     use crate::event::*;
     use crate::state::tests::{
         agent_ev, ev, from, prior_spawn_req_ev, ready_by, role, role_led, spawn_req_ev,
@@ -2680,6 +2740,66 @@ mod tests {
             }),
         )
         .into_event()
+    }
+
+    /// What a host reported of the tree `path`: its HEAD.
+    fn tree_at(path: &str, head: &str) -> crate::event::WorktreeState {
+        serde_json::from_value(serde_json::json!({
+            "host": "h", "path": path, "repo": "/r", "head": head,
+            "unpushed": 0, "dirty": 0, "files": [], "last_commit": Utc::now()
+        }))
+        .unwrap()
+    }
+
+    /// #2252, as on #2243: the worker wrote the PR and never told READY, its tree had the head and
+    /// moved on, and its lead was about to tell it.
+    #[test]
+    fn a_leads_ready_is_the_workers_to_send_while_its_tree_had_the_head() {
+        const MOVED: &str = "ffffffffffffffffffffffffffffffffffffffff";
+        let (lead, dv, two) = ("agent:h/s/lead", "agent:h/s/dv", "agent:h/s/two");
+        let mut s = leads();
+        for id in [dv, two] {
+            s.apply(&role_led(id, Level::Implementer, Some(lead)));
+        }
+        for (id, tree) in [(lead, "/t/lead"), (dv, "/t/dv"), (two, "/t/two")] {
+            s.apply(&agent_up(id));
+            s.first_cwd.insert(id.into(), tree.into());
+        }
+        let had = [tree_at("/t/dv", PR_SHA), tree_at("/t/dv", MOVED)];
+        let asked = |s: &State, teller: &str, seen: &[crate::event::WorktreeState]| {
+            s.ready_owner("o/r", 7, teller, PR_SHA, seen)
+                .map(str::to_string)
+        };
+        assert_eq!(asked(&s, lead, &had).as_deref(), Some(dv));
+        assert_eq!(
+            asked(&s, "agent:h/s/root", &had).as_deref(),
+            Some(dv),
+            "the root is above it too"
+        );
+        // Everything else leaves the tell as it was: a lead with no such worker below, a worker's
+        // own tell, no tree at the sha, the teller's tree at it, two workers' trees.
+        assert_eq!(asked(&s, "agent:h/s/other", &had), None);
+        assert_eq!(asked(&s, dv, &had), None);
+        assert_eq!(asked(&s, lead, &had[1..]), None);
+        for also in ["/t/lead", "/t/two"] {
+            let seen = [had[0].clone(), tree_at(also, PR_SHA)];
+            assert_eq!(asked(&s, lead, &seen), None, "{also}");
+        }
+        // A worker that is down could not send it.
+        let mut down = s.clone();
+        down.agents.remove(dv);
+        assert_eq!(asked(&down, lead, &had), None);
+        // It sends it: it is the implementer, its lead may judge, and tell asks no more.
+        s.apply(&ready_by(dv, "o/r", 7, PR_SHA));
+        assert_eq!(asked(&s, lead, &had), None);
+        s.apply(&ready_by(lead, "o/r", 7, PR_SHA));
+        assert_eq!(s.implementer_of("o/r", 7), Some(dv));
+        assert_eq!(refusal(&s, lead), None);
+        assert!(refusal(&s, dv).is_some(), "never its own");
+        assert!(
+            crate::setup::BRIEF.contains("Your own READY is"),
+            "the brief says whose READY binds"
+        );
     }
 
     /// #1265: a lead that sent the READY tell of a PR with no implementer is its author, also
