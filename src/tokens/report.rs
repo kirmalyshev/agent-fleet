@@ -459,7 +459,9 @@ pub fn render(r: &Report, parts: bool) -> String {
         let n: String = n.iter().map(|&n| format!("{:>12}", count(n))).collect();
         let price = match (&r.priced_on, &s.cost) {
             (Some(_), Some(c)) => format!("{:>20}", c.words(!s.partial.is_empty())),
-            (Some(_), None) => format!("{:>20}", "$0.00"),
+            // No counts at all: nothing was spent only where nothing is missing.
+            (Some(_), None) if s.partial.is_empty() => format!("{:>20}", "$0.00"),
+            (Some(_), None) => format!("{:>20}", Cost::default().words(true)),
             (None, _) => String::new(),
         };
         format!("{n}{price}{mark}")
@@ -641,10 +643,15 @@ mod tests {
             cache_write_long: Some(0),
             ..Default::default()
         });
-        s.tokens.days.insert(day, vec![old, new]);
+        // Work only of a program that tells no counts: a gap, and no model.
+        let mut blind = entry("agent:h/s/w", Some("task:p/3"), 0);
+        blind.models.clear();
+        blind.gaps.insert(TokenGap::Program);
+        s.tokens.days.insert(day, vec![old, new, blind]);
         let text = render(&report(&s, day, 7, Some(&table)), false);
         let line = |name: &str| text.lines().find(|l| l.starts_with(name)).unwrap();
         assert!(line("p/1").contains("price unknown"), "{text}");
+        assert!(line("p/3").contains("price unknown"), "{text}");
         assert!(line("p/2").contains("$20.00"), "{text}");
         assert!(line("  total").contains("at least $20.00"), "{text}");
         assert!(text.contains(&table.read), "{text}");

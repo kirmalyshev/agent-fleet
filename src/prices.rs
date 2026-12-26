@@ -278,11 +278,15 @@ impl Cost {
     /// The figure as it is shown. `partial` says that counts are missing from the sum.
     pub fn words(&self, partial: bool) -> String {
         let whole = !partial && self.short.is_empty() && self.off_list == 0;
-        match (self.priced, whole) {
-            (0, false) => "price unknown".into(),
-            (_, true) => dollars(self.usd),
-            // Cut, not rounded: "at least" stays true.
-            (_, false) => format!("at least {}", dollars((self.usd * 100.0).floor() / 100.0)),
+        if whole {
+            return dollars(self.usd);
+        }
+        // Cut, not rounded: "at least" stays true. Under a cent there is no figure to give.
+        let cut = (self.usd * 100.0).floor() / 100.0;
+        if cut > 0.0 {
+            format!("at least {}", dollars(cut))
+        } else {
+            "price unknown".into()
         }
     }
 }

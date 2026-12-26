@@ -70,6 +70,17 @@ fn what_has_no_price_is_never_zero() {
 }
 
 #[test]
+fn a_part_of_less_than_a_cent_is_not_said_as_zero() {
+    let mut small = count("claude-opus-5-6", Some(Billing::default()));
+    (small.input, small.cache_write, small.cache_read) = (Some(0), Some(0), Some(0));
+    small.output = Some(100);
+    let table = Table::load(None).unwrap();
+    let cost = cost(&table, &[small]);
+    assert_eq!(cost.words(true), "price unknown");
+    assert_eq!(cost.words(false), "<$0.01");
+}
+
+#[test]
 fn an_unknown_count_is_not_priced_as_none() {
     let mut c = count("claude-opus-5-6", Some(said()));
     c.output = None;
