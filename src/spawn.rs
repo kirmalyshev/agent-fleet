@@ -1148,6 +1148,7 @@ async fn run_spawn(
     let started = Utc::now();
     let sent = loop {
         agent_start(host, &r.name, &prof, pane).await?;
+        host.program_started(&r.agent);
         let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
         // #799: a start whose typed command got a stray `~` is cleared and made once more.
         if shell

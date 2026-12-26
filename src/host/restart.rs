@@ -504,6 +504,7 @@ impl Host {
         self.restart_start(agent, pane, &plan).await?;
         self.restart_move(id, Move::Started);
         self.restart_prove(agent, pane, &plan).await?;
+        self.program_started(agent);
         self.record_restart(agent, pane).await;
         Ok(())
     }
@@ -1187,6 +1188,40 @@ mod tests {
             crate::starts::read(&f.host.cfg.data_dir, AGENT),
             crate::starts::Read::Missing
         );
+    }
+
+    #[tokio::test]
+    async fn a_lead_is_told_once_of_a_bare_agent_with_no_record_over_a_host_restart() {
+        let f = fx(|_| {}).await;
+        spawned_into(&f, "w:1");
+        let told = || f.told("BLOCKED").len();
+        f.host.keep_starts(&mut Default::default()).await;
+        let first = told();
+        assert!(first > 0, "nobody was told");
+        // A host that started again knows from its file.
+        f.host.keep_starts(&mut Default::default()).await;
+        assert_eq!(told(), first);
+        let data = &f.host.cfg.data_dir;
+        let why = crate::starts::unrecorded(data, &f.host.view().unwrap().state, "h");
+        assert_eq!(why.len(), 1, "doctor names it: {why:?}");
+    }
+
+    #[tokio::test]
+    async fn a_healthy_agent_or_one_a_person_started_brings_no_message() {
+        // With the fleet's settings it gets its record; with no spawn it is a person's.
+        for spawned in [true, false] {
+            let f = fx(|f| {
+                if spawned {
+                    f.args = settings_args();
+                }
+            })
+            .await;
+            if spawned {
+                spawned_into(&f, "w:1");
+            }
+            f.host.keep_starts(&mut Default::default()).await;
+            assert!(f.told("BLOCKED").is_empty(), "spawned {spawned}");
+        }
     }
 
     #[tokio::test]
