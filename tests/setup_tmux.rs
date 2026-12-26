@@ -193,25 +193,6 @@ fn tmux_machine() -> Option<Home> {
 }
 
 #[test]
-fn setup_on_tmux_ends_with_a_coordinator_up() {
-    let Some(home) = tmux_machine() else { return };
-    let file = home.at("cfg/fleet.toml");
-    let out = home.setup(&[]);
-    let said = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && said.contains("the coordinator is up"),
-        "{said}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        said.contains("the coordinator runs on the model `opus`"),
-        "{said}"
-    );
-    let written = std::fs::read_to_string(&file).unwrap();
-    assert!(written.starts_with("session = \"fleet\"\n"), "{written}");
-}
-
-#[test]
 fn another_session_than_fleet_toml_names_is_refused_before_anything_starts() {
     let Some(home) = tmux_machine() else { return };
     let file = home.at("cfg/fleet.toml");
@@ -326,10 +307,23 @@ impl Home {
 
 /// #2379: `--remove` takes the coordinator that setup started, and tmux ends its server.
 #[test]
-fn remove_takes_the_coordinator_that_setup_started_on_tmux() {
+fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     let Some(home) = tmux_machine() else { return };
+    let file = home.at("cfg/fleet.toml");
     let out = home.setup(&[]);
-    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("the coordinator is up"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        said.contains("the coordinator runs on the model `opus`"),
+        "{said}"
+    );
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.starts_with("session = \"fleet\"\n"), "{written}");
+
     let (ok, checked) = home.agent_fleet(&["setup", "--check"]);
     assert!(ok && !checked.contains("its lead"), "{checked}");
 
@@ -340,12 +334,57 @@ fn remove_takes_the_coordinator_that_setup_started_on_tmux() {
     });
 }
 
-/// A `--remove` broken off after it closed the windows leaves an empty server: the next ends it.
 #[test]
-fn the_next_remove_ends_an_empty_server_that_was_left() {
+fn a_persons_window_outlives_remove_and_a_host_gone_before_is_not_noted() {
     let Some(home) = tmux_machine() else { return };
     let out = home.setup(&[]);
     assert!(out.status.success(), "{out:?}");
+    let record = std::fs::read(home.at("data/setup.json")).unwrap();
+    let made: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    let host = made["panes"].as_array().unwrap().iter();
+    let pid = host
+        .filter(|p| p["role"] == "host")
+        .find_map(|p| p["program"]["pid"].as_i64())
+        .unwrap_or_else(|| panic!("{made}")) as libc::pid_t;
+    // SAFETY: the pid of the host that this test's own `setup` started.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+    soon("the host ended", || {
+        // SAFETY: signal 0 only asks whether the process is there.
+        (unsafe { libc::kill(pid, 0) } != 0).then_some(())
+    });
+
+    let own = home
+        .command("tmux")
+        .args(["new-session", "-d", "-s", "theirs", "sleep 600"])
+        .output()
+        .unwrap();
+    assert!(own.status.success(), "{own:?}");
+
+    let said = home.remove_in_a_terminal();
+    // A host that was gone before is not noted as ended by this run: the note would cover a host
+    // of 0.1.2 that somebody started by hand, and the next `setup` would start a second.
+    assert!(!home.at("data/host-ended").exists());
+    assert!(!said.contains("left "), "{said}");
+    assert_eq!(home.sessions().as_deref(), Some("theirs"));
+}
+
+/// The host that `--remove` ended reported a moment ago: `setup` starts one all the same. A
+/// `--remove` broken off after it closed the windows leaves an empty server: the next ends it.
+#[test]
+fn setup_at_once_after_remove_starts_a_host_and_a_left_empty_server_ends() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    home.remove_in_a_terminal();
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("started the host"),
+        "{said}"
+    );
+    assert!(said.contains("the coordinator is up"), "{said}");
+    assert!(!said.contains("for its next report"), "{said}");
+
     let listed = home
         .command("tmux")
         .args(["list-windows", "-a", "-F", "#{window_id}"])
@@ -370,61 +409,125 @@ fn the_next_remove_ends_an_empty_server_that_was_left() {
     });
 }
 
-/// The host that `--remove` ended reported a moment ago: `setup` starts one all the same.
+/// The record is made also by a later run that finds the coordinator up.
 #[test]
-fn setup_at_once_after_remove_starts_a_host_again() {
+fn a_coordinator_with_no_record_is_left_until_a_later_setup_writes_it_down() {
     let Some(home) = tmux_machine() else { return };
-    let out = home.setup(&[]);
-    assert!(out.status.success(), "{out:?}");
-    home.remove_in_a_terminal();
-    let out = home.setup(&[]);
-    let said = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && said.contains("started the host"),
-        "{said}"
-    );
-    assert!(said.contains("the coordinator is up"), "{said}");
-    assert!(!said.contains("for its next report"), "{said}");
-}
-
-/// A host that `setup` has no record of, as one started by hand, is seen: none beside it.
-#[test]
-fn a_host_that_setup_did_not_start_is_not_doubled() {
-    let Some(mut home) = tmux_machine() else {
-        return;
-    };
-    home.env.push(("AGENT_FLEET_TEST_HEALTH_S", "4"));
     let out = home.setup(&[]);
     assert!(out.status.success(), "{out:?}");
     let file = home.at("data/setup.json");
     let mut made: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     let panes = made["panes"].as_array_mut().unwrap();
-    panes.retain(|p| p["role"] != "host");
+    panes.retain(|p| p["role"] != "coordinator");
     std::fs::write(&file, made.to_string()).unwrap();
-    let windows = || {
-        let out = home
-            .command("tmux")
-            .args(["list-windows", "-a", "-F", "#{window_name}"])
-            .output()
-            .unwrap();
+
+    let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
+    assert!(!ok, "{said}");
+    for part in [
+        "nothing was taken away",
+        "tmux -L agent-fleet-default attach -t fleet",
+        "`/exit`",
+    ] {
+        assert!(said.contains(part), "no {part:?} in:\n{said}");
+    }
+    assert!(!said.contains("retire"), "{said}");
+    assert_eq!(home.ends_when_empty(), "off", "a refusal changes nothing");
+
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let said = home.remove_in_a_terminal();
+    assert!(said.contains("closed the coordinator's pane"), "{said}");
+}
+
+/// A coordinator that another agent than this fleet's `/me` asked for is not setup's, as one of
+/// a fleet set up by 0.1.3 is in no record: the refusal says a way that gets through, and never
+/// `retire`, which refuses a coordinator.
+#[test]
+fn a_coordinator_somebody_else_asked_for_is_not_taken() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    let id = said
+        .split("the coordinator is up (")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap_or_else(|| panic!("{said}"))
+        .to_string();
+    let tmux = |args: &[&str]| {
+        let out = home.command("tmux").args(args).output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    let before = windows();
+    tmux(&["kill-window", "-t", "fleet:coordinator"]);
+    let gone = (0..60).any(|_| {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        !home.agent_fleet(&["ps"]).1.contains(&id)
+    });
+    assert!(gone, "{}", home.agent_fleet(&["ps"]).1);
+    let other = id.replace("/coordinator", "/somebody");
+    let (ok, said) = home.agent_fleet(&[
+        "spawn",
+        "o/r",
+        "--title",
+        "coordinator",
+        "--name",
+        "coordinator",
+        "--level",
+        "root-coordinator",
+        "--as",
+        &other,
+    ]);
+    assert!(ok, "{said}");
+    let record = || std::fs::read_to_string(home.at("data/setup.json")).unwrap();
+    let before = record();
 
-    // The second time as for a host that holds no lock, as one of 0.1.2: it waits for the
-    // host's next report.
-    for waits in [false, true] {
-        let out = home.setup(&[]);
-        let said = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && !said.contains("started the host"),
-            "{said}"
-        );
-        assert_eq!(said.contains("for its next report"), waits, "{said}");
-        assert_eq!(windows(), before);
-        let _ = std::fs::remove_file(home.at("data/served-repos.lock"));
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("the coordinator is up"),
+        "{said}"
+    );
+    assert_eq!(record(), before, "its window was written down");
+    let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
+    assert!(!ok, "{said}");
+    assert!(said.contains(&id), "{said}");
+    for part in [
+        "nothing was taken away",
+        "tmux -L agent-fleet-default attach -t fleet",
+        "`/exit`",
+    ] {
+        assert!(said.contains(part), "no {part:?} in:\n{said}");
     }
+    let windows = tmux(&["list-windows", "-a", "-F", "#{window_name}"]);
+    assert_eq!(windows.matches("coordinator").count(), 1, "{windows}");
+    assert!(!said.contains("retire"), "{said}");
+    assert_eq!(home.ends_when_empty(), "off", "a refusal changes nothing");
+
+    for keys in [&["-l", "/exit"][..], &["Enter"]] {
+        let sent = home
+            .command("tmux")
+            .args(["send-keys", "-t", "fleet:coordinator"])
+            .args(keys)
+            .output()
+            .unwrap();
+        assert!(sent.status.success(), "{sent:?}");
+    }
+    soon("gone from ps", || {
+        let (ok, ps) = home.agent_fleet(&["ps"]);
+        (ok && !ps.contains("/fleet/coordinator")).then_some(())
+    });
+    let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
+    assert!(ok && said.contains("Kept: the settings"), "{said}");
+    // The window it ran in is not in the record, so it stays, and the command for it is said.
+    let command = said
+        .split('`')
+        .find(|c| c.starts_with("tmux -S ") && c.contains("kill-window"))
+        .unwrap_or_else(|| panic!("no command in:\n{said}"));
+    let ran = home.command("sh").args(["-c", command]).output().unwrap();
+    assert!(ran.status.success(), "{command}: {ran:?}");
+    soon("the server's end", || {
+        home.sessions().is_none().then_some(())
+    });
 }
 
 /// A `spawn` that `setup` gave up on stays with the hub: the next `setup` waits for that one.
@@ -496,74 +599,44 @@ fn setup_waits_for_a_coordinator_already_asked_for_and_asks_no_second() {
     assert!(said.contains("closed the coordinator's pane"), "{said}");
 }
 
+/// A host that `setup` has no record of, as one started by hand, is seen: none beside it.
 #[test]
-fn a_persons_own_window_on_the_fleets_server_outlives_remove() {
-    let Some(home) = tmux_machine() else { return };
-    let out = home.setup(&[]);
-    assert!(out.status.success(), "{out:?}");
-    let own = home
-        .command("tmux")
-        .args(["new-session", "-d", "-s", "theirs", "sleep 600"])
-        .output()
-        .unwrap();
-    assert!(own.status.success(), "{own:?}");
-
-    let said = home.remove_in_a_terminal();
-    assert!(!said.contains("left "), "{said}");
-    assert_eq!(home.sessions().as_deref(), Some("theirs"));
-}
-
-/// A fleet set up by 0.1.3 has no record of its coordinator: the refusal says a way that gets
-/// through, and never `retire`, which refuses a coordinator.
-#[test]
-fn a_coordinator_with_no_record_is_left_and_the_way_round_is_said() {
-    let Some(home) = tmux_machine() else { return };
+fn a_host_that_setup_did_not_start_is_not_doubled() {
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    home.env.push(("AGENT_FLEET_TEST_HEALTH_S", "4"));
     let out = home.setup(&[]);
     assert!(out.status.success(), "{out:?}");
     let file = home.at("data/setup.json");
     let mut made: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
     let panes = made["panes"].as_array_mut().unwrap();
-    panes.retain(|p| p["role"] != "coordinator");
+    panes.retain(|p| p["role"] != "host");
     std::fs::write(&file, made.to_string()).unwrap();
-
-    let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
-    assert!(!ok, "{said}");
-    for part in [
-        "nothing was taken away",
-        "tmux -L agent-fleet-default attach -t fleet",
-        "`/exit`",
-    ] {
-        assert!(said.contains(part), "no {part:?} in:\n{said}");
-    }
-    assert!(!said.contains("retire"), "{said}");
-    assert_eq!(home.ends_when_empty(), "off", "a refusal changes nothing");
-
-    for keys in [&["-l", "/exit"][..], &["Enter"]] {
-        let sent = home
+    let windows = || {
+        let out = home
             .command("tmux")
-            .args(["send-keys", "-t", "fleet:coordinator"])
-            .args(keys)
+            .args(["list-windows", "-a", "-F", "#{window_name}"])
             .output()
             .unwrap();
-        assert!(sent.status.success(), "{sent:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let before = windows();
+
+    // The second time as for a host that holds no lock, as one of 0.1.2: it waits for the
+    // host's next report.
+    for waits in [false, true] {
+        let out = home.setup(&[]);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && !said.contains("started the host"),
+            "{said}"
+        );
+        assert_eq!(said.contains("for its next report"), waits, "{said}");
+        assert_eq!(windows(), before);
+        let _ = std::fs::remove_file(home.at("data/served-repos.lock"));
     }
-    soon("gone from ps", || {
-        let (ok, ps) = home.agent_fleet(&["ps"]);
-        (ok && !ps.contains("/fleet/coordinator")).then_some(())
-    });
-    let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
-    assert!(ok && said.contains("Kept: the settings"), "{said}");
-    // The window it ran in is not in the record, so it stays, and the command for it is said.
-    let command = said
-        .split('`')
-        .find(|c| c.starts_with("tmux -S ") && c.contains("kill-window"))
-        .unwrap_or_else(|| panic!("no command in:\n{said}"));
-    let ran = home.command("sh").args(["-c", command]).output().unwrap();
-    assert!(ran.status.success(), "{command}: {ran:?}");
-    soon("the server's end", || {
-        home.sessions().is_none().then_some(())
-    });
 }
 
 /// A host over its spawn limit queues the coordinator: `setup` says so with the host's reason,
@@ -620,101 +693,4 @@ fn remove_takes_a_coordinator_that_came_out_of_the_queue() {
     );
     let said = home.remove_in_a_terminal();
     assert!(said.contains("closed the coordinator's pane"), "{said}");
-}
-
-/// The record is made also by a later run that finds the coordinator up.
-#[test]
-fn a_later_setup_writes_down_the_coordinator_it_finds_up() {
-    let Some(home) = tmux_machine() else { return };
-    let out = home.setup(&[]);
-    assert!(out.status.success(), "{out:?}");
-    let file = home.at("data/setup.json");
-    let mut made: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    let panes = made["panes"].as_array_mut().unwrap();
-    panes.retain(|p| p["role"] != "coordinator");
-    std::fs::write(&file, made.to_string()).unwrap();
-
-    let out = home.setup(&[]);
-    assert!(out.status.success(), "{out:?}");
-    let said = home.remove_in_a_terminal();
-    assert!(said.contains("closed the coordinator's pane"), "{said}");
-}
-
-/// A coordinator that another agent than this fleet's `/me` asked for is not setup's: no later
-/// run writes it down, and `--remove` leaves its window.
-#[test]
-fn a_coordinator_somebody_else_asked_for_is_not_taken() {
-    let Some(home) = tmux_machine() else { return };
-    let out = home.setup(&[]);
-    let said = String::from_utf8_lossy(&out.stdout);
-    let id = said
-        .split("the coordinator is up (")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
-        .unwrap_or_else(|| panic!("{said}"))
-        .to_string();
-    let tmux = |args: &[&str]| {
-        let out = home.command("tmux").args(args).output().unwrap();
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
-    tmux(&["kill-window", "-t", "fleet:coordinator"]);
-    let gone = (0..60).any(|_| {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        !home.agent_fleet(&["ps"]).1.contains(&id)
-    });
-    assert!(gone, "{}", home.agent_fleet(&["ps"]).1);
-    let other = id.replace("/coordinator", "/somebody");
-    let (ok, said) = home.agent_fleet(&[
-        "spawn",
-        "o/r",
-        "--title",
-        "coordinator",
-        "--name",
-        "coordinator",
-        "--level",
-        "root-coordinator",
-        "--as",
-        &other,
-    ]);
-    assert!(ok, "{said}");
-    let record = || std::fs::read_to_string(home.at("data/setup.json")).unwrap();
-    let before = record();
-
-    let out = home.setup(&[]);
-    let said = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && said.contains("the coordinator is up"),
-        "{said}"
-    );
-    assert_eq!(record(), before, "its window was written down");
-    let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
-    assert!(!ok && said.contains(&id), "{said}");
-    let windows = tmux(&["list-windows", "-a", "-F", "#{window_name}"]);
-    assert_eq!(windows.matches("coordinator").count(), 1, "{windows}");
-}
-
-/// A host that was gone before `--remove` is not noted as ended by it: the note would cover a
-/// host of 0.1.2 that somebody started by hand, and the next `setup` would start a second.
-#[test]
-fn remove_notes_no_end_of_a_host_that_was_gone_before() {
-    let Some(home) = tmux_machine() else { return };
-    let out = home.setup(&[]);
-    assert!(out.status.success(), "{out:?}");
-    let record = std::fs::read(home.at("data/setup.json")).unwrap();
-    let made: serde_json::Value = serde_json::from_slice(&record).unwrap();
-    let host = made["panes"].as_array().unwrap().iter();
-    let pid = host
-        .filter(|p| p["role"] == "host")
-        .find_map(|p| p["program"]["pid"].as_i64())
-        .unwrap_or_else(|| panic!("{made}")) as libc::pid_t;
-    // SAFETY: the pid of the host that this test's own `setup` started.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    soon("the host ended", || {
-        // SAFETY: signal 0 only asks whether the process is there.
-        (unsafe { libc::kill(pid, 0) } != 0).then_some(())
-    });
-
-    home.remove_in_a_terminal();
-    assert!(!home.at("data/host-ended").exists());
 }
