@@ -732,7 +732,9 @@ with the computer. A unit that stops after five faults in five minutes stays dow
 --check` names it. `setup --remove` takes away the units it wrote and you did not change. herdr's
 server is not a service yet, and an agent that herdr brings back after a restart runs without the
 fleet's settings. A fleet that already runs is not moved. Where `systemd-oomd` runs, it can still
-end a whole service at once.
+end a whole service at once. All of them, and so every agent, end when your user's service manager
+(`user@<uid>.service`) ends, and systemd does not start that one again by itself: a new sign-in, a
+restart of the computer or `sudo systemctl start user@<uid>.service` does.
 
 **By hand, systemd `--user`.** `Restart=on-failure` restarts on any non-zero exit, 75 included.
 Put both files in `~/.config/systemd/user/`. `%h` is your home directory; take the socket and

@@ -89,6 +89,8 @@ fn text(instance: &str, u: &Unit) -> Result<String> {
             let mut post: Vec<String> = vec!["/bin/sh".into(), "-c".into(), ready.into()];
             post.extend(u.command.iter().take(3).cloned());
             service += &format!("ExecStartPost={}\n", words(&post)?);
+            // Not the home folder, where a unit starts: every pane would keep it busy.
+            service += "WorkingDirectory=/\n";
         }
         _ => {}
     }
@@ -360,6 +362,24 @@ pub(super) fn tmux_dir(set: Option<std::ffi::OsString>) -> Result<Option<String>
     }
 }
 
+/// `tmux -V`'s answer when that tmux has no `-D`, which came with 3.2. A version that cannot be
+/// read is let through: tmux then says it itself.
+pub(super) fn tmux_too_old() -> Option<String> {
+    let mut c = Command::new("tmux");
+    c.arg("-V");
+    let out = kill::limited_sync(c, LIMIT).ok()?;
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    before_3_2(&said).then_some(said)
+}
+
+fn before_3_2(said: &str) -> bool {
+    let number = said.split_whitespace().last().unwrap_or_default();
+    let number = number.strip_prefix("next-").unwrap_or(number);
+    let mut parts = number.split(|c: char| !c.is_ascii_digit());
+    let mut part = || parts.next().and_then(|p| p.parse::<u32>().ok());
+    matches!((part(), part()), (Some(major), Some(minor)) if (major, minor) < (3, 2))
+}
+
 const MARK: &str = "__agent_fleet_path__";
 
 /// The `PATH` of the person's login shell, asked with nothing of the caller's own: `setup` is
@@ -463,6 +483,7 @@ mod tests {
         );
         let tmux = of("tmux", &["/bin/tmux", "-L", "s", "-D"]);
         assert!(!tmux.contains("KillMode"), "{tmux}");
+        assert!(tmux.contains("\nWorkingDirectory=/\n"), "{tmux}");
         let post = tmux
             .lines()
             .find(|l| l.starts_with("ExecStartPost="))
@@ -519,6 +540,22 @@ mod tests {
             windows("active", &unit("/srv/%$")),
             Windows::NotKnown(_)
         ));
+    }
+
+    #[test]
+    fn only_a_tmux_before_3_2_is_too_old() {
+        for old in ["tmux 2.9a", "tmux 3.0", "tmux 3.1c"] {
+            assert!(before_3_2(old), "{old}");
+        }
+        for fine in [
+            "tmux 3.2",
+            "tmux 3.6",
+            "tmux next-3.4",
+            "tmux openbsd-7.5",
+            "",
+        ] {
+            assert!(!before_3_2(fine), "{fine}");
+        }
     }
 
     #[test]

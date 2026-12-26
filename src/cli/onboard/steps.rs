@@ -161,6 +161,14 @@ fn lasting(kind: MuxKind) -> Result<()> {
         ));
     }
     if kind == MuxKind::Tmux
+        && let Some(old) = units::tmux_too_old()
+    {
+        return Err(Halt::failed(
+            format!("{old} is too old to run as a service (3.2 or later); nothing was changed"),
+            "update tmux and run this again",
+        ));
+    }
+    if kind == MuxKind::Tmux
         && let Err(dir) = units::tmux_dir(std::env::var_os("TMUX_TMPDIR"))
     {
         return Err(Halt::failed(
@@ -1219,6 +1227,9 @@ async fn steps(
             units::program(path, "tmux")?,
             "-L".into(),
             tmux.server_name().into(),
+            // The fleet's server, without the person's tmux settings.
+            "-f".into(),
+            "/dev/null".into(),
             "-D".into(),
         ];
         let mut env = vec![("PATH".to_string(), path.clone())];

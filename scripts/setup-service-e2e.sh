@@ -119,6 +119,10 @@ answers() {
 panes() { user 'tmux -L agent-fleet-default list-panes -a -F "#{pane_id} #{pane_pid}"' | sort; }
 main_pid() { user "systemctl --user show -p MainPID --value $1"; }
 
+# The person's own tmux settings: none of them may count for the fleet's server.
+user 'printf "%s\n" "set -g exit-empty on" "set -g base-index 5" \
+  "set -g default-command \"sleep 1\"" >.tmux.conf'
+
 echo "== setup --service"
 user 'cd repo && agent-fleet setup --service --agreed services --program claude </dev/null' >"$out" ||
   { cat "$out"; fail "setup --service failed"; }
@@ -129,6 +133,10 @@ user 'loginctl show-user u -p Linger --value' | grep -qx yes || fail "lingering 
 for _ in $(seq 60); do [ "$(panes | wc -l)" -ge 2 ] && break; sleep 2; done
 before=$(panes)
 [ "$(echo "$before" | wc -l)" -ge 2 ] || fail "no coordinator and agent: $before"
+
+set_to() { user "tmux -L agent-fleet-default show -gv $1"; }
+[ "$(set_to exit-empty) $(set_to base-index) $(set_to default-command)" = "off 0 " ] ||
+  fail "tmux's service loaded ~/.tmux.conf"
 
 echo "== the host's service restarts"
 user 'systemctl --user restart agent-fleet-host'
