@@ -6,7 +6,7 @@ cli/tasks 1
 cli/tells 1
 hub 3
 main 2
-merge 5
+merge 2
 merge/serve 6
 merge/stack 1
 orphanpr 2
