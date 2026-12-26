@@ -816,7 +816,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
             {!isEmpty && (
               <Text color="secondary">
                 {onGoals.waiting
-                  ? `${plural(waiting, 'question')} and ${plural(onGoals.waiting, 'thing')} on goals wait for you.`
+                  ? `${waiting ? `${plural(waiting, 'question')} and ` : ''}${plural(onGoals.waiting, 'thing')} on goals ${waiting + onGoals.waiting === 1 ? 'waits' : 'wait'} for you.`
                   : `${waiting === 1 ? '1 question waits' : `${waiting} questions wait`}, blockers first.`}
               </Text>
             )}

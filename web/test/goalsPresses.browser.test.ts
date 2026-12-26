@@ -440,3 +440,10 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
       await tab.getByRole('dialog').waitFor({state: 'detached'});
     }, /409/));
 }
+
+test('the Inbox counts no question where only a goal waits', () =>
+  at('inbox', COMPUTER, async tab => {
+    board = {...board, inbox: []};
+    board.goals!.waiting = [{kind: 'close', goal: {id: CHECKOUT, text: WORDS}, by: agent('checkout-lead')}];
+    await tab.getByText('1 thing on goals waits for you.').waitFor();
+  }));
