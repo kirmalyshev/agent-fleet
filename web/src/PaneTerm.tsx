@@ -6,6 +6,7 @@ import {ArrowDown, ArrowLeft, ArrowRight, ArrowUp, History as HistoryIcon, Scali
 import {Button} from '@astryxdesign/core/Button';
 import {useMediaQuery} from '@astryxdesign/core/hooks';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
+import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/SegmentedControl';
 import {Text} from '@astryxdesign/core/Text';
 import {useTheme} from '@astryxdesign/core/theme';
 import {PlusMenu, Tiles, useDropTarget, useFailedFiles} from './Attach.tsx';
@@ -18,6 +19,7 @@ import {PaneComposer} from './PaneComposer.tsx';
 import {PaneField, emptied} from './PaneField.tsx';
 import {History, ReadBar, type Find} from './ReadBack.tsx';
 import {LIGHT_THEME, LightColours} from './termColors.ts';
+import {DARK_ANSI, DARK_BG} from './theme/terminal.ts';
 import {attached, forgetFile, upload} from './upload.ts';
 
 const RETRY_MS = 2000;
@@ -46,7 +48,7 @@ const FONT = "'JetBrains Mono Variable', monospace";
 /** The terminal follows the board's theme: the light one has its own colours, the dark one shows them as sent. */
 // `allowProposedApi`: xterm's width tables are behind it.
 const BOTH = {fontFamily: FONT, allowProposedApi: true};
-const LOOKS = {dark: {...BOTH, theme: {background: '#16161a'}}, light: {...BOTH, theme: LIGHT_THEME}};
+const LOOKS = {dark: {...BOTH, theme: {background: DARK_BG, ...DARK_ANSI}}, light: {...BOTH, theme: LIGHT_THEME}};
 type Mode = keyof typeof LOOKS;
 
 /** The terminal's code, asked for when the first pane is shown, and again until it arrives. */
@@ -423,6 +425,13 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
     return () => window.removeEventListener('keydown', onKey, true);
   }, [isBack, isMine]);
 
+  const pick = (one: 'read' | 'screen') => {
+    cancel.current();
+    setChosen(one);
+    setHistory(null);
+    setNew(false);
+  };
+
   const note = !code && hasFailed ? 'The terminal did not load. Trying again; reload the page if this stays.' : said(link);
   const fit = () => {
     const {clientWidth: width, clientHeight: height} = box.current!;
@@ -442,23 +451,11 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
         {onlyReads ? (
           <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>Orca: the screen is read about once a second. No colors, cursor, history or resize.</Text>
         ) : hasViews ? (
-          <HStack gap={0} role="group" aria-label="View">
-            {(['read', 'screen'] as const).map(one => (
-              <Button
-                key={one}
-                size="sm"
-                variant={isRead === (one === 'read') ? 'secondary' : 'ghost'}
-                aria-pressed={isRead === (one === 'read')}
-                label={one === 'read' ? 'Read' : 'Screen'}
-                onClick={() => {
-                  cancel.current();
-                  setChosen(one);
-                  setHistory(null);
-                  setNew(false);
-                }}
-              />
-            ))}
-          </HStack>
+          /* The library says nothing to `onChange` for the chosen one, and a second press reads again. */
+          <SegmentedControl label="View" size="sm" value={isRead ? 'read' : 'screen'} onChange={pick as (one: string) => void}>
+            <SegmentedControlItem value="read" label="Read" onClick={() => isRead && refresh.current()} />
+            <SegmentedControlItem value="screen" label="Screen" onClick={() => isRead || pick('screen')} />
+          </SegmentedControl>
         ) : (
           !isBack && <Button size="sm" variant="ghost" label="History" onMouseDown={event => event.preventDefault()} {...(split && {icon: <HistoryIcon size={16} />, isIconOnly: true, tooltip: 'History'})} isDisabled={link.state !== 'live'} onClick={() => refresh.current()} />
         )}
@@ -516,7 +513,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
         ref={box}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
-        style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, borderRadius: 6, outline: isFocused && !split ? '2px solid #7c8cff' : 'none', opacity: note ? 0.5 : 1}}>
+        style={{flex: 1, minHeight: 0, overflow: 'auto', background: LOOKS[mode].theme.background, padding: 4, outline: isFocused && !split ? '2px solid var(--color-accent)' : 'none', opacity: note ? 0.5 : 1}}>
         {/* Out of sight and not gone while the output is read: it keeps the focus, so a key typed
             then is the pane's and never one of the board's. */}
         <div ref={host} data-pane={agent} style={isShowingHistory ? {height: 0, overflow: 'hidden'} : undefined} />
