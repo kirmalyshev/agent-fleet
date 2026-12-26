@@ -302,6 +302,7 @@ impl State {
         self.forget_rings(name);
         self.agents.forget(prev);
         self.agents.rename(name, prev);
+        self.agents.apply(prev, crate::presence::Move::Settle);
         macro_rules! moved {
             ($($map:ident),* $(,)?) => {$(
                 match self.$map.remove(name) {
