@@ -257,7 +257,7 @@ export function GiveTask({
 }
 
 /** The tasks handed in, from the board and from chats, last on the Inbox. */
-export function SentTasks({given, skew, hasHosts}: {given: NonNullable<Board['given']>; skew: number; hasHosts: boolean}) {
+export function SentTasks({given, skew, hasHosts, under}: {given: NonNullable<Board['given']>; skew: number; hasHosts: boolean; /** What more stands under a sent text. */ under?: (given: Given) => ReactNode}) {
   const mine = useAnswers()[NEW_TASK];
   // Cleared here: the line goes at the press. A reason: the hub did not take it, and it is back.
   const [cleared, setCleared] = useState<Readonly<Record<string, string | null>>>({});
@@ -292,6 +292,7 @@ export function SentTasks({given, skew, hasHosts}: {given: NonNullable<Board['gi
           skew={skew}
           hasHosts={hasHosts}
           onClear={(button, isKeys) => clear(line.id, button, isKeys)}
+          under={line.given && under?.(line.given)}
         />
       ))}
       {hidden.length > 0 && (

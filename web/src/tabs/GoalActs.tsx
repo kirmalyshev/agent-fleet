@@ -1,17 +1,20 @@
 // What a person does to a goal (#2166): the presses, their windows, and the two cards a lead's
 // proposal shows. A press is `goalsPress.ts`; the hub decides what it does.
-import {useRef, useState, type ReactNode} from 'react';
+import {useRef, useState, type ReactNode, useLayoutEffect} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {Card} from '@astryxdesign/core/Card';
 import {Dialog} from '@astryxdesign/core/Dialog';
 import {DropdownMenu} from '@astryxdesign/core/DropdownMenu';
+import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
+import {Selector} from '@astryxdesign/core/Selector';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
 import {useToast} from '@astryxdesign/core/Toast';
+import {Ellipsis} from 'lucide-react';
 import {pressId} from '../answers.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {MAX_CHARS, type Compare, type GoalPage, type GoalPress, type Run} from '../goals.ts';
@@ -37,7 +40,8 @@ export function usePress(token: string) {
     put(after);
     if (after.at !== 'done') return;
     // Said here, as the window that asked is gone with the press.
-    if (after.said === 'coordinator') toast({body: 'The coordinator was told'});
+    // With no lead named, a give asks the coordinator for one (`goals.ts`); else it is told.
+    if (after.said === 'coordinator') toast({body: body.do === 'give' ? 'The coordinator was asked' : 'The coordinator was told'});
     onDone?.();
   };
   return {
@@ -68,7 +72,7 @@ export function Failed({press, again = true}: {press: Press; again?: boolean}) {
 
 /** A window over the page, closed by itself once the hub took the press. Its middle scrolls on a
  *  short screen; the title and `foot` stay. */
-function Window({title, onClose, children, foot}: {title: string; onClose: () => void; children: ReactNode; foot: ReactNode}) {
+export function Window({title, onClose, children, foot}: {title: string; onClose: () => void; children: ReactNode; foot: ReactNode}) {
   const {isMobile} = useAppShellMobile();
   return (
     <Dialog isOpen purpose="form" onOpenChange={open => !open && onClose()} aria-label={title} width={isMobile ? 'calc(100vw - var(--spacing-8))' : 560} maxHeight="85dvh" padding={0}>
@@ -81,23 +85,25 @@ function Window({title, onClose, children, foot}: {title: string; onClose: () =>
   );
 }
 
-const Foot = ({onClose, label, press, isOff, onPress}: {onClose: () => void; label: string; press: Press; isOff?: boolean; onPress: () => void}) => (
+export const Foot = ({onClose, label, press, isOff, onPress}: {onClose: () => void; label: string; press: Press; isOff?: boolean; onPress: () => void}) => (
   <HStack gap={2} hAlign="end" wrap="wrap">
     <Button label="Cancel" variant="ghost" onClick={onClose} />
     <Button label={label} variant="primary" isDisabled={isOff || press.isOff} isLoading={press.isSending} onClick={onPress} />
   </HStack>
 );
 
-const Note = ({children}: {children: string}) => <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{children}</Text>;
+export const Note = ({children}: {children: string}) => <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{children}</Text>;
 
 /** Whether a lead is there to be told: not on a goal with none, or with one that is gone. */
-const hasLead = (goal: GoalPage) => !!goal.lead && !goal.lead.gone;
+export const hasLead = (goal: Pick<GoalPage, 'lead'>) => !!goal.lead && !goal.lead.gone;
 
 type WindowProps = {goal: GoalPage; token: string; onClose: () => void};
+/** What rewording and accepting read of a goal: a goal's page has it, and so can a line of the Inbox. */
+export type Wording = Pick<GoalPage, 'id' | 'phase' | 'lead'> & {words: {version: number; text: string; known?: string}};
 
 /** It stands on the words it was opened with: what somebody else writes meanwhile is shown here,
  *  and only a refusal that showed the newest words moves it on to them. */
-export function Reword({goal, token, onClose}: WindowProps) {
+export function Reword({goal, token, onClose}: {goal: Wording; token: string; onClose: () => void}) {
   const [opened] = useState(goal.words);
   const [text, setText] = useState(opened.text);
   const [known, setKnown] = useState(opened.known ?? '');
@@ -133,10 +139,41 @@ function End({goal, outcome, token, onClose}: WindowProps & {outcome: 'reached' 
   );
 }
 
-/** "Change" on a goal's page. An ended goal has none. */
-export function ChangeGoal({goal, token, onReword}: {goal: GoalPage; token: string; onReword: () => void}) {
+/** Not a lead's name: an agent id has a colon. */
+const ANY = '-';
+
+/** "Give to another": a lead that is up, or the coordinator's choice. */
+export function Give({goal, leads, token, onClose}: WindowProps & {leads: string[]}) {
+  const [lead, setLead] = useState(ANY);
+  const press = usePress(token);
+  const others = leads.filter(agent => agent !== goal.lead?.agent);
+  return (
+    <Window title="Who answers for this goal?" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Give" onPress={() => void press.send({do: 'give', goal: goal.id, lead: lead === ANY ? undefined : lead}, onClose)} /></>}>
+      <Words>{goal.words.text}</Words>
+      <Selector label="Lead" value={lead} onChange={setLead} options={[{value: ANY, label: 'The coordinator chooses'}, ...others.map(agent => ({value: agent, label: short(agent)}))]} />
+      <Note>{`The coordinator may also start a new lead. The new one gets the goal, its tasks and its decisions. The board says that this lead has not confirmed version ${goal.words.version} until it does.`}</Note>
+    </Window>
+  );
+}
+
+function Move({goal, projects, token, onClose}: WindowProps & {projects: string[]}) {
+  // Nothing is chosen for the person: a quick press would move it to whatever stands first.
+  const [project, setProject] = useState<string>();
+  const press = usePress(token);
+  return (
+    <Window title="Move to another project" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Move" isOff={!project} onPress={() => void press.send({do: 'move', goal: goal.id, project: project!}, onClose)} /></>}>
+      <Words>{goal.words.text}</Words>
+      <Selector label="Project" placeholder="Choose a project" value={project} onChange={setProject} options={projects.map(name => ({value: name, label: name}))} />
+      <Note>Its tasks stay under it. The words and the lead stay.</Note>
+    </Window>
+  );
+}
+
+/** "Change" on a goal's page. An ended goal has none. `projects`: the ones the board has. */
+export function ChangeGoal({goal, projects, token, onReword}: {goal: GoalPage; projects: string[]; token: string; onReword: () => void}) {
   const {isMobile} = useAppShellMobile();
-  const [open, setOpen] = useState<'reached' | 'dropped' | null>(null);
+  const [open, setOpen] = useState<'reached' | 'dropped' | 'move' | null>(null);
+  const others = projects.filter(name => name !== goal.project);
   // A proposed goal has its own buttons, in the version line's place.
   if (goal.phase !== 'open' && goal.phase !== 'closing') return null;
   const props = {goal, token, onClose: () => setOpen(null)};
@@ -147,23 +184,101 @@ export function ChangeGoal({goal, token, onReword}: {goal: GoalPage; token: stri
         alignment="end"
         items={[
           {label: 'Reword', onClick: onReword},
+          ...(others.length ? [{label: 'Move to another project', onClick: () => setOpen('move')}] : []),
           {label: 'Close it myself', onClick: () => setOpen('reached')},
           {label: 'Give it up', onClick: () => setOpen('dropped')},
         ]}
       />
-      {open && <End {...props} outcome={open} />}
+      {open === 'move' && <Move {...props} projects={others} />}
+      {(open === 'reached' || open === 'dropped') && <End {...props} outcome={open} />}
     </>
   );
 }
 
-export function Accept({goal, token}: {goal: GoalPage; token: string}) {
+export function Accept({goal, token, isQuiet}: {goal: Wording; token: string; /** Among many lines, not the page's one press. */ isQuiet?: boolean}) {
   const {isMobile} = useAppShellMobile();
   const press = usePress(token);
   return (
     <>
-      <Button size={isMobile ? 'md' : 'sm'} variant="primary" label="Accept" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'accept', goal: goal.id, version: goal.words.version})} />
+      <Button size={isMobile ? 'md' : 'sm'} variant={isQuiet ? 'secondary' : 'primary'} label="Accept" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'accept', goal: goal.id, version: goal.words.version})} />
       <Failed press={press} />
     </>
+  );
+}
+
+/** A reached or dropped goal, open again. */
+export function Reopen({goal, token}: {goal: GoalPage; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const press = usePress(token);
+  return (
+    <>
+      <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Reopen" isDisabled={press.isOff} isLoading={press.isSending} onClick={() => void press.send({do: 'reopen', goal: goal.id})} />
+      <Failed press={press} />
+    </>
+  );
+}
+
+type Choice = {id: string; text: string};
+
+/** The goal a task is under: one is chosen, and the hub moves it there. */
+function UnderGoal({task, goals, token, onSent, onClose}: {task: {id: string; title: string}; goals: Choice[]; token: string; onSent?: () => void; onClose: () => void}) {
+  const [goal, setGoal] = useState<string>();
+  const press = usePress(token);
+  return (
+    <Window title="Put under a goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Put it there" isOff={!goal} onPress={() => void (onSent?.(), press.send({do: 'task', task: task.id, goal: goal!}, onClose))} /></>}>
+      <Words>{task.title}</Words>
+      <Selector label="Goal" placeholder="Choose a goal" value={goal} onChange={setGoal} options={goals.map(g => ({value: g.id, label: g.text}))} />
+    </Window>
+  );
+}
+
+/** On a task with no goal. */
+export function PutUnder({task, goals, token}: {task: {id: string; title: string}; goals: Choice[]; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const [isOpen, setOpen] = useState(false);
+  if (!goals.length) return null;
+  return (
+    <>
+      <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Put under a goal" onClick={() => setOpen(true)} />
+      {isOpen && <UnderGoal task={task} goals={goals} token={token} onClose={() => setOpen(false)} />}
+    </>
+  );
+}
+
+/** On a goal's task: to another goal, or off this one. `goals`: the others. */
+export function TaskGoal({task, goals, token}: {task: {id: string; title: string}; goals: Choice[]; token: string}) {
+  const {isMobile} = useAppShellMobile();
+  const [isOpen, setOpen] = useState(false);
+  const press = usePress(token);
+  const here = useRef<HTMLSpanElement>(null);
+  const isMoved = useRef(false);
+  const move = () => void (isMoved.current = true);
+  // The row goes with the press: the focus goes to the next task's menu, else to the list.
+  useLayoutEffect(() => {
+    const mine = here.current;
+    return () => {
+      if (!isMoved.current || !mine) return;
+      const all = [...document.querySelectorAll<HTMLElement>('[data-task-goal]')];
+      const at = all.indexOf(mine);
+      const next = all[at + 1] ?? all[at - 1];
+      const list = mine.closest<HTMLElement>('[data-tasks]');
+      setTimeout(() => ((next?.isConnected && next.querySelector('button')) || list)?.focus());
+    };
+  }, []);
+  return (
+    <span ref={here} data-task-goal="">
+      <DropdownMenu
+        button={{label: `Goal of “${task.title}”`, isIconOnly: true, icon: <Icon icon={Ellipsis} />, variant: 'ghost', size: isMobile ? 'md' : 'sm'}}
+        hasChevron={false}
+        alignment="end"
+        items={[
+          ...(goals.length ? [{label: 'Put under another goal', onClick: () => setOpen(true)}] : []),
+          {label: 'Take it off this goal', onClick: () => void (move(), press.send({do: 'task', task: task.id}))},
+        ]}
+      />
+      <Failed press={press} />
+      {isOpen && <UnderGoal task={task} goals={goals} token={token} onSent={move} onClose={() => setOpen(false)} />}
+    </span>
   );
 }
 

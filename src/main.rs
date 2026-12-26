@@ -442,7 +442,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     }
     if let Cmd::Release { notes, .. } = &cli.cmd {
         let here = std::env::current_dir()?;
-        match release::plan(&here, &forge::github::bin()).await? {
+        match release::plan(&here, &forge::program()).await? {
             Ok(r) => {
                 if let Some(path) = notes {
                     std::fs::write(path, &r.notes)?;
@@ -505,9 +505,18 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         cli::onboard::guide();
         return Ok(());
     }
+    if let Cmd::Setup {
+        chat_skill: true,
+        remove,
+        ..
+    } = &cli.cmd
+    {
+        return cli::onboard::chat_skill(&cli.instance, *remove);
+    }
     // Before the context: no data dir is made before `setup` changes something.
     if let Cmd::Setup {
         guide: _,
+        chat_skill: _,
         check,
         remove,
         repo,
@@ -927,6 +936,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         ),
         Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
         Cmd::Found { json, change } => {
+            if let Some(task) = &change.propose {
+                let session = change.session.as_deref();
+                return cli::found::take::propose(&ctx, task, &change.chat, session).await;
+            }
             return match (&change.take, &change.release) {
                 (Some(_), _) => cli::found::take::take(&ctx, change).await,
                 (_, Some(name)) => cli::found::take::release(&ctx, name).await,
@@ -1512,7 +1525,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     Ok(c) => (c.unwrap_or_default(), None),
                     Err(e) => (Default::default(), Some(format!("{e:#}"))),
                 };
-            let gh = crate::forge::github::bin();
+            let gh = crate::forge::program();
             let (orphans, errs) = orphanpr::scan(&gh, &state, &cfg, now).await;
             for o in &orphans {
                 let key = format!("{}#{}", o.repo, o.number);

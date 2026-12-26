@@ -1824,6 +1824,21 @@ without one the answer says that T3 Code was not asked. A program on this machin
 pane or an Orca terminal says which one and its title: the tmux server by its socket, the pane by its
 number, an Orca terminal by its `paneKey`. No text of a window is read.
 
+A T3 Code chat of Claude that `found` lists can become an agent of the fleet, on your yes and on
+nothing else. `agent-fleet found --propose <task> --chat '<id> <started> <name> <owner/repo>
+<profile> <lead>'`, once for each chat, raises a card that says what changes: the fleet writes a
+short line into the chat when a message waits, the chat reads other agents' messages and may act
+on them, and one with full access asks you nothing first. After you answer `Take them in`,
+`agent-fleet found --take <id>` with the same parts and `--card <ask>` takes each one in (see
+`found --help`). `agent-fleet found --release <name>`, on the chat's machine, gives it back.
+
+A chat taken in keeps its own settings. In a chat of yours that was not started from a terminal
+pane, the fleet's guard against a raw `kill` holds only if the chat's project has that hook.
+
+The card on a phone:
+
+<img src="images/take-card.png" alt="The card that asks to take two T3 Code chats into the fleet: each with its title, folder and access, then what changes, and the answers Take them in and Leave them" width="390">
+
 ### Run on tmux
 
 To run a machine's agents in tmux, set `mux = "tmux"` at the top of the machine's `fleet.toml`
