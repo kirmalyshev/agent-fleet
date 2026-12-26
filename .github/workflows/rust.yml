@@ -130,10 +130,14 @@ jobs:
     # jobs got a runner from 18:08 to 20:40 UTC on 23 Dec, after 7 to 48 min; GitHub drops a job
     # at about 51 min. Back to ARM (`macos-26`) when it is served again.
     runs-on: macos-26-intel
-    # One at a time on main: the running one finishes, and a newer push replaces the waiting
-    # one, whose run then ends `cancelled`, which says nothing about its commit.
+    # Two at a time on main (#1563): a push takes the second slot when its run's number is odd.
+    # PR runs take numbers too, so this alternates by chance, not by turns. In each slot the
+    # running job finishes, and a newer push replaces the waiting one, whose run then ends
+    # `cancelled`, which says nothing about its commit. A run started again keeps its number, so
+    # its slot. Back to one at a time: empty the name '-second' below. The first slot keeps the
+    # group's older name, so that runs from before share it.
     concurrency:
-      group: build-macos-${{ github.event.pull_request.number || github.ref }}
+      group: build-macos-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'push' && (endsWith(github.run_number, '1') || endsWith(github.run_number, '3') || endsWith(github.run_number, '5') || endsWith(github.run_number, '7') || endsWith(github.run_number, '9')) && '-second' || '' }}
       cancel-in-progress: false
     # One run each with the dependencies built (23 Dec): ARM, Clippy 52 s and tests 343 s;
     # Intel with debug info, 149 s and 609 s, and the median of 60 PR and main jobs that day
@@ -565,7 +569,8 @@ jobs:
           | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[20:][].tagName' |
         while read -r tag; do
           case "$released" in *"${tag#build-}"*) continue ;; esac
-          gh release delete "$tag" --yes --cleanup-tag
+          # Two runs' publishes may end together and both pick this one (#1563).
+          gh release delete "$tag" --yes --cleanup-tag || echo "::warning::$tag was not deleted"
         done
 
   # Each push to main saves a full set of Rust caches, so a few merges fill the 10 GB and the one

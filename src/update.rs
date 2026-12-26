@@ -2869,6 +2869,23 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
         update_waiting(clone, exe, Some(running), LOCK_WAIT, Takes::Published).await
     }
 
+    /// #1563: with two Mac jobs on main the older commit's build may be published after the
+    /// newer one's. A host goes by the order of the commits, and never back.
+    #[tokio::test]
+    async fn a_build_published_late_takes_no_macos_host_back() {
+        let (_t, origin, clone, exe) = fixture();
+        let running = publish(&origin);
+        newer(&origin);
+        let older = sh(&origin, &["rev-parse", "HEAD"]);
+        commit_file(&origin, "src/main.rs", "fn main() { }\n", "three");
+        let newest = publish(&origin);
+        sh(&origin, &["tag", &format!("build-{older}"), &older]);
+        let done = mac_update(&clone, &exe, &running).await.unwrap();
+        assert_eq!(done, Outcome::Replaced(newest.clone()));
+        let after = mac_update(&clone, &exe, &newest).await.unwrap();
+        assert_eq!(after, Outcome::Current(newest));
+    }
+
     #[tokio::test]
     async fn a_macos_host_does_not_take_a_commit_without_a_published_build() {
         let (_t, origin, clone, exe) = fixture();
