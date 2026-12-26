@@ -571,8 +571,7 @@ is struck out or marked a comment, the one before it holds again. A newer answer
 takes over the line, and its `changes` names what held in it, else what the old answer stood on.
 
 Only one that holds can be changed, corrected or struck out, and `changes` names one of the same
-project. A strike is taken back, and an answer made a decision again, only while what it changes
-still holds. A note that corrects another takes its place: it changes what that one changed, and is
+project. A strike is taken back only while what it changes still holds. A note that corrects another takes its place: it changes what that one changed, and is
 of its line; one that names another in `changes` moves to that line and lets the old one go.
 A retry writes nothing: the same words, question, goal or project, `said` and writer as a
 standing note, the one named in `corrects` aside. Struck words are refused from every agent for the

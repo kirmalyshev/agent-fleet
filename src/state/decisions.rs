@@ -343,11 +343,6 @@ impl Book {
                 _ => "it is marked so already",
             });
         };
-        // A decision again only while what it changes still holds, as with an Undo.
-        let again = next.is_decision() && !entry.mark.is_decision();
-        if again && entry.changes.as_ref().is_some_and(|c| !self.holds(c)) {
-            return Err("what it changed no longer holds");
-        }
         Ok(next)
     }
 
