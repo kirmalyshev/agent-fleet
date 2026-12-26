@@ -5,7 +5,7 @@ import {answers, board, card, counted} from './tokensFixture.ts';
 
 const hub = fakeHub(path => answers(counted, card)[path]);
 // An older hub, or a phone: no counts on the board and no `/tokens`.
-const older = fakeHub(path => answers(board)[path]);
+const older = fakeHub(path => (path === '/tokens' ? false : answers(board)[path]));
 
 for (const width of [390, 1440]) {
   const at = {viewport: {width, height: 900}};
