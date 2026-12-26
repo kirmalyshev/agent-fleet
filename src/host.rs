@@ -490,6 +490,9 @@ fn unmanaged_wire(
 
 /// How often the host samples agents' processes and the worktrees.
 pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(300);
+/// How often the limits are looked at, and how often they are set anew though nothing changed.
+const LIMITS_EVERY: Duration = Duration::from_secs(2);
+const LIMITS_AGAIN: Duration = Duration::from_secs(30);
 
 /// An agent up here whose tree is gone from disk (#1544).
 struct Vanished {
@@ -1767,6 +1770,84 @@ impl Host {
         self.sweep_once(sweeps, &tops, &repo_list, &named, state)
             .await;
         Ok(())
+    }
+
+    /// The limits on this host's agents (`limits::tick`, #2216), in a loop of its own: a new
+    /// agent, or a switch turned off, must not wait for a scan. A pass when the agents or the
+    /// machine's fleet.toml changed, and every [`LIMITS_AGAIN`] for what was lost since.
+    async fn limits_loop(self: Arc<Self>) {
+        // A test sets no limit on the machine that runs it.
+        if cfg!(test) {
+            std::future::pending::<()>().await;
+        }
+        let mut said = HashSet::new();
+        let (mut last, mut at) = (String::new(), Instant::now());
+        let mut every = tokio::time::interval(LIMITS_EVERY);
+        loop {
+            every.tick().await;
+            let view = match self.view() {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("agent-fleet host: limits: {e:#}");
+                    continue;
+                }
+            };
+            let (agents, kept) = self.limited_agents(&view.state);
+            let file = self.cfg.config_dir.as_ref().map(|d| d.join("fleet.toml"));
+            let toml = file.and_then(|f| std::fs::read_to_string(f).ok());
+            let now = format!("{agents:?}{kept:?}{toml:?}");
+            if now == last && at.elapsed() < LIMITS_AGAIN {
+                continue;
+            }
+            (last, at) = (now, Instant::now());
+            let (config_dir, data_dir) = (self.cfg.config_dir.clone(), self.cfg.data_dir.clone());
+            let (session, scratch) = (self.cfg.session.clone(), self.cfg.scratch.is_some());
+            let lines = tokio::task::spawn_blocking(move || {
+                let host = crate::limits::Host {
+                    config_dir: config_dir.as_deref(),
+                    data_dir: &data_dir,
+                    session: &session,
+                    scratch,
+                };
+                crate::limits::tick(&host, &agents, &kept)
+            })
+            .await
+            .unwrap_or_default();
+            for (key, line) in lines {
+                if said.insert(key) {
+                    eprintln!("agent-fleet host: {line}");
+                }
+            }
+        }
+    }
+
+    /// This host's agents as the limits tell them apart, and the ids whose slices stay: those
+    /// up and those being spawned.
+    fn limited_agents(&self, state: &State) -> (Vec<crate::limits::Agent>, Vec<String>) {
+        let panes: HashMap<String, String> = self
+            .panes
+            .read()
+            .agents()
+            .map(|(pane, l)| (l.agent.clone(), pane.clone()))
+            .collect();
+        let here = |id: &str| crate::agent_id::agent_host(id) == Some(self.cfg.host.as_str());
+        let agents: Vec<crate::limits::Agent> = state
+            .agents
+            .keys()
+            .filter(|id| here(id))
+            .map(|id| crate::limits::Agent {
+                id: id.clone(),
+                pane: panes.get(id).cloned(),
+                profile: state.profile_of(id).map(str::to_string),
+            })
+            .collect();
+        let spawning = state.spawns.values().filter(|s| s.result().is_none());
+        let kept = agents
+            .iter()
+            .map(|a| a.id.clone())
+            .chain(spawning.map(|s| s.request.agent.clone()))
+            .collect();
+        (agents, kept)
     }
 
     /// `scan_once`, in order: each herdr pane's agent: its process tree sampled and published, the
@@ -3241,6 +3322,7 @@ where
         r = tokio::spawn(host.clone().delivery_loop()) => bail!("doorbell delivery stopped: {r:?}"),
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
+        r = tokio::spawn(host.clone().limits_loop()) => bail!("limits stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
         r = tokio::spawn(host.clone().tokens_loop()) => bail!("token counts stopped: {r:?}"),
         r = above(host.clone()) => r,
