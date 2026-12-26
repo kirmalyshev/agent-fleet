@@ -1239,8 +1239,8 @@ async fn coordinator(
                         folder.display()
                     ),
                     format!(
-                        "run `{program}` there once, accept its question about the folder and \
-                         leave it"
+                        "run `{}` once, accept its question about the folder and leave it",
+                        lean::root_trust_command(&folder)
                     ),
                 ));
             }

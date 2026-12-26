@@ -3633,8 +3633,8 @@ then `-r3` and so on, so a finished attempt's agent and task ids are never reuse
 worker's host, with `worktree` set to the tree the worker's spawn was answered `ok` with — or, for a submodule PR, the initialized checkout inside it — and
 `branch` the worker's: the reviewer opens there, as a handoff does, and reuses its build. Only an initialized gitlink checkout whose own top level is that path and whose HEAD is the PR commit counts; a checkout at another commit falls back to the fresh form, and a path escaping the worker's tree, one never initialized in the tree's local config, one the parent's index does not register as its gitlink, or one whose URL names another repository, is no checkout. A review profile pinned to another host is honored rather than refused (#616): the reviewer starts there in its own fresh worktree. A PR of another repository than the worker's tree without such a submodule checkout likewise cannot borrow that tree, so the reviewer gets a fresh worktree on the pinned host, else the worker's. A fresh spawn leaves `worktree` unset and makes its own `branch` (the reviewer name): the spawn fetches the PR head into the checkout when the ordinary fetch did not bring it (`pull/<pr>/head` of the PR repository's `origin`, or its GitHub URL when the worktree is of another repository) and positions the tree at that commit with a detached HEAD before the agent starts — the light form (#713), in which the repository's ready hook does not run unless the review profile opts in with `review_ready = true` (for a review that must build or run the gates), and which the light tree shares with no one, retiring with the reviewer. The fresh worktree is in the PR's repository when the worker's host connects that repository (so its fleet.toml can be read), the host that will run the reviewer connects it too, and that fleet.toml knows the review profile (the spawn reads the profile, and `auto_retire` its `[idle]`, from there), else in the worker's repository, fetching the pull ref from the PR repository; a pinned host that connects the worker's repository but not the PR's therefore uses the worker's. It starts nothing, and the host logs why and tells the worker's lead `BLOCKED` once, when the review profile is pinned to a host that has not reported here or whose last `host.health` does not list the checkout repository (that host could only fail the spawn), or when the review profile is claude and the target host's
 last `host.health` lists the checkout repository in `claude_untrusted` (the fleet never answers Claude's
-trust dialog: the operator trusts the repository once there, by starting claude in a worktree of
-it and accepting `Yes, I trust this folder and its repository`); `merge` then reports the review
+trust dialog: the operator trusts the repository once there, by running `claude` in its checkout
+and accepting its question about the folder); `merge` then reports the review
 missing ("no reviewer host") at once. The worker's host also logs and tells the lead `BLOCKED`
 once when the worker's repository is unknown or not connected there; `merge` keeps waiting for
 that review, because that case does not refuse the placement: `merge` predicts a reviewer
@@ -3709,11 +3709,14 @@ starting `Yes, `, one starting `No, `, a line naming trust, and its `Accessing w
 or a line starting `enter to confirm`), else `claude never showed its input prompt: the operator
 decides what holds it`. The label names the screen; the input box is the guard. Before it
 starts a claude, for any spawn (a rule, a manual spawn, a reroute, a review), the executing host
-reads the `.claude.json` the profile's pane reads: when it trusts neither the checkout under its
-own key nor the worktree or a folder above it, the spawn fails at once with `Claude Code would ask
-to trust <worktree> …`, before any tree or pane is made (#489). For a fresh tree, whose path herdr
-picks, the worktree is the one a handoff plans, else herdr's folder for this repo's trees,
-`<herdr worktrees dir>/<checkout name>` (#813). A config it cannot read decides nothing.
+reads the `.claude.json` the profile's pane reads. Claude keeps trust per repository (seen with
+2.1.346 and 2.1.358, #2151): the checkout's own key counts, and the worktree or a folder above it,
+but no folder above the root of its repository; above a plain folder without git any trusted folder
+counts. A linked worktree goes by its main checkout (the bare repository itself, in a bare layout),
+which the check takes only when a folder above the worktree is trusted too. When none of this
+holds, the spawn fails at once with `Claude Code would ask to trust <repo> …` and the command to
+run there once, before any tree or pane is made (#489). A fresh tree goes by its checkout's trust
+(or the path a handoff plans, trusted itself). A config it cannot read decides nothing.
 For a codex or claude agent the host reads the pane once it is idle or done, before the brief, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
