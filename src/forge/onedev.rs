@@ -266,7 +266,9 @@ impl Server {
         Ok(checks)
     }
 
-    /// What `build` ran with, in one order.
+    /// What `build` ran with, in one order: two builds that answer the same ran alike. The values
+    /// stay as the server's JSON, so no two kinds of value read the same. A secret's value is
+    /// answered as `*****` whichever it was, so a build that had one is like no other.
     async fn params(&self, build: &Value) -> Result<Vec<(String, String)>> {
         let id = build["id"]
             .as_u64()
@@ -275,11 +277,14 @@ impl Server {
         let found = found
             .as_array()
             .with_context(|| format!("{}: no parameters of build {id}", self.base))?;
-        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
         let mut params: Vec<_> = found
             .iter()
-            .map(|p| (text(&p["name"]), text(&p["value"])))
+            .map(|p| (p["name"].to_string(), p["value"].to_string()))
             .collect();
+        if found.iter().any(|p| p["type"] == "Secret") {
+            // No parameter has an empty name, so this is like no real one.
+            params.push((String::new(), id.to_string()));
+        }
         params.sort();
         Ok(params)
     }

@@ -269,8 +269,9 @@ fn a_build_still_to_end_or_of_an_unknown_status_is_not_passed() {
     }
 }
 
-/// One job run with two parameter sets: the red one is the older build.
-fn matrix(at: &str) -> (u16, &'static str) {
+/// One job with an older failed and a newer passed build on one commit, each with its
+/// parameters.
+fn two_builds(at: &str, red: &'static str, green: &'static str) -> (u16, &'static str) {
     if at.starts_with("/~api/pulls?") {
         (
             200,
@@ -285,19 +286,59 @@ fn matrix(at: &str) -> (u16, &'static str) {
                 {"id":2,"number":1,"jobName":"check","status":"FAILED"}]"#,
         )
     } else if at == "/~api/builds/4/params" {
-        (200, r#"[{"name":"kind","value":"green"}]"#)
+        (200, green)
     } else if at == "/~api/builds/2/params" {
-        (200, r#"[{"name":"kind","value":"red"}]"#)
+        (200, red)
     } else {
         (404, "HTTP 404 Not Found")
     }
 }
 
-#[tokio::test]
-async fn a_red_parameter_set_is_not_hidden_by_a_newer_passed_one() {
-    let (url, _) = serve(matrix).await;
+async fn health_of(answer: fn(&str) -> (u16, &'static str)) -> crate::prs::Health {
+    let (url, _) = serve(answer).await;
     let dir = tempfile::tempdir().unwrap();
     let s = server(&format!("{url}/team/app"), dir.path(), "t");
-    let prs = s.open_prs(false).await.unwrap();
-    assert_eq!(crate::prs::health(&prs[0]), crate::prs::Health::Failing);
+    crate::prs::health(&s.open_prs(false).await.unwrap()[0])
+}
+
+#[tokio::test]
+async fn a_red_parameter_set_is_not_hidden_by_a_newer_passed_one() {
+    let health = health_of(|at| {
+        two_builds(
+            at,
+            r#"[{"name":"kind","type":"Text","value":"red"}]"#,
+            r#"[{"name":"kind","type":"Text","value":"green"}]"#,
+        )
+    });
+    assert_eq!(health.await, crate::prs::Health::Failing);
+}
+
+#[tokio::test]
+async fn values_that_are_no_string_are_told_apart() {
+    let null = health_of(|at| {
+        two_builds(
+            at,
+            r#"[{"name":"kind","type":"Text","value":null}]"#,
+            r#"[{"name":"kind","type":"Text","value":""}]"#,
+        )
+    });
+    assert_eq!(null.await, crate::prs::Health::Failing);
+    let lists = health_of(|at| {
+        two_builds(
+            at,
+            r#"[{"name":"kind","type":"Choice","value":["a"]}]"#,
+            r#"[{"name":"kind","type":"Choice","value":["b"]}]"#,
+        )
+    });
+    assert_eq!(lists.await, crate::prs::Health::Failing);
+}
+
+/// The server answers every secret as `*****` (`BuildParam.getMaskedValue`).
+#[tokio::test]
+async fn builds_with_a_secret_parameter_never_hide_each_other() {
+    let health = health_of(|at| {
+        let masked = r#"[{"name":"key","type":"Secret","value":"*****"}]"#;
+        two_builds(at, masked, masked)
+    });
+    assert_eq!(health.await, crate::prs::Health::Failing);
 }
