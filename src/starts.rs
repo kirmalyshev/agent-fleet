@@ -163,6 +163,8 @@ pub(crate) fn save(data: &Path, r: &Record) {
 }
 
 pub(crate) fn remove(data: &Path, agent: &str) {
+    // What the status line last named goes with the record; a later run writes it anew.
+    let _ = std::fs::remove_file(crate::context_snapshot::session_file(data, agent));
     let Some(f) = file(data, agent) else { return };
     if let Err(e) = std::fs::remove_file(&f)
         && e.kind() != ErrorKind::NotFound
