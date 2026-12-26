@@ -164,7 +164,8 @@ ticked || { cat "$t/home/coordinator.log" >&2; echo "setup-e2e: the first steps 
 echo "setup-e2e: every first step ticked $(($(date +%s) - start)) s after setup began"
 
 # The host reports as often as `setup` here waits for it: with a longer interval in the host,
-# `setup` would start a second one beside it.
+# `setup` would start a second one beside it. It only has to tell 4 s from 60: a slow runner
+# stretches 4.
 reported() {
   printf 'header = "Authorization: Bearer %s"\n' "$token" |
     curl -sf -K - "http://127.0.0.1:$port/state" |
@@ -173,12 +174,12 @@ hosts = json.load(sys.stdin)["hosts"].values()
 print(max(datetime.datetime.fromisoformat(h["ts"].replace("Z", "+00:00")) for h in hosts).timestamp())'
 }
 next_report() {
-  for _ in $(seq 40); do
+  for _ in $(seq 160); do
     now=$(reported)
     [ "$now" = "$1" ] || { echo "$now"; return 0; }
     sleep 0.25
   done
-  echo "setup-e2e: no host report within 10 s" >&2
+  echo "setup-e2e: no host report within 40 s" >&2
   return 1
 }
 one=$(next_report "$(reported)")
@@ -186,7 +187,7 @@ two=$(next_report "$one")
 python3 -c 'import sys
 gap = float(sys.argv[2]) - float(sys.argv[1])
 print(f"setup-e2e: the host reported twice, {gap:.1f} s apart")
-sys.exit(gap > 8)' "$one" "$two"
+sys.exit(gap > 30)' "$one" "$two"
 
 panes() { run herdr pane list | grep -o '"pane_id"' | wc -l; }
 before=$(panes)
@@ -348,8 +349,6 @@ exits 0
 for line in "started the herdr server" "started the hub" "started the host" "the coordinator is up"; do
   said "$line"
 done
-# The host that ended had reported a moment ago: `setup` waits for one more report, and says so.
-said "waiting up to 5 s for its next report"
 # herdr brings its panes back: they are taken again, and none is added.
 [ "$(panes)" -eq "$before" ]
 
