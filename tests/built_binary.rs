@@ -2835,7 +2835,9 @@ fn a_hub_whose_stderr_cannot_be_written_serves_all_the_same() {
             .stdout(std::process::Stdio::null())
             .stderr(stderr);
         // `spawn` returns once the hub answers, and fails when it ends first.
-        let mut child = sock.spawn(&mut hub);
+        let watch = Watch::new();
+        watch.folder(h);
+        let mut child = sock.spawn(&mut hub, &watch);
         std::thread::sleep(std::time::Duration::from_millis(300));
         let ended = child.try_wait().unwrap();
         let _ = child.kill();
