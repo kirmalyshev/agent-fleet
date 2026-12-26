@@ -1,0 +1,42 @@
+name: Mac program
+
+# The arm64 program built as a host builds it, once a night (#1563): a push to `main` no longer
+# waits for it, and this shows a break before a release does. A red night is told to the leads
+# (`src/red_main/night.rs`), and a green run by hand ends it. Nothing is kept: a release builds
+# its own (`release-build.yml`). Built on Intel: an arm64 runner did not come within 19 minutes
+# (tests/ci_workflow.rs).
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  binary:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    env:
+      TARGET: aarch64-apple-darwin
+      # As the hosts build it.
+      CARGO_INCREMENTAL: "0"
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      timeout-minutes: 3
+      with:
+        persist-credentials: false
+    - name: Build
+      timeout-minutes: 25
+      run: |
+        rustup target add "$TARGET"
+        cargo install --locked --path . --root out --target "$TARGET"
+    # It cannot run here: the host that installs it asks its `--version` (update.rs).
+    - name: It is this commit for this target
+      timeout-minutes: 1
+      run: |
+        file out/bin/agent-fleet | tee /dev/stderr | grep -qE 'Mach-O 64-bit .*arm64'
+        grep -aqF "$GITHUB_SHA" out/bin/agent-fleet
