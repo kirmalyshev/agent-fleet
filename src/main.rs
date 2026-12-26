@@ -1251,7 +1251,18 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 plan.agent
             );
         }
-        Cmd::Doctor { json, apply } => {
+        Cmd::Doctor { comeback: true, .. } => {
+            let state = ctx.state_to_show().await?;
+            let config = fleet_config::machine_dir(&ctx.cli.instance);
+            let report = host::would_come_back_now(
+                &ctx.paths.dir,
+                config.as_deref(),
+                &ctx.host_name(),
+                &state,
+            );
+            println!("{report}");
+        }
+        Cmd::Doctor { json, apply, .. } => {
             let mut time = doctor::Budget::new(doctor::BUDGET);
             // Asked before the hub: it says what this machine lacks with no hub up (#1882).
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -1400,6 +1411,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             {
                 let mut found = doctor::tmp_findings(&state, &ctx.host_name(), &base);
                 doctor::say_what_keeps(&mut found, &sweep::leftover::listed(&ctx.paths.dir));
+                found.extend(sweep::leftover::summed(&ctx.paths.dir).map(doctor::leftover_finding));
                 f.extend(found);
             }
             if time.allows("temp folders") {
