@@ -494,7 +494,7 @@ impl super::Host {
             return;
         };
         let revoked = match joined.t3_program() {
-            Some(t3) => revoke(&t3, id).await,
+            Some(t3) => seat::revoke(&t3, id, START_LIMIT).await,
             None => Err(anyhow!("no `t3` program")),
         };
         if let Err(e) = revoked {
@@ -737,21 +737,6 @@ impl super::Host {
         }
         Ok(())
     }
-}
-
-async fn revoke(t3: &PathBuf, id: &str) -> Result<()> {
-    let mut command = tokio::process::Command::new(t3);
-    command
-        .args(["auth", "session", "revoke", id])
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
-    let out = tokio::time::timeout(START_LIMIT, command.output())
-        .await
-        .map_err(|_| anyhow!("`t3 auth session revoke` did not end"))??;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(())
 }
 
 fn place(at: &At) -> Option<&Place> {

@@ -176,6 +176,22 @@ pub(crate) fn lock(data_dir: &Path) -> Result<crate::lock::Held> {
     crate::lock::lock_blocking(&data_dir.join(LOCK))
 }
 
+/// Ends the T3 Code session `id`, within `limit`.
+pub(crate) async fn revoke(t3: &Path, id: &str, limit: std::time::Duration) -> Result<()> {
+    let mut command = tokio::process::Command::new(t3);
+    command
+        .args(["auth", "session", "revoke", id])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(limit, command.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("`t3 auth session revoke` did not end"))??;
+    if !out.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
 fn replace(data_dir: &Path, name: &str, value: &impl Serialize) -> Result<()> {
     let tmp = data_dir.join(format!(".{name}.tmp"));
     let file = data_dir.join(name);

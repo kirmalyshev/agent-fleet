@@ -5,7 +5,7 @@
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -20,6 +20,8 @@ use crate::*;
 const WATCH: Duration = Duration::from_secs(20 * 60);
 /// How long the new chat waits to be seated: under the two minutes its own tool call has.
 const CLAIM_WAIT: Duration = Duration::from_secs(90);
+/// The longest `t3` may take to make or end a session.
+const T3_LIMIT: Duration = Duration::from_secs(30);
 
 pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     person_at_a_terminal()?;
@@ -110,7 +112,8 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
         token_file,
     };
     let before = seat_move::said(&data).len();
-    {
+    // The token is made before the lock: the host waits on the lock with a blocked thread.
+    with_token(&t3, T3_LIMIT, async |token| {
         let _held = seat::lock(&data)?;
         // One lock for both: a return after a crash begins only while no move does.
         if matches!(
@@ -128,8 +131,9 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
         ) {
             bail!("another move began meanwhile");
         }
-        // After the last refusal: a session is made only for a move that begins.
-        mint(&t3, &data).await?;
+        // The last move's end may not have run yet: its session is ended here.
+        let left = std::fs::read_to_string(data.join(seat::SESSION)).ok();
+        token.write(&data)?;
         let seat = Seat::begin(place);
         seat_move::note(
             &data,
@@ -142,7 +146,9 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
             },
         )?;
         seat::write(&data, &seat)?;
-    }
+        Ok(left.map(|id| id.trim().to_string()))
+    })
+    .await?;
     watch(&data, before, To::Chat).await
 }
 
@@ -365,9 +371,60 @@ fn model(config: &Path, instance: &str, kind: &str) -> Result<String> {
         .context("name the chat's model: `model` under `[coordinator]` in fleet.toml")
 }
 
-/// A token the host reads the chat with, for reading only, and the id that ends it.
-async fn mint(t3: &PathBuf, data: &Path) -> Result<()> {
-    let out = tokio::process::Command::new(t3)
+/// A session of T3 Code for the host to read the chat with, for reading only.
+struct Token {
+    session: String,
+    token: String,
+}
+
+impl Token {
+    fn write(&self, data: &Path) -> Result<()> {
+        for (name, value) in [(seat::SESSION, &self.session), (seat::TOKEN, &self.token)] {
+            let file = data.join(name);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&file)
+                .and_then(|mut f| f.write_all(value.as_bytes()))
+                .with_context(|| format!("write {}", file.display()))?;
+        }
+        Ok(())
+    }
+}
+
+/// Makes a token and gives it to `begin`, which returns the id of a session it replaced. A
+/// session no move keeps is ended.
+async fn with_token(
+    t3: &Path,
+    limit: Duration,
+    begin: impl AsyncFnOnce(&Token) -> Result<Option<String>>,
+) -> Result<()> {
+    let token = mint(t3, limit).await?;
+    match begin(&token).await {
+        Ok(left) => {
+            if let Some(left) = left.filter(|id| !id.is_empty() && *id != token.session) {
+                end_session(t3, &left, limit).await;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            end_session(t3, &token.session, limit).await;
+            Err(e)
+        }
+    }
+}
+
+async fn end_session(t3: &Path, id: &str, limit: Duration) {
+    if let Err(e) = seat::revoke(t3, id, limit).await {
+        eprintln!("A T3 Code session was not ended ({e:#}): `t3 auth session revoke {id}`");
+    }
+}
+
+async fn mint(t3: &Path, limit: Duration) -> Result<Token> {
+    let mut command = tokio::process::Command::new(t3);
+    command
         .args([
             "auth",
             "session",
@@ -379,8 +436,15 @@ async fn mint(t3: &PathBuf, data: &Path) -> Result<()> {
             "--json",
         ])
         .stdin(std::process::Stdio::null())
-        .output()
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(limit, command.output())
         .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "`t3 auth session issue` did not end in {}s: nothing was moved",
+                limit.as_secs()
+            )
+        })?
         .with_context(|| format!("start {}", t3.display()))?;
     if !out.status.success() {
         bail!(
@@ -390,21 +454,15 @@ async fn mint(t3: &PathBuf, data: &Path) -> Result<()> {
     }
     let issued: serde_json::Value = serde_json::from_slice(&out.stdout)
         .context("`t3 auth session issue` did not answer with JSON")?;
-    for (name, key) in [(seat::SESSION, "sessionId"), (seat::TOKEN, "token")] {
-        let value = issued[key]
-            .as_str()
-            .with_context(|| format!("`t3` named no {key}"))?;
-        let file = data.join(name);
-        let mut written = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&file)
-            .with_context(|| format!("write {}", file.display()))?;
-        written.write_all(value.as_bytes())?;
-    }
-    Ok(())
+    let session = issued["sessionId"]
+        .as_str()
+        .context("`t3` named no sessionId")?
+        .to_string();
+    let Some(token) = issued["token"].as_str().map(str::to_string) else {
+        end_session(t3, &session, limit).await;
+        bail!("`t3` named no token");
+    };
+    Ok(Token { session, token })
 }
 
 /// Whether #2215 is putting this coordinator right just now. A file that is there and cannot
@@ -433,6 +491,54 @@ mod tests {
     fn a_claim_that_says_who_it_is_does_not_count() {
         assert!(not_as(Some("agent:box/s/coordinator")).is_err());
         assert!(not_as(None).is_ok());
+    }
+
+    /// A `t3` of the test's own, by its path: `issue` does `issue`, a revoke is noted.
+    fn t3(dir: &Path, issue: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.join("t3");
+        let revoked = dir.join("revoked");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$3\" = revoke ]; then echo \"$4\" >> '{}'; exit 0; fi\n{issue}\n",
+            revoked.display()
+        );
+        std::fs::write(&file, script).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        file
+    }
+
+    fn revoked(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("revoked")).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_t3_that_hangs_holds_no_lock_and_ends_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let hangs = t3(dir.path(), "exec /bin/sleep 30");
+        let run = with_token(&hangs, Duration::from_millis(500), async |_| {
+            panic!("no token, no move")
+        });
+        let meanwhile = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(seat::lock(dir.path()).unwrap());
+        };
+        let (ran, ()) = tokio::join!(run, meanwhile);
+        let why = format!("{:#}", ran.unwrap_err());
+        assert!(why.contains("did not end"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_session_no_move_keeps_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = t3(dir.path(), r#"echo '{"sessionId":"new","token":"secret"}'"#);
+        let limit = Duration::from_secs(30);
+        let refused = with_token(&ok, limit, async |_| bail!("another move began meanwhile"));
+        assert!(refused.await.is_err());
+        assert_eq!(revoked(dir.path()), "new\n");
+        with_token(&ok, limit, async |_| Ok(Some("old".into())))
+            .await
+            .unwrap();
+        assert_eq!(revoked(dir.path()), "new\nold\n");
     }
 
     #[test]
