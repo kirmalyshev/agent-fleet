@@ -218,7 +218,7 @@ pub(crate) fn claim(
         .iter()
         .any(|k| var(k).is_some_and(|v| !v.is_empty()))
     {
-        bail!("this shell is a terminal program's pane, not a T3 Code chat's");
+        bail!(STARTED_IN_A_PANE);
     }
     let Some(thread) = var(THREAD_VAR).filter(|v| !v.is_empty()) else {
         bail!("this is no T3 Code chat: {THREAD_VAR} is not set");
@@ -246,6 +246,45 @@ pub(crate) const COORDINATOR: &str = "coordinator";
 /// What a terminal program sets in its panes. A server started from a chat hands the chat's
 /// thread id on to every pane it opens, so who has one of these is in no chat.
 pub(crate) const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PANE_KEY"];
+
+/// Why a chat with a pane's mark is nobody, and what to do.
+pub(crate) const STARTED_IN_A_PANE: &str = "T3 Code was started from a terminal pane, and its chats carry \
+     that pane's mark: quit it, and start it outside a terminal pane or from its own app";
+
+/// Where the T3 Code app's server answers, for a chat that can be the coordinator. A server
+/// started from a terminal pane hands that pane's mark to every chat's shell (0.1.17), so one
+/// whose environment cannot be read proves nothing and is refused too.
+pub(crate) fn server_url() -> Result<String> {
+    let file = crate::tmpdir::home()
+        .context("no home directory")?
+        .join(".t3/userdata/server-runtime.json");
+    let text = std::fs::read_to_string(&file)
+        .context("T3 Code is not running: open it, then run this again")?;
+    url_of(&text, crate::platform::environ)
+}
+
+fn url_of(runtime: &str, environ: impl Fn(u32) -> Option<Vec<u8>>) -> Result<String> {
+    let runtime: serde_json::Value = serde_json::from_str(runtime)?;
+    let env = runtime["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .and_then(environ)
+        .context("cannot read how T3 Code's server was started: open the app anew")?;
+    let marked = env.split(|b| *b == 0).any(|entry| {
+        PANE_MARKS.iter().any(|mark| {
+            entry
+                .strip_prefix(mark.as_bytes())
+                .is_some_and(|rest| rest.starts_with(b"=") && rest.len() > 1)
+        })
+    });
+    if marked {
+        bail!(STARTED_IN_A_PANE);
+    }
+    runtime["origin"]
+        .as_str()
+        .map(String::from)
+        .context("T3 Code names no server address")
+}
 
 /// The id T3 Code gives every shell of a chat.
 const THREAD_VAR: &str = "T3CODE_THREAD_ID";
@@ -340,6 +379,26 @@ pub(crate) fn may_start_coordinator(data_dir: &Path) -> MayStart {
 #[cfg(test)]
 mod claim_tests {
     use super::*;
+
+    #[test]
+    fn a_server_started_in_a_pane_or_unreadable_is_refused() {
+        let runtime = r#"{"pid": 7, "origin": "http://127.0.0.1:1"}"#;
+        let with = |env: &'static [u8]| url_of(runtime, move |_| Some(env.to_vec()));
+        assert_eq!(
+            with(b"HOME=/x\0TMUX_PANE=\0").unwrap(),
+            "http://127.0.0.1:1"
+        );
+        for marked in [
+            &b"HOME=/x\0HERDR_PANE_ID=w:1\0"[..],
+            b"TMUX_PANE=%1",
+            b"ORCA_PANE_KEY=k",
+        ] {
+            let said = url_of(runtime, |_| Some(marked.to_vec())).unwrap_err();
+            assert_eq!(said.to_string(), STARTED_IN_A_PANE);
+        }
+        assert!(url_of(runtime, |_| None).is_err());
+        assert!(url_of(r#"{"origin": "u"}"#, |_| Some(Vec::new())).is_err());
+    }
 
     #[test]
     fn a_word_is_claimed_once_by_a_chat_of_this_move_only() {

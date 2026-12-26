@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 
 use crate::right::Stage;
-use crate::seat::{self, At, COORDINATOR, PANE_MARKS, Place, Read, Seat};
+use crate::seat::{self, At, COORDINATOR, Place, Read, Seat};
 use crate::seat_move::{self, Notes};
 use crate::*;
 
@@ -66,7 +66,7 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     let t3 = crate::mux::find_t3().context(
         "no `t3` program: open the T3 Code app once on this computer, it puts `t3` in ~/.local/bin",
     )?;
-    let url = server_url()?;
+    let url = seat::server_url()?;
     if ctx.cli.instance == client::DEFAULT_INSTANCE
         && client::Paths::instances()?
             .iter()
@@ -269,37 +269,6 @@ async fn same_build(ctx: &Ctx, host: &str) -> Result<Vec<String>> {
         }
     }
     Ok(away)
-}
-
-/// Where the T3 Code app's server answers. A server started from a terminal pane hands that
-/// pane's mark to every chat, which then is never the coordinator.
-fn server_url() -> Result<String> {
-    let file = crate::tmpdir::home()
-        .context("no home directory")?
-        .join(".t3/userdata/server-runtime.json");
-    let text = std::fs::read_to_string(&file)
-        .context("T3 Code is not running: open it, then run this again")?;
-    let runtime: serde_json::Value = serde_json::from_str(&text)?;
-    let marked = runtime["pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .and_then(crate::platform::environ)
-        .is_some_and(|env| {
-            env.split(|b| *b == 0).any(|entry| {
-                PANE_MARKS.iter().any(|mark| {
-                    entry
-                        .strip_prefix(mark.as_bytes())
-                        .is_some_and(|rest| rest.starts_with(b"=") && rest.len() > 1)
-                })
-            })
-        });
-    if marked {
-        bail!("T3 Code was started from a terminal pane: quit it and start it outside one");
-    }
-    runtime["origin"]
-        .as_str()
-        .map(String::from)
-        .with_context(|| format!("{}: no server address", file.display()))
 }
 
 /// The model of the coordinator, from the machine's own settings.

@@ -151,7 +151,13 @@ impl super::Host {
         };
         let ready = match (&seat.at, place(&seat.at), &self.cfg.mux) {
             (At::Agreed(_) | At::OldEnded(_), Some(place), Mux::Joined(j)) => {
-                j.ready(place).await.map_err(|e| format!("{e:#}"))
+                // Asked again here: the app may have been started anew, from a pane, while
+                // the old coordinator came to rest.
+                let ready = async {
+                    j.ready(place).await?;
+                    seat::server_url().map(drop)
+                };
+                ready.await.map_err(|e| format!("{e:#}"))
             }
             _ => Ok(()),
         };
