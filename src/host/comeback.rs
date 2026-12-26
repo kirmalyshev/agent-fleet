@@ -1047,7 +1047,8 @@ mod tests {
         fake.shell_pids.lock().unwrap().insert("w:1".into(), 5);
         *fake.bare.lock().unwrap() = vec![json!({ "pane_id": "w:1" })];
         let why = || "why".to_string();
-        let before = Utc::now() - TimeDelta::seconds(1);
+        // Begun by an earlier host, however long this one took to set up.
+        let before = host.up_since - TimeDelta::seconds(1);
         for (state, want) in [
             (Return::Wanted, "held"),
             (Return::Held(why()), "held"),

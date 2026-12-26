@@ -33,10 +33,6 @@ const UNREAD: &str = "a session file could not be read, or was gone";
 const ABSENT: &str = "a program does not tell one of the four counts";
 
 impl Sum {
-    fn add(&mut self, c: &TokenCount) {
-        self.count(c, None)
-    }
-
     fn count(&mut self, c: &TokenCount, prices: Option<&Table>) {
         if let Some(table) = prices {
             self.cost.get_or_insert_default().add(c, table);
@@ -150,20 +146,75 @@ pub struct Shown {
     /// Why the true numbers are higher; empty when these are whole.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub partial: BTreeSet<&'static str>,
+    /// The list price in words; absent while nothing shown beside it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<String>,
+    /// The part of these counts that is not at list price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off: Option<OffList>,
+}
+
+/// Tokens not at list price, and the words their writer gave for it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OffList {
+    pub tokens: u64,
+    pub why: BTreeSet<String>,
+}
+
+/// What a price on the page is read from.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Priced {
+    /// The day the vendors' pages were read.
+    pub on: String,
+    /// Some rows are this machine's own.
+    pub own: bool,
+}
+
+impl Priced {
+    fn of(table: &Table) -> Self {
+        Self {
+            on: table.read.clone(),
+            own: !table.own.is_empty(),
+        }
+    }
 }
 
 impl Shown {
-    fn of(s: &Sum) -> Self {
+    /// `priced`: whether the page says prices at all.
+    fn of(s: &Sum, priced: bool) -> Self {
         let known = |n: u64| (n > 0 || s.partial.is_empty()).then_some(n);
         Self {
             output: known(s.output),
             input: known(s.all_input()),
             partial: s.partial.clone(),
+            price: priced.then(|| s.price()),
+            off: s
+                .cost
+                .as_ref()
+                .filter(|c| priced && c.off_list > 0)
+                .map(|c| OffList {
+                    tokens: c.off_list,
+                    why: c.off_list_why.clone(),
+                }),
         }
     }
 }
 
 impl Sum {
+    /// The list price in words. Without counts it is nothing only where nothing is missing.
+    fn price(&self) -> String {
+        let partial = !self.partial.is_empty();
+        match &self.cost {
+            Some(c) => c.words(partial),
+            None if partial => Cost::default().words(true),
+            None => "$0.00".into(),
+        }
+    }
+
+    fn has_price(&self) -> bool {
+        self.cost.as_ref().is_some_and(|c| c.priced > 0)
+    }
+
     /// Nothing spent and nothing missed.
     fn is_nothing(&self) -> bool {
         self.output == 0 && self.all_input() == 0 && self.partial.is_empty()
@@ -177,13 +228,23 @@ pub struct OnBoard {
     /// Over the last `team_days` days.
     pub teams: BTreeMap<String, Shown>,
     pub team_days: u64,
+    /// Absent while nothing on the board has a price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priced: Option<Priced>,
 }
 
 /// `None` when nothing is counted: the board is then as it was.
-pub fn on_board<T>(state: &State, today: NaiveDate, sent: &BTreeMap<String, T>) -> Option<OnBoard> {
+pub fn on_board<T>(
+    state: &State,
+    today: NaiveDate,
+    sent: &BTreeMap<String, T>,
+    prices: &Table,
+) -> Option<OnBoard> {
     if state.tokens.days.is_empty() {
         return None;
     }
+    let can_price = can_price(state, since(today, BOARD_TASK_DAYS));
+    let table = can_price.then_some(prices);
     // Built with every `/board`: only the tasks sent are summed, with no chain and no lead.
     let mut tasks: BTreeMap<&str, Sum> = BTreeMap::new();
     for entries in state.tokens.days.range(since(today, BOARD_TASK_DAYS)..) {
@@ -191,7 +252,7 @@ pub fn on_board<T>(state: &State, today: NaiveDate, sent: &BTreeMap<String, T>) 
             if let Some(t) = e.task.as_deref().filter(|t| sent.contains_key(*t)) {
                 let sum = tasks.entry(t).or_default();
                 sum.gaps(&e.gaps);
-                e.models.iter().for_each(|c| sum.add(c));
+                e.models.iter().for_each(|c| sum.count(c, table));
             }
         }
     }
@@ -200,18 +261,27 @@ pub fn on_board<T>(state: &State, today: NaiveDate, sent: &BTreeMap<String, T>) 
         for e in entries.1 {
             let sum = agents.entry(&e.agent).or_default();
             sum.gaps(&e.gaps);
-            e.models.iter().for_each(|c| sum.add(c));
+            e.models.iter().for_each(|c| sum.count(c, table));
         }
     }
-    let tasks = tasks.into_iter().filter(|(_, s)| !s.is_nothing());
-    let teams = leads(state, &agents).into_iter();
-    let teams = teams.filter(|l| !l.sum.is_nothing());
+    let tasks: Vec<_> = tasks.into_iter().filter(|(_, s)| !s.is_nothing()).collect();
+    let teams: Vec<_> = leads(state, &agents)
+        .into_iter()
+        .filter(|l| !l.sum.is_nothing())
+        .collect();
+    let priced =
+        tasks.iter().any(|(_, s)| s.has_price()) || teams.iter().any(|l| l.sum.has_price());
     Some(OnBoard {
         tasks: tasks
-            .map(|(id, s)| (id.to_string(), Shown::of(&s)))
+            .iter()
+            .map(|(id, s)| (id.to_string(), Shown::of(s, priced)))
             .collect(),
-        teams: teams.map(|l| (l.lead, Shown::of(&l.sum))).collect(),
+        teams: teams
+            .into_iter()
+            .map(|l| (l.lead, Shown::of(&l.sum, priced)))
+            .collect(),
         team_days: BOARD_TEAM_DAYS,
+        priced: priced.then(|| Priced::of(prices)),
     })
 }
 
@@ -227,6 +297,8 @@ pub struct CardRow {
 pub struct CardModel {
     pub model: String,
     pub output: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -247,22 +319,31 @@ pub struct Card {
     pub days: Vec<CardDay>,
     pub leads: Vec<CardRow>,
     pub tasks: Vec<CardRow>,
+    /// Absent while nothing of the period has a price.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priced: Option<Priced>,
 }
 
 /// `None` when nothing is counted in these days.
-pub fn card(state: &State, today: NaiveDate, days: u64) -> Option<Card> {
-    let r = report(state, today, days, None);
+pub fn card(state: &State, today: NaiveDate, days: u64, prices: &Table) -> Option<Card> {
+    let r = report(state, today, days, Some(prices));
+    let priced = r.total.has_price();
     let (from, to) = (r.from?, r.to?);
     let mut models: BTreeMap<&str, u64> = BTreeMap::new();
     for d in &r.days {
         let n = models.entry(&d.model).or_default();
         *n = n.saturating_add(d.sum.output);
     }
+    let mut costs: BTreeMap<&str, Sum> = BTreeMap::new();
+    for d in &r.days {
+        costs.entry(&d.model).or_default().merge(&d.sum);
+    }
     let mut models: Vec<CardModel> = models
         .into_iter()
         .map(|(model, output)| CardModel {
             model: model.to_string(),
             output,
+            price: priced.then(|| costs[model].price()),
         })
         .collect();
     models.sort_by_key(|m| std::cmp::Reverse(m.output));
@@ -275,9 +356,14 @@ pub fn card(state: &State, today: NaiveDate, days: u64) -> Option<Card> {
     }
     if models.len() > CARD_MODELS {
         let rest = models.split_off(CARD_MODELS - 1);
+        let mut others = Sum::default();
+        for m in &rest {
+            others.merge(&costs[m.model.as_str()]);
+        }
         models.push(CardModel {
             model: "other".into(),
             output: rest.iter().map(|m| m.output).fold(0, u64::saturating_add),
+            price: priced.then(|| others.price()),
         });
         for row in by_day.values_mut() {
             let rest = row.split_off(CARD_MODELS - 1);
@@ -289,7 +375,8 @@ pub fn card(state: &State, today: NaiveDate, days: u64) -> Option<Card> {
     Some(Card {
         from,
         to,
-        total: Shown::of(&r.total),
+        total: Shown::of(&r.total, priced),
+        priced: priced.then(|| Priced::of(prices)),
         days: by_day
             .into_iter()
             .map(|(day, output)| CardDay { day, output })
@@ -299,7 +386,7 @@ pub fn card(state: &State, today: NaiveDate, days: u64) -> Option<Card> {
             .map(|l| CardRow {
                 id: l.lead.clone(),
                 name: short(&l.lead).to_string(),
-                sum: Shown::of(&l.sum),
+                sum: Shown::of(&l.sum, priced),
             })
             .collect(),
         tasks: tasks
@@ -309,7 +396,7 @@ pub fn card(state: &State, today: NaiveDate, days: u64) -> Option<Card> {
                 CardRow {
                     id: t.task.clone(),
                     name: format!("{code} {}", t.title).trim_end().to_string(),
-                    sum: Shown::of(&t.sum),
+                    sum: Shown::of(&t.sum, priced),
                 }
             })
             .collect(),
@@ -367,17 +454,21 @@ fn leads(state: &State, agents: &BTreeMap<&str, Sum>) -> Vec<LeadRow> {
     rows
 }
 
+/// Whether a writer has said of any count since `start` what a price needs.
+fn can_price(state: &State, start: NaiveDate) -> bool {
+    state.tokens.days.range(start..).any(|(_, entries)| {
+        entries
+            .iter()
+            .any(|e| e.models.iter().any(|c| c.billing.is_some()))
+    })
+}
+
 /// The counts of the `days` days that end at `today`, with their price when `prices` is given
 /// and a writer has said of any of them what a price needs: before that there is none to show.
 pub fn report(state: &State, today: NaiveDate, days: u64, prices: Option<&Table>) -> Report {
     let start = since(today, days);
     let mut r = Report::default();
-    let can_price = state.tokens.days.range(start..).any(|(_, entries)| {
-        entries
-            .iter()
-            .any(|e| e.models.iter().any(|c| c.billing.is_some()))
-    });
-    let prices = prices.filter(|_| can_price);
+    let prices = prices.filter(|_| can_price(state, start));
     r.priced_on = prices.map(|p| p.read.clone());
     let mut tasks: BTreeMap<&str, Sum> = BTreeMap::new();
     let mut agents: BTreeMap<&str, Sum> = BTreeMap::new();
@@ -658,6 +749,47 @@ mod tests {
         assert!(text.contains("counted before prices were"), "{text}");
     }
 
+    /// The page says nothing of a price until something on it has one.
+    #[test]
+    fn the_board_and_the_card_carry_a_price_only_once_there_is_one() {
+        let day = NaiveDate::from_ymd_opt(2026, 3, 9).unwrap();
+        let table = Table::load(None).unwrap();
+        let mut s = State::default();
+        let mut old = entry("agent:h/s/w", Some("task:p/1"), 1_000_000);
+        old.models[0].model = "claude-opus-5-6".into();
+        s.tokens.days.insert(day, vec![old.clone()]);
+        let sent: BTreeMap<String, ()> = [("task:p/1".into(), ()), ("task:p/2".into(), ())].into();
+        let json = serde_json::to_string(&on_board(&s, day, &sent, &table).unwrap()).unwrap();
+        assert!(!json.contains("price"), "{json}");
+        let json = serde_json::to_string(&card(&s, day, 7, &table).unwrap()).unwrap();
+        assert!(!json.contains("price"), "{json}");
+
+        let mut new = entry("agent:h/s/w", Some("task:p/2"), 1_000_000);
+        new.models[0].model = "claude-opus-5-6".into();
+        new.models[0].billing = Some(crate::state::Billing {
+            cache_write_long: Some(0),
+            off_list: vec![crate::state::OffList {
+                why: "fast".into(),
+                output: Some(400_000),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        s.tokens.days.insert(day, vec![old, new]);
+        let board = on_board(&s, day, &sent, &table).unwrap();
+        assert_eq!(board.priced.as_ref().unwrap().on, table.read);
+        assert_eq!(
+            board.tasks["task:p/1"].price.as_deref(),
+            Some("price unknown")
+        );
+        let part = &board.tasks["task:p/2"];
+        assert_eq!(part.price.as_deref(), Some("at least $12.00"));
+        assert_eq!(part.off.as_ref().unwrap().tokens, 400_000);
+        let card = card(&s, day, 7, &table).unwrap();
+        assert_eq!(card.total.price.as_deref(), Some("at least $12.00"));
+        assert_eq!(card.models[0].price.as_deref(), Some("at least $12.00"));
+    }
+
     #[test]
     fn what_the_board_draws_says_unknown_and_not_zero() {
         let day = NaiveDate::from_ymd_opt(2026, 3, 9).unwrap();
@@ -669,18 +801,19 @@ mod tests {
         s.tokens.days.insert(day, rows);
 
         let sent: BTreeMap<String, ()> = [("task:p/2".to_string(), ())].into();
-        let board = on_board(&s, day, &sent).unwrap();
+        let board = on_board(&s, day, &sent, &Table::load(None).unwrap()).unwrap();
         assert_eq!(board.tasks.len(), 1, "only the tasks sent");
         let blind = &board.tasks["task:p/2"];
         assert_eq!((blind.output, blind.input), (None, None));
         assert_eq!(blind.partial, BTreeSet::from([NO_COUNTS]));
 
-        let card = card(&s, day, 7).unwrap();
+        let card = card(&s, day, 7, &Table::load(None).unwrap()).unwrap();
         assert_eq!((card.total.output, card.total.input), (Some(100), Some(6)));
         assert_eq!(card.models[0].output, 100);
         assert_eq!(card.days[0].output, [100]);
         assert_eq!(card.tasks[0].name, "p/1");
-        assert!(super::card(&State::default(), day, 7).is_none());
-        assert!(on_board(&State::default(), day, &sent).is_none());
+        let table = Table::load(None).unwrap();
+        assert!(super::card(&State::default(), day, 7, &table).is_none());
+        assert!(on_board(&State::default(), day, &sent, &table).is_none());
     }
 }
