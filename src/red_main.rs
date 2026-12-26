@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::event::{Level, MsgSent};
 
 mod filters;
+pub mod night;
 
 /// One workflow with a failure on the branch that no newer commit has passed.
 #[derive(Clone, Debug, PartialEq)]
@@ -110,6 +111,8 @@ pub struct Ci {
     pub dropped: Vec<Dropped>,
     /// What was not read, where a failure could hide: said by whoever asked.
     pub unread: Vec<String>,
+    /// Scheduled runs with something to say; only [`read_gated`] reads them.
+    pub nights: Vec<night::Night>,
 }
 
 /// How many push runs are listed; older ones are not looked at.
@@ -445,6 +448,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         red: judge(&push, &pulls, &jobs),
         dropped,
         unread,
+        nights: Vec::new(),
     })
 }
 
@@ -459,7 +463,12 @@ pub async fn read_gated(
     let path = format!("repos/{repo}");
     let branch = crate::gh::text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
     let branch = branch.trim().to_string();
-    let ci = read(bin, repo, &branch, cache).await?;
+    let mut ci = read(bin, repo, &branch, cache).await?;
+    // #2254: a red night holds nothing, so only this reads them, not a merge.
+    match night::read(bin, repo, &branch, cache).await {
+        Ok(nights) => ci.nights = nights,
+        Err(e) => ci.unread.push(format!("scheduled runs: {e:#}")),
+    }
     // The config is read only when there is something to say.
     if ci == Ci::default()
         || crate::merge::config(bin, repo, &branch, machine)
@@ -579,6 +588,20 @@ async fn gone_past(
         .collect())
 }
 
+/// The root and `repo`'s up leads: who hears of a red branch.
+fn recipients<'a>(s: &'a crate::state::State, repo: &str) -> BTreeSet<&'a str> {
+    let leads = s
+        .roles
+        .iter()
+        .filter(|(id, r)| {
+            matches!(r.level, Level::DomainLead | Level::ImplementationLead)
+                && s.agents.contains_key(id.as_str())
+                && s.leads_repo(id, repo) != Some(false)
+        })
+        .map(|(id, _)| id.as_str());
+    s.coordinator().into_iter().chain(leads).collect()
+}
+
 /// Whether `to` has the `CHECKS` tell of `reference` with all of `marks`, in its mail or spooled.
 fn told(
     s: &crate::state::State,
@@ -655,16 +678,7 @@ pub fn rings(
     spooled: &[MsgSent],
 ) -> Vec<MsgSent> {
     let reference = format!("{repo}@{branch}");
-    let leads = s
-        .roles
-        .iter()
-        .filter(|(id, r)| {
-            matches!(r.level, Level::DomainLead | Level::ImplementationLead)
-                && s.agents.contains_key(id.as_str())
-                && s.leads_repo(id, repo) != Some(false)
-        })
-        .map(|(id, _)| id.as_str());
-    let to: std::collections::BTreeSet<&str> = s.coordinator().into_iter().chain(leads).collect();
+    let to = recipients(s, repo);
     let mut out = Vec::new();
     for red in reds {
         let text = format!(
@@ -946,6 +960,7 @@ mod tests {
                 r#"#!/bin/sh
 case "$*" in
   "api repos/o/r --jq .default_branch") echo main ;;
+  *"--event schedule"*) echo '[]' ;;
   *"--event push"*) echo '[{{"workflowName":"ci","conclusion":"failure","headSha":"cccccccccc","databaseId":3}}]' ;;
   *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
   *contents*) cat {} 2>/dev/null || {{ echo "gh: Not Found (HTTP 404)" >&2; exit 1; }} ;;
@@ -1001,6 +1016,7 @@ esac
             format!(
                 r#"#!/bin/sh
 case "$*" in
+  *"--event schedule"*) echo '[]' ;;
   *"--event push"*) echo '[{{"workflowName":"ci","conclusion":"failure","headSha":"cccccccccc","databaseId":3}}]' ;;
   *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
   "api repos/o/r/branches/main") echo '{none}' ;;
@@ -1190,6 +1206,7 @@ esac
             let script = format!(
                 r#"#!/bin/sh
 case "$*" in
+  *"--event schedule"*) echo '[]' ;;
   *"--event push"*) cat {at}/push ;;
   *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
   "api repos/o/r/branches/main") echo '{{"protection":{{"required_status_checks":{{"contexts":["build"]}}}}}}' ;;
@@ -1333,6 +1350,7 @@ esac
             format!(
                 r#"#!/bin/sh
 case "$*" in
+  *"--event schedule"*) echo '[]' ;;
   *"--event push"*) echo '{push}' ;;
   *"--event pull_request"*) echo '[{{"workflowName":"ci"}}]' ;;
   *runs/4/jobs*) echo '{dropped}' ;;
