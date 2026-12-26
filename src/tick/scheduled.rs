@@ -94,15 +94,17 @@ pub fn absorbed(before: &Snapshot, told: &[Change]) -> Snapshot {
 
 /// The baseline of a machine that has none: all that `now` shows, so that a new fleet is not
 /// told every open PR. A PR that fails or conflicts stays news, and so does a list or a probe
-/// that could not be read.
-pub fn first_baseline(now: &Snapshot) -> Snapshot {
+/// that could not be read. `unheld` has the PRs that `now` leaves out while an agent's branch is
+/// not yet known: they would all be news the moment it is.
+pub fn first_baseline(now: &Snapshot, unheld: Snapshot) -> Snapshot {
     let broken = |value: &str| {
         // The health before the title: a title may say anything.
         value.split_once(" title=").is_some_and(|(head, _)| {
             head.ends_with(" health=failing") || head.ends_with(" health=conflict")
         })
     };
-    let mut out = now.clone();
+    let mut out = unheld;
+    out.entries.extend(now.entries.clone());
     out.entries.retain(|key, value| {
         let unread = key.starts_with("prs.") || key.starts_with("probes.");
         !unread && !(key.starts_with("pr.") && broken(value))
@@ -268,9 +270,18 @@ mod tests {
         }
         now.entries.insert("host.a".into(), "pressure=-".into());
         now.entries.insert("prs.o/x".into(), "unavailable".into());
-        let told = now.diff(&first_baseline(&now));
+        let told = now.diff(&first_baseline(&now, Snapshot::default()));
         let keys: Vec<&str> = told.iter().map(Change::key).collect();
         assert_eq!(keys, ["pr.o/r#03", "pr.o/r#04", "prs.o/x"]);
+
+        // While a branch is unknown the green ones are not in `now`; later they are, and no
+        // news.
+        let mut unsure = now.clone();
+        unsure
+            .entries
+            .retain(|_, v| !v.contains(" health=unowned "));
+        let base = first_baseline(&unsure, now.clone());
+        assert!(now.diff(&base).iter().all(|c| told.contains(c)));
     }
 
     #[test]

@@ -685,6 +685,9 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     let mut rings = Vec::new();
     // #2012: the times of the open PRs' checks, and the heads they were read of.
     let mut timed = Vec::new();
+    let mut unread = false;
+    // #2233: for a first baseline, every PR on no live branch, sure or not.
+    let mut unheld = tick::Snapshot::default();
     if cfg.prs {
         let gh = crate::gh::bin();
         let slugs: Vec<String> = crate::fleet_config::registered(&dir)?
@@ -704,6 +707,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                         crate::fleet_config::slug_of(std::path::Path::new(checkout))
                     });
                     snap.add_listed(slug, prs, &before, &live, unsure);
+                    unheld.add_listed(slug, prs, &tick::Snapshot::default(), &live, false);
                 }
                 Err(e) => {
                     // A network or gh blip is not fleet state. Keep the previous entries
@@ -711,6 +715,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                     // gh or an expired login cannot freeze every PR silently forever.
                     eprintln!("agent-fleet: tick: PRs for {slug} unknown: {e:#}");
                     snap.prs_unavailable(slug, &before);
+                    unread = true;
                 }
             }
         }
@@ -797,10 +802,13 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         }
     }
     // #2233: a machine with no snapshot takes what is there as its baseline. Written now:
-    // a quiet run writes none, and every later run would start over.
+    // a quiet run writes none, and every later run would start over. Not while a repository
+    // cannot be read: all its PRs would be news once it can.
     if first && !*dry_run && !*baseline {
-        before = tick::scheduled::first_baseline(&snap);
-        tick::write_snapshot(&path, &before)?;
+        before = tick::scheduled::first_baseline(&snap, unheld);
+        if !unread {
+            tick::write_snapshot(&path, &before)?;
+        }
     }
     // #456: only what outlived its dwell may wake — a divergence that settles inside it is
     // noise the coordinator never hears. The damped copy is what the diff, the wake and the
