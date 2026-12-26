@@ -90,6 +90,10 @@ pub fn program_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
+pub(crate) fn user_services() -> super::UserServices {
+    super::UserServices::Absent
+}
+
 pub fn service_files(_: &Path, _: Option<PathBuf>, _: &str) -> Vec<(PathBuf, String)> {
     Vec::new()
 }
@@ -121,12 +125,29 @@ pub(crate) mod groups {
 
     const NONE: &str = "this system has no limits for groups of processes";
 
+    /// No groups here: the line is never written.
+    pub(crate) fn shell_view() -> (&'static str, &'static str) {
+        ("", "")
+    }
+
     pub(crate) fn unavailable() -> Option<String> {
         Some(NONE.into())
     }
 
     pub(crate) fn limit(_group: &str, _limits: &GroupLimits) -> Result<()> {
         bail!(NONE)
+    }
+
+    pub(crate) fn in_command_scope() -> bool {
+        false
+    }
+
+    pub(crate) fn leave_command_scope(_scope: &str) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn scope_outside(_policy: bool) -> Vec<String> {
+        Vec::new()
     }
 
     pub(crate) fn scope_in(_group: &str) -> Vec<String> {

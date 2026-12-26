@@ -20,7 +20,9 @@ use crate::client::Refused;
 use crate::event::*;
 use crate::host::{Busy, Host};
 use crate::mux::herdr_call;
+use crate::service_unit::Away;
 use crate::state::{SPAWN_EXPIRED, Spawn, State};
+use std::sync::atomic::Ordering;
 
 mod grok;
 mod pane;
@@ -650,8 +652,9 @@ async fn run_spawn(
             // A stale base still exists when fetch has no network; create fails clearly without it.
             if let Err(e) = git(&checkout, &["fetch", "origin"]).await {
                 eprintln!(
-                    "agent-fleet host: spawn {}: git fetch origin: {e:#}",
-                    r.name
+                    "agent-fleet host: spawn {}: git fetch origin: {}",
+                    r.name,
+                    crate::cmdline::without_userinfo(&format!("{e:#}"))
                 );
             }
             let has = |rf: String| {
@@ -1891,6 +1894,24 @@ async fn start_and_run(
         Err(e) => {
             eprintln!("agent-fleet host: spawn {id}: no view of the log: {e:#}");
             seen.remove(id);
+            return;
+        }
+    }
+    // With tmux's server a unit of its own (#1901), nothing starts until that one has it. While
+    // it is on its way the request stays as it is, with no start written and nothing tried, until
+    // the server answers or the request is too old; a unit that is down is said.
+    match host.cfg.mux.server_away().await {
+        None => host.awaits_server.store(false, Ordering::Relaxed),
+        Some((name, Away::OnItsWay)) => {
+            if !host.awaits_server.swap(true, Ordering::Relaxed) {
+                eprintln!("agent-fleet host: spawn {id}: waits for {name} to have its server");
+            }
+            seen.remove(id);
+            return;
+        }
+        Some((name, Away::Down)) => {
+            let why = crate::service_unit::words(&name, Away::Down);
+            reject(host, id, sp, &why, state).await;
             return;
         }
     }
@@ -5496,7 +5517,7 @@ profile = "devin"
         );
         assert!(stub.calls().is_empty());
 
-        crate::setup::add(&machine, "o/r", &co).unwrap();
+        crate::setup::add(&machine, "o/r", &co, false).unwrap();
         execute(
             &host,
             "req2",
@@ -9945,6 +9966,52 @@ profile = "devin"
                 _ => None,
             })
             .collect()
+    }
+
+    /// A host whose tmux server has a unit that says `says`, and no server.
+    fn host_without_server(dir: &std::path::Path, says: Away) -> Arc<Host> {
+        let file = dir.join("unit");
+        std::fs::write(&file, crate::service_unit::MARK).unwrap();
+        let instance = format!("t{}-{says:?}", std::process::id());
+        let tmux = crate::mux::Tmux::new(&instance, "s").unwrap();
+        let mut cfg = host_cfg(dir, dir.join("no"), true);
+        // As a host builds it: the agents' port inside the joined one.
+        let port = crate::mux::Mux::Tmux(Arc::new(tmux.under_unit(&file, says)));
+        cfg.mux = port.with_seat(dir, "s", "i");
+        host_of(dir, cfg)
+    }
+
+    /// #1901: while tmux's unit is on its way the request stays as it was, with nothing
+    /// started and nothing tried; with the unit down it is answered, in words.
+    #[tokio::test]
+    async fn a_spawn_waits_for_the_units_server_and_is_refused_when_it_is_down() {
+        for says in [Away::OnItsWay, Away::Down] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = host_without_server(dir.path(), says);
+            let id = asked(&host, &req(None));
+            let mut seen = HashSet::from([id.clone()]);
+            start_and_run(
+                &host,
+                &id,
+                &spawn_of(req(None)),
+                &State::default(),
+                RUN,
+                &mut seen,
+            )
+            .await;
+            assert!(started_recorded(&host).is_empty(), "{says:?}");
+            match says {
+                Away::OnItsWay => {
+                    assert!(result(&host).is_none());
+                    assert!(!seen.contains(&id), "the next pass takes it again");
+                }
+                Away::Down => {
+                    let error = result(&host).unwrap().error.unwrap();
+                    assert!(error.contains("is not running"), "{error}");
+                    assert!(error.contains("systemctl --user start"), "{error}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

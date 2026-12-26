@@ -35,7 +35,9 @@ use crate::state::{AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
+mod chats;
 mod files;
+mod fonts;
 mod goals;
 mod link;
 mod panes;
@@ -71,7 +73,8 @@ pub struct Hub {
     goal_presses: goals::press::Presses,
     /// Completed picture uploads since start; with the names' hash, part of `/board`'s ETag.
     images_version: u64,
-    /// Events applied since the log opened, counted here instead of scanning SQLite per poll.
+    /// The events in the log: counted when it opened and at each append, so that no request
+    /// counts them under the lock (#2363).
     events: u64,
     /// This hub process's unique start, part of `/board`'s ETag across restarts.
     board_start: String,
@@ -528,14 +531,51 @@ impl Hub {
     /// per answer — only the `log` fold is shared from `stats_gate` (#774).
     fn stats_hub(&self) -> anyhow::Result<Value> {
         let mut vitals = self.vitals();
-        vitals["events"] = json!(self.store.len()?);
+        vitals["events"] = json!(self.events);
         vitals["db_bytes"] = json!(self.store.bytes()?);
         Ok(vitals)
     }
 
-    /// Validates and appends one event posted with a token of `scope`. Runs under the hub lock,
-    /// so the 409 check and the append are one step: this is the sequencer.
+    /// The agent a tell is to when the fold does not know it, so only the log can.
+    fn not_in_fold<'a>(&self, e: &'a event::Envelope<Known>) -> Option<&'a str> {
+        match &e.body {
+            Known::MsgSent(m)
+                if m.to.starts_with("agent:") && !self.state.knows_agent(&m.to, e.ts) =>
+            {
+                Some(&m.to)
+            }
+            _ => None,
+        }
+    }
+
+    /// What `submit_seen` will have to find in the log for `raw`: what to search for before
+    /// the lock is taken for it.
+    fn to_search(&self, raw: &Value) -> Option<String> {
+        // A replay is acknowledged by its id: nothing to search for.
+        let replay = |id| self.store.contains(id).unwrap_or(false);
+        if raw["type"] != "msg.sent" || raw["id"].as_str().is_some_and(replay) {
+            return None;
+        }
+        let mut e = event::parse_strict(raw).ok()?;
+        self.state.canonical(&mut e);
+        self.not_in_fold(&e).map(str::to_string)
+    }
+
+    /// `submit_seen` with no search made: the log is read here where it is needed.
+    #[cfg(test)]
     pub fn submit_as(&mut self, raw: &Value, scope: &Scope) -> Result<Accepted, Reject> {
+        self.submit_seen(raw, scope, None)
+    }
+
+    /// Validates and appends one event posted with a token of `scope`. Runs under the hub lock,
+    /// so the 409 check and the append are one step: this is the sequencer. `seen`: the search
+    /// of the log made before the lock was taken (`to_search`).
+    pub fn submit_seen(
+        &mut self,
+        raw: &Value,
+        scope: &Scope,
+        seen: Option<&Searched>,
+    ) -> Result<Accepted, Reject> {
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         // A known id is acknowledged before anything else, so replaying an event this hub
         // already accepted never fails, even if the rules have tightened since.
@@ -609,17 +649,11 @@ impl Hub {
         }
         // #456: a tell to an agent id the log never had can only dead-letter hours later; it
         // is refused at send time instead. One the fold has pruned still dead-letters.
-        if let Known::MsgSent(m) = &e.body
-            && m.to.starts_with("agent:")
-            && !self.state.knows_agent(&m.to, e.ts)
-            && !self
-                .store
-                .mentions(&m.to)
-                .map_err(|e| Reject::Internal(format!("{e:#}")))?
+        if let Some(to) = self.not_in_fold(&e)
+            && !self.logged(to, None, seen)?
         {
             return Err(Reject::BadRequest(format!(
-                "no agent {}: it never came up or was asked for here",
-                m.to
+                "no agent {to}: it never came up or was asked for here"
             )));
         }
         // A `CARD` tell is the fleet's word that a card waits (#2173): no agent or person
@@ -681,10 +715,24 @@ impl Hub {
                 }
             }
         }
+        // The chat that handed a task in closes a question of it with the person's words
+        // (#2192), and nothing else.
+        let from_chat = matches!(e.body, Known::AskWithdrawn(_)) && self.state.is_chat(&e.actor.id);
+        if from_chat && let (Known::AskWithdrawn(d), Some(ask)) = (&e.body, &e.re) {
+            if let Some(how) = self.state.closed_how(ask) {
+                return Err(Reject::Conflict(format!("{ask} {how}")));
+            }
+            let answer = d.answer.as_deref();
+            if let Some(why) = self.state.refuses_chat_answer(&e.actor.id, ask, answer) {
+                return Err(Reject::Forbidden(format!("{ask} {WAITS_FOR_PRESS}: {why}")));
+            }
+        }
         // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
         // agent on its lead chain or the root coordinator may write it, and only while the ask
         // is undecided.
-        if let (Known::AskWithdrawn(_), Some(ask)) = (&e.body, &e.re) {
+        if let (Known::AskWithdrawn(_), Some(ask)) = (&e.body, &e.re)
+            && !from_chat
+        {
             match self.state.asks.get(ask) {
                 Some(crate::state::AskState::Answered(_)) => {
                     return Err(Reject::Conflict(format!("{ask} is already answered")));
@@ -710,6 +758,7 @@ impl Hub {
         // (#2173). Without an answer a stale one is still withdrawn.
         if let (Known::AskWithdrawn(d), Some(ask)) = (&e.body, &e.re)
             && d.answer.is_some()
+            && !from_chat
             && self.state.needs_press(&e.actor.id, ask)
         {
             return Err(Reject::Forbidden(format!(
@@ -753,10 +802,15 @@ impl Hub {
             let mut events: Vec<event::Event> = hear
                 .into_iter()
                 .map(|(id, q, what)| {
-                    let text = format!(
-                        "the operator answered your {what} \"{}\" in chat, as {by} reports it: {answer}",
-                        q.question
-                    );
+                    let question = &q.question;
+                    let text = match from_chat {
+                        true => format!(
+                            "your {what} \"{question}\" was answered from the chat {by}, in the person's words, which approve nothing: {answer}"
+                        ),
+                        false => format!(
+                            "the operator answered your {what} \"{question}\" in chat, as {by} reports it: {answer}"
+                        ),
+                    };
                     let mut tell = board_event(q, e.ts, answer_tell(&q.by, id, "ANSWER", text));
                     tell.actor = e.actor.clone();
                     checked(tell)
@@ -764,6 +818,35 @@ impl Hub {
                 .collect::<Result<_, _>>()?;
             if !events.is_empty() {
                 events.insert(0, e.into_event());
+                let id = events[0].id.clone();
+                self.append_all(events)?;
+                return Ok(Accepted {
+                    id,
+                    duplicate: false,
+                });
+            }
+        }
+        // A PR that ends takes the goals' waits on it along, in the same transaction.
+        if let Known::PrState(d) = &e.body
+            && !self
+                .store
+                .contains(&e.id)
+                .map_err(|e| Reject::Internal(format!("{e:#}")))?
+        {
+            let ended = self.state.waits_ended_by(d, e.ts);
+            if !ended.is_empty() {
+                let at = e.ts;
+                let mut events = vec![e.into_event()];
+                for (wait, project) in ended {
+                    let hub = event::Actor {
+                        kind: ActorKind::Hub,
+                        id: "hub".into(),
+                    };
+                    let body = Known::GoalWaitEnded(event::GoalWaitEnded {});
+                    let mut end = event::Envelope::new(hub, project, body).re(wait);
+                    end.ts = at;
+                    events.push(end.into_event());
+                }
                 let id = events[0].id.clone();
                 self.append_all(events)?;
                 return Ok(Accepted {
@@ -923,30 +1006,62 @@ impl Hub {
         }
     }
 
-    /// The board's other human write (#1496): a `TASK` tell to whoever holds the
-    /// root-coordinator role. Its `ref` names the press, so the same press is one message: a
-    /// retry is found in the log, also after a restart or once the fold pruned the tell.
+    /// Whether any logged event holds `value`. `seen` is a search for it made outside the
+    /// lock: then only what was appended since is read here.
+    fn logged(
+        &self,
+        value: &str,
+        ty: Option<&str>,
+        seen: Option<&Searched>,
+    ) -> Result<bool, Reject> {
+        let after = match seen.filter(|s| s.value == value) {
+            Some(s) if s.found => return Ok(true),
+            Some(s) => s.to,
+            None => 0,
+        };
+        self.store
+            .mentions_after(value, ty, after)
+            .map_err(|e| Reject::Internal(format!("{e:#}")))
+    }
+
+    /// The board's task of the press `reference` names, while the fold keeps its tell.
+    fn press_held(&self, reference: &str) -> Option<&String> {
+        let mut mail = self.state.mail.iter();
+        mail.find(|(_, m)| m.msg.from == event::BOARD_ACTOR && m.msg.reference == reference)
+            .map(|(id, _)| id)
+    }
+
+    /// `give_after` with no search made: the whole log is read here.
+    #[cfg(test)]
     pub fn give(
         &mut self,
         text: &str,
         press: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Accepted, Reject> {
+        self.give_after(text, press, now, None)
+    }
+
+    /// The board's other human write (#1496): a `TASK` tell to whoever holds the
+    /// root-coordinator role. Its `ref` names the press, so the same press is one message: a
+    /// retry is found in the log, however old, also after a restart or once the fold pruned
+    /// the tell. `seen`: the search of the log made before the lock was taken.
+    pub fn give_after(
+        &mut self,
+        text: &str,
+        press: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        seen: Option<&Searched>,
+    ) -> Result<Accepted, Reject> {
         check_press(press)?;
         let reference = format!("{PRESS_REF}{press}");
-        let known = self
-            .state
-            .mail
-            .iter()
-            .find(|(_, m)| m.msg.from == event::BOARD_ACTOR && m.msg.reference == reference);
-        if let Some((id, _)) = known {
+        if let Some(id) = self.press_held(&reference) {
             return Ok(Accepted {
                 id: id.clone(),
                 duplicate: true,
             });
         }
-        let internal = |e: anyhow::Error| Reject::Internal(format!("{e:#}"));
-        if self.store.mentions(&reference).map_err(internal)? {
+        if self.logged(&reference, Some(PRESS_TYPE), seen)? {
             return Ok(Accepted {
                 id: String::new(),
                 duplicate: true,
@@ -1017,7 +1132,6 @@ impl Hub {
         let sent: Vec<Value> = ids
             .into_iter()
             .filter(|(_, id)| !dismissed.contains(*id) && !is_over(id))
-            .take(GIVEN_SHOWN)
             .map(|(since, id)| {
                 let m = mail.get(id);
                 let state = match m.map(|m| m.state()) {
@@ -1049,7 +1163,18 @@ impl Hub {
                 })
             })
             .collect();
-        json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos })
+        let mut sent = sent;
+        let older = sent.split_off(sent.len().min(GIVEN_SHOWN));
+        let mut given =
+            json!({ "coordinator": self.state.coordinator(), "sent": sent, "repos": repos });
+        // Absent when there is nothing of a chat, so an older page sees what it saw.
+        if !older.is_empty() {
+            given["older"] = Value::Array(older);
+        }
+        if let Some(chats) = self.chats(now, &dismissed) {
+            given["chats"] = chats;
+        }
+        given
     }
 
     /// The kept tells of tasks given on the board, by id.
@@ -1175,9 +1300,10 @@ impl Hub {
             return Ok(());
         }
         let listed = self.given(now);
-        let is_listed = listed["sent"]
-            .as_array()
-            .is_some_and(|sent| sent.iter().any(|g| g["id"] == id));
+        let is_listed = [&listed["sent"], &listed["older"], &listed["chats"]["tasks"]]
+            .iter()
+            .filter_map(|l| l.as_array())
+            .any(|l| l.iter().any(|g| g["id"] == id));
         if !is_listed {
             return Err(Reject::BadRequest(format!("no sent task {id}")));
         }
@@ -1668,6 +1794,34 @@ const HOLD: chrono::Duration = chrono::Duration::seconds(5);
 /// How long the one who has an answer may leave it unread before it goes one higher (#1350).
 const HAND_ON: chrono::Duration = chrono::Duration::minutes(3);
 
+/// A search of the log made outside the hub lock (#2363): whether the log up to position `to`
+/// holds `value`. What was appended after `to` is for `Hub::logged` to read.
+pub struct Searched {
+    value: String,
+    to: i64,
+    found: bool,
+}
+
+impl Searched {
+    /// On a read-only twin of the log at `db`.
+    fn in_log(db: &Path, value: String, ty: Option<&str>) -> anyhow::Result<Self> {
+        let store = Store::open_readonly(db)?;
+        // The position first: a row appended during the search is read again, never missed.
+        let to = store.last_seq()?;
+        let found = store.mentions_after(&value, ty, 0)?;
+        Ok(Self { value, to, found })
+    }
+}
+
+/// `Searched::in_log` off the runtime and the lock. `None` with no file to open (tests) or a
+/// read that failed: the search then runs under the lock.
+async fn search_outside(hub: &Shared, value: String, ty: Option<&'static str>) -> Option<Searched> {
+    let db = hub.lock().unwrap().db.clone()?;
+    tokio::task::spawn_blocking(move || Searched::in_log(&db, value, ty).ok())
+        .await
+        .ok()?
+}
+
 /// The longest press id a page may send.
 const MAX_PRESS: usize = 64;
 
@@ -1682,6 +1836,9 @@ fn check_press(press: &str) -> Result<(), Reject> {
 
 /// The start of the `ref` of the tell the board's task field sends (#1496).
 const PRESS_REF: &str = "press:";
+/// The one event type `Hub::give` writes a press in: every earlier press is one of these, so
+/// only they are searched, all of them, however old the retry.
+const PRESS_TYPE: &str = "msg.sent";
 /// How many sent tasks the board lists.
 const GIVEN_SHOWN: usize = 3;
 /// How long a finished one stays listed (#1971).
@@ -2365,6 +2522,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
         .route("/board/dismiss", post(post_dismiss))
+        .route("/board/retake", post(chats::post_retake))
         .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
         .route("/board/panes", get(panes::get_panes))
@@ -2390,6 +2548,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/", get(board_page))
         .route("/board/term.js", get(board_term))
         .route("/board/late.js", get(board_late))
+        .route("/board/font/{file}", get(fonts::board_font))
         .route(
             "/board/pane",
             get(panes::open_pane).layer(Extension(tokens.clone())),
@@ -2492,7 +2651,7 @@ async fn board_late(headers: HeaderMap) -> Response {
 }
 
 /// The board page loads nothing from elsewhere, runs only its own inline script, and is never
-/// framed by another page. Its fonts are inlined, hence `font-src data:`. A file of its own, with
+/// framed by another page. A file of its own, with
 /// no newline at its end (a header value with one is refused): the web tests read it too.
 const BOARD_CSP: &str = include_str!("board-csp.txt");
 
@@ -3034,9 +3193,20 @@ async fn post_task(
     Extension(scope): Extension<Scope>,
     Json(b): Json<TaskBody>,
 ) -> Response {
+    let reference = format!("{PRESS_REF}{}", b.press);
+    // No search for a press that is refused or that the fold still holds.
+    let search = operator_only(&scope)
+        .and_then(|()| check_press(&b.press))
+        .is_ok()
+        && hub.lock().unwrap().press_held(&reference).is_none();
+    let seen = match search {
+        true => search_outside(&hub, reference, Some(PRESS_TYPE)).await,
+        false => None,
+    };
     let mut hub = hub.lock().unwrap();
     let now = chrono::Utc::now();
-    match operator_only(&scope).and_then(|()| hub.give(&b.text, &b.press, now)) {
+    match operator_only(&scope).and_then(|()| hub.give_after(&b.text, &b.press, now, seen.as_ref()))
+    {
         Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate, "now": now })).into_response(),
         Err(r) => board_reject(r, now, json!({})),
     }
@@ -3116,6 +3286,11 @@ async fn stamp_at_head(gh: &str, raw: &mut Value) -> Result<(), String> {
 /// Stamp, then sequence. The stamp runs before the lock: `gh` is a network call.
 async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<Accepted, Reject> {
     let stamped = stamp_at_head(gh, &mut raw).await;
+    let search = hub.lock().unwrap().to_search(&raw);
+    let seen = match search {
+        Some(to) => search_outside(hub, to, None).await,
+        None => None,
+    };
     let mut h = hub.lock().unwrap();
     if let Err(why) = stamped {
         // A replay of an event already in the log is still acknowledged.
@@ -3130,7 +3305,7 @@ async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<A
             return Err(Reject::Conflict(why));
         }
     }
-    h.submit_as(&raw, scope)
+    h.submit_seen(&raw, scope, seen.as_ref())
 }
 
 /// The event body, with extraction failures answered in the hub's own error shape. Without
@@ -4033,6 +4208,70 @@ mod tests {
         fn submit(&mut self, raw: &Value) -> Result<Accepted, Reject> {
             self.submit_as(raw, &Scope::Shared(Arc::default()))
         }
+    }
+
+    #[test]
+    fn a_pull_request_that_ends_takes_the_goals_waits_on_it_along() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let post = |h: &mut Hub, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: root.into(),
+            };
+            let e = serde_json::to_value(Envelope::new(actor, "p", body)).unwrap();
+            h.submit(&e).map(|_| ())
+        };
+        let role = Known::AgentRole(event::AgentRole {
+            agent: root.into(),
+            level: Some(event::Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        post(&mut h, role).unwrap();
+        let made = Known::GoalCreated(event::GoalCreated {
+            goal: "goal:a".into(),
+            project: "p".into(),
+            text: "A".into(),
+            known: None,
+            proposed: false,
+        });
+        post(&mut h, made).unwrap();
+        let wait = |pr: &str| {
+            Known::GoalWaitAdded(event::GoalWaitAdded {
+                goal: "goal:a".into(),
+                what: "w".into(),
+                on: "operator".into(),
+                pr: Some(pr.into()),
+                since: None,
+            })
+        };
+        let pr = |n: u64, state: event::PrPhase| {
+            Known::PrState(event::PrState {
+                repo: "o/r".into(),
+                pr: n,
+                state,
+                head: None,
+                checks: None,
+                review: None,
+                mergeable: None,
+                ci: None,
+            })
+        };
+        assert!(post(&mut h, wait("#1")).is_err());
+        for p in ["O/R#1", "o/r#2", "o/r#3"] {
+            post(&mut h, wait(p)).unwrap();
+        }
+        let open = |h: &Hub| h.state.goals["goal:a"].waits.len();
+        post(&mut h, pr(1, event::PrPhase::Merged)).unwrap();
+        assert_eq!(open(&h), 2);
+        post(&mut h, pr(2, event::PrPhase::Closed)).unwrap();
+        assert_eq!(open(&h), 1);
+        let events = h.events;
+        post(&mut h, pr(2, event::PrPhase::Closed)).unwrap();
+        assert_eq!(h.events, events + 1, "no second goal.wait_ended");
+        assert_eq!(open(&h), 1);
+        assert!(post(&mut h, wait("o/r#1")).is_err());
     }
 
     #[test]
@@ -5415,7 +5654,7 @@ mod tests {
         let csp = next.headers()[header::CONTENT_SECURITY_POLICY]
             .to_str()
             .unwrap();
-        assert!(csp.contains("font-src data:"), "{csp}");
+        assert!(csp.contains("font-src 'self';"), "{csp}");
         assert_eq!(next.text().await.unwrap(), super::PAGE.plain);
         let anon = http.get(format!("{base}/board")).send().await.unwrap();
         assert_eq!(anon.status(), 401);
@@ -8430,6 +8669,299 @@ console.log("ok");
         assert_eq!(texts, ["mine", "mine", "mine"]);
     }
 
+    /// #2192: the chat that handed a task in closes a question of it with the person's words; the
+    /// list of what it may close, one field at a time.
+    #[test]
+    fn a_chat_closes_only_an_allowed_question_of_its_own_task() {
+        let mut h = hub();
+        let (root, lead) = ("agent:h/s/root", "agent:h/s/lead");
+        let (chat, other) = ("agent:h/chat/abc", "agent:h/chat/xyz");
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str| {
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: reference.into(),
+                text: "work".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            let e = Envelope::new(agent(from), "p", body);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let task = tell(&mut h, chat, event::COORDINATOR, BOARD_TASK, "chat:abc");
+        tell(&mut h, other, event::COORDINATOR, BOARD_TASK, "chat:xyz");
+        presence(&mut h, lead, Some(AgentState::Idle));
+        tell(&mut h, root, lead, "GO", &task);
+        let card = |extra: serde_json::Value| {
+            let mut card = serde_json::json!({ "question": "which?", "rule": "product choice" });
+            for (k, v) in extra.as_object().unwrap() {
+                card[k] = v.clone();
+            }
+            card
+        };
+        let close = |h: &mut Hub, by: &str, ask: &str, answer: Option<&str>| {
+            let body = Known::AskWithdrawn(AskWithdrawn {
+                answer: answer.map(str::to_string),
+                reason: "r".into(),
+            });
+            let e = Envelope::new(agent(by), "p", body).re(ask);
+            h.submit(&serde_json::to_value(e).unwrap())
+        };
+        let raise = |h: &mut Hub, who: &str, card: serde_json::Value| {
+            let body = Known::AskRaised(serde_json::from_value(card).unwrap());
+            let e = Envelope::new(agent(who), "p", body).task("task:p/1");
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let refused = |result: Result<Accepted, Reject>| match result {
+            Err(Reject::Forbidden(why)) => why,
+            r => panic!("not refused: {:?}", r.map(|a| a.id)),
+        };
+        for (extra, why) in [
+            (serde_json::json!({ "rule": "merge approval" }), "rule"),
+            (serde_json::json!({ "rule": "money" }), "rule"),
+            (
+                serde_json::json!({ "rule": "deleting or irreversible" }),
+                "rule",
+            ),
+            (serde_json::json!({ "rule": "deploy or release" }), "rule"),
+            (serde_json::json!({ "rule": "a rule of my own" }), "rule"),
+            (serde_json::json!({ "rule": null }), "rule"),
+            (
+                serde_json::json!({ "context": "- x\n$ h: rm x" }),
+                "command",
+            ),
+            (
+                serde_json::json!({ "note_options": ["yes"], "options": ["yes"] }),
+                "note",
+            ),
+        ] {
+            let id = raise(&mut h, lead, card(extra.clone()));
+            let said = refused(close(&mut h, chat, &id, Some("blue")));
+            assert!(
+                said.contains(WAITS_FOR_PRESS) && said.contains(why),
+                "{extra}: {said}"
+            );
+            // Without the words it is not withdrawn by a chat either.
+            refused(close(&mut h, chat, &id, None));
+        }
+        let id = raise(&mut h, lead, card(serde_json::json!({})));
+        for blank in [None, Some(""), Some("  \n")] {
+            assert!(refused(close(&mut h, chat, &id, blank)).contains("words"));
+        }
+        assert!(refused(close(&mut h, other, &id, Some("blue"))).contains("not a question of"));
+        // Another agent's question is not of this task.
+        let stranger = raise(&mut h, "agent:h/s/other", card(serde_json::json!({})));
+        refused(close(&mut h, chat, &stranger, Some("blue")));
+        // One that waits on an agent is that agent's.
+        let asked = raise(&mut h, lead, card(serde_json::json!({ "addressee": root })));
+        assert!(refused(close(&mut h, chat, &asked, Some("blue"))).contains("an agent"));
+
+        // A card about a pull request, however the repository is written.
+        h.state.prs.insert("o/r#7".into(), Default::default());
+        let about = raise(
+            &mut h,
+            lead,
+            card(serde_json::json!({ "reference": "O/R#7" })),
+        );
+        assert!(refused(close(&mut h, chat, &about, Some("blue"))).contains("pull request"));
+        // A host's card, about work of this task.
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let body = Known::AskRaised(serde_json::from_value(card(serde_json::json!({}))).unwrap());
+        let e = Envelope::new(host, "p", body).task("task:p/1");
+        let of_host = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
+        refused(close(&mut h, chat, &of_host, Some("blue")));
+        assert!(
+            h.state
+                .refuses_chat_answer(chat, &of_host, Some("x"))
+                .is_some()
+        );
+
+        // A question passed on is read for its rule and its pull request as the card is.
+        let worker = "agent:h/s/worker";
+        for (extra, why) in [
+            (serde_json::json!({ "rule": "merge approval" }), "rule"),
+            (serde_json::json!({ "reference": "o/r#7" }), "pull request"),
+        ] {
+            let mut question = serde_json::json!({ "question": "may I?", "addressee": lead });
+            for (k, v) in extra.as_object().unwrap() {
+                question[k] = v.clone();
+            }
+            let question = raise(&mut h, worker, question);
+            let passing = raise(
+                &mut h,
+                lead,
+                card(serde_json::json!({ "passes": [question] })),
+            );
+            let said = refused(close(&mut h, chat, &passing, Some("blue")));
+            assert!(said.contains(why), "{extra}: {said}");
+        }
+
+        close(&mut h, chat, &id, Some("blue, \"like\" $HOME")).unwrap();
+        let Some(crate::state::AskState::Withdrawn(w)) = h.state.asks.get(&id) else {
+            panic!("open");
+        };
+        assert_eq!(
+            (w.by.as_str(), w.answer.as_deref()),
+            (chat, Some("blue, \"like\" $HOME"))
+        );
+        let heard: Vec<_> = h
+            .state
+            .mail
+            .values()
+            .filter(|m| m.msg.reference == id)
+            .collect();
+        let [heard] = heard.as_slice() else {
+            panic!("{} tells", heard.len());
+        };
+        assert_eq!(
+            (heard.msg.to.as_str(), heard.msg.kind.as_str()),
+            (lead, "ANSWER")
+        );
+        let text = &heard.msg.text;
+        assert!(
+            text.contains("answered from the chat agent:h/chat/abc"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("blue, \"like\" $HOME") && !text.contains("operator"),
+            "{text}"
+        );
+        let Err(Reject::Conflict(why)) = close(&mut h, chat, &id, Some("green")) else {
+            panic!("answered twice");
+        };
+        assert!(
+            why.contains("already answered in chat") && why.contains("blue"),
+            "{why}"
+        );
+        // The card says it was the chat, and so does the command before it asks the hub.
+        let card = crate::ui::Card::of(&h.state, &id, chrono::Utc::now()).unwrap();
+        assert!(
+            card.text()
+                .contains(&format!("answered from the chat {chat}:"))
+        );
+        assert!(h.state.closed_how(&id).unwrap().contains("blue"));
+    }
+
+    /// #2192: the board's list of chats, and "This was not me".
+    #[test]
+    fn the_person_takes_back_an_answer_a_chat_gave() {
+        let mut h = hub();
+        let (root, lead, chat) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/chat/abc");
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let now = chrono::Utc::now();
+        assert!(h.given(now).get("chats").is_none(), "nothing of a chat");
+        let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str, text: &str| {
+            let body = Known::MsgSent(event::MsgSent {
+                to: to.into(),
+                kind: kind.into(),
+                reference: reference.into(),
+                text: text.into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            let e = Envelope::new(agent(from), "p", body);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let text = crate::state::chat_task_text("o/shop", "dark mode\nplease", Some("n"));
+        let task = tell(
+            &mut h,
+            chat,
+            event::COORDINATOR,
+            BOARD_TASK,
+            "chat:abc",
+            &text,
+        );
+        let listed = h.given(now)["chats"]["tasks"][0].clone();
+        assert_eq!(
+            (listed["words"].as_str(), listed["repo"].as_str()),
+            (Some("dark mode"), Some("o/shop"))
+        );
+        presence(&mut h, lead, Some(AgentState::Idle));
+        tell(&mut h, root, lead, "GO", &task, "go");
+        // The asker was never up: its card goes to the coordinator.
+        let gone = "agent:h/s/gone";
+        let body = Known::AskRaised(
+            serde_json::from_value(
+                serde_json::json!({ "question": "which?", "rule": "product choice" }),
+            )
+            .unwrap(),
+        );
+        for asker in [lead, gone] {
+            let e = Envelope::new(agent(asker), "p", body.clone()).task("task:p/1");
+            let card = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
+            if asker == gone {
+                tell(&mut h, root, gone, "GO", &task, "go");
+            }
+            let words = Known::AskWithdrawn(AskWithdrawn {
+                answer: Some("blue".into()),
+                reason: "r".into(),
+            });
+            let e = Envelope::new(agent(chat), "p", words).re(&card);
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+            let of = |h: &Hub| {
+                h.given(chrono::Utc::now())["chats"]["answered"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["ask"] == card.as_str())
+                    .unwrap()
+                    .clone()
+            };
+            assert_eq!(of(&h)["again"], false);
+            h.retake(&card, chrono::Utc::now()).unwrap();
+            assert_eq!(of(&h)["again"], true);
+            let mail = h.state.mail.len();
+            h.retake(&card, chrono::Utc::now()).unwrap();
+            assert_eq!(h.state.mail.len(), mail, "a second press writes nothing");
+            let line = "- Asked again: you said the answer from the chat was not yours.";
+            let owner = if asker == gone { root } else { lead };
+            let new: Vec<_> = h
+                .state
+                .asks
+                .iter()
+                .filter_map(|(id, a)| match a {
+                    crate::state::AskState::Open(a)
+                        if a.by == owner
+                            && a.context.as_deref().is_some_and(|c| c.ends_with(line)) =>
+                    {
+                        Some((id.clone(), a.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let [(id, again)] = new.as_slice() else {
+                panic!("{} cards", new.len());
+            };
+            assert_eq!(again.rule, None);
+            assert!(
+                h.state.needs_press("agent:h/s/other", id),
+                "waits for the person"
+            );
+            assert!(
+                h.state.refuses_chat_answer(chat, id, Some("x")).is_some(),
+                "nor may the chat close it again"
+            );
+            let heard = h
+                .state
+                .mail
+                .values()
+                .filter(|m| m.msg.reference == card && m.msg.from == event::BOARD_ACTOR);
+            let heard: Vec<_> = heard.map(|m| (&m.msg.kind, &m.msg.text)).collect();
+            assert!(!heard.is_empty() && heard.iter().all(|(k, _)| *k == "CHANGES"));
+            assert!(heard[0].1.contains("stop acting on it"), "{}", heard[0].1);
+        }
+        h.dismiss(&task, now).unwrap();
+        assert_eq!(h.given(now)["chats"]["tasks"], serde_json::json!([]));
+    }
+
     /// #1902: the board's offer for a repository follows the press, then the agent `repo sample`
     /// would find, however many tasks came after, and comes back when that agent is gone.
     #[test]
@@ -8648,6 +9180,132 @@ console.log("ok");
         assert_eq!(waits(&h), Value::Null);
         h.give(text, "p2", chrono::Utc::now()).unwrap();
         assert_eq!(waits(&h), "p2");
+    }
+
+    /// Serves `shared` with the token `tok`; returns the base URL.
+    async fn serve_on(shared: Shared) -> String {
+        let app = router_shared(shared, Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    /// #2363: a press from the page is looked up outside the lock, the hub's own store never
+    /// reads the whole log for it, and it is still taken once: after a restart, once the fold
+    /// pruned its tell, and when it is appended between the search and the lock.
+    #[tokio::test]
+    async fn a_press_is_taken_once_without_reading_the_log_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let root = "agent:h/s/root";
+        let open = || Hub::new(Store::open(&db).unwrap()).unwrap();
+        let mut h = open();
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let base = serve_on(shared.clone()).await;
+        let press = |base: String| async move {
+            reqwest::Client::new()
+                .post(format!("{base}/board/task"))
+                .bearer_auth("tok")
+                .json(&json!({ "text": "do it", "press": "p1" }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        assert_eq!(press(base.clone()).await["duplicate"], false);
+        assert_eq!(press(base).await["duplicate"], true);
+        assert_eq!(
+            shared.lock().unwrap().store.scans.get(),
+            1,
+            "the count at the open"
+        );
+
+        // A restarted hub whose fold no longer holds the tell finds it in the log.
+        let mut h = open();
+        h.state.mail.clear();
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let base = serve_on(shared.clone()).await;
+        assert_eq!(press(base).await["duplicate"], true);
+        assert_eq!(
+            shared.lock().unwrap().store.scans.get(),
+            1,
+            "the count at the open"
+        );
+
+        // Appended after the search: the rows since are read under the lock.
+        let seen = Searched::in_log(&db, format!("{PRESS_REF}p2"), Some(PRESS_TYPE)).unwrap();
+        let mut h = shared.lock().unwrap();
+        let first = h.give("do it", "p2", chrono::Utc::now()).unwrap();
+        assert!(!first.duplicate);
+        h.state.mail.clear();
+        let again = h.give_after("do it", "p2", chrono::Utc::now(), Some(&seen));
+        assert!(again.unwrap().duplicate);
+    }
+
+    /// #2363: a posted tell to an agent the fold does not know is answered as before, and
+    /// the hub's own store never reads the whole log for it.
+    #[tokio::test]
+    async fn a_tell_to_an_unknown_agent_does_not_read_the_log_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        // An agent only the log still names: nothing of it is in the fold.
+        let old = "agent:h/s/old";
+        let mut named = task_event(0);
+        named.actor.id = old.into();
+        store.append(&named).unwrap();
+        let mut h = Hub::new(store).unwrap();
+        h.state = State::default();
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let base = serve_on(shared.clone()).await;
+        let tell = |to: &str| {
+            let e = Envelope::new(
+                agent("agent:h/s/a"),
+                "p",
+                Known::MsgSent(event::MsgSent {
+                    to: to.into(),
+                    kind: "INFO".into(),
+                    reference: "x".into(),
+                    text: "t".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            );
+            let post = reqwest::Client::new()
+                .post(format!("{base}/events"))
+                .bearer_auth("tok")
+                .json(&e);
+            async move { post.send().await.unwrap().status().as_u16() }
+        };
+        assert_eq!(tell("agent:h/s/nobody").await, 400);
+        assert_eq!(tell(old).await, 200);
+        assert_eq!(
+            shared.lock().unwrap().store.scans.get(),
+            1,
+            "the count at the open"
+        );
+    }
+
+    /// #2363: the vitals name the log's size as a count of it would, without counting.
+    #[test]
+    fn the_vitals_count_the_log_without_reading_it() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let role = serde_json::to_value(declares(root, Level::RootCoordinator, None)).unwrap();
+        h.submit(&role).unwrap();
+        // A replay is not another event.
+        h.submit(&role).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+        let scans = h.store.scans.get();
+        let said = h.stats_hub().unwrap()["events"].clone();
+        assert_eq!(h.store.scans.get(), scans);
+        assert_eq!(said, json!(h.store.len().unwrap()));
     }
 
     /// A task nothing rang for as long as `doctor` waits is said to be late.

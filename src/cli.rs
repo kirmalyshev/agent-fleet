@@ -248,7 +248,7 @@ pub(crate) enum Cmd {
     Setup {
         /// Only print the steps for the agent that sets the fleet up for a person, as this
         /// version does it. Looks at nothing and changes nothing.
-        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed"])]
+        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed", "service"])]
         guide: bool,
         /// Only look: each thing in one line. Changes nothing; exits 1 while something is to fix.
         #[arg(long, conflicts_with_all = ["remove", "repo", "checkout", "program", "port"])]
@@ -263,6 +263,9 @@ pub(crate) enum Cmd {
         /// Its checkout [default: the folder you stand in].
         #[arg(long)]
         checkout: Option<PathBuf>,
+        /// The checkout's `origin` is on no forge: connect it with none, only git.
+        #[arg(long)]
+        no_forge: bool,
         /// The agent program that runs the coordinator.
         #[arg(long)]
         program: Option<String>,
@@ -278,6 +281,11 @@ pub(crate) enum Cmd {
         /// knows it only from whoever passes this: it cannot prove that a person said it.
         #[arg(long, value_enum, conflicts_with_all = ["check", "remove"])]
         agreed: Vec<onboard::Agreed>,
+        /// Make the hub, the host and, with tmux, its server services that start with the
+        /// computer. Linux with systemd; needs `--agreed services` or a yes typed here. A fleet
+        /// that already runs is not moved yet.
+        #[arg(long, conflicts_with_all = ["check", "remove"])]
+        service: bool,
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
@@ -1186,6 +1194,10 @@ pub(crate) enum RepoCmd {
         /// `owner/repo`.
         repo: String,
         dir: Option<PathBuf>,
+        /// The `origin` is on no forge: connect it with none, only git (no pull requests,
+        /// issues or checks). Written to `[forge]` of fleet.toml.
+        #[arg(long)]
+        no_forge: bool,
     },
     /// The connected repositories, their checkouts and a word on their scripts.
     Ls,
@@ -1246,6 +1258,46 @@ pub(crate) enum GoalCmd {
     Confirm { goal: String, version: u32 },
     /// One line on where the goal stands: its lead.
     Said { goal: String, text: String },
+    /// New words for a goal, on the version you read. Where the words are the person's, this
+    /// asks them; else its lead changes them.
+    #[command(group = clap::ArgGroup::new("new").required(true).multiple(true))]
+    Change {
+        goal: String,
+        version: u32,
+        #[arg(long, group = "new")]
+        text: Option<String>,
+        /// How we will know it; empty takes it away.
+        #[arg(long, group = "new")]
+        known: Option<String>,
+        #[arg(long)]
+        why: String,
+    },
+    /// Ask the person whether the goal is reached: its lead, on the words it confirmed.
+    Close {
+        goal: String,
+        version: u32,
+        /// One thing that was reached; repeat for several.
+        #[arg(long, required = true)]
+        reached: Vec<String>,
+        /// What is left, if anything.
+        #[arg(long)]
+        left: Option<String>,
+    },
+    /// Take back your proposal to close: the goal is open again.
+    Return { goal: String, why: Option<String> },
+    /// Say the goal waits for something no agent is on: its lead.
+    Wait {
+        goal: String,
+        what: String,
+        /// `operator`, or a name in words.
+        #[arg(long)]
+        on: String,
+        /// `owner/repo#n`: the wait ends with the pull request.
+        #[arg(long)]
+        pr: Option<String>,
+    },
+    /// The wait is over (`agent-fleet goals` shows each one's id).
+    Waited { wait: String },
 }
 
 #[derive(Subcommand)]
@@ -1475,7 +1527,9 @@ fn parse_level(s: &str) -> Result<Level, String> {
 /// `owner/repo#n`, as an ask's card links it.
 fn parse_reference(s: &str) -> Result<String, String> {
     match crate::state::pr_of(s, "") {
-        Some((slug, n)) if format!("{slug}#{n}") == s => Ok(s.to_string()),
+        Some((slug, n)) if [format!("{slug}#{n}"), format!("{slug}#pr{n}")].contains(&s.into()) => {
+            Ok(s.to_string())
+        }
         _ => Err(format!("not <owner/repo>#<number>: {s}")),
     }
 }

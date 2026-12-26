@@ -500,7 +500,7 @@ pub fn due(
     // what is wrong. They never prove a valid review is due; the lifecycle alone does that.
     for (id, report) in &s.reports {
         if !report.kind.eq_ignore_ascii_case("READY")
-            || pr_of(&report.reference, &report.text).is_some() && sha_of(&report.text).is_some()
+            || s.pr_in(&report.reference, &report.text).is_some() && sha_of(&report.text).is_some()
         {
             continue;
         }
@@ -1371,7 +1371,12 @@ async fn held(
     let Some(tell) = foreign_tell(state, repo, pr, sha, &head) else {
         return false;
     };
-    eprintln!("agent-fleet host: review: {}", tell.text);
+    eprintln!(
+        "agent-fleet host: review: {repo}#{pr}: tells {} ({}): {}",
+        tell.to,
+        tell.kind,
+        crate::cmdline::unlogged(&tell.text)
+    );
     if host.publish(host.presence(Known::MsgSent(tell))).await {
         warned.insert(key);
     }
@@ -1575,7 +1580,9 @@ async fn serve_with(
                 let Some(text) = e.first(warned) else {
                     continue;
                 };
-                eprintln!("agent-fleet host: review: {text}");
+                // The fleet's own words, with git's or a path: nothing else may show them.
+                let shown = crate::cmdline::without_userinfo(&text);
+                eprintln!("agent-fleet host: review: {shown}");
                 let said = e.said();
                 if let Some(lead) = e.tell {
                     let reference = e
@@ -1625,7 +1632,8 @@ async fn serve_with(
         {
             continue;
         }
-        eprintln!("agent-fleet host: review: {why}");
+        let why = crate::cmdline::unlogged(&why);
+        eprintln!("agent-fleet host: review: spawn requested for {agent}: {why}");
         // The lead heard that none started: say that one does now (#1316).
         let refused = refusal_key(&w.repo, w.pr, &w.sha);
         if warned.iter().any(|k| k.starts_with(&refused))

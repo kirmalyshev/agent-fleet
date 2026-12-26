@@ -286,6 +286,12 @@ pub struct Tmux {
     pub(crate) slow_table: AtomicU64,
     /// The server's name (`tmux -L`).
     socket: String,
+    /// Where `setup --service` puts the unit of that server. With one there, only it starts
+    /// the server (#1901).
+    unit: std::path::PathBuf,
+    /// Test: what the unit says, in place of systemd's word.
+    #[cfg(test)]
+    pub(crate) unit_says: std::sync::Mutex<Option<crate::service_unit::Away>>,
     /// The tmux session: the host's fleet session.
     session: String,
     /// The fleet instance its panes' `agent-fleet` talks to (`spawn::pane_identity`).
@@ -309,7 +315,13 @@ impl Tmux {
         if session.is_empty() || session.contains(['.', ':']) {
             bail!("session {session:?}: tmux cannot target a session named with `.` or `:`");
         }
+        let unit = crate::service_unit::dir()
+            .unwrap_or_default()
+            .join(crate::service_unit::name(instance, "tmux"));
         Ok(Self {
+            unit,
+            #[cfg(test)]
+            unit_says: std::sync::Mutex::default(),
             socket: format!("agent-fleet-{instance}"),
             session: session.to_string(),
             instance: instance.to_string(),
@@ -320,6 +332,23 @@ impl Tmux {
             slow_table: AtomicU64::new(0),
             feed: OnceLock::new(),
         })
+    }
+
+    /// Test: this server under the unit file `file`, which says `says`.
+    #[cfg(test)]
+    pub(crate) fn under_unit(
+        mut self,
+        file: &std::path::Path,
+        says: crate::service_unit::Away,
+    ) -> Self {
+        self.unit = file.to_path_buf();
+        self.unit_says = std::sync::Mutex::new(Some(says));
+        self
+    }
+
+    /// The name of its server, as `-L` takes it.
+    pub(crate) fn server_name(&self) -> &str {
+        &self.socket
     }
 
     /// The command that shows a person the fleet's session, for a shell.
@@ -358,14 +387,34 @@ impl Tmux {
     /// its last session). Started inside a tree, it would sit there as a stray the orphan scan
     /// could offer to kill, and every fleet pane with it. Each window gets its own `-c`.
     fn command(&self, args: &[&str]) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new("tmux");
+        // The first `new-session` starts the server: outside the scope of a limited agent's
+        // command, when this is one (#2216). A server that runs already stays where it is.
+        let wrap = match args.first() {
+            Some(&"new-session") => {
+                let tmp = std::env::var_os("TMUX_TMPDIR").map(std::path::PathBuf::from);
+                crate::limits::start_outside(tmp.as_deref())
+            }
+            _ => Vec::new(),
+        };
+        let mut cmd = match wrap.split_first() {
+            Some((first, rest)) => {
+                let mut c = tokio::process::Command::new(first);
+                c.args(rest).arg("tmux");
+                c
+            }
+            None => tokio::process::Command::new("tmux"),
+        };
         for k in scrubbed(std::env::vars_os().map(|(k, _)| k)) {
             cmd.env_remove(k);
         }
         // `-u`: without UTF-8 the screen read back has `_` for its boxes and prompts.
-        cmd.args(["-u", "-L", &self.socket, "-f", "/dev/null"])
-            .args(args.iter().map(|a| arg(a)))
-            .current_dir("/");
+        cmd.args(["-u", "-L", &self.socket, "-f", "/dev/null"]);
+        // A server started here would hold the socket its unit's needs, inside the service of
+        // whoever asked.
+        if crate::service_unit::made(&self.unit) {
+            cmd.arg("-N");
+        }
+        cmd.args(args.iter().map(|a| arg(a))).current_dir("/");
         cmd
     }
 
@@ -451,6 +500,38 @@ impl Tmux {
             .run(&["display-message", "-p", "#{pid} #{start_time}"])
             .await?;
         server_id(&out)
+    }
+
+    /// The unit's name and word while its server does not answer; `None`: it answers, or there
+    /// is no unit, and then a window starts a server.
+    pub(crate) async fn away(&self) -> Option<(String, crate::service_unit::Away)> {
+        if !crate::service_unit::made(&self.unit) {
+            return None;
+        }
+        // Any other fault is the window's to report.
+        let none = self.server().await.err()?.is::<NotTaken>();
+        let name = self.unit.file_name()?.to_string_lossy().into_owned();
+        if !none {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(says) = *self.unit_says.lock().unwrap() {
+            return Some((name, says));
+        }
+        let says = crate::service_unit::ask(&name).await;
+        Some((name, says))
+    }
+
+    /// The pid of a server that answers beside its unit, which did not start it.
+    pub(crate) async fn outside_its_unit(&self) -> Option<String> {
+        if !crate::service_unit::made(&self.unit) {
+            return None;
+        }
+        let server = self.server().await.ok()?;
+        let pid = server.split_whitespace().next()?.to_string();
+        let name = self.unit.file_name()?.to_str()?;
+        let main = crate::service_unit::property(name, "MainPID").await;
+        (!main.is_empty() && main != pid).then_some(pid)
     }
 
     /// Whether the session has `pane`.
@@ -628,6 +709,16 @@ impl Tmux {
                     cwd,
                 ])
                 .await?
+            }
+            // Said in words to whoever opens a window while the unit has no server.
+            Err(e) if e.is::<NotTaken>() => {
+                return Err(match self.away().await {
+                    Some((name, away)) => {
+                        let why = crate::service_unit::words(&name, away);
+                        NotTaken(format!("{why} ({e:#})")).into()
+                    }
+                    None => e,
+                });
             }
             Err(e) => return Err(e),
         };
@@ -1272,6 +1363,37 @@ mod tests {
         let t = Tmux::new("i", "s").unwrap();
         let cmd = t.command(&["list-panes"]);
         assert_eq!(cmd.as_std().get_current_dir(), Some(Path::new("/")));
+    }
+
+    #[tokio::test]
+    async fn a_window_asked_for_with_the_unit_down_is_refused_in_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("unit");
+        std::fs::write(&file, crate::service_unit::MARK).unwrap();
+        let instance = format!("t{}-words", std::process::id());
+        let t = Tmux::new(&instance, "s").unwrap();
+        let t = t.under_unit(&file, crate::service_unit::Away::Down);
+        let asked = json!({ "cwd": "/", "label": "x" });
+        let e = t.call("workspace.create", asked).await.unwrap_err();
+        assert!(e.is::<NotTaken>(), "{e:#}");
+        assert!(format!("{e:#}").contains("unit is not running"), "{e:#}");
+    }
+
+    #[test]
+    fn under_a_unit_setup_wrote_no_command_starts_a_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("unit");
+        let no_start = || {
+            let t = Tmux::new("i", "s").unwrap();
+            let t = t.under_unit(&file, crate::service_unit::Away::OnItsWay);
+            let cmd = t.command(&["new-session"]);
+            cmd.as_std().get_args().any(|a| a == "-N")
+        };
+        assert!(!no_start(), "no unit");
+        std::fs::write(&file, "a unit made by hand\n").unwrap();
+        assert!(!no_start(), "not setup's");
+        std::fs::write(&file, format!("{}\n[Unit]\n", crate::service_unit::MARK)).unwrap();
+        assert!(no_start());
     }
 
     #[test]

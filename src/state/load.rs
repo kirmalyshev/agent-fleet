@@ -151,12 +151,20 @@ impl State {
         self.load_after(e, k);
     }
 
+    /// The refs of the open waits that name the pull request.
+    fn waits_naming(&self, repo: &str, pr: u64) -> BTreeSet<String> {
+        (self.lead_load.waits.iter())
+            .filter(|w| self.refers_to_pr(&w.reference, repo, pr))
+            .map(|w| w.reference.clone())
+            .collect()
+    }
+
     /// A pull request that is merged or closed is waited on no more.
     fn end_waits_of(&mut self, ts: DateTime<Utc>, repo: &str, pr: u64) {
         let who = self.implementer_of(repo, pr).map(str::to_string);
-        let pr = format!("{repo}#{pr}");
+        let named = self.waits_naming(repo, pr);
         self.end_waits(ts, |w| {
-            who.as_deref() == Some(&w.who) || w.reference.eq_ignore_ascii_case(&pr)
+            who.as_deref() == Some(&w.who) || named.contains(&w.reference)
         });
     }
 
@@ -212,10 +220,10 @@ impl State {
             // or bound to another agent, ends all the same.
             Known::ReviewVerdict(d) if matches!(d.verdict, Verdict::Ready | Verdict::Changes) => {
                 let who = self.implementer_of(&d.repo, d.pr).map(str::to_string);
-                let pr = format!("{}#{}", d.repo, d.pr);
+                let named = self.waits_naming(&d.repo, d.pr);
                 self.end_waits(ts, |w| {
                     w.lead == actor
-                        && (who.as_deref() == Some(&w.who) || w.reference.eq_ignore_ascii_case(&pr))
+                        && (who.as_deref() == Some(&w.who) || named.contains(&w.reference))
                 });
             }
             Known::MergeDone(d) => self.end_waits_of(ts, &d.repo, d.pr),

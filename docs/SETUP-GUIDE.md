@@ -88,6 +88,10 @@ agent-fleet setup --repo OWNER/NAME --checkout <folder> --program <program> --ag
 without asking first. Pass it only when they really said yes to that: the program cannot check it.
 Without that yes, leave it out.
 
+If the project is not on GitHub, say that the fleet then has no pull requests and no checks: the
+agents push branches, and the work is merged with git. If they agree, add `--no-forge`; `OWNER/NAME`
+is then a two-part name for the project, and `gh` is not needed.
+
 `<program>` is the agent program they are signed in to, which will be the coordinator: `claude`,
 `omp`, `codex`, `devin` or `agy`.
 
@@ -100,6 +104,16 @@ Other flags:
 - `--port <number>`: when another program has the usual port, 7710. Try `--port 7711`.
 - `--session <name>`: the herdr session (a named group of its windows) to use. For the only fleet
   on this computer, leave it out unless the person has one they want.
+
+## To have it start with the computer
+
+Only for a new fleet on Linux, and only if the person wants it. Tell them what becomes a service (a
+program that starts by itself, also after a restart): the hub, the host and, with tmux, tmux itself.
+With it, all of their services start with the computer too. After their yes, add `--service --agreed
+services` to the setup command of step 2. With herdr the agents do not come back whole yet: one that
+herdr brings back runs without the fleet's settings.
+
+A fleet that already runs cannot be moved to services yet: setup says so and changes nothing.
 
 ## A second fleet, or a fleet with a name
 

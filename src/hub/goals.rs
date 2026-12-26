@@ -927,8 +927,8 @@ pub(super) fn page(state: &State, id: &str, now: DateTime<Utc>) -> Option<GoalPa
     let for_you = g.waits.iter().filter(|(_, w)| w.on == OPERATOR);
     let for_you = for_you.map(|(wait, w)| {
         let implementer = w.pr.as_deref().and_then(|r| {
-            let (repo, n) = r.split_once('#')?;
-            match state.prs.get(&State::verdict_key(repo, n.parse().ok()?))? {
+            let (repo, n) = crate::state::pr_of(r, "")?;
+            match state.prs.get(&State::verdict_key(&repo, n))? {
                 PrLifecycle::Open(o) => o.implementer.as_deref(),
                 _ => None,
             }

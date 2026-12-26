@@ -492,7 +492,12 @@ pub fn serve(
                 eprintln!("agent-fleet host: {}: telling its wait: {e}", work());
             }
             let text = crate::cmdline::tail(&text.join("\n"));
-            eprintln!("agent-fleet host: merge of {}#{}: {text}", r.repo, r.pr);
+            let said = crate::cmdline::unlogged(&text);
+            let end = if ok { "answered" } else { "failed" };
+            eprintln!(
+                "agent-fleet host: merge of {}#{} {end}: {said}",
+                r.repo, r.pr
+            );
             answer(&host, &id, ok, text).await;
             drop(busy);
         });
