@@ -169,6 +169,32 @@ fn a_start_makes_the_branch_and_two_builds_never_meet() {
     );
 }
 
+/// `scripts/ci-downloads.sh` where the first `fail` fetches fail. Returns the exit code and how
+/// often it fetched.
+fn downloads(fail: u32) -> (i32, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("calls");
+    let stand_ins = r#"rustup() { :; }
+    cargo() { echo . >>"$CALLS"; [ "$(wc -l <"$CALLS")" -gt "$FAIL" ]; }"#;
+    let script = read("scripts/ci-downloads.sh");
+    let out = Command::new("sh")
+        .args(["-c", &format!("{stand_ins}\n{script}"), "sh", "a-target"])
+        .env("CALLS", &calls)
+        .env("FAIL", fail.to_string())
+        .env("WAIT", "0")
+        .output()
+        .unwrap();
+    let fetched = std::fs::read_to_string(calls).unwrap().lines().count();
+    (out.status.code().unwrap(), fetched)
+}
+
+#[test]
+fn a_release_builds_downloads_are_tried_three_times() {
+    assert_eq!(downloads(0), (0, 1));
+    assert_eq!(downloads(2), (0, 3));
+    assert_eq!(downloads(3), (1, 3));
+}
+
 #[test]
 fn only_what_started_on_both_systems_is_published_under_the_commit_it_names() {
     let text = workflow("release-build");
@@ -366,7 +392,7 @@ fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
 /// A moved tag of an action must not reach a program the machines run.
 #[test]
 fn every_action_of_the_release_is_githubs_own_at_a_full_commit() {
-    for file in ["release", "release-build", "homebrew"] {
+    for file in ["release", "release-build", "mac-test", "homebrew"] {
         for uses in workflow(file)
             .lines()
             .filter_map(|l| l.split_once("uses: "))
@@ -400,4 +426,43 @@ fn a_release_reads_start_md_of_main_against_its_program() {
         workflow("start-commands")
             .contains("ref: ${{ github.event_name != 'pull_request' && 'main' || '' }}")
     );
+}
+
+/// A commit that `main`'s Mac job never reached is tested by the release, as that job tests.
+#[test]
+fn a_release_publishes_only_after_the_mac_tests_of_its_commit() {
+    let (rust, mac) = (workflow("rust"), workflow("mac-test"));
+    let (main, ours) = (job(&rust, "build-macos"), job(&mac, "test"));
+    for name in ["Run tests", "Host install refuses off Linux"] {
+        let of = |text: &str| {
+            let (_, step) = text.split_once(&format!("- name: {name}\n")).expect(name);
+            let step = step.split("\n    #").next().unwrap();
+            step.split("\n    - ")
+                .next()
+                .unwrap()
+                .trim_end()
+                .to_string()
+        };
+        assert_eq!(of(main), of(ours), "{name}");
+    }
+    for same in ["runs-on: macos-26-intel\n", "timeout-minutes: 44\n"] {
+        assert!(main.contains(same) && ours.contains(same), "{same}");
+    }
+    let build = workflow("release-build");
+    let publish = job(&build, "publish");
+    assert!(publish.contains("needs.mac-tested.result == 'success'"));
+    // `main`'s run makes no build of a commit whose Mac job was thrown out: the release does.
+    let (release, mark) = publish
+        .split_once("- name: The mark a Mac host takes it by\n")
+        .expect("the mark, after the release");
+    assert!(release.contains("- name: Release\n"));
+    for part in [
+        "continue-on-error: true\n",
+        "gh release create \"$tag\" agent-fleet-*",
+        "if [ \"$(draft)\" = false ]; then exit 0; fi",
+        "GITHUB_STEP_SUMMARY",
+    ] {
+        assert!(mark.contains(part), "{part}");
+    }
+    assert!(job(&build, "mac-test-again").contains("mac-test.outputs.started != 'true'"));
 }

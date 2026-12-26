@@ -234,6 +234,24 @@ fn scrubbed(keys: impl Iterator<Item = OsString>) -> Vec<OsString> {
     .collect()
 }
 
+/// Whether a failed tmux command's words say that no server is there: none runs, it has no
+/// session left, or it ended while it was asked.
+pub(crate) fn server_gone(err: &str) -> bool {
+    let words = [
+        "no server running",
+        // A server with no session left (`exit-empty off`) resolves no target at all.
+        "no current target",
+        // The connection ended before the reply: the server shut down (killed, or exiting empty
+        // before `exit-empty off`) or died. tmux 3.4 and 3.6 say the same of both.
+        "server exited unexpectedly",
+    ];
+    // Only a socket that is not there, or that nobody listens on: a path too long, or a file
+    // that is no socket, is a broken setup, not an empty server.
+    let no_socket = err.contains("error connecting to")
+        && (err.contains("(No such file or directory)") || err.contains("(Connection refused)"));
+    no_socket || words.iter().any(|w| err.contains(w))
+}
+
 /// A failed `tmux what -t target`: a target tmux cannot find — gone with its window, its
 /// session or its whole server — is `NotTaken` and named herdr's way (`pane_not_found`,
 /// `workspace_not_found`, `session_not_found`): tmux did nothing. Any other failure, a socket
@@ -246,18 +264,8 @@ fn refusal(what: &str, target: &str, err: &str) -> anyhow::Error {
         "no such pane",
         "no such window",
         "no such session",
-        "no server running",
-        // A server with no session left (`exit-empty off`) resolves no target at all.
-        "no current target",
-        // The server's shutdown reply (killed, or exiting empty before `exit-empty off`), so
-        // every target is gone. A crash is "lost server", which stays an error.
-        "server exited unexpectedly",
     ];
-    // Only a socket that is not there, or that nobody listens on: a path too long, or a file
-    // that is no socket, is a broken setup, not an empty server.
-    let no_socket = err.contains("error connecting to")
-        && (err.contains("(No such file or directory)") || err.contains("(Connection refused)"));
-    if !no_socket && !missing.iter().any(|m| err.contains(m)) {
+    if !server_gone(err) && !missing.iter().any(|m| err.contains(m)) {
         return anyhow::anyhow!("tmux {what}: {err}");
     }
     let code = match target.chars().next() {
@@ -350,7 +358,23 @@ impl Tmux {
     /// its last session). Started inside a tree, it would sit there as a stray the orphan scan
     /// could offer to kill, and every fleet pane with it. Each window gets its own `-c`.
     fn command(&self, args: &[&str]) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new("tmux");
+        // The first `new-session` starts the server: outside the scope of a limited agent's
+        // command, when this is one (#2216). A server that runs already stays where it is.
+        let wrap = match args.first() {
+            Some(&"new-session") => {
+                let tmp = std::env::var_os("TMUX_TMPDIR").map(std::path::PathBuf::from);
+                crate::limits::start_outside(tmp.as_deref())
+            }
+            _ => Vec::new(),
+        };
+        let mut cmd = match wrap.split_first() {
+            Some((first, rest)) => {
+                let mut c = tokio::process::Command::new(first);
+                c.args(rest).arg("tmux");
+                c
+            }
+            None => tokio::process::Command::new("tmux"),
+        };
         for k in scrubbed(std::env::vars_os().map(|(k, _)| k)) {
             cmd.env_remove(k);
         }
@@ -1253,6 +1277,7 @@ mod tests {
             let e = refusal("list-panes", "=s", err);
             assert!(e.downcast_ref::<NotTaken>().is_none(), "{e:#}");
         }
+        assert!(!server_gone("lost server"), "stays a failed look");
         let e = refusal("send-keys", "%3", "lost server");
         assert!(e.downcast_ref::<NotTaken>().is_none(), "{e:#}");
         assert!(!crate::mux::mux_gone(&e, &["pane_not_found"]));

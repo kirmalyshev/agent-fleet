@@ -75,6 +75,9 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 The desktop app is apart, in `desktop/` ([its README](desktop/README.md)): a Tauri window on the
 board, built and tested by `.github/workflows/desktop.yml`, not by the commands above. So is the
 phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobile.yml`).
+On a pull request each job of the desktop workflow asks `scripts/desktop-skip.sh` whether it reads
+anything the change touches, and leaves its steps out if not; a new input of the app or of its
+installers goes there.
 
 | File | What |
 |---|---|
@@ -136,7 +139,10 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/shipped.rs`, `docs/shipped/` | Tells when a machine's `brief.md` or `coordinator.md` is behind (#1469). Change either text and a test asks for its line in the history. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |
+| `src/hub/chats.rs` | The board's part of work handed in from a chat (#2192): `given.chats` (the tasks, the answers chats gave) and `/board/retake`, "This was not me". |
 | `src/hub/goals.rs` | What the board shows of goals (#2130): `board.goals` and one goal's page, in the types of `web/src/goals.ts`. It orders and words what `src/state/goals/marks.rs` counts. |
+| `src/hub/goals/press.rs` | The presses of that page, `POST /board/goals`, and the held "Not a goal". |
+| `src/cli/goals.rs` | `agent-fleet goal` and `--goal`: each event is folded first and written only if the fold takes it. |
 | `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |
 | `src/hub/link.rs` | The one-time codes that sign a browser in to the board (#2170): the codes held, `/ui/code` and `/ui/sign-in` (docs/PROTOCOL.md, The board). |
 | `src/hub/phones.rs` | The phones' port (#1853): its own listener, the Noise XK handshake, the carried stream and its limits (docs/PROTOCOL.md, Phones). `src/hub/phones/store.rs`: the hub's key, the paired devices and the pairing code with its transition table. `src/hub/phones/routes.rs`: the routes a paired phone has, and the operator's `/phones/*`. |
@@ -150,10 +156,11 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/host/failures.rs` | What stands behind the host's three failure counts: the one function that counts a failed ring, herdr call or write and lists it in `HostStats.recent` (the last 10, one for each kind and subject), and the recovery of an entry. |
 | `src/host/presence.rs` | The host's presence: each herdr pane's agent coming up (`agent_up`, a birth or a resume), listed, back at its shell (and its lead told), adopted, renamed (`RENAME_RETRY`) and going down, with its hand-over; the sessions each agent ran (`sessions.json`); and the inventory, the pane watch, `observe` and the presence loop that feed them. |
 | `src/host/quota.rs` | The host's quota: each program's usage read on the quota tick (`QUOTA_EVERY`) from where its own file says (`Account::quota`: the newest file it writes, renewed by a run of it (devin), or a probe run off the loop (agy), keeping a killed probe's partial output); the balance of each key; each profile's Claude account, `claude_account_sources`; each published when it changed (`Quotas`); and the coordinator's rotation on the same tick (`rotate_once`: the nudge, a dead child's finish, a failure the record never heard). |
+| `src/host/ran.rs` | The multiplexer server each agent was last seen running under (`ran-under.json`): a pane back at its shell under another server is a lost agent (#2215). |
 | `src/host/starts.rs` | The host's side of the start record: kept right on each scan, and made for an agent already up that is proved the fleet's. |
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
 | `src/host/restart/right.rs` | #2215: putting a bare program right after a loss: the proof, the wait for rest, the shell set up again, the starts. |
-| `src/host/tokens.rs` | The host's token counts loop (#1721): once a minute it reads what is new in this machine's claude transcripts and writes the `tokens.used` totals that changed. |
+| `src/host/tokens.rs` | The host's token counts loop (#1721): once a minute it reads what is new in this machine's claude transcripts and Codex rollout files and writes the `tokens.used` totals that changed. |
 | `src/host/succession.rs` | The host's side of a succession: the old pane leaves the name, the event, the name put back when the hub refuses, and one a dead host left half done. |
 | `src/host/retire.rs` | The host's side of retiring a tree: who claims a tree (a spawn, a marker, a name), the ground a process may stand in (`Ground`), a retire's own claim (`claim_tree`, `LiveRetire`) and its end, the recovery of a retire nothing runs, a closed pane's retire, the dead-tree retire (`retire_dead`, `retire_tree`, `kept_patches`) and its per-lead report, and the reap of a retired agent's extra trees and clones (`reap_extras`, `CloneScan`). |
 | `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, Orca, tmux or T3 Code), the pane model the Orca and tmux sides share, and the shared poller (`feed`) for their events. |
@@ -176,7 +183,9 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/cmdline.rs` | Command lines: a word quoted for a shell, a line cut for a notice, the end of an output (`tail`), a word found in a text, the path of this program to start it again, the commit it was built from. |
 | `src/lock.rs` | File locks between programs of this machine: taken at once, within a time limit, or waited for. |
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
-| `src/forge/open.rs` | An open pull request and its checks, as every forge's answer is read into. |
+| `src/forge/open.rs` | Pull requests and their checks, as every forge's answer is read into. |
+| `src/forge/reads.rs` | What a merge asks a forge before it writes (`Via`: the program and its time limit); GitHub's answers are in `src/forge/github/reads.rs`, its `gh` with exit codes and a 404 in `src/forge/github/answer.rs`. |
+| `src/forge/writes.rs` | What a merge writes to a forge, each read back when it failed; GitHub's side is `src/forge/github/writes.rs`. |
 | `src/forge.rs` | Which forge a repository is on: `[forge."owner/repo"]`, else its checkout's `origin`. `for_proof` before a delete, `to_ask` for every other call. And what a forge is asked (issues, pull requests), answered in `src/forge/`. |
 | `src/git.rs` | How the fleet starts `git` on a repository it names: which of the caller's variables reach it, and no optional lock. |
 | `src/heavy.rs` | The machine-wide heavy-job queue (`run --heavy`): the `[heavy]` config, the ticket and running-mark lock-dir layout, and the flock-guarded admission rule (memory and swap floor, load, spacing). |
@@ -207,7 +216,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/tempscan.rs` | `doctor`'s temp-dir report (#1179): folders in the temp roots over a limit, with size, proven owner and whether it is up. Report only. |
 | `src/starts.rs` | The record of how each agent was started (#2215): one file per agent in the data dir, its readers' three answers, its move on a rename and its removal. No secret in it. |
 | `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal (folders this user locked inside too), size. |
-| `src/tokens.rs` | The token ledger (#1721), `tokens.db` in the host's data dir: which session and tasks each agent had, one row per answer, the incremental reading of transcripts, the totals due, and the count before a claude folder is removed. |
+| `src/tokens.rs` | The token ledger (#1721), `tokens.db` in the host's data dir: which session and tasks each agent had, one row per answer, the incremental reading of transcripts, the totals due, and the count before a claude folder is removed. `src/tokens/codex.rs` reads Codex's files. |
 | `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
 | `src/sweep/tmp.rs` | The disk sweep's pass over old leftovers directly under `/tmp` and, on Linux, `$TMPDIR` (#1477), and when a tmpfs is pressure. |
 | `src/devin.rs` | Devin's leftovers: the sessions a retire deletes and the old installed versions the sweep removes. |
@@ -241,7 +250,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/dev.rs` | `agent-fleet dev`: per-worktree slots and services from `.agent-fleet/dev.toml`. |
 | `src/kill.rs` | `agent-fleet kill`: the process table and the kill policy. `src/kill/hidden.rs`: a scratch host that hides its environment, proven by the database it holds open. |
 | `src/kill/hook.rs` | `hook bash`: reading a shell line, and the refusals of raw kills, agents started outside herdr, herdr writes into another agent's pane and HEAD moves in a repository's own checkout. |
-| `src/kill/queue.rs` | `hook bash`: the refusal of a heavy command outside the machine's queue (`run --heavy`): the built-in list and the pattern syntax of a repository's `[heavy] commands`. |
+| `src/kill/queue.rs` | `hook bash`: the refusal of a heavy command outside the machine's queue (`run --heavy`): the built-in list and the pattern syntax of the machine's and a repository's `[heavy] commands`. |
 | `src/kill/limited.rs` | `limited` — the process-group-timeout runner every timed hook and command goes through. |
 | `src/idle_state.rs` | One up agent's idle episode: the ring (quiet / idle / held n), asked-once, unmanaged; its transition table and old wire shape |
 | `src/retire.rs` | `agent-fleet retire`: the guarded retire of a worktree (uncommitted changes shown and decided, its two locks, the repo's `retire` hook), as a closed pane and a failed spawn take it too. |
@@ -257,6 +266,8 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
 | `src/job.rs` | A merge gate run as a process of its own (`agent-fleet job-run`): its directory, start, adoption by a restarted host and result. |
+| `src/limits.rs` | The limits on agents' memory and tasks (#2216), switched off by default: the `[limits]` settings, the line that moves each command into a scope of its own, the slices' limits and the merge gate's. |
+| `src/limits/outside.rs` | A hub, host or multiplexer server started by a limited agent's command leaves that command's scope (#2216). |
 | `src/merge/labels.rs` | `[merge] label_checks` (#1563): the check runs a PR's labels ask for at the head that merges, read at admission and again before the merge. |
 | `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
@@ -273,7 +284,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/release.rs` | What the next release is: its commit, number and notes (`release --plan`). |
 | `src/version.rs` | The version a binary carries and how versions compare; `build.rs` compiles it too. |
 | `src/ui.rs` | Text views. |
-| `web/`, `src/board-next.html`, `src/board-term.js` | The browser board (#1253), served at `/`: React and Astryx sources, and the files built from them (`src/tabs/Stats.tsx` holds the two cards of numbers, `DidCard.tsx` and `DiskCard.tsx`): the page, and the terminal code (xterm, `src/term.ts`) that the hub serves at `/board/term.js` and `src/loadTerm.ts` gets when a pane is first shown (#1767). `src/address.ts` reads the page's address, `src/taskView.ts` the Tasks tab's filters and order in it, `src/useGrowing.ts` draws a long list a screen at a time, `src/newVersion.tsx` the line that says a new version of the page is ready (#1963), `src/useBoard.ts` asks the hub for the board, waiting for news where the hub keeps a request (its first request is sent by `index.html` before the script loads), `src/Frame.tsx` is the shell with the tabs, `src/Phone.tsx` what only a phone's shell has (the bar at the bottom, More), `src/PhoneInbox.tsx` the phone's Inbox (the list, a question's screen; `src/AnswerCard.tsx` its buttons and field, `src/StateMark.tsx` an agent's state mark, `src/OpenPane.tsx` the way from a card to its agent's pane), `src/CommandBlock.tsx` a command the operator is to run and its Copy button (#1641), `src/seen.ts` the part of the page a phone's keyboard leaves seen (#1659), `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/keys.ts` the one table of keys (`src/BoardKeys.tsx` handles them, `src/CommandMenu.tsx` with `src/commands.ts` is Cmd/Ctrl+K, `src/KeyList.tsx` the `?` list, `src/mark.ts` the mark J and K move), `src/tabs/DiskCard.tsx` the Hosts tab's card of the disk space cleared (#1715), its split, days and exact-only figures in `src/freed.ts`, `src/tabs/WaitingList.tsx` the PRs behind each of Flow's two numbers (#2126), `src/tabs/DidCard.tsx` the Flow tab's card of what the fleet did (#2008), its periods and figures in `src/did.ts`, what both cards of numbers share in `src/tabs/chart.tsx`, `src/tabs/Kept.tsx` the Worktrees tab's list of what the disk sweeps kept (#1716), its rules in `src/kept.ts`, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/GiveTask.tsx` the prompt for a new task and the tasks sent (#1496), `src/StartNew.tsx` the button on every tab's title line and the window it opens (#1535), `src/inbox.ts` its pure logic, `src/started.ts` the agents under a sent task, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. Files in a field (#1713): `src/attach.ts` each file's states and the references a send puts after the text, `src/upload.ts` its way to the hub, `src/Attach.tsx` the composer every field is, its tiles and the drop on the page, `src/opener.ts` who opens Start new. The Kanban: `src/kanban.ts` which column each card goes in. Panes: `src/team.ts` a lead's team summed up, and whom a card or row names, on the tabs that fold teams (#1718), `src/talk.ts` its agents' order, unread and chords, `src/splits.ts` which panes are split, `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket, `src/PaneField.tsx` the field an Android touch screen types through (#1853), `src/PaneComposer.tsx` the composer beside it (its keys in `src/composing.ts`) and `src/ReadBack.tsx` its recent output (#1465), `src/paneSocket.ts` that socket's life: retries, the probe of a silent network and the input not confirmed (#1855), `src/termColors.ts` the light theme's colours. |
+| `web/`, `src/board-next.html`, `src/board-late.js`, `src/board-term.js`, `src/board-font-*.woff2` | The browser board (#1253), served at `/`: React and Astryx sources, and the files built from them (`src/tabs/Stats.tsx` holds the two cards of numbers, `DidCard.tsx` and `DiskCard.tsx`): the page, its late file (`src/late.ts` names it: the Goals tab, left out of the page and fetched at `/board/late.js` by `src/loadLate.ts`, #2166), and the terminal code (xterm, `src/term.ts`) that the hub serves at `/board/term.js` and `src/loadTerm.ts` gets when a pane is first shown (#1767), and the fonts, which `src/hub/fonts.rs` serves to be kept by the browser (#2293). `src/address.ts` reads the page's address, `src/taskView.ts` the Tasks tab's filters and order in it, `src/useGrowing.ts` draws a long list a screen at a time, `src/newVersion.tsx` the line that says a new version of the page is ready (#1963), `src/useBoard.ts` asks the hub for the board, waiting for news where the hub keeps a request (its first request is sent by `index.html` before the script loads), `src/Frame.tsx` is the shell with the tabs, `src/Phone.tsx` what only a phone's shell has (the bar at the bottom, More), `src/PhoneInbox.tsx` the phone's Inbox (the list, a question's screen; `src/AnswerCard.tsx` its buttons and field, `src/StateMark.tsx` an agent's state mark, `src/OpenPane.tsx` the way from a card to its agent's pane), `src/CommandBlock.tsx` a command the operator is to run and its Copy button (#1641), `src/seen.ts` the part of the page a phone's keyboard leaves seen (#1659), `src/tabs/` one file per tab with its pure logic beside it in `src/`, `src/keys.ts` the one table of keys (`src/BoardKeys.tsx` handles them, `src/CommandMenu.tsx` with `src/commands.ts` is Cmd/Ctrl+K, `src/KeyList.tsx` the `?` list, `src/mark.ts` the mark J and K move), `src/tabs/DiskCard.tsx` the Hosts tab's card of the disk space cleared (#1715), its split, days and exact-only figures in `src/freed.ts`, `src/tabs/WaitingList.tsx` the PRs behind each of Flow's two numbers (#2126), `src/tabs/DidCard.tsx` the Flow tab's card of what the fleet did (#2008), its periods and figures in `src/did.ts`, what both cards of numbers share in `src/tabs/chart.tsx`, `src/tabs/Kept.tsx` the Worktrees tab's list of what the disk sweeps kept (#1716), its rules in `src/kept.ts`, `src/tabs/Goals.tsx` the goals and one goal (#2166), the presses and their windows in `src/tabs/GoalActs.tsx` over `src/goalsPress.ts`, "Not a goal" and its Undo in `src/goalNo.ts` and `src/tabs/NotAGoal.tsx`, what the pages draw alike in `src/tabs/goalParts.tsx`, what the hub sends for them and takes back in `src/goals.ts`, the tab's address and times in `src/goalsView.ts`, `src/findings.ts` the findings in plain words and the bars above the tabs, `src/theme/` the theme. The Inbox: `src/GiveTask.tsx` the prompt for a new task and the tasks sent (#1496), `src/TaskRow.tsx` one row of that list, from the board or a chat, `src/FromChats.tsx` the questions a chat answered (#2192), `src/StartNew.tsx` the button on every tab's title line and the window it opens (#1535), `src/inbox.ts` its pure logic, `src/started.ts` the agents under a sent task, `src/answers.ts` a press and its Undo as one state machine, `src/inboxStore.ts` what it keeps over a reload. Files in a field (#1713): `src/attach.ts` each file's states and the references a send puts after the text, `src/upload.ts` its way to the hub, `src/Attach.tsx` the composer every field is, its tiles and the drop on the page, `src/opener.ts` who opens Start new. The Kanban: `src/kanban.ts` which column each card goes in. Panes: `src/team.ts` a lead's team summed up, and whom a card or row names, on the tabs that fold teams (#1718), `src/talk.ts` its agents' order, unread and chords, `src/splits.ts` which panes are split, `src/panes.ts` its pure logic, `src/PaneTerm.tsx` one xterm.js terminal over its socket, `src/PaneField.tsx` the field an Android touch screen types through (#1853), `src/PaneComposer.tsx` the composer beside it (its keys in `src/composing.ts`) and `src/ReadBack.tsx` its recent output (#1465), `src/paneSocket.ts` that socket's life: retries, the probe of a silent network and the input not confirmed (#1855), `src/termColors.ts` the light theme's colours, `src/fonts.ts` the code font's names for the theme and the terminal, `src/termFont.ts` the terminal measured again when its font comes (#2311). |
 | `src/tui.rs` | The operator's screen. |
 | `src/assess.rs` | How long a task may take (#2198): the finished tasks as the log has them, the usual time of a repository and of the tasks alike a title (`assess_rules.toml`), and how good those guesses were. A pure read of the log; `assess` and `GET /assess`. |
 | `src/asklog.rs` | `ask log` (#1741): every question in the log with what became of it, and sums per rule and asker. |
@@ -380,20 +391,28 @@ halves in one.
 
 ### The press
 
-1. `pick` takes the newest commit of `main` after the last release whose push runs passed and whose
-   workflow files equal `main`'s. `agent-fleet release --plan` in a whole clone shows the same.
+1. `pick` takes the newest commit of `main` after the last release whose Linux jobs all passed, of
+   which no Mac job failed, and whose workflow files equal `main`'s. A Mac job that was thrown out,
+   waits or runs says nothing, so merges need not pause for a press. `agent-fleet release --plan`
+   in a whole clone shows the same.
    With nothing binary-affecting since the last release, the run ends green and says so.
 2. `start` makes the branch `release-candidate/<version>` at that commit and starts
    `release-build.yml` on it, so that the attestation names the commit. That run deletes the branch.
 3. `Release build` builds both programs and starts each (the Mac one on Apple Silicon; with no
-   runner, nothing is released and pressing again is safe), then publishes `SHA256SUMS`, the
-   programs and their attestation, which creates the tag. A failure before that leaves no tag.
+   runner, nothing is released and pressing again is safe). Where `build-macos` of the commit did
+   not pass on `main`, it runs those tests itself (`mac-test.yml`): a press may then end red on a
+   Mac test, with nothing released. Then it publishes `SHA256SUMS`, the
+   programs and their attestation, which creates the tag. A failure before that leaves no tag. It
+   makes the commit's `build-<commit>` mark too where `main` made none: a Mac takes no release
+   without it.
 4. It starts `homebrew.yml` and `desktop.yml` on the tag. `homebrew` fills the formula from the
    sums, pushes it to the tap (`kirmalyshev/homebrew-tap`, as `Formula/agent-fleet.rb`) and
    installs it on Linux and Apple Silicon. It needs a deploy key with write access to the tap, the
    secret `HOMEBREW_TAP_DEPLOY_KEY` of the environment `homebrew-tap`, which must admit the tag
    pattern `[0-9]*.[0-9]*.[0-9]*`.
-5. The desktop app's installers are signed and added to that release on a Mac:
+5. After it is out, check from outside that a Mac finds it: `git ls-remote --tags origin
+   'refs/tags/build-<commit>'` of the release's commit answers, as `update.rs` asks.
+6. The desktop app's installers are signed and added to that release on a Mac:
    [scripts/sign/README.md](scripts/sign/README.md).
 
 **A release did not come:** look at the run of `Release` first (nothing to release, a build already
@@ -426,7 +445,9 @@ the tests on the Intel macOS runner image, without debug info, with the whole jo
 44 minutes. Every step has its own timeout; a cache step that hits its timeout leaves a cold
 build, not a failed job. The macOS leg has no separate build step because `cargo test` already compiles
 the crate. On Linux `scripts/ci-test.sh` builds every test binary once and runs those of `tests/`
-beside the crate's own. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
+beside the crate's own; the few it names run in `setup-e2e` instead (`ci-test.sh elsewhere`). Both
+runs get an empty `TMPDIR` that must be empty afterwards: a test takes away what
+it makes, also when it fails. Only a push to `main` saves the Rust cache (`.github/actions/rust-cache`,
 which also downloads the pinned toolchain meanwhile); a pull request restores it. `main` restores
 only a cache of the same `Cargo.toml` and `Cargo.lock`, so that it saves no old results beside new
 ones; a `target/` restored over its limit (unpacked bytes) is named in a warning, and `main` then
@@ -436,7 +457,7 @@ host takes only a commit that it passed on. A PR that wants it before the merge 
 compiles, or a change to how processes are found, stopped or files deleted there) gets the label
 `mac`, and the merger waits for the job: it is not a required check. `agent-fleet merge` holds the
 merge for it where `[merge] label_checks` names the label (#1563).
-On a pull request the `test` job also fails when a test prints that it has been running for over 60 seconds.
+On a pull request the `test` job, and `setup-e2e` for the tests it runs, also fail when a test prints that it has been running for over 60 seconds.
 The live `tmux` tests run on a Mac apart from these, in `.github/workflows/tmux-mac.yml`: daily,
 by hand and at each release, on Apple Silicon. A failure there opens or updates one issue; a day
 with no runner is only said.
@@ -457,19 +478,24 @@ and `main` always runs them. Their checkout is sparse: a test that starts to rea
 A PR that changes `setup`, its scripts or the Homebrew formula also runs `setup-clean.yml`:
 `scripts/setup-brew.sh` in Homebrew's Linux container. Its Apple Silicon job runs only when the
 workflow is started by hand (`gh workflow run setup-clean.yml`). No publish waits for either.
+`gh workflow run setup-clean.yml -f program='the released program'` sets up on a Mac what
+`brew install` gives instead (`-f mac=macos-26` for the other runner), with
+`scripts/setup-e2e.sh` of that release's tag, and ends with the times and `setup --check`.
 A PR that changes `docs/START.md`, and each release, run `start-commands.yml`: every `agent-fleet`
 command of that page must be one the program in the Homebrew formula knows
 (`scripts/start-commands.py`, which also says the mark for a command only a newer release has).
 The test browser is cached by the Playwright version, and `scripts/playwright-install.sh` gives its
 download two tries of 90 s each. A second try waits until what the first started has ended.
 On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (installed by the same
-script, two tries of 150 s, not cached; without WebKit those tests are skipped) and, a second time,
+script, which gives the system packages two tries of 150 s, the second from
+another mirror, and the download two more; not cached; without WebKit those tests are skipped) and, a second time,
 the files `WEBKIT_TOO` in `web/test/shards.ts` names; and `test` runs
 `tests/two_hosts.rs`.
 CI must be green before a PR merges.
 
-On a push to `main` the release binary is built as `cargo install` does on a host: for Linux x86_64
-by the `binary` job, for macOS arm64 by `binary-macos`, only once `build-macos` of that commit passed. Once every other job is green, `publish` attests the
-two files and publishes them as the prerelease `build-<commit>`; the newest 20 are kept.
+On a push to `main` the release binary is built as `cargo install` does on a host, for Linux x86_64
+by the `binary` job; the macOS arm64 one is built nightly (`mac-binary.yml`) and by each release.
+Once every other job is green, `publish` attests the file and publishes it as the prerelease `build-<commit>`; the newest 20 are kept, and that of every
+released commit.
 A commit whose run was dropped or not green has no build, nor has one GitHub refuses the job's token
 because its workflow files differ from `main`'s; a later one holds its changes.

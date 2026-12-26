@@ -62,27 +62,10 @@ fn terminal_watch_due(state: &crate::state::State, host: &str) -> Vec<String> {
 /// whose answer never went out (#1225); `None` otherwise, and when GitHub cannot say. The
 /// terminal watch then writes its `merge.done`.
 async fn queued_answer(a: &Ask<'_>) -> Option<String> {
-    let (owner, name) = a.repo.split_once('/')?;
-    let out = a.run_gh(&[
-            "api",
-            "graphql",
-            "-f",
-            "query=query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isInMergeQueue headRefOid}}}",
-            "-f",
-            &format!("o={owner}"),
-            "-f",
-            &format!("r={name}"),
-            "-F",
-            &format!("n={}", a.pr),
-        ],
-        &[],
-    )
-    .await
-    .ok()?;
-    let v: serde_json::Value = serde_json::from_str(&out).ok()?;
-    let pr = &v["data"]["repository"]["pullRequest"];
-    let queued =
-        pr["isInMergeQueue"].as_bool()? && head_matches(pr["headRefOid"].as_str()?, a.sha).is_ok();
+    let (queued, head) = crate::forge::in_merge_queue(a.via(), a.repo, a.pr)
+        .await
+        .ok()??;
+    let queued = queued && head_matches(&head, a.sha).is_ok();
     queued.then(|| format!("#{} is in the merge queue at {}", a.pr, a.sha))
 }
 
@@ -509,7 +492,12 @@ pub fn serve(
                 eprintln!("agent-fleet host: {}: telling its wait: {e}", work());
             }
             let text = crate::cmdline::tail(&text.join("\n"));
-            eprintln!("agent-fleet host: merge of {}#{}: {text}", r.repo, r.pr);
+            let said = crate::cmdline::unlogged(&text);
+            let end = if ok { "answered" } else { "failed" };
+            eprintln!(
+                "agent-fleet host: merge of {}#{} {end}: {said}",
+                r.repo, r.pr
+            );
             answer(&host, &id, ok, text).await;
             drop(busy);
         });

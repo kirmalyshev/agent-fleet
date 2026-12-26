@@ -1293,3 +1293,22 @@ fn a_leads_own_new_words_confirm_it_and_leave_its_tasks_to_look_at() {
     );
     assert_eq!(l.s.goal_not_looked(G), [T]);
 }
+
+/// A wait's `pr` names a pull request, so `#pr<n>` is taken and ends with it too (#2141).
+#[test]
+fn a_wait_on_the_pr_form_ends_with_its_pull_request() {
+    for pr in ["o/r#7", "O/R#pr7"] {
+        let mut l = Log::with_goal();
+        let mut wait = wait_added("a reviewer");
+        if let Known::GoalWaitAdded(d) = &mut wait {
+            d.pr = Some(pr.into());
+        }
+        let id = l.by(LEAD, wait);
+        let merged = serde_json::from_value(serde_json::json!(
+            {"repo": "o/r", "pr": 7, "state": "merged"}
+        ))
+        .unwrap();
+        let ended = l.s.waits_ended_by(&merged, t0() + Duration::hours(1));
+        assert_eq!(ended, [(id, l.goal().project.clone())], "{pr}");
+    }
+}

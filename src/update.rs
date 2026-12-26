@@ -147,7 +147,8 @@ where
     loop {
         match fetch().await {
             Err(e) if tries < FETCH_TRIES && lost_ref_race(&format!("{e:#}")) => {
-                eprintln!("agent-fleet: fetch lost a ref race, trying again: {e:#}");
+                let why = crate::cmdline::without_userinfo(&format!("{e:#}"));
+                eprintln!("agent-fleet: fetch lost a ref race, trying again: {why}");
                 tokio::time::sleep(FETCH_PAUSE * tries).await;
                 tries += 1;
             }
@@ -1131,7 +1132,11 @@ async fn let_work_end<I: Io>(
                     c.me,
                     c.gate_drain_max.as_secs() / 60
                 );
-                eprintln!("agent-fleet host: {text}");
+                let said = crate::cmdline::unlogged(&text);
+                eprintln!(
+                    "agent-fleet host: {}: restarts although not idle: {said}",
+                    c.me
+                );
                 io.warn(text).await;
                 over = true;
                 continue;
@@ -1162,7 +1167,11 @@ async fn let_work_end<I: Io>(
                 c.drain_max.as_secs() / 60,
                 io.busy_work().join(", ")
             );
-            eprintln!("agent-fleet host: {text}");
+            let said = crate::cmdline::unlogged(&text);
+            eprintln!(
+                "agent-fleet host: {}: restarts with work running: {said}",
+                c.me
+            );
             io.warn(text).await;
             break;
         }
@@ -2609,6 +2618,28 @@ chmod +x "$root/bin/agent-fleet"
 
     fn tag(origin: &Path, name: &str) {
         sh(origin, &["tag", name]);
+    }
+
+    /// What `release-build.yml` leaves behind is what a Mac on releases asks for.
+    #[tokio::test]
+    async fn a_mac_on_releases_takes_a_release_by_the_mark_the_release_leaves() {
+        let workflow = include_str!("../.github/workflows/release-build.yml");
+        for part in [
+            "tag=\"build-$GITHUB_SHA\"",
+            "gh release create \"$tag\" agent-fleet-*",
+        ] {
+            assert!(workflow.contains(part), "{part}");
+        }
+        let (_t, origin, clone, exe) = fixture();
+        let a = sh(&clone, &["rev-parse", "HEAD"]);
+        newer(&origin);
+        let head = sh(&origin, &["rev-parse", "HEAD"]);
+        tag(&origin, "0.1.3");
+        let mac = Takes::Release { built: true };
+        let take = || update_waiting(&clone, &exe, Some(&a), LOCK_WAIT, mac);
+        assert_eq!(take().await.unwrap(), Outcome::Current(a.clone()));
+        tag(&origin, &format!("build-{head}"));
+        assert_eq!(take().await.unwrap(), Outcome::Replaced(head));
     }
 
     #[tokio::test]

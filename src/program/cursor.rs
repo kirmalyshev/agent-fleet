@@ -6,7 +6,7 @@ use anyhow::Result;
 use super::account::{Account, Gate, Quota, Sessions};
 use super::screen::{Blocking, ProgramScreen, StateReader, USUAL, prompt_glyph_shows};
 use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
-use super::{Commands, Compaction, Offer, OneShot, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
 /// It runs on its own bundled node, so both process tables give it this name
 /// (`kill::name_program`).
@@ -17,6 +17,7 @@ pub(super) const PROGRAM: Program = Program {
     process: CURSOR,
     offered: Offer::Alone,
     queues_input: false,
+    token_log: TokenLog::No,
     compaction: Compaction::Before,
     cache_dir: Some("cursor"),
     ends_turn_with: None,
