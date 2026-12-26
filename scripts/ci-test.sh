@@ -1,14 +1,58 @@
 #!/bin/sh
-# The whole `cargo test`, for CI's Linux job (#1563): every binary is built once, then the tests of
-# tests/ run beside those of the crate's binary, whose tests mostly wait. Every test binary runs,
-# and any failure fails the script, as does, on a pull request, a test that runs for over 60 s.
+# The whole `cargo test`, for CI's Linux job (#1563): every binary is built once, and the tests of
+# tests/ start as soon as the program and their own binaries are there, while cargo still builds the
+# crate's test program, the longest unit (12 to 15 s on a runner). Every test binary runs once, any
+# failure fails the script, as does, on a pull request, a test that runs for over 60 s.
 set -eu
-cargo test --no-run
-log=$(mktemp)
-binlog=$(mktemp)
-trap 'rm -f "$log" "$binlog"' EXIT
-cargo test --no-fail-fast --test '*' >"$log" 2>&1 &
-others=$!
+# What `cargo test` gives a test it starts, and the tests read.
+export CARGO_MANIFEST_DIR="$PWD"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+log=$tmp/others
+binlog=$tmp/bins
+# The programs of tests/, by the names cargo gives them, in the order it runs them.
+wanted=$(for f in tests/*.rs; do basename "$f" .rs; done)
+
+# Each after the other, as `cargo test` does, with its line before it.
+run_others() {
+    rc=0
+    for name in $wanted; do
+        exe=$(sed -n "s/^test true $name //p" "$tmp/built")
+        echo "     Running tests/$name.rs ($exe)"
+        "$exe" || rc=1
+    done
+    return "$rc"
+}
+
+ready() {
+    grep -q '^bin false ' "$tmp/built" || return 1
+    for name in $wanted; do
+        grep -q "^test true $name " "$tmp/built" || return 1
+    done
+}
+
+# A line for each program cargo has built, as it is built, and one when it is done. A message
+# that reads otherwise gives no line, and then something below is missing and the script fails.
+mkfifo "$tmp/messages"
+cargo test --no-run --message-format=json-render-diagnostics |
+    jq -r --unbuffered 'if .reason == "compiler-artifact" and .executable then
+        "\(.target.kind[0]) \(.profile.test) \(.target.name) \(.executable)"
+      elif .reason == "build-finished" then "finished \(.success)"
+      else empty end' >"$tmp/messages" &
+: >"$tmp/built"
+others=
+while read -r line; do
+    echo "$line" >>"$tmp/built"
+    if [ -z "$others" ] && ready; then
+        run_others >"$log" 2>&1 &
+        others=$!
+    fi
+done <"$tmp/messages"
+grep -qx 'finished true' "$tmp/built" || { echo "ci-test: the build failed"; exit 1; }
+[ -n "$others" ] || { echo "ci-test: cargo did not name the program and every file of tests/"; exit 1; }
+for name in $(sed -n 's/^test true \([^ ]*\) .*/\1/p' "$tmp/built"); do
+    [ -f "tests/$name.rs" ] || { echo "ci-test: the test binary $name is run by nothing here"; exit 1; }
+done
 failed=0
 # Through `tee`, so that a run cut by its time limit has shown what it ran. A pipe hides the
 # status: the word in the log says it.

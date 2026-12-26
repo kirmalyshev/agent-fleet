@@ -384,7 +384,7 @@ fn the_required_rust_jobs_run_on_every_pr() {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
             .unwrap();
     for part in [
-        "cargo test --no-fail-fast --test '*' >\"$log\" 2>&1 &\n",
+        "cargo test --no-run --message-format=json-render-diagnostics |\n",
         "{ cargo test --no-fail-fast --bins 2>&1 || echo",
         "wait \"$others\" || failed=1\n",
         "exit \"$failed\"\n",
@@ -400,57 +400,130 @@ fn the_required_rust_jobs_run_on_every_pr() {
     }
 }
 
-/// #1563: a test that waits a minute makes its pull request red, from either run; a failure of
-/// either run is red as before.
+/// How `scripts/ci-test.sh` ends with a `cargo` of the test's own, on the event `event`: whether it
+/// passed, what it said, and the programs of tests/ it ran. `bins` is what the crate's tests do;
+/// `build` changes the messages of the build, one JSON value on each line; `test` is what each
+/// program of tests/ does, with its name in `$name`.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
-    // `cargo` says `bins` for the crate's tests and `others` for those of tests/.
-    let run_on = |event: &str, bins: &str, others: &str| {
-        let dir = tempfile::tempdir().unwrap();
-        let cargo = format!(
-            "#!/bin/sh\ncase \"$*\" in\n*--bins) {bins} ;;\n*\"--test *\") {others} ;;\nesac\n"
+fn ci_test(event: &str, build: &str, bins: &str, test: &str) -> (bool, String, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let at = dir.path().display();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut messages = format!(
+        "{{\"reason\":\"compiler-artifact\",\"target\":{{\"kind\":[\"bin\"],\"name\":\"p\"}},\"profile\":{{\"test\":false}},\"executable\":\"{at}/p\"}}\n"
+    );
+    for name in test_programs() {
+        messages += &format!(
+            "{{\"reason\":\"compiler-artifact\",\"target\":{{\"kind\":[\"test\"],\"name\":\"{name}\"}},\"profile\":{{\"test\":true}},\"executable\":\"{at}/t/{name}\"}}\n"
         );
+    }
+    messages += "{\"reason\":\"build-finished\",\"success\":true}\n";
+    std::fs::write(dir.path().join("messages"), messages).unwrap();
+    std::fs::create_dir(dir.path().join("t")).unwrap();
+    let cargo = format!(
+        "#!/bin/sh\ncase \"$*\" in\n*--no-run*) {build} <'{at}/messages' ;;\n*--bins) {bins} ;;\n*) exit 9 ;;\nesac\n"
+    );
+    let program = format!("#!/bin/sh\nname=${{0##*/}}\necho $name >>'{at}/ran'\n{test}\n");
+    let mut files = vec![("cargo".to_string(), cargo)];
+    files.extend(test_programs().map(|n| (format!("t/{n}"), program.clone())));
+    for (name, body) in files {
         // A child writes it: a descriptor held here would be shared by another test's fork.
         let written = Command::new("sh")
             .args([
                 "-c",
                 "printf %s \"$1\" >\"$2\" && chmod 755 \"$2\"",
                 "sh",
-                &cargo,
+                &body,
             ])
-            .arg(dir.path().join("cargo"))
+            .arg(dir.path().join(name))
             .status()
             .unwrap();
         assert!(written.success());
-        let path = std::env::var("PATH").unwrap();
-        let out = Command::new("sh")
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
-            .env("PATH", format!("{}:{path}", dir.path().display()))
-            .env("GITHUB_EVENT_NAME", event)
-            .output()
-            .unwrap();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-        )
-    };
-    let run = |bins: &str, others: &str| run_on("pull_request", bins, others);
+    }
+    let path = std::env::var("PATH").unwrap();
+    let out = Command::new("sh")
+        .arg(root.join("scripts/ci-test.sh"))
+        .current_dir(root)
+        .env("PATH", format!("{at}:{path}"))
+        .env("GITHUB_EVENT_NAME", event)
+        .output()
+        .unwrap();
+    let ran = std::fs::read_to_string(dir.path().join("ran")).unwrap_or_default();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        ran.lines().map(String::from).collect(),
+    )
+}
+
+/// The programs of tests/, as cargo names and orders them.
+#[cfg(target_os = "linux")]
+fn test_programs() -> impl Iterator<Item = String> {
+    let mut names: Vec<String> =
+        std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests"))
+            .unwrap()
+            .filter_map(|e| {
+                let name = e.unwrap().file_name().into_string().unwrap();
+                name.strip_suffix(".rs").map(String::from)
+            })
+            .collect();
+    names.sort();
+    names.into_iter()
+}
+
+/// #1563: every program of tests/ runs once and says its result; one failure of a program, of the
+/// crate's tests or of the build fails the script, and so does a build that does not name them all.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_test_script_runs_every_test_binary_once_or_fails() {
+    let ok = "echo 'test result: ok'";
+    let (passed, said, ran) = ci_test("pull_request", "cat", ok, ok);
+    assert!(passed, "{said}");
+    assert_eq!(ran, test_programs().collect::<Vec<_>>());
+    for name in test_programs() {
+        assert!(
+            said.contains(&format!("Running tests/{name}.rs (")),
+            "{said}"
+        );
+    }
+    // A failing program fails the job, and the ones after it still run.
+    let one = "[ $name != built_binary ] || exit 101";
+    let (passed, _, ran) = ci_test("pull_request", "cat", ok, one);
+    assert!(!passed);
+    assert_eq!(ran.len(), test_programs().count());
+    assert!(!ci_test("pull_request", "cat", "exit 101", ok).0);
+    // A file of tests/ that cargo does not name, messages that read otherwise, a build that
+    // failed, and a binary nothing here would run.
+    for build in [
+        "grep -v '\"name\":\"built_binary\"'",
+        "sed 's/compiler-artifact/artifact/'",
+        "sed 's/build-finished/done/'",
+        "sed 's/\"success\":true/\"success\":false/'",
+        "sed 's/\"name\":\"built_binary\"/\"name\":\"elsewhere\"/;p;s/elsewhere/built_binary/'",
+    ] {
+        let (passed, said, _) = ci_test("pull_request", build, ok, ok);
+        assert!(!passed, "{build}: {said}");
+    }
+}
+
+/// #1563: a test that waits a minute makes its pull request red, from either run.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
     let fine = "echo 'test a::quick ... ok'";
     let slow = "echo 'test a::waits has been running for over 60 seconds'";
-    assert!(run(fine, fine).0);
     for (bins, others) in [(slow, fine), (fine, slow)] {
-        let (ok, said) = run(bins, others);
-        assert!(!ok, "{said}");
+        let (passed, said, _) = ci_test("pull_request", "cat", bins, others);
+        assert!(!passed, "{said}");
         assert!(
             said.contains("::error::a::waits ran for over 60 s. Find"),
             "{said}"
         );
     }
-    assert!(run_on("push", slow, fine).0, "a push is not red for it");
-    assert!(!run_on("push", "exit 101", fine).0);
-    assert!(!run("exit 101", fine).0);
-    assert!(!run(fine, "exit 101").0);
+    assert!(
+        ci_test("push", "cat", slow, fine).0,
+        "a push is not red for it"
+    );
 }
 
 /// #1563: what a pull request built must never be what `main` restores.
