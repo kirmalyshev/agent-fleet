@@ -12,7 +12,7 @@ import {fontAt} from './fontFiles.ts';
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
 /** `answers` gives the body for a path such as `/board`; `undefined` is a 404, and `false` one even for a path with a default. */
-export function fakeHub(answers: (path: string, query?: URLSearchParams) => unknown) {
+export function fakeHub(answers: (path: string, query?: URLSearchParams) => unknown, {clock = true} = {}) {
   const page = boardPage();
   const csp = read('../../src/board-csp.txt');
   const asked: string[] = [];
@@ -26,6 +26,7 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
     // The page's own files; a test may give another terminal or take one away.
     if (appFile(pathname) !== undefined) {
       const other = answers(pathname.replace(/^\/board\/app\/test\//, 'app:'));
+      if (other === false) return reply.writeHead(404).end();
       return reply.writeHead(200, {'content-type': 'text/javascript'}).end(typeof other === 'string' ? other : appFile(pathname));
     }
     // A tab asks for it beside `/board`; a test that does not care gets an empty list. The sign-in
@@ -54,7 +55,7 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
     try {
       const tab = await context.newPage();
       // Time runs as it does, and a test moves it on to what it would wait for.
-      await tab.clock.install();
+      if (clock) await tab.clock.install();
       tab.on('pageerror', error => {
         // How WebKit reports a request that a reload cut off.
         if (isWebKit && /due to access control checks\.$/.test(error.message)) return;

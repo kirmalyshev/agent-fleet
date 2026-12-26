@@ -33,17 +33,12 @@
         // No storage: the script below asks as usual.
       }
       // The page's script is a file: a hub updated between this page and it no longer has it. Nothing
-      // is typed yet, so load again, once for each page.
+      // is typed yet, so load again. Only a first load does: a reload, or a browser that does not say
+      // which this is, says so instead, so it never loops.
       addEventListener('error', event => {
         if (!event.target.src?.includes('/board/app/')) return;
-        const page = document.querySelector('meta[name="board-page"]').content;
-        try {
-          if (sessionStorage.getItem('agent-fleet-app-reload') === page) return;
-          sessionStorage.setItem('agent-fleet-app-reload', page);
-        } catch {
-          return;
-        }
-        location.reload();
+        if (performance.getEntriesByType('navigation')[0]?.type === 'navigate') return location.reload();
+        document.getElementById('root').textContent = 'The board did not load. Reload the page.';
       }, true);
     </script>
     <link rel="preload" as="font" type="font/woff2" href="/board/font/figtree-845165802999f8d2.woff2" crossorigin>

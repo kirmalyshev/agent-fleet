@@ -293,7 +293,8 @@ refuses framing (`frame-ancestors 'none'`). Its modules are files of their own,
 `Cache-Control: public, max-age=31536000, immutable`; a path the hub's build does not have is `404`.
 A page of another build says so and offers to reload, and a font it does not get is drawn as a system
 one. A page open since before the files asks for
-`/board/late.js` or `/board/term.js`, which are `404`, and takes that as another build. A picture is served with `default-src 'none'; sandbox`.
+`/board/late.js` or `/board/term.js`, which are `404`, and takes that as another build. A page whose script is not there loads
+again; a page that is itself a reload says so instead, so it never loops. A picture is served with `default-src 'none'; sandbox`.
 
 `ask.withdrawn` drops an `ask.raised` that went stale — the PR merged, a later release
 superseded the gate, the human answered in chat — without deciding anything, so it is not
