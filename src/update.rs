@@ -410,8 +410,9 @@ pub fn sweep(dir: &Path, older_than: Duration) {
 /// What is compiled in from outside `src/`, a folder with its `/`. A test finds each
 /// `include_str!` and `include_bytes!` that leaves `src/` and fails on one that is not here.
 /// `programs/` holds the programs that are a file (#2018).
-const COMPILED_IN: [&str; 6] = [
+const COMPILED_IN: [&str; 7] = [
     "agents/coordinator.md",
+    "skills/fleet/SKILL.md",
     "docs/brief.example.md",
     "docs/fleet.example.toml",
     "docs/SETUP-GUIDE.md",
@@ -1102,7 +1103,7 @@ impl Io for HostIo {
 
     fn exit(&self, code: i32) {
         self.0.finish_draining();
-        std::process::exit(code)
+        crate::daemon_log::exit(code)
     }
 }
 
@@ -1395,13 +1396,15 @@ fn restart(host: &Host, exe: Result<PathBuf>) {
     if crate::hostseal::held().is_none() {
         match exe {
             Ok(exe) => {
-                let err = crate::follow::restart_command(&exe).exec();
+                let mut c = crate::follow::restart_command(&exe);
+                crate::daemon_log::hand_back(&mut c);
+                let err = c.exec();
                 eprintln!("agent-fleet host: cannot start {}: {err}", exe.display());
             }
             Err(e) => eprintln!("agent-fleet host: {e:#}"),
         }
     }
-    std::process::exit(RESTART_STATUS)
+    crate::daemon_log::exit(RESTART_STATUS)
 }
 
 /// Executes each request this host has not answered and answers `update.result`. Once the binary

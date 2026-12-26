@@ -25,6 +25,7 @@ import {setCard, useAnswers, useKept, retakeAsk} from './inboxStore.ts';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
+import {useInboxGoals} from './Late.tsx';
 import {Answered, AskerMark, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
   useCardGuards, WhyYou} from './tabs/Inbox.tsx';
 
@@ -32,11 +33,11 @@ const short = (id: string) => id.split('/').pop() ?? id;
 const ago = (since: string, skew: number) => age(Date.now() + skew - Date.parse(since));
 const href = (id: string) => `#inbox/${encodeURIComponent(id)}`;
 
-/** Whether the list is the history entry behind the page shown. */
-let isFromList = false;
-addEventListener('hashchange', event => (isFromList = new URL(event.oldURL).hash === '#inbox'));
-/** To the list: back to it when it is behind, so Back does not return to the question. */
-const toList = () => (isFromList ? history.back() : location.replace('#inbox'));
+/** Whether the history entry behind is where the question was opened: the list, or a goal. */
+let isBehind = false;
+addEventListener('hashchange', event => (isBehind = /^#(inbox$|goals\/)/.test(new URL(event.oldURL).hash)));
+/** Back there when it is behind, so Back does not return to the question; else to the list. */
+const toList = () => (isBehind ? history.back() : location.replace('#inbox'));
 
 type Props = {board: Board; token: string; skew: number; askedAt: number};
 
@@ -106,7 +107,8 @@ function Agents({board, skew}: {board: Board; skew: number}) {
   );
 }
 
-export function PhoneList({board, skew, askedAt}: Props) {
+export function PhoneList({board, token, skew, askedAt}: Props) {
+  const onGoals = useInboxGoals(board, token, skew);
   const mine = useAnswers();
   const actions = useActions();
   const kept = useKept();
@@ -117,7 +119,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
   const {live, sent} = inboxItems(all, '', Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const heading = (item: Item) => headingFor(item, board).heading;
   const {now, later, gone} = inboxOrder(live);
-  const isEmpty = !!board.given && !live.length && !sent.length;
+  const isEmpty = !!board.given && !live.length && !sent.length && !onGoals.count;
   const open = (items: Item[]) => items.filter(i => !folded(i, mine[i.id]));
   const waiting = open(live).length;
   const rows = (items: Item[]) =>
@@ -166,7 +168,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
       {isEmpty ? (
         <Text type="supporting" color="secondary" display="block" justify="center">No questions for you right now.</Text>
       ) : (
-        !waiting && <Text color="secondary">Nothing is waiting for you.</Text>
+        !waiting && !onGoals.waiting && !onGoals.proposed && <Text color="secondary">Nothing is waiting for you.</Text>
       )}
       {groups.map(
         ([title, items, mark]) =>
@@ -176,6 +178,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
             </Group>
           ),
       )}
+      {onGoals.sections}
       {(sent.some(item => !folded(item, mine[item.id]) && mine[item.id]?.phase !== 'failed') || !!board.given?.chats?.answered.length) && (
         <Heading level={5} accessibilityLevel={2} color="secondary">Answered</Heading>
       )}
@@ -195,7 +198,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
         ))}
       {board.given?.chats?.answered.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={retakeAsk} />)}
       <Agents board={board} skew={skew} />
-      {board.given && <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} />}
+      {board.given && <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} under={onGoals.under} />}
     </VStack>
   );
 }

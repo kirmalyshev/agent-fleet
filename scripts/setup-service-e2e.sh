@@ -65,8 +65,6 @@ first() {
   /usr/local/bin/agent-fleet role me root-coordinator
   [ -e "$HOME/spawned" ] && return
   : >"$HOME/spawned"
-  f="$HOME/.config/agent-fleet/fleet.toml"
-  { echo 'max_load_per_core = 1000'; /usr/bin/cat "$f"; } >"$f.new" && /usr/bin/mv "$f.new" "$f"
   /usr/local/bin/agent-fleet spawn o/r --title "First agent"
 }
 box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
@@ -99,7 +97,9 @@ user 'git config --global core.sshCommand /home/u/ssh-here && git config --globa
   git init -q --bare -b main origin.git && git init -q -b main repo &&
   git -C repo remote add origin git@github.com:o/r.git &&
   git -C repo commit -q --allow-empty -m one && git -C repo push -q -u origin main'
-user 'agent-fleet init >/dev/null && sed -i "1i mux = \"tmux\"" .config/agent-fleet/fleet.toml'
+# A busy machine under the container queues a spawn, the coordinator's own included.
+user 'agent-fleet init >/dev/null &&
+  sed -i "1i mux = \"tmux\"\nmax_load_per_core = 1000" .config/agent-fleet/fleet.toml'
 
 fail() { echo "setup-service-e2e: $1" >&2; exit 1; }
 units="agent-fleet-hub agent-fleet-host agent-fleet-tmux"
@@ -266,4 +266,31 @@ cat "$out"
 for unit in $units; do
   user "test ! -e .config/systemd/user/$unit.service" || fail "$unit is still there"
 done
+
+echo "== --remove with yes, the coordinator that setup started up"
+user 'cd repo && agent-fleet setup --service --agreed services --program claude </dev/null' >"$out" ||
+  { cat "$out"; fail "setup --service after --remove failed"; }
+active
+# Its question takes a terminal: a tmux server of the person's own.
+user 'tmux -L person -f /dev/null new-session -d -x 200 -y 2000 -s p "bash --norc"'
+user 'tmux -L person send-keys -t p -l "agent-fleet setup --remove; echo ended-\$?"'
+user 'tmux -L person send-keys -t p Enter'
+screen() { user 'tmux -L person capture-pane -p -J -t p'; }
+soon() {
+  for _ in $(seq 90); do screen | grep -q "$1" && return 0; sleep 1; done
+  screen
+  fail "never $2"
+}
+soon "Close it (yes/no)" "asked"
+user 'tmux -L person send-keys -t p -l yes'
+user 'tmux -L person send-keys -t p Enter'
+soon "^ended-" "ended"
+screen | grep -v '^$'
+screen | grep -q "^ended-0" || fail "--remove with yes failed"
+screen | grep -q "closed the coordinator's pane" || fail "the coordinator was not closed"
+for unit in $units; do
+  user "test ! -e .config/systemd/user/$unit.service" || fail "$unit is still there"
+done
+! user 'tmux -L agent-fleet-default list-sessions' >/dev/null 2>&1 || fail "a tmux server is left"
+user 'tmux -L person kill-server'
 echo "setup-service-e2e: ok"

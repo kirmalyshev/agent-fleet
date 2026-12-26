@@ -12,7 +12,9 @@ fn for_the_person(instance: &str) -> String {
         "\nInstalling for somebody? Bring them to the web board, not the TUI. Tell them:\n  \
          1. The board: run `agent-fleet ui` for them: on their computer it opens their browser, signed \
          in, and prints no token. Do not hand over the bare address of `agent-fleet ui --url`: that \
-         page asks for a token.\n  \
+         page asks for a token. Where you cannot open the board for them, give them the address of \
+         `agent-fleet ui --link`, to open on the computer where the fleet runs: it works once, for \
+         10 minutes.\n  \
          2. Inbox: agents ask you their questions there.\n  \
          3. Panes: you talk to the coordinator and the leads there.\n  \
          4. An agent on an issue, from a herdr pane in the repository's checkout: \
@@ -712,9 +714,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         // CI is also read of what this machine's host serves by its `--repo` flag (#2012): the
         // coordinator hears of its red main and slow checks. Its PRs are nothing to wake for.
         let mine = crate::fleet_config::registered(&dir)?;
-        let slugs: Vec<String> = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir)?
-            .into_keys()
-            .collect();
+        let checkouts = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir)?;
+        let slugs: Vec<String> = checkouts.keys().cloned().collect();
         let watch = crate::fleet_config::watch_prs(&dir);
         let mut listed = tick::list_watched(&gh, &state, slugs, &watch).await;
         let others = listed.split_off(|slug| !mine.contains_key(slug));
@@ -757,7 +758,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             .flat_map(|(repo, prs)| prs.iter().map(move |pr| ci_time::Green { repo, pr }))
             .collect();
         if !*dry_run && replica.is_none() {
-            ci_time::attach(&gh, &dir, &state, &greens, &mut observed.0).await;
+            ci_time::attach(&gh, &dir, &checkouts, &state, &greens, &mut observed.0).await;
             timed = greens.iter().map(|g| g.pr.head.clone()).collect();
         }
         let spooled = tick::spooled_tells(&ctx.paths.spool());
@@ -982,7 +983,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         .collect();
     let mut ends: Vec<_> = ended.iter().map(|e| e.state.clone()).collect();
     // Only what was asked of the hub's state is ended, so this is no dry run and no replica.
-    ci_time::attach(&gh, &dir, &state, &greens, &mut ends).await;
+    let checkouts = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir).unwrap_or_default();
+    ci_time::attach(&gh, &dir, &checkouts, &state, &greens, &mut ends).await;
     observed.extend(ends);
     let host = Actor {
         kind: ActorKind::Host,

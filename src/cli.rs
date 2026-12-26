@@ -55,6 +55,9 @@ pub(crate) struct Cli {
         default_value = "default"
     )]
     pub(crate) project: String,
+    /// `--project` was typed: `default` and the variable are not the writer's word for one.
+    #[arg(skip)]
+    pub(crate) project_given: bool,
     /// This machine's name in agent and host ids; `agent-fleet host` and the CLI must agree on it
     /// [default: the system hostname].
     #[arg(long, global = true, env = "AGENT_FLEET_HOST")]
@@ -277,6 +280,11 @@ pub(crate) enum Cmd {
         /// The hub's port on this machine, when the usual one (7710) is taken.
         #[arg(long)]
         port: Option<u16>,
+        /// On trial, may change or go away: only give the person's own chats the skill `fleet`
+        /// (Claude Code, Codex), or with `--remove` take only it away. Works on any fleet and
+        /// touches nothing else.
+        #[arg(long, conflicts_with_all = ["guide", "check", "repo", "checkout", "no_forge", "program", "session", "port", "agreed", "service"])]
+        chat_skill: bool,
         /// What the person said yes to; repeatable. Recorded with the time and version. setup
         /// knows it only from whoever passes this: it cannot prove that a person said it.
         #[arg(long, value_enum, conflicts_with_all = ["check", "remove"])]
@@ -1045,9 +1053,18 @@ pub(crate) enum Cmd {
 /// Taking a found T3 Code chat into the fleet, and giving it back (#2193).
 #[derive(clap::Args, Debug)]
 pub(crate) struct FoundChange {
-    /// Take this chat in, by its id. It needs every option below, and the person's yes: a card
-    /// for them whose text holds this line, answered `Take them in`:
-    /// `take <id> started <time> as <name> repo <owner/repo> profile <profile> lead <agent>`.
+    /// Ask the person about chats to take in: raises the card under this task, which says what
+    /// changes for them. Then `--take` each line on its yes.
+    #[arg(long, value_name = "TASK", requires = "chat", conflicts_with_all = ["take", "release"])]
+    pub propose: Option<String>,
+    /// With `--propose`, once for each chat: `<id> <started> <name> <owner/repo> <profile> <lead>`.
+    /// `<id>` and `<started>` are `id` and `since` of `--json`; `<name>` a short new agent name
+    /// from the title; `<profile>` one of the repository's fleet.toml; `<lead>` a lead that is up,
+    /// or the coordinator. The task is one of yours (`task add` makes one).
+    #[arg(long, value_name = "LINE", requires = "propose")]
+    pub chat: Vec<String>,
+    /// Take this chat in, by its id. It needs every option below, and the person's yes: the card
+    /// of `--propose` that names it, answered `Take them in`.
     #[arg(long, requires_all = ["started", "name", "repo", "profile", "lead", "card"])]
     pub take: Option<String>,
     /// When the chat started, as `found --json` says it.
@@ -1066,7 +1083,7 @@ pub(crate) struct FoundChange {
     #[arg(long, requires = "take")]
     pub card: Option<String>,
     /// The host session it is an agent of; default: its lead's, on this machine.
-    #[arg(long, requires = "take")]
+    #[arg(long)]
     pub session: Option<String>,
     /// Give the taken chat of this name back. The chat itself is not touched.
     #[arg(long, conflicts_with = "take")]
@@ -1231,11 +1248,14 @@ pub(crate) enum RepoCmd {
 #[derive(Subcommand)]
 pub(crate) enum GoalCmd {
     /// Write down a goal: a lead, the coordinator or the person.
+    ///
+    /// Without --project: the project of your open work, else of this folder's repository. The
+    /// coordinator writes a goal for a lead, so only a connected repository's folder says it.
     Add {
         name: String,
-        /// What should be true, in one or two sentences.
+        /// What should be true, in one or two sentences (at most 500 characters).
         text: String,
-        /// How we will know it.
+        /// How we will know it (at most 500 characters).
         #[arg(long)]
         known: Option<String>,
         /// For work that was open already: the person accepts it or not. The coordinator only.
@@ -1245,24 +1265,42 @@ pub(crate) enum GoalCmd {
         /// it: without it the goal waits for the person's yes.
         #[arg(long)]
         re: Option<String>,
+        /// Take a typed --project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
     },
     /// Give a goal to a lead.
     Give { goal: String, agent: String },
+    /// Move a goal to another project: its lead or the coordinator.
+    Move {
+        goal: String,
+        /// At most 100 characters.
+        project: String,
+        /// Take a project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
+    },
     /// Say you work to this version of the goal's words: its lead.
     Confirm { goal: String, version: u32 },
     /// One line on where the goal stands: its lead.
-    Said { goal: String, text: String },
+    Said {
+        goal: String,
+        /// At most 300 characters.
+        text: String,
+    },
     /// New words for a goal, on the version you read. Where the words are the person's, this
     /// asks them; else its lead changes them.
     #[command(group = clap::ArgGroup::new("new").required(true).multiple(true))]
     Change {
         goal: String,
         version: u32,
+        /// At most 500 characters.
         #[arg(long, group = "new")]
         text: Option<String>,
-        /// How we will know it; empty takes it away.
+        /// How we will know it; empty takes it away (at most 500 characters).
         #[arg(long, group = "new")]
         known: Option<String>,
+        /// At most 500 characters.
         #[arg(long)]
         why: String,
     },
@@ -1270,23 +1308,29 @@ pub(crate) enum GoalCmd {
     Close {
         goal: String,
         version: u32,
-        /// One thing that was reached; repeat for several.
+        /// One thing that was reached; repeat for several (at most 10, each at most 200
+        /// characters).
         #[arg(long, required = true)]
         reached: Vec<String>,
-        /// What is left, if anything.
+        /// What is left, if anything (at most 500 characters).
         #[arg(long)]
         left: Option<String>,
     },
     /// Take back your proposal to close: the goal is open again.
-    Return { goal: String, why: Option<String> },
+    Return {
+        goal: String,
+        /// At most 500 characters.
+        why: Option<String>,
+    },
     /// Say the goal waits for something no agent is on: its lead.
     Wait {
         goal: String,
+        /// At most 500 characters.
         what: String,
-        /// `operator`, or a name in words.
+        /// `operator`, or a name in words (at most 100 characters).
         #[arg(long)]
         on: String,
-        /// `owner/repo#n`: the wait ends with the pull request.
+        /// `owner/repo#n`: the wait ends with the pull request (at most 100 characters).
         #[arg(long)]
         pr: Option<String>,
     },
@@ -1738,6 +1782,36 @@ mod tests {
         accepted(start.into_iter().chain(used).collect());
     }
 
+    /// #2192: `setup --chat-skill` writes the skill and nothing else, so no other flag of setup
+    /// but `--remove` goes with it, where it would be dropped unsaid.
+    #[test]
+    fn chat_skill_takes_no_flag_of_setup_but_remove() {
+        let cli = Cli::command();
+        let setup = cli.find_subcommand("setup").expect("setup");
+        let parsed = |more: &[String]| {
+            let line = ["agent-fleet", "setup", "--chat-skill"].map(String::from);
+            Cli::try_parse_from(line.iter().chain(more))
+        };
+        assert!(parsed(&["--remove".into()]).is_ok());
+        for arg in setup.get_arguments() {
+            let Some(flag) = arg.get_long() else { continue };
+            if ["chat-skill", "remove"].contains(&flag) {
+                continue;
+            }
+            let mut more = vec![format!("--{flag}")];
+            if arg.get_action().takes_values() {
+                let values = arg.get_possible_values();
+                more.push(values.first().map_or("1", |v| v.get_name()).to_string());
+            }
+            let refused = parsed(&more).err().map(|e| e.kind());
+            assert_eq!(
+                refused,
+                Some(clap::error::ErrorKind::ArgumentConflict),
+                "--{flag}"
+            );
+        }
+    }
+
     #[test]
     fn each_command_and_flag_of_the_setup_guide_exists() {
         let guide = cli::onboard::GUIDE;
@@ -1762,7 +1836,8 @@ mod tests {
             let known = global || flags.iter().any(|f| f == flag);
             assert!(known, "{flag} is no flag of setup");
         }
-        for flag in &flags {
+        // On trial (#2192): setting up does not offer it, so the guide says nothing of it.
+        for flag in flags.iter().filter(|f| *f != "--chat-skill") {
             assert!(guide.contains(flag.as_str()), "the guide leaves out {flag}");
         }
     }

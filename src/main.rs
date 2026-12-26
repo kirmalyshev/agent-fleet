@@ -24,6 +24,7 @@ mod client;
 mod cmdline;
 mod comeback;
 mod context_snapshot;
+mod daemon_log;
 mod dev;
 mod devin;
 mod did;
@@ -63,6 +64,7 @@ mod pane_shell;
 mod platform;
 mod pr_lifecycle;
 mod presence;
+mod prices;
 mod program;
 mod proof;
 mod provider;
@@ -79,12 +81,14 @@ mod repo_scripts;
 mod restart;
 mod retire;
 mod retire_state;
+mod returns;
 mod review;
 mod right;
 mod room;
 mod rotate;
 mod run_mode;
 mod scan;
+mod scan_held;
 mod scorecard;
 mod scratch_host;
 mod seat;
@@ -207,6 +211,8 @@ fn main() -> Result<()> {
     unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    cli.project_given =
+        matches.value_source("project") == Some(clap::parser::ValueSource::CommandLine);
     // An agent in a chat has no pane to name its session: the chat's file does, for every
     // command that asks the environment.
     if let Ok(paths) = Paths::resolve(&cli.instance) {
@@ -235,7 +241,9 @@ fn main() -> Result<()> {
             }
         }
     }
-    run(matches, cli)
+    // A daemon's last lines reach its old output, however it ends.
+    let _log = daemon_log::AtEnd;
+    run(matches, cli).inspect_err(daemon_log::failed)
 }
 
 #[tokio::main]
@@ -505,9 +513,18 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         cli::onboard::guide();
         return Ok(());
     }
+    if let Cmd::Setup {
+        chat_skill: true,
+        remove,
+        ..
+    } = &cli.cmd
+    {
+        return cli::onboard::chat_skill(&cli.instance, *remove);
+    }
     // Before the context: no data dir is made before `setup` changes something.
     if let Cmd::Setup {
         guide: _,
+        chat_skill: _,
         check,
         remove,
         repo,
@@ -581,6 +598,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 println!("ok: {} events", hub::check(&db, &ctx.paths.hub_tokens())?);
                 return Ok(());
             }
+            // Started by a limited agent's command, the hub would end with it (#2216).
+            limits::leave("hub", &ctx.paths.dir);
+            log_to_file("hub", &ctx);
             let token_file = ctx
                 .cli
                 .token_file
@@ -595,8 +615,6 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 );
             }
             let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
-            // Started by a limited agent's command, the hub would end with it (#2216).
-            limits::leave("hub", &ctx.paths.dir);
             // A broken fleet.toml never keeps the hub down: the switch is off then.
             let switches = match crate::fleet_config::machine_dir(&ctx.cli.instance)
                 .map(|d| crate::fleet_config::hub_config(&d))
@@ -670,6 +688,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // Before the host hides itself: after that it cannot set its own score (#2216).
             limits::leave("host", &ctx.paths.dir);
             hostseal::adopt();
+            log_to_file("host", &ctx);
             let config_dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
             let kind = match &config_dir {
                 Some(d) => crate::fleet_config::mux_kind(d)?,
@@ -841,13 +860,17 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     let Some(repo) = here else {
                         bail!("not in a git checkout");
                     };
-                    // No GitHub origin: there is no pull request to show beside an agent.
-                    let prs = crate::fleet_config::slug_of(&repo).map_or_else(Vec::new, |slug| {
-                        prs::open_prs(&slug, false).unwrap_or_else(|e| {
-                            eprintln!("agent-fleet: gh failed, PRs unknown: {e:#}");
+                    // A repository GitHub does not name is known by its `[repos]` entry; with
+                    // neither there is no pull request to show beside an agent.
+                    let name = crate::fleet_config::slug_of(&repo)
+                        .or_else(|| worktree::name_of(&registered, &repo));
+                    let prs = match name {
+                        Some(slug) => prs::open_prs(&slug, false).await.unwrap_or_else(|e| {
+                            eprintln!("agent-fleet: PRs unknown: {e:#}");
                             Vec::new()
-                        })
-                    });
+                        }),
+                        None => Vec::new(),
+                    };
                     let repo = repo.to_string_lossy();
                     print!(
                         "{}",
@@ -855,13 +878,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     );
                 }
                 dev::Cmd::Prs => {
-                    let repos: Vec<_> = worktree::repos(registered, &s, &host, here, None)?
-                        .into_iter()
-                        .map(|(slug, dir)| {
-                            let prs = prs::open_prs(&slug, true);
-                            (slug, dir, prs)
-                        })
-                        .collect();
+                    let found = worktree::repos(registered, &s, &host, here, None)?;
+                    let mut repos = Vec::new();
+                    for (slug, dir) in found {
+                        let prs = prs::open_prs(&slug, true).await;
+                        repos.push((slug, dir, prs));
+                    }
                     print!("{}", prs::prs(&s, &host, &repos, colour));
                 }
                 _ => unreachable!("dev::run runs the rest"),
@@ -930,6 +952,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         ),
         Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
         Cmd::Found { json, change } => {
+            if let Some(task) = &change.propose {
+                let session = change.session.as_deref();
+                return cli::found::take::propose(&ctx, task, &change.chat, session).await;
+            }
             return match (&change.take, &change.release) {
                 (Some(_), _) => cli::found::take::take(&ctx, change).await,
                 (_, Some(name)) => cli::found::take::release(&ctx, name).await,
@@ -1062,7 +1088,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if *tokens {
                 let state = client.state().await?;
                 let days = since.map_or(14, |s| s.unsigned_abs().div_ceil(86_400));
-                let v = tokens::report::report(&state, chrono::Utc::now().date_naive(), days);
+                let own = match fleet_config::machine_dir(&ctx.cli.instance) {
+                    Some(dir) => fleet_config::prices_override(&dir)?,
+                    None => None,
+                };
+                let prices = prices::Table::load(own)?;
+                let today = chrono::Utc::now().date_naive();
+                let v = tokens::report::report(&state, today, days, Some(&prices));
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 } else {
@@ -1275,6 +1307,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     }),
             );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
+            let host = ctx.host_name();
+            let scanned = state.hosts.get(&host).and_then(|h| h.scanned_at);
+            f.extend(scan_held::findings(&ctx.paths.dir, &host, scanned, now));
             let kept = ctx.paths.dir.join(retire::KEPT_DIR);
             f.extend(doctor::bundle_findings(&ctx.host_name(), &kept));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
@@ -1294,6 +1329,22 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 f.extend(doctor::context_findings(&state, t));
             }
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
+                let onedev = forge::onedev_findings(&d).await;
+                f.extend(onedev.into_iter().map(|(broken, subject, detail)| {
+                    if broken {
+                        doctor::Finding {
+                            kind: "forge-broken",
+                            subject,
+                            detail,
+                        }
+                    } else {
+                        doctor::Finding {
+                            kind: "forge",
+                            subject,
+                            detail,
+                        }
+                    }
+                }));
                 f.extend(doctor::idle_findings(&d));
                 f.extend(doctor::lead_findings(
                     &state,
@@ -1890,6 +1941,25 @@ fn up_named(s: &State, name: &str) -> Result<String> {
     }
 }
 
+/// The daemon's output goes to its own file from here on, when `[log]` says so. A fault in that
+/// is said, and the daemon goes on as it was.
+fn log_to_file(what: &str, ctx: &Ctx) {
+    let Some(dir) = fleet_config::machine_dir(&ctx.cli.instance) else {
+        return;
+    };
+    let on = fleet_config::log_config(&dir).and_then(|c| {
+        if c.file {
+            let max = c.max_mb.max(1) << 20;
+            let keep = std::time::Duration::from_secs(c.keep_days.max(1) * 24 * 3600);
+            daemon_log::start(what, &ctx.paths.dir, max, keep)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = on {
+        eprintln!("agent-fleet {what}: [log]: {e:#}; going on without the file");
+    }
+}
+
 /// One tell to the root coordinator per PR while it is unanswered; the result is a detail suffix.
 async fn tell_root(ctx: &Ctx, s: &state::State, key: &str, text: &str) -> String {
     let Some(root) = orphanpr::root_of(s) else {
@@ -1938,6 +2008,70 @@ fn write_script(path: &std::path::Path, body: &str) {
         .unwrap()
         .success();
     assert!(ok, "write {}", path.display());
+}
+
+/// Whether a process has ended: no such pid, or a zombie its parent has yet to reap. Asked of
+/// `kill` and `ps`, which answer on every system the tests run on.
+#[cfg(test)]
+fn gone(pid: u32) -> bool {
+    // SAFETY: signal 0 only probes.
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    }
+    let state = ps(pid, "stat=");
+    // Nothing: it was reaped since the probe.
+    state.is_empty() || state.starts_with('Z')
+}
+
+#[cfg(test)]
+fn ps(pid: u32, columns: &str) -> String {
+    let out = std::process::Command::new("ps")
+        .args(["-o", columns, "-p", &pid.to_string()])
+        .output()
+        .expect("ps runs");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Waits until a killed process is [`gone`]. A loaded machine can take seconds to give it the
+/// processor it needs to end (#2432).
+#[cfg(test)]
+#[track_caller]
+fn wait_gone(pid: u32) {
+    if let Err(still) = gone_within(pid, std::time::Duration::from_secs(60)) {
+        panic!("{still}");
+    }
+}
+
+#[cfg(test)]
+fn gone_within(pid: u32, bound: std::time::Duration) -> Result<(), String> {
+    let since = std::time::Instant::now();
+    while !gone(pid) {
+        if since.elapsed() > bound {
+            return Err(format!(
+                "{pid} still runs after {:?} (pid, parent, state, nice, waits in, command): {}",
+                since.elapsed(),
+                ps(pid, "pid=,ppid=,stat=,ni=,wchan=,args=")
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn a_live_process_is_not_gone_and_a_killed_one_is_before_it_is_reaped() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let still = gone_within(pid, std::time::Duration::from_millis(200)).unwrap_err();
+    assert!(still.contains("sleep 30"), "{still}");
+    child.kill().unwrap();
+    wait_gone(pid);
+    child.wait().unwrap();
+    assert!(gone(pid));
 }
 
 #[cfg(test)]

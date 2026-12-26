@@ -1,6 +1,7 @@
 //! What the files of `/proc` say, and the XDG data folder. Pure.
 
 use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use super::{Glance, Memory};
@@ -147,4 +148,64 @@ pub(super) fn xdg_data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathB
     }
     let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
     Some(Path::new(&home).join(".local/share/agent-fleet"))
+}
+
+/// The user of the socket in `/proc/net/tcp` or `tcp6` whose own end is `from` and other `to`.
+pub(crate) fn socket_user(table: &str, from: SocketAddr, to: SocketAddr) -> Option<u32> {
+    let is = |hex: &str, a: SocketAddr| {
+        socket_end(hex).is_some_and(|end| end == (a.ip().to_canonical(), a.port()))
+    };
+    table.lines().skip(1).find_map(|line| {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // An ended socket has inode 0 and reads as user 0: it is nobody's.
+        let found = f.len() > 9 && f[9] != "0" && is(f[1], from) && is(f[2], to);
+        found.then(|| f[7].parse().ok())?
+    })
+}
+
+/// `0100007F:1F90`: the address in words of the machine's own byte order, then the port.
+fn socket_end(hex: &str) -> Option<(IpAddr, u16)> {
+    let (ip, port) = hex.split_once(':')?;
+    let words = ip.as_bytes().chunks(8).map(|w| {
+        let w = u32::from_str_radix(std::str::from_utf8(w).ok()?, 16).ok()?;
+        Some(w.to_ne_bytes())
+    });
+    let bytes = words.collect::<Option<Vec<_>>>()?.concat();
+    let ip = match <[u8; 4]>::try_from(bytes.as_slice()) {
+        Ok(v4) => IpAddr::from(v4),
+        Err(_) => IpAddr::from(<[u8; 16]>::try_from(bytes.as_slice()).ok()?),
+    };
+    Some((ip.to_canonical(), u16::from_str_radix(port, 16).ok()?))
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::socket_user;
+
+    #[test]
+    fn a_sockets_user_is_found_by_both_its_ends() {
+        // As a little-endian machine writes them: 127.0.0.1, then the same in IPv6 form.
+        let row = |a: &str, b: &str, user: u32, inode: u32| {
+            format!("   0: {a} {b} 01 00000000:00000000 00:00000000 00000000 {user} 0 {inode} 1\n")
+        };
+        let v4 = "header\n".to_string()
+            + &row("0100007F:9000", "0100007F:1E1E", 1001, 7)
+            + &row("0100007F:9001", "0100007F:1E1E", 0, 0);
+        let v6 = "header\n".to_string()
+            + &row(
+                "0000000000000000FFFF00000100007F:9002",
+                "0000000000000000FFFF00000100007F:1E1E",
+                1002,
+                8,
+            );
+        let end = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let hub = end(0x1E1E);
+        if cfg!(target_endian = "little") {
+            assert_eq!(socket_user(&v4, end(0x9000), hub), Some(1001));
+            assert_eq!(socket_user(&v6, end(0x9002), hub), Some(1002));
+        }
+        // The other way round is the hub's own socket, and inode 0 is an ended one.
+        assert_eq!(socket_user(&v4, hub, end(0x9000)), None);
+        assert_eq!(socket_user(&v4, end(0x9001), hub), None);
+    }
 }
