@@ -852,6 +852,11 @@ command, while the unit is down.
 Put both files in `~/.config/systemd/user/`. `%h` is your home directory; take the socket and
 session from `herdr session list`.
 
+The files here and the launchd file below name `agent-fleet` as `cargo` installs it. For another
+install, put what `command -v agent-fleet` prints in its place, and its folder first in `PATH`. With
+Homebrew that is the link in `$(brew --prefix)/bin` (or `$(brew --prefix)/opt/agent-fleet/bin`),
+never the versioned `Cellar` folder behind it, which an upgrade removes.
+
 ```ini
 # agent-fleet-hub.service
 [Unit]
@@ -896,7 +901,7 @@ its agents can read, and an agent could post as the host. To close that, run the
 unit started by root. First mint the host its own token (`agent-fleet mint-token host:<name> --out
 <file>` on the hub machine; the shared token or an `agent:` token protects nothing, since every agent
 reads it, and the agents' own `token` file stays where it is). Then, as root:
-`sudo <full path of agent-fleet, e.g. $HOME/.cargo/bin/agent-fleet; sudo's secure_path drops cargo's bin> --hub <hub address> --token-file <file> host-install --user <user> -- --herdr-socket
+`sudo <full path of agent-fleet, as command -v agent-fleet prints it; sudo's secure_path drops the folders of cargo and Homebrew> --hub <hub address> --token-file <file> host-install --user <user> -- --herdr-socket
 <socket> --session <session>` (arguments after `--` are `agent-fleet host`'s; the source file must be a
 regular file owned by that user, not a symlink). It copies the token to a root-owned 0600 file, copies this binary to a
 root-owned path the unit runs as root (so nothing the agents can write ever runs as root), pins the
