@@ -683,6 +683,7 @@ mod tests {
         let now = Utc::now();
         let min = chrono::Duration::minutes;
         let seen = |read_at| SessionSeen {
+            transcript: None,
             session: "s".into(),
             program: 7,
             read_at,

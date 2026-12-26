@@ -86,6 +86,8 @@ pub struct SessionSeen {
     /// The nearest agent program the hook runs under: a `claude` an agent started itself
     /// names itself here, not the agent's.
     pub program: u32,
+    /// Where the program says it keeps this session (`transcript_path`); `None`: it did not.
+    pub transcript: Option<PathBuf>,
     pub read_at: DateTime<Utc>,
 }
 
@@ -102,6 +104,7 @@ pub fn read_session(data_dir: &Path, agent: &str) -> Option<SessionSeen> {
     Some(SessionSeen {
         session: v["session"].as_str()?.to_string(),
         program: v["program"].as_u64()?.try_into().ok()?,
+        transcript: v["transcript"].as_str().map(PathBuf::from),
         read_at: serde_json::from_value(v["read_at"].clone()).ok()?,
     })
 }
@@ -124,8 +127,11 @@ pub fn store_session(
     let had = std::fs::read_to_string(session_file(data_dir, agent))
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+    let transcript = input["transcript_path"].as_str();
     if had.is_some_and(|v| {
         v["session"] == session
+            // One an older build wrote gets the path at once.
+            && v["transcript"].as_str() == transcript
             && serde_json::from_value::<DateTime<Utc>>(v["read_at"].clone())
                 .is_ok_and(|at| now - at < SESSION_AGAIN)
     }) {
@@ -136,11 +142,14 @@ pub fn store_session(
     if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let body = match program() {
-        Some(program) => json!({ "read_at": now, "session": session, "program": program }),
-        // Nobody to name: an older word must not stand for this session.
-        None => json!({ "read_at": now, "session": session }),
-    };
+    let mut body = json!({ "read_at": now, "session": session });
+    // Nobody to name: an older word must not stand for this session.
+    if let Some(program) = program() {
+        body["program"] = program.into();
+    }
+    if let Some(path) = transcript {
+        body["transcript"] = path.into();
+    }
     let tmp = file.with_extension("session-tmp");
     if std::fs::write(&tmp, body.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, file);
@@ -187,5 +196,22 @@ mod session_tests {
         store_session(d.path(), "agent:h/s/a", &answered, || None);
         assert!(read_session(d.path(), "agent:h/s/a").is_none());
         store_session(d.path(), "agent:h/s/a", &answered, || unreachable!());
+    }
+
+    #[test]
+    fn the_transcript_path_is_kept_and_an_older_file_gets_it_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let old = json!({ "session_id": "A" });
+        store_session(d.path(), "agent:h/s/a", &old, || Some(7));
+        assert_eq!(
+            read_session(d.path(), "agent:h/s/a").unwrap().transcript,
+            None
+        );
+        // Within the minute: written for the path alone.
+        let new = json!({ "session_id": "A", "transcript_path": "/p/A.jsonl" });
+        store_session(d.path(), "agent:h/s/a", &new, || Some(7));
+        let seen = read_session(d.path(), "agent:h/s/a").unwrap();
+        assert_eq!(seen.transcript, Some("/p/A.jsonl".into()));
+        store_session(d.path(), "agent:h/s/a", &new, || unreachable!());
     }
 }

@@ -42,6 +42,8 @@ pub(crate) struct Facts<'a> {
     pub(crate) profile: Option<String>,
     /// Whether its program has a way to resume a session.
     pub(crate) resumes: bool,
+    /// Whether its session's transcript is there to resume; `None`: not known.
+    pub(crate) transcript: Option<bool>,
     /// The coordinator's seat; asked for an agent started from `[coordinator]` only.
     pub(crate) seat: MayStart,
     pub(crate) runs: Runs,
@@ -115,6 +117,9 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
     }
     if !f.resumes {
         return Cannot(format!("{} cannot resume a session", record.kind));
+    }
+    if f.transcript == Some(false) {
+        return Cannot("its session has no transcript (one with no first message yet has none), so it cannot be resumed".into());
     }
     if record.mux != "herdr" {
         return Cannot(format!("on {} a return is not built yet", record.mux));
@@ -211,6 +216,7 @@ mod tests {
             profile: None,
             resumes: true,
             seat: MayStart::Yes,
+            transcript: None,
             runs: Runs::No,
             moved: false,
             spot: Spot::Shell,
@@ -308,6 +314,25 @@ mod tests {
             ..facts(&coordinator)
         };
         assert_eq!(decide(&unread), Verdict::Cannot("bad seat".into()));
+    }
+
+    #[test]
+    fn a_session_without_a_transcript_is_held() {
+        let ok = of(|_| {});
+        let said = |transcript, runs| {
+            decide(&Facts {
+                transcript,
+                runs,
+                ..facts(&ok)
+            })
+        };
+        assert!(matches!(said(Some(false), Runs::No), Verdict::Cannot(why)
+            if why.contains("has no transcript")));
+        for found in [None, Some(true)] {
+            assert_eq!(said(found, Runs::No), Verdict::Back(Way::SamePane));
+        }
+        // One that runs has its conversation, whatever the disk says.
+        assert_eq!(said(Some(false), Runs::Yes), Verdict::Back(Way::Runs));
     }
 
     #[test]
