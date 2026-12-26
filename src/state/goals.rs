@@ -969,6 +969,11 @@ impl State {
             {
                 Some(format!("{} is no lead: a goal is given to a lead", d.lead))
             }
+            Known::GoalWaitAdded(d)
+                if (self.goals.get(&d.goal)).is_some_and(|g| g.waits.len() >= MAX_WAITS) =>
+            {
+                Some(format!("{} has {MAX_WAITS} open waits already", d.goal))
+            }
             _ => None,
         }
     }
@@ -1023,6 +1028,9 @@ impl State {
 }
 
 /// The roles that answer for goals below the coordinator.
+/// The most open waits of one goal.
+const MAX_WAITS: usize = 20;
+
 pub(crate) fn is_lead_level(level: Level) -> bool {
     matches!(level, Level::DomainLead | Level::ImplementationLead)
 }
