@@ -76,6 +76,10 @@ pub struct Slower<'a> {
 /// of those before counts: a rare one has no median to compare. Its run counts where it is no
 /// longer than the head's checks, as a longer one is nothing they waited for. A required job is
 /// not marked, so an optional one on most heads and shorter than the checks counts too.
+///
+/// A job explains the growth only if it takes longer now than the longest job of a head did
+/// before: a shorter one ends before the checks of before would have, whatever it grew by. One
+/// that runs on some heads and is skipped on others jumps between two times and is such a one.
 #[derive(Debug, PartialEq)]
 pub enum Why<'a> {
     /// The job whose median grew most, by half of the growth or more.
@@ -132,13 +136,27 @@ fn why<'a>(recent: &'a [CiRun], base: &[CiRun], growth: u64) -> Option<Why<'a>> 
         .filter(|j| usual(recent, j).is_some())
         .partition(|j| usual(base, j).is_some());
     let new: std::collections::BTreeSet<&'a str> = new;
+    // The median of the longest run each head waited for, of the jobs `counts` takes.
+    let longest = |runs: &[CiRun], counts: &dyn Fn(&str) -> bool| {
+        median(
+            runs.iter()
+                .filter_map(|r| {
+                    let taken = r.times.jobs.iter().filter(|(j, _)| counts(j.as_str()));
+                    taken.map(|(_, s)| *s).filter(|s| *s <= r.times.secs).max()
+                })
+                .collect(),
+        )
+    };
+    // Any name: a longest job since renamed or removed still says how long the checks ran.
+    let ends = longest(base, &|_| true)?;
     let grew = jobs
         .iter()
         .filter_map(|j| {
             let now = usual(recent, j)?;
             let on = now.len();
-            let more = median(now)?.checked_sub(median(usual(base, j)?)?)?;
-            Some((*j, more, on))
+            let now = median(now)?;
+            let more = now.checked_sub(median(usual(base, j)?)?)?;
+            (now > ends).then_some((*j, more, on))
         })
         .max_by_key(|(_, more, _)| *more);
     let new = new
@@ -153,27 +171,15 @@ fn why<'a>(recent: &'a [CiRun], base: &[CiRun], growth: u64) -> Option<Why<'a>> 
     let grew = grew.filter(|(_, more, _)| explains(*more));
     match (grew, new) {
         (grew, Some((name, secs, on)))
-            if explains(secs) && grew.is_none_or(|(_, more, _)| secs > more) =>
+            if explains(secs) && secs > ends && grew.is_none_or(|(_, more, _)| secs > more) =>
         {
             return Some(Why::New { name, secs, on });
         }
         (Some((name, more, on)), _) => return Some(Why::Job { name, more, on }),
         _ => {}
     }
-    let longest = |runs: &[CiRun]| {
-        median(
-            runs.iter()
-                .filter_map(|r| {
-                    let ran = |j: &&str| r.times.jobs.get(*j).copied();
-                    jobs.iter()
-                        .filter_map(ran)
-                        .filter(|s| *s <= r.times.secs)
-                        .max()
-                })
-                .collect(),
-        )
-    };
-    let jobs_more = longest(recent)?.saturating_sub(longest(base)?);
+    let common = |j: &str| jobs.contains(j);
+    let jobs_more = longest(recent, &common)?.saturating_sub(longest(base, &common)?);
     Some(Why::Other { jobs_more, new })
 }
 
@@ -421,6 +427,33 @@ mod tests {
         assert_eq!(
             said(&h),
             "the jobs themselves +14 s; the rest is waiting, for a machine or for another job"
+        );
+    }
+
+    /// The second tell: a job that is skipped or runs in full, by what a PR touches, grew most
+    /// by its median and still ended well before `test`.
+    #[test]
+    fn a_job_shorter_than_the_longest_was_is_not_why_the_checks_end_later() {
+        let mut h = CiHistory::default();
+        let skipped = [("test", 164), ("clippy", 86), ("web", 6)];
+        feed_jobs(&mut h, 0, 60, 193, &skipped);
+        let full = [("test", 153), ("clippy", 94), ("web", 102)];
+        feed_jobs(&mut h, 100, 9, 297, &full);
+        feed_jobs(&mut h, 109, 1, 297, &skipped);
+        assert_eq!(
+            said(&h),
+            "the jobs themselves +0 s; the rest is waiting, for a machine or for another job"
+        );
+    }
+
+    #[test]
+    fn a_renamed_longest_job_leaves_the_time_to_beat_as_it_was() {
+        let mut h = CiHistory::default();
+        feed_jobs(&mut h, 0, 60, 196, &[("test", 161), ("clippy", 87)]);
+        feed_jobs(&mut h, 100, 10, 297, &[("unit", 150), ("clippy", 140)]);
+        assert_eq!(
+            said(&h),
+            "the jobs themselves +53 s; unit is new, 150 s, on 10 of 10"
         );
     }
 

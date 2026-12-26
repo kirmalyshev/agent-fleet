@@ -406,7 +406,7 @@ export function Frame({
       <VersionSaid version={version} />
       <BoardKeys board={live.data} views={VIEWS} onAppearance={onAppearance} onSignOut={onSignOut} />
       {/* Keyed, so a change of tab closes its window. */}
-      {live.data?.given && <StartNew key={tab} given={live.data.given} skew={live.skew} isPromptPage={isPromptPage} />}
+      {live.data?.given && <StartNew key={tab} given={live.data.given} isPromptPage={isPromptPage} />}
       <HasStart.Provider value={!!live.data?.given && !isPromptPage}>
         <Body
           tab={tab}

@@ -1,5 +1,6 @@
 // The Inbox on a phone (#1504): a list, and one question a screen at the card's own address,
 // `#inbox/<id>`. The same board, presses and drafts as the cards of a wide screen.
+import {ChatAnswered} from './FromChats.tsx';
 import {useLayoutEffect, useRef, type ReactNode} from 'react';
 import {FirstSteps} from './FirstSteps.tsx';
 import {firstSteps} from './firstSteps.ts';
@@ -14,13 +15,13 @@ import {Token} from '@astryxdesign/core/Token';
 import {ChevronLeft, ChevronRight} from 'lucide-react';
 import {AnswerCard} from './AnswerCard.tsx';
 import {folded} from './answers.ts';
-import {age, type Board} from './board.ts';
+import {age, hasHosts, type Board} from './board.ts';
 import {ExtLink} from './ExtLink.tsx';
-import {GiveTask} from './GiveTask.tsx';
+import {GiveTask, SentTasks} from './GiveTask.tsx';
 import {OpenPane, usePanes} from './OpenPane.tsx';
 import {PlainWords} from './PlainWords.tsx';
 import {headingOf, inboxItems, inboxOrder, isShort, refLabel, webUrl, type Item} from './inbox.ts';
-import {setCard, useAnswers, useKept} from './inboxStore.ts';
+import {setCard, useAnswers, useKept, retakeAsk} from './inboxStore.ts';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
@@ -144,7 +145,7 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
       <Heading level={1}>Inbox</Heading>
       {/* Nothing above the field but the title: with a keyboard up, Send has to stay over it. */}
       {board.given && (
-        <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} under={onGoals.under} />
+        <GiveTask given={board.given} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
       )}
       <FirstSteps board={board} hasField={isEmpty} />
       {/* What was just chosen, with its Undo, and what did not go through. */}
@@ -164,20 +165,6 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
         if (late) return <Text key={item.id} wordBreak="break-word">{late}</Text>;
         return null;
       })}
-      {sent
-        .filter(item => !folded(item, mine[item.id]) && mine[item.id]?.phase !== 'failed')
-        .map(item => (
-          <Answered
-            key={item.id}
-            item={item}
-            mine={mine[item.id]}
-            heading={heading(item)}
-            onChange={() => {
-              setCard(item.id, {isChanging: true});
-              location.hash = href(item.id);
-            }}
-          />
-        ))}
       {isEmpty ? (
         <Text type="supporting" color="secondary" display="block" justify="center">No questions for you right now.</Text>
       ) : (
@@ -192,7 +179,26 @@ export function PhoneList({board, token, skew, askedAt}: Props) {
           ),
       )}
       {onGoals.sections}
+      {(sent.some(item => !folded(item, mine[item.id]) && mine[item.id]?.phase !== 'failed') || !!board.given?.chats?.answered.length) && (
+        <Heading level={5} accessibilityLevel={2} color="secondary">Answered</Heading>
+      )}
+      {sent
+        .filter(item => !folded(item, mine[item.id]) && mine[item.id]?.phase !== 'failed')
+        .map(item => (
+          <Answered
+            key={item.id}
+            item={item}
+            mine={mine[item.id]}
+            heading={heading(item)}
+            onChange={() => {
+              setCard(item.id, {isChanging: true});
+              location.hash = href(item.id);
+            }}
+          />
+        ))}
+      {board.given?.chats?.answered.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={retakeAsk} />)}
       <Agents board={board} skew={skew} />
+      {board.given && <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} under={onGoals.under} />}
     </VStack>
   );
 }

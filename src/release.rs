@@ -24,7 +24,7 @@ const LINUX: [&str; 8] = [
     "setup-e2e",
     "binary",
 ];
-const MAC: [&str; 2] = ["build-macos", "binary-macos"];
+const MAC: [&str; 1] = ["build-macos"];
 
 #[derive(Debug)]
 pub(crate) struct Release {

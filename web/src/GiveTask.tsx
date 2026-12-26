@@ -1,29 +1,32 @@
 // The prompt for a new task (#1496), in Start new's dialog and in an empty Inbox (#1535), and the
-// tasks sent from it. A press is one of the Inbox's presses (`answers.ts`): its id, the retry and
+// list of the tasks sent. A press is one of the Inbox's presses (`answers.ts`): its id, the retry and
 // the kept text are theirs.
-import {useEffect, useRef, useState, type FocusEvent, type ReactNode} from 'react';
+import {useCallback, useEffect, useRef, useState, type FocusEvent, type ReactNode} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
 import {ChatSendButton} from '@astryxdesign/core/Chat';
 import {Icon} from '@astryxdesign/core/Icon';
-import {IconButton} from '@astryxdesign/core/IconButton';
-import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Link} from '@astryxdesign/core/Link';
+import {HStack, VStack} from '@astryxdesign/core/Layout';
 import {List, ListItem} from '@astryxdesign/core/List';
-import {StatusDot} from '@astryxdesign/core/StatusDot';
 import {Heading, Text} from '@astryxdesign/core/Text';
+import {useToast} from '@astryxdesign/core/Toast';
 import {pressId} from './answers.ts';
-import {Composer, FIELD, SentFiles} from './Attach.tsx';
-import {composed, isUploading, plain} from './attach.ts';
-import {age, type Board, type Given, type Started} from './board.ts';
+import {Composer, FIELD} from './Attach.tsx';
+import {composed, isUploading} from './attach.ts';
+import {type Board, type Given} from './board.ts';
 import {settling, type Item} from './inbox.ts';
-import {NEW_TASK, SETUP, answers, dismissTask, setCard, setFilter, taskArrived, useAnswers, useKept} from './inboxStore.ts';
-import {ArrowRight, X} from 'lucide-react';
+import {NEW_TASK, SETUP, answers, dismissTask, setCard, taskArrived, useAnswers, useKept} from './inboxStore.ts';
+import {ArrowRight} from 'lucide-react';
 import {useKeptInSight, useSeen} from './seen.ts';
-import {agentSays, startedTree, taskSays, type Says} from './started.ts';
+import {taskSays} from './started.ts';
 import {sendFromField} from './tabs/Inbox.tsx';
+import {FLUSH, ofChat, ofGiven, oneList, TaskRow, UNDER_WORDS} from './TaskRow.tsx';
 
+export const SENT = 'Sent to the coordinator. You find it at the bottom of the Inbox.';
+
+/** How many rows of the list show before 'N more'. */
+const SHOWN = 3;
 const ASKS = 'What should the fleet do?';
 const EXAMPLES = ['Build an iOS app for my recipes', 'Fix the failing tests in my-repo', 'Review the open pull requests'];
 
@@ -47,69 +50,6 @@ const SAID: Record<Given['state'], string> = {
   dead: 'Not read: the fleet handed it back as a dead letter.',
 };
 
-const dot = ({word, hue}: Says) => <StatusDot variant="neutral" label={word} style={{backgroundColor: `var(--color-icon-${hue})`, flexShrink: 0}} />;
-
-/** One agent of a task: a mark, its name, its machine and its state. */
-function AgentRow({agent, depth}: {agent: Started; depth: number}) {
-  const says = agentSays(agent);
-  const name = agent.id.split('/').pop()!;
-  return (
-    <HStack gap={2} vAlign="center" data-started={agent.id} style={{paddingInlineStart: 16 + depth * 16}}>
-      {dot(says)}
-      <StackItem size="fill" style={{minWidth: 0}}>
-        <Text type="supporting" display="block" maxLines={1} hasTruncateTooltip={false}>
-          {/* One that is not up is not on the Tree. */}
-          {agent.state ? (
-            <Link href="#tree" type="supporting" onClick={() => setFilter(name)}>
-              {name}
-            </Link>
-          ) : (
-            name
-          )}
-        </Text>
-      </StackItem>
-      <Text type="supporting" color="secondary">
-        {[agent.host, says.word].filter(Boolean).join(' · ')}
-      </Text>
-    </HStack>
-  );
-}
-
-function Sent({state, says, text, said, more, agents = [], under, onClear}: {state: Given['state']; says: Says; text: string; said: string; more?: string; agents?: Started[]; under?: ReactNode; onClear?: (button: HTMLElement, isKeys: boolean) => void}) {
-  // A phone's line has no room for both: what came of the task stands under its words.
-  const {isMobile} = useAppShellMobile();
-  const came = (
-    <Text type="supporting" color="secondary" textWrap="nowrap" display="block">
-      {said}
-    </Text>
-  );
-  return (
-    <VStack gap={1} data-given={state}>
-      <SentFiles text={text} />
-      <HStack gap={2} vAlign="center">
-        {dot(says)}
-        <StackItem size="fill" style={{minWidth: 0}}>
-          <Text display="block" maxLines={1} hasTruncateTooltip={false}>
-            {plain(text)}
-          </Text>
-          {isMobile && came}
-        </StackItem>
-        {/* One line: the task's text is what gives way, with its ellipsis. */}
-        {!isMobile && came}
-        {onClear && <IconButton label={`Clear from the list: ${plain(text)}`} tooltip="Clear from the list; the work goes on" size="sm" variant="ghost" icon={<Icon icon={X} />} data-clear="" onClick={event => onClear(event.currentTarget, event.detail === 0)} />}
-      </HStack>
-      {more && (
-        <Text type="supporting" color="secondary" display="block" wordBreak="break-word">
-          {more}
-        </Text>
-      )}
-      {startedTree(agents).map(({agent, depth}) => (
-        <AgentRow key={agent.id} agent={agent} depth={depth} />
-      ))}
-      {under}
-    </VStack>
-  );
-}
 
 /**
  * Whether the prompt has the focus. It lets go only after the click that took it: a prompt that
@@ -161,21 +101,18 @@ export function useTaskTruth(board: Board | null, askedAt: number) {
 }
 
 /**
- * Without `isPrompt`, only what was sent and what did not go through. A field that has the focus
+ * Without `isPrompt`, only what did not go through. A field that has the focus
  * stays, so none is taken from under the person typing.
  */
 export function GiveTask({
   given,
-  skew,
   isPrompt,
   isDialog,
   isAboveSteps,
   onSent,
   titleRow,
-  under,
 }: {
   given: NonNullable<Board['given']>;
-  skew: number;
   isPrompt: boolean;
   isDialog?: boolean;
   /** The First steps stand below (#1899): they say how, so no command of the prompt's own. */
@@ -184,26 +121,9 @@ export function GiveTask({
   onSent?: () => void;
   /** The window's title row, drawn with what belongs in it: a phone's Send. */
   titleRow?: (send: ReactNode) => ReactNode;
-  /** What more stands under a sent text. */
-  under?: (given: Given) => ReactNode;
 }) {
   const {draft = '', files} = useKept().cards[NEW_TASK] ?? {};
   const mine = useAnswers()[NEW_TASK];
-  // Cleared here: the line goes at the press. A reason: the hub did not take it, and it is back.
-  const [cleared, setCleared] = useState<Readonly<Record<string, string | null>>>({});
-  const listed = given.sent.filter(g => cleared[g.id] !== null);
-  const clearedAt = useRef(0);
-  const clear = (id: string, button: HTMLElement, isKeys: boolean) => {
-    // The next line comes up under the pointer: the second click of a double one must not clear it.
-    if (settling(Date.now(), clearedAt.current, false)) return;
-    clearedAt.current = Date.now();
-    // The focus would fall to the page with the line.
-    const line = button.closest('[data-given]');
-    const near = [line?.nextElementSibling, line?.previousElementSibling].map(l => l?.querySelector<HTMLElement>('[data-clear]'));
-    if (isKeys) near.find(Boolean)?.focus();
-    setCleared(was => ({...was, [id]: null}));
-    dismissTask(id).catch((error: Error) => setCleared(was => ({...was, [id]: error.message})));
-  };
   const {isFocused, onFocus, onBlur} = useHeldFocus();
   const text = composed(draft, files);
   const isSending = mine?.phase === 'saving';
@@ -211,6 +131,9 @@ export function GiveTask({
   const canSend = text !== '' && isUp && !isSending && !isUploading(files);
   const {isMobile} = useAppShellMobile();
   const field = useRef<HTMLTextAreaElement>(null);
+  const toast = useToast();
+  // The window says it itself, once it has gone.
+  const saySent = useCallback(() => void toast({body: SENT}), [toast]);
   const scrolls = useRef<HTMLDivElement>(null);
   const seen = useSeen();
   useKeptInSight(scrolls, isDialog && isMobile ? seen : null);
@@ -220,8 +143,8 @@ export function GiveTask({
   useEffect(() => {
     if (!pressed.current || !isTaken) return;
     pressed.current = undefined;
-    onSent?.();
-  }, [isTaken, onSent]);
+    (onSent ?? saySent)();
+  }, [isTaken, onSent, saySent]);
 
   const send = () => {
     if (!canSend) return;
@@ -230,13 +153,8 @@ export function GiveTask({
     pressed.current = press;
     answers.press({ask: NEW_TASK, press, answer: text, approve: false});
   };
-  // Until the board lists it.
-  const onItsWay = isSending ? 'Sending…' : mine?.phase === 'sent' && !given.sent.some(g => g.press === mine.press) ? 'Sent' : null;
-
   const isFailed = mine?.phase === 'failed' && mine.answer === text;
-  // The window lists nothing: only the prompt, and a send that failed.
-  const isListed = !isDialog && (onItsWay !== null || listed.length > 0);
-  if (!hasField && !isFailed && !isListed) return null;
+  if (!hasField && !isFailed) return null;
 
   const write = (value: string) => setCard(NEW_TASK, {draft: value});
   // The example, ready to be changed: the cursor at its end, nothing sent.
@@ -334,25 +252,53 @@ export function GiveTask({
         </VStack>
       )}
       {notes}
-      {isListed && (
-        <VStack gap={2} aria-live="polite">
-          {/* Without the field above, the lines say what they are. */}
-          {!hasField && <Heading level={5} accessibilityLevel={2} color="secondary">Sent to the coordinator</Heading>}
-          {onItsWay && <Sent state="sent" says={taskSays({state: 'sent'})} text={mine!.answer} said={onItsWay} />}
-          {listed.map(g => (
-            <Sent
-              key={g.id}
-              state={g.state}
-              says={taskSays(g)}
-              text={g.text}
-              said={`${taskSays(g).word} · ${age(Date.now() + skew - Date.parse(g.since))} ago`}
-              agents={g.agents}
-              under={under?.(g)}
-              more={cleared[g.id] ? `Not cleared: ${cleared[g.id]}` : g.answer ? g.answer : g.state === 'late' || g.state === 'dead' ? SAID[g.state] : undefined}
-              onClear={(button, isKeys) => clear(g.id, button, isKeys)}
-            />
-          ))}
-        </VStack>
+    </VStack>
+  );
+}
+
+/** The tasks handed in, from the board and from chats, last on the Inbox. */
+export function SentTasks({given, skew, hasHosts, under}: {given: NonNullable<Board['given']>; skew: number; hasHosts: boolean; /** What more stands under a sent text. */ under?: (given: Given) => ReactNode}) {
+  const mine = useAnswers()[NEW_TASK];
+  // Cleared here: the line goes at the press. A reason: the hub did not take it, and it is back.
+  const [cleared, setCleared] = useState<Readonly<Record<string, string | null>>>({});
+  // One list, however the work came in.
+  const listed = oneList([...given.sent, ...(given.older ?? [])].map(ofGiven), (given.chats?.tasks ?? []).map(ofChat)).filter(line => cleared[line.id] !== null);
+  const [isAll, setAll] = useState(false);
+  const hidden = listed.slice(SHOWN);
+  const failed = hidden.filter(line => line.says.word === 'Failed').length;
+  const clearedAt = useRef(0);
+  const clear = (id: string, button: HTMLElement, isKeys: boolean) => {
+    // The next line comes up under the pointer: the second click of a double one must not clear it.
+    if (settling(Date.now(), clearedAt.current, false)) return;
+    clearedAt.current = Date.now();
+    // The focus would fall to the page with the line.
+    const line = button.closest('[data-given]');
+    const near = [line?.nextElementSibling, line?.previousElementSibling].map(l => l?.querySelector<HTMLElement>('[data-clear]'));
+    if (isKeys) near.find(Boolean)?.focus();
+    setCleared(was => ({...was, [id]: null}));
+    dismissTask(id).catch((error: Error) => setCleared(was => ({...was, [id]: error.message})));
+  };
+  // Until the board lists it.
+  const onItsWay = mine?.phase === 'saving' ? 'Sending…' : mine?.phase === 'sent' && !given.sent.some(g => g.press === mine.press) ? 'Sent' : null;
+  if (onItsWay === null && !listed.length) return null;
+  return (
+    <VStack gap={2} width="100%" aria-live="polite">
+      <Heading level={5} accessibilityLevel={2} color="secondary">Sent to the coordinator</Heading>
+      {onItsWay && <TaskRow line={{id: NEW_TASK, state: 'sent', says: taskSays({state: 'sent'}), text: mine!.answer, from: [], said: onItsWay, agents: []}} skew={skew} hasHosts={hasHosts} />}
+      {listed.slice(0, isAll ? undefined : SHOWN).map(line => (
+        <TaskRow
+          key={line.id}
+          line={{...line, note: cleared[line.id] ? `Not cleared: ${cleared[line.id]}` : !line.report && (line.state === 'late' || line.state === 'dead') ? SAID[line.state] : undefined}}
+          skew={skew}
+          hasHosts={hasHosts}
+          onClear={(button, isKeys) => clear(line.id, button, isKeys)}
+          under={line.given && under?.(line.given)}
+        />
+      ))}
+      {hidden.length > 0 && (
+        <HStack style={{paddingInlineStart: UNDER_WORDS}}>
+          <Button label={isAll ? 'Show fewer' : `${hidden.length} more${failed ? `, ${failed} failed` : ''}`} size="sm" variant="ghost" style={FLUSH} onClick={() => setAll(!isAll)} />
+        </HStack>
       )}
     </VStack>
   );
