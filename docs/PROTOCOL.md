@@ -1089,7 +1089,7 @@ digest folds (`digested` reads), so every member can end read without the digest
 Such a digest stands for nothing — it is spent — and never rings, first time or again, nor
 dead-letters (#456).
 
-A scheduler-run `agent-fleet coordinator tick` wakes the coordinator through an ordinary tell:
+`agent-fleet coordinator tick`, run by the host or a scheduler, wakes the coordinator through an ordinary tell:
 the host actor writes `msg.sent` to `coordinator` with kind `TICK` and ref `coordinator.tick`
 when its machine-local snapshot differs from the previous run. The snapshot file is an execution
 detail, not protocol state; the tell is the whole wake. The file is replaced only when that tell
@@ -3396,7 +3396,12 @@ with it, where a lone `kill` of the child used to orphan them. The `retire` hook
 the caller's process group instead: a signal sent to the caller's group (a Ctrl-C on
 `agent-fleet retire`) reaches it too, so an interrupted retire leaves no hook still holding
 the lock fd — and its timeout can only kill the hook itself. `[merge]` for `agent-fleet merge` (see Merging),
-`[vars]` for extra tokens, `[profiles]` —
+`[vars]` for extra tokens (and, in the machine's file alone, `host_tick = "off"`: the host does
+not run `coordinator tick` itself, which it else does every 5 minutes on the coordinator's machine,
+or with none up the hub's; with more than 8 repositories the interval grows with their number. A
+machine with no snapshot takes what it sees as its baseline, but for PRs that fail or conflict. A
+change line of a `TICK` that another machine told within two intervals is taken into the snapshot
+and not told again), `[profiles]` —
 a `kind` (the `agent.start` program), `args`, `unset_env`, `env` and `env_file`, a `prefix` for agent
 names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional profile-level
 `host` pin, an optional `review` profile (see Reviewer at READY) with its `review_ready`

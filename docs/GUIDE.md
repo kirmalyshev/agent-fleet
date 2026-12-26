@@ -1047,8 +1047,34 @@ links to `agents/coordinator.md`.
 `agent-fleet tell coordinator …` then reaches it, and the host tells it about hung and orphaned
 processes.
 
-The idle check belongs outside the model. On one machine per instance, schedule
-`agent-fleet coordinator tick` with launchd on macOS, cron or systemd on Linux: it snapshots
+The idle check belongs outside the model, and `agent-fleet host` runs it: every 5 minutes it starts
+`agent-fleet coordinator tick` as a program of its own, which is killed after 4 minutes, never two
+at once. The machine whose coordinator holds the role does it, and with no coordinator up the hub's
+machine. **A cron job or LaunchAgent for it is no longer needed and may go.** One that stays on the
+same machine does no harm: both take one lock, and the host leaves its own tick out when one
+completed lately. One on another machine is not seen: it does not repeat a `CHECKS`, `CHANGES` or
+red-branch tell, and a line of a `TICK` that another machine told in the last two intervals is not
+told again.
+
+A tick asks GitHub, for each connected repository, 3 GraphQL requests and 3 to 9 REST requests
+(measured; more while CI runs, and the first tick of a machine reads each CI job once). So that
+it stays at a tenth of the hourly limit, the host ticks every 5 minutes up to 8 repositories,
+every 10 up to 16, every 15 up to 24, and so on.
+
+To switch the host's tick off, in the machine's `fleet.toml`:
+
+```toml
+[vars]
+host_tick = "off"
+```
+
+It is in `[vars]` because an older `agent-fleet` refuses a file with a key it does not know
+elsewhere. `doctor` says so when the word is neither `on` nor `off`.
+
+A machine's first tick takes what it sees as the baseline, so a new fleet is not told every open
+PR: only those that fail a check or conflict, and a repository or probe that could not be read.
+
+The tick snapshots
 host pressure and quota exhaustion from fleet state, the watched open PRs of every connected
 repository (`[watch_prs]`, above), and the shell probes configured in `[coordinator_tick.probes]` in the machine's
 `fleet.toml`. Only a diff sends the coordinator a `TICK` tell; an unchanged snapshot ends in
@@ -1069,8 +1095,9 @@ full dwell — what settles inside its dwell and stays never rings.
 watched, so make it deterministic and exclude timings or other noise. Its output is stored in
 the machine config dir and, when it changes, quoted to the coordinator. If PR collection or a
 probe fails, the last value is kept and one stable `unavailable` marker wakes the coordinator.
-Installing the scheduler replaces the coordinator's old in-session cron or loop: delete that
-job.
+The host's tick replaces the coordinator's old in-session cron or loop: delete that job.
+
+The rest of this section is for a tick you schedule yourself, with `host_tick = "off"`.
 
 On macOS, use a LaunchAgent, not cron. A cron job cannot read the login keychain, where `gh`
 keeps its token: every repository answers HTTP 401 and the tick marks all PRs `unavailable`. A
@@ -1122,8 +1149,8 @@ PATH=/usr/local/bin:/usr/bin:/bin
 A named instance adds `--instance <name>` after `tick` (in the plist, one more `<string>` each).
 
 `agent-fleet doctor`, run on the host where the root coordinator is up, shows a `tick` finding
-when no tick ever completed there, or the last one did more than 30 minutes ago: nothing
-schedules it, or the scheduled command fails. A `--dry-run` or a failed tick does not count.
+when no tick ever completed there, or the last one did more than 30 minutes ago: the host is not
+running, or the command fails. A `--dry-run` or a failed tick does not count.
 Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is not
 refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
