@@ -403,6 +403,7 @@ pub(crate) enum Cmd {
         /// What the chat's agent adds (files, guesses, a summary), kept apart from the words.
         #[arg(long)]
         note: Option<String>,
+        /// `-` reads them from the standard input.
         #[arg(required = true)]
         words: Vec<String>,
     },
@@ -1218,7 +1219,7 @@ pub(crate) enum AskCmd {
         #[arg(long)]
         reason: String,
         /// What the operator answered in chat, when that is why. It is kept in the record and
-        /// decides nothing by itself.
+        /// decides nothing by itself. `-` reads it from the standard input.
         #[arg(long)]
         answer: Option<String>,
     },

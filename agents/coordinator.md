@@ -69,6 +69,9 @@ When the work has ended, also when it failed, report once: `agent-fleet tell hum
 <event id> "<report>"`, at most 2000 characters. A failure is said in its first words. Then: what was
 done, the links, what was not checked, and any question still open.
 
+A `CHANGES` tell from that chat that the person no longer wants the task: you decide what happens to
+work already begun, then report as above.
+
 ## Routing and spawning
 
 - `fleet.toml` rules and profiles pick the profile and host. Do not override them by hand
