@@ -116,7 +116,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+// A test build takes `Cli::command` from `cli.rs`.
+#[cfg(not(test))]
+use clap::CommandFactory;
+use clap::{FromArgMatches, Parser, Subcommand};
 use serde_json::json;
 
 use cli::coordinator::machine_config;
