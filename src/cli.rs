@@ -1064,7 +1064,7 @@ pub(crate) struct FoundChange {
     #[arg(long, requires = "take")]
     pub card: Option<String>,
     /// The host session it is an agent of; default: its lead's, on this machine.
-    #[arg(long, requires = "take")]
+    #[arg(long)]
     pub session: Option<String>,
     /// Give the taken chat of this name back. The chat itself is not touched.
     #[arg(long, conflicts_with = "take")]

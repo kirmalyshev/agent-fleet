@@ -912,7 +912,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
         Cmd::Found { json, change } => {
             if let Some(task) = &change.propose {
-                return cli::found::take::propose(&ctx, task, &change.chat).await;
+                let session = change.session.as_deref();
+                return cli::found::take::propose(&ctx, task, &change.chat, session).await;
             }
             return match (&change.take, &change.release) {
                 (Some(_), _) => cli::found::take::take(&ctx, change).await,

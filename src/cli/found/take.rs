@@ -40,6 +40,30 @@ fn says(instance: &str, host: &str) -> [String; 4] {
     ]
 }
 
+/// The line that tells the person which chat it is, by what T3 Code's list shows. Both parts are
+/// foreign text: nothing hidden, no link, cut short, and behind a quote sign, so that no title
+/// stands as a line of the card's own. `--take` does not look at it: a chat may be renamed.
+fn called(chat: &Chat) -> String {
+    let shown = |text: &str| {
+        let plain: String = text
+            .chars()
+            .map(|c| match crate::state::is_hidden_char(c) {
+                true => ' ',
+                false => c,
+            })
+            .collect();
+        let unlinked = plain.replace("://", ": //").replace('#', "# ");
+        unlinked.chars().take(80).collect::<String>()
+    };
+    let title = chat.title.as_deref().map_or("(no title)".into(), shown);
+    let folder = chat.folder.as_deref().map(Path::new);
+    let folder = folder.and_then(|f| f.file_name()).and_then(|f| f.to_str());
+    format!(
+        "\"{title}\" in {}",
+        folder.map_or("no folder".into(), shown)
+    )
+}
+
 /// How the chat `name` stands on the card: what T3 Code says it asks before doing, never a guess.
 fn way(name: &str, mode: Option<&str>) -> String {
     let way = match mode {
@@ -94,11 +118,12 @@ fn parse(chat: &str) -> Result<Line<'_>> {
     })
 }
 
-/// The card that asks the person about `chats`, each with its `way`: their lines, then `says`.
-fn card(chats: &[(Line, String)], says: &[String]) -> AskRaised {
+/// The card that asks the person about `chats`: for each which it is, its line and its way, then
+/// `says`.
+fn card(chats: &[(Line, String, String)], says: &[String]) -> AskRaised {
     let context: Vec<String> = chats
         .iter()
-        .flat_map(|(line, way)| [line.text(), way.clone()])
+        .flat_map(|(line, called, way)| [called.clone(), line.text(), way.clone()])
         .chain(says.iter().cloned())
         .map(|l| format!("- {l}"))
         .collect();
@@ -135,18 +160,110 @@ async fn listed(ctx: &Ctx) -> Result<(crate::mux::Chats, String, std::path::Path
     Ok((chats, url, token_file))
 }
 
-/// Raises the card for `chats` under `task`: always to the person, never to a lead. A chat that
-/// `--take` would refuse is refused here, before the person is asked.
-pub(crate) async fn propose(ctx: &Ctx, task: &str, chats: &[String]) -> Result<()> {
+/// What a chat would be taken in as.
+struct Vetted<'a> {
+    chat: &'a Chat,
+    session: String,
+    agent: String,
+    folder: String,
+}
+
+/// Everything about `line` that does not wait for the person's answer. `--propose` and `--take`
+/// both ask it, so nobody is asked about a chat that is refused right after.
+fn vet<'a>(
+    ctx: &Ctx,
+    s: &State,
+    now: &'a crate::mux::Chats,
+    procs: Option<&crate::scan::Procs>,
+    session: Option<&str>,
+    line: &Line,
+) -> Result<Vetted<'a>> {
+    let Line {
+        id,
+        started,
+        name,
+        repo,
+        profile,
+        lead,
+    } = *line;
+    let here = ctx.host_name();
+    let session = match session {
+        Some(session) => session.to_string(),
+        None => lead
+            .strip_prefix(&format!("agent:{here}/"))
+            .and_then(|rest| rest.split_once('/'))
+            .map(|(session, _)| session.to_string())
+            .context("the lead is not of this machine: pass --session")?,
+    };
+    let agent = format!("agent:{here}/{session}/{name}");
+    if !crate::event::is_agent_id(&agent) || name == "coordinator" {
+        bail!("{name:?} is no name for an agent");
+    }
+    if s.agents.contains_key(&agent) || s.spawn_of(&agent).is_some() {
+        bail!("an agent was named {name} already: choose another name and propose it again");
+    }
+    if !s.lead_or_root(lead) {
+        bail!("{lead} is no lead");
+    }
+    if let taken::Read::Chats(taken) = taken::read(&ctx.paths.dir)
+        && let Some(c) = taken.iter().find(|c| c.thread == id || c.name == name)
+    {
+        bail!("taken already, as {}", c.name);
+    }
+    let chat = takeable(&now.listed, &now.own, &ctx.paths.dir, id, started)?;
+    unmarked(procs, chat)?;
+    let folder = chat.folder.clone().context("the chat has no folder")?;
+    let found = crate::fleet_config::slug_of(Path::new(&folder));
+    if !found.is_some_and(|f| f.eq_ignore_ascii_case(repo)) {
+        bail!("the chat's folder is not a checkout of {repo}");
+    }
+    let served = s
+        .hosts
+        .values()
+        .any(|h| h.repos.iter().any(|r| r.eq_ignore_ascii_case(repo)));
+    if !served {
+        bail!("the fleet does not serve {repo}: connect it first, which is a question of its own");
+    }
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+    let (fleet, file) = crate::fleet_config::load_in(Path::new(&folder), machine.as_deref())
+        .context("the profile cannot be checked")?;
+    if !fleet.profiles.contains_key(profile) {
+        bail!("{} has no profile {profile:?}", file.display());
+    }
+    Ok(Vetted {
+        chat,
+        session,
+        agent,
+        folder,
+    })
+}
+
+/// Raises the card for `chats` under `task`: always to the person, never to a lead.
+pub(crate) async fn propose(
+    ctx: &Ctx,
+    task: &str,
+    chats: &[String],
+    session: Option<&str>,
+) -> Result<()> {
     let lines = chats.iter().map(|c| parse(c)).collect::<Result<Vec<_>>>()?;
+    for (at, line) in lines.iter().enumerate() {
+        let same = |other: &Line| other.id == line.id || other.name == line.name;
+        if lines[..at].iter().any(same) {
+            bail!(
+                "the chat {} or the name {} is there twice",
+                line.id,
+                line.name
+            );
+        }
+    }
+    let s = ctx.client()?.state().await?;
     let (now, ..) = listed(ctx).await?;
     let procs = crate::scan::table_wait().await;
     let mut asked = Vec::new();
     for line in lines {
-        let chat = takeable(&now.listed, &now.own, &ctx.paths.dir, line.id, line.started)?;
-        unmarked(procs.as_ref(), chat)?;
-        let way = way(line.name, chat.mode.as_deref());
-        asked.push((line, way));
+        let chat = vet(ctx, &s, &now, procs.as_ref(), session, &line)?.chat;
+        let (called, way) = (called(chat), way(line.name, chat.mode.as_deref()));
+        asked.push((line, called, way));
     }
     let body = card(&asked, &says(&ctx.cli.instance, &ctx.host_name()));
     let context = body.context.as_deref().unwrap_or_default();
@@ -276,49 +393,19 @@ pub(crate) async fn take(ctx: &Ctx, change: &FoundChange) -> Result<()> {
         profile: &profile,
         lead: &lead,
     };
-    let session = match &change.session {
-        Some(session) => session.clone(),
-        None => lead
-            .strip_prefix(&format!("agent:{here}/"))
-            .and_then(|rest| rest.split_once('/'))
-            .map(|(session, _)| session.to_string())
-            .context("the lead is not of this machine: pass --session")?,
-    };
-    let agent = format!("agent:{here}/{session}/{name}");
-    if !crate::event::is_agent_id(&agent) || name == "coordinator" {
-        bail!("{name:?} is no name for an agent");
-    }
-    if s.agents.contains_key(&agent) || s.spawn_of(&agent).is_some() {
-        bail!("an agent was named {name} already: choose another name and propose it again");
-    }
-    if !s.lead_or_root(&lead) {
-        bail!("{lead} is no lead");
-    }
     let (chats, url, token_file) = listed(ctx).await?;
-    let chat = takeable(&chats.listed, &chats.own, &ctx.paths.dir, &id, &started)?;
+    let procs = crate::scan::table_wait().await;
+    let session = change.session.as_deref();
+    let Vetted {
+        chat,
+        session,
+        agent,
+        folder,
+    } = vet(ctx, &s, &chats, procs.as_ref(), session, &line)?;
     // The yes holds for the chat as the card said it: one that now asks for less is asked again.
     let mut must = says(&ctx.cli.instance, &here).to_vec();
     must.push(way(&name, chat.mode.as_deref()));
     said_yes(&s, &card, &line, &must)?;
-    unmarked(crate::scan::table_wait().await.as_ref(), chat)?;
-    let folder = chat.folder.clone().context("the chat has no folder")?;
-    let found = crate::fleet_config::slug_of(Path::new(&folder));
-    if !found.is_some_and(|f| f.eq_ignore_ascii_case(&repo)) {
-        bail!("the chat's folder is not a checkout of {repo}");
-    }
-    let served = s
-        .hosts
-        .values()
-        .any(|h| h.repos.iter().any(|r| r.eq_ignore_ascii_case(&repo)));
-    if !served {
-        bail!("the fleet does not serve {repo}: connect it first, which is a question of its own");
-    }
-    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
-    let (fleet, file) = crate::fleet_config::load_in(Path::new(&folder), machine.as_deref())
-        .context("the profile cannot be checked")?;
-    if !fleet.profiles.contains_key(&profile) {
-        bail!("{} has no profile {profile:?}", file.display());
-    }
     let entry = Taken {
         name: name.clone(),
         session,
