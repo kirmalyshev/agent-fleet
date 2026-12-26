@@ -1462,6 +1462,14 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn a_title_with_the_pr_form_of_a_forge_that_numbers_apart_names_no_pr() {
+        assert_eq!(
+            uncounted_review("team/app", "review team/app#pr2", "opus"),
+            None
+        );
+    }
+
+    #[test]
     fn a_nameless_fleet_toml_takes_the_herdr_session_we_are_in() {
         let machine = tempfile::tempdir().unwrap();
         let found = || {

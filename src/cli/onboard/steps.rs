@@ -399,6 +399,28 @@ async fn other_fleets(ctx: &Ctx) -> Result<Vec<(String, State)>> {
         .collect())
 }
 
+/// Stops before anything starts where `--session` and fleet.toml name different sessions: the
+/// agents' spawns go by the file's.
+fn check_named(dir: &Path, asked: Option<&str>) -> Result<()> {
+    let (Some(asked), Some(named)) = (asked, setup::named_session(dir)) else {
+        return Ok(());
+    };
+    if asked == named {
+        return Ok(());
+    }
+    Err(Halt::failed(
+        format!(
+            "`--session {asked}`, but {}/fleet.toml names the session `{named}`; nothing was \
+             changed",
+            dir.display()
+        ),
+        format!(
+            "change its line to `session = \"{asked}\"`, or run `agent-fleet setup` without \
+             --session"
+        ),
+    ))
+}
+
 /// Stops before anything starts where `session` cannot take this fleet: its panes are in
 /// another one, or it holds another fleet's coordinator.
 async fn check_session(ctx: &Ctx, kind: MuxKind, session: &str, made: &Made) -> Result<()> {
@@ -477,13 +499,15 @@ async fn multiplexer(
 
 /// The profile of `program` on its strongest model, by `Program`'s list; one that names no
 /// model, or another, comes after those.
-fn strongest_profile(fleet: &FleetConfig, program: &str) -> Option<String> {
+fn strongest_profile(fleet: &FleetConfig, program: &str, wanted: Option<&str>) -> Option<String> {
     let order = Program::of(program).map_or(&[][..], |p| p.start.strongest);
     let rank = |p: &fleet_config::Profile| {
-        let model = p.args.iter().skip_while(|a| *a != "--model").nth(1);
-        model
+        let model = model_of(&p.args);
+        let strength = model
             .and_then(|m| order.iter().position(|s| m.contains(s)))
-            .unwrap_or(order.len())
+            .unwrap_or(order.len());
+        // `[coordinator] model` comes before strength.
+        (wanted.is_none() || model != wanted, strength)
     };
     fleet
         .profiles
@@ -491,6 +515,30 @@ fn strongest_profile(fleet: &FleetConfig, program: &str) -> Option<String> {
         .filter(|(_, p)| p.kind == program)
         .min_by_key(|(_, p)| rank(p))
         .map(|(name, _)| name.clone())
+}
+
+/// The model a profile's `args` name, in either spelling.
+fn model_of(args: &[String]) -> Option<&str> {
+    let mut args = args.iter();
+    while let Some(a) = args.next() {
+        if a == "--model" {
+            return args.next().map(String::as_str);
+        }
+        if let Some(m) = a.strip_prefix("--model=") {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// What the coordinator runs on, and the line that changes it: it works all day, on a model that
+/// may cost more than the person expects.
+fn say_model(dir: &Path, on: &str) {
+    say(note(format!(
+        "the coordinator runs on {on}; to change it, set `model` under `[coordinator]` in \
+         {}/fleet.toml",
+        dir.display()
+    )));
 }
 
 /// The agent program to run the coordinator, and the repository with its checkout: everything a
@@ -777,6 +825,14 @@ async fn coordinator(
         match how {
             Some(Coordinator::PromptFile) if socket.is_some() => {
                 let pane = panes.start(Role::Coordinator, &folder, &env).await?;
+                let model = fleet_config::coordinator_model(dir)?;
+                say_model(
+                    dir,
+                    &match &model {
+                        Some(m) => format!("the model `{m}`"),
+                        None => format!("{program}'s own default model"),
+                    },
+                );
                 let args = ["coordinator", program, "--pane", &pane];
                 let ran = run_own(ctx, &folder, socket, &args);
                 let exe = Program::of(program).map_or(program, |p| p.process);
@@ -795,8 +851,19 @@ async fn coordinator(
             // The host starts it, in a pane of its own.
             _ => {
                 let (fleet, _) = fleet_config::load(checkout, &ctx.cli.instance)?;
-                let profile = strongest_profile(&fleet, program)
+                let wanted = fleet_config::coordinator_model(dir)?;
+                let profile = strongest_profile(&fleet, program, wanted.as_deref())
                     .with_context(|| format!("no profile of {program} in fleet.toml"))?;
+                let model = fleet.profiles.get(&profile).and_then(|p| model_of(&p.args));
+                say_model(
+                    dir,
+                    &match model {
+                        Some(m) => format!("the model `{m}` (profile `{profile}`)"),
+                        None => {
+                            format!("the profile `{profile}`, on {program}'s own default model")
+                        }
+                    },
+                );
                 let me = format!("agent:{}/{session}/me", ctx.host_name());
                 let spawned = run_own(
                     ctx,
@@ -865,19 +932,23 @@ async fn coordinator(
 
 /// The end of a good run: the board opens signed in. For a person at the terminal it is `ui`;
 /// for an agent it opens once, and the token stays out of its output.
-fn show_board(ctx: &Ctx, url: &str, person: bool) -> Result<()> {
+async fn show_board(ctx: &Ctx, url: &str, person: bool) -> Result<()> {
     println!();
     if person {
-        remote_board::show(ctx, url)?;
+        remote_board::show(ctx, url).await?;
         if remote_board::screen_here() {
             board::remember(&ctx.paths.dir);
         }
         return Ok(());
     }
-    let said = board::open_once(&ctx.paths.dir, remote_board::screen_here(), || {
+    let said = board::open_once(&ctx.paths.dir, remote_board::screen_here(), async || {
         // As `ui` opens it: its error names the token file, so it is not passed on.
-        read_token(ctx).is_ok_and(|t| open_board(url, &t).is_ok())
-    });
+        match read_token(ctx) {
+            Ok(t) => open_board(url, &t, &ctx.cli.instance).await.is_ok(),
+            Err(_) => false,
+        }
+    })
+    .await;
     println!("{}", named(said));
     Ok(())
 }
@@ -951,6 +1022,7 @@ async fn steps(
         .filter(|(host, _)| *host == ctx.host_name())
         .map(|(_, session)| session);
     let session = session_of(dir, &answers, &before, running, kind, &ctx.cli.instance);
+    check_named(dir, answers.session.as_deref())?;
     check_session(ctx, kind, &session, &before).await?;
     let found: Vec<&str> = agents.iter().map(|a| a.kind).collect();
     std::fs::create_dir_all(&ctx.paths.dir)
@@ -1003,7 +1075,7 @@ async fn steps(
     journal.doing = Step::CoordinatorUp;
     coordinator(ctx, dir, &mut panes, choice.program, person, started).await?;
     journal.reached(Step::CoordinatorUp)?;
-    show_board(ctx, &url, person)?;
+    show_board(ctx, &url, person).await?;
     println!();
     let signed_out: Vec<&str> = agents
         .iter()
@@ -1208,7 +1280,13 @@ mod tests {
                    [profiles.sonnet]\nkind = \"claude\"\nargs = [\"--model\", \"sonnet\"]\n\
                    [[rules]]\nprofile = \"haiku\"\n";
         let mut fleet = FleetConfig::parse(src).unwrap();
-        let pick = |f: &FleetConfig| strongest_profile(f, "claude");
+        let pick = |f: &FleetConfig| strongest_profile(f, "claude", None);
+        let wanted = strongest_profile(&fleet, "claude", Some("sonnet"));
+        assert_eq!(wanted.as_deref(), Some("sonnet"));
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(model_of(&args(&["-x", "--model=opus"])), Some("opus"));
+        assert_eq!(model_of(&args(&["--model", "opus"])), Some("opus"));
+        assert_eq!(model_of(&args(&["--model"])), None);
         assert_eq!(pick(&fleet).as_deref(), Some("opus"));
         fleet.profiles.remove("opus");
         assert_eq!(pick(&fleet).as_deref(), Some("sonnet"));

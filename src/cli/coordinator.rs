@@ -682,7 +682,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     // #2012: the times of the open PRs' checks, and the heads they were read of.
     let mut timed = Vec::new();
     if cfg.prs {
-        let gh = crate::gh::bin();
+        let gh = crate::forge::github::bin();
         let slugs: Vec<String> = crate::fleet_config::registered(&dir)?
             .keys()
             .cloned()
@@ -901,7 +901,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     let mut observed = observed;
     let ended = tick::ended_observations(&gh, &ended).await;
     let greens: Vec<_> = ended

@@ -66,7 +66,7 @@ impl Home {
         c
     }
 
-    fn setup(&self) -> Output {
+    fn setup(&self, more: &[&str]) -> Output {
         self.command(env!("CARGO_BIN_EXE_agent-fleet"))
             .args([
                 "setup",
@@ -75,6 +75,7 @@ impl Home {
                 "--port",
                 &self.port.to_string(),
             ])
+            .args(more)
             .output()
             .unwrap()
     }
@@ -85,11 +86,12 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(ok.unwrap().success(), "git {args:?}");
 }
 
-#[test]
-fn setup_on_tmux_ends_with_a_coordinator_up() {
+/// A HOME with the stand-ins, a repository and the machine file of a tmux machine; `None` with
+/// no tmux here.
+fn tmux_machine() -> Option<Home> {
     if Command::new("tmux").arg("-V").output().is_err() {
         eprintln!("skipped: no tmux");
-        return;
+        return None;
     }
     // A short folder: tmux's socket path has a limit.
     let dir = tempfile::tempdir().unwrap();
@@ -125,13 +127,69 @@ fn setup_on_tmux_ends_with_a_coordinator_up() {
                  min_memory_free_gb = 0\n";
     std::fs::write(&file, format!("{roomy}{written}")).unwrap();
 
-    let out = home.setup();
+    Some(home)
+}
+
+#[test]
+fn setup_on_tmux_ends_with_a_coordinator_up() {
+    let Some(home) = tmux_machine() else { return };
+    let file = home.at("cfg/fleet.toml");
+    let out = home.setup(&[]);
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && said.contains("the coordinator is up"),
         "{said}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert!(
+        said.contains("the coordinator runs on the model `opus`"),
+        "{said}"
+    );
     let written = std::fs::read_to_string(&file).unwrap();
     assert!(written.starts_with("session = \"fleet\"\n"), "{written}");
+}
+
+#[test]
+fn another_session_than_fleet_toml_names_is_refused_before_anything_starts() {
+    let Some(home) = tmux_machine() else { return };
+    let file = home.at("cfg/fleet.toml");
+    let written = std::fs::read_to_string(&file).unwrap();
+    let named = format!("session = \"y\"\n{written}");
+    std::fs::write(&file, &named).unwrap();
+
+    let out = home.setup(&["--session", "x"]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{said}");
+    for part in ["`--session x`", "names the session `y`", "session = \"x\""] {
+        assert!(said.contains(part), "no {part:?} in:\n{said}");
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), named);
+    assert!(!said.contains("started"), "{said}");
+}
+
+/// claude's trust question has no window to show in on tmux, so `setup` says what to do.
+#[test]
+fn an_untrusted_folder_stops_setup_on_tmux_before_the_coordinator() {
+    let Some(home) = tmux_machine() else { return };
+    // A claude that has run here and was never told to trust the checkout.
+    std::fs::write(home.at("h/.claude.json"), "{}").unwrap();
+
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{said}");
+    let folder = home.at("repo").canonicalize().unwrap();
+    for part in [
+        "has not been told to trust",
+        &folder.display().to_string(),
+        "run `claude` there once",
+    ] {
+        assert!(said.contains(part), "no {part:?} in:\n{said}");
+    }
+    let windows = home
+        .command("tmux")
+        .args(["list-windows", "-a", "-F", "#{window_name}"])
+        .output()
+        .unwrap();
+    let windows = String::from_utf8_lossy(&windows.stdout);
+    assert!(!windows.lines().any(|w| w == "coordinator"), "{windows}");
 }

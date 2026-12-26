@@ -111,6 +111,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
 | | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
 | | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) — **exclusive**. A state that ends the task resolves its open blockers, also on a replay of an older log (#1222). | task, `re` = the assignment it reports on (legacy writes may lack it). | agent, host |
+| | `task.assessed` | kind?, rule_kind?, repo_times?, alike_times?, kind_times? (each `n`, `usual_s`, `slow_s`), alike? — what `assess` said of the task when it was given out, and the kind its writer gave; the last kind given counts. No title, no text. The fold keeps nothing of it: `assess` reads it off the log (#2198). Nothing writes it yet: the writers follow a release that reads it | task | agent, human |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, wake_at? (#183: when the hold ends, an instant; `block --wake-at` sets it; the host tells the agent `WAKE` then, rings its lead `HELD` only if it is still idle after, and rings nothing before), pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started). `agent-fleet tell <x> BLOCKED` to the root coordinator or a lead writes one too, before its tell: what = the text, owner = the recipient (#456). A question the agent put to its lead (raised by it, owned by the lead) is answered once the lead told it something since: it holds no ring, whatever its `wake_at` (#1225). | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
@@ -282,7 +283,8 @@ The hub prints the Inbox address (`/#tab=inbox` on every address it listens on) 
 that lands there. With `[hub] open_asks = true` in the hub machine's fleet.toml (off by default),
 it also opens the board on that tab in the machine's browser (`$BROWSER`, else `open` on macOS
 and `xdg-open` elsewhere). The URL carries no token, since the opener's argv is visible to every
-local user: the browser has it from `agent-fleet ui`, or the page asks for it. The board page is
+local user: the browser is signed in from an earlier `agent-fleet ui`, or the page asks for the
+token. The board page is
 served with a Content-Security-Policy that allows only its own inline script and fonts and refuses framing
 (`frame-ancestors 'none'`). The terminal code is a second file, `/board/term.js`, open like the page:
 the page fetches it when a pane is first shown and runs it as an inline script. Its first line names
@@ -807,18 +809,22 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/files/<file>` | one attached file, for any fleet token, as a picture or `text/plain` with `nosniff`; `404` for a name the hub does not have |
 | `GET` | `/` | the board page itself, without a token: it holds no data and reads `/board` with the token it is given. Gzip-encoded when the client accepts it, with a strong `ETag` from its content (one per encoding) and `Cache-Control: no-cache`: a browser asks each time and gets `304` while the page is the same. The page sends its first `/board` request before its script has loaded. The hub writes the page's own name into it; when `Board-Page` names another, the open board says that a new version is ready and offers Refresh, which fetches `/` past the browser's copy before it reloads. It asks once: if the page it then gets is still the old one, it says so and offers no button |
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
+| `POST` | `/ui/code` | `{code}`: a new one-time sign-in code (see The board); shared token only |
+| `POST` | `/ui/sign-in` | `{code}`: `200 {token}` with `Cache-Control: no-store`, the shared token for the code. No `Authorization` header. `403` without an `Origin` naming the request's own `Host` (the code stays good), `410` for a code used, ended or unknown |
 | `POST` | `/phones/pair` | `{link, minutes}`: a new pairing code (see Phones); shared token only. `409` when the hub listens for no phones, or while pairing is paused |
 | `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
 | `POST` | `/phones/remove` | `{name}`: `{removed}`, false when no phone has the name; shared token only; `409` as above |
 | `GET` | `/disk` | the disk space the fleet cleared, read off the text of `retire.result` and the sweeps' `msg.sent` notices: `since`, `total`, `retired`, `swept` (every size as written, measured or not: for a page from before), `high` (of them, what was counted before shared files were left out), `cleanups`, `per_cleanup`, `days`, `per_day`, `by_day` (with `high_cleanups`, those of the day's cleanups that are in `high`), and `cuts` (the same bytes by day, host, repository, whether a sweep wrote them and whether they are in `high` (`high`, left out when not), with cleanups, the largest one, `kinds` as `disk.freed` records name them and `unrecorded`, the bytes none accounts for beyond the rounding of the written size; the repository is theirs, else read off the path a retire's answer names, else null); bytes. All of the log; the hub keeps the tally and adds what is new. `measured` is the same report of only the measured bytes (#2102), the one the card and `stats --disk` show: what a record names as `measured=<bytes>` after a freed size (the disk blocks that came free, where no clone shares them: ext2, ext3, ext4 and tmpfs on Linux, never macOS; every pass writes it after each size, 0 where nothing was measured, and never counts Docker's own figure or the disk's difference around a repository's `clean`), and, before 2027-01-01, the tree of a retire's answer with `unshared` from a host none of whose retires name a path under `/Users/`. `mac_cleanups` counts by day the unmarked cleanups of the other hosts, whose sizes are in no measured sum |
 | `GET` | `/did` | what the fleet did (#2008), read off the log: `today`, `since` (the first day `merges`, `reviews`, `asked_operator`, `asked_leads` are recorded), `prs` (each `{repo, pr, merged, ready_min, reviewed, sent_back}`: merged by `merge.done` or `pr.state`, reviewed by a `CHANGES` tell, a `review.posted` or a `merge.done`, `sent_back` by a `CHANGES` tell, `ready_min` from the first `READY` tell) and `questions` (`{day, lead, n}`; `lead` null: an agent's `ask.raised` to the operator; else an `ASK`/`QUESTION` tell of one declared no lead to one an agent reports to, or an `ask.raised` to one, under the name now of the lead declared of a lead level: that one, else the first above it, else `Others`) and `waits` (`{day, on, lead, seconds}`, `lead`: the one that waited leads others: the time an agent was up, had a task that had not ended and was `idle`, `done` or `blocked`; `on` is the first of `operator` (its open question), `ci` (pending checks of its PR, which is the PR its tells first named), `lead` (its open question card to one, or a tell that waits on its lead as `agent-fleet leads` counts it, unsettled by a tell or the lead's `review.verdict` and with no merge), else `unknown`; nothing for one `idle` or `done` whose last tell is a `DONE` or whose PRs are all merged or closed, until its next task). `answers` (`{open, days}`, each `{day, answered, back}`): the operator's questions by the day they closed, `answered` by an `ask.answered` or by a withdrawal that records an answer in chat (`answer`, else a `reason` that speaks of a chat), `back` by another withdrawal, none for one whose `reason` says it was replaced; `open` is those not closed now. Absent from a hub from before, whose `questions` to the operator are every card raised. UTC days; the reader picks the period. Token as for `/disk` |
 | `GET` | `/kept` | `State.sweep_kept`: the newest record of each host and path disk sweeps kept (`at`, `first`?, `host`, `path`, `reason`, `bytes`?), oldest report first; the board's Worktrees tab reads it |
-| `GET` | `/assess` | the finished tasks as `assess` reads them (#2198): title, repository, start, end at the merge or completion, `--expect`, pull requests, issue; `?repo=owner/name` gives that repository's alone |
+| `GET` | `/assess` | the finished tasks as `assess` reads them (#2198): title, repository, start, end at the merge or completion, `--expect`, pull requests, issue; `?repo=owner/name` gives that repository's alone; after 5 min the old answer is given once more while they are read again |
 | `GET` | `/flow` | per project: READY→merged lead time, PRs waiting for review, idle seat-hours today (see Metrics) |
 
 A task found done already or needless is answered, not started: the root coordinator sends `msg.sent` to `human:board`, kind `DONE`, `ref` the task's `press:` ref or event id, at most 300 characters (#1902). It is mail to nobody: the fold keeps the words on the task's `phase` (`open` → `answered`, the end), the line reads `Answered` with them, and its `outcome` is `answered`. The hub answers `409` for another sender or kind, an unknown task, one an agent has taken on, or one that has ended; the first answer stands. A hub from before refuses it (`400`, not an agent id).
 
 `given` also leaves out what the operator cleared, and a task whose `outcome` has been `done` for 10 minutes, or `answered` for a day (the work's `finished_at`, set by the fold and cleared when the work goes on). An answered line's `since` is the answer's time.
+
+**A task from a chat** (#2192). `agent-fleet hand-in` writes, as `agent:<host>/chat/<id>` (the last 12 letters and digits of the thread's id), a `msg.sent` to `coordinator`, kind `TASK`, `ref` `chat:<id>`; the text holds the repository, the person's words as said and, apart from them, what the chat's agent added. The fold follows it as a board task and keeps the chat on `given_work.chat`. It carries no `press:` and counts as nobody's approval. Its report is the board answer with these differences: at most 2000 characters, taken once, also with agents linked and after their work ended. Nothing is mailed to the chat, which is never up: `agent-fleet follow` reads the state for the open questions of the linked agents and for the report, and the log for a report whose task is no longer kept. They are not in the board's `given.sent`. Chat tasks are kept up to 64 of their own, beside the board's 64, past the end of their tell until the report. `hand-in` first reads `/schema` and refuses a hub that does not know `given_work.chat`; a hub from before takes such a `TASK` as a plain tell and refuses the report. No new event type or field.
 
 **The work of a board task.** The `TASK`'s event id names it, and so does the `press:` ref it
 carries (#1971). A `msg.sent` of kind `GO` whose
@@ -992,7 +998,12 @@ A ring is not proof the agent saw it: Claude Code can drop queued input. So ever
 recipient pulls its own mail with `agent-fleet read` at every turn start: it prints each tell sent
 to it (or to a role it holds) that it has not read and that has not expired, delivered or not, oldest first with the
 **original** sender and send time, then writes one `msg.read` per tell (`re` = the send). Only the
-recipient's own `msg.read` counts; one from any other actor is ignored. A tell that started a
+recipient's own `msg.read` counts; one from any other actor is ignored. The last line `read`
+writes names every tell it has just marked, by sender, kind and ref, since a cut output keeps
+that line (#2247). The `msg.read`s of one `read` carry one time. `agent-fleet read --again` shows
+read tells again and writes nothing: the last 30 by read time, or more when one read marked more,
+from the hub's state, which keeps a read tell 24 h. A `msg.read` still in the spool is named as
+not yet at the hub. A tell that started a
 `claude` turn is read when the turn ends (#2160): the `Stop` hook writes its `msg.read` when the
 session's transcript has its doorbell line as that turn's prompt. A line queued behind a running
 turn, a compaction or an interrupt since, a failed turn and any other program leave it unread. A tell read before its
@@ -4516,10 +4527,32 @@ stopped and it is retired. `:dev ls` runs at once from the screen; `:dev clean` 
 
 ## The board
 
-`agent-fleet ui` opens the hub's page in the default browser, already signed in: the token rides
-in the URL fragment, which a browser never sends to a server, and the page keeps it in local
-storage and drops it from the address bar. `--url` prints the address without the token;
-anyone else opening it pastes the token once. The page refreshes every 3 s with a conditional
+`agent-fleet ui` opens the hub's page in the default browser, already signed in. It asks the hub
+for a one-time code (`POST /ui/code`) and opens `<hub>/#code=<code>`: the part after `#` is never
+sent to a server, and the opener's arguments, which every local user can read, hold no token. The
+page drops the code from the address bar before anything else, swaps it for the token
+(`POST /ui/sign-in`) and keeps the token in local storage. A code is 128 random bits, made,
+hashed and compared as a phone's pairing code; the hub holds only its hash, in memory, so a
+restart drops it, and it is in no event, log or file. It works once, within 10 minutes, and is
+gone at its first use, also when the answer never arrives. At most 3 are open; a fourth ends the
+oldest. Wrong codes are not limited: they cannot be guessed, and a limit would shut out a good
+link. A code wins over an earlier sign-in of that browser; when it fails, that sign-in stays.
+Whoever opens the address first, and reaches the hub, is signed in as the operator. That holds
+also for `ui` at the machine's own screen: another user of the same computer (not people on the
+network) can read the code in the opener's arguments and use it before the browser does. They are then signed in for good, and
+you are not. This is better than a token readable there at any time (one race within minutes),
+and it is not closed.
+
+`ui --link` prints such an address, for a chat. It refuses a fleet agent other than a root
+coordinator, known by the identity in its environment (a role or a spawn record) or, in T3 Code,
+by its thread in the fleet's `t3code-ledger.json`: a guard against accidents, not a boundary, since
+whoever holds the shared token can ask the hub itself. The phones' port has neither address. A
+hub older than the codes answers `404`: `ui` then opens `#token=<token>` as before, and `--link`
+says to update the hub. Only a `404` does that. Any other failure to get a code ends the command
+with a nonzero exit, opens no browser and prints no token: a hub that does not answer (run
+`agent-fleet setup`, with `--instance` for a named fleet), a refused token (the token file is not
+this hub's) and a scoped one (only the operator's token opens the board signed in). `--url` prints the address without the token; anyone else opening it
+pastes the token once. The page refreshes every 3 s with a conditional
 request: the hub answers `304` without rebuilding the JSON when neither the log nor an open
 ask's picture listing changed, and compresses a changed answer for a client that accepts gzip.
 `/board` is a projection for the page, not another `/state`: it carries the views' current

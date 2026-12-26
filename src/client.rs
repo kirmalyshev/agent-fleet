@@ -1246,6 +1246,11 @@ impl Client {
         Ok(res.json().await?)
     }
 
+    /// The schema of the hub's events and state: what that hub knows.
+    pub async fn schema(&self) -> Result<Value> {
+        Ok(self.get("/schema").await?.json().await?)
+    }
+
     pub async fn events_after(&self, after: Option<&str>) -> Result<Vec<Event>> {
         let path = match after {
             Some(id) => format!("/events?after={id}"),
