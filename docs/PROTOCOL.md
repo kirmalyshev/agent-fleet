@@ -2570,6 +2570,11 @@ is the only writer of the seat from then on:
 | `starting` | waits for `coordinator claim <word>` from the chat, and lists the chat itself | `seated`; `returning` after 10 min |
 | `returning` | once none is listed for 30 s, starts the coordinator in herdr, as a person does; after a start that did not end, names the agent in its pane or closes the pane; three starts a move | the file is removed |
 
+A `seated` chat is listed by the host's re-read of every 30 s, so `ps` can lack it that long. Nothing
+that starts a coordinator goes by the list: `setup`, `coordinator <program>`, a spawn of the root,
+the return after a crash and rotation ask the seat. `setup --remove` takes nothing away until the
+coordinator is back in a pane.
+
 `/exit` is typed only to the agent `coordinator` in the noted pane, at rest with an empty prompt
 line. The host notes the multiplexer's server beside each pane: a pane is closed or an agent
 named only while that server answers, or the pane still carries the name; else it is left open and

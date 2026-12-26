@@ -1968,6 +1968,18 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
             return;
         }
     }
+    // The one rule for every start of the root: none while it sits in a chat or is on its way.
+    if r.level == Some(Level::RootCoordinator) {
+        let why = match crate::seat::may_start_coordinator(&host.cfg.data_dir) {
+            crate::seat::MayStart::Yes => None,
+            crate::seat::MayStart::No => Some(crate::seat::MOVED.to_string()),
+            crate::seat::MayStart::Unreadable(why) => Some(why),
+        };
+        if let Some(why) = why {
+            reject(host, id, sp, &why, state).await;
+            return;
+        }
+    }
     let mut made = Made::default();
     match run_spawn(host, id, r, &mut made, state).await {
         Ok(done) => {
@@ -4267,6 +4279,36 @@ profile = "devin"
         handoff_tree(s, sp, &mut r, &tree, false).unwrap();
         r.replaces = Some(sp.request.agent.clone());
         r
+    }
+
+    /// #2227: the host starts no root coordinator while that sits in a chat.
+    #[tokio::test]
+    async fn no_root_coordinator_is_started_while_it_sits_in_a_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let seat = crate::seat::Seat {
+            version: 1,
+            attempt: "one".into(),
+            at: crate::seat::At::Seated {
+                place: crate::seat::Place {
+                    session: "s".into(),
+                    program: "claude".into(),
+                    url: "u".into(),
+                    token_file: "t".into(),
+                },
+                thread: "th".into(),
+            },
+        };
+        crate::seat::write(&host.cfg.data_dir, &seat).unwrap();
+        let mut r = req(None);
+        r.name = "coordinator".into();
+        r.agent = "agent:h/s/coordinator".into();
+        r.level = Some(Level::RootCoordinator);
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let res = result(&host).unwrap();
+        assert!(!res.ok);
+        let why = res.error.unwrap_or_default();
+        assert!(why.contains(crate::seat::MOVED), "{why}");
     }
 
     /// #779 I5: the host checks a handed-over tree itself: a linked worktree of its checkout

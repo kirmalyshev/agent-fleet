@@ -183,6 +183,7 @@ mod tests {
             repos: vec![("o/r".into(), std::env::temp_dir())],
             served: Vec::new(),
             coordinator: Some("agent:h/s/coordinator".into()),
+            seat: super::super::Sits::Panes,
             findings: Vec::new(),
         }
     }

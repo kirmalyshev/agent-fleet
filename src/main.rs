@@ -1384,7 +1384,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
-            f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
+            let listed = state.coordinator().is_some();
+            f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(

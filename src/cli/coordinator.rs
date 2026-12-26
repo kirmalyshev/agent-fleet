@@ -120,6 +120,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 print!("{prompt}");
                 return Ok(());
             };
+            crate::seat::refuse_start_by_command(&crate::client::Paths::resolve(instance)?.dir)?;
             // Resolved before the start, and absolute: the program starts in another folder.
             let folder = rotate::coordinator_folder(&dir)?;
             let dir = std::path::absolute(&dir)?;

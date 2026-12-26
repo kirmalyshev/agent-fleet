@@ -28,6 +28,7 @@ use crate::mux::{self, Mux, herdr_call};
 use crate::platform::UserServices;
 use crate::program::Program;
 use crate::program::start::Coordinator;
+use crate::seat::{At, Read, Seat};
 use crate::state::State;
 use crate::{agent_id, forge, kill, lean, orphanpr, rotate, setup};
 
@@ -1148,6 +1149,39 @@ fn connect(dir: &Path, choice: &Choice) -> Result<String> {
     }
 }
 
+/// Whether the coordinator sits in a chat, so that `setup` starts none; an error while it is
+/// on its way or nobody can tell.
+fn seat_holds_it(data: &Path) -> Result<bool> {
+    match crate::seat::read(data) {
+        Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => Ok(false),
+        Read::Seat(Seat {
+            at: At::Seated { .. },
+            ..
+        }) => Ok(true),
+        Read::Seat(_) => Err(Halt::failed(
+            "the coordinator is being moved: nothing was started",
+            "wait a minute, then run `agent-fleet setup` again",
+        )),
+        Read::Unreadable(why) => Err(Halt::failed(
+            format!("{why}: nothing was started"),
+            "a newer agent-fleet may have written it: see `agent-fleet doctor`",
+        )),
+    }
+}
+
+/// The host and the hub serve a coordinator in a chat: they stay until it is back.
+fn seat_lets_remove(data: &Path) -> Result<()> {
+    match crate::seat::read(data) {
+        Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => Ok(()),
+        Read::Seat(_) => bail!(
+            "{}: nothing was taken away. {}, then run this again",
+            crate::seat::MOVED,
+            crate::seat::WAY_BACK
+        ),
+        Read::Unreadable(why) => bail!("{why}: nothing was taken away"),
+    }
+}
+
 async fn served(ctx: &Ctx, slug: &str) {
     let name = ctx.host_name();
     let seen = until(REPORT_WAIT, async || {
@@ -1177,6 +1211,11 @@ async fn coordinator(
     let (session, socket) = (panes.session.clone(), panes.socket.clone());
     let socket = socket.as_deref();
     let up = async || state(ctx).await?.coordinator().map(str::to_string);
+    // The seat before the list: a seated chat that is not listed is still the coordinator.
+    if seat_holds_it(&ctx.paths.dir)? {
+        say(good("the coordinator sits in a chat in T3 Code"));
+        return Ok(());
+    }
     if host_started && up().await.is_some() && !panes.running(Role::Coordinator) {
         // The log may still hold the one from before a restart; the new host says.
         until(Duration::from_secs(20), async || {
@@ -1735,6 +1774,7 @@ fn take_skill_away(ctx: &Ctx) -> Result<()> {
 
 /// `agent-fleet setup --remove`.
 pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
+    seat_lets_remove(&ctx.paths.dir)?;
     let mut made = Made::load(&ctx.paths.dir)?;
     // Only a host that ran as this began may be noted as one that this run ended.
     let host = made.pane(Role::Host).and_then(|p| p.program);
@@ -2026,5 +2066,45 @@ mod tests {
         for unclear in [&b""[..], b"error: busy", b"{}", br#"{"running":true}"#] {
             assert!(socket_of(unclear).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+
+    #[test]
+    fn setup_and_remove_ask_the_seat_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        assert!(!seat_holds_it(data).ok().unwrap());
+        assert!(seat_lets_remove(data).is_ok());
+        let place = crate::seat::Place {
+            session: "s".into(),
+            program: "claude".into(),
+            url: "u".into(),
+            token_file: "t".into(),
+        };
+        let at = |at| {
+            let seat = Seat {
+                version: 1,
+                attempt: "one".into(),
+                at,
+            };
+            crate::seat::write(data, &seat).unwrap();
+        };
+        at(At::Agreed(place.clone()));
+        assert!(seat_holds_it(data).is_err());
+        assert!(seat_lets_remove(data).is_err());
+        at(At::Seated {
+            place,
+            thread: "th".into(),
+        });
+        assert!(seat_holds_it(data).ok().unwrap());
+        let why = format!("{:#}", seat_lets_remove(data).unwrap_err());
+        assert!(why.contains("move --to herdr"), "{why}");
+        std::fs::write(crate::seat::path(data), "{").unwrap();
+        assert!(seat_holds_it(data).is_err());
+        assert!(seat_lets_remove(data).is_err());
     }
 }

@@ -477,6 +477,24 @@ pub(crate) enum MayStart {
     Unreadable(String),
 }
 
+/// Why `coordinator <program>` starts nothing now. `returning` passes: the host's own start
+/// home types that command.
+pub(crate) fn refuse_start_by_command(data_dir: &Path) -> Result<()> {
+    match read(data_dir) {
+        Read::Missing
+        | Read::Seat(Seat {
+            at: At::Home | At::Returning { .. },
+            ..
+        }) => Ok(()),
+        Read::Seat(_) => bail!("{MOVED}: nothing was started. {WAY_BACK}"),
+        Read::Unreadable(why) => bail!("{why}: nothing was started"),
+    }
+}
+
+/// What is said of a coordinator that is not in a pane.
+pub(crate) const MOVED: &str = "the coordinator sits in a chat in T3 Code, or is on its way there";
+pub(crate) const WAY_BACK: &str = "`agent-fleet coordinator move --to herdr` brings it back";
+
 pub(crate) fn may_start_coordinator(data_dir: &Path) -> MayStart {
     match read(data_dir) {
         Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => MayStart::Yes,
@@ -488,6 +506,37 @@ pub(crate) fn may_start_coordinator(data_dir: &Path) -> MayStart {
 #[cfg(test)]
 mod claim_tests {
     use super::*;
+
+    #[test]
+    fn a_coordinator_is_started_by_command_only_where_none_sits_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(refuse_start_by_command(dir.path()).is_ok());
+        let place = Place {
+            session: "s".into(),
+            program: "claude".into(),
+            url: "u".into(),
+            token_file: "t".into(),
+        };
+        let at = |at| {
+            let seat = Seat {
+                version: 1,
+                attempt: "one".into(),
+                at,
+            };
+            write(dir.path(), &seat).unwrap();
+            refuse_start_by_command(dir.path())
+        };
+        assert!(at(At::Agreed(place.clone())).is_err());
+        assert!(
+            at(At::Seated {
+                place,
+                thread: "th".into()
+            })
+            .is_err()
+        );
+        std::fs::write(path(dir.path()), "{").unwrap();
+        assert!(refuse_start_by_command(dir.path()).is_err());
+    }
 
     #[test]
     fn a_server_started_in_a_pane_or_unreadable_is_refused() {
