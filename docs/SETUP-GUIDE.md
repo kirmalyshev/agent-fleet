@@ -193,6 +193,7 @@ Then tell the person:
    says which agents run without asking.
 6. After the computer restarts, the fleet does not come back by itself. Ask your agent to run
    `agent-fleet setup` again.
+7. "Agents already running here? Ask your coordinator: which agents already run on this computer?"
 
 Say what you saw, not only that a command ended well.
 
