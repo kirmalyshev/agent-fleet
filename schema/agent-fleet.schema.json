@@ -2018,6 +2018,16 @@
               ],
               "description": "The machine's load, core count and memory. Absent in reports from before host-load\nheartbeats, or when the platform cannot read them."
             },
+            "numbers_apart": {
+              "description": "Of `repos`, the ones whose forge numbers issues and pull requests apart, so `#<n>` is an\nissue there and a pull request `#pr<n>`. Absent says nothing of any; no writer sets it\nyet (wire rule, step 1, #2141).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "programs": {
               "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host: the list reported before stands.",
               "items": {
@@ -4441,7 +4451,7 @@
           "oneOf": [
             {
               "const": "program",
-              "description": "A program that does not tell its counts did some of the work.",
+              "description": "Some of the work is in no file the host counts.",
               "type": "string"
             },
             {
@@ -14062,7 +14072,7 @@
           "oneOf": [
             {
               "const": "program",
-              "description": "A program that does not tell its counts did some of the work.",
+              "description": "Some of the work is in no file the host counts.",
               "type": "string"
             },
             {
@@ -15282,6 +15292,14 @@
           "default": {},
           "description": "Each up agent's never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold\n-> Reported`, or terminal `Started`), keyed by full agent id and guarded by its `agent.up`\nsession. `crate::stall::next_never_started` is its only transition table (#659).",
           "type": "object"
+        },
+        "numbers_apart": {
+          "description": "The repositories, in lower case, whose issues and pull requests are numbered apart\n([`State::numbers_apart`]).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
         },
         "passed": {
           "additionalProperties": {

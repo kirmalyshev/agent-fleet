@@ -2,6 +2,8 @@
 
 use axum::routing::get;
 
+use std::sync::{Arc, Mutex};
+
 use super::*;
 
 struct Hub {
@@ -402,4 +404,43 @@ fn a_hub_with_no_name_of_its_own_goes_by_the_hosts_short_one() {
     assert_eq!(default_name("Büro &1"), "Bro1");
     assert_eq!(default_name(&"n".repeat(40)), "n".repeat(MAX_HUB_NAME));
     assert_eq!(default_name("…"), "");
+}
+
+/// #2192: a phone that may answer may take back and clear as well. `400` is the hub's own word
+/// on ids it does not know: the route is there and the phone has the operator's right.
+#[tokio::test]
+async fn a_paired_phone_takes_back_and_clears() {
+    let dir = tempfile::tempdir().unwrap();
+    let phones = Phones::open(dir.path()).unwrap();
+    let store = crate::store::Store::open(&dir.path().join("hub.db")).unwrap();
+    let shared = Arc::new(Mutex::new(crate::hub::Hub::new(store).unwrap()));
+    let app = phone_router(shared, crate::hub::Scope::Shared(Default::default()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(serve(listener, phones.clone(), app, Limits::default()));
+    let hub = Hub {
+        addr,
+        phones,
+        _dir: dir,
+        task,
+    };
+    let mut phone = join(&hub, &phone_key(), &invite(&hub, "pocket"))
+        .await
+        .unwrap();
+    for (path, body, said) in [
+        ("/board/retake", r#"{"ask":"x"}"#, "no answer from a chat"),
+        ("/board/dismiss", r#"{"id":"x"}"#, "no sent task x"),
+    ] {
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: hub\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        phone.write(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        while !answer.contains(said) {
+            answer += std::str::from_utf8(&phone.read().await.unwrap()).unwrap();
+            assert!(!answer.starts_with("HTTP/1.1 404"), "{path}: {answer}");
+        }
+        assert!(answer.starts_with("HTTP/1.1 400"), "{path}: {answer}");
+    }
 }

@@ -16,8 +16,12 @@ use serde::Deserialize;
 
 pub mod github;
 mod open;
+mod reads;
+mod writes;
 
-pub use open::{Check, OpenPr};
+pub use open::{Check, OpenPr, Pr};
+pub use reads::*;
+pub use writes::*;
 
 /// As many open PRs as [`open_prs`] lists: a list this long may be cut short.
 pub const OPEN_PRS_LIMIT: usize = 200;
@@ -57,6 +61,38 @@ pub async fn open_pr(gh: &str, repo: &str, n: u64) -> Result<OpenPr> {
 /// The head branches of the open PRs of `repo`, anyone's, at most `limit`.
 pub async fn open_heads(gh: &str, repo: &str, limit: usize) -> Result<Vec<Head>> {
     github::open_heads(gh, repo, limit).await
+}
+
+/// The program a repository's forge is asked through, for a caller that hands it on:
+/// `AGENT_FLEET_GH`, else `gh`.
+pub fn program() -> String {
+    github::bin()
+}
+
+/// Every PR of `repo` the fleet's account wrote, the last 1000: one that is missing may still
+/// exist, so a list proves only what it holds.
+pub fn own_prs(gh: &str, repo: &str, limit: std::time::Duration) -> Result<Vec<Pr>> {
+    github::own_prs(gh, repo, limit)
+}
+
+/// The merged PRs of `repo` whose head branch is `branch`, anyone's.
+pub fn merged_prs_of(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    limit: std::time::Duration,
+) -> Result<Vec<Pr>> {
+    github::merged_prs_of(gh, repo, branch, limit)
+}
+
+/// [`open_heads`] for a command that waits, within `limit`.
+pub fn open_heads_now(
+    gh: &str,
+    repo: &str,
+    max: usize,
+    limit: std::time::Duration,
+) -> Result<Vec<Head>> {
+    github::open_heads_now(gh, repo, max, limit)
 }
 
 /// How a PR that left the open list ended: `None` while it is still open. A number that is no
@@ -252,7 +288,7 @@ fn by_url(url: &str) -> Forge {
 }
 
 /// The address git would use for `origin`, any `insteadOf` of the machine applied.
-fn origin(dir: &Path) -> Option<String> {
+pub(crate) fn origin(dir: &Path) -> Option<String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)

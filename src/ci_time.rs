@@ -139,9 +139,7 @@ pub fn rings(s: &State, now: DateTime<Utc>, spooled: &[MsgSent]) -> Vec<MsgSent>
             if !c.to_tell() || spooled.iter().any(|m| m.reference == reference) {
                 return None;
             }
-            let job = c.job.map_or(String::new(), |(j, more)| {
-                format!("; {j} grew most (+{more} s)")
-            });
+            let job = c.why.map_or(String::new(), |why| format!("; {why}"));
             Some(MsgSent {
                 to: lead(s, repo, now)?,
                 kind: TellKind::Info.wire().into(),

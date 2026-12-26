@@ -19,10 +19,6 @@ use crate::program::Program;
 /// How early the kernel takes an agent when memory runs out (`oom_score_adj`, 0 to 1000): before
 /// the hub, the host, the multiplexer and the person's own programs, which stay at or near 0.
 pub(crate) const AGENT_SCORE: u32 = 500;
-/// An agent's command goes before the agent's program, so that the program survives it.
-pub(crate) const COMMAND_SCORE: u32 = 800;
-/// In the host's data folder: what a program's shell runs before each of its commands.
-pub(crate) const COMMAND_ENV: &str = "command-env.sh";
 
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
 /// `HERDR_*` env); an Orca or tmux pane has no such env, so it is told its agent id and the
@@ -59,17 +55,22 @@ pub(crate) fn path_first_line(bin: &Path) -> String {
 
 /// Put the shell of `pane`, and so the agent program and all it starts, below the person's own
 /// programs (#2367). Call it first: where the shell is replaced, the new one reads its startup
-/// files again, over which the setup lines must go.
+/// files again, over which the setup lines must go. Errs when the shell does not say it is in
+/// the lower class; the program starts all the same.
 pub(crate) async fn lower(sock: &Mux, pane: &str, agent: &str) -> Result<()> {
     let Some(line) = crate::platform::FACTS.lower_shell else {
         return Ok(());
     };
-    if !crate::platform::FACTS.lower_replaces_shell {
-        return pane_run_confirmed(sock, pane, agent, "lower class", line, "").await;
-    }
-    pane_input(sock, pane, line).await?;
-    // Its own marker: the first probe's is still on the screen.
-    shell_answers(sock, pane, agent, "lowered").await
+    let guard = output_guard(crate::platform::FACTS.lower_check, "low\n");
+    let line = if crate::platform::FACTS.lower_replaces_shell {
+        pane_input(sock, pane, line).await?;
+        // Its own marker: the first probe's is still on the screen.
+        shell_answers(sock, pane, agent, "lowered").await?;
+        ""
+    } else {
+        line
+    };
+    pane_run_confirmed(sock, pane, agent, "lower class", line, &guard).await
 }
 
 /// Have the kernel take the agent in `pane` before the fleet itself when memory runs out, and
@@ -87,7 +88,7 @@ pub(crate) async fn goes_first(
         return Ok(());
     };
     let env = match program.and_then(|p| p.start.command_env) {
-        Some(var) => Some((var, command_env_file(data_dir, score)?)),
+        Some(var) => Some((var, crate::limits::command_env_file(data_dir, score)?)),
         None => None,
     };
     let (line, guard) = goes_first_line(score, env.as_ref().map(|(var, f)| (*var, f.as_path())));
@@ -106,19 +107,6 @@ pub(crate) fn goes_first_line(score: &str, env: Option<(&str, &Path)>) -> (Strin
     }
     let guard = output_guard(&format!("/bin/cat {score}"), &format!("{AGENT_SCORE}\n"));
     (line, guard)
-}
-
-/// Write the file of [`COMMAND_ENV`] and say where it is. One for every agent of this host,
-/// rewritten in place, so there is nothing to remove later.
-pub(crate) fn command_env_file(data_dir: &Path, score: &str) -> Result<std::path::PathBuf> {
-    let file = data_dir.join(COMMAND_ENV);
-    // A name of its own: two spawns at once would else take each other's file.
-    let tmp = file.with_extension(format!("{}.tmp", ulid::Ulid::new()));
-    let text = format!("{{ echo {COMMAND_SCORE} >| \"{score}\"; }} 2>/dev/null || :\n");
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, &file))
-        .with_context(|| format!("write {}", file.display()))?;
-    Ok(file)
 }
 
 /// Arithmetic guard proving the pane's shell would start `file` for `name`: an alias, a function

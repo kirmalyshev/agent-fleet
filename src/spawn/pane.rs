@@ -306,7 +306,7 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let env = command_env_file(dir.path(), score).unwrap();
+        let env = crate::limits::command_env_file(dir.path(), score).unwrap();
         let (setup, guard) = goes_first_line(score, Some(("COMMANDS", &env)));
         let (marker, line) = confirmed_line("s-7", "order", 0, &setup, &guard);
         let child = format!("/bin/sh -c '/bin/cat {score}'");

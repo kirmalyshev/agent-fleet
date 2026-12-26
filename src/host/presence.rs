@@ -3073,6 +3073,11 @@ mod lost_server_tests {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         }
 
+        /// What each pane runs: a program named `claude`, which `start` links.
+        fn program(dir: &std::path::Path) -> String {
+            format!("{} -c 'sleep 600 & wait'", dir.join("claude").display())
+        }
+
         /// A host on a fresh server, with one pane per name running a program named `claude`.
         async fn start(tag: &str, names: &[&str]) -> Option<(LiveTmux, Vec<String>)> {
             if std::process::Command::new("tmux")
@@ -3122,7 +3127,7 @@ mod lost_server_tests {
             let claude = fleet.dir.path().join("claude");
             // Bash under the agent's name (`sleep` may be one binary for all of coreutils).
             std::os::unix::fs::symlink("/bin/bash", &claude).unwrap();
-            let claude = format!("{} -c 'sleep 600 & wait'", claude.display());
+            let claude = Self::program(fleet.dir.path());
             let mut panes = Vec::new();
             for (i, name) in names.iter().enumerate() {
                 let new: &[&str] = if i == 0 {
@@ -3144,17 +3149,22 @@ mod lost_server_tests {
             Some((fleet, panes))
         }
 
+        /// For what must come: a long limit costs nothing when all is well, and on a busy
+        /// machine one of these waits has taken over 10 s.
         async fn until(&self, done: impl Fn(&Host) -> bool) {
-            for _ in 0..500 {
+            for _ in 0..3000 {
                 if done(&self.host) {
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             let v = self.host.view().unwrap();
+            // What the host holds of each pane (#2369): a close it never heard of still reads
+            // as a running agent.
             panic!(
-                "not reached in 10 s: agents {:?}; panes: {}",
+                "not reached in 60 s: agents {:?}; the host's panes: {:?}; tmux's panes: {}",
                 v.state.agents.iter().map(|(k, _)| k).collect::<Vec<_>>(),
+                *self.host.panes.read(),
                 self.tmux(&[
                     "list-panes",
                     "-a",
@@ -3163,6 +3173,12 @@ mod lost_server_tests {
                 ])
             );
         }
+    }
+
+    /// Returns when whatever took the agents down has finished, its removals included: the
+    /// host holds the panes' one write permit from before it says an agent is down to its end.
+    async fn downs_done(host: &Host) {
+        drop(host.panes.write().await);
     }
 
     fn up(host: &Host, name: &str) -> bool {
@@ -3185,7 +3201,7 @@ mod lost_server_tests {
         let dirs = [scratch("a"), scratch("b")];
         fleet.tmux(&["kill-server"]);
         fleet.until(|h| !up(h, "a") && !up(h, "b")).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        downs_done(&fleet.host).await;
         for d in &dirs {
             assert!(d.exists(), "{} was removed", d.display());
         }
@@ -3200,6 +3216,10 @@ mod lost_server_tests {
         fleet.tmux(&["kill-server"]);
         // At once, so that one poll may see the old server's `%0` and then the new one's. The
         // old server may still be on its way out: then there is no pane yet.
+        // The new pane runs an agent too. At a shell, the old pane's status watch may take `a`
+        // down first, as an agent that left it: that removes nothing by itself, and the test
+        // would pass without asking whether the close was proved.
+        let claude = LiveTmux::program(fleet.dir.path());
         let start = [
             "new-session",
             "-d",
@@ -3208,7 +3228,7 @@ mod lost_server_tests {
             "-P",
             "-F",
             "#{pane_id}",
-            "sleep 600",
+            &claude,
         ];
         let mut again = fleet.tmux(&start);
         for _ in 0..500 {
@@ -3220,7 +3240,7 @@ mod lost_server_tests {
         }
         assert_eq!(again, panes[0], "a new server counts from the start again");
         fleet.until(|h| !up(h, "a")).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        downs_done(&fleet.host).await;
         assert!(dir.exists(), "{} was removed", dir.display());
     }
 
