@@ -26,8 +26,9 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
     if (pathname === '/board/late.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(script(pathname) ?? read('../../src/board-late.js'));
     // The terminal's code, unless a test gives another.
     if (pathname === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-term.js'));
-    // A tab asks for it beside `/board`; a test that does not care gets an empty list.
-    const body = answers(pathname, searchParams) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : undefined);
+    // A tab asks for it beside `/board`; a test that does not care gets an empty list. The sign-in
+    // page asks for the fleet's name.
+    const body = answers(pathname, searchParams) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : pathname === '/ui/fleet' ? {} : undefined);
     if (body === undefined) return reply.writeHead(404).end();
     return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(body));
   });
