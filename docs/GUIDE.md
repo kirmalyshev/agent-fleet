@@ -312,26 +312,34 @@ checkout's file, and `spawn` says so.
 
 ### A repository with no forge
 
-A repository that is only a git remote, with no pull requests and no issues, is said so in the
-machine's `fleet.toml`, under a two-part name you choose, on every machine that serves it:
+A repository that is only a git remote, with no pull requests and no issues, is connected with
+`--no-forge`, under a two-part name you choose, on every machine that serves it:
+
+```sh
+agent-fleet repo add team/app <checkout> --no-forge    # or: agent-fleet setup --no-forge
+```
+
+That writes into the machine's `fleet.toml`:
 
 ```toml
 [forge."team/app"]
 kind = "none"          # "github" is what an address of github.com says by itself
 ```
 
-Then `agent-fleet repo add team/app <checkout>` takes a checkout with any `origin`. Start work
-with `spawn team/app --title "..."`. A worker pushes its branch and reports `tell DONE` with the
-branch and the head's sha; its lead reviews that sha and merges exactly it with git. `tell READY`,
-`verdict`, `reviewer`, `review-posted`, `merge` and `spawn team/app#1` refuse. `gh` is never
-asked about it, so nothing is proven merged by a pull request: a worktree goes once its commits
-are on a remote, and one with commits on no remote is kept until they are pushed.
+Without the flag an `origin` that is not on github.com is refused; `setup` asks a person instead.
+No other forge is known yet. `repo rm` removes the entry with the repository; to change what a
+connected one is, edit the entry. Start work with `spawn team/app --title "..."`. A worker pushes
+its branch and reports `tell DONE` with the branch and the head's sha; its lead reviews that sha
+and merges exactly it with git. `tell READY`, `verdict`, `reviewer`, `review-posted`, `merge` and
+`spawn team/app#1` refuse. `gh` is never asked about it, so nothing is proven merged by a pull
+request: a worktree goes once its commits are on a remote, and one with commits on no remote is
+kept until they are pushed.
 
 With no entry, `gh` is asked about a repository only when its checkout's `origin` is a github.com
 address; what proves work safe to delete reads the `origin` of the tree itself. A machine with no
 checkout of it asks GitHub for everything that deletes nothing, so give that machine the entry
-too. A build from before this setting refuses a fleet.toml with this table: add it only once the
-hub and every host run one that knows it, and remove it before you roll a machine back.
+too. A build from before this setting refuses a fleet.toml with this table: use `--no-forge` only once
+the hub and every host run one that knows it, and remove the table before you roll a machine back.
 
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:

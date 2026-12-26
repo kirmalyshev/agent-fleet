@@ -143,7 +143,7 @@ fn by_url(url: &str) -> Forge {
 }
 
 /// The address git would use for `origin`, any `insteadOf` of the machine applied.
-fn origin(dir: &Path) -> Option<String> {
+pub(crate) fn origin(dir: &Path) -> Option<String> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)

@@ -72,19 +72,38 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             print!("{}", setup::skills_report(&found));
         }
         Cmd::Repo {
-            cmd: RepoCmd::Add { repo, dir: co },
+            cmd:
+                RepoCmd::Add {
+                    repo,
+                    dir: co,
+                    no_forge,
+                },
         } => {
             let co = match co {
                 Some(d) => d.clone(),
                 None => std::env::current_dir()?,
             };
-            let (top, changed) = setup::add(&dir, repo, &co)?;
+            let (top, changed) = setup::add(&dir, repo, &co, *no_forge)?;
             let what = if changed {
                 "connected"
             } else {
                 "already connected:"
             };
             println!("{what} {repo} {}", top.display());
+            match crate::forge::to_ask(repo) {
+                crate::forge::Forge::GitHub => {
+                    let path = std::env::var_os("PATH").unwrap_or_default();
+                    for (program, line) in setup::missing(&path, None) {
+                        if program == "gh" {
+                            println!("{line}");
+                        }
+                    }
+                }
+                crate::forge::Forge::None => println!(
+                    "no forge: no pull requests, issues or checks. A worker reports the sha it pushed, and its lead merges it with git"
+                ),
+                crate::forge::Forge::Elsewhere => {}
+            }
             let found = setup::terminal_skills(&setup::project_skill_dirs(&top));
             print!("{}", setup::skills_report(&found));
             let scripts = crate::repo_scripts::check_all(&top, Some(&dir)).await;

@@ -214,6 +214,9 @@ pub(crate) enum Cmd {
         /// Its checkout [default: the folder you stand in].
         #[arg(long)]
         checkout: Option<PathBuf>,
+        /// The checkout's `origin` is on no forge: connect it with none, only git.
+        #[arg(long)]
+        no_forge: bool,
         /// The agent program that runs the coordinator.
         #[arg(long)]
         program: Option<String>,
@@ -1031,6 +1034,10 @@ pub(crate) enum RepoCmd {
         /// `owner/repo`.
         repo: String,
         dir: Option<PathBuf>,
+        /// The `origin` is on no forge: connect it with none, only git (no pull requests,
+        /// issues or checks). Written to `[forge]` of fleet.toml.
+        #[arg(long)]
+        no_forge: bool,
     },
     /// The connected repositories, their checkouts and a word on their scripts.
     Ls,

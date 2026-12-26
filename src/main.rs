@@ -196,6 +196,11 @@ async fn main() -> Result<()> {
     {
         cli.instance = name;
     }
+    // Every command reads `[forge]` (#2141): nothing is dispatched before this line, and
+    // tests/forge_gate.rs holds it so.
+    if let Ok(paths) = Paths::resolve(&cli.instance) {
+        forge::read_from(fleet_config::machine_dir(&cli.instance), paths.dir);
+    }
     if let Cmd::Api { cmd } = &cli.cmd {
         match cmd {
             ApiCmd::Schema => println!("{}", serde_json::to_string_pretty(&api_schema())?),
@@ -423,6 +428,7 @@ async fn main() -> Result<()> {
         remove,
         repo,
         checkout,
+        no_forge,
         program,
         session,
         port,
@@ -432,6 +438,7 @@ async fn main() -> Result<()> {
         let answers = cli::onboard::Answers {
             repo: repo.clone(),
             checkout: checkout.clone(),
+            no_forge: *no_forge,
             program: program.clone(),
             session: session.clone(),
             port: *port,
@@ -449,10 +456,6 @@ async fn main() -> Result<()> {
         paths: Paths::from_env(&cli.instance)?,
         cli,
     };
-    forge::read_from(
-        fleet_config::machine_dir(&ctx.cli.instance),
-        ctx.paths.dir.clone(),
-    );
     // `repo sample` with nothing to print or write is a spawn with the brief in the binary.
     if let Cmd::Repo {
         cmd: RepoCmd::Sample {

@@ -37,3 +37,21 @@ fn no_gh_command_is_made_outside_the_gate() {
         "make the command with `crate::gh::command(bin, args)`: {outside:?}"
     );
 }
+
+/// A command dispatched before the forge sources are set would ask `gh` as if fleet.toml had no
+/// `[forge]`: `setup`, `repo add` and `coordinator` did (#2141). So `main` sets them first, for
+/// every command there is and every one still to come.
+#[test]
+fn no_command_is_dispatched_before_the_forge_entries_can_be_read() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
+    let main = &src[src.find("async fn main()").expect("main")..];
+    let before = &main[..main
+        .find("forge::read_from(")
+        .expect("main sets the sources")];
+    for dispatch in ["Cmd::", "return", ".await"] {
+        assert!(
+            !before.contains(dispatch),
+            "`{dispatch}` before forge::read_from: a command would not read [forge]"
+        );
+    }
+}
