@@ -834,7 +834,9 @@ fn start(app: &mut App, fleet: &impl Fleet, args: Vec<String>, then: Option<Vec<
     app.jobs.push(label.clone());
     app.say(format!("running {label}"));
     std::thread::spawn(move || {
-        let out = std::process::Command::new(&argv[0])
+        let mut cmd = std::process::Command::new(&argv[0]);
+        crate::seat::hand_on(&mut cmd);
+        let out = cmd
             .args(&argv[1..])
             .args(&args)
             .stdin(std::process::Stdio::null())

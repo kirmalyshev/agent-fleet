@@ -402,7 +402,12 @@ These cover the connected repositories, the checkouts the host reports, and the 
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
 of that branch (commits added on GitHub after the last push) is finished too. A branch with an open
-PR, or with commits nowhere else, is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
+PR, anyone's, or with commits nowhere else, is never deleted. When the list of PRs cannot be had
+(`gh` fails, or 1000 or more are open, so the list may be cut short), no branch counts as finished,
+and one line says so; the next `clean` that gets the list takes them. The same holds for a
+repository not known to be on GitHub. In one with `[forge."owner/repo"] kind = "none"` a branch is
+finished only when its work is in the default branch: `origin`'s, or with no `origin` the local
+`main` or `master`. A finished PR retires a worktree at once; any other goes by the idle rule below.
 Neither takes the main checkout, the one you are in, a locked one (but for the fleet's own lock of
 an agent that is gone, below), one an agent works in (by the fleet's log, the same rule as `doctor`'s
 `forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
@@ -415,7 +420,7 @@ services, and `clean` runs `dev down --release` for a worktree before it retires
 retired as the TUI's `x` does it:
 `.agent-fleet/hook retire <path>`, else `git worktree remove`, forced only for a tree with
 submodules that are clean and pushed. `gh` (`AGENT_FLEET_GH`) reads the
-PRs, one `gh pr list` per repository.
+PRs, two `gh pr list` per repository: yours, and the open ones of anyone.
 
 While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,
 put on by the host's scan: `git worktree remove`, also with one `--force`, refuses it from any
@@ -563,6 +568,13 @@ the path, its owner uid when proven and the repo retire hook that can make it re
 "Freed" leaves out a file that a hard link outside the removed directory still holds (a package
 cache's), and the word `unshared` after a size says it was counted that way. A tree that is still
 there after its removal is named, with nothing counted for it.
+
+A retired agent's tree takes its `HEAD` reflog with it. Commits only that reflog (or
+`refs/worktree`) holds are first written to `bundles/<date>-<agent>.bundle` in the host's data
+dir: `git fetch <file> 'refs/kept/*:refs/restored/*'` in the repository brings them back. The
+bundle leaves out what the remote's default branch has, so it opens where that history is. Where
+it cannot be written or checked, the tree stays. Uncommitted work, submodules and repositories
+inside the tree keep it as before. Nothing removes a bundle; `doctor` says their number and size.
 
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
