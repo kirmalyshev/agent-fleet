@@ -1412,6 +1412,13 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_pr_form_of_a_forge_that_numbers_apart_is_no_queue_entry() {
+        let aliases = BTreeMap::from([("app-".to_string(), "team/app".to_string())]);
+        assert!(!is_target("team/app#pr2"));
+        assert_eq!(alias_target("app-pr2", &aliases), None);
+    }
+
     fn t(min: i64) -> DateTime<Utc> {
         "2026-11-21T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
     }
