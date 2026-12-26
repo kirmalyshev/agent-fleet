@@ -20,7 +20,11 @@ fn hub() -> Hub {
 
 fn says(h: &mut Hub, agent: &str, body: Known) -> String {
     let actor = crate::event::Actor {
-        kind: crate::event::ActorKind::Agent,
+        kind: if agent.starts_with("host:") {
+            crate::event::ActorKind::Host
+        } else {
+            crate::event::ActorKind::Agent
+        },
         id: agent.into(),
     };
     let mut e = Envelope::new(actor, "project:p", body);
