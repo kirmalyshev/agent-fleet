@@ -1,0 +1,289 @@
+//! The coordinator's seat (#2227): where the coordinator sits when it is not in the host's own
+//! multiplexer. One file in the data dir holds the state of its move into a T3 Code chat; no
+//! file means it sits where it always did. A key of `fleet.toml` would not do: an older binary
+//! refuses a key it does not know.
+//!
+//! This build only reads the file. The command that moves the coordinator writes it, by the one
+//! table of [`At::can_become`]. What each state means for a host that starts in it:
+//!
+//! | state | the chat in the host's list | what is due, by the move (not built yet) |
+//! | --- | --- | --- |
+//! | `home` | no | nothing |
+//! | `agreed` | no | old coordinator still up: `home`; proved ended: `old_ended` |
+//! | `old_ended` | no | `starting`, or `returning` |
+//! | `starting` | no | `seated` once the chat claims with `word`, else `returning` |
+//! | `seated` | yes | nothing |
+//! | `returning` | no | a coordinator in the multiplexer, then `home` |
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+
+const FILE: &str = "coordinator-seat.json";
+/// The newest file this build reads.
+const VERSION: u32 = 1;
+
+/// The chat's side of a move: what a host needs to read it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Place {
+    /// The host session whose coordinator this is, as in its agent id.
+    pub session: String,
+    /// The agent program the chat runs.
+    pub program: String,
+    /// The T3 Code server, `http://127.0.0.1:<port>`.
+    pub url: String,
+    /// A file holding its MCP bearer token.
+    pub token_file: PathBuf,
+}
+
+/// Where a move is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum At {
+    Home,
+    Agreed(Place),
+    OldEnded(Place),
+    Starting {
+        #[serde(flatten)]
+        place: Place,
+        /// The attempt's one-time word, which the chat claims the role with.
+        word: String,
+    },
+    Seated {
+        #[serde(flatten)]
+        place: Place,
+        thread: String,
+    },
+    Returning {
+        #[serde(flatten)]
+        place: Place,
+        /// The chat to tell the person to archive, when one was started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
+    },
+}
+
+#[allow(dead_code, reason = "the move (#2227) writes; this build reads")]
+impl At {
+    /// The moves a writer may make.
+    fn can_become(&self, to: &At) -> bool {
+        use At::*;
+        matches!(
+            (self, to),
+            (Home, Agreed(_))
+                | (Agreed(_), OldEnded(_) | Home)
+                | (OldEnded(_), Starting { .. } | Returning { .. })
+                | (Starting { .. }, Seated { .. } | Returning { .. })
+                | (Seated { .. }, Returning { .. })
+                | (Returning { .. }, Home)
+        )
+    }
+}
+
+/// The file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Seat {
+    pub version: u32,
+    /// Counts the moves out of `home`: a write of an older one is refused.
+    pub attempt: u64,
+    #[serde(flatten)]
+    pub at: At,
+}
+
+#[allow(dead_code, reason = "the move (#2227) writes; this build reads")]
+impl Seat {
+    /// This seat moved to `to` by a writer of `attempt`, if the table lists the move. Leaving
+    /// `home` begins the next attempt.
+    pub(crate) fn advance(&self, attempt: u64, to: At) -> Result<Seat> {
+        if attempt != self.attempt {
+            bail!("seat: attempt {attempt} is over, it is {}", self.attempt);
+        }
+        if !self.at.can_become(&to) {
+            bail!("seat: may not go from {:?} to {to:?}", self.at);
+        }
+        let attempt = attempt + u64::from(self.at == At::Home);
+        Ok(Seat {
+            version: VERSION,
+            attempt,
+            at: to,
+        })
+    }
+}
+
+/// What the data dir says.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Read {
+    Missing,
+    Seat(Seat),
+    /// Broken, or written by a newer build: not the same as no file.
+    Unreadable(String),
+}
+
+pub(crate) fn path(data_dir: &Path) -> PathBuf {
+    data_dir.join(FILE)
+}
+
+pub(crate) fn read(data_dir: &Path) -> Read {
+    let path = path(data_dir);
+    let unreadable = |why: String| Read::Unreadable(format!("{}: {why}", path.display()));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Read::Missing,
+        Err(e) => return unreadable(e.to_string()),
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => return unreadable(e.to_string()),
+    };
+    // The version first: a newer file may have a shape this build would call broken.
+    if let Some(v) = value["version"].as_u64()
+        && v > u64::from(VERSION)
+    {
+        return unreadable(format!("version {v}, this build reads up to {VERSION}"));
+    }
+    match serde_json::from_value(value) {
+        Ok(seat) => Read::Seat(seat),
+        Err(e) => unreadable(e.to_string()),
+    }
+}
+
+/// Whether the fleet may start a coordinator by itself (a restart after a crash, #2215).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MayStart {
+    Yes,
+    /// It sits in a chat, or is on its way there or back.
+    No,
+    /// Nobody can know: start nothing, and say why.
+    Unreadable(String),
+}
+
+#[allow(dead_code, reason = "#2215's starter is the caller")]
+pub(crate) fn may_start_coordinator(data_dir: &Path) -> MayStart {
+    match read(data_dir) {
+        Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => MayStart::Yes,
+        Read::Seat(_) => MayStart::No,
+        Read::Unreadable(why) => MayStart::Unreadable(why),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn place() -> Place {
+        Place {
+            session: "s".into(),
+            program: "p".into(),
+            url: "http://127.0.0.1:1".into(),
+            token_file: "/t".into(),
+        }
+    }
+
+    fn all() -> Vec<At> {
+        let place = place();
+        vec![
+            At::Home,
+            At::Agreed(place.clone()),
+            At::OldEnded(place.clone()),
+            At::Starting {
+                place: place.clone(),
+                word: "w".into(),
+            },
+            At::Seated {
+                place: place.clone(),
+                thread: "t".into(),
+            },
+            At::Returning {
+                place,
+                thread: None,
+            },
+        ]
+    }
+
+    fn write(dir: &Path, text: &str) {
+        std::fs::write(path(dir), text).unwrap();
+    }
+
+    #[test]
+    fn only_the_tables_moves_are_made_and_an_older_attempt_makes_none() {
+        let listed: Vec<(usize, usize)> = (0..6)
+            .flat_map(|a| (0..6).map(move |b| (a, b)))
+            .filter(|&(a, b)| all()[a].can_become(&all()[b]))
+            .collect();
+        let table = [
+            (0, 1),
+            (1, 0),
+            (1, 2),
+            (2, 3),
+            (2, 5),
+            (3, 4),
+            (3, 5),
+            (4, 5),
+            (5, 0),
+        ];
+        assert_eq!(listed, table);
+        let home = Seat {
+            version: 1,
+            attempt: 1,
+            at: At::Home,
+        };
+        let agreed = home.advance(1, all()[1].clone()).unwrap();
+        assert_eq!(agreed.attempt, 2);
+        assert!(agreed.advance(1, all()[2].clone()).is_err(), "older");
+        assert!(agreed.advance(2, all()[4].clone()).is_err(), "not listed");
+        assert_eq!(agreed.advance(2, all()[2].clone()).unwrap().attempt, 2);
+    }
+
+    #[test]
+    fn every_state_reads_back_and_only_no_file_or_home_lets_the_fleet_start_one() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read(dir.path()), Read::Missing);
+        assert_eq!(may_start_coordinator(dir.path()), MayStart::Yes);
+        for (n, at) in all().into_iter().enumerate() {
+            let seat = Seat {
+                version: 1,
+                attempt: 3,
+                at,
+            };
+            write(dir.path(), &serde_json::to_string(&seat).unwrap());
+            assert_eq!(read(dir.path()), Read::Seat(seat));
+            let want = if n == 0 { MayStart::Yes } else { MayStart::No };
+            assert_eq!(may_start_coordinator(dir.path()), want);
+        }
+    }
+
+    #[test]
+    fn a_broken_or_newer_file_is_not_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for text in [
+            "",
+            "{",
+            r#"{"version":1,"attempt":1,"state":"gone"}"#,
+            r#"{"version":1,"attempt":1,"state":"seated","thread":"t"}"#,
+            r#"{"version":2,"attempt":1,"state":"home"}"#,
+        ] {
+            write(dir.path(), text);
+            assert!(
+                matches!(read(dir.path()), Read::Unreadable(_)),
+                "{text:?}: {:?}",
+                read(dir.path())
+            );
+            assert!(matches!(
+                may_start_coordinator(dir.path()),
+                MayStart::Unreadable(_)
+            ));
+        }
+    }
+
+    /// A field a later build of the same version adds does not make the file unreadable.
+    #[test]
+    fn an_unknown_field_is_passed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            r#"{"version":1,"attempt":1,"state":"home","later":true}"#,
+        );
+        assert_eq!(may_start_coordinator(dir.path()), MayStart::Yes);
+    }
+}

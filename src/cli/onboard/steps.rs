@@ -312,7 +312,9 @@ fn to_open(mux: &Mux, session: &str) -> (String, &'static str) {
     match mux {
         Mux::Tmux(tmux) => (tmux.attach_command(), "window"),
         // `setup` starts panes in no other multiplexer than these two.
-        Mux::Herdr(_) | Mux::Orca(_) | Mux::T3Code(_) => (herdr_command(session), "workspace"),
+        Mux::Herdr(_) | Mux::Orca(_) | Mux::T3Code(_) | Mux::Joined(_) => {
+            (herdr_command(session), "workspace")
+        }
     }
 }
 

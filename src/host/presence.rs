@@ -38,7 +38,7 @@ pub(crate) async fn label_move(
     old: &str,
     new: &str,
 ) -> Result<Option<LabelMove>> {
-    let (crate::mux::Mux::Herdr(_), Some((ws, _))) = (mux, pane.split_once(':')) else {
+    let (true, Some((ws, _))) = (mux.is_herdr(), pane.split_once(':')) else {
         return Ok(None);
     };
     let get = json!({ "workspace_id": ws });
@@ -1400,6 +1400,78 @@ mod tests {
         host.agent_down("w:1", "pane closed").await;
         let view = host.view().unwrap();
         assert!(!view.state.agents.contains_key("agent:h/s/a"));
+    }
+
+    /// #2227: the coordinator's chat in T3 Code is listed beside herdr's agents, stays while
+    /// T3 Code does not answer, and goes only when its chat is archived.
+    #[tokio::test]
+    async fn a_seated_chat_is_the_coordinator_beside_herdrs_agents_until_it_is_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = Arc::new(std::sync::Mutex::new("running"));
+        let now = answer.clone();
+        let (url, seen) = crate::mux::serve(move |_, _| match *now.lock().unwrap() {
+            "shut" => None,
+            status => Some(json!({"thread": {"status": status, "archived": status == "archived"}})),
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let seat = json!({"version": 1, "attempt": 1, "state": "seated", "session": "s",
+            "program": "claude", "url": url, "token_file": dir.path().join("tok"), "thread": "mcp:chat"});
+        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let mut row = agent_info("a", "idle", "1");
+        row["pane_id"] = json!("w:1");
+        *fake.list.lock().unwrap() = vec![row];
+        let up = || {
+            let agents = host.view().unwrap().state.agents.clone();
+            let mut up: Vec<String> = agents.keys().cloned().collect();
+            up.sort();
+            up
+        };
+        let both = ["agent:h/s/a", "agent:h/s/coordinator"];
+
+        host.inventory().await.unwrap();
+        assert_eq!(up(), both);
+
+        *answer.lock().unwrap() = "shut";
+        host.inventory().await.unwrap();
+        assert_eq!(up(), both, "away is not gone");
+        let get = json!({ "target": "t3seat" });
+        let got = herdr_call(&host.cfg.mux, "agent.get", get.clone())
+            .await
+            .unwrap();
+        assert_eq!(got["agent"]["agent_status"], "unknown");
+
+        // An unreadable file changes nothing.
+        let file = std::fs::read(crate::seat::path(dir.path())).unwrap();
+        std::fs::write(crate::seat::path(dir.path()), "{").unwrap();
+        host.inventory().await.unwrap();
+        assert_eq!(up(), both);
+        std::fs::write(crate::seat::path(dir.path()), file).unwrap();
+
+        // The chat is only read.
+        for method in [
+            "agent.prompt",
+            "pane.send_input",
+            "pane.close",
+            "agent.rename",
+        ] {
+            let target = json!({ "target": "t3seat", "pane_id": "t3seat", "text": "x" });
+            let refused = herdr_call(&host.cfg.mux, method, target).await;
+            assert!(refused.is_err(), "{method}");
+        }
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(tool, _)| tool == "t3_thread_read"),
+            "nothing but reads reached T3 Code"
+        );
+
+        *answer.lock().unwrap() = "archived";
+        host.inventory().await.unwrap();
+        assert_eq!(up(), ["agent:h/s/a"]);
+        assert!(herdr_call(&host.cfg.mux, "agent.get", get).await.is_err());
     }
 
     /// #548: an `agent.up` that could not be written after a session change is written later.

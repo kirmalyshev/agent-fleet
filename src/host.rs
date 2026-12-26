@@ -4365,7 +4365,8 @@ pub(crate) mod tests {
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            mux: crate::mux::Mux::herdr(sock),
+            // As `agent-fleet host` builds it: a test that writes a seat file first gets both.
+            mux: crate::mux::Mux::herdr(sock).with_seat(dir, "s", "i"),
             replica: dir.join("replica.db"),
             data_dir: dir.to_path_buf(),
             repos: Vec::new(),

@@ -1,0 +1,206 @@
+//! Two places behind one port (#2227): the agents' multiplexer as it is, and the coordinator's
+//! seat (`crate::seat`), a T3 Code chat, which is one more pane. Built only for a host that
+//! finds a seat file at its start; without one the port is the multiplexer itself.
+//!
+//! **A side that does not answer removes nothing.** While the file says `seated` the chat's pane
+//! is listed: with T3 Code closed its state is `unknown`, never gone. It goes when T3 Code says
+//! the chat is archived, or the file leaves `seated`. Its pane id stays the same from one chat
+//! to the next; the chat's id is its session.
+//!
+//! This build only reads the chat: every method that would change its pane is refused.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+
+use super::{Mux, NotTaken, Pane, Panes, Shot, T3Code, T3Settings};
+use crate::seat::{At, Place, Read};
+
+/// The chat's pane. No `:`, which would read as a herdr pane of a workspace.
+pub(crate) const SEAT_PANE: &str = "t3seat";
+const COORDINATOR: &str = "coordinator";
+
+#[derive(Debug)]
+pub struct Joined {
+    pub(super) agents: Mux,
+    seat: Arc<SeatSide>,
+}
+
+#[derive(Debug)]
+struct SeatSide {
+    data_dir: PathBuf,
+    session: String,
+    instance: String,
+    /// The reader of the chat's server, made again when the file names another.
+    server: Mutex<Option<(Place, Arc<T3Code>)>>,
+    /// The last answer of a readable file: an unreadable one changes nothing.
+    last: Mutex<Option<(Place, String)>>,
+    feed: OnceLock<watch::Sender<Shot>>,
+}
+
+impl Joined {
+    pub(super) fn new(agents: Mux, data_dir: PathBuf, session: &str, instance: &str) -> Self {
+        Joined {
+            agents,
+            seat: Arc::new(SeatSide {
+                data_dir,
+                session: session.into(),
+                instance: instance.into(),
+                server: Mutex::new(None),
+                last: Mutex::new(None),
+                feed: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// The methods that name one pane go to the side that has it; the list is both.
+    pub(super) async fn call(&self, method: &str, p: Value) -> Result<Value> {
+        let target = p["target"].as_str().or_else(|| p["pane_id"].as_str());
+        if target == Some(SEAT_PANE) {
+            return self.seat.call(method).await;
+        }
+        let mut answer = Box::pin(super::herdr_call(&self.agents, method, p)).await?;
+        if method == "agent.list"
+            && let Some(agents) = answer["agents"].as_array_mut()
+            && let Some(chat) = self.seat.panes().await.get(SEAT_PANE)
+        {
+            // Two agents of one id would take turns in the log: the one with a pane stays.
+            if agents.iter().any(|a| a["name"] == COORDINATOR) {
+                eprintln!(
+                    "agent-fleet host: seat: a `{COORDINATOR}` runs in a pane while the seat \
+                     file says it sits in a chat; the chat is left out"
+                );
+            } else {
+                agents.push(self.seat.info(chat));
+            }
+        }
+        Ok(answer)
+    }
+
+    pub(super) async fn subscribe(&self, subs: &Value) -> Result<super::herdr::Sub> {
+        let of_seat = subs
+            .as_array()
+            .is_some_and(|s| s.iter().any(|s| s["pane_id"] == SEAT_PANE));
+        if !of_seat {
+            return Box::pin(super::herdr_subscribe(&self.agents, subs.clone())).await;
+        }
+        let seat = self.seat.clone();
+        let first = self.seat.panes().await;
+        Ok(super::herdr::Sub::Polled(super::feed(
+            &self.seat.feed,
+            first,
+            subs,
+            move || {
+                let seat = seat.clone();
+                async move { Ok(seat.panes().await) }
+            },
+        )))
+    }
+}
+
+impl SeatSide {
+    /// The chat the file seats here, with its server.
+    fn chat(&self) -> Option<(Place, String)> {
+        let now = match crate::seat::read(&self.data_dir) {
+            Read::Seat(s) => match s.at {
+                At::Seated { place, thread } if place.session == self.session => {
+                    Some((place, thread))
+                }
+                _ => None,
+            },
+            Read::Missing => None,
+            Read::Unreadable(why) => {
+                eprintln!("agent-fleet host: seat: {why}; kept as it was");
+                return self.last.lock().unwrap().clone();
+            }
+        };
+        self.last.lock().unwrap().clone_from(&now);
+        now
+    }
+
+    fn server(&self, place: &Place) -> Result<Arc<T3Code>> {
+        let mut server = self.server.lock().unwrap();
+        if let Some((at, t3)) = &*server
+            && at == place
+        {
+            return Ok(t3.clone());
+        }
+        let t3 = Arc::new(T3Code::new(
+            T3Settings {
+                url: place.url.clone(),
+                token_file: place.token_file.clone(),
+                project: String::new(),
+                data_dir: self.data_dir.clone(),
+            },
+            &self.instance,
+        )?);
+        *server = Some((place.clone(), t3.clone()));
+        Ok(t3)
+    }
+
+    /// The chat's pane, or none. It never fails: a server that does not answer leaves the pane
+    /// with its state unknown.
+    async fn panes(&self) -> Panes {
+        let Some((place, thread)) = self.chat() else {
+            return Panes::new();
+        };
+        let status = match self.server(&place) {
+            Ok(t3) => t3.thread_status(&thread).await,
+            Err(e) => Err(e),
+        };
+        let status = match status {
+            Ok(Some(status)) => status,
+            // Archived, or not found: proof that the chat is over.
+            Ok(None) => return Panes::new(),
+            Err(e) => {
+                eprintln!("agent-fleet host: seat: T3 Code: {e:#}");
+                "unknown"
+            }
+        };
+        let pane = Pane {
+            name: Some(COORDINATOR.into()),
+            cwd: String::new(),
+            kind: Some(place.program.clone()),
+            status,
+            server: 0,
+        };
+        Panes::from([(SEAT_PANE.to_string(), pane)])
+    }
+
+    /// herdr's record of the chat's pane. Its session is the chat's id.
+    fn info(&self, pane: &Pane) -> Value {
+        let thread = self.last.lock().unwrap().clone().map(|(_, t)| t);
+        json!({
+            "pane_id": SEAT_PANE,
+            "name": pane.name,
+            "agent": pane.kind,
+            "agent_status": pane.status,
+            "agent_session": { "value": thread, "agent": pane.kind },
+            "cwd": pane.cwd,
+        })
+    }
+
+    async fn call(&self, method: &str) -> Result<Value> {
+        match method {
+            "agent.get" => match self.panes().await.get(SEAT_PANE) {
+                Some(p) => Ok(json!({ "agent": self.info(p) })),
+                None => Err(NotTaken(format!("pane_not_found: {SEAT_PANE}")).into()),
+            },
+            "agent.read" | "pane.read" => {
+                let Some((place, thread)) = self.chat() else {
+                    return Err(NotTaken(format!("pane_not_found: {SEAT_PANE}")).into());
+                };
+                let text = self.server(&place)?.transcript(&thread).await?;
+                Ok(json!({ "read": { "text": text } }))
+            }
+            "pane.process_info" => bail!("unknown_method: a T3 Code chat has no process"),
+            _ => Err(NotTaken(format!(
+                "unknown_method: {method} on the coordinator's chat, which is only read"
+            ))
+            .into()),
+        }
+    }
+}

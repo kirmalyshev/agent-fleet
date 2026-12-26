@@ -380,7 +380,7 @@ impl Host {
         pane: &str,
         mcp: &[String],
     ) -> Result<Plan, Stop> {
-        if !matches!(self.cfg.mux, crate::mux::Mux::Herdr(_)) {
+        if !self.cfg.mux.is_herdr() {
             return refuse("only herdr says how a program was started");
         }
         let got = self.restart_agent(pane).await?;
