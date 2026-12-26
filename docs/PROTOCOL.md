@@ -2571,7 +2571,8 @@ is the only writer of the seat from then on:
 | `returning` | once none is listed for 30 s, starts the coordinator in herdr, as a person does; after a start that did not end, names the agent in its pane or closes the pane; three starts a move | the file is removed |
 
 A `seated` chat is listed by the host's re-read of every 30 s, so `ps` can lack it that long. Nothing
-that starts a coordinator goes by the list: `setup`, `coordinator <program>`, a spawn of the root,
+that starts a coordinator goes by the list (on the way back `coordinator <program>` takes only the
+host's own start, which names the move's attempt): `setup`, `coordinator <program>`, a spawn of the root,
 the return after a crash and rotation ask the seat. `setup --remove` takes nothing away until the
 coordinator is back in a pane.
 

@@ -693,7 +693,9 @@ impl super::Host {
             n.home_pane = noted;
             n.home_server = server.clone();
         })?;
-        let started = self.type_start(program, pane, &folder, socket).await;
+        let started = self
+            .type_start(&seat.attempt, program, pane, &folder, socket)
+            .await;
         if let Err(e) = started {
             // Whatever the start left is seen to before another one is made.
             let kept = self.settle(pane, server.as_ref()).await?;
@@ -708,6 +710,7 @@ impl super::Host {
 
     async fn type_start(
         &self,
+        attempt: &str,
         program: &str,
         pane: &str,
         folder: &Path,
@@ -724,6 +727,7 @@ impl super::Host {
         start
             .args(["coordinator", program, "--pane", pane])
             .envs(fleet.env())
+            .env(seat::ATTEMPT_ENV, attempt)
             .env("HERDR_SOCKET_PATH", socket)
             .env("HERDR_SESSION", &self.cfg.session)
             .current_dir(folder)

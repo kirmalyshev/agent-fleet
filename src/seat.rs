@@ -477,15 +477,23 @@ pub(crate) enum MayStart {
     Unreadable(String),
 }
 
-/// Why `coordinator <program>` starts nothing now. `returning` passes: the host's own start
-/// home types that command.
-pub(crate) fn refuse_start_by_command(data_dir: &Path) -> Result<()> {
+/// Set on the host's own start of a coordinator on the way back: the move's attempt.
+pub(crate) const ATTEMPT_ENV: &str = "AGENT_FLEET_MOVE_ATTEMPT";
+
+/// Why `coordinator <program>` starts nothing now. On the way back only the host's own start
+/// passes, which names the move's `attempt`: a second one by hand would run beside it.
+pub(crate) fn refuse_start_by_command(data_dir: &Path, attempt: Option<&str>) -> Result<()> {
     match read(data_dir) {
-        Read::Missing
-        | Read::Seat(Seat {
-            at: At::Home | At::Returning { .. },
+        Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => Ok(()),
+        Read::Seat(Seat {
+            at: At::Returning { .. },
+            attempt: now,
             ..
-        }) => Ok(()),
+        }) if attempt == Some(now.as_str()) => Ok(()),
+        Read::Seat(Seat {
+            at: At::Returning { .. },
+            ..
+        }) => bail!("the fleet is bringing the coordinator back and starts it itself"),
         Read::Seat(_) => bail!("{MOVED}: nothing was started. {WAY_BACK}"),
         Read::Unreadable(why) => bail!("{why}: nothing was started"),
     }
@@ -510,7 +518,9 @@ mod claim_tests {
     #[test]
     fn a_coordinator_is_started_by_command_only_where_none_sits_elsewhere() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(refuse_start_by_command(dir.path()).is_ok());
+        let by_hand = || refuse_start_by_command(dir.path(), None);
+        let as_host = |a| refuse_start_by_command(dir.path(), Some(a));
+        assert!(by_hand().is_ok());
         let place = Place {
             session: "s".into(),
             program: "claude".into(),
@@ -524,18 +534,23 @@ mod claim_tests {
                 at,
             };
             write(dir.path(), &seat).unwrap();
-            refuse_start_by_command(dir.path())
         };
-        assert!(at(At::Agreed(place.clone())).is_err());
-        assert!(
-            at(At::Seated {
-                place,
-                thread: "th".into()
-            })
-            .is_err()
-        );
+        at(At::Agreed(place.clone()));
+        assert!(by_hand().is_err());
+        at(At::Seated {
+            place: place.clone(),
+            thread: "th".into(),
+        });
+        assert!(by_hand().is_err());
+        at(At::Returning {
+            place,
+            thread: None,
+        });
+        assert!(by_hand().is_err(), "it would run beside the host's own");
+        assert!(as_host("older").is_err());
+        assert!(as_host("one").is_ok());
         std::fs::write(path(dir.path()), "{").unwrap();
-        assert!(refuse_start_by_command(dir.path()).is_err());
+        assert!(by_hand().is_err());
     }
 
     #[test]
