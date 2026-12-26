@@ -20,6 +20,7 @@
 //! move must bring a running host to it (a restart, or a port that reads the file again).
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -161,6 +162,62 @@ pub(crate) fn read(data_dir: &Path) -> Read {
     match serde_json::from_value(value) {
         Ok(seat) => Read::Seat(seat),
         Err(e) => unreadable(e.to_string()),
+    }
+}
+
+/// The coordinator's name, in the chat as in a pane.
+pub(crate) const COORDINATOR: &str = "coordinator";
+
+/// What a terminal program sets in its panes. A server started from a chat hands the chat's
+/// thread id on to every pane it opens, so who has one of these is in no chat.
+pub(crate) const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PANE_KEY"];
+
+/// The id T3 Code gives every shell of a chat.
+const THREAD_VAR: &str = "T3CODE_THREAD_ID";
+
+static THREAD: OnceLock<String> = OnceLock::new();
+
+/// Keeps the chat id this process was started with, and takes it out of the environment, so
+/// that nothing the fleet starts inherits it: a herdr, tmux, hub, host or agent.
+///
+/// # Safety
+/// No other thread of this process may run.
+pub(crate) unsafe fn take_thread() {
+    if let Ok(id) = std::env::var(THREAD_VAR) {
+        let _ = THREAD.set(id);
+    }
+    // SAFETY: the caller's promise.
+    unsafe { std::env::remove_var(THREAD_VAR) };
+}
+
+/// `std::env::var`, with the chat's id as `take_thread` kept it.
+pub(crate) fn var(key: &str) -> Option<String> {
+    match THREAD.get() {
+        Some(id) if key == THREAD_VAR => Some(id.clone()),
+        _ => std::env::var(key).ok(),
+    }
+}
+
+/// The session the coordinator serves, when `var` is the environment of its own chat's shell:
+/// the chat the file seats, and no pane. It says who someone is as strongly as a pane's id
+/// does, not more: a process of the same user can set either.
+pub(crate) fn coordinator_chat(
+    data_dir: &Path,
+    var: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if PANE_MARKS
+        .iter()
+        .any(|k| var(k).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    let id = var(THREAD_VAR).filter(|v| !v.is_empty())?;
+    match read(data_dir) {
+        Read::Seat(Seat {
+            at: At::Seated { place, thread },
+            ..
+        }) if thread == id => Some(place.session),
+        _ => None,
     }
 }
 
@@ -307,5 +364,43 @@ mod tests {
             r#"{"version":1,"attempt":"a","state":"home","later":true}"#,
         );
         assert_eq!(may_start_coordinator(dir.path()), MayStart::Yes);
+    }
+
+    #[test]
+    fn a_chats_shell_is_the_coordinator_only_while_it_is_seated_and_in_no_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let chat = env(&[("T3CODE_THREAD_ID", "mcp:chat")]);
+        let said = |var| coordinator_chat(dir.path(), var);
+        assert_eq!(said(chat), None, "no file");
+
+        let write = |state: &str, thread: &str| {
+            let seat = serde_json::json!({"version": 1, "attempt": "a", "state": state,
+                "session": "s", "program": "claude", "url": "http://127.0.0.1:1",
+                "token_file": "/none", "thread": thread});
+            std::fs::write(path(dir.path()), seat.to_string()).unwrap();
+        };
+        write("seated", "mcp:chat");
+        assert_eq!(said(chat).as_deref(), Some("s"));
+        for other in [
+            env(&[("T3CODE_THREAD_ID", "mcp:of-a-person")]),
+            env(&[]),
+            // herdr, tmux or Orca started from the chat hands its id on.
+            env(&[("T3CODE_THREAD_ID", "mcp:chat"), ("HERDR_PANE_ID", "w:1")]),
+            env(&[("T3CODE_THREAD_ID", "mcp:chat"), ("TMUX_PANE", "%1")]),
+            env(&[("T3CODE_THREAD_ID", "mcp:chat"), ("ORCA_PANE_KEY", "k")]),
+        ] {
+            assert_eq!(said(other), None);
+        }
+        // Being moved back: the coordinator that takes over is the only one.
+        write("returning", "mcp:chat");
+        assert_eq!(said(chat), None);
     }
 }
