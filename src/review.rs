@@ -685,7 +685,7 @@ pub(crate) fn reviewer_place(
     // Slugs compare as GitHub's do; `want` spells the request as the target host does (#629).
     if untrusted(s, kind, &host, checkout_repo) {
         return Err(format!(
-            "Claude Code would ask to trust {checkout_repo} on {host}, and the fleet never answers: the operator trusts it once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')"
+            "Claude Code would ask to trust {checkout_repo} on {host}, and the fleet never answers: the operator runs `claude` once in its checkout there and accepts its question about the folder"
         ));
     }
     Ok(Placement { host, fresh })

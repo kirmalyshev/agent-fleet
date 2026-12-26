@@ -224,7 +224,7 @@ fn an_untrusted_folder_stops_setup_on_tmux_before_the_coordinator() {
     for part in [
         "has not been told to trust",
         &folder.display().to_string(),
-        "run `claude` there once",
+        "&& claude` once",
     ] {
         assert!(said.contains(part), "no {part:?} in:\n{said}");
     }

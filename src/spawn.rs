@@ -588,8 +588,7 @@ async fn run_spawn(
     // #489: a claude spawn of any kind (a rule, a manual spawn, a reroute) is refused before any
     // tree or pane is made when the config Claude reads would ask to trust the tree; the screen
     // read stays the second guard. A fresh tree's path is herdr's to pick unless a handoff plans
-    // it: herdr puts this repo's trees in `<root>/<checkout name>`, so that folder and the ones
-    // above it stand in for the folders above the tree (#813).
+    // it; a new worktree goes by its checkout's trust, so the checkout stands in for it.
     let planned = || {
         r.replaces
             .as_deref()
@@ -600,17 +599,16 @@ async fn run_spawn(
         .clone()
         .or_else(planned)
         .map(PathBuf::from)
-        .or_else(|| Some(crate::scan::herdr_worktrees()?.join(checkout.file_name()?)))
-        .unwrap_or_default();
+        .unwrap_or_else(|| checkout.clone());
     if claude_setup(&prof.kind)
         && let Some(c) = config.as_deref()
         && claude_trusts_tree(c, &checkout, &tree) == Some(false)
     {
         bail!(
-            "Claude Code would ask to trust {} on {}, and the fleet never answers: the operator trusts {} once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')",
-            tree.display(),
+            "Claude Code would ask to trust {} on {}, and the fleet never answers: the operator runs `{}` there once and accepts its question about the folder",
+            r.repo,
             host.cfg.host,
-            r.repo
+            crate::lean::trust_command(&checkout)
         );
     }
     let mut other_branch = None;
@@ -6011,10 +6009,10 @@ profile = "devin"
     /// codex 0.172's first startup dialog for a new or changed hook (#368).
     pub(crate) const HOOKS_DIALOG: &str = "  Hooks need review\n\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip\n";
 
-    /// #813: a trust entry on herdr's folder for this repo's trees lets a fresh claude spawn
-    /// through; the same spawn with none is refused before any herdr call.
+    /// #2151: a fresh tree goes by its checkout's trust, so herdr's folder for this repository's
+    /// trees being trusted does not let the spawn through: Claude would ask there.
     #[tokio::test]
-    async fn a_trusted_herdr_repo_folder_lets_a_fresh_claude_spawn_through() {
+    async fn a_trusted_folder_over_the_trees_does_not_let_a_fresh_claude_spawn_through() {
         let home = crate::tmpdir::base().unwrap();
         std::fs::create_dir_all(&home).unwrap();
         let cfg = home.join(".claude.json");
@@ -6027,11 +6025,9 @@ profile = "devin"
         let (calls, r) = program_spawn("claude", &[]).await;
         let _ = std::fs::remove_file(&cfg);
         let e = r.error.unwrap_or_default();
-        assert!(!e.contains("Claude Code would ask to trust"), "{e}");
-        assert!(
-            calls.iter().any(|(m, _)| m == "worktree.create"),
-            "{calls:?}"
-        );
+        assert!(e.contains("Claude Code would ask to trust"), "{e}");
+        assert!(e.contains("/co && claude`"), "{e}");
+        assert!(calls.is_empty(), "{calls:?}");
     }
 
     /// #489: the executing host refuses a claude spawn before it makes any tree or pane when the

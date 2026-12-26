@@ -1472,8 +1472,9 @@ pub async fn folder_reachable(sock: &Mux, pane: &str, folder: &Path) -> Result<(
     }
     if crate::lean::root_would_ask_trust(folder) {
         bail!(
-            "claude does not trust {}: run `claude` there once and accept, then try again",
-            folder.display()
+            "claude does not trust {}: run `{}` once and accept, then try again",
+            folder.display(),
+            crate::lean::trust_command(folder)
         );
     }
     pane_shell(sock, pane)

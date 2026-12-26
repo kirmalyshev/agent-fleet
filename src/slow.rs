@@ -953,7 +953,7 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
             "claude-trust" => (
                 format!("Claude Code asks whether to trust {repos}"),
                 format!(
-                    "on {host}, start claude once in a worktree of {repos} and accept 'Yes, I trust this folder and its repository'"
+                    "on {host}, run `claude` once in the checkout of {repos} and accept that you trust the folder"
                 ),
             ),
             "codex-hooks" => (
