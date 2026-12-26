@@ -2625,9 +2625,10 @@ When another one answers, it keeps those agents aside with their open tasks and 
 later its log says in one block who of them would come back, in which order (coordinator, leads,
 those with open work, the rest), how (runs already, same pane, new pane) or why not. Whether one
 runs is read from its pane's processes: yes, no, or not known with why. One booked lost at its
-shell is marked: a person may have ended it. Whether a session also runs outside its pane is not
+shell is marked: a person may have ended it. Blockers are named by id in the log; their text stays in
+the file. Whether a session also runs outside its pane is not
 looked at here, and nothing is started. For 10 min after, one said not to run that runs after all
-gets a line of its own. `doctor` names the agents up that could not come back.
+gets a line of its own.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it

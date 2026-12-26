@@ -9,12 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Host;
 use super::ran::Front;
-use crate::comeback::{Could, Facts, Line, Rank, Runs, Spot, Verdict, Way, block, decide};
+use crate::comeback::{Facts, Line, Rank, Runs, Spot, Verdict, Way, block, decide};
 use crate::event::Level;
 use crate::mux::{ServerId, herdr_call};
 use crate::presence::Life;
@@ -24,8 +24,6 @@ use crate::state::State;
 
 /// The server and the agents it listed, each with its pane.
 const UP: &str = "mux-up.json";
-/// Who of the agents up now could come back, for `doctor`.
-const COULD: &str = "comeback.json";
 
 /// How long after another server is first seen before the answer is given. A multiplexer that
 /// resumes by itself had its program up 1.4 s after it started, with one idle agent; many real
@@ -63,33 +61,52 @@ struct Before {
 struct Was {
     pane: String,
     tasks: Vec<String>,
-    blockers: Vec<String>,
+    /// Its blockers by id, each with its text, which stays out of the log.
+    blockers: BTreeMap<String, String>,
     /// The answer did not know whether it runs.
     #[serde(default)]
     unknown: bool,
 }
 
-/// What `doctor` reads.
-pub(crate) fn could_come_back(data: &Path) -> Could {
-    load(data, COULD)
+/// The file of who was up; none is nobody. One that is there and cannot be read is said, and
+/// put aside, so that it is said once and stays for a person to look at.
+fn load(data: &Path) -> Up {
+    let path = data.join(UP);
+    let why = match std::fs::read(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Up::default(),
+        Err(e) => e.to_string(),
+        Ok(text) => match serde_json::from_slice(&text) {
+            Ok(up) => return up,
+            Err(e) => e.to_string(),
+        },
+    };
+    let aside = path.with_extension("unread");
+    let kept = match std::fs::rename(&path, &aside) {
+        Ok(()) => format!("; it is kept as {}", aside.display()),
+        Err(_) => String::new(),
+    };
+    eprintln!(
+        "agent-fleet host: {}: {why}: who was up under the last server is not known{kept}",
+        path.display()
+    );
+    Up::default()
 }
 
-fn load<T: DeserializeOwned + Default>(data: &Path, file: &str) -> T {
-    let read = std::fs::read(data.join(file)).ok();
-    read.and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
-}
-
-fn save<T: Serialize + DeserializeOwned + Default + PartialEq>(data: &Path, file: &str, now: &T) {
-    if load::<T>(data, file) == *now {
+/// Synced before it takes the old one's place: it is what is left after a crash.
+fn save(data: &Path, now: &Up) {
+    if load(data) == *now {
         return;
     }
-    let path = data.join(file);
+    let path = data.join(UP);
     let tmp = path.with_extension("tmp");
     let written = serde_json::to_vec_pretty(now)
         .map_err(std::io::Error::from)
-        .and_then(|b| std::fs::write(&tmp, b))
-        .and_then(|()| std::fs::rename(&tmp, &path));
+        .and_then(|b| {
+            let mut f = std::fs::File::create(&tmp)?;
+            std::io::Write::write_all(&mut f, &b)?;
+            f.sync_all()?;
+            std::fs::rename(&tmp, &path)
+        });
     if let Err(e) = written {
         eprintln!("agent-fleet host: {}: {e}", path.display());
     }
@@ -100,7 +117,7 @@ impl Host {
     /// listed who was up, they are kept aside, with what a down takes from them.
     pub(super) fn comeback_look(&self, state: &State, server: &ServerId) {
         let _file = self.comeback_file.lock().unwrap();
-        let mut up: Up = load(&self.cfg.data_dir, UP);
+        let mut up: Up = load(&self.cfg.data_dir);
         if up.server.as_ref().is_none_or(|s| s == server) || up.agents.is_empty() {
             return;
         }
@@ -109,11 +126,13 @@ impl Host {
         let mut before = kept.map(|b| b.agents).unwrap_or_default();
         for (agent, pane) in std::mem::take(&mut up.agents) {
             let tasks = open_tasks(state, &agent);
-            let blockers = state.blockers.values().filter(|b| {
+            let blockers = state.blockers.iter().filter(|(_, b)| {
                 let task = b.task.as_deref();
                 task.is_some_and(|t| tasks.iter().any(|own| own == t))
             });
-            let blockers = blockers.map(|b| b.what.clone()).collect();
+            let blockers = blockers
+                .map(|(id, b)| (id.clone(), b.what.clone()))
+                .collect();
             // A second server before the answer: what was read first stands.
             before.entry(agent).or_insert(Was {
                 pane,
@@ -134,7 +153,7 @@ impl Host {
             said: false,
             agents: before,
         });
-        save(&self.cfg.data_dir, UP, &up);
+        save(&self.cfg.data_dir, &up);
     }
 
     /// Logs what is new to say of those kept aside.
@@ -148,7 +167,7 @@ impl Host {
     /// that runs after all, or turns out not to. A multiplexer that does not answer is asked
     /// again at the next look.
     async fn comeback_report(&self, now: DateTime<Utc>) -> Option<String> {
-        let up: Up = load(&self.cfg.data_dir, UP);
+        let up: Up = load(&self.cfg.data_dir);
         let before = up.before?;
         if !before.said && now - before.at < WAIT {
             return None;
@@ -194,7 +213,7 @@ impl Host {
                 rank: rank(&state, agent, &was.tasks),
                 agent: agent.clone(),
                 verdict,
-                blockers: was.blockers.clone(),
+                blockers: was.blockers.keys().cloned().collect(),
                 tasks: was.tasks.clone(),
                 at_shell: up.at_shell.contains(agent),
             });
@@ -224,7 +243,7 @@ impl Host {
     /// `change` returns whether it is still wanted.
     fn comeback_keep(&self, at: DateTime<Utc>, change: impl FnOnce(&mut Before) -> bool) {
         let _file = self.comeback_file.lock().unwrap();
-        let mut up: Up = load(&self.cfg.data_dir, UP);
+        let mut up: Up = load(&self.cfg.data_dir);
         let Some(mut before) = up.before.take() else {
             return;
         };
@@ -238,7 +257,7 @@ impl Host {
             up.at_shell.clear();
             up.before = wanted.then_some(before);
         }
-        save(&self.cfg.data_dir, UP, &up);
+        save(&self.cfg.data_dir, &up);
     }
 
     /// Whether `agent`'s session runs, by the processes of its old pane and of any pane the
@@ -255,89 +274,85 @@ impl Host {
             (other != pane && session.is_some() && super::presence::session_of(r) == session)
                 .then_some(other)
         });
+        let unknown = |why: String| (Runs::Unknown(why), Spot::Taken);
         for other in elsewhere {
             match self.front(other, &record.kind).await {
                 Some(Front::Program(_)) => return (Runs::Yes, Spot::Taken),
-                Some(_) => {}
-                None => {
-                    let why = format!("the processes of pane {other} cannot be read");
-                    return (Runs::Unknown(why), Spot::Taken);
+                Some(Front::Behind) => {
+                    return unknown(format!(
+                        "a program of its kind is in pane {other} behind another command"
+                    ));
                 }
+                Some(Front::Shell | Front::Other) => {}
+                None => return unknown(format!("the processes of pane {other} cannot be read")),
             }
         }
-        let unknown = |why: &str| (Runs::Unknown(why.into()), Spot::Taken);
         match self.cfg.mux.lists(pane).await {
             Ok(true) => {}
             Ok(false) => return (Runs::No, Spot::Taken),
-            Err(_) => return unknown("the multiplexer does not say whether its pane is there"),
-        }
-        match self.front(pane, &record.kind).await {
-            None => unknown("its pane's processes cannot be read"),
-            Some(Front::Shell) => (Runs::No, Spot::Shell),
-            Some(Front::Other) => (Runs::No, Spot::Taken),
-            Some(Front::Program(_)) => {
-                let row = rows.iter().find(|r| r["pane_id"] == pane);
-                let mut said = row.and_then(|r| super::presence::session_of(r).map(str::to_string));
-                if said.is_none()
-                    && let Ok(Some(run)) = self.in_pane(pane).await
-                {
-                    said = crate::program::start::resumed(&run.kind, &run.args).map(str::to_string);
-                }
-                match said {
-                    Some(said) if Some(said.as_str()) == session => (Runs::Yes, Spot::Taken),
-                    Some(_) => (Runs::No, Spot::Taken),
-                    None => unknown("a program runs in its pane and names no session"),
-                }
+            Err(_) => {
+                return unknown("the multiplexer does not say whether its pane is there".into());
             }
+        }
+        let front = self.front(pane, &record.kind).await;
+        match front {
+            None => return unknown("its pane's processes cannot be read".into()),
+            Some(Front::Shell) => return (Runs::No, Spot::Shell),
+            Some(Front::Other) => return (Runs::No, Spot::Taken),
+            Some(Front::Program(_) | Front::Behind) => {}
+        }
+        // A program of its kind is there: not its own only if the pane is another agent's.
+        let row = rows.iter().find(|r| r["pane_id"] == pane);
+        let name = row.and_then(|r| r["name"].as_str().filter(|n| !n.is_empty()));
+        if name.is_some_and(|n| self.agent_id(n) != agent) {
+            return (Runs::No, Spot::Taken);
+        }
+        if front == Some(Front::Behind) {
+            return unknown("a program of its kind is in its pane behind another command".into());
+        }
+        let mut said = row.and_then(|r| super::presence::session_of(r).map(str::to_string));
+        if said.is_none()
+            && let Ok(Some(run)) = self.in_pane(pane).await
+        {
+            said = crate::program::start::resumed(&run.kind, &run.args).map(str::to_string);
+        }
+        match said {
+            Some(said) if Some(said.as_str()) == session => (Runs::Yes, Spot::Taken),
+            // The record takes a new session only on the next scan.
+            Some(_) => unknown("its pane runs another session than the record".into()),
+            None => unknown("a program runs in its pane and names no session".into()),
         }
     }
 
     /// What `server` lists as running is who is up under it.
     pub(super) fn comeback_listed(&self, server: ServerId, agents: BTreeMap<String, String>) {
         let _file = self.comeback_file.lock().unwrap();
-        let was: Up = load(&self.cfg.data_dir, UP);
+        let was: Up = load(&self.cfg.data_dir);
         let now = Up {
             server: Some(server),
             agents,
             ..was
         };
-        save(&self.cfg.data_dir, UP, &now);
+        save(&self.cfg.data_dir, &now);
     }
 
     /// `agent` ended while its server lived: it is not one to come back.
     pub(super) fn comeback_ended(&self, agent: &str) {
         let _file = self.comeback_file.lock().unwrap();
-        let mut up: Up = load(&self.cfg.data_dir, UP);
+        let mut up: Up = load(&self.cfg.data_dir);
         let kept = up.before.as_mut().and_then(|b| b.agents.remove(agent));
         if up.agents.remove(agent).is_some() || kept.is_some() {
-            save(&self.cfg.data_dir, UP, &up);
+            save(&self.cfg.data_dir, &up);
         }
     }
 
     /// `agent` was booked lost at its shell.
     pub(super) fn comeback_at_shell(&self, agent: &str) {
         let _file = self.comeback_file.lock().unwrap();
-        let mut up: Up = load(&self.cfg.data_dir, UP);
+        let mut up: Up = load(&self.cfg.data_dir);
         if up.at_shell.insert(agent.to_string()) {
-            save(&self.cfg.data_dir, UP, &up);
+            save(&self.cfg.data_dir, &up);
         }
-    }
-
-    /// Who of `up` could come back were the server to end now, kept for `doctor`: the same
-    /// question as the return's, with no pane left.
-    pub(super) fn comeback_could(&self, state: &State, up: &[String]) {
-        let mut could = Could::default();
-        for agent in up {
-            match self.would_come_back(state, agent, Runs::No, Spot::Taken) {
-                Verdict::Back(_) => could.of += 1,
-                Verdict::Cannot(why) => {
-                    could.of += 1;
-                    could.not.insert(agent.clone(), why);
-                }
-                Verdict::Stays(_) => {}
-            }
-        }
-        save(&self.cfg.data_dir, COULD, &could);
     }
 
     fn would_come_back(&self, state: &State, agent: &str, runs: Runs, spot: Spot) -> Verdict {
@@ -408,7 +423,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
         let data = host.cfg.data_dir.clone();
-        let up = || load::<Up>(&data, UP).agents;
+        let up = || load(&data).agents;
         let server = host.cfg.mux.server().await.unwrap();
         let listed = BTreeMap::from([(AGENT.to_string(), "w:1".to_string())]);
         let info = json!({ "name": "a", "agent": "claude" });
@@ -423,7 +438,7 @@ mod tests {
 
         let state = host.view().unwrap().state.clone();
         host.comeback_look(&state, &server);
-        assert_eq!(load::<Up>(&data, UP).before, None);
+        assert_eq!(load(&data).before, None);
         host.comeback_look(&state, &ServerId::other());
         let now = Utc::now();
         assert_eq!(host.comeback_report(now).await, None, "too early");
@@ -436,11 +451,7 @@ mod tests {
         assert!(got.contains("a person may have ended it"), "{got}");
         assert!(got.contains("outside its pane is not looked at"), "{got}");
         // It cannot be started, and may still be brought up: looked at again.
-        assert!(load::<Up>(&data, UP).before.is_some_and(|b| b.said));
-
-        host.comeback_could(&state, &[AGENT.to_string()]);
-        let could = could_come_back(&data);
-        assert_eq!((could.of, could.not.len()), (1, 1), "{could:?}");
+        assert!(load(&data).before.is_some_and(|b| b.said));
 
         // By the processes, whatever the multiplexer calls the pane.
         let record = Record {
@@ -461,7 +472,20 @@ mod tests {
         };
         assert_eq!(runs(None, &[&row]).await, (Runs::No, Spot::Shell));
         assert_eq!(runs(Some(7), &[&row]).await, (Runs::Yes, Spot::Taken));
-        assert_eq!(runs(Some(7), &[&other]).await, (Runs::No, Spot::Taken));
+        let unknown = |got: (Runs, Spot), part: &str| {
+            let why = matches!(&got.0, Runs::Unknown(why) if why.contains(part));
+            assert!(why, "{part}: {got:?}");
+        };
+        // After a `/clear` the record still says the old session.
+        unknown(runs(Some(7), &[&other]).await, "another session");
+        let theirs = json!({ "pane_id": "w:1", "name": "b" });
+        assert_eq!(runs(Some(7), &[&theirs]).await, (Runs::No, Spot::Taken));
+        // Behind a wrapper, in its own pane and in one herdr names its session in.
+        *fake.wrapped.lock().unwrap() = true;
+        unknown(runs(Some(7), &[&row]).await, "behind another command");
+        let moved = json!({ "pane_id": "w:2", "agent_session": { "value": "ses" } });
+        unknown(runs(Some(7), &[&moved]).await, "pane w:2 behind");
+        *fake.wrapped.lock().unwrap() = false;
         assert!(matches!(runs(Some(7), &[]).await.0, Runs::Unknown(_)));
         fake.shell_pids.lock().unwrap().clear();
         assert!(matches!(runs(None, &[&row]).await.0, Runs::Unknown(_)));
@@ -485,12 +509,12 @@ mod tests {
         let now = Utc::now() + WAIT;
         let first = host.comeback_report(now).await.unwrap();
         assert!(first.contains("agent:h/s/a"), "{first}");
-        assert!(load::<Up>(&data, UP).before.is_some_and(|b| b.said));
+        assert!(load(&data).before.is_some_and(|b| b.said));
         assert_eq!(host.comeback_report(now).await, None, "nothing new");
         *fake.front.lock().unwrap() = Some(7);
         *fake.list.lock().unwrap() = vec![row.clone()];
         let late = host.comeback_report(now).await.unwrap();
         assert_eq!(late, "agent:h/s/a: runs after all");
-        assert_eq!(load::<Up>(&data, UP).before, None);
+        assert_eq!(load(&data).before, None);
     }
 }

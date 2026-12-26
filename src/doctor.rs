@@ -141,7 +141,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `comeback`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -178,28 +178,6 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
         )],
         _ => Vec::new(),
     }
-}
-
-/// #2215: the agents up that could not come back were the multiplexer's server to end, as the
-/// host last judged it.
-pub(crate) fn comeback_findings(could: &crate::comeback::Could) -> Vec<Finding> {
-    if could.not.is_empty() {
-        return Vec::new();
-    }
-    let not = could
-        .not
-        .iter()
-        .map(|(agent, why)| format!("{agent}: {why}"));
-    vec![finding(
-        "comeback",
-        "return",
-        format!(
-            "after a crash of the multiplexer {} of {} agents up could come back; not {}",
-            could.of - could.not.len(),
-            could.of,
-            not.collect::<Vec<_>>().join("; ")
-        ),
-    )]
 }
 
 /// #1469: this machine's `brief.md` or `coordinator.md` is behind the shipped text.
@@ -2987,19 +2965,6 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_return_is_a_finding_only_when_someone_could_not_come_back() {
-        let mut could = crate::comeback::Could {
-            of: 2,
-            ..Default::default()
-        };
-        assert!(super::comeback_findings(&could).is_empty());
-        could.not.insert("a".into(), "no record".into());
-        let got = super::comeback_findings(&could);
-        assert_eq!(got.len(), 1);
-        assert!(got[0].detail.contains("1 of 2"), "{}", got[0].detail);
-    }
-
     /// `kill`'s attempt check: an explicit proof only through `may_kill`, legacy group
     /// evidence only for a process started by its table read, and neither refuses.
     #[test]

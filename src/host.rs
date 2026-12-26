@@ -38,7 +38,6 @@ mod presence;
 mod quota;
 mod ran;
 mod restart;
-pub(crate) use comeback::could_come_back;
 mod retire;
 mod starts;
 mod succession;
@@ -4163,6 +4162,8 @@ pub(crate) mod tests {
         pub(super) bare: Mutex<Vec<Value>>,
         /// The pid of a `claude` in front of each pane's shell, for `pane.process_info`.
         pub(super) front: Mutex<Option<u64>>,
+        /// The `claude` of `front` runs under another command, which leads the group.
+        pub(super) wrapped: Mutex<bool>,
         /// pane → `shell_pid` for `pane.process_info`.
         pub(super) shell_pids: Mutex<HashMap<String, u64>>,
         /// What `worktree.list` lists.
@@ -4362,8 +4363,12 @@ pub(crate) mod tests {
                             info["foreground_process_group_id"] = json!(pid);
                             if let Some(front) = *fake.front.lock().unwrap() {
                                 info["foreground_process_group_id"] = json!(front);
-                                info["foreground_processes"] =
-                                    json!([{ "pid": front, "argv": ["claude"] }]);
+                                info["foreground_processes"] = if *fake.wrapped.lock().unwrap() {
+                                    json!([{ "pid": front, "argv": ["sh"] },
+                                        { "pid": front + 1, "argv": ["claude"] }])
+                                } else {
+                                    json!([{ "pid": front, "argv": ["claude"] }])
+                                };
                             }
                             wr.write_all(
                                 reply(json!({ "type": "pane_process_info",

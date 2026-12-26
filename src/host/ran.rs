@@ -35,6 +35,9 @@ pub(super) enum Front {
     Shell,
     /// The agent's program, by its pid.
     Program(u64),
+    /// The agent's program, behind another command that leads the group.
+    Behind,
+    /// No program of the agent's kind.
     Other,
 }
 
@@ -179,16 +182,18 @@ impl Host {
             .ok()?;
         let info = &got["process_info"];
         let group = info["foreground_process_group_id"].as_u64()?;
-        if info["shell_pid"].as_u64() == Some(group) {
-            return Some(Front::Shell);
-        }
         let procs = super::restart::procs_of(info, kind);
-        let program = procs.iter().any(|(p, _)| p["pid"].as_u64() == Some(group));
-        Some(if program {
-            Front::Program(group)
-        } else {
-            Front::Other
-        })
+        Some(
+            if procs.iter().any(|(p, _)| p["pid"].as_u64() == Some(group)) {
+                Front::Program(group)
+            } else if !procs.is_empty() {
+                Front::Behind
+            } else if info["shell_pid"].as_u64() == Some(group) {
+                Front::Shell
+            } else {
+                Front::Other
+            },
+        )
     }
 
     /// Whether another server answers now than the one `agent` was last seen running under in

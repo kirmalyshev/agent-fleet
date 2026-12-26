@@ -1,8 +1,6 @@
 //! Who comes back after the multiplexer's server ended, how, and in what order (#2215): one
 //! table over what is known of each agent. No I/O, no clock; `host/comeback.rs` gathers the
-//! facts and the log and `doctor` show the answer. Nothing here starts anything.
-
-use std::collections::BTreeMap;
+//! facts and the log shows the answer. Nothing here starts anything.
 
 use serde::{Deserialize, Serialize};
 
@@ -119,15 +117,6 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
         Spot::Shell => Way::SamePane,
         Spot::Taken => Way::NewPane,
     })
-}
-
-/// Who of the agents up now could come back, as the host last judged it for `doctor`.
-#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub(crate) struct Could {
-    pub(crate) of: usize,
-    /// Who could not, with why.
-    pub(crate) not: BTreeMap<String, String>,
 }
 
 /// One agent of the answer.
