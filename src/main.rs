@@ -87,6 +87,7 @@ mod room;
 mod rotate;
 mod run_mode;
 mod scan;
+mod scan_held;
 mod scorecard;
 mod scratch_host;
 mod seat;
@@ -1302,6 +1303,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     }),
             );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
+            let host = ctx.host_name();
+            let scanned = state.hosts.get(&host).and_then(|h| h.scanned_at);
+            f.extend(scan_held::findings(&ctx.paths.dir, &host, scanned, now));
             let kept = ctx.paths.dir.join(retire::KEPT_DIR);
             f.extend(doctor::bundle_findings(&ctx.host_name(), &kept));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
