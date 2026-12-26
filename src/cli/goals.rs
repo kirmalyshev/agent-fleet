@@ -294,6 +294,23 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let ty = e.body.type_name();
     client.write_exclusive(&e).await?;
     println!("{ty} {goal}");
+    // A lead does not watch the goals: it is told. Not of a proposed one, which nobody works to
+    // before the person's yes.
+    if let Known::GoalGiven(given) = &e.body
+        && given.lead != e.actor.id
+        && *open_goal(&state, &goal)?.phase() != GoalPhase::Proposed
+    {
+        let tell = MsgSent {
+            to: given.lead.clone(),
+            kind: "INFO".into(),
+            reference: goal.clone(),
+            text: brief_head(&state, &goal, true)?.trim_end().into(),
+            closes: Vec::new(),
+            group: None,
+        };
+        let tell = Envelope::new(e.actor.clone(), &e.project, Known::MsgSent(tell));
+        ctx.write(tell).await?;
+    }
     Ok(())
 }
 

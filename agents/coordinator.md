@@ -68,7 +68,8 @@ A goal is what should be true in the end, in the person's words, not a task list
   lead (`goal give <name> <lead>`) and hang its open tasks on it (`task add <task> --to <owner>
   --goal <name>`): the person judges a proposal by the work under it. Nobody changes their work
   for it, and the lead confirms nothing until the person accepts. A goal the person said is no
-  goal is not proposed again.
+  goal is not proposed again. When the person accepts one, you are told, not its lead: pass it
+  on to the lead, who then confirms the words.
 - New work the person asks for: `goal add` in their words (`--re <id>` of their Start new text
   where the words are theirs; without it the goal waits for their yes), `goal give`, and start the
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).

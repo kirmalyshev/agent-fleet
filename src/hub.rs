@@ -573,6 +573,7 @@ impl Hub {
         if let Some(why) = self.state.refuses_goal(&e.body) {
             return Err(Reject::Conflict(why));
         }
+        self.refuses_start_text(&e)?;
         let raw_event = e.clone().into_event();
         if let Some(why) = self
             .state
@@ -821,6 +822,40 @@ impl Hub {
             id: e.id,
             duplicate: false,
         })
+    }
+
+    /// `goal.created` with `re` makes the words the person's own, so `re` has to be a text they
+    /// sent, and its writer the one it went to or the coordinator.
+    fn refuses_start_text(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
+        let (Known::GoalCreated(_), Some(re)) = (&e.body, &e.re) else {
+            return Ok(());
+        };
+        let persons = |from: &str| from == event::BOARD_ACTOR || from == crate::state::OPERATOR;
+        let went_to = match self.state.mail.get(re) {
+            Some(m) => persons(&m.msg.from).then(|| m.msg.to.clone()),
+            // The fold drops an ended tell after a while: the log still has it.
+            None => {
+                let logged = self.store.event(re);
+                let logged = logged.map_err(|e| Reject::Internal(format!("{e:#}")))?;
+                logged
+                    .filter(|t| persons(&t.actor.id))
+                    .and_then(|t| match t.body {
+                        event::Body::Known(Known::MsgSent(m)) => Some(m.to),
+                        _ => None,
+                    })
+            }
+        };
+        let writer = e.actor.id.as_str();
+        let coordinator = self.state.coordinator() == Some(writer);
+        match went_to {
+            Some(to) if coordinator || self.state.recipient(&to) == Some(writer) => Ok(()),
+            Some(_) => Err(Reject::Conflict(format!(
+                "{re} was not sent to you: the one it went to or the coordinator writes its goal"
+            ))),
+            None => Err(Reject::Conflict(format!(
+                "{re} is no text the person sent: leave out --re, and the goal waits for their yes"
+            ))),
+        }
     }
 
     /// The board's human channel: the operator answers an open Inbox question, or changes an
@@ -3932,6 +3967,62 @@ mod tests {
         fn submit(&mut self, raw: &Value) -> Result<Accepted, Reject> {
             self.submit_as(raw, &Scope::Shared(Arc::default()))
         }
+    }
+
+    #[test]
+    fn a_goal_is_the_persons_own_only_over_a_text_they_sent() {
+        let mut h = hub();
+        let agent = |id: &str| Actor {
+            kind: ActorKind::Agent,
+            id: id.into(),
+        };
+        let root = "agent:h/s/root";
+        let role = |level| {
+            Known::AgentRole(event::AgentRole {
+                agent: root.into(),
+                level: Some(level),
+                lead: None,
+                domain: None,
+            })
+        };
+        let up = serde_json::to_value(Envelope::new(
+            agent(root),
+            "p",
+            role(event::Level::RootCoordinator),
+        ));
+        h.submit(&up.unwrap()).unwrap();
+        let tell = |from: Actor| {
+            let body = Known::MsgSent(event::MsgSent {
+                to: root.into(),
+                kind: "TASK".into(),
+                reference: "press:1".into(),
+                text: "make it so".into(),
+                closes: Vec::new(),
+                group: None,
+            });
+            Envelope::new(from, "p", body).into_event()
+        };
+        let persons = tell(board_operator());
+        let own = tell(agent(root));
+        for e in [&persons, &own] {
+            h.append(e.clone()).unwrap();
+        }
+        let goal = |name: &str, re: &str| {
+            let body = Known::GoalCreated(event::GoalCreated {
+                goal: format!("goal:{name}"),
+                project: "p".into(),
+                text: "A".into(),
+                known: None,
+                proposed: false,
+            });
+            serde_json::to_value(Envelope::new(agent(root), "p", body).re(re)).unwrap()
+        };
+        assert!(h.submit(&goal("a", "01ARZ3NDEKTSV4RRFFQ69G5FAV")).is_err());
+        assert!(h.submit(&goal("b", &own.id)).is_err());
+        h.submit(&goal("c", &persons.id)).unwrap();
+        // Dropped from the state, it is still found in the log.
+        h.state.mail.clear();
+        h.submit(&goal("d", &persons.id)).unwrap();
     }
 
     /// #254: an agent's own `wait` is a blocker on no task and no owner; nothing else goes
