@@ -293,7 +293,8 @@ jobs:
   web-webkit:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Room for both tries of both halves of Install WebKit, and the tests.
+    timeout-minutes: 18
     defaults:
       run:
         working-directory: web
@@ -321,10 +322,10 @@ jobs:
       timeout-minutes: 5
       run: bun install --frozen-lockfile
     # `--with-deps`: the runner lacks libraries WebKit needs. Two bounded tries, as the other
-    # browser (#1488), longer for those libraries. Not cached: an entry under the shards' key would
+    # browser (#1488), longer for those libraries, the second from another mirror. Not cached: an entry under the shards' key would
     # lack their browser for good.
     - name: Install WebKit
-      timeout-minutes: 6
+      timeout-minutes: 12
       env:
         PLAYWRIGHT_TRY_SECONDS: "150"
       run: ../scripts/playwright-install.sh --with-deps webkit
