@@ -653,7 +653,7 @@ impl Hub {
             && !self.logged(to, None, seen)?
         {
             return Err(Reject::BadRequest(format!(
-                "no agent {to}: it never came up or was asked for here"
+                "no agent {to:?}: it never came up or was asked for here"
             )));
         }
         // A `CARD` tell is the fleet's word that a card waits (#2173): no agent or person
@@ -4633,7 +4633,7 @@ mod tests {
         };
         let got = h.submit(&serde_json::to_value(tell("agent:h/s/b")).unwrap());
         assert!(
-            matches!(&got, Err(Reject::BadRequest(why)) if why.contains("no agent agent:h/s/b")),
+            matches!(&got, Err(Reject::BadRequest(why)) if why.contains(r#"no agent "agent:h/s/b""#)),
             "{got:?}"
         );
         // An agent the fold pruned but the log still holds: its tell dead-letters as before.

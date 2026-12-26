@@ -363,7 +363,7 @@ the hub and every host run one that knows it, and remove the table before you ro
 ### A repository on OneDev
 
 Not ready to work with: the fleet can only look (`doctor`, and `dev prs`, which lists the open pull
-requests with their conflicts and builds). In the machine's `fleet.toml`:
+requests with their conflicts and builds, each parameter set of a job on its own). In the machine's `fleet.toml`:
 
 ```toml
 [forge."team/app"]
@@ -375,8 +375,8 @@ token_file = "~/.config/agent-fleet/onedev-token"
 `token_file` holds one access token of the account the fleet acts as, and nothing else; keep it
 `chmod 600`. The token is sent to that server only, never over `http://` to another machine.
 `agent-fleet doctor` says whether the server answers, the token signs in and the project is there.
-`agent-fleet dev prs` lists your pull requests there once the checkout is in `[repos]` under the same
-name (`"team/app" = "/path/to/checkout"`). Both only read. No pull request is opened, reviewed or merged there yet. And when it
+`agent-fleet dev prs` lists your pull requests there, and `dev agents` shows them beside your agents,
+once the checkout is in `[repos]` under the same name (`"team/app" = "/path/to/checkout"`). Both only read. No pull request is opened, reviewed or merged there yet. And when it
 is: OneDev does not tell which checks are required, has no merge queue, and a branch that requires
 a review is merged by a person.
 
@@ -951,7 +951,7 @@ where it did before, without the time the file puts in front of a line:
 [log]
 file = true
 max_mb = 10    # a part is renamed to `.1` at this size; one old part is kept
-keep_days = 7  # neither part is kept longer
+keep_days = 7  # a part is renamed at this age, and `.1` removed this long after its last line
 ```
 
 Restart the daemon after a change. Add `[log]` only after every machine runs a binary that knows
@@ -967,6 +967,9 @@ table it does not know.
   before it is renamed: 583 MB was measured with one writing about 2.5 GB a second.
 - A removed or emptied log file is noticed: the daemon opens it anew, or reads it from the
   start.
+- So a line can stay up to twice `keep_days`.
+- While the file is on, what a daemon prints to stdout comes out on its old stderr, not on its
+  old stdout.
 
 ## Your windows come first
 

@@ -206,6 +206,12 @@ impl Orca {
     /// `run`, with the whole answer.
     async fn envelope(&self, args: &[&str]) -> Result<Value> {
         let what = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+        // The text this call types: Orca's words must not give it back.
+        let sent: Vec<&str> = args
+            .windows(2)
+            .filter(|a| a[0] == "--text")
+            .map(|a| a[1])
+            .collect();
         let out = tokio::time::timeout(
             CALL_TIMEOUT,
             tokio::process::Command::new(&self.bin)
@@ -231,15 +237,16 @@ impl Orca {
             format!(
                 "orca {what}: unreadable answer (exit {}): {}",
                 out.status,
-                String::from_utf8_lossy(&out.stderr).trim()
+                crate::cmdline::foreign(String::from_utf8_lossy(&out.stderr).trim(), &sent)
             )
         })?;
         if v["ok"] != json!(true) {
             let e = &v["error"];
             let code = e["code"].as_str().unwrap_or("error");
             let why = format!(
-                "orca {what}: {code}: {}",
-                e["message"].as_str().unwrap_or_default()
+                "orca {what}: {}: {}",
+                crate::cmdline::foreign(code, &[]),
+                crate::cmdline::foreign(e["message"].as_str().unwrap_or_default(), &sent)
             );
             // Only a request Orca refused before acting is `NotTaken`: after a transport or
             // runtime failure it may have acted (Orca says to check before retrying).
