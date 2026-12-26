@@ -1150,7 +1150,11 @@ async fn run_spawn(
     let sent = loop {
         agent_start(host, &r.name, &prof, pane).await?;
         // #2237: a command the shell dropped, or a program that ended at once.
-        if shell && program_missing(&host.cfg.mux, pane).await {
+        // A role declared since is the agent's own word that it runs: never a second start then.
+        if shell
+            && program_missing(&host.cfg.mux, pane).await
+            && !declared_role(host, &r.agent, started).await
+        {
             if tries > 0 {
                 bail!(not_started(&host.cfg.mux, pane).await);
             }
@@ -1165,6 +1169,7 @@ async fn run_spawn(
         if shell
             && !matches!(sent, Ok(Brief::Taken { .. }))
             && tries == 0
+            && !declared_role(host, &r.agent, started).await
             && mangled_start(&prof.kind, &screen_tail(&host.cfg.mux, pane).await)
         {
             tries += 1;
@@ -5771,6 +5776,45 @@ profile = "devin"
                 assert!(!calls.contains(&"agent.prompt".to_string()), "{calls:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_declared_its_role_is_never_started_a_second_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let alone = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        let (host, stub) = run_hubbed(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("pane.process_info", vec![alone]),
+            ],
+        )
+        .await;
+        let r = req(None);
+        let role = Known::AgentRole(AgentRole {
+            agent: r.agent.clone(),
+            level: Some(Level::Implementer),
+            lead: None,
+            domain: None,
+        });
+        let own = Actor {
+            id: r.agent.clone(),
+            ..actor()
+        };
+        // Stamped after the attempt began, which is all the host compares.
+        let mut said = Envelope::new(own, "p", role);
+        said.ts = Utc::now() + chrono::Duration::minutes(1);
+        host.client.write(&said).await.unwrap();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let calls = stub.calls();
+        let starts = calls.iter().filter(|m| *m == "agent.start").count();
+        assert_eq!(starts, 1, "{calls:?}");
+        let done = result(&host).unwrap();
+        assert!(done.ok, "{:?}", done.error);
     }
 
     #[tokio::test]
