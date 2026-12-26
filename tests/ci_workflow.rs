@@ -400,13 +400,13 @@ fn the_required_rust_jobs_run_on_every_pr() {
     }
 }
 
-/// #1563: a test that waits a minute is red before it is in `main`, from either run, and a
-/// failure of either run still is.
+/// #1563: a test that waits a minute makes its pull request red, from either run; a failure of
+/// either run is red as before.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
     // `cargo` says `bins` for the crate's tests and `others` for those of tests/.
-    let run = |bins: &str, others: &str| {
+    let run_on = |event: &str, bins: &str, others: &str| {
         let dir = tempfile::tempdir().unwrap();
         let cargo = format!(
             "#!/bin/sh\ncase \"$*\" in\n*--bins) {bins} ;;\n*\"--test *\") {others} ;;\nesac\n"
@@ -427,6 +427,7 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
         let out = Command::new("sh")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/ci-test.sh"))
             .env("PATH", format!("{}:{path}", dir.path().display()))
+            .env("GITHUB_EVENT_NAME", event)
             .output()
             .unwrap();
         (
@@ -434,6 +435,7 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
     };
+    let run = |bins: &str, others: &str| run_on("pull_request", bins, others);
     let fine = "echo 'test a::quick ... ok'";
     let slow = "echo 'test a::waits has been running for over 60 seconds'";
     assert!(run(fine, fine).0);
@@ -445,6 +447,8 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
             "{said}"
         );
     }
+    assert!(run_on("push", slow, fine).0, "a push is not red for it");
+    assert!(!run_on("push", "exit 101", fine).0);
     assert!(!run("exit 101", fine).0);
     assert!(!run(fine, "exit 101").0);
 }
