@@ -1280,16 +1280,16 @@ mod tests {
             id: agent.into(),
         };
         let mut events = vec![
-            ("task.created", json!({ "task": task, "title": "t" })),
-            ("task.assigned", json!({ "task": task, "owner": agent })),
+            ("task.created", json!({ "title": "t" })),
+            ("task.assigned", json!({ "agent": agent })),
         ];
         if finished {
-            let state = json!({ "task": task, "state": "completed" });
-            events.push(("task.state", state));
+            events.push(("task.state", json!({ "state": "completed" })));
         }
         for (kind, data) in events {
-            let known = Known::parse(kind, data).unwrap();
-            f.append(Envelope::new(by(), "p", known).into_event());
+            let raw = json!({ "id": ulid::Ulid::new().to_string(), "v": 1, "ts": Utc::now(),
+                "actor": by(), "project": "p", "task": task, "type": kind, "data": data });
+            f.append(serde_json::from_value(raw).unwrap());
         }
     }
 
