@@ -2677,7 +2677,6 @@ fn output(f: &mut Frame, out: &Output, scroll: u16) {
 mod tests {
     use super::*;
     use crate::state::Agent;
-    use clap::Parser;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 

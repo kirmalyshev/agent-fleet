@@ -36,6 +36,7 @@ use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
 mod files;
+mod goals;
 mod panes;
 mod phones;
 mod wait;
@@ -2278,6 +2279,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
         .route("/board/dismiss", post(post_dismiss))
+        .route("/board/goals/goal", get(goals::get_goal))
         .route("/board/panes", get(panes::get_panes))
         .route(
             "/asks/{ask}/images",
@@ -2711,6 +2713,9 @@ fn board_json(
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
+    if let Some(goals) = goals::board(s, now) {
+        put(&mut body, b",\"goals\":", &goals)?;
+    }
     put(
         &mut body,
         b",\"task_window\":",

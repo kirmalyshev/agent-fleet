@@ -160,7 +160,6 @@ fn sample_spawn(repo: &str, name: &str, brief: &str, profile: &str, host: &str) 
         host,
         "--no-queue",
     ];
-    use clap::Parser;
     Ok(Cli::try_parse_from(args)?.cmd)
 }
 
