@@ -152,6 +152,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/host/quota.rs` | The host's quota: each program's usage read on the quota tick (`QUOTA_EVERY`) from where its own file says (`Account::quota`: the newest file it writes, renewed by a run of it (devin), or a probe run off the loop (agy), keeping a killed probe's partial output); the balance of each key; each profile's Claude account, `claude_account_sources`; each published when it changed (`Quotas`); and the coordinator's rotation on the same tick (`rotate_once`: the nudge, a dead child's finish, a failure the record never heard). |
 | `src/host/starts.rs` | The host's side of the start record: kept right on each scan, and made for an agent already up that is proved the fleet's. |
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
+| `src/host/restart/right.rs` | #2215: putting a bare program right after a loss: the proof, the wait for rest, the shell set up again, the starts. |
 | `src/host/tokens.rs` | The host's token counts loop (#1721): once a minute it reads what is new in this machine's claude transcripts and writes the `tokens.used` totals that changed. |
 | `src/host/succession.rs` | The host's side of a succession: the old pane leaves the name, the event, the name put back when the hub refuses, and one a dead host left half done. |
 | `src/host/retire.rs` | The host's side of retiring a tree: who claims a tree (a spawn, a marker, a name), the ground a process may stand in (`Ground`), a retire's own claim (`claim_tree`, `LiveRetire`) and its end, the recovery of a retire nothing runs, a closed pane's retire, the dead-tree retire (`retire_dead`, `retire_tree`, `kept_patches`) and its per-lead report, and the reap of a retired agent's extra trees and clones (`reap_extras`, `CloneScan`). |
@@ -165,6 +166,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/mux/tmux.rs` | The tmux side of the port: herdr's RPC vocabulary answered through the `tmux` CLI on the fleet's own server. |
 | `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |
 | `src/restart.rs` | A restart's parts with no I/O: its phases and transition table, the arguments a session is resumed with. |
+| `src/right.rs` | #2215: where one bare program's recovery is (its stages and table) and the arguments it is started with again; no I/O. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
 | `src/scan.rs` | Processes on this machine: sampling, the process table, strays and orphans. |
 | `src/scan/leftbehind.rs` | What a gone agent left running: its origin from the environment, scratch or a remembered worktree, and whether the fleet may stop it. |
@@ -204,7 +206,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/standin.rs` | A test stand-in (#1801): whether a tmux tree in an agent's own scratch is proven that agent's, so `kill` and `retire` may end what goes by an agent's name; read from the processes, again before each signal. Linux only. |
 | `src/tempscan.rs` | `doctor`'s temp-dir report (#1179): folders in the temp roots over a limit, with size, proven owner and whether it is up. Report only. |
 | `src/starts.rs` | The record of how each agent was started (#2215): one file per agent in the data dir, its readers' three answers, its move on a rename and its removal. No secret in it. |
-| `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal, size. |
+| `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal (folders this user locked inside too), size. |
 | `src/tokens.rs` | The token ledger (#1721), `tokens.db` in the host's data dir: which session and tasks each agent had, one row per answer, the incremental reading of transcripts, the totals due, and the count before a claude folder is removed. |
 | `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
 | `src/sweep/tmp.rs` | The disk sweep's pass over old leftovers directly under `/tmp` and, on Linux, `$TMPDIR` (#1477), and when a tmpfs is pressure. |
@@ -229,6 +231,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/spawn.rs` | The host's spawn executor (`serve`, one pass over the requests). |
 | `src/spawn/pane.rs` | Driving a spawn's pane: the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`). |
 | `src/pane_shell.rs` | What is typed into a pane's shell and how it is known to have arrived: a line, ctrl-c and the proof after it, whether a started program is there, the screen's last lines. |
+| `src/pane_setup.rs` | The pane's shell set up before a program starts, at a spawn and a recovery: the readiness probe, confirmed lines, variables and key files, the out-of-memory order. |
 | `src/rejects.rs` | The failed spawn answers a host process still owes: one state per request and its table of moves. |
 | `src/spawn/programs.rs` | Two steps of a spawn that a program may ask for in `src/program/<kind>.rs`: the wait for its input box, and a log file of its own. |
 | `src/lean.rs` | The lean start: the settings, hooks, MCP servers and flags an agent program starts with in place of the operator's own, and which folders claude trusts. |

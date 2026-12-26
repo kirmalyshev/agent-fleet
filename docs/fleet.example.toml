@@ -101,6 +101,8 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 
 # [hub]                          # the hub on this machine; only this machine file sets it
 # open_asks = false              # open the board's Inbox in this machine's browser when an ask lands there
+# pane_message_field = false     # a message field under each terminal of the board's Panes tab on a computer
+#                                # (a phone has it either way); read when the hub starts
 #                                # (an older binary refuses this table: remove it before a rollback)
 
 # [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
