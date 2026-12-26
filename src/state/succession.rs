@@ -1057,4 +1057,16 @@ profile = "one"
         assert_eq!(f.s.takes_name_over("agent:h/s/worker", NAME), None);
         assert_eq!(f.s.takes_name_over(new, "agent:h/s/fresh"), None);
     }
+
+    /// #2215: a handoff that replaced a lost agent ends the wait for it.
+    #[test]
+    fn a_handoff_that_replaced_a_lost_agent_ends_its_wait() {
+        let (name, prev) = ("agent:h/s/a", "agent:h/s/a-was");
+        let mut s = crate::state::State::default();
+        let now = chrono::Utc::now();
+        s.agents.insert_lost(name.into(), now);
+        s.retire_name(name, prev, "agent:h/s/a-2");
+        assert!(s.agents.away_since(prev).is_some(), "still remembered");
+        assert_eq!(s.agents.lost_until(prev, now), None);
+    }
 }

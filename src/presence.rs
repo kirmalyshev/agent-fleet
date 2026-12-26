@@ -919,6 +919,16 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_onto_a_lost_name_ends_its_wait() {
+        let mut a = Agents::default();
+        a.insert_lost("agent:h/s/a".into(), t(1));
+        a.insert_away("agent:h/s/b".into(), t(1));
+        assert!(a.lost_until("agent:h/s/a", t(2)).is_some());
+        a.rename("agent:h/s/b", "agent:h/s/a");
+        assert_eq!(a.lost_until("agent:h/s/a", t(2)), None);
+    }
+
+    #[test]
     fn a_lost_agent_is_read_back_from_state_and_an_older_state_has_none() {
         let older: Agents = serde_json::from_value(serde_json::json!({
             "agents": {}, "gone": { "agent:h/s/a": t(2) }
