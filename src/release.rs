@@ -116,9 +116,9 @@ async fn holds(dir: &Path, args: &[&str]) -> bool {
     git::answer(dir, args).await.is_ok()
 }
 
-async fn json(gh: &str, args: &[&str]) -> Result<Vec<serde_json::Value>> {
+async fn json<T: serde::de::DeserializeOwned>(gh: &str, args: &[&str]) -> Result<T> {
     serde_json::from_str(&github::text(gh, args).await?)
-        .with_context(|| format!("gh {}: not a list", args.join(" ")))
+        .with_context(|| format!("gh {}: not the JSON asked for", args.join(" ")))
 }
 
 /// A push run of `main`.
@@ -143,7 +143,7 @@ async fn runs(gh: &str, workflow: &str) -> Result<Vec<Run>> {
         "--json",
         "headSha,conclusion,databaseId",
     ];
-    json(gh, &args)
+    json::<Vec<serde_json::Value>>(gh, &args)
         .await?
         .iter()
         .map(|run| {
@@ -165,8 +165,7 @@ async fn runs(gh: &str, workflow: &str) -> Result<Vec<Run>> {
 /// release tests the Mac itself (`release-build.yml`).
 async fn releasable(gh: &str, ids: &[&str]) -> Result<bool> {
     for id in ids {
-        let text = gh::text(gh, &["run", "view", id, "--json", "jobs"]).await?;
-        let run: serde_json::Value = serde_json::from_str(&text).context("gh run view")?;
+        let run: serde_json::Value = json(gh, &["run", "view", id, "--json", "jobs"]).await?;
         let Some(jobs) = run["jobs"].as_array() else {
             bail!("gh run view {id}: no jobs")
         };
