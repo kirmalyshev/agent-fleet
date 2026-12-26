@@ -7,6 +7,7 @@ new=${1:?usage: homebrew-upgrade-proof.sh <version>}
 [ "${CI:-}" = true ] || { echo "for a throwaway machine only: set CI=true there" >&2; exit 2; }
 
 export HOMEBREW_NO_AUTO_UPDATE=1 # or brew takes the tap back to its head before installing
+unset HOMEBREW_NO_INSTALL_CLEANUP # as a user has it: a runner sets it, and the old one stays
 dir=$HOME/upgrade-proof
 export AGENT_FLEET_HOME=$dir/fleet AGENT_FLEET_CONFIG_DIR=$dir/fleet
 export AGENT_FLEET_HUB=http://127.0.0.1:7719 AGENT_FLEET_HOST=proofhost
