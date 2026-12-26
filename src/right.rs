@@ -96,14 +96,13 @@ fn without_model(args: &[String]) -> Vec<String> {
 /// What a start is made with again: the profile's arguments as they read now, the fleet's own
 /// from the record, and the record's model over the profile's.
 pub fn start_args(profile: &[String], fleet: &[String], model: Option<&str>) -> Vec<String> {
-    let chosen = model.or_else(|| {
-        let pairs = profile.windows(2).rfind(|w| w[0] == "--model");
-        pairs.map(|w| w[1].as_str())
-    });
+    let chosen = model
+        .map(str::to_string)
+        .or_else(|| crate::starts::model_of(profile));
     let mut args = without_model(profile);
     args.extend(without_model(fleet));
     if let Some(m) = chosen {
-        args.extend(["--model".to_string(), m.to_string()]);
+        args.extend(["--model".to_string(), m]);
     }
     args
 }
@@ -185,6 +184,10 @@ mod tests {
         );
         let got = start_args(&args(&["--model", "p"]), &[], None);
         assert_eq!(got, args(&["--model", "p"]));
+        for form in [&["-m", "p"][..], &["--model=p"]] {
+            let got = start_args(&args(form), &[], None);
+            assert_eq!(got, args(&["--model", "p"]), "{form:?}");
+        }
         assert_eq!(start_args(&[], &[], None), Vec::<String>::new());
     }
 }

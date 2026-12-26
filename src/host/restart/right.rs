@@ -20,6 +20,18 @@ use crate::right::{Move as Step, TRIES, start_args};
 use crate::seat::{MayStart, may_start_coordinator};
 use crate::starts::{Origin, Read, Record, Source};
 
+/// How many recoveries may be between `/exit` and their proof at once: after a crash every
+/// agent is bare together, on a machine that may just have run out of memory.
+const AT_ONCE: usize = 3;
+
+pub(super) struct Permits(Arc<tokio::sync::Semaphore>);
+
+impl Default for Permits {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(AT_ONCE)))
+    }
+}
+
 /// Where each agent's recovery is, by agent.
 pub(super) const FILE: &str = "right.json";
 
@@ -186,7 +198,8 @@ impl Host {
         }
         let args = start_args(&theirs, &fleet, record.model.as_deref());
         let files = ["--settings", "--mcp-config", "--append-system-prompt-file"];
-        if let Some(gone) = args
+        // The record's own alone: a profile may give JSON or a relative path to these flags.
+        if let Some(gone) = fleet
             .windows(2)
             .find(|w| files.contains(&w[0].as_str()) && !Path::new(&w[1]).is_file())
         {
@@ -237,7 +250,20 @@ impl Host {
         let Some(run) = self.in_pane(pane).await? else {
             return Ok(None);
         };
+        // Just after its server came back herdr may not have named the session yet: that one
+        // is said only when a second look sees the same.
+        let unnamed = run.session.is_none();
+        let first = {
+            let mut r = self.restarts.lock().unwrap();
+            if unnamed {
+                r.unnamed.insert(agent.into())
+            } else {
+                r.unnamed.remove(agent);
+                false
+            }
+        };
         match self.may_put_right(state, record, &run) {
+            Look::Cannot(_) if first => Ok(None),
             Look::Fine => {
                 self.right_move(agent, &Step::Fine);
                 Ok(Some(None))
@@ -372,8 +398,13 @@ impl Host {
     pub(super) async fn right_steps(&self, id: &str, agent: &str, pane: &str) -> Result<(), Stop> {
         let kind = self.right_proof(agent, pane).await?.kind;
         let deadline = tokio::time::Instant::now() + WAITS.idle;
-        let (start, plan, shell, _busy) = loop {
+        let permits = self.restarts.lock().unwrap().typed.0.clone();
+        let (start, plan, shell, _busy, _permit) = loop {
             if resting(&self.restart_agent(pane).await?) {
+                // Before the typing lock, never while holding it.
+                let Ok(permit) = permits.clone().acquire_owned().await else {
+                    return refuse("no turn to start it");
+                };
                 let _typing = self.typing.lock().await;
                 // A doorbell may have started a turn meanwhile.
                 if resting(&self.restart_agent(pane).await?) {
@@ -399,7 +430,7 @@ impl Host {
                         cwd: start.cwd.clone(),
                     };
                     self.restart_exit(id, agent, pane, &plan).await?;
-                    break (start, plan, shell, busy);
+                    break (start, plan, shell, busy, permit);
                 }
             }
             if tokio::time::Instant::now() >= deadline {

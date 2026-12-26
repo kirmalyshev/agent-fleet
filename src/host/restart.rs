@@ -63,6 +63,10 @@ pub(crate) struct Runs {
     live: HashSet<String>,
     /// Where each agent's recovery is (#2215), kept in [`right::FILE`].
     right: BTreeMap<String, Stage>,
+    /// One permit for each recovery between its last proof and its end ([`right::AT_ONCE`]).
+    typed: right::Permits,
+    /// The bare ones herdr named no session for at the last look.
+    unnamed: HashSet<String>,
 }
 
 impl Runs {
@@ -82,6 +86,8 @@ impl Runs {
             runs,
             live: Default::default(),
             right: right::load(dir),
+            typed: Default::default(),
+            unnamed: Default::default(),
         }
     }
 
@@ -183,6 +189,10 @@ impl Host {
         for (id, run) in cut {
             match run.phase {
                 Phase::Waiting => {
+                    // Nothing was typed: no try of a recovery is spent.
+                    if run.right {
+                        self.right_move(&run.agent, &crate::right::Move::Refused(id.clone()));
+                    }
                     let mut r = self.restarts.lock().unwrap();
                     r.runs.remove(&id);
                     r.save(&self.cfg.data_dir);
@@ -849,9 +859,81 @@ mod tests {
         lines: Vec<String>,
         /// `/exit` ends the program and no shell comes to the front.
         no_shell: bool,
+        /// Every pane is one of its own.
+        many: Option<Many>,
         starts: Vec<Value>,
         keys: Vec<Value>,
         subs: Vec<std::sync::Arc<tokio::sync::Mutex<OwnedWriteHalf>>>,
+    }
+
+    /// Several panes, each with its own program, and how many were between `/exit` and their
+    /// proof at once. A started one is unnamed until the host names it, the proof's last step.
+    #[derive(Default)]
+    struct Many {
+        exited: std::collections::BTreeSet<String>,
+        started: BTreeMap<String, Value>,
+        named: std::collections::BTreeSet<String>,
+        between: usize,
+        most: usize,
+    }
+
+    impl Many {
+        fn answer(&mut self, method: &str, p: &Value, cwd: &str) -> Option<Value> {
+            let pane = p["target"].as_str().or(p["pane_id"].as_str())?.to_string();
+            let running = !self.exited.contains(&pane) || self.started.contains_key(&pane);
+            let name = format!("a{}", pane.trim_start_matches("w:"));
+            Some(match method {
+                "agent.get" => {
+                    let unnamed = self.started.contains_key(&pane) && !self.named.contains(&pane);
+                    let mut a = json!({ "pane_id": pane, "agent_status": "idle",
+                        "name": if unnamed { "" } else { &name } });
+                    if running {
+                        a["agent"] = "claude".into();
+                        a["agent_session"] = json!({ "value": "s1" });
+                    }
+                    json!({ "agent": a })
+                }
+                "agent.read" => {
+                    let rule = "─".repeat(20);
+                    let text = if running {
+                        format!("{rule}\n❯ \n{rule}\n")
+                    } else {
+                        "$ \n".into()
+                    };
+                    json!({ "read": { "text": text } })
+                }
+                "pane.process_info" => {
+                    let mut argv = vec!["claude".to_string()];
+                    match self.started.get(&pane) {
+                        Some(s) => argv.extend(args_of(s)),
+                        None => argv.extend(["--resume".into(), "s1".into()]),
+                    }
+                    let procs = match running {
+                        true => json!([{ "pid": 7, "argv": argv, "cwd": cwd }]),
+                        false => json!([]),
+                    };
+                    json!({ "process_info": { "shell_pid": 1,
+                        "foreground_process_group_id": if running { 7 } else { 1 },
+                        "foreground_processes": procs } })
+                }
+                "agent.prompt" => {
+                    self.exited.insert(pane);
+                    self.between += 1;
+                    self.most = self.most.max(self.between);
+                    json!({ "agent": { "agent_status": "working" } })
+                }
+                "agent.start" => {
+                    self.started.insert(pane, p.clone());
+                    json!({})
+                }
+                "agent.rename" => {
+                    self.named.insert(pane);
+                    self.between -= 1;
+                    json!({})
+                }
+                _ => return None,
+            })
+        }
     }
 
     fn args_of(start: &Value) -> Vec<String> {
@@ -884,6 +966,11 @@ mod tests {
         }
 
         fn answer(&mut self, method: &str, p: &Value) -> Result<Value, &'static str> {
+            if let Some(many) = &mut self.many
+                && let Some(said) = many.answer(method, p, &self.cwd)
+            {
+                return Ok(said);
+            }
             Ok(match method {
                 "agent.get" => {
                     if self.gets_until_up > 0 {
@@ -1072,6 +1159,7 @@ mod tests {
             prompts: Vec::new(),
             lines: Vec::new(),
             no_shell: false,
+            many: None,
             starts: Vec::new(),
             keys: Vec::new(),
             subs: Vec::new(),
@@ -1531,6 +1619,91 @@ mod tests {
         let told = f.told("BLOCKED");
         assert_eq!(told.len(), 1, "{told:?}");
         assert!(told[0].text.contains("now starts codex"), "{told:?}");
+    }
+
+    #[tokio::test]
+    async fn no_more_than_three_are_between_exit_and_their_proof_at_once() {
+        let (f, _repo) = bare(|f| {
+            f.many = Some(Many::default());
+            // Long enough for every one to be on its way at once.
+            f.start_ms = 100;
+        })
+        .await;
+        let data = f.host.cfg.data_dir.clone();
+        let crate::starts::Read::Found(first) = crate::starts::read(&data, AGENT) else {
+            panic!("no record");
+        };
+        // `a` sits in `w:1`; four more, each named after its pane.
+        for n in 2..=5 {
+            let (agent, pane) = (format!("agent:h/s/a{n}"), format!("w:{n}"));
+            let settings = crate::tmpdir::dir(&agent)
+                .unwrap()
+                .join("fleet-settings.json");
+            std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+            std::fs::write(&settings, "{}").unwrap();
+            let mut record = (*first).clone();
+            record.agent = agent;
+            record.args = Some(vec!["--settings".into(), settings.to_string_lossy().into()]);
+            crate::starts::save(&data, &record);
+            let row = json!({ "name": format!("a{n}"), "pane_id": pane, "agent": "claude",
+                "agent_status": "idle", "agent_session": { "value": "s1" } });
+            f.host.agent_up(&pane, &row).await;
+        }
+        passes(&f, &mut Default::default(), 1).await;
+        let fake = f.fake.lock().unwrap();
+        let many = fake.many.as_ref().unwrap();
+        assert_eq!(many.started.len(), 5, "{:?}", many.started.keys());
+        assert_eq!((many.most, many.between), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn a_run_cut_before_exit_spends_no_try() {
+        let (f, _repo) = bare(|f| f.status = "working".into()).await;
+        f.host
+            .right_move(AGENT, &crate::right::Move::Seen(Utc::now()));
+        for n in 0..4 {
+            let id = format!("cut{n}");
+            f.host
+                .right_move(AGENT, &crate::right::Move::Begin(id.clone()));
+            let run = Run {
+                agent: AGENT.into(),
+                by: AGENT.into(),
+                project: "p".into(),
+                pane: "w:1".into(),
+                phase: Phase::Waiting,
+                recover: String::new(),
+                right: true,
+            };
+            f.host.restarts.lock().unwrap().runs.insert(id, run);
+            f.host.restarts_serve().await;
+            assert!(matches!(
+                stage(&f),
+                Some(crate::right::Stage::Due { tries: 0, .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_herdr_has_not_named_yet_is_said_only_on_a_second_look() {
+        let (f, _repo) = bare(|f| f.session = None).await;
+        let mut looked = Default::default();
+        passes(&f, &mut looked, 1).await;
+        assert!(f.told("BLOCKED").is_empty());
+        passes(&f, &mut looked, 1).await;
+        let told = f.told("BLOCKED");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].text.contains("herdr names none"), "{told:?}");
+    }
+
+    #[tokio::test]
+    async fn a_profiles_own_settings_that_are_no_file_do_not_stop_it() {
+        let (f, repo) = bare(|_| {}).await;
+        let toml = repo.path().join(".agent-fleet/fleet.toml");
+        let text = std::fs::read_to_string(&toml).unwrap();
+        let args = "args = [\"--mcp-config\", \"rel/mcp.json\", \"--settings\", \"{}\"]";
+        std::fs::write(&toml, text.replace("args = [\"--verbose\"]", args)).unwrap();
+        passes(&f, &mut Default::default(), 2).await;
+        assert_eq!(f.fake.lock().unwrap().starts.len(), 1);
     }
 
     /// #2227: a coordinator's chat has no arguments to read. It ends no pass for the agents
