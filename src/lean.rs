@@ -24,7 +24,6 @@ pub(crate) fn root_would_ask_trust(dir: &Path) -> bool {
     root_config().is_ok_and(|config| claude_trusts_tree(&config, dir, dir) == Some(false))
 }
 
-/// The config file the root coordinator's claude reads, started from here.
 fn root_home() -> Result<PathBuf> {
     // A test never reads the operator's own configs.
     if cfg!(test) {
@@ -35,6 +34,7 @@ fn root_home() -> Result<PathBuf> {
     .ok_or_else(|| anyhow::anyhow!("lean start: no home directory"))
 }
 
+/// The config file the root coordinator's claude reads, started from here.
 fn root_config() -> Result<PathBuf> {
     let home = root_home()?;
     agent_config("claude", &[], &Default::default(), &home, |v| {
@@ -1391,7 +1391,9 @@ mod tests {
     #[test]
     fn a_folder_above_the_repository_does_not_make_it_trusted() {
         let t = tempfile::tempdir().unwrap();
-        let at = |p: &str| t.path().join(p);
+        // A Mac's temporary folder is reached through a symlink; a linked worktree names real paths.
+        let base = std::fs::canonicalize(t.path()).unwrap();
+        let at = |p: &str| base.join(p);
         let dir = |p: &str| std::fs::create_dir_all(at(p)).unwrap();
         let file = |p: &str, text: &str| std::fs::write(at(p), text).unwrap();
         let link = |tree: &str, gitdir: &str, common: &str| {
