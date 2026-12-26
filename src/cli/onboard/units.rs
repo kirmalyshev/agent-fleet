@@ -166,7 +166,7 @@ pub(super) fn failed(instance: &str) -> Vec<Line> {
 /// Whether the tmux server `label` holds a pane.
 fn holds_panes(label: &str) -> bool {
     let mut c = Command::new("tmux");
-    c.args(["-L", label, "list-panes", "-a"]);
+    c.args(["-u", "-L", label, "list-panes", "-a"]);
     kill::limited_sync(c, LIMIT).is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
 }
 
