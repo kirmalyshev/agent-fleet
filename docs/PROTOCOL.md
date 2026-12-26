@@ -2546,7 +2546,9 @@ multiplexer resumed the session by itself, is put right (#2215): only when its s
 one proved the fleet's and it rests (no turn, dialog, draft or background shell). The host
 sends `/exit`, sets the shell up as at a spawn and starts the same session with the record's
 arguments, the profile's as they read now and the record's model; a coordinator only while its
-seat says it may be started. It holds the pane as a restart does, tries three starts, then
+seat says it may be started. At most three are between that last proof and their end at once. A
+run the host stopped before `/exit` spends no try. A session herdr does not name is said only on
+a second scan. It holds the pane as a restart does, tries three starts, then
 gives up. The agent gets one `INFO`; its leads get one message a pass naming every agent that
 is not put right and why, once each. No `restart.requested` or `restart.result` is written.
 The stages are in `<data dir>/right.json`.

@@ -881,7 +881,11 @@ mod tests {
         fn answer(&mut self, method: &str, p: &Value, cwd: &str) -> Option<Value> {
             let pane = p["target"].as_str().or(p["pane_id"].as_str())?.to_string();
             let running = !self.exited.contains(&pane) || self.started.contains_key(&pane);
-            let name = format!("a{}", pane.trim_start_matches("w:"));
+            // The fixture's own agent sits in `w:1`; the others are named after their pane.
+            let name = match pane.as_str() {
+                "w:1" => "a".to_string(),
+                p => format!("a{}", p.trim_start_matches("w:")),
+            };
             Some(match method {
                 "agent.get" => {
                     let unnamed = self.started.contains_key(&pane) && !self.named.contains(&pane);
