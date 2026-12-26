@@ -38,6 +38,22 @@ pub(in crate::host) struct Looked {
     told: BTreeSet<String>,
 }
 
+/// The sessions to prove at once (#2215): a crash within seconds of a start, or after `/clear`,
+/// must not find a record that waits for the next scan. The scan stays as the net.
+#[derive(Default)]
+pub(in crate::host) struct Proofs {
+    due: Mutex<Due>,
+    bell: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct Due {
+    /// Agent → the session last queued for it.
+    last: HashMap<String, String>,
+    /// Agent → the pane its new session was seen in.
+    waiting: BTreeMap<String, String>,
+}
+
 /// The agents whose lead was told they cannot be put right, kept over a restart of the host.
 const TOLD: &str = "starts-told.json";
 
@@ -300,8 +316,53 @@ impl Host {
         }
     }
 
+    /// `agent` was seen in `pane` with `session`. Only queued, as the caller holds the panes.
+    pub(super) fn session_seen(&self, agent: &str, pane: &str, session: &str) {
+        let mut due = self.proofs.due.lock().unwrap();
+        if due.last.get(agent).is_some_and(|s| s == session) {
+            return;
+        }
+        due.last.insert(agent.into(), session.into());
+        due.waiting.insert(agent.into(), pane.into());
+        self.proofs.bell.notify_one();
+    }
+
+    /// Proves what is queued, as it comes: a herdr that does not answer holds up only this.
+    pub(super) async fn prove_loop(self: Arc<Self>) {
+        let mut looked = Looked::default();
+        loop {
+            self.proofs.bell.notified().await;
+            self.prove_waiting(&mut looked).await;
+        }
+    }
+
+    pub(super) async fn prove_waiting(&self, looked: &mut Looked) {
+        let waiting = std::mem::take(&mut self.proofs.due.lock().unwrap().waiting);
+        let data = &self.cfg.data_dir;
+        for (agent, pane) in waiting {
+            if !self.cfg.mux.has_processes(&pane) {
+                continue;
+            }
+            looked.others.remove(&agent);
+            let done = match crate::starts::read(data, &agent) {
+                Read::Found(r) => self.follow_session(&r, &pane, looked).await,
+                Read::Missing => match self.view() {
+                    Ok(view) => self.record_up(&view.state, &agent, &pane, looked).await,
+                    Err(_) => Ok(()),
+                },
+                // Left as it is: a newer version may have written it.
+                Read::Unreadable(_) => Ok(()),
+            };
+            // Queued again when it is next seen.
+            if let Err(Silent) = done {
+                self.proofs.due.lock().unwrap().last.remove(&agent);
+            }
+        }
+    }
+
     /// A program was started for `agent`: what was read of its pane before is forgotten.
     pub(crate) fn program_started(&self, agent: &str) {
+        self.proofs.due.lock().unwrap().last.remove(agent);
         self.programs_started.lock().unwrap().insert(agent.into());
         // The last program's word: the new one's first status line must be written at once.
         let file = crate::context_snapshot::session_file(&self.cfg.data_dir, agent);

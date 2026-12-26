@@ -397,6 +397,7 @@ impl Host {
             && let (Some(kind), Some(id)) = (info["agent"].as_str(), session_of(info))
         {
             self.remember_session(agent, kind, id);
+            self.session_seen(agent, pane, id);
         }
     }
 

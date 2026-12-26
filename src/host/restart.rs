@@ -1820,6 +1820,45 @@ mod tests {
         assert!(fake.prompts.is_empty() && fake.keys.is_empty() && fake.starts.is_empty());
     }
 
+    /// The record a spawn writes before its program says which session it runs, then the
+    /// sighting of that session and the pass that proves it. No scan runs.
+    async fn proved_on_sight(f: &Fx, proved: Option<&str>) -> Option<String> {
+        spawned_into(f, "w:1");
+        let data = &f.host.cfg.data_dir;
+        let record = crate::starts::Record {
+            agent: AGENT.into(),
+            kind: "claude".into(),
+            args: Some(settings_args()[2..4].to_vec()),
+            origin: crate::starts::Origin::Fleet,
+            fleet_session: proved.map(str::to_string),
+            ..Default::default()
+        };
+        crate::starts::save(data, &record);
+        let row = json!({ "name": "a", "pane_id": "w:1", "agent": "claude",
+            "agent_status": "idle", "agent_session": { "value": "s1" } });
+        f.host.agent_up("w:1", &row).await;
+        f.host.prove_waiting(&mut Default::default()).await;
+        match crate::starts::read(data, AGENT) {
+            crate::starts::Read::Found(r) => r.fleet_session,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_is_proved_when_it_is_first_seen() {
+        let f = fx(|f| f.args = settings_args()).await;
+        assert_eq!(proved_on_sight(&f, None).await.as_deref(), Some("s1"));
+    }
+
+    #[tokio::test]
+    async fn a_persons_own_program_under_the_name_never_becomes_the_proved_one() {
+        let f = fx(|_| {}).await;
+        assert_eq!(
+            proved_on_sight(&f, Some("before")).await.as_deref(),
+            Some("before")
+        );
+    }
+
     async fn kept_record(f: &Fx) -> crate::starts::Read {
         f.host.keep_starts(&mut Default::default()).await;
         crate::starts::read(&f.host.cfg.data_dir, AGENT)
