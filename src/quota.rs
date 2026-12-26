@@ -381,7 +381,7 @@ mod tests {
             zombie: false,
             service: None,
         };
-        let claude = crate::program::claude::CLAUDE.process;
+        let claude = crate::program::all()[0].process;
         // The pane's program (2), a shell of its own, a second one it started (4), its hook.
         let procs = crate::scan::Procs(
             [
