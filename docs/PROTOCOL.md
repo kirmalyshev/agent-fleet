@@ -2509,6 +2509,22 @@ the `|| true` keeps an old binary from blocking the program it hooks.
   "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ] } }
 ```
 
+**Tells into the coordinator's chat (#2227).** While the seat file says `seated`, the host makes
+`coordinator-chat/.claude/settings.json` in its data dir (the T3 Code project of the chat): the
+coordinator's hooks, calling the program by the path that outlives an update, the instance's
+variables, and `hook answered`; written again at a host start when it differs. While the chat
+works its `hook unread` hands it the tells. While it is **proved idle** (`t3_thread_list` says
+`waitingForInput: false`, `t3_thread_read` says `pendingRequestCount: 0`, both say it is at rest;
+a missing field proves nothing) the host sends one line for all waiting tells with
+`t3 thread send <thread> -`, the line on stdin (the MCP token may not write to a full-access
+chat), and writes `msg.delivered`
+only once the chat's messages show it. A send with no clear answer is looked for in the messages
+before anything is sent again. Nothing else is ever sent: a text into an open question answers
+it. A question that opens between the look and the send is answered by the line; `hook answered`
+(`PostToolUse` of `AskUserQuestion`) sees an answer that is a whole line of the fleet's (it
+begins with `[fleet ` and ends with the event id) and tells the chat it is not the person's. The
+host's report says, as for `away`, a question open for ten minutes and a `t3` it does not find.
+
 `agent-fleet hook mail` is a `PostToolUse` hook (every tool) for Claude Code and Devin CLI: it
 takes the doorbells in its own mailbox and prints them as
 `hookSpecificOutput.additionalContext`, which both harnesses add to the agent's context. Only when

@@ -1362,6 +1362,13 @@ pub(crate) enum HookCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// PostToolUse hook of the coordinator's chat, for `AskUserQuestion`: says so when the
+    /// answer was a line of the fleet's and not the person's. Always exits 0.
+    Answered {
+        /// Ignored: a hook exits 0 on any error, argument errors included.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// PostToolUse hook for Claude Code and Devin CLI: hands the agent the tells its host left in
     /// its pane's mailbox while it was busy (`additionalContext`). Always exits 0.
     Mail {
