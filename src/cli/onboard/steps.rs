@@ -18,6 +18,7 @@ use crate::cli::ctx::{Ctx, open_board, other_instances, read_token};
 use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::cmdline::sh_quote;
+use crate::fleet_config::FleetConfig;
 use crate::fleet_config::{self, MuxKind};
 use crate::mux::{self, Mux, herdr_call};
 use crate::program::Program;
@@ -364,6 +365,7 @@ async fn herdr_server(session: &str, made: &mut Made, data_dir: &Path) -> Result
 }
 
 fn session_of(
+    dir: &Path,
     answers: &Answers,
     made: &Made,
     running: Option<&str>,
@@ -374,9 +376,14 @@ fn session_of(
         MuxKind::Herdr => agent_id::session_here(|k| std::env::var(k).ok()),
         _ => None,
     };
+    // tmux's agents learn the session from fleet.toml alone.
+    let record = match kind {
+        MuxKind::Tmux if made.session.is_empty() => setup::named_session(dir).unwrap_or_default(),
+        _ => made.session.clone(),
+    };
     session::of(
         answers.session.as_deref(),
-        &made.session,
+        &record,
         running,
         kind,
         instance,
@@ -468,6 +475,24 @@ async fn multiplexer(
     };
     let mux = mux::for_host(kind, socket.clone(), &ctx.cli.instance, session, None)?;
     Ok((mux, socket))
+}
+
+/// The profile of `program` on its strongest model, by `Program`'s list; one that names no
+/// model, or another, comes after those.
+fn strongest_profile(fleet: &FleetConfig, program: &str) -> Option<String> {
+    let order = Program::of(program).map_or(&[][..], |p| p.start.strongest);
+    let rank = |p: &fleet_config::Profile| {
+        let model = p.args.iter().skip_while(|a| *a != "--model").nth(1);
+        model
+            .and_then(|m| order.iter().position(|s| m.contains(s)))
+            .unwrap_or(order.len())
+    };
+    fleet
+        .profiles
+        .iter()
+        .filter(|(_, p)| p.kind == program)
+        .min_by_key(|(_, p)| rank(p))
+        .map(|(name, _)| name.clone())
 }
 
 /// The agent program to run the coordinator, and the repository with its checkout: everything a
@@ -724,6 +749,19 @@ async fn coordinator(
     let (open, place) = to_open(&panes.mux, &session);
     if !panes.running(Role::Coordinator) {
         if matches!(how, Some(Coordinator::PromptFile)) && lean::root_would_ask_trust(&folder) {
+            // With no herdr pane the host starts it, and it opens none that would ask.
+            if socket.is_none() {
+                return Err(Halt::person(
+                    format!(
+                        "{program} has not been told to trust {}, and only you can",
+                        folder.display()
+                    ),
+                    format!(
+                        "run `{program}` there once, accept its question about the folder and \
+                         leave it"
+                    ),
+                ));
+            }
             say(note(format!(
                 "{program} will ask whether to trust {}: the answer is yours. Run `{open}`, open \
                  the {place} `coordinator` and answer",
@@ -759,11 +797,7 @@ async fn coordinator(
             // The host starts it, in a pane of its own.
             _ => {
                 let (fleet, _) = fleet_config::load(checkout, &ctx.cli.instance)?;
-                let profile = fleet
-                    .profiles
-                    .iter()
-                    .find(|(_, p)| p.kind == program)
-                    .map(|(name, _)| name.clone())
+                let profile = strongest_profile(&fleet, program)
                     .with_context(|| format!("no profile of {program} in fleet.toml"))?;
                 let me = format!("agent:{}/{session}/me", ctx.host_name());
                 let spawned = run_own(
@@ -918,7 +952,7 @@ async fn steps(
         .and_then(|s| agent_id::agent_place(s.coordinator()?))
         .filter(|(host, _)| *host == ctx.host_name())
         .map(|(_, session)| session);
-    let session = session_of(&answers, &before, running, kind, &ctx.cli.instance);
+    let session = session_of(dir, &answers, &before, running, kind, &ctx.cli.instance);
     check_session(ctx, kind, &session, &before).await?;
     let found: Vec<&str> = agents.iter().map(|a| a.kind).collect();
     std::fs::create_dir_all(&ctx.paths.dir)
@@ -958,6 +992,9 @@ async fn steps(
     // Connecting may change a settings file: one still as setup left it is listed anew.
     let ours = journal.unchanged()?;
     let slug = connect(dir, &choice)?;
+    if kind == MuxKind::Tmux {
+        setup::name_session(dir, &panes.session)?;
+    }
     journal.wrote(&ours)?;
     journal.doing = Step::HostUp;
     let started = host(ctx, &mut panes, &home).await?;
@@ -1163,6 +1200,24 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_coordinator_gets_the_strongest_profile_not_the_first_by_name() {
+        let src = "brief = \"b.md\"\n\
+                   [profiles.haiku]\nkind = \"claude\"\nargs = [\"--model\", \"haiku\"]\n\
+                   [profiles.mine]\nkind = \"claude\"\n\
+                   [profiles.opus]\nkind = \"claude\"\nargs = [\"--model\", \"claude-opus-5\"]\n\
+                   [profiles.sonnet]\nkind = \"claude\"\nargs = [\"--model\", \"sonnet\"]\n\
+                   [[rules]]\nprofile = \"haiku\"\n";
+        let mut fleet = FleetConfig::parse(src).unwrap();
+        let pick = |f: &FleetConfig| strongest_profile(f, "claude");
+        assert_eq!(pick(&fleet).as_deref(), Some("opus"));
+        fleet.profiles.remove("opus");
+        assert_eq!(pick(&fleet).as_deref(), Some("sonnet"));
+        // One that names no model comes after those that name a known one.
+        fleet.profiles.remove("sonnet");
+        assert_eq!(pick(&fleet).as_deref(), Some("haiku"));
+    }
 
     #[test]
     fn the_command_a_person_is_told_opens_the_session_setup_uses() {

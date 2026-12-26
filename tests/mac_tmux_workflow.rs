@@ -9,17 +9,14 @@ fn root() -> &'static Path {
 }
 
 #[test]
-fn it_runs_daily_by_hand_and_on_a_release_never_on_main_or_a_pr() {
+fn it_runs_daily_by_hand_and_when_started_never_on_a_push_or_a_pr() {
     let text = std::fs::read_to_string(root().join(".github/workflows/tmux-mac.yml")).unwrap();
     let (on, jobs) = text.split_once("\njobs:\n").expect("jobs");
-    for trigger in [
-        "  schedule:\n",
-        "  workflow_dispatch:\n",
-        "    tags: [ \"[0-9]+.[0-9]+.[0-9]+\" ]\n",
-    ] {
+    // A release starts it by hand (`release-build.yml`): the tag it makes starts no run.
+    for trigger in ["  schedule:\n", "  workflow_dispatch:\n"] {
         assert!(on.contains(trigger), "{trigger}");
     }
-    assert!(!on.contains("branches:") && !on.contains("pull_request"));
+    assert!(!on.contains("push:") && !on.contains("pull_request"));
     assert_eq!(jobs.matches("runs-on: macos-26\n").count(), 2);
     assert!(
         !jobs.contains("continue-on-error"),
