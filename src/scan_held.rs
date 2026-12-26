@@ -84,14 +84,16 @@ pub fn findings(
             let (at, what) = match &h.tree {
                 Some(tree) => {
                     let path = sh_quote(tree);
+                    // lint-allow(proof): words for a person, this runs nothing
+                    let remove = format!("git -C {quoted} worktree remove {path}");
                     (
                         tree,
                         format!(
                             "git does not answer in this worktree of {repo}, which has no \
                              record, since {since}: it holds the host's scan time still. Look \
                              whether it holds work you still need. Then repair it so that \
-                             `git -C {path} status` works, or end it with `git -C {quoted} \
-                             worktree remove {path}` (after its folder is deleted: \
+                             `git -C {path} status` works, or end it with `{remove}` \
+                             (after its folder is deleted: \
                              `git -C {quoted} worktree prune`)"
                         ),
                     )
