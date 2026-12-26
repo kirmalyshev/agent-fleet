@@ -2991,12 +2991,7 @@ esac
 
     impl Left {
         fn runs(&self) -> bool {
-            // SAFETY: signal 0 only probes.
-            let probe = unsafe { libc::kill(self.0, 0) };
-            // A zombie has ended and only waits for init to reap it.
-            probe == 0
-                && !std::fs::read_to_string(format!("/proc/{}/stat", self.0))
-                    .is_ok_and(|s| s.contains(") Z "))
+            crate::platform::glance(self.0 as u32).is_some_and(|p| !p.zombie)
         }
     }
 
@@ -3059,13 +3054,7 @@ esac
                     "{named}"
                 );
                 assert!(named.ends_with("its process group was killed"), "{named}");
-                for _ in 0..100 {
-                    if !left.runs() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                assert!(!left.runs(), "{} still runs", left.0);
+                crate::wait_gone(left.0 as u32);
             } else {
                 assert!(named.ends_with("nothing was killed"), "{named}");
             }

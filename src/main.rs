@@ -1966,6 +1966,24 @@ fn write_script(path: &std::path::Path, body: &str) {
     assert!(ok, "write {}", path.display());
 }
 
+/// Waits until a killed process has ended: gone, or a zombie its parent has yet to reap. A loaded
+/// machine can take seconds to give it the processor it needs for that (#2432).
+#[cfg(test)]
+#[track_caller]
+fn wait_gone(pid: u32) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while platform::glance(pid).is_some_and(|p| !p.zombie) {
+        if std::time::Instant::now() > until {
+            let ps = std::process::Command::new("ps")
+                .args(["-o", "pid=,ppid=,stat=,args=", "-p", &pid.to_string()])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+            panic!("{pid} still runs after 60 s (pid, parent, state, command): {ps:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
