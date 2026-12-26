@@ -228,6 +228,8 @@ pub(crate) struct Host {
     /// The retires this process runs now, by `<host>:<path>` and attempt: one not here is
     /// nobody's (`LiveRetire`).
     retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
+    /// Blockers whose job's end is being asked about, so that none is resolved twice.
+    asking_jobs: Mutex<HashSet<String>>,
     /// When the last worktree scan that every repository answered began, set once that scan's
     /// `worktree.state` and `worktree.gone` events are published: `host.health` sends it, so
     /// a reader finds a tree missing from the fold gone (#801).
@@ -674,6 +676,7 @@ impl Host {
             replica: Mutex::new(replica),
             view: Mutex::default(),
             retiring_live: Mutex::default(),
+            asking_jobs: Mutex::default(),
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
             refused_adoptions: Mutex::default(),
@@ -1813,16 +1816,52 @@ impl Host {
             .await;
         }
         for (id, pid) in gone_blockers(state, &self.cfg.host, &procs) {
-            let note = Some(format!("pid {pid} is gone"));
-            self.publish(
-                self.presence(Known::BlockerResolved(BlockerResolved { note }))
-                    .re(id),
-            )
-            .await;
+            // The journal is asked in a task of its own: it must not hold the scan.
+            let job = state.blockers.get(&id).and_then(|b| {
+                let started = b.started?;
+                crate::limits::has_job(&self.cfg.data_dir, pid).then(|| (b.by.clone(), started))
+            });
+            let Some((agent, started)) = job else {
+                self.publish_gone(id, pid, None).await;
+                continue;
+            };
+            if self.asking_jobs.lock().unwrap().insert(id.clone()) {
+                let host = self.clone();
+                tokio::spawn(async move {
+                    let data_dir = host.cfg.data_dir.clone();
+                    let memory = tokio::task::spawn_blocking(move || {
+                        crate::limits::job_ended(&data_dir, &agent, pid, started)
+                    });
+                    host.publish_gone(id, pid, memory.await.ok().flatten())
+                        .await;
+                });
+            }
         }
+        self.asking_jobs
+            .lock()
+            .unwrap()
+            .retain(|id| state.blockers.contains_key(id));
+        crate::limits::sweep_jobs(&self.cfg.data_dir, |pid| {
+            procs.0.contains_key(&pid) || state.blockers.values().any(|b| b.pid == Some(pid))
+        });
         self.sweep_once(sweeps, &tops, &repo_list, &named, state)
             .await;
         Ok(())
+    }
+
+    /// Resolve the blocker that waited on a process now gone; `memory` says what the limits
+    /// know of its end (#2475).
+    async fn publish_gone(&self, blocker: String, pid: u32, memory: Option<String>) {
+        let mut note = format!("pid {pid} is gone");
+        if let Some(memory) = memory {
+            note = format!("{note}: {memory}");
+        }
+        let note = Some(note);
+        self.publish(
+            self.presence(Known::BlockerResolved(BlockerResolved { note }))
+                .re(blocker),
+        )
+        .await;
     }
 
     /// The limits on this host's agents (`limits::tick`, #2216), in a loop of its own: a new

@@ -4,6 +4,9 @@
 //! The numbers are the ones in force, not the settings: what the kernel and the line hold.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
 
 use super::{COMMAND_LIMITS, ENDED, GB, agent_slice, groups};
 use crate::platform::SliceMemory;
@@ -22,14 +25,153 @@ impl Word {
     }
 }
 
-/// The word for `agent`, when its slice counts a command ended since the last look.
-pub(crate) fn word(data_dir: &Path, agent: &str) -> Option<Word> {
-    // A scratch host's agents are in a group of its own.
-    let (slice, memory) = [false, true].into_iter().find_map(|scratch| {
+/// How long after the first answer the journal is asked again: its line may come a moment after
+/// the pid is gone.
+const ASK_AGAIN: Duration = Duration::from_secs(2);
+/// How long the record of a job is kept once it is gone and nothing waits on it.
+const JOB_KEPT: Duration = Duration::from_secs(60 * 60);
+
+/// Beside the job's log, `run/<pid>.job`: the scope of the command that started it, and when
+/// the job started (ms).
+fn job_file(data_dir: &Path, pid: u32) -> PathBuf {
+    data_dir.join("run").join(format!("{pid}.job"))
+}
+
+/// Keep where a job this command detached runs, so that its end can be told (#2475). Only a
+/// command that limits hold is in a scope: with them off nothing is written.
+pub(crate) fn note_job(data_dir: &Path, pid: u32, started: DateTime<Utc>) {
+    if let Some(scope) = groups::own_command_scope() {
+        let _ = write_job(&job_file(data_dir, pid), &scope, started);
+    }
+}
+
+fn write_job(file: &Path, scope: &str, started: DateTime<Utc>) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut to = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(file)?;
+    writeln!(to, "{scope} {}", started.timestamp_millis())
+}
+
+/// Whether a record was kept of the job `pid`.
+pub(crate) fn has_job(data_dir: &Path, pid: u32) -> bool {
+    job_file(data_dir, pid).is_file()
+}
+
+/// What to add to the word that a detached job of `agent` is gone, when the group it ran in was
+/// ended for memory. It is then told: the hook does not count that end again. Blocks, a few
+/// seconds at most.
+pub(crate) fn job_ended(
+    data_dir: &Path,
+    agent: &str,
+    pid: u32,
+    started: DateTime<Utc>,
+) -> Option<String> {
+    let kept = std::fs::read_to_string(job_file(data_dir, pid)).ok()?;
+    let scope = job_scope(&kept, started)?;
+    let since = started.timestamp();
+    if !asked_twice(|| groups::scope_ended_for_memory(scope, since), ASK_AGAIN) {
+        return None;
+    }
+    let line = std::fs::read_to_string(data_dir.join(COMMAND_LIMITS)).unwrap_or_default();
+    Some(counted(
+        data_dir,
+        slice_of(agent).as_ref(),
+        command_cap(&line),
+    ))
+}
+
+fn asked_twice(ask: impl Fn() -> bool, pause: Duration) -> bool {
+    ask() || {
+        std::thread::sleep(pause);
+        ask()
+    }
+}
+
+/// The scope of this job: a record of an earlier one with the same pid is not it.
+fn job_scope(kept: &str, started: DateTime<Utc>) -> Option<&str> {
+    let (scope, at) = kept.trim().split_once(' ')?;
+    (at.parse() == Ok(started.timestamp_millis())).then_some(scope)
+}
+
+/// The words for a job ended for memory, and one end of the slice marked as told.
+fn counted(data_dir: &Path, slice: Option<&(String, SliceMemory)>, command: Option<u64>) -> String {
+    let mut caps = Vec::new();
+    if let Some(command) = command {
+        caps.push(format!("one command {} GB", gb(command)));
+    }
+    if let Some((slice, memory)) = slice {
+        if let Ok(all) = memory.max.trim().parse() {
+            caps.push(format!("all yours together {} GB", gb(all)));
+        }
+        let mark = data_dir.join(format!("{ENDED}{slice}"));
+        let (mut had, own) = read_mark(&mark);
+        if had < count(&memory.events, "oom_group_kill") {
+            had += 1;
+            let _ = super::replace(&mark, &format!("{had} {own}\n"));
+        }
+    }
+    let caps = match caps.is_empty() {
+        true => String::new(),
+        false => format!(" (at most: {})", caps.join(", ")),
+    };
+    format!(
+        "the group of the command that started it was ended for memory{caps}; the same start is \
+         likely to end the same way"
+    )
+}
+
+/// Remove what was kept of jobs that are gone: `wanted` says of a pid that it runs or that
+/// something waits on it.
+pub(crate) fn sweep_jobs(data_dir: &Path, wanted: impl Fn(u32) -> bool) {
+    let Ok(dir) = std::fs::read_dir(data_dir.join("run")) else {
+        return;
+    };
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let pid = name
+            .to_str()
+            .and_then(|n| n.strip_suffix(".job")?.parse().ok());
+        let Some(pid) = pid else {
+            continue;
+        };
+        let age = entry.metadata().and_then(|m| m.modified());
+        let old = age.is_ok_and(|at| at.elapsed().is_ok_and(|a| a >= JOB_KEPT));
+        if old && !wanted(pid) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The agent's slice and what its files say. A scratch host's agents are in a group of its own.
+fn slice_of(agent: &str) -> Option<(String, SliceMemory)> {
+    [false, true].into_iter().find_map(|scratch| {
         let slice = agent_slice(scratch, agent);
         let memory = groups::slice_memory(&slice)?;
         Some((slice, memory))
-    })?;
+    })
+}
+
+fn count(text: &str, key: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// What was last told: commands ended whole, and ends by the agent's own limit.
+fn read_mark(mark: &Path) -> (u64, u64) {
+    let had = std::fs::read_to_string(mark).unwrap_or_default();
+    let mut had = had.split_whitespace().map(|n| n.parse().unwrap_or(0));
+    (had.next().unwrap_or(0), had.next().unwrap_or(0))
+}
+
+/// The word for `agent`, when its slice counts a command ended since the last look.
+pub(crate) fn word(data_dir: &Path, agent: &str) -> Option<Word> {
+    let (slice, memory) = slice_of(agent)?;
     let line = std::fs::read_to_string(data_dir.join(COMMAND_LIMITS)).unwrap_or_default();
     look(data_dir, &slice, &memory, command_cap(&line))
 }
@@ -41,20 +183,13 @@ fn command_cap(line: &str) -> Option<u64> {
 }
 
 fn look(data_dir: &Path, slice: &str, memory: &SliceMemory, command: Option<u64>) -> Option<Word> {
-    let count = |text: &str, key: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.parse::<u64>().ok())
-            .unwrap_or(0)
-    };
     // Every command ended whole, and how often the agent's own limit was what ran out.
     let now = (
         count(&memory.events, "oom_group_kill"),
         count(&memory.local, "oom"),
     );
     let mark = data_dir.join(format!("{ENDED}{slice}"));
-    let had = std::fs::read_to_string(&mark).unwrap_or_default();
-    let mut had = had.split_whitespace().map(|n| n.parse().unwrap_or(0));
-    let mut had: (u64, u64) = (had.next().unwrap_or(0), had.next().unwrap_or(0));
+    let mut had = read_mark(&mark);
     // A count that went back is a new slice's.
     if now.0 < had.0 || now.1 < had.1 {
         had = (0, 0);
@@ -142,6 +277,81 @@ mod tests {
         );
         // Fewer than before: a slice made since.
         assert!(said(d, 1, 0).is_some());
+    }
+
+    #[test]
+    fn a_job_ended_for_memory_is_told_with_the_caps_and_the_hook_stays_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let slice = ("af-s:a.slice".to_string(), memory(1, 0));
+        let word = counted(dir.path(), Some(&slice), Some(16 * GB));
+        assert_eq!(
+            word,
+            "the group of the command that started it was ended for memory (at most: one command \
+             16 GB, all yours together 24 GB); the same start is likely to end the same way"
+        );
+        assert!(look(dir.path(), &slice.0, &slice.1, None).is_none());
+        // Another command ended beside it is still the hook's to say.
+        let two = memory(2, 0);
+        assert!(look(dir.path(), &slice.0, &two, None).is_some());
+    }
+
+    #[test]
+    fn only_the_record_of_this_very_job_names_its_scope() {
+        let started = DateTime::from_timestamp_millis(5000).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        // None was written: limits off, or a job of before this.
+        assert_eq!(job_ended(d, "agent:h/s/a", 1, started), None);
+        std::fs::create_dir(d.join("run")).unwrap();
+        write_job(&job_file(d, 1), "afc-1-2.scope", started).unwrap();
+        assert!(has_job(d, 1));
+        let mode = std::fs::metadata(job_file(d, 1)).unwrap().permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
+        let kept = std::fs::read_to_string(job_file(d, 1)).unwrap();
+        assert_eq!(job_scope(&kept, started), Some("afc-1-2.scope"));
+        for broken in ["", "afc-1-2.scope", "afc-1-2.scope 4000", "afc-1-2.scope x"] {
+            assert_eq!(job_scope(broken, started), None, "{broken}");
+        }
+    }
+
+    #[test]
+    fn a_line_that_comes_late_is_asked_for_once_more() {
+        let asked = std::cell::Cell::new(0);
+        let second = || {
+            asked.set(asked.get() + 1);
+            asked.get() == 2
+        };
+        assert!(asked_twice(second, Duration::ZERO));
+        assert!(!asked_twice(|| false, Duration::ZERO));
+    }
+
+    #[test]
+    fn what_is_kept_of_a_job_goes_an_hour_after_nothing_wants_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        let hours_ago = std::time::SystemTime::now() - 2 * JOB_KEPT;
+        for (name, old) in [
+            ("1.job", true),
+            ("2.job", true),
+            ("3.job", false),
+            ("1.log", true),
+        ] {
+            let file = std::fs::File::create(run.join(name)).unwrap();
+            if old {
+                file.set_modified(hours_ago).unwrap();
+            }
+        }
+        sweep_jobs(dir.path(), |pid| pid == 2);
+        let mut left: Vec<String> = std::fs::read_dir(&run)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["1.log", "2.job", "3.job"]);
     }
 
     #[test]
