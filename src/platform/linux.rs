@@ -1,6 +1,9 @@
 //! Linux: `/proc`, systemd and the XDG folders.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
+use std::os::fd::{AsRawFd as _, BorrowedFd};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -22,6 +25,7 @@ pub(super) const FACTS: Facts = Facts {
     unpacked_debuginfo: false,
     published_only: false,
     maxrss_unit: 1024,
+    oom_score: Some("/proc/$$/oom_score_adj"),
 };
 
 fn text(path: &str) -> Option<String> {
@@ -147,14 +151,15 @@ pub fn cwd(pid: u32) -> Option<String> {
     Some(cwd.to_string_lossy().into_owned())
 }
 
-/// When the terminal on the stdin of `pid` was last read from, which is when something was last
-/// typed into it; `None` when it has none or that cannot be told.
-pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
+/// The terminal on the stdin of `pid`, `None` when it has none or that cannot be told.
+pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
     let tty = std::fs::read_link(format!("/proc/{pid}/fd/0")).ok()?;
-    if !tty.starts_with("/dev/pts") {
-        return None;
-    }
-    std::fs::metadata(tty).ok()?.accessed().ok()
+    tty.starts_with("/dev/pts").then_some(tty)
+}
+
+/// When that terminal was last read from, which is when something was last typed into it.
+pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
+    std::fs::metadata(terminal_of(pid)?).ok()?.accessed().ok()
 }
 
 pub fn environ(pid: u32) -> Option<Vec<u8>> {
@@ -247,4 +252,18 @@ pub fn frees_its_blocks(p: &Path) -> bool {
 
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
+}
+
+/// An `O_PATH` handle opens a folder with no rights on it, and its `/proc` entry changes what is
+/// open, not whatever the name leads to by then.
+pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(parent, name, flags, Mode::empty())?;
+    let s = rustix::fs::fstat(&fd)?;
+    if s.st_uid != owner {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mode = std::fs::Permissions::from_mode(s.st_mode & 0o7777 | 0o700);
+    std::fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode)
 }

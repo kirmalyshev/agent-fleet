@@ -28,6 +28,8 @@ export type Board = {
   inbox?: Item[];
   /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
   given?: {coordinator: string | null; sent: Given[]; repos?: Served[]};
+  /** `[hub] pane_message_field`: a computer has a message field under a pane's terminal (#2093). */
+  pane_message_field?: boolean;
   images?: Record<string, string[]>;
   worktree_of?: Record<string, string>;
   /** The coordinator or domain lead each other agent stands under (#1718). */

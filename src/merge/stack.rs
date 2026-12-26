@@ -189,7 +189,7 @@ impl Setup<'_> {
             machine: self.machine,
             checkout: self.checkout,
             tick: self.tick,
-            gh_limit: crate::gh::LIMIT,
+            gh_limit: crate::forge::github::LIMIT,
         }
     }
 
@@ -207,6 +207,8 @@ pub(crate) struct Candidate {
     pub base: String,
     ready: DateTime<Utc>,
     fixes_main: bool,
+    /// A red of the base concerns it (`red_main::holding`).
+    held: bool,
     alone: bool,
     /// Its place in `--only`; 0 without one.
     at: usize,
@@ -290,13 +292,15 @@ pub(crate) async fn gather(
             let body: Value = serde_json::from_str(&s.gh(&args).await?)?;
             c.fixes_main =
                 crate::red_main::fix_named(body["body"].as_str().unwrap_or_default(), &reds);
+            let (holds, _) = crate::red_main::holding(s.gh, s.repo, &base, &c.sha, &reds).await;
+            c.held = !holds.is_empty();
         }
     }
     let built = match ready.len() {
         0 | 1 => Vec::new(),
         _ => built_files(s, &base).await?,
     };
-    Ok(order(ready, !reds.is_empty(), max, &built, say))
+    Ok(order(ready, max, &built, say))
 }
 
 /// What the base's rebuild script builds; none when it has no such script.
@@ -316,35 +320,38 @@ async fn built_files(s: &Setup<'_>, base: &str) -> Result<Vec<String>> {
 }
 
 /// The order and the cut: `Fixes-main` first, then as `--only` named them, then the oldest
-/// READY; while main is red its fix only; a PR that goes alone is a batch of its own when it is
+/// READY; while main is red one fix of it and the PRs no red concerns; a PR that goes alone is a batch of its own when it is
 /// first, else waits. The one that changes a built file goes last. At most one changes a built file: two built files that merge without a
 /// conflict may match no source, and the batch builds only on one. At most one changes the
 /// reducer, so a replay difference has one owner.
 fn order(
     mut ready: Vec<Candidate>,
-    red: bool,
     max: usize,
     built: &[String],
     say: &(dyn Fn(String) + Sync),
 ) -> Vec<Candidate> {
     ready.sort_by_key(|c| (!c.fixes_main, c.at, c.ready, c.pr));
-    let Some(first) = ready.first().cloned() else {
-        return ready;
-    };
-    if red {
-        for c in ready.iter().filter(|c| !c.fixes_main) {
+    // While main is red: one fix of it, and what no red of it concerns.
+    let mut fix = None;
+    let before = ready.len();
+    ready.retain(|c| {
+        if c.fixes_main && fix.is_none() {
+            fix = Some(c.pr);
+        } else if c.held {
             say(format!(
                 "#{} left out: main is red and it is not its fix",
                 c.pr
             ));
+            return false;
         }
-        ready.retain(|c| c.fixes_main);
-        if ready.is_empty() {
-            say("main is red and no approved PR names itself its fix".into());
+        true
+    });
+    let Some(first) = ready.first().cloned() else {
+        if before > 0 {
+            say("main is red and no approved PR gets past it".into());
         }
-        ready.truncate(1);
         return ready;
-    }
+    };
     if first.alone {
         say(format!("#{}: goes alone", first.pr));
         for c in ready.iter().skip(1) {
@@ -472,6 +479,7 @@ async fn candidate(
         base: view.base,
         ready,
         fixes_main: false,
+        held: false,
         alone,
         at: 0,
         files,
@@ -1314,6 +1322,7 @@ esac
             base: "main".into(),
             ready: Utc::now() - chrono::Duration::minutes(ago),
             fixes_main,
+            held: false,
             alone,
             at: 0,
             files: Vec::new(),
@@ -1328,15 +1337,19 @@ esac
                 c(3, 5, false, true),
             ]
         };
-        assert_eq!(prs(order(all(), false, 4, &[], &quiet)), [2, 1]);
-        assert_eq!(prs(order(all(), false, 1, &[], &quiet)), [2]);
+        assert_eq!(prs(order(all(), 4, &[], &quiet)), [2, 1]);
+        assert_eq!(prs(order(all(), 1, &[], &quiet)), [2]);
         let mut first_alone = all();
         first_alone[2].ready = Utc::now() - chrono::Duration::hours(1);
-        assert_eq!(prs(order(first_alone, false, 4, &[], &quiet)), [3]);
-        assert!(order(all(), true, 4, &[], &quiet).is_empty());
-        let mut fix = all();
-        fix[0].fixes_main = true;
-        assert_eq!(prs(order(fix, true, 4, &[], &quiet)), [1]);
+        assert_eq!(prs(order(first_alone, 4, &[], &quiet)), [3]);
+        // A red main: what it concerns stays out, but for one fix.
+        let mut held = all();
+        held.iter_mut().for_each(|c| c.held = true);
+        assert!(order(held.clone(), 4, &[], &quiet).is_empty());
+        held[0].fixes_main = true;
+        assert_eq!(prs(order(held.clone(), 4, &[], &quiet)), [1]);
+        held[1].held = false;
+        assert_eq!(prs(order(held, 4, &[], &quiet)), [1, 2]);
     }
 
     #[test]
@@ -1347,6 +1360,7 @@ esac
             base: "main".into(),
             ready: Utc::now(),
             fixes_main: false,
+            held: false,
             alone: false,
             at,
             files: vec![file.to_string()],
@@ -1363,7 +1377,7 @@ esac
         let said = std::sync::Mutex::new(Vec::new());
         let say = |l| said.lock().unwrap().push(l);
         let built = ["page.html".to_string()];
-        let taken = order(all, false, 3, &built, &say);
+        let taken = order(all, 3, &built, &say);
         assert_eq!(taken.iter().map(|c| c.pr).collect::<Vec<_>>(), [3, 1, 2]);
         assert_eq!(
             said.into_inner().unwrap(),

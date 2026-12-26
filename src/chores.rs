@@ -792,20 +792,10 @@ pub(crate) async fn nudge(
 
 /// Spawn what the queue's free seats allow, by running this binary's own `spawn` in the
 /// project checkout, so the queue goes through the same routing, caps and brief as a person.
-/// Whether `gh issue view --json state` says the issue is closed; `None` when it says nothing
-/// usable (the caller then does not spawn).
-fn closed_in(json: &[u8]) -> Option<bool> {
-    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
-    Some(v["state"].as_str()?.eq_ignore_ascii_case("closed"))
-}
-
-/// Whether the entry's issue is closed, asked of `gh` (`AGENT_FLEET_GH` names it), 20 s at most.
+/// Whether the entry's issue is closed, asked of its forge (`AGENT_FLEET_GH` names `gh`).
 async fn issue_closed(e: &Entry, gh: &str) -> Option<bool> {
     let (repo, n) = e.target.split_once('#')?;
-    let args = ["issue", "view", n, "-R", repo, "--json", "state"];
-    let c = tokio::process::Command::from(crate::gh::command(gh, &args).ok()?);
-    let out = crate::kill::limited(c, Wait::from_secs(20)).await.ok()?;
-    out.status.success().then(|| closed_in(&out.stdout))?
+    crate::forge::issue_closed(gh, repo, n).await
 }
 
 /// The arguments of the `agent-fleet spawn` that takes one queue entry.
@@ -1053,7 +1043,7 @@ pub(crate) async fn record_states(
         let name = format!("name={n}");
         let query = format!("query={}", records_query(chunk));
         let args = ["api", "graphql", "-f", &owner, "-f", &name, "-f", &query];
-        let c = tokio::process::Command::from(crate::gh::command(gh, &args)?);
+        let c = tokio::process::Command::from(crate::forge::github::command(gh, &args)?);
         let got = crate::kill::limited(c, Wait::from_secs(30))
             .await
             .with_context(|| format!("gh api graphql for {repo}"))?;
@@ -1294,7 +1284,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     {
         let flag = seen.checking.clone();
         let (h, s2, co) = (host.clone(), s.clone(), checkouts.clone());
-        let gh = crate::gh::bin();
+        let gh = crate::forge::github::bin();
         tokio::spawn(async move {
             close_ended(&h, &s2, &co, &gh, now).await;
             flag.store(false, Ordering::SeqCst);
@@ -1333,7 +1323,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             let seats = free.min(1);
             match crate::cmdline::this_exe() {
                 Ok(exe) => {
-                    let gh = crate::gh::bin();
+                    let gh = crate::forge::github::bin();
                     queue(s, q, seats, &dir, seen, &Bins { exe, gh }, now).await;
                 }
                 Err(e) => eprintln!("agent-fleet host: queue: no own binary to spawn with: {e}"),
@@ -1411,6 +1401,13 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pr_form_of_a_forge_that_numbers_apart_is_no_queue_entry() {
+        let aliases = BTreeMap::from([("app-".to_string(), "team/app".to_string())]);
+        assert!(!is_target("team/app#pr2"));
+        assert_eq!(alias_target("app-pr2", &aliases), None);
+    }
 
     fn t(min: i64) -> DateTime<Utc> {
         "2026-11-21T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
@@ -1595,14 +1592,6 @@ mod tests {
         let h = holders(&st, t(0));
         let names: Vec<&str> = h.iter().map(|s| s.request.name.as_str()).collect();
         assert_eq!(names, ["fresh", "other"]);
-    }
-
-    #[test]
-    fn closed_issue_is_read_from_gh_state_and_unknown_is_not_closed() {
-        assert_eq!(closed_in(br#"{"state":"CLOSED"}"#), Some(true));
-        assert_eq!(closed_in(br#"{"state":"OPEN"}"#), Some(false));
-        assert_eq!(closed_in(b"{}"), None);
-        assert_eq!(closed_in(b"not json"), None);
     }
 
     #[test]
