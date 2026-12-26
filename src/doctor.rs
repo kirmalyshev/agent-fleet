@@ -1110,6 +1110,30 @@ pub fn tick_findings(
     ))
 }
 
+/// `bundles`: the files a retire wrote for commits only a tree's reflog held (#1891), in `dir`.
+/// Nothing removes them: their number and size are said, so that growth is seen.
+pub fn bundle_findings(host: &str, dir: &std::path::Path) -> Option<Finding> {
+    let sizes: Vec<u64> = (std::fs::read_dir(dir).ok()?.flatten())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "bundle"))
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .collect();
+    if sizes.is_empty() {
+        return None;
+    }
+    Some(finding(
+        "bundles",
+        format!("{host}:bundles"),
+        format!(
+            "{} file(s), {} KB, in {}: commits of retired trees that only their reflog held. \
+             Nothing removes them; `git fetch <file> 'refs/kept/*:refs/restored/*'` in the \
+             repository brings one back",
+            sizes.len(),
+            sizes.iter().sum::<u64>().div_ceil(1024),
+            dir.display()
+        ),
+    ))
+}
+
 /// `coordinator`: the root coordinator's session is not as a coordinator start leaves it (#1965),
 /// as after a `--resume` typed by hand. `stands` is its folder and the configured one, where they
 /// differ; `bare`: it runs without the fleet's settings. Report only: nothing is restarted.

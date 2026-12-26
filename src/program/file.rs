@@ -17,7 +17,7 @@ use super::screen::{
     prompt_glyph_shows,
 };
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
-use super::{Commands, Compaction, Offer, OneShot, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
 /// The programs shipped as files: `(kind, text)`.
 const SHIPPED: [(&str, &str); 2] = [
@@ -72,6 +72,7 @@ const CAREFUL: Program = Program {
     process: "",
     offered: Offer::No,
     queues_input: false,
+    token_log: TokenLog::No,
     compaction: Compaction::Before,
     cache_dir: None,
     ends_turn_with: None,
@@ -419,6 +420,7 @@ mod tests {
             version_of,
             commands,
             sign_in,
+            token_log: _,
         } = parse(kind, text, true).unwrap();
         assert_eq!((k, process), ("omp", "omp"));
         assert!(offered == Offer::Alone && !queues_input);
