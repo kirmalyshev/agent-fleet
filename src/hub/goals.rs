@@ -1,7 +1,7 @@
 //! What the board shows of goals (#2130, #2191): `board.goals`, and one goal's page. The types
 //! are `web/src/goals.ts`. Every count, wait and mark is asked of `state/goals/marks.rs`; this
 //! file puts them in order and words them. It reads the state, and the log only for the words of
-//! a goal's older versions, by the events the state names. The decisions are not here yet.
+//! a goal's older versions, by the events the state names. The decisions are read in `decisions`.
 
 use std::collections::BTreeMap;
 
@@ -15,10 +15,12 @@ use serde::{Deserialize, Serialize};
 use super::{Hub, Reject, Scope, Shared, error, operator_only, reject};
 use crate::event::{BOARD_ACTOR, Body, Known, TaskState};
 use crate::pr_lifecycle::PrLifecycle;
+use crate::state::decisions::Book;
 use crate::state::{
     Answers, Asked, Goal, GoalPhase, OPERATOR, State, Task, TaskRow, is_lead_level,
 };
 
+pub(super) mod decisions;
 pub(super) mod press;
 
 #[derive(Serialize)]
@@ -32,7 +34,7 @@ pub(super) struct GoalsBoard {
     inbox: usize,
     waiting: Vec<InboxWait>,
     fresh: Vec<Fresh>,
-    noted: [(); 0],
+    noted: Vec<decisions::NotedLine>,
 }
 
 #[derive(Serialize)]
@@ -125,7 +127,9 @@ struct Project {
 #[derive(Serialize, Default)]
 struct OpenMade {
     open: usize,
-    made: usize,
+    /// Absent while the decision book is being read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    made: Option<usize>,
 }
 
 #[derive(Serialize, Default)]
@@ -333,6 +337,7 @@ fn pull(reference: &str) -> Option<Pull> {
 pub(super) fn board(
     state: &State,
     held: &BTreeMap<String, press::HeldClose>,
+    book: Option<&Book>,
     now: DateTime<Utc>,
 ) -> Option<GoalsBoard> {
     if state.goals.is_empty() {
@@ -349,7 +354,7 @@ pub(super) fn board(
     }
     // What moved last is first among equals.
     rows.sort_by(|a, b| (a.rank, b.moved, &a.id).cmp(&(b.rank, a.moved, &b.id)));
-    let projects = projects(state, &rows);
+    let projects = projects(state, &rows, book);
     // The rows go project by project, in the order of the page's sections.
     let at = |name: &str| projects.iter().position(|p| p.name == name);
     rows.sort_by_key(|r| at(&r.project));
@@ -418,13 +423,13 @@ pub(super) fn board(
         counts,
         waiting,
         fresh,
-        noted: [],
+        noted: book.map_or_else(Vec::new, |b| decisions::noted(state, b)),
     })
 }
 
 /// Every project with a goal row, a task with no goal or a goal that was reached, in the order
 /// of its first row; the ones with no row after them, by name.
-fn projects(state: &State, rows: &[Row]) -> Vec<Project> {
+fn projects(state: &State, rows: &[Row], book: Option<&Book>) -> Vec<Project> {
     let mut all: BTreeMap<&str, Project> = BTreeMap::new();
     fn entry<'a, 'b>(all: &'b mut BTreeMap<&'a str, Project>, name: &'a str) -> &'b mut Project {
         all.entry(name).or_insert_with(|| Project {
@@ -466,6 +471,12 @@ fn projects(state: &State, rows: &[Row]) -> Vec<Project> {
     // A project whose only news is an open question has nothing to show under it here.
     let shown = |p: &Project| p.no_goal.open > 0 || p.reached > 0;
     out.extend(all.into_values().filter(shown));
+    if let Some(book) = book {
+        let made = decisions::made(state, book);
+        for project in &mut out {
+            project.decisions.made = Some(made.get(&project.name).copied().unwrap_or(0));
+        }
+    }
     out
 }
 
@@ -569,9 +580,11 @@ pub(super) struct GoalPage {
     counts: PageCounts,
     others: Vec<Other>,
     tasks: Vec<PageTask>,
-    decisions: [(); 0],
-    #[serde(rename = "decisionsAll")]
-    decisions_all: usize,
+    /// Both absent while the decision book is being read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decisions: Option<Vec<decisions::Decision>>,
+    #[serde(rename = "decisionsAll", skip_serializing_if = "Option::is_none")]
+    decisions_all: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -822,10 +835,16 @@ fn compare(was: &str, now: &str) -> WasNow {
 }
 
 /// One goal's page; `None`: there is no such goal.
-pub(super) fn page(state: &State, id: &str, now: DateTime<Utc>) -> Option<GoalPage> {
+pub(super) fn page(
+    state: &State,
+    id: &str,
+    book: Option<&Book>,
+    now: DateTime<Utc>,
+) -> Option<GoalPage> {
     let g = state.goals.get(id)?;
     let index = Index::new(state);
     let row = index.row(id, g, now);
+    let decided = book.map(|b| decisions::of_goal(state, b, id));
     let phase = match g.phase() {
         GoalPhase::Proposed => "proposed",
         GoalPhase::Open => "open",
@@ -965,8 +984,8 @@ pub(super) fn page(state: &State, id: &str, now: DateTime<Utc>) -> Option<GoalPa
         counts,
         others: others.collect(),
         tasks,
-        decisions: [],
-        decisions_all: 0,
+        decisions_all: decided.as_ref().map(|d| d.1),
+        decisions: decided.map(|d| d.0),
     })
 }
 
@@ -1041,7 +1060,10 @@ pub(super) async fn get_goal(
         return reject(r);
     }
     let now = Utc::now();
-    let page = page(&hub.lock().unwrap().state, &q.id, now);
+    let page = {
+        let hub = hub.lock().unwrap();
+        page(&hub.state, &q.id, hub.book.as_ref(), now)
+    };
     match page {
         Some(page) => axum::Json(page).into_response(),
         None => error(StatusCode::NOT_FOUND, &format!("no goal {}", q.id)),

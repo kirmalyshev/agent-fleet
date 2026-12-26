@@ -2405,6 +2405,10 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))
+        .route(
+            "/board/goals/decisions",
+            get(goals::decisions::get_decisions),
+        )
         .route("/board/panes", get(panes::get_panes))
         .route(
             "/asks/{ask}/images",
@@ -2844,7 +2848,7 @@ fn board_json(
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
-    if let Some(goals) = goals::board(s, &hub.goal_presses.held, now) {
+    if let Some(goals) = goals::board(s, &hub.goal_presses.held, hub.book.as_ref(), now) {
         put(&mut body, b",\"goals\":", &goals)?;
     }
     put(

@@ -91,11 +91,11 @@ impl Log {
     }
 
     fn board(&self) -> Value {
-        serde_json::to_value(board(&self.s, &Default::default(), self.at).unwrap()).unwrap()
+        serde_json::to_value(board(&self.s, &Default::default(), None, self.at).unwrap()).unwrap()
     }
 
     fn page(&self, id: &str) -> Value {
-        serde_json::to_value(page(&self.s, id, self.at).unwrap()).unwrap()
+        serde_json::to_value(page(&self.s, id, None, self.at).unwrap()).unwrap()
     }
 }
 
@@ -103,8 +103,8 @@ impl Log {
 fn with_no_goal_there_is_nothing_on_the_board() {
     let mut l = Log::new();
     l.task("task:p/1", None);
-    assert!(board(&l.s, &Default::default(), l.at).is_none());
-    assert!(page(&l.s, "goal:none", l.at).is_none());
+    assert!(board(&l.s, &Default::default(), None, l.at).is_none());
+    assert!(page(&l.s, "goal:none", None, l.at).is_none());
 }
 
 #[test]

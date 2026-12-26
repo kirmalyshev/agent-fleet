@@ -115,7 +115,7 @@ fn not_a_goal_waits_for_an_undo_and_then_is_written() {
     proposed_goal(&mut h);
     let held = press(&mut h, "p1", now(), not_a_goal()).unwrap();
     assert_eq!(held["until"], json!(now() + HOLD));
-    let row = serde_json::to_value(board(&h.state, &h.goal_presses.held, now())).unwrap();
+    let row = serde_json::to_value(board(&h.state, &h.goal_presses.held, None, now())).unwrap();
     assert_eq!(row["rows"][0]["notAGoal"]["held"], held["held"]);
     why(press(&mut h, "p2", now(), accept(1)));
     let back = json!({"do": "take-back", "goal": "goal:a", "held": held["held"]});

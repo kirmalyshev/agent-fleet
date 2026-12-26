@@ -50,6 +50,9 @@ impl Hub {
             }
         }
         self.book = Some(book);
+        // The board was built without it.
+        self.board_cache = [None, None];
+        self.waiters.changed();
         Ok(())
     }
 }

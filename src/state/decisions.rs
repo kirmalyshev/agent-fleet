@@ -130,6 +130,8 @@ pub struct Entry {
     pub changes: Option<String>,
     pub standing: Standing,
     pub mark: Mark,
+    /// Who last marked it a decision or a comment.
+    pub marked_by: Option<String>,
     /// What it is one line with, named by the first of it: an answer with the newer answers of
     /// its question, and every note that names one of the line in `changes`.
     line: String,
@@ -138,6 +140,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// Its place among the entries, as the log has them.
+    pub fn order(&self) -> usize {
+        self.order
+    }
+
     /// It stands and is a decision: what it changes no longer holds.
     fn counts(&self) -> bool {
         self.standing == Standing::Stands && self.mark.is_decision()
@@ -178,6 +185,31 @@ impl Book {
             .is_some_and(|e| self.in_force(&e.line, None) == Some(id))
     }
 
+    /// Every id that `holds`, read in one pass.
+    pub fn holding(&self) -> BTreeSet<&str> {
+        let mut lines: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
+        for (id, e) in self.entries.iter().filter(|(_, e)| e.counts()) {
+            let held = lines.entry(&e.line).or_insert((e.order, id));
+            if e.order > held.0 {
+                *held = (e.order, id);
+            }
+        }
+        lines.into_values().map(|(_, id)| id).collect()
+    }
+
+    /// Whether the person may strike `id` out: a note, or an answer told in chat, that holds.
+    pub fn can_strike(&self, id: &str) -> bool {
+        self.entries.get(id).is_some_and(|e| e.kind != Kind::Answer) && self.holds(id)
+    }
+
+    /// Whether the person may take the strike of `id` back: what it changes still holds.
+    pub fn can_undo(&self, id: &str) -> bool {
+        self.entries.get(id).is_some_and(|e| {
+            matches!(e.standing, Standing::Struck { .. })
+                && e.changes.as_ref().is_none_or(|c| self.holds(c))
+        })
+    }
+
     /// The entry of `line` that holds, as if the entry `without` were not there.
     fn in_force(&self, line: &str, without: Option<&str>) -> Option<&str> {
         (self.entries.iter())
@@ -187,7 +219,7 @@ impl Book {
     }
 
     /// The project of an entry now: its goal can have moved to another since it was written.
-    fn project_of<'a>(&self, s: &'a State, e: &'a Entry) -> &'a str {
+    pub fn project_of<'a>(&self, s: &'a State, e: &'a Entry) -> &'a str {
         let task = || e.task.as_ref().and_then(|t| s.tasks.get(t));
         let goal = (e.goal.as_deref()).or_else(|| task().and_then(|t| s.goal_of(t)));
         goal.and_then(|g| s.goals.get(g))
@@ -276,6 +308,7 @@ impl Book {
                 }
                 if let Some(entry) = self.entries.get_mut(re) {
                     entry.mark = next;
+                    entry.marked_by = Some(e.actor.id.clone());
                 }
             }
             _ => {}
@@ -320,6 +353,7 @@ impl Book {
                 changes,
                 standing: Standing::Stands,
                 mark: Mark::Decision,
+                marked_by: None,
                 line,
                 order,
             },
@@ -426,6 +460,7 @@ impl Book {
                 changes,
                 standing: Standing::Stands,
                 mark: Mark::Decision,
+                marked_by: None,
                 line: line.unwrap_or_else(|| e.id.clone()),
                 order,
             },
