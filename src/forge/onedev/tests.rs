@@ -342,3 +342,178 @@ async fn builds_with_a_secret_parameter_never_hide_each_other() {
     });
     assert_eq!(health.await, crate::prs::Health::Failing);
 }
+
+/// A server that keeps what is written to it. `answers` is what it says to a write, and `keeps`
+/// whether the write is done all the same.
+struct Held {
+    head: &'static str,
+    pulls: Vec<serde_json::Value>,
+    comments: Vec<serde_json::Value>,
+    posts: usize,
+    asked: Vec<String>,
+    answers: u16,
+    keeps: bool,
+}
+
+impl Held {
+    fn new(answers: u16, keeps: bool) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self {
+            head: "abc",
+            pulls: Vec::new(),
+            comments: Vec::new(),
+            posts: 0,
+            asked: Vec::new(),
+            answers,
+            keeps,
+        }))
+    }
+}
+
+async fn writable(held: Arc<Mutex<Held>>) -> (Server, tempfile::TempDir) {
+    let app = axum::Router::new().fallback(move |r: Request| {
+        let held = held.clone();
+        async move {
+            let at = r.uri().to_string();
+            let post = r.method() == "POST";
+            let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            let mut held = held.lock().unwrap();
+            held.asked.push(at.clone());
+            let (status, answer) = if post {
+                held.posts += 1;
+                let mut sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                if held.keeps && at == "/~api/pulls" {
+                    sent["id"] = 7.into();
+                    sent["number"] = 3.into();
+                    held.pulls.push(sent);
+                } else if held.keeps {
+                    held.comments.push(sent);
+                }
+                (held.answers, "the server's words".to_string())
+            } else if at == "/~api/users/me" {
+                (200, r#"{"id":1,"name":"robot"}"#.into())
+            } else if at.starts_with("/~api/projects?") {
+                (200, r#"[{"id":2}]"#.into())
+            } else if at == "/~api/repositories/2/branches/feat/a%23b" {
+                (200, format!(r#"{{"commitHash":"{}"}}"#, held.head))
+            } else if at == "/~api/repositories/2/default-branch" {
+                (200, "base".into())
+            } else if at.starts_with("/~api/pulls?") {
+                (200, serde_json::Value::from(held.pulls.clone()).to_string())
+            } else if at == "/~api/pulls/7/comments" {
+                (
+                    200,
+                    serde_json::Value::from(held.comments.clone()).to_string(),
+                )
+            } else {
+                (404, "Branch not found".into())
+            };
+            (axum::http::StatusCode::from_u16(status).unwrap(), answer)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let server = server(&format!("http://{at}/team/app"), dir.path(), "t");
+    (server, dir)
+}
+
+async fn open(server: &Server, head: &str) -> anyhow::Result<Opened> {
+    server.open("feat/a#b", head, "title", None, None).await
+}
+
+#[tokio::test]
+async fn one_branch_gets_one_pull_request() {
+    let held = Held::new(200, true);
+    let (s, _dir) = writable(held.clone()).await;
+    let first = open(&s, "abc").await.unwrap();
+    assert!(
+        !first.existed && first.url.ends_with("/team/app/~pulls/3"),
+        "{first:?}"
+    );
+    assert_eq!(first.target, "base");
+    let again = open(&s, "abc").await.unwrap();
+    assert!(again.existed && again.url == first.url, "{again:?}");
+    assert!(held.lock().unwrap().asked.iter().any(|a| {
+        a.starts_with("/~api/pulls?") && a.contains("Source+Branch%22+is+%22feat%2Fa%23b")
+    }));
+    assert_eq!(held.lock().unwrap().posts, 1);
+}
+
+#[tokio::test]
+async fn a_head_the_server_does_not_have_opens_nothing() {
+    let held = Held::new(200, true);
+    let (s, _dir) = writable(held.clone()).await;
+    let e = format!("{:#}", open(&s, "def").await.unwrap_err());
+    assert!(e.contains("at abc on the server and at def here"), "{e}");
+    let gone = s.open("other", "abc", "t", None, None).await.unwrap_err();
+    assert!(
+        format!("{gone:#}").contains("has no branch other"),
+        "{gone:#}"
+    );
+    assert_eq!(held.lock().unwrap().posts, 0);
+}
+
+#[tokio::test]
+async fn a_lost_answer_is_looked_into_and_never_sent_again() {
+    for keeps in [true, false] {
+        let held = Held::new(500, keeps);
+        let (s, _dir) = writable(held.clone()).await;
+        let made = open(&s, "abc").await;
+        if let Err(e) = &made {
+            assert!(format!("{e:#}").contains("may still be making it"), "{e:#}");
+        }
+        assert_eq!(made.is_ok(), keeps, "{made:?}");
+        assert_eq!(held.lock().unwrap().posts, 1);
+    }
+    for keeps in [true, false] {
+        let held = Held::new(500, keeps);
+        let pull = serde_json::json!({"id": 7, "number": 3});
+        held.lock().unwrap().pulls.push(pull);
+        // The same words from before prove nothing.
+        let before = serde_json::json!({"userId": 1, "content": "fine"});
+        held.lock().unwrap().comments.push(before);
+        let (s, _dir) = writable(held.clone()).await;
+        let said = s.comment(3, "fine").await;
+        if let Err(e) = &said {
+            assert!(format!("{e:#}").contains("may still arrive"), "{e:#}");
+        }
+        assert_eq!(said.is_ok(), keeps, "{said:?}");
+        assert_eq!(held.lock().unwrap().posts, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_comes_with_the_servers_words_and_without_the_token() {
+    for status in [401, 406] {
+        let held = Held::new(status, false);
+        let (s, _dir) = writable(held.clone()).await;
+        let e = format!("{:#}", open(&s, "abc").await.unwrap_err());
+        assert!(!e.contains("lost"), "{e}");
+    }
+    let held = Held::new(401, false);
+    let (s, _dir) = writable(held.clone()).await;
+    let e = format!("{:#}", open(&s, "abc").await.unwrap_err());
+    assert!(e.contains("refuses the token in"), "{e}");
+    let held = Held::new(406, false);
+    let (s, _dir) = writable(held.clone()).await;
+    let e = format!("{:#}", open(&s, "abc").await.unwrap_err());
+    assert!(
+        e.contains("406") && e.ends_with(": the server's words"),
+        "{e}"
+    );
+    let pull = serde_json::json!({"id": 7, "number": 3});
+    held.lock().unwrap().pulls.push(pull);
+    let e = format!("{:#}", s.comment(4, "x").await.unwrap_err());
+    assert!(e.contains("there is no pull request"), "{e}");
+}
+
+/// The mask alone says it was a secret.
+#[tokio::test]
+async fn a_masked_value_of_another_type_is_like_no_other_too() {
+    let health = health_of(|at| {
+        let masked = r#"[{"name":"key","type":"Text","value":"*****"}]"#;
+        two_builds(at, masked, masked)
+    });
+    assert_eq!(health.await, crate::prs::Health::Failing);
+}
