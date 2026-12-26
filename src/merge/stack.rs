@@ -1181,13 +1181,8 @@ esac
 
     #[tokio::test]
     async fn a_hub_that_restarts_is_waited_for_and_only_so_long() {
-        // A port nothing listens on: the error a restarting hub gives.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let url = format!("http://127.0.0.1:{port}/");
+        // A port nothing is given, so nothing listens on it: the error a restarting hub gives.
+        let url = "http://127.0.0.1:1/".to_string();
         let tries = std::sync::atomic::AtomicU32::new(0);
         let read = |up_at: u32| {
             let (url, tries) = (url.clone(), &tries);
