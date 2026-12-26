@@ -441,6 +441,9 @@ struct Machine {
     sweep: SweepConfig,
     #[serde(default)]
     heavy: Option<HeavyConfig>,
+    /// Raw for the same reason as `watch_prs` (`lower_priority`).
+    #[serde(default)]
+    priority: Option<toml::Value>,
     #[serde(default)]
     locks: Vec<LockEntry>,
     #[serde(default)]
@@ -630,8 +633,8 @@ pub fn watch_prs(dir: &Path) -> Result<WatchPrs> {
     }
 }
 
-/// The `kind` of each `[forge."owner/repo"]` of the machine's file. Its other keys are read by no
-/// version yet (`url`, of a server still to come).
+/// The `kind` of each `[forge."owner/repo"]` of the machine's file. A key of one kind alone is read
+/// by [`onedev_entries`], so that a wrong one does not take the other entries with it.
 pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
     #[derive(Deserialize)]
     struct Entry {
@@ -644,6 +647,28 @@ pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
         .try_into()
         .with_context(|| file(dir).display().to_string())?;
     Ok(entries.into_iter().map(|(n, e)| (n, e.kind)).collect())
+}
+
+/// Where a server's entry of `[forge]` says it is, each key as written.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForgeServer {
+    pub kind: String,
+    pub url: Option<String>,
+    pub token_file: Option<String>,
+}
+
+/// The `[forge."owner/repo"]` entries of kind `onedev`.
+pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
+    let Some(v) = machine(dir)?.and_then(|m| m.forge) else {
+        return Ok(Default::default());
+    };
+    let entries: BTreeMap<String, ForgeServer> = v
+        .try_into()
+        .with_context(|| file(dir).display().to_string())?;
+    Ok(entries
+        .into_iter()
+        .filter(|(_, e)| e.kind == "onedev")
+        .collect())
 }
 
 /// The machine's `[idle.repos]`, none when there is no fleet.toml or no table. All of `[idle]`
@@ -685,6 +710,25 @@ pub fn sweep_config(dir: &Path) -> Result<SweepConfig> {
     let c = machine(dir)?.map(|m| m.sweep).unwrap_or_default();
     c.check()?;
     Ok(c)
+}
+
+/// Whether agents' programs and heavy jobs run below the person's own programs (#2367): yes,
+/// unless the machine's fleet.toml says `[priority] lower = false`. A file that cannot be read,
+/// and any other value, leave it on.
+pub fn lower_priority(dir: &Path) -> bool {
+    let off = machine(dir)
+        .ok()
+        .flatten()
+        .and_then(|m| m.priority)
+        .and_then(|p| p.get("lower")?.as_bool())
+        == Some(false);
+    !off
+}
+
+/// [`lower_priority`] of this machine: one switch for every instance on it, as `[heavy]`.
+pub fn lowers() -> bool {
+    crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)
+        .is_none_or(|d| lower_priority(&d))
 }
 
 /// `[heavy]`. In the machine's fleet.toml (`fleet_config::heavy_config`) the section is the queue's

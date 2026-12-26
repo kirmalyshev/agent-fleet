@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{HubSocket, write_script};
+use common::{HubSocket, Watch, write_script};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -564,14 +564,9 @@ fn local_retire(case: Case) {
     let host_heard = case != Case::Unheard;
     let far = matches!(case, Case::OtherHost | Case::OtherHostRefused);
     use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(home.path());
     let h = home.path();
     let agent = "agent:h/s/t-1";
     // Dated now: a fresh host.health ages a month-old spawn record out of the fold.
@@ -644,15 +639,18 @@ fn local_retire(case: Case) {
     };
     let spawn_bin = |args: &[&str]| command(args).spawn().unwrap();
     let host_token = h.join("host-token");
-    let _hub = Kill(sock.spawn(&mut command(&[
-        "--token-file",
-        host_token.to_str().unwrap(),
-        "hub",
-        "--listen",
-        &addr,
-        "--db",
-        db.to_str().unwrap(),
-    ])));
+    watch.keep(sock.spawn(
+        &mut command(&[
+            "--token-file",
+            host_token.to_str().unwrap(),
+            "hub",
+            "--listen",
+            &addr,
+            "--db",
+            db.to_str().unwrap(),
+        ]),
+        &watch,
+    ));
     let until = Instant::now() + Duration::from_secs(30);
     while std::net::TcpStream::connect(&addr).is_err() {
         assert!(Instant::now() < until, "the hub did not start");
@@ -777,14 +775,9 @@ fn local_retire(case: Case) {
 #[test]
 fn a_spawn_places_a_lead_in_the_checkout_by_default() {
     use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(home.path());
     let h = home.path();
     // A checkout whose fleet.toml routes any issue to a devin profile.
     let repo = h.join("repo");
@@ -821,7 +814,7 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
     let sock = HubSocket::new();
     let addr = sock.addr.clone();
     let host_token = h.join("host-token");
-    let _hub = Kill(
+    watch.keep(
         sock.spawn(
             Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
                 .args([
@@ -838,6 +831,7 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
                 .env("XDG_CONFIG_HOME", h.join("config"))
                 .env_remove("AGENT_FLEET_INSTANCE")
                 .env_remove("AGENT_FLEET_HOME"),
+            &watch,
         ),
     );
     let until = Instant::now() + Duration::from_secs(30);
@@ -1003,16 +997,10 @@ fn a_spawn_places_a_lead_in_the_checkout_by_default() {
 
 /// A hub over a log where `agent:h/s/lead` is a domain lead, and a checkout with the profile `opus`.
 struct ReviewHub {
+    /// Ends the hub and removes the folder: before `home`.
+    _watch: Watch,
     home: tempfile::TempDir,
     addr: String,
-    hub: std::process::Child,
-}
-
-impl Drop for ReviewHub {
-    fn drop(&mut self) {
-        let _ = self.hub.kill();
-        let _ = self.hub.wait();
-    }
 }
 
 impl ReviewHub {
@@ -1059,13 +1047,22 @@ impl ReviewHub {
         log(&db, &rows);
         let sock = HubSocket::new();
         let addr = sock.addr.clone();
-        let hub = sock.spawn(
-            Self::bin(h, &addr)
-                .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null()),
+        let watch = Watch::new();
+        watch.folder(h);
+        watch.keep(
+            sock.spawn(
+                Self::bin(h, &addr)
+                    .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()),
+                &watch,
+            ),
         );
-        let fleet = Self { home, addr, hub };
+        let fleet = Self {
+            _watch: watch,
+            home,
+            addr,
+        };
         let until = Instant::now() + Duration::from_secs(30);
         while std::net::TcpStream::connect(&fleet.addr).is_err() || !fleet.token().exists() {
             assert!(Instant::now() < until, "the hub did not start");
@@ -1839,6 +1836,49 @@ fn run_heavy_without_a_section_runs_at_once() {
     assert!(!home.path().join("data/heavy.waiting").exists());
 }
 
+/// #2367: a heavy job and what it starts run below the person's own programs, unless the
+/// machine's fleet.toml switches that off.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn run_heavy_runs_below_unless_switched_off() {
+    // The priority where a clamp lowers it, the niceness elsewhere.
+    let probe = if cfg!(target_os = "macos") {
+        "ps -o pri= -p $$"
+    } else {
+        "nice"
+    };
+    let script = format!("sh -c '{probe}; true'; true");
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    let said = |mut c: Command| -> i32 {
+        let out = c.args(["-c", &script]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+    };
+    let heavy = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.args(["run", "--heavy", "--", "sh"])
+            .env("HOME", home.path())
+            .env("AGENT_FLEET_HOME", home.path().join("data"))
+            .env("AGENT_FLEET_CONFIG_DIR", &config)
+            .env_remove("AGENT_FLEET_INSTANCE");
+        c
+    };
+    let lowered = said(heavy());
+    if cfg!(target_os = "macos") {
+        assert!(lowered <= 20, "priority {lowered}");
+    } else {
+        assert!(lowered >= 10, "niceness {lowered}");
+    }
+    std::fs::write(
+        config.join("fleet.toml"),
+        "brief = \"brief.md\"\n[priority]\nlower = false\n",
+    )
+    .unwrap();
+    // As the test itself runs, which may be lowered already.
+    assert_eq!(said(heavy()), said(Command::new("sh")));
+}
+
 /// `run --heavy` with `[heavy]` in the machine's fleet.toml queues on the machine-wide dir:
 /// the empty queue admits at once, the running mark names the job's pid, and its seat is
 /// taken in the lock the host reports.
@@ -2002,18 +2042,13 @@ fn run_heavy_reads_the_machines_root_config_for_a_named_instance() {
 #[test]
 fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
     use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = tempfile::Builder::new()
         .prefix("af-kill-")
         .tempdir_in("/tmp")
         .unwrap();
     let h = home.path();
+    let watch = Watch::new();
+    watch.folder(h);
     let wt = h.join("wt");
     std::fs::create_dir(&wt).unwrap();
     // The caller's fleet home is the platform data dir its env spells (`h/data` on Linux,
@@ -2033,12 +2068,12 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
         if let Some(i) = instance {
             c.env("AGENT_FLEET_INSTANCE", i);
         }
-        let mut daemon = Kill(sock.spawn(&mut c));
+        let mut daemon = sock.spawn(&mut c, &watch);
         let until = Instant::now() + Duration::from_secs(30);
         while std::net::TcpStream::connect(&addr).is_err() {
             assert!(Instant::now() < until, "the hub did not start");
             assert!(
-                daemon.0.try_wait().unwrap().is_none(),
+                daemon.try_wait().unwrap().is_none(),
                 "the hub exited at startup"
             );
             std::thread::sleep(Duration::from_millis(50));
@@ -2058,7 +2093,7 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
         &h.join("bench.db"),
     );
 
-    let pid = test.0.id();
+    let pid = test.id();
     let out = run(h, &["kill", &pid.to_string()]);
     assert!(
         out.status.success(),
@@ -2068,13 +2103,13 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(said.contains(&format!("killed {pid}")), "{said}");
     let until = Instant::now() + Duration::from_secs(10);
-    while test.0.try_wait().unwrap().is_none() {
+    while test.try_wait().unwrap().is_none() {
         assert!(Instant::now() < until, "the test hub was not stopped");
         std::thread::sleep(Duration::from_millis(50));
     }
 
     for hub in [&real, &named] {
-        let pid = hub.0.id();
+        let pid = hub.id();
         let out = run(h, &["kill", &pid.to_string()]);
         assert!(!out.status.success());
         let err = String::from_utf8_lossy(&out.stderr);
@@ -2083,6 +2118,9 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
             "{err}"
         );
     }
+    for hub in [real, named, test] {
+        watch.keep(hub);
+    }
 }
 
 /// #456 point 8: `tell` and `broadcast` with a kind that is not an agent's exit non-zero, print
@@ -2090,14 +2128,9 @@ fn kill_takes_a_test_hub_but_still_refuses_the_instances_own() {
 #[test]
 fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
     use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(home.path());
     let h = home.path();
     let now = chrono::Utc::now().to_rfc3339();
     let up = format!(
@@ -2136,11 +2169,12 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
             .env_remove("HERDR_ENV");
         c
     };
-    let _hub = Kill(
+    watch.keep(
         sock.spawn(
             bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()),
+            &watch,
         ),
     );
     let until = Instant::now() + Duration::from_secs(30);
@@ -2230,14 +2264,9 @@ fn a_tell_or_broadcast_of_a_refused_kind_writes_nothing() {
 #[test]
 fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
     use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(home.path());
     let h = home.path();
     let now = chrono::Utc::now().to_rfc3339();
     let up = format!(
@@ -2269,11 +2298,12 @@ fn a_ready_that_starts_no_review_is_refused_and_writes_nothing() {
             .env_remove("HERDR_ENV");
         c
     };
-    let _hub = Kill(
+    watch.keep(
         sock.spawn(
             bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()),
+            &watch,
         ),
     );
     let until = Instant::now() + Duration::from_secs(30);
@@ -2464,6 +2494,8 @@ fn hook_signal_refuses_a_leads_turn_on_a_question_with_no_card() {
 fn a_scratch_host_takes_no_multiplexer_it_was_not_given() {
     use std::io::{BufRead as _, BufReader};
     let t = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(t.path());
     let config = t.path().join("config");
     std::fs::create_dir(&config).unwrap();
     let sock = t.path().join("no-herdr.sock");
@@ -2498,13 +2530,14 @@ fn a_scratch_host_takes_no_multiplexer_it_was_not_given() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    watch.process(child.id());
     // Among its first lines, before it connects to anything.
     let said = BufReader::new(child.stderr.take().unwrap())
         .lines()
         .map_while(Result::ok)
         .take(3)
         .any(|l| l.contains("SCRATCH host"));
-    let _ = child.kill();
+    drop(watch);
     let _ = child.wait();
     assert!(said);
 }
@@ -2562,14 +2595,9 @@ fn a_batch_finds_a_checkout_known_only_by_the_hosts_flag() {
 #[test]
 fn a_leads_ready_of_its_workers_head_is_refused_and_writes_nothing() {
     use std::time::{Duration, Instant};
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let home = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(home.path());
     let h = home.path();
     let now = chrono::Utc::now().to_rfc3339();
     let head = "0123456789abcdef0123456789abcdef01234567";
@@ -2658,11 +2686,12 @@ fn a_leads_ready_of_its_workers_head_is_refused_and_writes_nothing() {
             .env_remove("HERDR_ENV");
         c
     };
-    let _hub = Kill(
+    watch.keep(
         sock.spawn(
             bin(&["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null()),
+            &watch,
         ),
     );
     let until = Instant::now() + Duration::from_secs(30);
@@ -2716,6 +2745,8 @@ fn a_leads_ready_of_its_workers_head_is_refused_and_writes_nothing() {
 #[test]
 fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
     let dir = tempfile::tempdir().unwrap();
+    let watch = Watch::new();
+    watch.folder(dir.path());
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(
@@ -2753,16 +2784,9 @@ fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
         }
         cmd
     };
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let db = data.join("hub.db");
     let hub = ["hub", "--listen", &addr, "--db", db.to_str().unwrap()];
-    let _hub = Kill(sock.spawn(&mut command(&hub, None)));
+    watch.keep(sock.spawn(&mut command(&hub, None), &watch));
     // Who the hub was told each question is from.
     let senders = || -> Vec<String> {
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -2818,4 +2842,159 @@ fn a_seated_chat_writes_as_the_coordinator_and_hands_its_id_to_nothing() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert_eq!(senders(), ["agent:h/fleet/coordinator"; 3]);
+}
+
+/// #2272: std's `eprintln!` panics when the write fails, which ended a hub at its first line on a
+/// full disk or once its pane was gone. The line is lost and the hub serves.
+#[test]
+fn a_hub_whose_stderr_cannot_be_written_serves_all_the_same() {
+    let gone_pane = || {
+        let (read, write) = std::io::pipe().unwrap();
+        drop(read);
+        std::process::Stdio::from(write)
+    };
+    // /dev/full is Linux's: a full disk.
+    let full = std::fs::File::options().write(true).open("/dev/full");
+    let full = full.ok().map(|f| ("a full disk", f.into()));
+    assert_eq!(full.is_some(), std::path::Path::new("/dev/full").exists());
+    for (what, stderr) in [Some(("a gone pane", gone_pane())), full]
+        .into_iter()
+        .flatten()
+    {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let sock = HubSocket::new();
+        let addr = sock.addr.clone();
+        let db = h.join("hub.db");
+        let mut hub = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        hub.args(["--token-file", h.join("token").to_str().unwrap()])
+            .args(["hub", "--listen", &addr, "--db", db.to_str().unwrap()])
+            .env("HOME", h)
+            .env("XDG_DATA_HOME", h.join("data"))
+            .env("XDG_CONFIG_HOME", h.join("config"))
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_HOME")
+            .env_remove("HERDR_ENV")
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr);
+        // `spawn` returns once the hub answers, and fails when it ends first.
+        let watch = Watch::new();
+        watch.folder(h);
+        let mut child = sock.spawn(&mut hub, &watch);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let ended = child.try_wait().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ended.is_none(), "{what}: the hub ended: {ended:?}");
+    }
+}
+
+/// #2193: a shell with a chat's thread id and a pane's mark speaks for neither, through every
+/// way a writer is found.
+#[test]
+fn a_chats_shell_with_a_panes_mark_writes_as_nobody() {
+    let home = tempfile::tempdir().unwrap();
+    let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
+        "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
+    std::fs::write(home.path().join("taken-chats.json"), chat.to_string()).unwrap();
+    std::fs::write(home.path().join("token"), "t\n").unwrap();
+    let ask = |thread: &str, named: bool, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        cmd.args(args)
+            .env_clear()
+            .env("HOME", home.path())
+            .env("AGENT_FLEET_HOME", home.path())
+            .env("AGENT_FLEET_HUB", "http://127.0.0.1:1")
+            .env("T3CODE_THREAD_ID", thread)
+            .env("CLAUDECODE", "1")
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w:1")
+            .env("HERDR_SOCKET_PATH", home.path().join("no.sock"))
+            .stdin(std::process::Stdio::null());
+        if named {
+            cmd.env("AGENT_FLEET_AGENT", "agent:h/s/the-panes");
+        }
+        let out = cmd.output().unwrap();
+        (
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // Neither the pane nor the name the pane's shell was given.
+    for named in [false, true] {
+        let (_, err) = ask("c", named, &["read"]);
+        assert!(err.contains("so it is nobody here"), "{err}");
+    }
+    let (out, _) = ask("c", true, &["hook", "unread"]);
+    assert_eq!(out, "");
+    let (_, err) = ask("c", false, &["--as", "agent:h/s/y", "read"]);
+    assert!(!err.contains("nobody here"), "{err}");
+    // A thread no file names: the pane's shell is who it was.
+    let (_, err) = ask("another", false, &["read"]);
+    assert!(err.contains("which agent this pane holds"), "{err}");
+}
+
+/// What a shell of the taken chat "c" gets for `args`, under tmux when `marked`. The hub
+/// answers every request with an empty state and a code.
+fn in_taken_chat(home: &Path, marked: bool, args: &[&str], stdin: &str) -> Output {
+    use std::io::Write;
+    let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
+        "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
+    std::fs::write(home.join("taken-chats.json"), chat.to_string()).unwrap();
+    std::fs::write(home.join("token"), "t\n").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    cmd.args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("AGENT_FLEET_HOME", home)
+        .env(
+            "AGENT_FLEET_HUB",
+            // An empty state, and for `ui --link` a code.
+            hub_answering(
+                "200 OK",
+                r#"{"last":null,"hosts":{},"tasks":{},"blockers":{},"mail":{},"worktrees":{},"worktree_procs":{},"unknown":0,"agents":{},"asks":{},"code":"0123456789abcdef"}"#,
+            ),
+        )
+        .env("T3CODE_THREAD_ID", "c")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if marked {
+        cmd.env("TMUX_PANE", "%1");
+    }
+    let mut child = cmd.spawn().unwrap();
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_marked_chat_does_not_ask_for_a_restart_as_the_host() {
+    let home = tempfile::tempdir().unwrap();
+    let out = in_taken_chat(home.path(), true, &["restart", "--all"], "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("so it is nobody here"), "{err}");
+}
+
+#[test]
+fn no_taken_chat_gets_the_operators_sign_in_address() {
+    let home = tempfile::tempdir().unwrap();
+    for marked in [false, true] {
+        let out = in_taken_chat(home.path(), marked, &["ui", "--link"], "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("signs in as the operator"),
+            "{marked}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn the_kill_guard_holds_in_a_marked_chat() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".git")).unwrap();
+    let call = serde_json::json!({"tool_name": "Bash", "cwd": home.path(),
+        "tool_input": {"command": "git checkout x"}});
+    let out = in_taken_chat(home.path(), true, &["hook", "bash"], &call.to_string());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
 }

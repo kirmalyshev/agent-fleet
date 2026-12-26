@@ -777,6 +777,7 @@ impl Ledger {
                 Ok(r.get::<_, Option<i64>>(i)?.map(|n| n as u64))
             };
             models.push(ModelTokens {
+                billing: None,
                 model: r.get(0)?,
                 effort: r.get(1)?,
                 input: n(2)?,

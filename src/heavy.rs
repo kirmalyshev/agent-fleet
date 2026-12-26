@@ -45,6 +45,8 @@ const SWAP_MATTERS_UNDER: u64 = 4;
 /// How long the ticket of a waiter that was stopped keeps its place: an agent's program cuts a
 /// foreground command off after some minutes, and its next try is the same command (#2224).
 const PLACE_KEPT_S: i64 = 5 * 60;
+/// The same for a host's build: its next try waits for a merge under way, a gate's hour at most.
+const BUILD_PLACE_KEPT_S: i64 = 60 * 60;
 /// The ticket scope (the command line) is cut to this many chars.
 const SCOPE_MAX: usize = 200;
 
@@ -364,6 +366,86 @@ pub(crate) fn take(
     Ok(Some(job))
 }
 
+/// The scope of a host's build of itself in the queue.
+pub(crate) const BUILD_SCOPE: &str = "agent-fleet self-update build";
+
+/// A place in the queue for a job this process runs as a child and outlives: the host, for its
+/// self-update's build (#2374). The rule is every waiter's. Dropped once admitted, it gives the
+/// seat back; dropped while it waits, its place is kept as a stopped waiter's is. Only a path
+/// that takes no updates may exec under this pid: a live ticket would stay at the head.
+pub(crate) struct Seat {
+    root: PathBuf,
+    rule: Rule,
+    cwd: String,
+    token: String,
+    passed: Option<(i64, Option<i64>)>,
+    admitted: bool,
+}
+
+impl Seat {
+    pub fn new(root: &Path, rule: Rule, cwd: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            rule,
+            cwd: cwd.to_string_lossy().into_owned(),
+            token: ulid::Ulid::new().to_string(),
+            passed: None,
+            admitted: false,
+        }
+    }
+
+    /// What the job's processes carry as `ENV`.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// One look at the queue (`take`): whether the job may run now.
+    pub fn try_take(&mut self, measure: &dyn Fn() -> Measure) -> Result<bool> {
+        let me = Waiter {
+            pid: std::process::id(),
+            scope: BUILD_SCOPE,
+            cwd: &self.cwd,
+            token: &self.token,
+            passed: std::cell::Cell::new(self.passed),
+        };
+        let pid = me.pid;
+        std::fs::create_dir_all(&self.root)
+            .with_context(|| format!("create {}", self.root.display()))?;
+        let job = take(
+            &self.root,
+            &self.rule,
+            &me,
+            measure,
+            &mut || Ok(pid),
+            &Utc::now,
+        )?;
+        self.passed = me.passed.get();
+        self.admitted = job.is_some();
+        Ok(self.admitted)
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let pid = std::process::id();
+        let given = if self.admitted {
+            release(&self.root, pid)
+        } else {
+            crate::lock::lock_blocking(&flock_path(&self.root)).map(|_lock| {
+                let now = Utc::now().timestamp();
+                for t in tickets(&self.root).iter().filter(|t| t.pid == pid) {
+                    let name = format!("{}.{}", t.at, t.pid);
+                    set_aside(&self.root, &waiting_dir(&self.root).join(name), now, now);
+                }
+                unticket(&self.root, pid);
+            })
+        };
+        if let Err(e) = given {
+            eprintln!("agent-fleet: the heavy queue's seat was not given back: {e:#}");
+        }
+    }
+}
+
 /// Whether a ticket or a mark is the merge gate, by its command: `agent-fleet merge …`.
 fn is_gate(scope: &str) -> bool {
     let mut words = scope.split_whitespace();
@@ -518,12 +600,27 @@ fn reseat(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Move a ticket to `heavy.left/`, where its place is kept for `PLACE_KEPT_S` from `seen`.
+fn set_aside(root: &Path, ticket: &Path, seen: i64, now: i64) {
+    if now - seen < PLACE_KEPT_S
+        && let Some(name) = ticket.file_name().and_then(|n| n.to_str())
+    {
+        let left = left_dir(root);
+        let _ = std::fs::create_dir_all(&left)
+            .and_then(|()| std::fs::rename(ticket, left.join(format!("{seen}.{name}"))));
+    }
+}
+
 /// Dead tickets and dead running marks go; the lock dir goes once no live job runs. A dead
 /// ticket is set aside for `PLACE_KEPT_S`, where nothing reads it as waiting.
 fn prune(root: &Path, now: i64) {
     let left = left_dir(root);
     for p in entries(&left) {
-        if left_at(&p).is_none_or(|t| now - t >= PLACE_KEPT_S) {
+        let kept = match line(&p, 1).as_deref() {
+            Some(BUILD_SCOPE) => BUILD_PLACE_KEPT_S,
+            _ => PLACE_KEPT_S,
+        };
+        if left_at(&p).is_none_or(|t| now - t >= kept) {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -532,9 +629,8 @@ fn prune(root: &Path, now: i64) {
             // Counted from the waiter's last look, not from this pass: with nobody else
             // queued, this pass may come hours after it ended.
             let seen = mtime_secs(&p).filter(|t| now - t < PLACE_KEPT_S);
-            if let (Some(seen), Some(name)) = (seen, p.file_name().and_then(|n| n.to_str())) {
-                let _ = std::fs::create_dir_all(&left)
-                    .and_then(|()| std::fs::rename(&p, left.join(format!("{seen}.{name}"))));
+            if let Some(seen) = seen {
+                set_aside(root, &p, seen, now);
             }
             let _ = std::fs::remove_file(&p);
         }
@@ -1098,6 +1194,21 @@ mod tests {
             ..calm()
         };
         assert!(said(low)[2].contains("held by memory"));
+    }
+
+    /// #2374: the host's next try may stand behind a merge gate for long.
+    #[test]
+    fn a_builds_place_is_kept_longer_than_another_waiters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (build, test) = (Sleeper::new(), Sleeper::new());
+        for (scope, pid) in [(BUILD_SCOPE, build.pid()), ("cargo test", test.pid())] {
+            let ticket = enqueue(root, pid, scope, "/w", at(100)).unwrap();
+            set_aside(root, &ticket, 200, 200);
+        }
+        prune(root, 200 + BUILD_PLACE_KEPT_S - 1);
+        assert_eq!(kept_place(root, "cargo test", "/w"), None);
+        assert_eq!(kept_place(root, BUILD_SCOPE, "/w"), Some(at(100)));
     }
 
     #[test]

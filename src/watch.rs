@@ -1741,7 +1741,7 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
     if cfgs.is_empty() {
         return Ok(());
     }
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     orphan_apply(host, &gh, cfgs).await
 }
 
@@ -5826,6 +5826,7 @@ esac
                 config_dir: None,
                 locks: Vec::new(),
                 heavy_root: None,
+                lower: false,
                 stall_min: 15,
                 waiting_min: 10,
                 stuck_act: false,

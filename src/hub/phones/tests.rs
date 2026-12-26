@@ -2,6 +2,7 @@
 
 use axum::routing::get;
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use super::*;
@@ -406,44 +407,92 @@ fn a_hub_with_no_name_of_its_own_goes_by_the_hosts_short_one() {
     assert_eq!(default_name("…"), "");
 }
 
-/// The paths the board page asks with `useAsked` or `isSettled`, as the page's sources write them.
-fn paths_the_page_asks() -> std::collections::BTreeSet<String> {
-    fn read_all(dir: &Path, out: &mut String) {
-        for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                read_all(&path, out);
-            } else if matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("ts" | "tsx")
-            ) {
-                out.push_str(&std::fs::read_to_string(&path).unwrap());
-                out.push('\n');
-            }
-        }
-    }
-    let mut src = String::new();
-    read_all(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("web/src"),
-        &mut src,
-    );
-    src.lines()
-        .filter(|l| l.contains("useAsked<") || l.contains("isSettled('"))
-        .filter_map(|l| {
-            // The call's first quoted path: `useAsked<Stats>('/stats?since=86400', …)`.
-            let at = l.find("('/")? + 2;
-            Some(l[at..].split(['?', '\'']).next().unwrap().to_string())
-        })
-        .collect()
+/// Every path of the hub's port, and whether a paired phone has it: `None`, it does; else why
+/// not. A new path of the hub fails the test below until it is put here.
+const PATHS: &[(&str, Option<&str>)] = &[
+    ("/", None),
+    ("/board", None),
+    ("/board/term.js", None),
+    ("/board/late.js", None),
+    ("/board/font/{file}", None),
+    ("/board/answer", None),
+    ("/board/undo", None),
+    ("/board/task", None),
+    ("/board/dismiss", None),
+    ("/board/retake", None),
+    ("/board/goals", None),
+    ("/board/goals/goal", None),
+    ("/board/goals/history", None),
+    ("/board/goals/none", None),
+    ("/board/goals/reached", None),
+    ("/board/panes", None),
+    ("/board/pane", None),
+    ("/stats", None),
+    ("/flow", None),
+    ("/disk", None),
+    ("/did", None),
+    ("/kept", None),
+    ("/tokens", None),
+    ("/asks/{ask}/images", None),
+    ("/asks/{ask}/images/{name}", None),
+    ("/files", None),
+    ("/files/{file}", None),
+    (
+        "/events",
+        Some("the log itself, which agents and hosts write"),
+    ),
+    ("/events/stream", Some("the log as it grows")),
+    (
+        "/state",
+        Some("the whole state; the board has its own view"),
+    ),
+    (
+        "/assess",
+        Some("for a lead's planning; the page draws none"),
+    ),
+    ("/schema", Some("for programs")),
+    ("/phones/pair", Some("pairing is done at the hub's machine")),
+    (
+        "/phones/devices",
+        Some("pairing is done at the hub's machine"),
+    ),
+    (
+        "/phones/remove",
+        Some("pairing is done at the hub's machine"),
+    ),
+    ("/ui/code", Some("a browser's sign-in; a phone has its key")),
+    (
+        "/ui/sign-in",
+        Some("a browser's sign-in; a phone has its key"),
+    ),
+    (
+        "/ui/fleet",
+        Some("a browser's sign-in; a phone has its key"),
+    ),
+];
+
+/// The paths `source` routes, between `from` and the next item.
+fn routed<'a>(source: &'a str, from: &str) -> Vec<&'a str> {
+    let body = &source[source.find(from).unwrap()..];
+    let body = &body[..body.find("\n}\n").unwrap()];
+    let routes = body.split(".route(").skip(1);
+    routes.map(|r| r.split('"').nth(1).unwrap()).collect()
 }
 
-/// A paired phone is answered every path the page asks, and a removed one is refused all of them.
+#[test]
+fn every_path_of_the_hub_says_whether_a_phone_has_it() {
+    let hub = include_str!("../../hub.rs");
+    let api = routed(hub, "fn router_shared(");
+    let pairing = routed(include_str!("routes.rs"), "fn operator_routes()");
+    let served: BTreeSet<&str> = api.into_iter().chain(pairing).collect();
+    let listed: BTreeSet<&str> = PATHS.iter().map(|(path, _)| *path).collect();
+    assert_eq!(served, listed);
+    assert_eq!(listed.len(), PATHS.len(), "a path listed twice");
+}
+
+/// The phone's router has exactly the paths the list allows, and a removed phone none.
 #[tokio::test]
-async fn the_page_asks_a_phone_has_and_a_removed_phone_has_not() {
-    let asked = paths_the_page_asks();
-    for path in ["/stats", "/flow", "/did", "/disk", "/kept", "/board/panes"] {
-        assert!(asked.contains(path), "the scan missed {path}: {asked:?}");
-    }
+async fn a_phone_has_the_listed_paths_and_a_removed_phone_has_none() {
     let shared: crate::hub::Shared = Arc::new(std::sync::Mutex::new(
         crate::hub::Hub::new(crate::store::Store::memory().unwrap()).unwrap(),
     ));
@@ -456,17 +505,23 @@ async fn the_page_asks_a_phone_has_and_a_removed_phone_has_not() {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
+    // A method no path takes: `405` where the path is routed, `404` where it is not.
     let client = reqwest::Client::new();
-    for path in &asked {
-        let url = format!("http://{addr}{path}");
-        let code = client.get(url).send().await.unwrap().status().as_u16();
-        assert_eq!(code, 200, "{path} is not answered to a paired phone");
+    let ask = |path: &str| {
+        let path = path.replace(['{', '}'], "");
+        client.patch(format!("http://{addr}{path}")).send()
+    };
+    for (path, left_out) in PATHS {
+        let code = ask(path).await.unwrap().status().as_u16();
+        let expected = if left_out.is_none() { 405 } else { 404 };
+        assert_eq!(code, expected, "{path}: {left_out:?}");
     }
     assert!(phones.remove("pocket").unwrap());
-    for path in &asked {
-        let url = format!("http://{addr}{path}");
-        let code = client.get(url).send().await.unwrap().status().as_u16();
-        assert_eq!(code, 401, "{path} answers a removed phone");
+    for (path, left_out) in PATHS {
+        if left_out.is_none() {
+            let code = ask(path).await.unwrap().status().as_u16();
+            assert_eq!(code, 401, "{path} answers a removed phone");
+        }
     }
 }
 
