@@ -300,6 +300,10 @@ pub(crate) struct Host {
     ran: Mutex<ran::Ran>,
     /// Held over each read and write of `mux-up.json` (`comeback.rs`).
     comeback_file: Mutex<()>,
+    /// The ids of the blockers the log resolved: the list of those to come back drops them.
+    resolved: Mutex<HashSet<String>>,
+    /// When this host started: a start of a return begun before is looked at anew.
+    up_since: chrono::DateTime<chrono::Utc>,
     /// Test: how often the panes are re-read, when not `presence`'s own interval.
     #[cfg(test)]
     pub(crate) slow_reread: Mutex<Option<Duration>>,
@@ -726,6 +730,8 @@ impl Host {
             pane_servers: Mutex::default(),
             ran,
             comeback_file: Mutex::default(),
+            resolved: Mutex::default(),
+            up_since: chrono::Utc::now(),
             #[cfg(test)]
             slow_reread: Mutex::default(),
             folded: Default::default(),
@@ -951,6 +957,9 @@ impl Host {
             let n = next.get_or_insert_with(|| (**cur).clone());
             for e in page {
                 n.state.apply(&e);
+                if let (Body::Known(Known::BlockerResolved(_)), Some(re)) = (&e.body, &e.re) {
+                    self.resolved.lock().unwrap().insert(re.clone());
+                }
                 self.folded
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if dedupe_worthy(&e) {

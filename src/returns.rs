@@ -1,0 +1,351 @@
+//! Where each agent stands on its way back after the multiplexer's server ended (#2215): one
+//! state per agent and one table of moves. No I/O, no clock; `host/comeback.rs` keeps the list
+//! on disk. Nothing here starts anything.
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+
+/// How long a `Back` or `Left` entry stays when no new list takes its place.
+const DONE_FOR: TimeDelta = TimeDelta::days(1);
+
+/// How long an agent has to have been back before its failed starts are forgotten: one that
+/// brings the server down each time is not started for ever.
+const RAN_ENOUGH: TimeDelta = TimeDelta::minutes(30);
+
+/// The longest a start is under way. Past it, or past a host's own start, it is looked at anew.
+pub(crate) const STARTING_AT_MOST: TimeDelta = TimeDelta::minutes(5);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Raw", into = "Raw")]
+pub(crate) enum State {
+    /// To be brought back, not yet started.
+    #[default]
+    Wanted,
+    Starting,
+    /// Not started while this stands; looked at again.
+    Held(String),
+    Back,
+    /// Rightly not brought back.
+    Left(String),
+    /// Tried and not to be tried again.
+    GivenUp(String),
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Raw {
+    name: String,
+    why: String,
+}
+
+impl From<Raw> for State {
+    fn from(r: Raw) -> State {
+        match r.name.as_str() {
+            "wanted" => State::Wanted,
+            "starting" => State::Starting,
+            "held" => State::Held(r.why),
+            "back" => State::Back,
+            "left" => State::Left(r.why),
+            "given_up" => State::GivenUp(r.why),
+            // A newer build's: held, not an unreadable file.
+            other => State::Held(format!("unknown state {other:?}")),
+        }
+    }
+}
+
+impl From<State> for Raw {
+    fn from(s: State) -> Raw {
+        let (name, why) = match s {
+            State::Wanted => ("wanted", String::new()),
+            State::Starting => ("starting", String::new()),
+            State::Held(why) => ("held", why),
+            State::Back => ("back", String::new()),
+            State::Left(why) => ("left", why),
+            State::GivenUp(why) => ("given_up", why),
+        };
+        Raw {
+            name: name.into(),
+            why,
+        }
+    }
+}
+
+/// The one table. `Back` and `Left` are ends: only a new list makes them anew.
+fn allowed(from: &State, to: &State) -> bool {
+    use State::*;
+    match from {
+        Wanted => matches!(to, Starting | Held(_) | Back | Left(_)),
+        Held(_) => matches!(to, Wanted | Held(_) | Back | Left(_) | GivenUp(_)),
+        Starting => matches!(to, Back | Wanted | Held(_) | GivenUp(_) | Left(_)),
+        GivenUp(_) => matches!(to, Back | Left(_)),
+        Back | Left(_) => false,
+    }
+}
+
+/// An open blocker as it stood, for its task's return.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Blocked {
+    pub(crate) task: String,
+    pub(crate) what: String,
+    pub(crate) by: String,
+    pub(crate) owner: Option<String>,
+    pub(crate) until: Option<String>,
+    pub(crate) wake_at: Option<DateTime<Utc>>,
+}
+
+/// What an agent held while it was up.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Holds {
+    pub(crate) tasks: Vec<String>,
+    /// By id.
+    pub(crate) blockers: BTreeMap<String, Blocked>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Entry {
+    pub(crate) state: State,
+    /// When it took this state.
+    pub(crate) since: DateTime<Utc>,
+    /// Only grows; a move names the one it was made for.
+    pub(crate) attempt: u32,
+    /// Starts that failed.
+    pub(crate) tries: u32,
+    pub(crate) pane: String,
+    pub(crate) holds: Holds,
+    /// Booked lost at its shell: a person may have ended it.
+    pub(crate) at_shell: bool,
+    /// The last look could not tell whether it runs.
+    pub(crate) unknown: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refused {
+    /// Made for an older attempt.
+    Late,
+    NotListed,
+}
+
+impl Entry {
+    /// The one writer of `state`. A refused move changes nothing.
+    pub(crate) fn to(
+        &mut self,
+        next: State,
+        attempt: u32,
+        now: DateTime<Utc>,
+    ) -> Result<(), Refused> {
+        if attempt != self.attempt {
+            return Err(Refused::Late);
+        }
+        if !allowed(&self.state, &next) {
+            return Err(Refused::NotListed);
+        }
+        match (&self.state, &next) {
+            (_, State::Starting) => self.attempt += 1,
+            (State::Starting, State::Wanted | State::GivenUp(_)) => self.tries += 1,
+            _ => {}
+        }
+        if self.state != next {
+            self.since = now;
+        }
+        self.state = next;
+        Ok(())
+    }
+
+    /// Whether this is a start whose end nobody will say: too old, or begun by an earlier host.
+    pub(crate) fn start_lost(&self, host_started: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        self.state == State::Starting
+            && (self.since < host_started || now - self.since >= STARTING_AT_MOST)
+    }
+
+    /// Whether the entry has said all it will: `kept` is whether the fleet still holds the
+    /// agent as up or lost.
+    pub(crate) fn over(&self, kept: bool, now: DateTime<Utc>) -> bool {
+        match self.state {
+            State::Back | State::Left(_) => now - self.since >= DONE_FOR,
+            _ => !kept,
+        }
+    }
+}
+
+/// The list after another server than the one it was made under: those up under the last one,
+/// `up`, and those of `old` still on their way or given up, so that none is missing after a
+/// second crash. A new server forgets neither a failed start nor a given up one.
+pub(crate) fn anew(
+    old: BTreeMap<String, Entry>,
+    up: BTreeMap<String, (String, Holds)>,
+    now: DateTime<Utc>,
+) -> BTreeMap<String, Entry> {
+    let mut list = BTreeMap::new();
+    for (agent, (pane, holds)) in up {
+        let was = old.get(&agent);
+        let ran = was.is_some_and(|e| e.state == State::Back && now - e.since >= RAN_ENOUGH);
+        let state = match was.map(|e| &e.state) {
+            Some(given @ State::GivenUp(_)) => given.clone(),
+            _ => State::Wanted,
+        };
+        let entry = Entry {
+            state,
+            since: now,
+            attempt: was.map_or(0, |e| e.attempt) + 1,
+            tries: was.filter(|_| !ran).map_or(0, |e| e.tries),
+            pane,
+            holds,
+            ..Entry::default()
+        };
+        list.insert(agent, entry);
+    }
+    for (agent, mut entry) in old {
+        if list.contains_key(&agent) || matches!(entry.state, State::Back | State::Left(_)) {
+            continue;
+        }
+        if !matches!(entry.state, State::GivenUp(_)) {
+            entry.state = State::Wanted;
+            entry.since = now;
+        }
+        entry.attempt += 1;
+        entry.at_shell = false;
+        list.insert(agent, entry);
+    }
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn all() -> [State; 6] {
+        let why = || "why".to_string();
+        [
+            State::Wanted,
+            State::Starting,
+            State::Held(why()),
+            State::Back,
+            State::Left(why()),
+            State::GivenUp(why()),
+        ]
+    }
+
+    fn entry(state: State) -> Entry {
+        Entry {
+            state,
+            attempt: 3,
+            ..Entry::default()
+        }
+    }
+
+    #[test]
+    fn the_whole_table() {
+        // Rows from, columns to, in `all`'s order.
+        let table = [
+            ".YYYY.", // wanted
+            "Y.YYYY", // starting
+            "Y.YYYY", // held
+            "......", // back
+            "......", // left
+            "...YY.", // given up
+        ];
+        for (from, row) in all().into_iter().zip(table) {
+            for (to, may) in all().into_iter().zip(row.chars()) {
+                let mut e = entry(from.clone());
+                let got = e.to(to.clone(), 3, Utc::now());
+                assert_eq!(got.is_ok(), may == 'Y', "{from:?} -> {to:?}");
+                if got.is_err() {
+                    assert_eq!((got, e), (Err(Refused::NotListed), entry(from.clone())));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_of_an_older_attempt_is_refused_and_tries_count_failed_starts() {
+        let now = Utc::now();
+        let mut e = entry(State::Wanted);
+        e.to(State::Starting, 3, now).unwrap();
+        assert_eq!((e.attempt, e.tries), (4, 0));
+        assert_eq!(e.to(State::Back, 3, now), Err(Refused::Late));
+        assert_eq!(e.state, State::Starting);
+        e.to(State::Wanted, 4, now).unwrap();
+        assert_eq!((e.attempt, e.tries), (4, 1));
+    }
+
+    #[test]
+    fn a_start_nobody_will_end_is_found_and_an_entry_goes_when_it_is_over() {
+        let now = Utc::now();
+        let mut e = entry(State::Wanted);
+        e.to(State::Starting, 3, now).unwrap();
+        let before = now - TimeDelta::seconds(1);
+        assert!(!e.start_lost(before, now));
+        assert!(e.start_lost(now + TimeDelta::seconds(1), now));
+        assert!(e.start_lost(before, now + STARTING_AT_MOST));
+
+        for state in all() {
+            let e = Entry {
+                since: now,
+                ..entry(state.clone())
+            };
+            let done = matches!(state, State::Back | State::Left(_));
+            assert_eq!(e.over(false, now), !done, "{state:?}");
+            assert_eq!(e.over(true, now + DONE_FOR), done, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn after_a_second_crash_none_still_on_its_way_is_missing() {
+        let then = Utc::now();
+        let old: BTreeMap<String, Entry> = all()
+            .into_iter()
+            .enumerate()
+            .map(|(i, state)| {
+                let e = Entry {
+                    since: then,
+                    tries: 2,
+                    at_shell: true,
+                    ..entry(state)
+                };
+                (format!("a{i}"), e)
+            })
+            .collect();
+        let list = anew(old.clone(), BTreeMap::new(), then);
+        let got: Vec<_> = list
+            .iter()
+            .map(|(a, e)| (a.as_str(), e.state.clone(), e.attempt, e.tries, e.at_shell))
+            .collect();
+        let want = |a, state| (a, state, 4, 2, false);
+        assert_eq!(
+            got,
+            [
+                want("a0", State::Wanted),
+                want("a1", State::Wanted),
+                want("a2", State::Wanted),
+                want("a5", State::GivenUp("why".into())),
+            ]
+        );
+
+        // One that was back and is up again: its tries go only once it ran long enough.
+        let up = |a: &str| BTreeMap::from([(a.to_string(), Default::default())]);
+        let soon = anew(old.clone(), up("a3"), then + TimeDelta::minutes(1));
+        assert_eq!(
+            (soon["a3"].state.clone(), soon["a3"].tries),
+            (State::Wanted, 2)
+        );
+        let late = anew(old.clone(), up("a3"), then + RAN_ENOUGH);
+        assert_eq!(late["a3"].tries, 0);
+        let given = anew(old, up("a5"), then);
+        assert_eq!(given["a5"].state, State::GivenUp("why".into()));
+    }
+
+    #[test]
+    fn a_state_this_build_does_not_know_is_held() {
+        let e: Entry = serde_json::from_str(r#"{"state":{"name":"parked"}}"#).unwrap();
+        assert!(matches!(&e.state, State::Held(why) if why.contains("parked")));
+        for state in all() {
+            let text = serde_json::to_string(&state).unwrap();
+            assert_eq!(serde_json::from_str::<State>(&text).unwrap(), state);
+        }
+    }
+}

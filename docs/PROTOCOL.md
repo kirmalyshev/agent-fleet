@@ -2652,9 +2652,11 @@ is not put right and why, once each. No `restart.requested` or `restart.result` 
 The stages are in `<data dir>/right.json`. After claude's exit dialog, which it shows for background
 work, no new `/exit` is typed for 30 minutes.
 
-The host keeps in `<data dir>/mux-up.json` which run of the multiplexer's server listed who is up.
-When another one answers, it keeps those agents aside with their open tasks and blockers, and 90 s
-later its log says in one block who of them would come back, in which order (coordinator, leads,
+The host keeps in `<data dir>/mux-up.json` which run of the multiplexer's server listed who is up,
+and what each holds: its open tasks and their blockers, as at the last listing. When another server
+answers, it makes the list of those to come back, `<data dir>/return.json`, one state per agent
+(wanted, starting, held, back, left, given up; one table of moves, each naming its attempt), and
+90 s later its log says in one block who of them would come back, in which order (coordinator, leads,
 those with open work, the rest), how (runs already, same pane, new pane) or why not. Whether one
 runs is read from its pane's processes: yes, no, or not known with why. One booked lost at its
 shell is marked: a person may have ended it. Blockers are named by id in the log; their text stays in
