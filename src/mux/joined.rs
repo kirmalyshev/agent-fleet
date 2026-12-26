@@ -113,6 +113,14 @@ impl Joined {
         Ok(answer)
     }
 
+    /// `Mux::lists`: of the chat, its own side's word.
+    pub(super) async fn lists(&self, pane: &str) -> Result<bool> {
+        if pane == SEAT_PANE {
+            return self.seat.lists().await;
+        }
+        Box::pin(self.agents.lists(pane)).await
+    }
+
     pub(super) async fn subscribe(&self, subs: &Value) -> Result<super::herdr::Sub> {
         let of_seat = subs
             .as_array()
@@ -201,6 +209,16 @@ impl SeatSide {
             server: 0,
         };
         Panes::from([(SEAT_PANE.to_string(), pane)])
+    }
+
+    /// Whether the chat is there: `false` only when T3 Code itself says it is over, an error
+    /// when it does not answer or no chat is seated, which proves no close.
+    async fn lists(&self) -> Result<bool> {
+        let Some((place, thread)) = self.chat() else {
+            bail!("seat: no chat is seated, and nothing says the last one is over");
+        };
+        let t3 = self.server(&place)?;
+        Ok(within_limit(t3.thread_status(&thread)).await?.is_some())
     }
 
     /// herdr's record of the chat's pane. Its session is the chat's id.

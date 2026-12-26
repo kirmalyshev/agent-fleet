@@ -1234,7 +1234,8 @@ outlives its last session and its pane ids keep counting up. A restarted server 
 an old server as closed, before any pane of the new one is detected. On both, a
 terminal or pane gone from the poll is `pane.closed`, and an agent status subscription on it
 ends, as herdr drops a closed pane's: never an agent leaving the pane, which would skip the
-close (the agent's scratch dir goes with a close, #726, #730). A method with no Orca or tmux
+close (the agent's scratch dir goes with a close, #726, #730). A close event alone takes
+nothing: see "A close is proved by its server" below. A method with no Orca or tmux
 equivalent fails as `unknown_method`. On T3 Code (`src/mux/t3code.rs`, [docs/mux-t3code.md](mux-t3code.md))
 the host answers through T3 Code's MCP endpoint: a pane is a T3 thread (its id the host's ledger key,
 which is the launch's `clientRequestId`), its name the `fleet:<name>` title, its `agent_status` the
@@ -1269,6 +1270,14 @@ the sentence, and `doctor` lists it as a `host` finding; nothing is told and no 
   no longer has are marked `agent.down`.
 - `events.subscribe` to `pane.agent_detected` drives `agent.up`, always a birth; `pane.closed`, `pane.exited`
   and `workspace.closed` drive `agent.down`.
+- A close is proved by its server (#2215). The host notes which server listed the agent of each
+  pane: herdr's process at its socket, tmux's server pid and start time, Orca's runtime id, the
+  T3 Code MCP session. A close cleans up (the scratch dir, `retire`) only when that same server
+  still answers and no longer lists the pane. A server that ended, or came back and handed its
+  pane ids out again, one that names no id, and a host that never heard one list the pane prove
+  nothing: the `agent.down` says `gone from herdr` and nothing is removed for it then. Such an
+  agent's scratch dir and tree go later, by the rules for any agent that stays down: the disk
+  sweep, after an hour (`tree::DEAD_AFTER`), or a `retire` by name.
 - The host keeps one state per pane — an agent running, left (the program exited, the shell is
   alive), at its shell after a herdr restart, or nothing. One ordered writer applies every herdr
   report whole before the next begins; every report carries a sequence, so an older inventory,
@@ -1861,7 +1870,11 @@ last of them ended. A free-text blocker (`block`) is not covered.
 What keeps an agent from being retired is one list (`recommend::keeps`, #1221): it works; an
 open task or an open PR it implements (or, with no `READY` sent, an open or draft PR of its repository at its tree's head, as `pr.state` last saw it; not for a reviewer, #1444); a background job its screen shows; unpushed or
 uncommitted work in its tree; a lead's tell it has not answered; a message it has not read; an open ask, a kept process or a
-held resource of its; or it is a lead. `doctor`'s `stale` recommendation reads the whole list, and
+held resource of its; or it is a lead; or an unfinished task its own exit released that nobody
+has claimed since it came back (#2215: released before the life it is in now began; one released
+during this life does not count). That last one ends when the task is claimed, finished or
+cancelled, every rule's retire looks for it again before it runs, and a `retire` by name takes
+the agent all the same. `doctor`'s `stale` recommendation reads the whole list, and
 so does a `seat` finding before it proposes a retire. The `task.ended` rule leaves the tree's
 counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
 open tasks (the review task closes after the post), and takes any unanswered tell. A handoff of a
@@ -1922,7 +1935,14 @@ lookup runs again right before the retire closes a pane. A person's `retire` and
 `review.recorded` rule do not ask it.
 Only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
-does (#913) — the same locked retire, which stops on uncommitted work and rings the lead, and once it
+does (#913) — the same locked retire, which stops on uncommitted work and rings the lead. A retire
+a rule asked also stops, before any pane closes, on a HEAD with commits on no remote that no merged
+PR holds, a local branch or not (#2215; a reviewer's HEAD its remote advertises counts as on it);
+a push or the merge ends that, and a `retire` by name is judged as before. In a repository that names
+no remote nothing can be pushed: there the rule takes only a HEAD that the branch of the main checkout
+holds, by ancestry or by content (a squash), and a commit on a local branch alone is refused; a
+merge into that branch ends it. A squash made by hand on a remote
+with no forge holds no sha the retire knows, so it is refused: push, or `retire` by name. Once it
 removed the agent the lead hears `INFO` what it did. An `idle.auto_retire` ask an older binary
 already wrote is still served, on the bound it was judged by. A `DONE` alone does not finish it: agents send `DONE` for one step
 of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
