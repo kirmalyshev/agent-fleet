@@ -2936,7 +2936,8 @@ does not go through the queue, and prints it as `agent-fleet run --heavy -- <com
 `cargo build|b|test|t|clippy`, `xcodebuild` (its `-version`, `-list`, `-showsdks`,
 `-showBuildSettings`, `-help` and `-usage` pass), `bun run check`, `test:pg`, `maestro test`,
 `detox test`, `expo run:*`, `react-native run-*`, and whatever `[heavy] commands` lists in the
-nearest `.agent-fleet/fleet.toml` at or above the call's `cwd`. A pattern is the words a command
+machine's fleet.toml or in the nearest `.agent-fleet/fleet.toml` at or above the call's `cwd`,
+the two lists together. A pattern is the words a command
 starts with; the first is the program, by name or the end of its path, and `*` stands for any
 characters; `bun run`, `npm run`, `pnpm`, `yarn`, `npx`, `bunx`, `xcrun` and a shell before a
 script are also read without themselves. `agent-fleet run` without `--heavy` does not count as
@@ -3272,8 +3273,8 @@ seat released. Any actor may run the foreground mode — the job needs no agent 
 no `[heavy]` section the queue is off and `--heavy` runs at once. A binary from before
 `[heavy]` refuses a fleet.toml that has the section (`FleetConfig` refuses unknown fields):
 remove `[heavy]` from the machine's fleet.toml before rolling a host back.
-`[heavy] commands = [..]` in a repository's fleet.toml lists the commands it counts as heavy
-(`hook bash`, below). A binary from before the key refuses the whole file, so no fleet.toml
+`[heavy] commands = [..]` in the machine's fleet.toml or a repository's lists commands counted as
+heavy (`hook bash`, below). A binary from before the key refuses the whole file, so no fleet.toml
 takes it until the hub and every host run one that knows it.
 
 The same scan watches process groups no agent pane or held lock owns. CPU is summed over each
