@@ -155,6 +155,7 @@ for (const width of [390, 1440]) {
   test(`Hosts: each machine's agent programs stand under their source at ${width} px`, () =>
     open('#tab=hosts&token=good', {viewport: {width, height: 900}}, async tab => {
       assert.equal(await tab.getByRole('heading', {name: 'Agent programs'}).getAttribute('aria-level'), '2');
+      await tab.getByText('What the fleet knows how to run on each machine. Whether it is installed there is not shown.').waitFor();
       await tab.getByText('built in: claude, codex · shipped with the fleet: opencode · added on this machine: house-reviewer').waitFor();
       await tab.getByText('sent no list').waitFor();
       assert.deepEqual(await overflow(tab), []);

@@ -87,6 +87,7 @@ export function HostsTab({title, board, filter, onFilter, token}: TabProps) {
         {!!rows.length && (
           <VStack gap={2} hAlign="start">
             <Heading level={4} accessibilityLevel={2}>Agent programs</Heading>
+            <Dim>What the fleet knows how to run on each machine. Whether it is installed there is not shown.</Dim>
             {rows.map(h => (
               <VStack key={h.key} gap={0.5} hAlign="start">
                 <Words>{h.key}</Words>
