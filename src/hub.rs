@@ -549,7 +549,9 @@ impl Hub {
     /// What `submit_seen` will have to find in the log for `raw`: what to search for before
     /// the lock is taken for it.
     fn to_search(&self, raw: &Value) -> Option<String> {
-        if raw["type"] != "msg.sent" {
+        // A replay is acknowledged by its id: nothing to search for.
+        let replay = |id| self.store.contains(id).unwrap_or(false);
+        if raw["type"] != "msg.sent" || raw["id"].as_str().is_some_and(replay) {
             return None;
         }
         let mut e = event::parse_strict(raw).ok()?;
@@ -910,6 +912,13 @@ impl Hub {
             .map_err(|e| Reject::Internal(format!("{e:#}")))
     }
 
+    /// The board's task of the press `reference` names, while the fold keeps its tell.
+    fn press_held(&self, reference: &str) -> Option<&String> {
+        let mut mail = self.state.mail.iter();
+        mail.find(|(_, m)| m.msg.from == event::BOARD_ACTOR && m.msg.reference == reference)
+            .map(|(id, _)| id)
+    }
+
     /// `give_after` with no search made: the whole log is read here.
     #[cfg(test)]
     pub fn give(
@@ -934,12 +943,7 @@ impl Hub {
     ) -> Result<Accepted, Reject> {
         check_press(press)?;
         let reference = format!("{PRESS_REF}{press}");
-        let known = self
-            .state
-            .mail
-            .iter()
-            .find(|(_, m)| m.msg.from == event::BOARD_ACTOR && m.msg.reference == reference);
-        if let Some((id, _)) = known {
+        if let Some(id) = self.press_held(&reference) {
             return Ok(Accepted {
                 id: id.clone(),
                 duplicate: true,
@@ -3053,9 +3057,15 @@ async fn post_task(
     Extension(scope): Extension<Scope>,
     Json(b): Json<TaskBody>,
 ) -> Response {
-    let seen = match operator_only(&scope).and_then(|()| check_press(&b.press)) {
-        Ok(()) => search_outside(&hub, format!("{PRESS_REF}{}", b.press)).await,
-        Err(_) => None,
+    let reference = format!("{PRESS_REF}{}", b.press);
+    // No search for a press that is refused or that the fold still holds.
+    let search = operator_only(&scope)
+        .and_then(|()| check_press(&b.press))
+        .is_ok()
+        && hub.lock().unwrap().press_held(&reference).is_none();
+    let seen = match search {
+        true => search_outside(&hub, reference).await,
+        false => None,
     };
     let mut hub = hub.lock().unwrap();
     let now = chrono::Utc::now();
