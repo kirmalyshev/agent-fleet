@@ -2162,7 +2162,10 @@ pub async fn serve(
     let mut set = tokio::task::JoinSet::new();
     for l in listeners {
         let app = app.clone();
-        set.spawn(async move { axum::serve(at_once(l), app).await });
+        set.spawn(async move {
+            let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            axum::serve(at_once(l), app).await
+        });
     }
     for a in late {
         let app = app.clone();
@@ -2171,6 +2174,7 @@ pub async fn serve(
                 tokio::time::sleep(LATE_BIND_RETRY).await;
                 if let Ok(l) = tokio::net::TcpListener::bind(a).await {
                     eprintln!("agent-fleet hub: now also listening on http://{a}");
+                    let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
                     return axum::serve(at_once(l), app).await;
                 }
             }
@@ -2187,7 +2191,7 @@ pub async fn serve(
 /// it (#1855).
 fn at_once(
     listener: tokio::net::TcpListener,
-) -> impl axum::serve::Listener<Addr = std::net::SocketAddr> {
+) -> axum::serve::TapIo<tokio::net::TcpListener, fn(&mut tokio::net::TcpStream)> {
     use axum::serve::ListenerExt;
     listener.tap_io(|stream| {
         // A socket that refuses is only slower.
@@ -2313,6 +2317,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
             "/board/pane",
             get(panes::open_pane).layer(Extension(tokens.clone())),
         )
+        .route("/ui/fleet", get(link::fleet))
         .route(
             "/ui/sign-in",
             post(link::sign_in).layer(Extension((links, tokens))),
@@ -6217,6 +6222,7 @@ console.log("ok");
                 disk: None,
                 repos: vec!["o/r".into()],
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,

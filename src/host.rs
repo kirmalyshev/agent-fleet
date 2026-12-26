@@ -948,6 +948,22 @@ impl Host {
     fn stats(&self) -> HostStats {
         let (max_rss_kb, cpu_ms) = crate::stats::self_usage();
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let mut recent = self.n.recent.lock().unwrap().clone();
+        // Made for each report, not kept: it is no failure of a call, and ten others must not
+        // push it out.
+        if let Some(why) = self.cfg.mux.coordinator_away() {
+            let text = match why {
+                crate::mux::Away::Silent => crate::state::AWAY,
+                crate::mux::Away::Refused => crate::state::AWAY_REFUSED,
+            };
+            recent.push(crate::event::HostError {
+                at: Utc::now(),
+                kind: crate::state::AWAY_KIND.into(),
+                subject: "coordinator".into(),
+                text: text.into(),
+                recovered_at: None,
+            });
+        }
         HostStats {
             uptime_s: self.started.elapsed().as_secs(),
             max_rss_kb,
@@ -957,7 +973,7 @@ impl Host {
             herdr_errors: get(&self.n.herdr_errors),
             write_failures: get(&self.n.write_failures),
             spooled: get(&self.n.spooled),
-            recent: self.n.recent.lock().unwrap().clone(),
+            recent,
         }
     }
 
