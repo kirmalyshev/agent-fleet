@@ -2652,8 +2652,10 @@ dir, keyed by the pane's agent id so a rotation under the same name replaces its
 The snapshot keeps `used_percentage` too, when the program says it.
 
 Beside it, `claude-context/<agent>.session` holds `session_id`, the pid of the nearest agent
-program above the hook, and when it was written (#2215): written with no tokens too, so a
-`/clear` moves it before the first answer, and again after a minute. Where herdr names no
+program above the hook, `transcript`, the `transcript_path` the program names, and when it was
+written (#2215): written with no tokens too, so a `/clear` moves it before the first answer, and
+again after a minute, or at once where the file has no such path yet. An agent whose proved
+session is the one named here, with no file at that path, is held: it cannot be resumed. Where herdr names no
 session, the start record takes this one, and only if that pid is the pane's program, the file
 was written after that program started and within 10 min. It is removed with the start record,
 and when the host starts a program for the agent.

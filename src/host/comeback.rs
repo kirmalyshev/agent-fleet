@@ -602,6 +602,14 @@ impl Files<'_> {
             },
             _ => None,
         });
+        // Where its program said it keeps this very session; anything else is not known.
+        let transcript = found.and_then(|r| {
+            let seen = crate::context_snapshot::read_session(self.data, agent)?;
+            let kept = seen
+                .transcript
+                .filter(|_| Some(&seen.session) == r.fleet_session.as_ref())?;
+            kept.try_exists().ok()
+        });
         let seat = match found.map(|r| &r.source) {
             Some(Source::Coordinator) => may_start_coordinator(self.data),
             _ => MayStart::Yes,
@@ -611,6 +619,7 @@ impl Files<'_> {
             record: &record,
             profile,
             resumes: found.is_some_and(|r| crate::program::start::can_resume(&r.kind)),
+            transcript,
             seat,
             runs,
             moved: found.is_some_and(|r| self.moved_on(agent, r)),
@@ -1165,6 +1174,42 @@ mod tests {
             got.ends_with("sums: 0 come back, 1 held, 0 rightly left"),
             "{got}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_session_is_held_when_the_path_its_program_named_has_no_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let data = host.cfg.data_dir.clone();
+        host.agent_up("w:1", &json!({ "name": "a", "agent": "claude" }))
+            .await;
+        crate::starts::save(
+            &data,
+            &Record {
+                agent: AGENT.into(),
+                kind: "claude".into(),
+                origin: Origin::Fleet,
+                fleet_session: Some("s".into()),
+                source: Source::Coordinator,
+                mux: "herdr".into(),
+                ..Default::default()
+            },
+        );
+        let state = host.view().unwrap().state.clone();
+        let file = dir.path().join("s.jsonl");
+        let said = |session: &str| {
+            let line = json!({ "session_id": session, "transcript_path": file });
+            crate::context_snapshot::store_session(&data, AGENT, &line, || Some(1));
+            host.would_come_back(&state, AGENT, Runs::No, Spot::Taken)
+        };
+        let none = Verdict::Cannot(
+            "its session has no transcript (one with no first message yet has none), so it cannot be resumed".into(),
+        );
+        assert_eq!(said("s"), none);
+        // A path said for another session says nothing of this one (the moved name holds it).
+        assert_ne!(said("other"), none);
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(said("s"), Verdict::Back(Way::NewPane));
     }
 
     #[test]
