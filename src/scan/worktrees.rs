@@ -284,13 +284,17 @@ async fn state_of(
     let mut shares = false;
     if let Some(base) = &base {
         shares = ask(&path, &["merge-base", base, "HEAD"]).await?.is_some();
-        let differs = answer(&path, &["diff", "--name-only", base, "HEAD"]).await?;
-        // With no common commit (an orphan branch, a shallow clone) all that differs is its own.
-        let changed = if shares {
+        let (changed, differs) = if shares {
             let since = format!("{base}...HEAD");
-            answer(&path, &["diff", "--name-only", &since]).await?
+            let changed = answer(&path, &["diff", "--name-only", &since]).await?;
+            let differs = answer(&path, &["diff", "--name-only", base, "HEAD"]).await?;
+            (changed, differs)
         } else {
-            differs.clone()
+            // With no common commit (an orphan branch, a shallow clone) its own work is what it
+            // has and the base has not so; a file only the base has is no work of its.
+            let has = ["diff", "--name-only", "--diff-filter=d", base, "HEAD"];
+            let has = answer(&path, &has).await?;
+            (has.clone(), has)
         };
         own = own_changes(&changed, &differs)
             .filter(|f| !submodules.iter().any(|s| s == f))
@@ -591,6 +595,8 @@ mod tests {
             && git branch other && git worktree add -q ../pages other && cd ../pages \
             && git checkout -q --orphan gh && git rm -rqf . && echo p > p.txt && git add p.txt \
             && git commit -q -m page && cd .. \
+            && cd r && git worktree add -q ../same -b same && cd ../same && git checkout -q --orphan copy \
+            && git commit -q -m copy && cd .. \
             && git clone -q --depth 1 file://$PWD/r s && cd s && git fetch -q --depth 1 origin gh:gh \
             && git worktree add -q ../sp gh && cd .. && git init -q -b main empty",
         );
@@ -602,8 +608,14 @@ mod tests {
             let tree = at.join(tree).display().to_string();
             let w = seen.states.iter().find(|w| w.path == tree).unwrap();
             assert!(!w.in_main, "{w:?}");
-            assert_eq!(w.files, ["a.txt", "p.txt"], "{w:?}");
+            assert_eq!(w.files, ["p.txt"], "{w:?}");
         }
+        // Nothing of its own and still not in main: no commit of it is there.
+        let seen = worktrees("h", at.join("r").to_str().unwrap(), None).await;
+        let states = seen.unwrap().states;
+        let copy = states.iter().find(|w| w.branch.as_deref() == Some("copy"));
+        let copy = copy.unwrap();
+        assert!(!copy.in_main && copy.files.is_empty(), "{copy:?}");
         let empty = at.join("empty").display().to_string();
         let seen = worktrees("h", &empty, None).await.unwrap();
         assert!(seen.states.is_empty() && seen.silent.is_empty(), "{seen:?}");
