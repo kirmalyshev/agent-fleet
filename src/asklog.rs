@@ -19,6 +19,13 @@ const NO_RULE: &str = "not given";
 /// The mark the hub's card puts into the `ASK` tell it came from: that tell is the question.
 pub(crate) const CARD_MARK: &str = "--reason answered`]";
 
+/// What the operator answered in chat, as a withdrawal records it: its `answer`, else its
+/// reason where that speaks of a chat.
+pub(crate) fn chat_answer(d: &crate::event::AskWithdrawn) -> Option<String> {
+    let spoken = d.reason.to_lowercase().contains("chat");
+    d.answer.clone().or(spoken.then(|| d.reason.clone()))
+}
+
 /// One reader's judgement of a question: a guess, never the operator's tick.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Guess {
@@ -278,8 +285,7 @@ pub fn record(events: &[Event], guesses: &[Guess], since: Option<DateTime<Utc>>)
                     reason: d.reason.clone(),
                     by: e.actor.id.clone(),
                 });
-                let spoken = d.reason.to_lowercase().contains("chat");
-                q.chat_answer = d.answer.clone().or(spoken.then(|| d.reason.clone()));
+                q.chat_answer = chat_answer(d);
                 q.channel = q.chat_answer.is_some().then_some("chat");
             }
             Known::MsgSent(m) if e.actor.kind == ActorKind::Agent => {
