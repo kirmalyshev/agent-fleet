@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use super::super::made::{Made, Proven, Role, Stands, close, read, stands};
@@ -26,12 +26,9 @@ use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::fleet_config::{self, MuxKind};
 use crate::mux::herdr_call;
 use crate::program::Program;
-use crate::state::{HostUpdate, State};
+use crate::spawn::CUTOFF_MIN_AGE;
+use crate::state::{HostUpdate, REQUEST_MAX_AGE, Spawn, State};
 use crate::{fleet_config::host_runs, kill, platform, service_unit};
-
-/// How long after it was asked an unanswered spawn may still be on its way. A host that ended
-/// in the middle of one may never answer it, and that must not hold a move for good.
-const SPAWN_IN_FLIGHT: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 
 /// How long a service is watched before it counts as up.
 const PROOF: Duration = Duration::from_secs(60);
@@ -229,6 +226,7 @@ impl<'a> Move<'a> {
             consent.units.insert(name, units::text(instance, unit)?);
         }
         let mut differs = BTreeSet::new();
+        let mut unseen = Vec::new();
         for (role, unit) in [(Role::Hub, &self.hub), (Role::Host, &self.host)] {
             let process = match back {
                 true => {
@@ -253,7 +251,14 @@ impl<'a> Move<'a> {
                 panes.push(role);
                 let mut given = units::manager_env();
                 given.extend(unit.env.clone());
-                differs.extend(differing(&environment(process.pid), &given));
+                let theirs = environment(process.pid);
+                // A program may shut its variables to others: nothing to compare then, and an
+                // empty list would name every variable a service has.
+                if theirs.is_empty() {
+                    unseen.push(role);
+                } else {
+                    differs.extend(differing(&theirs, &given));
+                }
             }
         }
         let unreadable = match back {
@@ -271,6 +276,7 @@ impl<'a> Move<'a> {
                 panes: &panes,
                 linger: !run::services(data)?.linger,
                 differs: &differs,
+                unseen: &unseen,
                 unreadable: &unreadable,
             }
             .lines(),
@@ -513,7 +519,7 @@ impl<'a> Move<'a> {
     /// just started; every agent of `agents` is still there.
     async fn prove_host(
         &self,
-        since: Option<chrono::DateTime<Utc>>,
+        since: Option<DateTime<Utc>>,
         agents: &[(String, Proven)],
     ) -> Result<()> {
         let since = since.unwrap_or_else(|| Utc::now() - crate::state::HOST_DOWN_AFTER);
@@ -673,15 +679,32 @@ fn environment(pid: u32) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Until when an unanswered spawn is on its way, `None` once it no longer is. A start that a
+/// restart cut off is answered only [`CUTOFF_MIN_AGE`] after it, and until then the host may
+/// still undo it; a request nobody started lives [`REQUEST_MAX_AGE`].
+fn spawn_holds_until(spawn: &Spawn, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let until = match spawn.start() {
+        Some(start) => start.at + CUTOFF_MIN_AGE,
+        None => spawn.since + REQUEST_MAX_AGE,
+    };
+    (now <= until).then_some(until)
+}
+
 /// What is on its way on `host` that a gap with no hub or no host could break, one line each. A
 /// move and the way back start only with none.
 fn open_work(state: &State, host: &str) -> Vec<String> {
     let mut open = Vec::new();
     let now = Utc::now();
     for spawn in state.spawns.values() {
-        let pending = state.spawn_pending(spawn, now) && now - spawn.since <= SPAWN_IN_FLIGHT;
-        if spawn.request.host == host && pending {
-            open.push(format!("a spawn of {}", spawn.request.agent));
+        if spawn.request.host == host
+            && spawn.answered().is_none()
+            && let Some(until) = spawn_holds_until(spawn, now)
+        {
+            open.push(format!(
+                "a spawn of {} (until {} at the latest)",
+                spawn.request.agent,
+                until.format("%H:%M UTC")
+            ));
         }
     }
     for retire in state.retires.values() {
@@ -734,6 +757,8 @@ struct Ask<'a> {
     linger: bool,
     /// Names only: [`differing`].
     differs: &'a [String],
+    /// Whose variables could not be read.
+    unseen: &'a [Role],
     /// Repositories a service could not read.
     unreadable: &'a [String],
 }
@@ -762,6 +787,12 @@ impl Ask<'_> {
             lines.push(format!(
                 "  these variables are other in a service than in the running programs: {}",
                 self.differs.join(", ")
+            ));
+        }
+        for role in self.unseen {
+            lines.push(format!(
+                "  the variables of the running {} cannot be read, and are not compared",
+                role.name()
             ));
         }
         for repo in self.unreadable {
@@ -821,6 +852,7 @@ mod tests {
             panes: &[Role::Hub],
             linger: false,
             differs: &[],
+            unseen: &[],
             unreadable: &[],
         };
         let plain = ask.lines().join("\n");
@@ -830,11 +862,13 @@ mod tests {
         assert!(!plain.contains("lingering") && !plain.contains("variables"));
         let (differs, unreadable) = (vec!["B".to_string()], vec!["o/r".to_string()]);
         (ask.linger, ask.differs, ask.unreadable) = (true, &differs, &unreadable);
+        ask.unseen = &[Role::Host];
         let all = ask.lines().join("\n");
         for said in [
             "lingering is turned on",
             "running programs: B",
             "cannot read o/r",
+            "running host cannot be read",
         ] {
             assert!(all.contains(said), "{said}: {all}");
         }
@@ -877,6 +911,21 @@ mod tests {
             "s",
         ]);
         assert_eq!(pane_args(&named, "host"), ["host", "--session", "s"]);
+    }
+
+    #[test]
+    fn a_spawn_nobody_started_holds_a_move_as_long_as_its_request_lives() {
+        let request = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s",
+            "repo": "o/r", "branch": "a", "profile": "p", "brief": "b", "why": "w",
+        }))
+        .unwrap();
+        let asked = DateTime::from_timestamp(1_000_000, 0).unwrap();
+        let spawn = Spawn::requested(request, "host:h".into(), "p".into(), asked);
+        let last = asked + REQUEST_MAX_AGE;
+        assert_eq!(spawn_holds_until(&spawn, last), Some(last));
+        let after = last + chrono::TimeDelta::seconds(1);
+        assert_eq!(spawn_holds_until(&spawn, after), None);
     }
 
     #[test]
