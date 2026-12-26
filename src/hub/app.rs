@@ -12,11 +12,10 @@ use super::{FNV_START, Page, fnv1a};
 
 /// Each file the build gives (web/vite.config.ts, `CHUNKS`). They import one another by relative
 /// name, so none needs rewriting.
-const FILES: [(&str, &str); 5] = [
+const FILES: [(&str, &str); 4] = [
     ("main.js", include_str!("../board-app/main.js")),
     ("tabs.js", include_str!("../board-app/tabs.js")),
     ("term.js", include_str!("../board-app/term.js")),
-    ("lazy.js", include_str!("../board-app/lazy.js")),
     (
         "rolldown-runtime.js",
         include_str!("../board-app/rolldown-runtime.js"),
@@ -31,7 +30,7 @@ pub(super) static BUILD: LazyLock<String> = LazyLock::new(|| {
     format!("{hash:016x}")
 });
 
-static PAGES: LazyLock<[Page; 5]> = LazyLock::new(|| FILES.map(|(_, text)| Page::new(text)));
+static PAGES: LazyLock<[Page; 4]> = LazyLock::new(|| FILES.map(|(_, text)| Page::new(text)));
 
 /// Open like the page: no data. Another build's hash is not found: the page then says to reload.
 pub(super) async fn app_file(
