@@ -18,11 +18,29 @@ pub fn base() -> Option<PathBuf> {
         // A test's spawn or retire never makes or removes a real agent's scratch.
         // Per test thread: parallel tests use the same agent ids.
         let t = format!("{:?}", std::thread::current().id()).replace(['(', ')'], "");
-        return Some(
-            std::env::temp_dir().join(format!("agent-fleet-test-{}-{t}", std::process::id())),
-        );
+        let base =
+            std::env::temp_dir().join(format!("agent-fleet-test-{}-{t}", std::process::id()));
+        #[cfg(test)]
+        remove_with_thread(&base);
+        return Some(base);
     }
     KEPT.get().cloned().or_else(cache_base)
+}
+
+/// A test's `base` goes with its thread: at the end of the test, also after a failed assertion.
+#[cfg(test)]
+fn remove_with_thread(base: &Path) {
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            // No panic here: in a thread's last destructors it would abort the test binary.
+            let _ = remove(&self.0);
+        }
+    }
+    thread_local!(static BASE: std::cell::OnceCell<Gone> = const { std::cell::OnceCell::new() });
+    BASE.with(|b| {
+        b.get_or_init(|| Gone(base.to_path_buf()));
+    });
 }
 
 static KEPT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();

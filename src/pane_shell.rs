@@ -315,14 +315,17 @@ mod interrupt_tests {
             self.pty.type_in(&format!("{line}\n"));
         }
 
-        async fn says(said: &Mutex<Vec<u8>>, what: &str) -> bool {
-            for _ in 0..100 {
+        async fn says(said: &Mutex<Vec<u8>>, what: &str, within: Duration) -> bool {
+            let end = tokio::time::Instant::now() + within;
+            loop {
                 if String::from_utf8_lossy(&said.lock().unwrap()).contains(what) {
                     return true;
                 }
+                if tokio::time::Instant::now() >= end {
+                    return false;
+                }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            false
         }
     }
 
@@ -344,7 +347,9 @@ mod interrupt_tests {
                 _ => {
                     let said = shell.lock().unwrap().said.clone();
                     let what = req["params"]["match"]["value"].as_str().unwrap();
-                    if !Shell::says(&said, what).await {
+                    // As long as the caller asks, which is what herdr gives it.
+                    let ms = req["params"]["timeout_ms"].as_u64().unwrap();
+                    if !Shell::says(&said, what, Duration::from_millis(ms)).await {
                         reply["error"] = json!({ "code": "timeout", "message": "timeout" });
                     }
                 }
@@ -353,10 +358,14 @@ mod interrupt_tests {
         }
     }
 
-    /// How often `what` stands on the terminal as a whole line.
+    /// How often `what` stands on the terminal as a whole line. The prompt may stand before it:
+    /// a line typed before the shell printed its prompt is echoed first, so the prompt lands on
+    /// the output's line.
     fn lines_of(said: &Mutex<Vec<u8>>, what: &str) -> usize {
         let said = String::from_utf8_lossy(&said.lock().unwrap()).into_owned();
-        said.split(['\r', '\n']).filter(|l| *l == what).count()
+        said.split(['\r', '\n'])
+            .filter(|l| l.trim_start_matches("$ ") == what)
+            .count()
     }
 
     #[tokio::test]
@@ -367,15 +376,24 @@ mod interrupt_tests {
         tokio::spawn(serve(shell.clone(), UnixListener::bind(&path).unwrap()));
         let (sock, said) = (Mux::herdr(&path), shell.lock().unwrap().said.clone());
         let run = |line: &str| shell.lock().unwrap().type_line(line);
+        // For what must come: a long limit costs nothing when all is well.
+        let comes = Duration::from_secs(60);
         run("echo $((1+40000))");
-        assert!(Shell::says(&said, "40001").await, "the shell is up");
+        assert!(Shell::says(&said, "40001", comes).await, "the shell is up");
 
         for n in 1..=5 {
             pane_interrupt(&sock, "p", "w").await.unwrap();
             run(&format!("echo $(({n}+7000000000))"));
             let sum = (7_000_000_000u64 + n).to_string();
-            assert!(Shell::says(&said, &sum).await, "try {n} never ran");
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(Shell::says(&said, &sum, comes).await, "try {n} never ran");
+            // The shell runs lines in order: once this later one has run, so has any second
+            // copy of the one before.
+            run(&format!("echo $(({n}+8000000000))"));
+            let last = (8_000_000_000u64 + n).to_string();
+            assert!(
+                Shell::says(&said, &format!("{last}\r"), comes).await,
+                "try {n}"
+            );
             assert_eq!(lines_of(&said, &sum), 1, "try {n}");
         }
     }

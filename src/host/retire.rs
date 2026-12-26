@@ -270,8 +270,13 @@ pub(super) fn ground_trees(
 /// than the repository's main checkout. Git canonicalizes the paths it prints while a configured
 /// repo path may pass through a symlink, so both sides are canonicalized before the comparison.
 pub(super) fn worktree_ground(w: &WorktreeState) -> (String, bool) {
-    let path = crate::scan::real(&w.path);
-    let linked = path != crate::scan::real(&w.repo);
+    tree_ground(&w.path, &w.repo)
+}
+
+/// `worktree_ground` of the tree at `path` of `repo`.
+pub(super) fn tree_ground(path: &str, repo: &str) -> (String, bool) {
+    let path = crate::scan::real(path);
+    let linked = path != crate::scan::real(repo);
     (path, linked)
 }
 

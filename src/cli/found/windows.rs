@@ -166,14 +166,7 @@ async fn tmux_panes(socket: &Path) -> Result<Vec<Shell>, String> {
         .map_err(|e| format!("run tmux: {e}"))?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        // The last is a server that runs with no session.
-        let gone = [
-            "no server running",
-            "Connection refused",
-            "No such file",
-            "no current target",
-        ];
-        return match gone.iter().any(|g| why.contains(g)) {
+        return match crate::mux::tmux_server_gone(&why) {
             true => Ok(Vec::new()),
             false => Err(why),
         };
@@ -251,6 +244,27 @@ mod tests {
         assert!(none.is_empty(), "under Orca's shell without its key");
     }
 
+    #[tokio::test]
+    async fn a_server_that_ends_under_the_look_is_gone_not_failed() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            assert!(
+                std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+                "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
+            );
+            eprintln!("no tmux: skipped");
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let socket = d.path().join("s");
+        let server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || drop(server.accept()));
+        assert!(tmux_panes(&socket).await.unwrap().is_empty());
+    }
+
     /// Two servers hand out `%0` each: the socket says which.
     #[tokio::test]
     async fn two_tmux_servers_with_the_same_pane_number() {
@@ -285,6 +299,12 @@ mod tests {
             shells.extend(tmux_panes(s).await.unwrap());
         }
         assert!(shells.iter().all(|s| s.title.is_none()), "{shells:?}");
+        // tmux names a pane's process before that process has taken its terminal.
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        let taken = |s: &Shell| crate::platform::terminal_of(s.pid) == s.tty;
+        while !shells.iter().all(taken) && std::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let pids: Vec<u32> = shells.iter().map(|s| s.pid).collect();
         let got = place(
             &pids,

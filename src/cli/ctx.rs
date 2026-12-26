@@ -132,10 +132,15 @@ pub(crate) fn read_token(ctx: &Ctx) -> Result<String> {
 
 /// A one-time code that signs a browser in to `hub`'s board; `None` when the hub is older
 /// than these codes. Every other failure says what is wrong and what to do, and no token.
-pub(crate) async fn sign_in_code(hub: &str, token: &str, instance: &str) -> Result<Option<String>> {
+pub(crate) async fn sign_in_code(
+    hub: &str,
+    token: &str,
+    instance: &str,
+    here: bool,
+) -> Result<Option<String>> {
     // The client spools events only, and this is none.
     let client = Client::new(hub, token.to_string(), PathBuf::new());
-    let e = match client.post_json("/ui/code", &json!({})).await {
+    let e = match client.post_json("/ui/code", &json!({ "here": here })).await {
         Ok(answer) => {
             let code = answer["code"].as_str().context("the hub sent no code")?;
             return Ok(Some(code.into()));
@@ -168,7 +173,10 @@ pub(crate) async fn sign_in_code(hub: &str, token: &str, instance: &str) -> Resu
 /// fragment, which the browser never sends to a server: the opener's arguments are visible to
 /// every local user. A hub older than the codes gets the token there, as before (#2170).
 pub(crate) async fn signed_in_address(hub: &str, token: &str, instance: &str) -> Result<String> {
-    Ok(match sign_in_code(hub, token, instance).await? {
+    // For the browser here: the code is then this user's alone (#2209). Under WSL the browser
+    // is Windows', whose connection the Linux side cannot name.
+    let here = std::env::var_os("WSL_DISTRO_NAME").is_none();
+    Ok(match sign_in_code(hub, token, instance, here).await? {
         Some(code) => format!("{hub}/#code={code}"),
         None => format!("{hub}/#token={token}"),
     })
@@ -255,21 +263,24 @@ impl Ctx {
         self.pane_agent().await
     }
 
-    /// The coordinator, when this is the shell of the chat it sits in (`seat::coordinator_chat`).
+    /// The agent of the chat this is the shell of (`mux::taken::chat_here`).
     fn chat_agent(&self) -> Option<Actor> {
-        let session = crate::seat::coordinator_chat(&self.paths.dir, crate::seat::var)?;
+        if crate::seat::marked() {
+            return None;
+        }
+        let dir = &self.paths.dir;
+        let crate::mux::taken::Shell::Chat(here) =
+            crate::mux::taken::chat_here(dir, crate::seat::var)
+        else {
+            return None;
+        };
         Some(Actor {
             kind: ActorKind::Agent,
-            id: format!(
-                "agent:{}/{session}/{}",
-                self.host_name(),
-                crate::seat::COORDINATOR
-            ),
+            id: format!("agent:{}/{}/{}", self.host_name(), here.session, here.name),
         })
     }
 
-    /// The agent this herdr pane holds, answered by herdr itself; in no pane, the coordinator
-    /// in its chat.
+    /// The agent this herdr pane holds, answered by herdr itself; in no pane, the chat's.
     async fn pane_agent(&self) -> Result<Actor> {
         if let (Ok("1"), Ok(pane), Ok(sock)) = (
             std::env::var("HERDR_ENV").as_deref(),
@@ -295,6 +306,12 @@ impl Ctx {
         }
         if let Some(chat) = self.chat_agent() {
             return Ok(chat);
+        }
+        if crate::seat::marked() {
+            bail!(
+                "who is writing? {}; or pass --as agent:<host>/<session>/<name>",
+                crate::seat::MARKED_SHELL
+            );
         }
         bail!("who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT")
     }
@@ -558,8 +575,9 @@ impl Ctx {
             ) => {
                 return Ok(ask.to_string());
             }
-            Some(crate::state::AskState::Answered(_)) => bail!("{ask} is already answered"),
-            Some(crate::state::AskState::Withdrawn(_)) => bail!("{ask} is already withdrawn"),
+            Some(crate::state::AskState::Answered(_) | crate::state::AskState::Withdrawn(_)) => {
+                bail!("{ask} {}", s.closed_how(ask).unwrap_or_default())
+            }
             None => {}
         }
         let task = self.task_id(ask);

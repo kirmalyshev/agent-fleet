@@ -10,6 +10,7 @@ import {TextInput} from '@astryxdesign/core/TextInput';
 import type {TermCode} from './loadTerm.ts';
 import {typed, type Input} from './panes.ts';
 import {LightColours} from './termColors.ts';
+import {followFont} from './termFont.ts';
 
 export type Find = (query: string, step: -1 | 1) => void;
 
@@ -43,6 +44,7 @@ export function History({code, text, cols, fontSize, look, isLight, prepare, fin
     const search = new code.SearchAddon();
     made.loadAddon(search);
     made.open(host.current!);
+    const unfollow = followFont(made);
     term.current = made;
     find.current = (query, step) => {
       if (!(step < 0 ? search.findPrevious(query) : search.findNext(query))) return;
@@ -53,6 +55,7 @@ export function History({code, text, cols, fontSize, look, isLight, prepare, fin
     };
     return () => {
       find.current = null;
+      unfollow();
       made.dispose();
     };
   }, [code, look, cols, fontSize, prepare, find, keys, quiet]);

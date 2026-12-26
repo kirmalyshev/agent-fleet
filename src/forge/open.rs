@@ -1,4 +1,4 @@
-//! An open pull request and its checks, as every forge's answer is read into.
+//! Pull requests and their checks, as every forge's answer is read into.
 
 use serde::Deserialize;
 
@@ -26,6 +26,18 @@ pub struct OpenPr {
     /// The branch it merges into; only the tick asks for it.
     #[serde(rename = "baseRefName", default)]
     pub base: String,
+}
+
+/// A PR by its head, as `gh pr list --json headRefName,state,headRefOid,number` gives it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Pr {
+    #[serde(rename = "headRefName")]
+    pub branch: String,
+    /// `OPEN`, `MERGED` or `CLOSED`.
+    pub state: String,
+    #[serde(rename = "headRefOid")]
+    pub tip: String,
+    pub number: u64,
 }
 
 /// A check run (`status`, `conclusion`) or a commit status (`state`).

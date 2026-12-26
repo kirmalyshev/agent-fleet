@@ -191,7 +191,7 @@ async fn step(fleet: &impl Fleet, mut r: Removal) -> Stepped {
     let removed = tokio::task::spawn_blocking(move || rt.block_on(retire(&repo, &path))).await;
     match removed {
         Ok(Ok(())) => {
-            let gh = crate::forge::github::bin();
+            let gh = crate::forge::program();
             Stepped::Done(removed_line(fleet, &gh, &r.repo, &r.path, branch.as_deref()).await)
         }
         Ok(Err(e)) => Stepped::Done(e),
