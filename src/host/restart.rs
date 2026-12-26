@@ -1310,6 +1310,9 @@ mod tests {
         assert_eq!(info.len(), 1, "{info:?}");
         assert_eq!(info[0].to, AGENT);
         assert!(f.told("BLOCKED").is_empty());
+        // Held all along: never reported as gone, so no task of it was released.
+        let down = |k: &Known| matches!(k, Known::AgentDown(_));
+        assert!(!f.events().iter().any(down));
     }
 
     #[tokio::test]
@@ -1433,6 +1436,102 @@ mod tests {
             );
             assert_eq!(!f.told("BLOCKED").is_empty(), said, "{seat:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn one_message_names_all_of_a_leads_agents_and_each_lead_has_its_own() {
+        let f = fx(|_| {}).await;
+        let agents = ["agent:h/s/one", "agent:h/s/two", "agent:h/s/three"];
+        for (n, agent) in agents.into_iter().enumerate() {
+            never_came_up(&f, agent);
+            owns_a_task(&f, agent, &format!("task:p/{n}"), false);
+            let lead = if n < 2 {
+                "agent:h/s/l1"
+            } else {
+                "agent:h/s/l2"
+            };
+            let raw = json!({ "id": ulid::Ulid::new().to_string(), "v": 1, "ts": Utc::now(),
+                "actor": { "kind": "agent", "id": lead }, "project": "p", "type": "agent.role",
+                "data": { "agent": agent, "lead": lead } });
+            f.append(serde_json::from_value(raw).unwrap());
+        }
+        f.host.keep_starts(&mut Default::default()).await;
+        let mut told = f.told("BLOCKED");
+        told.sort_by(|a, b| a.to.cmp(&b.to));
+        let to: Vec<&str> = told.iter().map(|m| m.to.as_str()).collect();
+        assert_eq!(to, ["agent:h/s/l1", "agent:h/s/l2"], "{told:?}");
+        assert!(told[0].text.contains(agents[0]) && told[0].text.contains(agents[1]));
+        assert!(told[1].text.contains(agents[2]) && !told[1].text.contains(agents[0]));
+    }
+
+    #[tokio::test]
+    async fn a_run_cut_off_after_exit_ends_the_hold_and_is_given_up() {
+        let (f, _repo) = bare(|_| {}).await;
+        f.host
+            .right_move(AGENT, &crate::right::Move::Seen(Utc::now()));
+        f.host
+            .right_move(AGENT, &crate::right::Move::Begin("cut".into()));
+        let run = Run {
+            agent: AGENT.into(),
+            by: AGENT.into(),
+            project: "p".into(),
+            pane: "w:1".into(),
+            phase: Phase::AtShell,
+            recover: String::new(),
+            right: true,
+        };
+        f.host
+            .restarts
+            .lock()
+            .unwrap()
+            .runs
+            .insert("cut".into(), run);
+        assert!(f.host.restart_holds("w:1"));
+        f.host.restarts_serve().await;
+        assert!(!f.host.restart_holds("w:1"));
+        assert!(matches!(
+            stage(&f),
+            Some(crate::right::Stage::GivenUp { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_draining_host_types_nothing_and_leaves_it_due() {
+        let (f, _repo) = bare(|_| {}).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        assert!(f.host.drain("c".into(), deadline));
+        passes(&f, &mut Default::default(), 1).await;
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        assert!(!f.host.restart_holds("w:1"));
+        assert!(matches!(
+            stage(&f),
+            Some(crate::right::Stage::Due { tries: 0, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn one_that_has_not_come_to_rest_for_half_an_hour_is_told_and_not_forced() {
+        let (f, _repo) = bare(|f| f.status = "working".into()).await;
+        let then = Utc::now() - chrono::Duration::minutes(31);
+        f.host.right_move(AGENT, &crate::right::Move::Seen(then));
+        passes(&f, &mut Default::default(), 2).await;
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        let told = f.told("BLOCKED");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].text.contains("30 minutes"), "{told:?}");
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_now_starts_another_program_is_said_and_not_started() {
+        let (f, repo) = bare(|_| {}).await;
+        let toml = repo.path().join(".agent-fleet/fleet.toml");
+        let text = std::fs::read_to_string(&toml).unwrap();
+        std::fs::write(&toml, text.replace("\"claude\"", "\"codex\"")).unwrap();
+        passes(&f, &mut Default::default(), 2).await;
+        assert!(f.fake.lock().unwrap().prompts.is_empty());
+        let told = f.told("BLOCKED");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].text.contains("now starts codex"), "{told:?}");
     }
 
     /// #2227: a coordinator's chat has no arguments to read. It ends no pass for the agents
