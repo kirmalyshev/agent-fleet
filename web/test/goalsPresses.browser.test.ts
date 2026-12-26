@@ -134,14 +134,34 @@ test('a goal’s page on a phone has Change and no Start new; its lists keep it'
     await tab.getByRole('button', {name: 'Start new'}).waitFor();
   }));
 
-test('a question leads to its card in the Inbox, and an ended goal has no Change', () => {
+test('a question is answered on the goal’s page with the Inbox’s card, Undo included; an ended goal has no Change', () => {
   page = {...page, phase: 'reached'};
+  board = {...board, inbox: [{...board.inbox![0], ask: {...board.inbox![0].ask, question: 'What should the order button say?', options: ['Pay now', 'Order now']}}]};
   return at(goal, COMPUTER, async tab => {
-    await tab.getByRole('link', {name: 'Answer', exact: true}).waitFor();
-    assert.equal(await tab.getByRole('link', {name: 'Answer', exact: true}).getAttribute('href'), '#inbox/q1');
+    const card = tab.locator('[data-card="q1"]');
+    const answered: Record<string, unknown>[] = [];
+    await tab.route('**/board/answer', route => (answered.push(route.request().postDataJSON() as Record<string, unknown>), route.fulfill({json: {held: 'h1', until: new Date(Date.now() + 8000).toISOString()}})));
+    await card.getByText('Pay now').click();
+    await card.getByRole('button', {name: /Undo/}).waitFor();
+    await until(tab, () => answered.length === 1);
+    assert.equal(answered[0].answer, 'Pay now');
+    // The hub shows the held answer on the question, and drops it from the goal: the card stays.
+    board = {...board, inbox: [{...board.inbox![0], pending: {answer: 'Pay now', approve: false, held: 'h1', until: new Date(Date.now() + 8000).toISOString()}}]};
+    page = {...page, asks: [], waits: 0};
+    await tab.waitForTimeout(3500);
+    await card.getByRole('button', {name: /Undo/}).waitFor();
+    await fits(tab);
     assert.equal(await tab.getByRole('button', {name: 'Change', exact: true}).count(), 0);
   });
 });
+
+test('on a phone a question opens its screen, and Back returns to the goal', () =>
+  at(goal, PHONE, async tab => {
+    await tab.getByRole('link', {name: /What should the order button say/}).click();
+    await tab.getByRole('button', {name: 'Back', exact: true}).click();
+    await tab.getByRole('button', {name: 'Change', exact: true}).waitFor();
+    assert.match(tab.url(), /#goals\/goal/);
+  }));
 
 const proposed = `goals/${GIFT_ID}`;
 /** The board as a hub sends it while it holds "Not a goal". */
@@ -389,4 +409,16 @@ test('a phone’s bar has Goals and the coordinator where the hub sends goals, a
     assert.equal(await bar.getByRole('link', {name: 'Agents'}).count(), 0);
     await bar.getByRole('link', {name: 'More'}).click();
     await tab.getByRole('link', {name: /Agents/}).waitFor();
+  }));
+
+test('a task taken off its goal leaves the focus on the next one', () =>
+  at(goal, COMPUTER, async (tab, sent) => {
+    const name = 'Goal of “Card field: say what is wrong while it is typed”';
+    await tab.getByRole('button', {name}).click();
+    await tab.getByRole('menuitem', {name: 'Take it off this goal'}).click();
+    await until(tab, () => sent.length === 1);
+    page = {...page, tasks: page.tasks.filter(t => !t.title.startsWith('Card field'))};
+    await tab.getByRole('button', {name}).waitFor({state: 'detached'});
+    await until(tab, () => true);
+    assert.match(await tab.evaluate(async () => (await new Promise(done => setTimeout(done, 50)), document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent ?? '')), /^Goal of /);
   }));

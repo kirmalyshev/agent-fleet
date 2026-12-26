@@ -1,6 +1,6 @@
 // What a person does to a goal (#2166): the presses, their windows, and the two cards a lead's
 // proposal shows. A press is `goalsPress.ts`; the hub decides what it does.
-import {useRef, useState, type ReactNode} from 'react';
+import {useRef, useState, type ReactNode, useLayoutEffect} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -220,11 +220,11 @@ export function Reopen({goal, token}: {goal: GoalPage; token: string}) {
 type Choice = {id: string; text: string};
 
 /** The goal a task is under: one is chosen, and the hub moves it there. */
-function UnderGoal({task, goals, token, onClose}: {task: {id: string; title: string}; goals: Choice[]; token: string; onClose: () => void}) {
+function UnderGoal({task, goals, token, onSent, onClose}: {task: {id: string; title: string}; goals: Choice[]; token: string; onSent?: () => void; onClose: () => void}) {
   const [goal, setGoal] = useState(goals[0]?.id ?? '');
   const press = usePress(token);
   return (
-    <Window title="Put under a goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Put it there" isOff={!goal} onPress={() => void press.send({do: 'task', task: task.id, goal}, onClose)} /></>}>
+    <Window title="Put under a goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Put it there" isOff={!goal} onPress={() => void (onSent?.(), press.send({do: 'task', task: task.id, goal}, onClose))} /></>}>
       <Words>{task.title}</Words>
       <Selector label="Goal" value={goal} onChange={setGoal} options={goals.map(g => ({value: g.id, label: g.text}))} />
     </Window>
@@ -249,20 +249,35 @@ export function TaskGoal({task, goals, token}: {task: {id: string; title: string
   const {isMobile} = useAppShellMobile();
   const [isOpen, setOpen] = useState(false);
   const press = usePress(token);
+  const here = useRef<HTMLSpanElement>(null);
+  const isMoved = useRef(false);
+  const move = () => void (isMoved.current = true);
+  // The row goes with the press: the focus goes to the next task's menu, else to the list.
+  useLayoutEffect(() => {
+    const mine = here.current;
+    return () => {
+      if (!isMoved.current || !mine) return;
+      const all = [...document.querySelectorAll<HTMLElement>('[data-task-goal]')];
+      const at = all.indexOf(mine);
+      const next = all[at + 1] ?? all[at - 1];
+      const list = mine.closest<HTMLElement>('[data-tasks]');
+      setTimeout(() => ((next?.isConnected && next.querySelector('button')) || list)?.focus());
+    };
+  }, []);
   return (
-    <>
+    <span ref={here} data-task-goal="">
       <DropdownMenu
         button={{label: `Goal of “${task.title}”`, isIconOnly: true, icon: <Icon icon={Ellipsis} />, variant: 'ghost', size: isMobile ? 'md' : 'sm'}}
         hasChevron={false}
         alignment="end"
         items={[
           ...(goals.length ? [{label: 'Put under another goal', onClick: () => setOpen(true)}] : []),
-          {label: 'Take it off this goal', onClick: () => void press.send({do: 'task', task: task.id})},
+          {label: 'Take it off this goal', onClick: () => void (move(), press.send({do: 'task', task: task.id}))},
         ]}
       />
       <Failed press={press} />
-      {isOpen && <UnderGoal task={task} goals={goals} token={token} onClose={() => setOpen(false)} />}
-    </>
+      {isOpen && <UnderGoal task={task} goals={goals} token={token} onSent={move} onClose={() => setOpen(false)} />}
+    </span>
   );
 }
 

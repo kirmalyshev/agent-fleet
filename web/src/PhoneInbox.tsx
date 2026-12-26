@@ -32,11 +32,11 @@ const short = (id: string) => id.split('/').pop() ?? id;
 const ago = (since: string, skew: number) => age(Date.now() + skew - Date.parse(since));
 const href = (id: string) => `#inbox/${encodeURIComponent(id)}`;
 
-/** Whether the list is the history entry behind the page shown. */
-let isFromList = false;
-addEventListener('hashchange', event => (isFromList = new URL(event.oldURL).hash === '#inbox'));
-/** To the list: back to it when it is behind, so Back does not return to the question. */
-const toList = () => (isFromList ? history.back() : location.replace('#inbox'));
+/** Whether the history entry behind is where the question was opened: the list, or a goal. */
+let isBehind = false;
+addEventListener('hashchange', event => (isBehind = /^#(inbox$|goals\/)/.test(new URL(event.oldURL).hash)));
+/** Back there when it is behind, so Back does not return to the question; else to the list. */
+const toList = () => (isBehind ? history.back() : location.replace('#inbox'));
 
 type Props = {board: Board; token: string; skew: number; askedAt: number};
 

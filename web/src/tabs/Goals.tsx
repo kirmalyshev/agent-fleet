@@ -16,7 +16,6 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import {ChevronDown, ChevronRight, ChevronUp, Plus} from 'lucide-react';
 import type {Board} from '../board.ts';
-import {ExtLink} from '../ExtLink.tsx';
 import {FirstSteps} from '../FirstSteps.tsx';
 import {GOAL_PATHS, type GoalMark, type GoalPage, type GoalProject, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
 import {ago, brief, day, goalAddress, headed, matches, plural, route, short} from '../goalsView.ts';
@@ -34,7 +33,9 @@ import {NotAGoalLine, useNotAGoal} from './NotAGoal.tsx';
 import {notGoal, sayNotAGoal} from '../goalNo.ts';
 import type {Item} from '../inbox.ts';
 import {Banner} from '@astryxdesign/core/Banner';
-import {agentsOf, Crumb, Dim, PullLink, Section, Shape, Tagged, TaskRow, Title, Words, Yellow, type Paneof} from './goalParts.tsx';
+import {useAnswers, useKept} from '../inboxStore.ts';
+import {AskCard, useActions, useBoardTruth, useCardGuards} from './Inbox.tsx';
+import {agentsOf, Crumb, Dim, Section, Shape, Tagged, TaskRow, Title, Words, Yellow, type Paneof} from './goalParts.tsx';
 import {Sheet, type Column} from './Sheet.tsx';
 import type {Mark} from '../StateMark.tsx';
 import type {TabProps} from './tab.ts';
@@ -346,13 +347,31 @@ function Lists({board, goals, token, filter, onFilter, isByLead, now, skew}: {bo
 
 // ---- One goal ----
 
-function WaitsForYou({goal, board, token, now}: {goal: GoalPage; board: Board; token: string; now: number}) {
+/** A goal's open questions, each with the Inbox's own card, on a computer. */
+function Asks({ids, board, token, skew, askedAt, paneOf}: {ids: string[]; board: Board; token: string; skew: number; askedAt: number; paneOf: Paneof}) {
+  const mine = useAnswers();
+  const kept = useKept();
+  const actions = useActions();
+  useBoardTruth(board, askedAt);
+  useCardGuards();
+  return ids.map(id => {
+    const item = board.inbox!.find(i => i.id === id)!;
+    return <AskCard key={id} item={item} board={board} token={token} skew={skew} kept={kept.cards[id] ?? {}} mine={mine[id]} isMarked={false} actions={actions} pane={paneOf(item.lead?.agent ?? item.ask.by)} />;
+  });
+}
+
+function WaitsForYou({goal, board, token, now, skew, askedAt, paneOf}: {goal: GoalPage; board: Board; token: string; now: number; skew: number; askedAt: number; paneOf: Paneof}) {
   const {isMobile} = useAppShellMobile();
   const size = isMobile ? ('md' as const) : ('sm' as const);
   const asking = <Shape state="asking" label="waits for you" />;
   const rows: ReactNode[] = [];
   const by = (agent: string, at: string) => `${short(agent)} · ${ago(at, now)}`;
-  for (const {id, holds} of goal.asks) {
+  // Every question listed during this visit: the hub drops an answered one from the goal, and its
+  // card, with Undo, stays.
+  const listed = useRef(new Set<string>());
+  for (const {id} of goal.asks) if (board.inbox?.some(i => i.id === id && !i.answer)) listed.current.add(id);
+  const cards = isMobile ? [] : [...listed.current].filter(id => board.inbox?.some(i => i.id === id));
+  for (const {id, holds} of isMobile ? goal.asks : []) {
     const item = board.inbox?.find(i => i.id === id);
     if (!item || item.answer) continue;
     rows.push(
@@ -361,7 +380,7 @@ function WaitsForYou({goal, board, token, now}: {goal: GoalPage; board: Board; t
         align="first-line"
         startContent={asking}
         label={<Words>{item.ask.question}</Words>}
-        href={isMobile ? `#inbox/${encodeURIComponent(id)}` : undefined}
+        href={`#inbox/${encodeURIComponent(id)}`}
         description={
           <VStack gap={0.5}>
             <Dim>
@@ -372,13 +391,13 @@ function WaitsForYou({goal, board, token, now}: {goal: GoalPage; board: Board; t
               <Dim>
                 {`Holds up: ${holds.title}`}
                 {/* A phone's whole row is a link already: a link does not stand in a link. */}
-                {holds.url && holds.ref && <>{', '}{isMobile ? holds.ref.slice(holds.ref.indexOf('#')) : <ExtLink href={holds.url} type="supporting">{holds.ref.slice(holds.ref.indexOf('#'))}</ExtLink>}</>}
-                {holds.pr && <>{', '}{isMobile ? `PR #${holds.pr.number}` : <PullLink pr={holds.pr} />}{holds.pr.says ? `: ${holds.pr.says}` : ''}</>}
+                {holds.url && holds.ref && `, ${holds.ref.slice(holds.ref.indexOf('#'))}`}
+                {holds.pr && `, PR #${holds.pr.number}${holds.pr.says ? `: ${holds.pr.says}` : ''}`}
               </Dim>
             )}
           </VStack>
         }
-        endContent={isMobile ? <Icon icon={ChevronRight} color="secondary" size="sm" /> : <Button size="sm" variant="primary" label="Answer" href={`#inbox/${encodeURIComponent(id)}`} />}
+        endContent={<Icon icon={ChevronRight} color="secondary" size="sm" />}
       />,
     );
   }
@@ -401,11 +420,12 @@ function WaitsForYou({goal, board, token, now}: {goal: GoalPage; board: Board; t
     );
   }
   const {closing, change} = goal;
-  if (!rows.length && !closing && !change) return null;
+  if (!rows.length && !cards.length && !closing && !change) return null;
   return (
-    <Section title={`Waits for you ${goal.waits}`}>
+    <Section title={goal.waits ? `Waits for you ${goal.waits}` : 'Answered'}>
       {change && <ChangeAsked key={change.proposal} goal={goal} change={change} token={token} now={now} />}
       {closing && <CloseAsked key={closing.proposal} goal={goal} closing={closing} token={token} now={now} />}
+      {cards.length > 0 && <Asks ids={cards} board={board} token={token} skew={skew} askedAt={askedAt} paneOf={paneOf} />}
       {rows.map((row, at) => (
         <Card key={at} padding={0}>
           <List density="spacious">{row}</List>
@@ -536,6 +556,7 @@ function Tasks({tasks, lead, board, paneOf, now, goal, token}: {tasks: GoalTask[
       end={agents > 0 && (
         <Button size={isMobile ? 'md' : 'sm'} variant="secondary" aria-pressed={hasAgents} label={hasAgents ? 'Hide agents' : `Show ${plural(agents, 'agent')}`} icon={<Icon icon={hasAgents ? ChevronUp : ChevronDown} />} onClick={() => setAgents(!hasAgents)} />
       )}>
+      <div data-tasks="" tabIndex={-1} style={{outline: 'none'}}>
       <Card padding={0}>
         {!tasks.length && <EmptyState headingLevel={3} isCompact title="No task yet" description={lead ? `${short(lead.agent)} makes the tasks.` : 'The coordinator is choosing a lead. The lead makes the tasks.'} />}
         {KINDS.map(([kind, title, mark]) => {
@@ -560,6 +581,7 @@ function Tasks({tasks, lead, board, paneOf, now, goal, token}: {tasks: GoalTask[
           );
         })}
       </Card>
+      </div>
     </Section>
   );
 }
@@ -590,7 +612,7 @@ function ProposedLine({goal, row, token, now, skew, onReword}: {goal: GoalPage; 
 }
 
 /** "Goals / project", and on a phone a press back. */
-function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token: string; now: number; skew: number}) {
+function OneGoal({id, board, token, now, skew, askedAt}: {id: string; board: Board; token: string; now: number; skew: number; askedAt: number}) {
   const {isMobile} = useAppShellMobile();
   const path = GOAL_PATHS.goal(id);
   const goal = useAsked<GoalPage>(path, token, 3000);
@@ -651,7 +673,7 @@ function OneGoal({id, board, token, now, skew}: {id: string; board: Board; token
           )}
         </VStack>
       </VStack>
-      <WaitsForYou goal={goal} board={board} token={token} now={now} />
+      <WaitsForYou goal={goal} board={board} token={token} now={now} skew={skew} askedAt={askedAt} paneOf={paneOf} />
       <LeadCard goal={goal} paneOf={paneOf} now={now} leads={board.goals!.leads} token={token} />
       <Facts goal={goal} now={now} />
       <WaitsForOthers others={goal.others} />
@@ -684,6 +706,6 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
   }
   if (to.page === 'none') return <WorkWithNoGoal key={to.project} project={to.project} token={token} now={now} />;
   if (to.page === 'history') return <OneHistory key={to.id} id={to.id} token={token} />;
-  if (to.page === 'goal') return <OneGoal key={to.id} id={to.id} board={board} token={token} now={now} skew={skew} />;
+  if (to.page === 'goal') return <OneGoal key={to.id} id={to.id} board={board} token={token} now={now} skew={skew} askedAt={askedAt ?? 0} />;
   return <Lists board={board} goals={goals} token={token} filter={filter} onFilter={onFilter} isByLead={to.page === 'leads'} now={now} skew={skew} />;
 }
