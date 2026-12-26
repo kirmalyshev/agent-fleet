@@ -79,6 +79,8 @@ pub const UPDATE_HOST_RECENT: Duration = Duration::hours(24);
 /// Above the longest an update can take to answer: the wait for another update's lock plus a
 /// build (`update::LOCK_WAIT` + `update::BUILD`, 65 min), with room for the git steps.
 pub const UPDATE_UNANSWERED: Duration = Duration::minutes(75);
+/// How long a host's updates may keep getting no seat in the heavy queue before it is a finding.
+pub const UPDATE_NO_SEAT: Duration = Duration::hours(1);
 /// A `proc.hung` report confirmed this recently is kill proof: three watch ticks.
 pub const HUNG_FRESH: Duration = Duration::minutes(6);
 /// A hot-group report this old is stale: the host scans every five minutes.
@@ -2553,6 +2555,28 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             if age >= UPDATE_FAILED && !still_failed {
                 break;
             }
+            // A try that got no seat in the heavy queue is no failure by itself: said once
+            // such tries, unanswered ones among them, have gone on for `UPDATE_NO_SEAT`.
+            let no_seat = |u: &crate::state::Update| {
+                u.results.get(host).is_none_or(|r| {
+                    r.error()
+                        .is_some_and(|e| e.starts_with(crate::update::NO_SEAT))
+                })
+            };
+            let mut asked = u.since;
+            if r.is_some() && no_seat(u) {
+                let first = by_since
+                    .iter()
+                    .skip_while(|o| o.since > u.since)
+                    .filter(|o| o.host.as_deref().is_none_or(|t| t == host))
+                    .take_while(|o| no_seat(o))
+                    .last()
+                    .map_or(u.since, |o| o.since);
+                if now - first < UPDATE_NO_SEAT {
+                    break;
+                }
+                asked = first;
+            }
             let why = match r {
                 Some(r) if !r.ok() => {
                     format!("failed: {}", r.error().unwrap_or("no error reported"))
@@ -2566,7 +2590,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 format!("host:{host}"),
                 format!(
                     "self-update asked {} ago by {}: {why}",
-                    ago(now, u.since),
+                    ago(now, asked),
                     u.by
                 ),
             ));
@@ -4031,6 +4055,18 @@ mod tests {
         s.updates
             .insert("b".into(), up(5, None, vec![ans(true, None)]));
         assert!(findings(&s, now).is_empty());
+        // No seat in the heavy queue: said once such tries have gone on for an hour, with why.
+        let no_seat = format!("{} in 20 min: held by load", crate::update::NO_SEAT);
+        let try_at = |mins| up(mins, Some("mac"), vec![ans(false, Some(&no_seat))]);
+        s.updates.clear();
+        s.updates.insert("new".into(), try_at(5));
+        s.updates.insert("mid".into(), try_at(30));
+        assert!(findings(&s, now).is_empty(), "half an hour");
+        s.updates.insert("old".into(), try_at(65));
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
+        assert!(f[0].detail.contains("held by load"), "{f:#?}");
+        assert!(f[0].detail.contains("asked 1h"), "{f:#?}");
         // Never answered by a live host: a finding once old enough, not before.
         s.updates.clear();
         s.updates.insert("c".into(), up(3, Some("mac"), vec![]));

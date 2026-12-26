@@ -3276,6 +3276,14 @@ whole group, by pgid), and the owner's retire stops the group — TERM then KILL
 before the tree goes. For an in-place agent a retire stops only the marked processes,
 never an unmarked one in the shared checkout.
 
+A host's self-update compiles as a job of this queue (scope `agent-fleet self-update build`) on a
+machine with `[heavy]`: under the rule every ticket is, by age. It queues only when there is
+something to build, without the clone's lock, and builds what is newest once seated. While it
+waits it holds no new merge gate. After 20 minutes with no seat it keeps its place as a stopped
+waiter does and answers `update.result` `failed` with an error that begins `no seat in the heavy
+queue`: no failed try, so it is asked again, and a `doctor` `update` finding only once such tries
+have gone on for an hour.
+
 `agent-fleet run --heavy <cmd>…` is the machine's long-job queue: with `[heavy]` in the
 machine's fleet.toml it waits for admission on the `<data root>/heavy` lock (above) and then
 runs the command in the foreground — inherited stdio, the command's own exit code — the

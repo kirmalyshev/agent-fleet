@@ -16,9 +16,10 @@ use crate::cmdline::tail;
 use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult};
 use crate::fleet_config::Follows;
 use crate::follow::Refusal;
+use crate::heavy;
 use crate::host::Host;
 use crate::run_mode::{HOLD_MAX, OrderEvent};
-use crate::state::State;
+use crate::state::{HostUpdate, State};
 
 /// The checkout this binary was built from: `cargo install --path <clone>` compiles it in place.
 /// A build from the updater's own tree (`own_tree`) names the clone in `AGENT_FLEET_CLONE`.
@@ -74,6 +75,49 @@ const DRAIN_MAX: Duration = Duration::from_secs(10 * 60);
 const GATE_DRAIN_MAX: Duration = Duration::from_secs(3 * 60 * 60);
 /// How long an update waits for another update in its clone (a build may take `BUILD`).
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(35 * 60);
+/// How long a build waits for its seat in the machine's heavy queue (#2374): over the longest
+/// wait seen there. It then gives up, and the next look asks again.
+const SEAT_WAIT: Duration = Duration::from_secs(20 * 60);
+/// How an update that got no seat begins its error. Not a try that failed: `settled` asks again,
+/// and `doctor` says it only once such tries have gone on for an hour.
+pub(crate) const NO_SEAT: &str = "no seat in the heavy queue";
+
+/// The machine's heavy queue, where a build waits its turn like any other heavy job.
+#[derive(Clone)]
+struct Queue {
+    root: PathBuf,
+    rule: heavy::Rule,
+    measure: Arc<dyn Fn() -> heavy::Measure + Send + Sync>,
+    poll: Duration,
+    wait: Duration,
+}
+
+/// Waits for the build's seat. While it waits no merge gate is held for the update: one that has
+/// a seat in the queue would wait for the update, which waits for the queue.
+async fn seat_in<I: Io>(io: &I, q: Queue, clone: &Path) -> Result<heavy::Seat> {
+    let mut seat = heavy::Seat::new(&q.root, q.rule, clone);
+    let until = tokio::time::Instant::now() + q.wait;
+    let mut waited = false;
+    while !seat.try_take(&*q.measure)? {
+        if !std::mem::replace(&mut waited, true) {
+            io.note("update: the build queues behind the machine's heavy jobs".into());
+            io.order(OrderEvent::Clear).await;
+        }
+        if tokio::time::Instant::now() >= until {
+            let why = heavy::list(&q.root, &q.rule, &(q.measure)(), Utc::now().timestamp())?
+                .pop()
+                .unwrap_or_default();
+            bail!("{NO_SEAT} in {} min: {why}", q.wait.as_secs() / 60);
+        }
+        tokio::time::sleep(q.poll).await;
+    }
+    if waited {
+        let at = tokio::time::Instant::now();
+        io.order(OrderEvent::Due { at }).await;
+    }
+    Ok(seat)
+}
+
 /// Which commits an update takes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Takes {
@@ -431,6 +475,7 @@ async fn update(clone: &Path, exe: &Path, running: Option<&str>) -> Result<Outco
     update_waiting(clone, exe, running, LOCK_WAIT, Takes::Head).await
 }
 
+#[cfg(test)]
 async fn update_waiting(
     clone: &Path,
     exe: &Path,
@@ -438,6 +483,55 @@ async fn update_waiting(
     wait: Duration,
     takes: Takes,
 ) -> Result<Outcome> {
+    let no_queue = None::<std::future::Ready<Result<heavy::Seat>>>;
+    update_seated(clone, exe, running, wait, takes, no_queue).await
+}
+
+/// Looks for what to take and builds it. With a `seat` the build waits for it: the clone's lock
+/// is let go meanwhile, and the look is made again, so what is built is the newest then.
+async fn update_seated(
+    clone: &Path,
+    exe: &Path,
+    running: Option<&str>,
+    wait: Duration,
+    takes: Takes,
+    seat: Option<impl Future<Output = Result<heavy::Seat>>>,
+) -> Result<Outcome> {
+    let mut found = look(clone, running, wait, takes).await?;
+    // Given back when this returns, whatever the second look finds.
+    let mut held = None;
+    if let (Look::Build { .. }, Some(seat)) = (&found, seat) {
+        drop(found);
+        held = Some(seat.await?);
+        found = look(clone, running, wait, takes).await?;
+    }
+    match found {
+        Look::Done(outcome) => Ok(outcome),
+        Look::Build {
+            _lock,
+            head,
+            own,
+            release,
+        } => {
+            let token = held.as_ref().map(heavy::Seat::token);
+            install(clone, exe, head, own, release, token).await
+        }
+    }
+}
+
+/// What a look at the clone found: nothing to build, or what to, with the clone's lock.
+enum Look {
+    Done(Outcome),
+    Build {
+        _lock: Lock,
+        head: String,
+        /// Built in a tree of the update's own: the clone is past it.
+        own: bool,
+        release: Option<String>,
+    },
+}
+
+async fn look(clone: &Path, running: Option<&str>, wait: Duration, takes: Takes) -> Result<Look> {
     // First: the checks below must hold while this update pulls. Another host of this machine
     // may be building in the same clone: wait for it rather than fail, or this host would
     // answer `failed` and, with nothing left to ask for, stay on the old binary.
@@ -493,7 +587,7 @@ async fn update_waiting(
                 }
                 // Nothing to take, and nothing to go back to.
                 None => match running {
-                    Some(running) => return Ok(Outcome::Current(running.to_string())),
+                    Some(running) => return Ok(Look::Done(Outcome::Current(running.to_string()))),
                     None => bail!("origin has no release of a commit of main to take"),
                 },
             },
@@ -527,16 +621,32 @@ async fn update_waiting(
         (head, own) = (target, true);
     }
     if running == Some(head.as_str()) {
-        return Ok(Outcome::Current(head));
+        return Ok(Look::Done(Outcome::Current(head)));
     }
     if let Some(running) = running
         && !binary_change(clone, running, &head).await
     {
-        return Ok(Outcome::Skipped {
+        return Ok(Look::Done(Outcome::Skipped {
             running: running.to_string(),
             target: head,
-        });
+        }));
     }
+    Ok(Look::Build {
+        _lock,
+        head,
+        own,
+        release,
+    })
+}
+
+async fn install(
+    clone: &Path,
+    exe: &Path,
+    head: String,
+    own: bool,
+    release: Option<String>,
+    token: Option<&str>,
+) -> Result<Outcome> {
     let dir = exe.parent().context("the binary has no directory")?;
     // Built beside the binary, so the rename is atomic. Overwriting it in place kills the running
     // process on macOS (code signing).
@@ -552,6 +662,7 @@ async fn update_waiting(
         &root,
         own.then_some(head.as_str()),
         release.as_deref(),
+        token,
     )
     .await;
     let new = root.join("bin/agent-fleet");
@@ -582,8 +693,13 @@ async fn build(
     root: &Path,
     own: Option<&str>,
     release: Option<&str>,
+    token: Option<&str>,
 ) -> Result<()> {
     let mut build = tokio::process::Command::new(cargo);
+    // A `run --heavy` inside the build must not queue behind the build.
+    if let Some(token) = token {
+        build.env(heavy::ENV, token);
+    }
     match release {
         Some(version) => build.env("AGENT_FLEET_RELEASE", version),
         None => build.env_remove("AGENT_FLEET_RELEASE"),
@@ -768,6 +884,13 @@ fn drain_warnings(s: &State, text: &str) -> Vec<MsgSent> {
         .collect()
 }
 
+/// What `settled` reads of this host's answer to a request: one that got no seat in the heavy
+/// queue reads as never answered, so it is asked again and is no failed try.
+fn answered_ok(r: Option<&HostUpdate>) -> Option<bool> {
+    r.filter(|r| !r.error().is_some_and(|e| e.starts_with(NO_SEAT)))
+        .map(|r| r.ok())
+}
+
 /// Whether nothing is left to ask for a target, from each request for it: its time and, when
 /// this host answered, whether that answer was ok. The newest must be answered (else it went
 /// stale or was lost), and ok, or the `UPDATE_TRIES`th failure.
@@ -810,6 +933,8 @@ trait Io {
     async fn order(&self, event: OrderEvent);
     /// The merge or gate running on this host now: a restart waits for it.
     async fn gate_running(&self) -> Option<String>;
+    /// The machine's heavy queue, when it has one.
+    fn queue(&self) -> Option<Queue>;
     /// Why the machine is too loaded to build and restart now: `None` when it is not (#1245).
     fn overloaded(&self) -> Option<String>;
     /// Tells the root coordinator.
@@ -828,6 +953,24 @@ struct HostIo(Arc<Host>);
 impl Io for HostIo {
     fn due_for(&self, target: Option<&str>) {
         *self.0.update_target.lock().unwrap() = target.map(str::to_string);
+    }
+
+    /// Read each time, as `run --heavy` does; its place on disk is the one the host took at
+    /// its start.
+    fn queue(&self) -> Option<Queue> {
+        let root = self.0.cfg.heavy_root.clone()?;
+        let dir = crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)?;
+        let rule = crate::fleet_config::heavy_config(&dir).unwrap_or_else(|e| {
+            eprintln!("agent-fleet host: update: builds outside the heavy queue: {e:#}");
+            None
+        })?;
+        Some(Queue {
+            root,
+            rule,
+            measure: Arc::new(heavy::measure),
+            poll: Duration::from_secs(5),
+            wait: SEAT_WAIT,
+        })
     }
 
     fn overloaded(&self) -> Option<String> {
@@ -892,7 +1035,7 @@ impl Io for HostIo {
                             u.target.as_deref() == Some(target)
                                 && u.host.as_deref().is_none_or(|h| h == me)
                         })
-                        .map(|u| (u.since, u.results.get(me).map(|r| r.ok()))),
+                        .map(|u| (u.since, answered_ok(u.results.get(me)))),
                 ))
             }
             Err(err) => {
@@ -1294,7 +1437,10 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, updates: &mut HostUpdates) {
             (Some(target), _) if Some(target) == c.running => {
                 Ok(Outcome::Current(target.to_string()))
             }
-            (_, Ok(exe)) => update_waiting(c.clone, exe, c.running, LOCK_WAIT, c.takes).await,
+            (_, Ok(exe)) => {
+                let seat = io.queue().map(|q| seat_in(io, q, c.clone));
+                update_seated(c.clone, exe, c.running, LOCK_WAIT, c.takes, seat).await
+            }
             (_, Err(err)) => Err(anyhow!("cannot tell this binary's path: {err:#}")),
         };
         let (outcome, replaced) = match done {
@@ -1951,6 +2097,227 @@ chmod +x "$root/bin/agent-fleet"
         (t, origin, clone, exe)
     }
 
+    /// A queue under `root` with a ceiling of 1.0 a core, and the load it reads, in hundredths.
+    fn queue(root: &Path, wait: Duration) -> (Queue, Arc<std::sync::atomic::AtomicU32>) {
+        let load = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let read = load.clone();
+        let measure = move || heavy::Measure {
+            load_per_core: f64::from(read.load(std::sync::atomic::Ordering::SeqCst)) / 100.0,
+            memory_free: None,
+            memory_total: 0,
+            swap_used: 0,
+            swap_total: 0,
+            swap_counts: true,
+            pressed: false,
+        };
+        let q = Queue {
+            root: root.to_path_buf(),
+            rule: heavy::Rule {
+                max_load_per_core: 1.0,
+                min_memory_free: 0,
+            },
+            measure: Arc::new(measure),
+            poll: POLL,
+            wait,
+        };
+        (q, load)
+    }
+
+    /// Another process's job asks for a seat: whether it got one.
+    fn other_takes(q: &Queue, job: u32, scope: &str) -> bool {
+        let me = heavy::Waiter {
+            pid: job,
+            scope,
+            cwd: "/w",
+            token: "other",
+            passed: Default::default(),
+        };
+        let mut register = || Ok(job);
+        let got = heavy::take(&q.root, &q.rule, &me, &*q.measure, &mut register, &Utc::now);
+        got.unwrap().is_some()
+    }
+
+    /// The scopes of the jobs that have a seat.
+    fn seated(q: &Queue) -> Vec<String> {
+        let marks = std::fs::read_dir(q.root.join("heavy/running"));
+        let mut scopes: Vec<String> = marks
+            .into_iter()
+            .flatten()
+            .filter_map(|e| std::fs::read_to_string(e.unwrap().path()).ok())
+            .filter_map(|m| m.lines().nth(1).map(str::to_string))
+            .collect();
+        scopes.sort();
+        scopes
+    }
+
+    struct Other(std::process::Child);
+    impl Other {
+        fn new() -> Self {
+            let c = std::process::Command::new("sleep").arg("60").spawn();
+            Self(c.unwrap())
+        }
+    }
+    impl Drop for Other {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    const GATE: &str = "agent-fleet merge o/r#1 abc";
+
+    /// #2374: a gate that has a seat must not wait for a queued update, nor the update for it.
+    /// In either order of arrival.
+    #[tokio::test]
+    async fn a_queued_build_and_a_merge_gate_do_not_wait_for_each_other() {
+        let at = |load: &std::sync::atomic::AtomicU32, hundredths| {
+            load.store(hundredths, std::sync::atomic::Ordering::SeqCst)
+        };
+        for gate_first in [true, false] {
+            let t = tempfile::tempdir().unwrap();
+            let (q, load) = queue(t.path(), Duration::from_secs(30));
+            let (job, gate) = (Other::new(), Other::new());
+            assert!(other_takes(&q, job.0.id(), "cargo test"));
+            std::fs::write(q.root.join("heavy/last"), "0").unwrap();
+            if gate_first {
+                assert!(other_takes(&q, gate.0.id(), GATE));
+                std::fs::write(q.root.join("heavy/last"), "0").unwrap();
+            }
+            at(&load, 150);
+            let io = Fake::default();
+            let build = seat_in(&io, q.clone(), t.path());
+            let others = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                assert_eq!(*io.order.borrow(), ["clear"], "no gate is held meanwhile");
+                if !gate_first {
+                    // It queued after the build, and goes first: the gate's own ceiling.
+                    assert!(other_takes(&q, gate.0.id(), GATE));
+                    std::fs::write(q.root.join("heavy/last"), "0").unwrap();
+                }
+                at(&load, 0);
+            };
+            let (seat, ()) = tokio::join!(build, others);
+            let seat = seat.unwrap();
+            assert_eq!(*io.order.borrow(), ["clear", "due"]);
+            // The gate still runs beside the build.
+            assert_eq!(seated(&q), [GATE, heavy::BUILD_SCOPE, "cargo test"]);
+            drop(seat);
+            assert_eq!(seated(&q), [GATE, "cargo test"], "gate first: {gate_first}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_build_that_gets_no_seat_says_why_and_keeps_its_place() {
+        let t = tempfile::tempdir().unwrap();
+        let (q, load) = queue(t.path(), Duration::ZERO);
+        let job = Other::new();
+        assert!(other_takes(&q, job.0.id(), "cargo test"));
+        load.store(150, std::sync::atomic::Ordering::SeqCst);
+        let io = Fake::default();
+        let why = format!(
+            "{:#}",
+            seat_in(&io, q.clone(), t.path()).await.err().unwrap()
+        );
+        assert!(why.starts_with(NO_SEAT), "{why}");
+        assert!(why.contains("held by load"), "{why}");
+        assert_eq!(seated(&q), ["cargo test"]);
+        let left = |dir: &str| std::fs::read_dir(q.root.join(dir)).unwrap().count();
+        assert_eq!((left("heavy.waiting"), left("heavy.left")), (0, 1));
+    }
+
+    #[test]
+    fn an_update_that_got_no_seat_is_asked_again_and_is_no_failed_try() {
+        let failed = |error: &str| HostUpdate::Failed {
+            commit: None,
+            error: Some(error.into()),
+        };
+        assert_eq!(
+            answered_ok(Some(&failed("cargo install: boom"))),
+            Some(false)
+        );
+        let no_seat = failed(&format!("{NO_SEAT} in 20 min: held by load"));
+        assert_eq!(answered_ok(Some(&no_seat)), None);
+        assert_eq!(answered_ok(None), None);
+        let now = Utc::now();
+        let tries = [&no_seat, &no_seat, &no_seat, &no_seat];
+        assert!(!settled(tries.iter().map(|r| (now, answered_ok(Some(r))))));
+    }
+
+    /// The build waits for its seat without the clone's lock, takes the newest commit then, runs
+    /// under the seat's token and gives the seat back whether it succeeds or not.
+    #[tokio::test]
+    async fn the_build_has_a_seat_and_builds_what_is_newest_when_it_gets_it() {
+        for fails in [false, true] {
+            let then = if fails {
+                "exit 1\n".to_string()
+            } else {
+                builds(r#""$(git -C "$src" rev-parse HEAD)""#)
+            };
+            let notes = r#"here=$(dirname "$0")
+cat "$here"/../queue/heavy/running/* > "$here/mark"
+echo "$AGENT_FLEET_HEAVY" > "$here/token"
+"#;
+            let (t, origin, clone, exe) = fixture_with(&format!("{notes}{then}"));
+            newer(&origin);
+            let (q, _) = queue(&t.path().join("queue"), Duration::from_secs(30));
+            let io = Fake::default();
+            let newest = std::cell::RefCell::new(String::new());
+            let seat = async {
+                // The lock is free while the build queues.
+                drop(lock(&clone).await.unwrap());
+                commit_file(&origin, "src/lib.rs", "// three\n", "three");
+                *newest.borrow_mut() = sh(&origin, &["rev-parse", "HEAD"]);
+                seat_in(&io, q.clone(), &clone).await
+            };
+            let done = update_seated(&clone, &exe, None, LOCK_WAIT, Takes::Head, Some(seat)).await;
+            match done {
+                Ok(o) => assert_eq!(o, Outcome::Replaced(newest.borrow().clone())),
+                Err(e) => assert!(fails, "{e:#}"),
+            }
+            let mark = std::fs::read_to_string(exe.with_file_name("mark")).unwrap();
+            let token = std::fs::read_to_string(exe.with_file_name("token")).unwrap();
+            assert_eq!(mark.lines().nth(1), Some(heavy::BUILD_SCOPE), "{mark}");
+            assert_eq!(mark.lines().nth(5), Some(token.trim()), "{mark}");
+            assert!(seated(&q).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_to_build_takes_no_seat_and_one_found_so_later_gives_it_back() {
+        let (t, origin, clone, exe) = fixture();
+        let running = sh(&origin, &["rev-parse", "HEAD"]);
+        let never = async { panic!("nothing to build asks for no seat") };
+        let done = update_seated(
+            &clone,
+            &exe,
+            Some(&running),
+            LOCK_WAIT,
+            Takes::Head,
+            Some(never),
+        )
+        .await;
+        assert_eq!(done.unwrap(), Outcome::Current(running.clone()));
+        newer(&origin);
+        let (q, _) = queue(&t.path().join("queue"), Duration::from_secs(30));
+        let io = Fake::default();
+        let seat = async {
+            let seat = seat_in(&io, q.clone(), &clone).await;
+            std::fs::write(clone.join("f"), "changed by hand").unwrap();
+            seat
+        };
+        let done = update_seated(
+            &clone,
+            &exe,
+            Some(&running),
+            LOCK_WAIT,
+            Takes::Head,
+            Some(seat),
+        )
+        .await;
+        assert!(format!("{:#}", done.unwrap_err()).contains("uncommitted"));
+        assert!(seated(&q).is_empty());
+    }
+
     #[tokio::test]
     async fn cargo_runs_in_the_clone_so_its_pinned_toolchain_builds_it() {
         let here = r#"pwd -P > "$(dirname "$0")/built-in"
@@ -2310,6 +2677,7 @@ chmod +x "$root/bin/agent-fleet"
         notes: std::cell::RefCell<Vec<String>>,
         results: std::cell::RefCell<Vec<UpdateResult>>,
         order: std::cell::RefCell<Vec<&'static str>>,
+        queue: std::cell::RefCell<Option<Queue>>,
     }
 
     impl Fake {
@@ -2326,6 +2694,9 @@ chmod +x "$root/bin/agent-fleet"
     }
 
     impl Io for Fake {
+        fn queue(&self) -> Option<Queue> {
+            self.queue.borrow().clone()
+        }
         fn overloaded(&self) -> Option<String> {
             self.overloaded.borrow().clone()
         }
