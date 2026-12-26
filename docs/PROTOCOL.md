@@ -111,6 +111,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `task.assigned` | agent, lead?, expect? ({seconds, source}) — **exclusive** | task; a handoff takeover carries `re` = the assignment it takes over, and a reclaim of a finished task carries `re` = the terminal state it reopens, once that event is a logged event | agent, host |
 | | `task.unassigned` | reason? — **exclusive** | task, `re` = the assignment it releases (legacy writes may lack it) | agent, host |
 | | `task.state` | state (`submitted` `working` `input-required` `completed` `failed` `canceled`) — **exclusive**. A state that ends the task resolves its open blockers, also on a replay of an older log (#1222). | task, `re` = the assignment it reports on (legacy writes may lack it). | agent, host |
+| | `task.assessed` | kind?, rule_kind?, repo_times?, alike_times?, kind_times? (each `n`, `usual_s`, `slow_s`), alike? — what `assess` said of the task when it was given out, and the kind its writer gave; the last kind given counts. No title, no text. The fold keeps nothing of it: `assess` reads it off the log (#2198). Nothing writes it yet: the writers follow a release that reads it | task | agent, human |
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, wake_at? (#183: when the hold ends, an instant; `block --wake-at` sets it; the host tells the agent `WAKE` then, rings its lead `HELD` only if it is still idle after, and rings nothing before), pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started). `agent-fleet tell <x> BLOCKED` to the root coordinator or a lead writes one too, before its tell: what = the text, owner = the recipient (#456). A question the agent put to its lead (raised by it, owned by the lead) is answered once the lead told it something since: it holds no ring, whatever its `wake_at` (#1225). | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
@@ -992,7 +993,12 @@ A ring is not proof the agent saw it: Claude Code can drop queued input. So ever
 recipient pulls its own mail with `agent-fleet read` at every turn start: it prints each tell sent
 to it (or to a role it holds) that it has not read and that has not expired, delivered or not, oldest first with the
 **original** sender and send time, then writes one `msg.read` per tell (`re` = the send). Only the
-recipient's own `msg.read` counts; one from any other actor is ignored. A tell that started a
+recipient's own `msg.read` counts; one from any other actor is ignored. The last line `read`
+writes names every tell it has just marked, by sender, kind and ref, since a cut output keeps
+that line (#2247). The `msg.read`s of one `read` carry one time. `agent-fleet read --again` shows
+read tells again and writes nothing: the last 30 by read time, or more when one read marked more,
+from the hub's state, which keeps a read tell 24 h. A `msg.read` still in the spool is named as
+not yet at the hub. A tell that started a
 `claude` turn is read when the turn ends (#2160): the `Stop` hook writes its `msg.read` when the
 session's transcript has its doorbell line as that turn's prompt. A line queued behind a running
 turn, a compaction or an interrupt since, a failed turn and any other program leave it unread. A tell read before its
@@ -1234,7 +1240,8 @@ outlives its last session and its pane ids keep counting up. A restarted server 
 an old server as closed, before any pane of the new one is detected. On both, a
 terminal or pane gone from the poll is `pane.closed`, and an agent status subscription on it
 ends, as herdr drops a closed pane's: never an agent leaving the pane, which would skip the
-close (the agent's scratch dir goes with a close, #726, #730). A method with no Orca or tmux
+close (the agent's scratch dir goes with a close, #726, #730). A close event alone takes
+nothing: see "A close is proved by its server" below. A method with no Orca or tmux
 equivalent fails as `unknown_method`. On T3 Code (`src/mux/t3code.rs`, [docs/mux-t3code.md](mux-t3code.md))
 the host answers through T3 Code's MCP endpoint: a pane is a T3 thread (its id the host's ledger key,
 which is the launch's `clientRequestId`), its name the `fleet:<name>` title, its `agent_status` the
@@ -1269,6 +1276,14 @@ the sentence, and `doctor` lists it as a `host` finding; nothing is told and no 
   no longer has are marked `agent.down`.
 - `events.subscribe` to `pane.agent_detected` drives `agent.up`, always a birth; `pane.closed`, `pane.exited`
   and `workspace.closed` drive `agent.down`.
+- A close is proved by its server (#2215). The host notes which server listed the agent of each
+  pane: herdr's process at its socket, tmux's server pid and start time, Orca's runtime id, the
+  T3 Code MCP session. A close cleans up (the scratch dir, `retire`) only when that same server
+  still answers and no longer lists the pane. A server that ended, or came back and handed its
+  pane ids out again, one that names no id, and a host that never heard one list the pane prove
+  nothing: the `agent.down` says `gone from herdr` and nothing is removed for it then. Such an
+  agent's scratch dir and tree go later, by the rules for any agent that stays down: the disk
+  sweep, after an hour (`tree::DEAD_AFTER`), or a `retire` by name.
 - The host keeps one state per pane — an agent running, left (the program exited, the shell is
   alive), at its shell after a herdr restart, or nothing. One ordered writer applies every herdr
   report whole before the next begins; every report carries a sequence, so an older inventory,
@@ -1628,7 +1643,11 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `heavy.waiting/`; an admitted job is a mark in `heavy/running/<pid>` under the held lock, whose
   `owner` names the oldest running job and `last` the last admission's unix second. Admission is
   local, never through the hub: every waiter re-runs the same rule under a flock on
-  `heavy.flock`, every 5 s. The oldest live ticket goes first. No job is
+  `heavy.flock`, every 5 s. The oldest live ticket goes first, but for the merge gate (a ticket whose
+  command is `agent-fleet merge …`, #2224): with memory free it goes ahead of the others, one at
+  a time, and right after one was admitted the oldest other ticket goes (`heavy.after-gate`). The oldest ticket,
+  passed over for 60 s with room for it, goes all the same: the one picked may run an older binary,
+  which goes only as the oldest, or be stopped. No job is
   admitted while the machine is under the memory floor — less available than the report's floor,
   or, on Linux, swap 90% full or more while less than a quarter of the total is available (old,
   idle pages stay in swap; a machine that cannot say its total counts full swap alone; macOS makes
@@ -1637,7 +1656,8 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   15 minutes old goes while no heavy job runs, and says so. A waiter says on stderr once why it
   waits. A job beyond the first also needs the 1-minute load per core under
   `[heavy] max_load_per_core` (default 0: one job at a time) and the last admission 60 s old (the
-  load has had a minute to show that job). A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
+  load has had a minute to show that job), 20 s old with at least half of the memory available
+  (#2224). A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
   last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
   every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds
@@ -1861,7 +1881,11 @@ last of them ended. A free-text blocker (`block`) is not covered.
 What keeps an agent from being retired is one list (`recommend::keeps`, #1221): it works; an
 open task or an open PR it implements (or, with no `READY` sent, an open or draft PR of its repository at its tree's head, as `pr.state` last saw it; not for a reviewer, #1444); a background job its screen shows; unpushed or
 uncommitted work in its tree; a lead's tell it has not answered; a message it has not read; an open ask, a kept process or a
-held resource of its; or it is a lead. `doctor`'s `stale` recommendation reads the whole list, and
+held resource of its; or it is a lead; or an unfinished task its own exit released that nobody
+has claimed since it came back (#2215: released before the life it is in now began; one released
+during this life does not count). That last one ends when the task is claimed, finished or
+cancelled, every rule's retire looks for it again before it runs, and a `retire` by name takes
+the agent all the same. `doctor`'s `stale` recommendation reads the whole list, and
 so does a `seat` finding before it proposes a retire. The `task.ended` rule leaves the tree's
 counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
 open tasks (the review task closes after the post), and takes any unanswered tell. A handoff of a
@@ -1922,7 +1946,14 @@ lookup runs again right before the retire closes a pane. A person's `retire` and
 `review.recorded` rule do not ask it.
 Only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
-does (#913) — the same locked retire, which stops on uncommitted work and rings the lead, and once it
+does (#913) — the same locked retire, which stops on uncommitted work and rings the lead. A retire
+a rule asked also stops, before any pane closes, on a HEAD with commits on no remote that no merged
+PR holds, a local branch or not (#2215; a reviewer's HEAD its remote advertises counts as on it);
+a push or the merge ends that, and a `retire` by name is judged as before. In a repository that names
+no remote nothing can be pushed: there the rule takes only a HEAD that the branch of the main checkout
+holds, by ancestry or by content (a squash), and a commit on a local branch alone is refused; a
+merge into that branch ends it. A squash made by hand on a remote
+with no forge holds no sha the retire knows, so it is refused: push, or `retire` by name. Once it
 removed the agent the lead hears `INFO` what it did. An `idle.auto_retire` ask an older binary
 already wrote is still served, on the bound it was judged by. A `DONE` alone does not finish it: agents send `DONE` for one step
 of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
@@ -4031,7 +4062,12 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    failed job in it. A finished run's jobs never change, so the tick keeps them in `ci-jobs.json`
    beside its snapshot, by run and attempt, and only what it last asked for. Jobs not read, and a
    list of 50 with no green run, are said: by the tick on stderr, by the merge in its output.
-   The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, and a
+   The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, or one that no
+   red workflow concerns (#2254): the workflow file of that name on the base has `paths` on both `push` and
+   `pull_request`, and neither matches a file of `base...head` (both names of a rename). Anything not known holds:
+   no filter, `paths-ignore`, a pattern other than a literal or `dir/**`, an unreadable or doubled file, no file or 300
+   and more listed, a change under `.github/`. The merge says each red it goes past. A refusal names a newer
+   unfinished run that may clear the red. A
    list that cannot be read refuses. Without a `gate` none of this applies. The coordinator tick
    (with `prs` on) reads the same of the default branch of each connected repository whose
    effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
@@ -4120,7 +4156,7 @@ dir).
   batch at this head. Each PR left out is printed with why. It needs a `[merge] gate` and no
   `up_to_date`. With `--only`, the PRs it names and no other, under the same rules.
 - **Order:** `Fixes-main` first, then as `--only` names them, else the oldest READY. While the base
-  is red only its fix, alone. The one PR that changes a built file goes last, under `--only` too
+  is red, one fix of it and the PRs no red workflow concerns (#2254). The one PR that changes a built file goes last, under `--only` too
   (the command says so): rebuilt, it waits for its new head's checks with nothing behind it. A
   batch's merge reads the base's CI right before `gh pr merge`, and earlier only before a push.
   A PR that changes `.github/`, `scripts/merge-gate*`, `scripts/lint-agents.sh` or

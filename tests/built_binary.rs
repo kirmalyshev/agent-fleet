@@ -1389,6 +1389,57 @@ fn a_tell_is_read_only_once_the_transcript_shows_it_whatever_command_looks() {
     }
 }
 
+/// #2247: the last line of `read`, stderr in the same stream, names every tell it marked, and
+/// `read --again` shows their texts again and writes nothing.
+#[test]
+fn a_cut_read_still_names_its_tells_and_shows_them_again() {
+    use std::io::Read as _;
+    let fleet = ReviewHub::start(&[]);
+    let me = "agent:h/s/me";
+    for (n, name) in [(1, "me"), (2, "lead")] {
+        let up = serde_json::json!({
+            "agent": format!("agent:h/s/{name}"), "host": "h", "kind": "claude", "state": "working",
+        });
+        fleet.post(n, "host:h", "agent.up", up, None);
+    }
+    for (n, kind) in [(11, "GO"), (12, "INFO")] {
+        let sent = serde_json::json!({
+            "to": me, "kind": kind, "ref": "o/r#1", "text": format!("tell number {n}"),
+        });
+        fleet.post(n, "agent:h/s/lead", "msg.sent", sent, None);
+    }
+    // Both streams in one pipe, as `2>&1` gives an agent.
+    let run = |args: &[&str]| {
+        let (mut rx, tx) = std::io::pipe().unwrap();
+        let mut c = fleet.cli();
+        c.args(["--as", me])
+            .args(args)
+            .stdout(tx.try_clone().unwrap())
+            .stderr(tx);
+        let mut child = c.spawn().unwrap();
+        drop(c);
+        let mut out = String::new();
+        rx.read_to_string(&mut out).unwrap();
+        assert!(child.wait().unwrap().success(), "{out}");
+        out
+    };
+    let first = run(&["read"]);
+    assert_eq!(
+        first.lines().last().unwrap(),
+        "marked read: 2 tells: lead GO o/r#1, lead INFO o/r#1. See them again: \
+         agent-fleet read --again",
+        "{first}"
+    );
+    let before = fleet.state()["mail"].clone();
+    let again = run(&["read", "--again"]);
+    assert!(
+        again.contains("tell number 11") && again.contains("tell number 12"),
+        "{again}"
+    );
+    assert!(!again.contains("msg.read"), "{again}");
+    assert_eq!(fleet.state()["mail"], before);
+}
+
 /// #1415: `ask` refuses a long question before anything is raised, and says where the rest goes.
 #[test]
 fn ask_refuses_a_question_over_300_characters() {

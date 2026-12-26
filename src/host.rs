@@ -279,6 +279,12 @@ pub(crate) struct Host {
     /// Since when the hub's event stream is followed; `None` while it is not. A hub cannot be
     /// stopped, restored or changed for another without ending it (`disk::Listed`).
     stream: Mutex<Option<Instant>>,
+    /// The server that last listed the agent of each pane: the only one whose close of that
+    /// pane counts (#2215).
+    pane_servers: Mutex<HashMap<String, crate::mux::ServerId>>,
+    /// Test: how often the panes are re-read, when not `presence`'s own interval.
+    #[cfg(test)]
+    pub(crate) slow_reread: Mutex<Option<Duration>>,
     /// Events folded into the view so far (#1245): the start's fold watchdog reads it, so a
     /// long fold that moves is never taken for a hang.
     folded: std::sync::atomic::AtomicU64,
@@ -692,6 +698,9 @@ impl Host {
             health_at: Mutex::default(),
             health_step: Mutex::new("waiting for its first tick"),
             stream: Mutex::new(None),
+            pane_servers: Mutex::default(),
+            #[cfg(test)]
+            slow_reread: Mutex::default(),
             folded: Default::default(),
             versions: Default::default(),
             rejects: Mutex::default(),
@@ -3999,6 +4008,8 @@ pub(crate) mod tests {
         pub(super) keys: Mutex<Vec<(String, Value)>>,
         /// `agent.rename` answers with an error.
         pub(super) refuse_rename: Mutex<bool>,
+        /// The panes `pane.get` no longer has.
+        pub(super) closed_panes: Mutex<HashSet<String>>,
         /// `workspace.get`: id -> label; absent answers `workspace_not_found`.
         pub(super) workspaces: Mutex<HashMap<String, String>>,
         /// The `(workspace_id, label)` of each `workspace.rename`.
@@ -4253,6 +4264,18 @@ pub(crate) mod tests {
                             )
                             .await
                             .unwrap();
+                        }
+                        "pane.get" => {
+                            let pane = req["params"]["pane_id"].as_str().unwrap_or_default();
+                            let answer = if fake.closed_panes.lock().unwrap().contains(pane) {
+                                json!({ "id": "fleet", "error": {
+                                    "code": "pane_not_found", "message": "no such pane" } })
+                            } else {
+                                json!({ "id": "fleet", "result": { "pane": { "pane_id": pane } } })
+                            };
+                            wr.write_all(format!("{answer}\n").as_bytes())
+                                .await
+                                .unwrap();
                         }
                         m => panic!("unexpected herdr call {m}"),
                     }
