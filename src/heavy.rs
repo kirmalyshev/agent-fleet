@@ -29,6 +29,8 @@ const POLL: std::time::Duration = std::time::Duration::from_secs(5);
 const ADMIT_EVERY_S: i64 = 60;
 /// The gap with at least half of the memory available: a job more is no risk there (#2224).
 const ADMIT_EVERY_ROOMY_S: i64 = 20;
+/// How long the oldest waiter, with room for it, leaves its turn to the one picked ahead of it.
+const PASSED_OVER_S: i64 = 60;
 /// A waiter this old goes under the memory floor while no heavy job runs, so a machine that
 /// stays short of memory still works through its queue.
 const RELEASE_AFTER_S: i64 = 15 * 60;
@@ -186,6 +188,9 @@ pub(crate) struct Waiter<'a> {
     /// The admitted job's `AGENT_FLEET_HEAVY` value, kept on its running mark: a `run --heavy`
     /// started inside the job carries it and runs at once (`inside`).
     pub token: &'a str,
+    /// Since when this waiter, the oldest, has had room and seen another picked ahead of it,
+    /// and the last admission then: a new one starts the count anew.
+    pub passed: std::cell::Cell<Option<(i64, Option<i64>)>>,
 }
 
 /// Wait for the machine's heavy queue to admit this process, then let `register` start the
@@ -206,6 +211,7 @@ pub fn admit(
         scope,
         cwd,
         token,
+        passed: Default::default(),
     };
     let mut told = false;
     loop {
@@ -255,9 +261,14 @@ pub(crate) fn take(
     } else {
         next(root, &waiting)
     };
-    let Some(mine) = head.filter(|t| t.pid == me.pid) else {
+    let picked = head.is_some_and(|t| t.pid == me.pid);
+    let oldest = waiting.first().filter(|t| t.pid == me.pid);
+    let Some(mine) = waiting.iter().find(|t| t.pid == me.pid) else {
         return Ok(None);
     };
+    if !picked && oldest.is_none() {
+        return Ok(None);
+    }
     let admit = if running(root).is_empty() {
         !low || now.timestamp() - mine.at >= RELEASE_AFTER_S
     } else {
@@ -269,7 +280,21 @@ pub(crate) fn take(
             })
     };
     if !admit {
+        me.passed.set(None);
         return Ok(None);
+    }
+    // The one picked may run a binary that goes by age alone, or be stopped: it would never
+    // take the turn, and this one, the oldest, would yield to it for good.
+    if !picked {
+        let last = last_admission(root);
+        let since = match me.passed.get() {
+            Some((since, then)) if then == last => since,
+            _ => now.timestamp(),
+        };
+        me.passed.set(Some((since, last)));
+        if now.timestamp() - since < PASSED_OVER_S {
+            return Ok(None);
+        }
     }
     if low {
         eprintln!(
@@ -737,6 +762,7 @@ mod tests {
             scope,
             cwd,
             token: "t",
+            passed: Default::default(),
         }
     }
 
@@ -781,6 +807,66 @@ mod tests {
         // While one gate runs, the other waits its turn by age.
         assert!(!pass(root, &w[3], GATE, &jobs[3], calm(), 1200));
         assert!(pass(root, &w[1], "b", &jobs[1], calm(), 1200));
+    }
+
+    /// A waiter of an older binary takes its turn only as the oldest, so here it never asks:
+    /// the oldest, which knows the gate goes first, must not yield to it for good.
+    #[test]
+    fn the_oldest_waiter_stops_yielding_to_one_that_does_not_take_its_turn() {
+        const GATE: &str = "agent-fleet merge x";
+        // An ordinary oldest before an older binary's gate; then, after a gate, a gate before
+        // an older binary's ordinary waiter.
+        for (first, second, after_gate) in [("a", GATE, false), (GATE, "b", true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let (old, older_binary, job) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
+            enqueue(root, old.pid(), first, "/w", at(100)).unwrap();
+            enqueue(root, older_binary.pid(), second, "/w", at(200)).unwrap();
+            if after_gate {
+                std::fs::write(after_gate_path(root), "").unwrap();
+            }
+            let me = waiter(old.pid(), first, "/w");
+            let pid = job.pid();
+            let look = |s: i64| {
+                take(root, &rule(), &me, &calm, &mut || Ok(pid), &|| at(s))
+                    .unwrap()
+                    .is_some()
+            };
+            assert!(!look(1000), "{first}");
+            assert!(!look(999 + PASSED_OVER_S), "{first}");
+            assert!(look(1000 + PASSED_OVER_S), "{first}");
+        }
+    }
+
+    #[test]
+    fn an_admission_starts_the_count_of_the_passed_over_waiter_anew() {
+        const GATE: &str = "agent-fleet merge x";
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (old, gate, other, job) = (
+            Sleeper::new(),
+            Sleeper::new(),
+            Sleeper::new(),
+            Sleeper::new(),
+        );
+        enqueue(root, old.pid(), "a", "/w", at(100)).unwrap();
+        enqueue(root, gate.pid(), GATE, "/w", at(200)).unwrap();
+        // A job runs, so `last` stands.
+        std::fs::create_dir_all(dir(root).join("running")).unwrap();
+        let text = mark(other.pid(), "s", "/w", at(1), "t");
+        std::fs::write(dir(root).join("running").join("1"), text).unwrap();
+        let me = waiter(old.pid(), "a", "/w");
+        let pid = job.pid();
+        let look = |s: i64| {
+            take(root, &rule(), &me, &calm, &mut || Ok(pid), &|| at(s))
+                .unwrap()
+                .is_some()
+        };
+        assert!(!look(1000));
+        // Another job was admitted between two looks.
+        std::fs::write(dir(root).join("last"), "900\n").unwrap();
+        assert!(!look(1000 + PASSED_OVER_S));
+        assert!(look(1000 + 2 * PASSED_OVER_S));
     }
 
     #[test]

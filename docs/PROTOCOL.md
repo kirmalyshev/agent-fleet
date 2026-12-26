@@ -1628,7 +1628,9 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   local, never through the hub: every waiter re-runs the same rule under a flock on
   `heavy.flock`, every 5 s. The oldest live ticket goes first, but for the merge gate (a ticket whose
   command is `agent-fleet merge …`, #2224): with memory free it goes ahead of the others, one at
-  a time, and right after one was admitted the oldest other ticket goes (`heavy.after-gate`). No job is
+  a time, and right after one was admitted the oldest other ticket goes (`heavy.after-gate`). The oldest ticket,
+  passed over for 60 s with room for it, goes all the same: the one picked may run an older binary,
+  which goes only as the oldest, or be stopped. No job is
   admitted while the machine is under the memory floor — less available than the report's floor,
   or, on Linux, swap 90% full or more while less than a quarter of the total is available (old,
   idle pages stay in swap; a machine that cannot say its total counts full swap alone; macOS makes
