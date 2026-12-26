@@ -109,10 +109,11 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut all = Vec::new();
         sources(&root, &mut all);
-        let start = concat!("Command::new(\"system", "ctl\")");
+        // The word, not the call: a caller may hand it to a helper.
+        let word = concat!("\"system", "ctl\"");
         let mut callers: Vec<&str> = all
             .iter()
-            .filter(|(_, text)| text.contains(start))
+            .filter(|(_, text)| text.contains(word))
             .filter_map(|(path, _)| path.split("/src/").last())
             .collect();
         callers.sort();
@@ -146,6 +147,10 @@ mod tests {
             assert!(!slices.contains(&format!("\"{verb}\"")), "{verb}");
         }
         assert_eq!(slices.matches("\"stop\"").count(), 1);
+        // Over the bus it only makes scopes.
+        for call in ["StopUnit", "RestartUnit", "KillUnit"] {
+            assert!(!slices.contains(call), "{call}");
+        }
     }
 
     #[test]
