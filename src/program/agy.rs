@@ -41,7 +41,6 @@ pub(super) const AGY: Program = Program {
         args: Some(args),
         log_flag: Some("--log-file"),
         resume: None,
-        transcript: None,
         resume_word: "--resume",
         command_env: None,
         coordinator: Coordinator::No,

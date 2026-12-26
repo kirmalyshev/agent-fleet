@@ -9,9 +9,6 @@ use anyhow::Result;
 use super::Program;
 use crate::event::Level;
 
-/// Whether `session`'s transcript is under one of `config_dirs`; `None`: not known.
-pub(crate) type Transcript = fn(config_dirs: &[std::path::PathBuf], session: &str) -> Option<bool>;
-
 /// How the fleet starts one program.
 pub(crate) struct Start {
     pub setup: Setup,
@@ -29,9 +26,6 @@ pub(crate) struct Start {
     /// The arguments that take up a session again with those it was started with. `None`: it
     /// cannot be restarted with its conversation kept.
     pub resume: Option<ResumeArgs>,
-    /// Whether a session's transcript is there to resume, under the given config dirs (#2215).
-    /// `None` from it, or no function: not known, and nothing is held for it.
-    pub transcript: Option<Transcript>,
     /// The word before a session's id that resumes it, in a command shown to a person.
     pub resume_word: &'static str,
     pub coordinator: Coordinator,

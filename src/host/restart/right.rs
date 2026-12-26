@@ -96,6 +96,18 @@ pub(in crate::host) enum Outcome {
     Later,
 }
 
+struct PaneHold<'a> {
+    host: &'a Host,
+    pane: &'a str,
+}
+
+impl Drop for PaneHold<'_> {
+    fn drop(&mut self) {
+        let mut r = self.host.restarts.lock().unwrap();
+        r.starting.remove(self.pane);
+    }
+}
+
 enum Look {
     /// It runs with what it was started with.
     Fine,
@@ -322,9 +334,30 @@ impl Host {
         if self.restart_holds(pane) || !self.restarts.lock().unwrap().starting.insert(pane.into()) {
             return not("another start or restart holds its pane");
         }
-        let outcome = self.start_held(agent, pane, &start, about_to_type).await;
-        self.restarts.lock().unwrap().starting.remove(pane);
-        outcome
+        // Lets go also when the caller drops this start half-way.
+        let _hold = PaneHold { host: self, pane };
+        self.start_held(agent, pane, &start, about_to_type).await
+    }
+
+    /// The pane's shell alone in front, and standing in `folder`: `--resume` finds a session
+    /// from anywhere, so a start elsewhere would work in another tree.
+    async fn shell_ready(&self, pane: &str, folder: &str) -> Result<(), String> {
+        if !Path::new(folder).is_dir() {
+            return Err(format!("its folder {folder} is gone"));
+        }
+        if shell_alone(&self.cfg.mux, pane).await != Some(true) {
+            return Err("its pane has no shell alone in front".into());
+        }
+        let shell = self.shell_pid(pane).await;
+        let at = shell
+            .and_then(|p| crate::platform::cwd(u32::try_from(p).ok()?))
+            .ok_or("where its pane's shell stands cannot be read")?;
+        if crate::scan::real(&at) != crate::scan::real(folder) {
+            return Err(format!(
+                "its pane's shell stands in {at}, not in its folder {folder}"
+            ));
+        }
+        Ok(())
     }
 
     async fn start_held(
@@ -334,10 +367,9 @@ impl Host {
         start: &Start,
         about_to_type: impl FnOnce() -> bool,
     ) -> Outcome {
-        let not = |why: &str| Outcome::NotTyped(why.to_string());
         // Nothing is typed into a program.
-        if shell_alone(&self.cfg.mux, pane).await != Some(true) {
-            return not("its pane has no shell alone in front");
+        if let Err(why) = self.shell_ready(pane, &start.cwd).await {
+            return Outcome::NotTyped(why);
         }
         if let Err(e) = crate::lean::refresh_status_line(&start.settings) {
             eprintln!("agent-fleet host: start of {agent}: status line: {e:#}");
@@ -346,8 +378,15 @@ impl Host {
         {
             return Outcome::NotTyped(why);
         }
+        // Again, right before the line: the setup takes seconds, and the multiplexer or a
+        // person may have started the program meanwhile.
+        if let Err(why) = self.shell_ready(pane, &start.cwd).await {
+            return Outcome::NotTyped(why);
+        }
         if !about_to_type() {
-            return not("it could not be written down that it is about to be typed");
+            return Outcome::NotTyped(
+                "it could not be written down that it is about to be typed".into(),
+            );
         }
         let plan = start.plan();
         let started = match self.right_start(agent, pane, &plan).await {

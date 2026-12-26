@@ -39,7 +39,6 @@ pub(super) const PROGRAM: Program = Program {
         args: Some(args),
         log_flag: None,
         resume: None,
-        transcript: None,
         resume_word: "--resume",
         command_env: None,
         // It has no flag for a system prompt: the rules open its first message.

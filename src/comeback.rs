@@ -119,7 +119,7 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
         return Cannot(format!("{} cannot resume a session", record.kind));
     }
     if f.transcript == Some(false) {
-        return Cannot("no transcript of its session is found, so it cannot be resumed".into());
+        return Cannot("its session has no transcript (one with no first message yet has none), so it cannot be resumed".into());
     }
     if record.mux != "herdr" {
         return Cannot(format!("on {} a return is not built yet", record.mux));
@@ -327,7 +327,7 @@ mod tests {
             })
         };
         assert!(matches!(said(Some(false), Runs::No), Verdict::Cannot(why)
-            if why.contains("no transcript")));
+            if why.contains("has no transcript")));
         for found in [None, Some(true)] {
             assert_eq!(said(found, Runs::No), Verdict::Back(Way::SamePane));
         }

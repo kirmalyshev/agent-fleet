@@ -555,11 +555,9 @@ impl Host {
     fn files<R>(&self, ask: impl FnOnce(&Files) -> R) -> R {
         let checkouts = self.cfg.checkouts_now().map_err(|e| format!("{e:#}"));
         let sessions = self.sessions.lock().unwrap().clone();
-        let config = self.cfg.config_dir.as_deref();
         ask(&Files {
             data: &self.cfg.data_dir,
-            config,
-            config_dirs: config_dirs(&checkouts, config),
+            config: self.cfg.config_dir.as_deref(),
             checkouts: &checkouts,
             sessions: &sessions,
         })
@@ -576,16 +574,6 @@ struct Files<'a> {
     config: Option<&'a Path>,
     checkouts: &'a Result<BTreeMap<String, PathBuf>, String>,
     sessions: &'a BTreeMap<String, Session>,
-    /// Where transcripts are looked for.
-    config_dirs: Result<Vec<PathBuf>, String>,
-}
-
-fn config_dirs(
-    checkouts: &Result<BTreeMap<String, PathBuf>, String>,
-    config: Option<&Path>,
-) -> Result<Vec<PathBuf>, String> {
-    let paths = checkouts.clone().map(|c| c.into_values().collect());
-    crate::transcripts::config_dirs_here(paths, config)
 }
 
 impl Files<'_> {
@@ -607,22 +595,21 @@ impl Files<'_> {
             Read::Found(r) => Some(r),
             _ => None,
         };
-        let prof = found.and_then(|r| match &r.source {
-            Source::Profile { profile, repo } => Some(match self.checkouts {
-                Ok(c) => profile_checked_in(self.config, c, &r.kind, profile, repo),
-                Err(e) => Err(format!("its profile cannot be read: {e}")),
-            }),
+        let profile = found.and_then(|r| match &r.source {
+            Source::Profile { profile, repo } => match self.checkouts {
+                Ok(c) => profile_checked_in(self.config, c, &r.kind, profile, repo).err(),
+                Err(e) => Some(format!("its profile cannot be read: {e}")),
+            },
             _ => None,
         });
+        // Where its program said it keeps this very session; anything else is not known.
         let transcript = found.and_then(|r| {
-            // None found is not known where the config dir may be one no file names: an
-            // `env_file` can set it, and the coordinator's comes from the shell that started it.
-            let dirs_named = matches!(&prof, Some(Ok(p)) if p.env_file.is_empty());
-            let look = crate::program::Program::of(&r.kind)?.start.transcript?;
-            let found = look(self.config_dirs.as_ref().ok()?, r.fleet_session.as_ref()?);
-            found.filter(|there| *there || dirs_named)
+            let seen = crate::context_snapshot::read_session(self.data, agent)?;
+            let kept = seen
+                .transcript
+                .filter(|_| Some(&seen.session) == r.fleet_session.as_ref())?;
+            kept.try_exists().ok()
         });
-        let profile = prof.and_then(Result::err);
         let seat = match found.map(|r| &r.source) {
             Some(Source::Coordinator) => may_start_coordinator(self.data),
             _ => MayStart::Yes,
@@ -669,7 +656,6 @@ pub(crate) fn would_come_back_now(
     let files = Files {
         data,
         config,
-        config_dirs: config_dirs(&checkouts, config),
         checkouts: &checkouts,
         sessions: &sessions,
     };
@@ -1191,7 +1177,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_with_no_transcript_is_held_unless_its_config_dir_may_be_another() {
+    async fn a_session_is_held_when_the_path_its_program_named_has_no_transcript() {
         let dir = tempfile::tempdir().unwrap();
         let (host, _, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
         let data = host.cfg.data_dir.clone();
@@ -1204,46 +1190,26 @@ mod tests {
                 kind: "claude".into(),
                 origin: Origin::Fleet,
                 fleet_session: Some("s".into()),
-                source: Source::Profile {
-                    profile: "p".into(),
-                    repo: "o/r".into(),
-                },
+                source: Source::Coordinator,
                 mux: "herdr".into(),
                 ..Default::default()
             },
         );
-        let home = crate::tmpdir::base().unwrap();
-        let (config, checkout) = (dir.path().join("config"), dir.path().join("r"));
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::create_dir_all(&checkout).unwrap();
         let state = host.view().unwrap().state.clone();
-        let said = |more: &str| {
-            let toml = format!(
-                "brief = \"b.md\"\n[repos]\n\"o/r\" = {checkout:?}\n\
-                 [profiles.p]\nkind = \"claude\"\n{more}[[rules]]\nprofile = \"p\"\n"
-            );
-            std::fs::write(config.join("fleet.toml"), toml).unwrap();
-            would_come_back_now(&data, Some(&config), "h", &state)
+        let file = dir.path().join("s.jsonl");
+        let said = |session: &str| {
+            let line = json!({ "session_id": session, "transcript_path": file });
+            crate::context_snapshot::store_session(&data, AGENT, &line, || Some(1));
+            host.would_come_back(&state, AGENT, Runs::No, Spot::Taken)
         };
-        let held = "NOT: no transcript of its session is found";
-        let projects = home.join(".claude/projects/-w");
-        // No `projects` dir read: nothing is known.
-        let got = said("");
-        assert!(got.contains("new pane"), "{got}");
-        std::fs::create_dir_all(&projects).unwrap();
-        let got = said("");
-        assert!(got.contains(held), "{got}");
-        // An `env_file` may name another config dir.
-        std::fs::create_dir_all(&home).unwrap();
-        let key = home.join("key");
-        std::fs::write(&key, "k").unwrap();
-        std::fs::set_permissions(&key, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .unwrap();
-        let got = said("env_file = { K = \"~/key\" }\n");
-        assert!(got.contains("new pane"), "{got}");
-        std::fs::write(projects.join("s.jsonl"), "").unwrap();
-        let got = said("");
-        assert!(got.contains("new pane"), "{got}");
+        let none = Verdict::Cannot(
+            "its session has no transcript (one with no first message yet has none), so it cannot be resumed".into(),
+        );
+        assert_eq!(said("s"), none);
+        // A path said for another session says nothing of this one (the moved name holds it).
+        assert_ne!(said("other"), none);
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(said("s"), Verdict::Back(Way::NewPane));
     }
 
     #[test]
