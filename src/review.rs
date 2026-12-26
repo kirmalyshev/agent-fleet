@@ -2343,10 +2343,12 @@ mod tests {
                 up("agent:h/s/dv-7", AgentState::Working),
             );
             tell(&mut s, "READY", "o/r#12", SHA);
-            oks(&s, &repos(TOML, None)).len()
+            due(&s, "h", "s", &repos(TOML, None))
         };
-        assert_eq!(asked("gone from herdr"), 1);
-        assert_eq!(asked("pane closed"), 0);
+        let lost = asked("gone from herdr");
+        assert!(matches!(lost[..], [Ok(_)]), "{lost:?}");
+        let closed = asked("pane closed");
+        assert!(!closed.iter().any(Result::is_ok), "{closed:?}");
     }
 
     /// #569: no new worktree for review. The reviewer opens in the tree its author's spawn
