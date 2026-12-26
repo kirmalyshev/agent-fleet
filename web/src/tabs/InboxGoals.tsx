@@ -8,11 +8,12 @@ import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
 import {Link} from '@astryxdesign/core/Link';
 import {List, ListItem} from '@astryxdesign/core/List';
+import {Selector} from '@astryxdesign/core/Selector';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {ChevronRight, Target} from 'lucide-react';
 import type {GivenGoal, GoalsBoard, InboxWait} from '../goals.ts';
 import {ago, brief, goalAddress, short} from '../goalsView.ts';
-import {Accept, Reword, type Wording} from './GoalActs.tsx';
+import {Accept, Failed, Foot, Reword, usePress, Window, type Wording} from './GoalActs.tsx';
 import {Dim, Shape, Words} from './goalParts.tsx';
 
 const Bold = ({children}: {children: string}) => <span style={{color: 'var(--color-text-orange)', fontWeight: 600}}>{children}</span>;
@@ -92,11 +93,30 @@ export function GoalsInbox({goals, token, now}: {goals: GoalsBoard; token: strin
   );
 }
 
+/** Where a sent text belongs: under a goal that is there, a new one of its own, or none. */
+function MoveGiven({given, at, goals, token, onClose}: {given: {id: string; text: string}; at: GivenGoal; goals: GoalsBoard; token: string; onClose: () => void}) {
+  const options = [
+    ...goals.rows.filter(r => r.id !== at.id).map(r => ({value: r.id, label: `${r.project}: ${r.text}`})),
+    // A new goal in the project it is new in already would be the same again.
+    ...goals.projects.filter(p => !at.isNew || p.name !== at.project).map(p => ({value: `new ${p.name}`, label: `New goal in ${p.name}`})),
+    {value: 'none', label: 'No goal'},
+  ];
+  const [to, setTo] = useState(options[0].value);
+  const press = usePress(token);
+  return (
+    <Window title="Move" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={onClose} press={press} label="Move" onPress={() => void press.send({do: 'given', given: given.id, to: to === 'none' ? 'none' : to.startsWith('new ') ? {new: to.slice(4)} : {goal: to}}, onClose)} /></>}>
+      <Words>{given.text}</Words>
+      <Selector label="Where it belongs" value={to} onChange={setTo} options={options} />
+    </Window>
+  );
+}
+
 /** Under a sent text: the goal it came to. */
-export function GivenGoalLine({goal, token}: {goal: GivenGoal; token: string}) {
+export function GivenGoalLine({given, goal, goals, token}: {given: {id: string; text: string}; goal: GivenGoal; goals: GoalsBoard; token: string}) {
   const {isMobile} = useAppShellMobile();
-  const [isReword, setReword] = useState(false);
+  const [open, setOpen] = useState<'reword' | 'move' | null>(null);
   const wording: Wording = {id: goal.id, phase: 'open', words: {version: goal.version, text: goal.text, known: goal.known}};
+  const size = isMobile ? ('md' as const) : ('sm' as const);
   return (
     <HStack gap={2} vAlign="center" wrap="wrap" style={{paddingInlineStart: 'var(--spacing-4)'}}>
       <Icon icon={Target} size="sm" color="secondary" />
@@ -106,8 +126,10 @@ export function GivenGoalLine({goal, token}: {goal: GivenGoal; token: string}) {
           <Link href={goalAddress(goal.id)} color="primary">{goal.text}</Link>
         </Text>
       </StackItem>
-      {goal.isNew && <Button size={isMobile ? 'md' : 'sm'} variant="secondary" label="Reword" onClick={() => setReword(true)} />}
-      {isReword && <Reword goal={wording} token={token} onClose={() => setReword(false)} />}
+      {goal.isNew && <Button size={size} variant="secondary" label="Reword" onClick={() => setOpen('reword')} />}
+      <Button size={size} variant="secondary" label="Move" onClick={() => setOpen('move')} />
+      {open === 'reword' && <Reword goal={wording} token={token} onClose={() => setOpen(null)} />}
+      {open === 'move' && <MoveGiven given={given} at={goal} goals={goals} token={token} onClose={() => setOpen(null)} />}
     </HStack>
   );
 }

@@ -422,3 +422,21 @@ test('a task taken off its goal leaves the focus on the next one', () =>
     await until(tab, () => true);
     assert.match(await tab.evaluate(async () => (await new Promise(done => setTimeout(done, 50)), document.activeElement?.getAttribute('aria-label') ?? document.activeElement?.textContent ?? '')), /^Goal of /);
   }));
+
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`a sent text is moved from its goal to none, and the hub’s words are shown when it will not, on ${name}`, () =>
+    at('inbox', size, async (tab, sent, answer) => {
+      board = {...board, given: {...board.given!, sent: [{id: 't1', press: 'p1', text: 'People should be able to send things back', since: new Date().toISOString(), state: 'read', goal: {id: CHECKOUT, project: 'storefront', text: WORDS, version: 1, isNew: false}}]}};
+      await tab.getByRole('button', {name: 'Move', exact: true}).click();
+      await fits(tab);
+      await tab.getByRole('dialog').getByRole('combobox').click();
+      await tab.getByRole('option', {name: 'No goal'}).click();
+      answer(409, {error: 'it is under no goal', now: new Date().toISOString()});
+      await tab.getByRole('dialog').getByRole('button', {name: 'Move', exact: true}).click();
+      await tab.getByText('it is under no goal', {exact: false}).waitFor();
+      assert.deepEqual(without(sent[0]), {do: 'given', given: 't1', to: 'none'});
+      answer(200, {now: new Date().toISOString()});
+      await tab.getByRole('dialog').getByRole('button', {name: 'Move', exact: true}).click();
+      await tab.getByRole('dialog').waitFor({state: 'detached'});
+    }, /409/));
+}

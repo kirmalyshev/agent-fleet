@@ -27,6 +27,6 @@ export function useInboxGoals(board: Board, token: string, skew: number) {
     /** Things on goals that wait for the person. */
     waiting: goals?.waiting.length ?? 0,
     sections: !goals || !count ? null : late ? <late.GoalsInbox goals={goals} token={token} now={Date.now() + skew} /> : <Loading what="Goals" error={error} />,
-    under: (given: Given) => (given.goal && late ? <late.GivenGoalLine goal={given.goal} token={token} /> : null),
+    under: (given: Given) => (given.goal && late ? <late.GivenGoalLine given={given} goal={given.goal} goals={goals!} token={token} /> : null),
   };
 }
