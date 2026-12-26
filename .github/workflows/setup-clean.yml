@@ -13,6 +13,9 @@ on:
     - scripts/homebrew-formula.sh
     - scripts/setup-brew.sh
     - scripts/setup-e2e.sh
+    - scripts/setup-service-e2e.sh
+    - src/platform.rs
+    - src/platform/**
     - src/cli/onboard.rs
     - src/cli/onboard/**
 
@@ -44,6 +47,23 @@ jobs:
         docker run --rm -v "$GITHUB_WORKSPACE:/src:ro" homebrew/ubuntu24.04:latest sh -c '
           sudo apt-get update -qq >/dev/null 2>&1; sudo apt-get install -y -qq python3 >/dev/null
           brew update -q >/dev/null && /src/scripts/setup-brew.sh /src/target/debug/agent-fleet'
+
+  # `setup --service` under a real systemd, in a container that the script makes itself (#1901).
+  services:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+    - uses: ./.github/actions/rust-cache
+      timeout-minutes: 5
+      continue-on-error: true
+    - name: Build
+      timeout-minutes: 20
+      run: cargo build
+    - name: services, a restart and --remove
+      timeout-minutes: 15
+      run: scripts/setup-service-e2e.sh target/debug/agent-fleet
 
   # By hand only: GitHub often has no Apple Silicon runner to give (twice in a row for #1953),
   # and a check that waits for one fails with no step run.

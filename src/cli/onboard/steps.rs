@@ -29,6 +29,7 @@ use crate::state::State;
 use crate::{agent_id, kill, lean, rotate, setup};
 
 /// What a person gives on the command line in place of an answer.
+#[derive(Default)]
 pub(crate) struct Answers {
     pub repo: Option<String>,
     pub checkout: Option<PathBuf>,
@@ -470,10 +471,10 @@ fn session_of(
         MuxKind::Herdr => agent_id::session_here(|k| std::env::var(k).ok()),
         _ => None,
     };
-    // tmux's agents learn the session from fleet.toml alone.
-    let record = match kind {
-        MuxKind::Tmux if made.session.is_empty() => setup::named_session(dir).unwrap_or_default(),
-        _ => made.session.clone(),
+    // Spawns go by the session fleet.toml names, and tmux's agents learn it from there alone.
+    let record = match made.session.is_empty() {
+        true => setup::named_session(dir).unwrap_or_default(),
+        false => made.session.clone(),
     };
     session::of(
         answers.session.as_deref(),
@@ -632,7 +633,7 @@ fn model_of(args: &[String]) -> Option<&str> {
 fn say_model(dir: &Path, on: &str) {
     say(note(format!(
         "the coordinator runs on {on}; to change it, set `model` under `[coordinator]` in \
-         {}/fleet.toml",
+         {}/fleet.toml: it counts from the coordinator's next start",
         dir.display()
     )));
 }
@@ -1456,6 +1457,17 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_session_fleet_toml_names_is_used_on_herdr_too() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("fleet.toml"), "session = \"y\"\n").unwrap();
+        for kind in [MuxKind::Herdr, MuxKind::Tmux] {
+            let (answers, made) = (Answers::default(), Made::default());
+            let got = session_of(dir.path(), &answers, &made, None, kind, "tea");
+            assert_eq!(got, "y", "{kind:?}");
+        }
+    }
 
     #[test]
     fn the_coordinator_gets_the_strongest_profile_not_the_first_by_name() {
