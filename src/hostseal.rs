@@ -244,13 +244,20 @@ pub fn unit_text(
     for a in host_args {
         words.push(quote(a)?);
     }
+    // Homebrew's programs, this one among them, are under its own prefix.
+    let brew = exe
+        .strip_suffix("/opt/agent-fleet/bin/agent-fleet")
+        .map_or_else(String::new, |prefix| format!("{prefix}/bin:"));
     let path = quote(&format!(
-        "PATH={home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+        "PATH={brew}{home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
     ))?;
+    // With tmux the host starts the tmux server, so that server is in the unit's control group.
+    // By default systemd ends the whole group on a stop, failure or restart (self-update is one),
+    // and every agent in tmux with it.
     Ok(format!(
         "[Unit]\nDescription=agent-fleet host (sealed token)\nAfter=network-online.target\n\n\
          [Service]\nExecStart={}\nEnvironment={path}\n\
-         Restart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
+         Restart=on-failure\nRestartSec=2\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n",
         words.join(" ")
     ))
 }
@@ -327,7 +334,7 @@ pub fn install(user: &str, token_file: &Path, hub: &str, host_args: &[String]) -
     }
     let (uid, _, home) = lookup(user)?;
     let token = read_source(token_file, uid)?;
-    let exe = std::env::current_exe()?;
+    let exe = crate::cmdline::this_exe()?;
     let launcher = Path::new(LAUNCHER);
     let unit = unit_text(
         LAUNCHER,
@@ -418,6 +425,13 @@ mod tests {
     }
 
     #[test]
+    fn a_homebrew_units_path_holds_its_prefix() {
+        let exe = "/b/opt/agent-fleet/bin/agent-fleet";
+        let u = unit_text(LAUNCHER, exe, "me", "/h", "http://127.0.0.1:7777", &[]).unwrap();
+        assert!(u.contains("PATH=/b/bin:/h/.cargo/bin:"), "{u}");
+    }
+
+    #[test]
     fn the_unit_runs_the_root_launcher_pins_the_hub_and_quotes() {
         let u = unit_text(
             LAUNCHER,
@@ -438,5 +452,13 @@ mod tests {
             "the launcher drops privileges, not systemd"
         );
         assert!(quote("a\nb").is_err());
+    }
+
+    #[test]
+    fn a_restart_of_the_sealed_unit_leaves_the_agents_in_tmux() {
+        let u = unit_text(LAUNCHER, "/h/agent-fleet", "me", "/h", "http://h:1", &[]).unwrap();
+        // The host starts the tmux server: under systemd's default it would end with the unit.
+        let service = u.split("[Service]").nth(1).unwrap();
+        assert!(service.contains("\nKillMode=process\n"), "{u}");
     }
 }

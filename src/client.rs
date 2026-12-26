@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
-use rustix::fs::{FlockOperation, flock};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -61,11 +61,17 @@ impl Paths {
         if !valid_instance_name(instance) {
             bail!("instance names are letters, digits, - and _: {instance:?}");
         }
+        let paths = Self::resolve(instance)?;
+        std::fs::create_dir_all(&paths.dir)?;
+        Ok(paths)
+    }
+
+    /// `from_env` without creating the directory: for naming a file in it.
+    pub fn resolve(instance: &str) -> Result<Self> {
         let dir = match std::env::var_os("AGENT_FLEET_HOME") {
             Some(d) => PathBuf::from(d),
             None => instance_dir(&Self::base()?, instance),
         };
-        std::fs::create_dir_all(&dir)?;
         Ok(Self { dir })
     }
 
@@ -145,7 +151,8 @@ impl Paths {
         out
     }
 
-    /// The hub this instance uses: what `agent-fleet hub` last wrote here, or the local default.
+    /// The hub this instance uses, one URL or a list (`Client::new`): what `agent-fleet hub` last
+    /// wrote here, or the local default.
     pub fn hub_url(&self) -> String {
         std::fs::read_to_string(self.hub_file())
             .ok()
@@ -233,17 +240,6 @@ pub fn write_new_token(path: &Path) -> Result<String> {
     Ok(hex)
 }
 
-/// Holds an flock until dropped, then unlocks it outright. Closing the file is not enough: a
-/// child that another thread forked meanwhile shares the open file and keeps the lock until it
-/// execs, so the next flush would wrongly see a replay in progress.
-pub(crate) struct Held(pub(crate) File);
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let _ = flock(&self.0, FlockOperation::Unlock);
-    }
-}
-
 /// Appends `line` and syncs it. A writer killed mid-line leaves a tail with no newline; start
 /// on a fresh line so this one is not glued onto it.
 fn append_line(path: &Path, line: &str) -> Result<()> {
@@ -271,9 +267,130 @@ fn append_line(path: &Path, line: &str) -> Result<()> {
 /// How long ordinary writes spool without asking the hub after a post got no answer.
 const COOLDOWN: Duration = Duration::from_secs(60);
 
+/// How much later each next URL of a list is tried: an address that takes packets and never
+/// answers costs a command this, not a connect timeout.
+const NEXT_HUB_AFTER: Duration = Duration::from_millis(250);
+
+/// How long a post waits for the hub's answer before the event goes to the spool.
+const POST_TIMEOUT: Duration = Duration::from_secs(10);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_POST: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn post_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_POST.get() {
+        return short;
+    }
+    POST_TIMEOUT
+}
+
+/// How long a URL of a list has to answer a probe, which costs a hub next to nothing. One that
+/// connects and stays silent is a hub that hangs, or one still reading its log.
+///
+/// It ends clearly after `CONNECT_LIMIT`: were the two equal, the probe's own limit would end one
+/// to an address that drops packets, which would then pass for a silent hub (#1480).
+const PROBE_LIMIT: Duration = Duration::from_secs(4);
+
+/// How long connecting may take.
+const CONNECT_LIMIT: Duration = Duration::from_secs(3);
+
+/// The hub's URLs, in the order to try them (#1427): one hub at several addresses.
+struct Hubs {
+    urls: Vec<String>,
+    pick: std::sync::Mutex<Pick>,
+}
+
+#[derive(Default)]
+struct Pick {
+    /// The URL in use, kept until a request to it fails.
+    now: Option<usize>,
+    /// The URL last said to be in use. Until one is said, that is the first.
+    said: usize,
+}
+
+impl Hubs {
+    /// A comma-separated list, or one URL. Never empty: an empty one fails at the first request.
+    fn parse(list: &str) -> Self {
+        let mut urls: Vec<String> = list
+            .split(',')
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if urls.is_empty() {
+            urls.push(String::new());
+        }
+        Self {
+            urls,
+            pick: Default::default(),
+        }
+    }
+
+    /// Uses URL `i` from now on. Returns what to log when that is a change.
+    fn picked(&self, i: usize) -> Option<String> {
+        let mut pick = self.pick.lock().unwrap();
+        pick.now = Some(i);
+        let before = std::mem::replace(&mut pick.said, i);
+        (before != i).then(|| format!("now using hub {} (was {})", self.urls[i], self.urls[before]))
+    }
+
+    /// A request to URL `i` failed: the next one looks for a hub again. A late failure of a URL
+    /// already left changes nothing.
+    fn failed(&self, i: usize) {
+        let mut pick = self.pick.lock().unwrap();
+        if pick.now == Some(i) {
+            pick.now = None;
+        }
+    }
+}
+
+/// A hub writes its log at least this often: each host reports every minute.
+const LOG_FRESH: Duration = Duration::from_secs(10 * 60);
+
+/// Whether a hub runs on the log `db`: the file, or its write-ahead log, changed within
+/// `LOG_FRESH`. A hub that moved to another machine leaves its log behind.
+fn hub_runs_on(db: &Path) -> bool {
+    [db.to_path_buf(), db.with_extension("db-wal")]
+        .iter()
+        .filter_map(|f| std::fs::metadata(f).ok()?.modified().ok())
+        // A time ahead of the clock is a write just now.
+        .any(|t| t.elapsed().is_ok_and(|age| age < LOG_FRESH) || t.elapsed().is_err())
+}
+
+/// Whether a hub's URL is written as this machine's: `localhost`, `127.0.0.0/8` or `::1`. The
+/// near end of a tunnel is too (`hub_runs_on` tells them apart).
+fn on_this_machine(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    url.host_str().is_some_and(|h| {
+        let ip = h.trim_start_matches('[').trim_end_matches(']').parse();
+        h == "localhost" || ip.is_ok_and(|ip: std::net::IpAddr| ip.is_loopback())
+    })
+}
+
+/// The URL a request goes to.
+struct Target {
+    i: usize,
+    /// It took the token, now or when it was picked. Otherwise it is only the likeliest one, and
+    /// looking again at once finds nothing better.
+    ours: bool,
+    /// Every URL of the list refused the token.
+    all_refused: bool,
+}
+
+/// Whether `r` is an answer a hub gives, not a web server's that has its address now: a hub
+/// speaks JSON and event streams to a client.
+fn from_hub(r: &reqwest::Response) -> bool {
+    r.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("application/json") || t.starts_with("text/event-stream"))
+}
+
 #[derive(Clone)]
 pub struct Client {
-    base: String,
+    hubs: std::sync::Arc<Hubs>,
     token: String,
     http: reqwest::Client,
     spool: PathBuf,
@@ -314,6 +431,17 @@ pub struct Verdict {
     pub why: String,
 }
 
+/// What a hub's address gave ([`Client::hub_says`]).
+pub(crate) enum HubSays {
+    State(Box<State>),
+    /// Nothing answers.
+    Down,
+    /// Something that is not this instance's hub: it refuses the token or is no hub.
+    Foreign,
+    /// A hub that answers with an error, or a state this binary cannot read.
+    Error(String),
+}
+
 /// A non-success answer from the hub. On POST it is a verdict on the event (400, 403, 409, 413,
 /// 415, 422 with an error body) and is not retried; on GET it is any non-2xx status.
 #[derive(Clone, Debug)]
@@ -330,6 +458,50 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
+/// Reads the hub's state each `poll` until `pick` takes an answer from it, for `limit`. A hub that
+/// refuses the read ends the wait. One that does not answer is asked again, and why is said once
+/// per reason. `Err` inside is the time limit: the hub's last error for the caller's message, or
+/// nothing when the hub answered to the end.
+pub(crate) async fn follow<T, Fut>(
+    fetch: impl Fn() -> Fut,
+    what: &str,
+    poll: Duration,
+    limit: Duration,
+    mut pick: impl FnMut(State) -> Option<T>,
+) -> Result<std::result::Result<T, String>>
+where
+    Fut: Future<Output = Result<State>>,
+{
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut last: Option<String> = None;
+    loop {
+        match fetch().await {
+            Ok(s) => {
+                if let Some(answer) = pick(s) {
+                    return Ok(Ok(answer));
+                }
+                last = None;
+            }
+            Err(e) if e.downcast_ref::<Refused>().is_some() => {
+                bail!("waiting for the {what}: {e:#}");
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                if last.as_deref() != Some(e.as_str()) {
+                    eprintln!("waiting for the {what}: the hub did not answer: {e}");
+                }
+                last = Some(e);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Err(last
+                .map(|e| format!("; the hub's last error: {e}"))
+                .unwrap_or_default()));
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 #[derive(Clone)]
 enum Post {
     Ok {
@@ -342,35 +514,149 @@ enum Post {
 }
 
 impl Client {
+    /// `base` is the hub's URL, or a comma-separated list of them (`Hubs`).
     pub fn new(base: &str, token: String, spool: PathBuf) -> Self {
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(3))
+            .connect_timeout(CONNECT_LIMIT)
             .build()
             .expect("http client");
         Self {
-            base: base.trim_end_matches('/').to_string(),
+            hubs: std::sync::Arc::new(Hubs::parse(base)),
             token,
             http,
             spool,
             cooling_until: Default::default(),
-            post_timeout: Duration::from_secs(10),
+            post_timeout: post_timeout(),
             #[cfg(test)]
             before_spool_append: None,
         }
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base)
+    /// The hub URL requests go to now; the first when none answers.
+    pub(crate) async fn hub_url(&self) -> &str {
+        &self.hubs.urls[self.hub().await.map_or(0, |t| t.i)]
+    }
+
+    /// The URL in use, else the first of the list that answers with this token. With none, the
+    /// likeliest: one that connects and stays silent, else one that answered otherwise; the
+    /// caller's own request then says what is wrong. `Err` when none could be connected to.
+    async fn hub(&self) -> reqwest::Result<Target> {
+        let target = |i, ours, all_refused| Target {
+            i,
+            ours,
+            all_refused,
+        };
+        // Nothing to choose between, so nothing to look for after a failure either.
+        if self.hubs.urls.len() == 1 {
+            return Ok(target(0, false, false));
+        }
+        let now = self.hubs.pick.lock().unwrap().now;
+        if let Some(i) = now {
+            return Ok(target(i, true, false));
+        }
+        let mut probes: futures_util::stream::FuturesUnordered<_> =
+            (0..self.hubs.urls.len()).map(|i| self.probe(i)).collect();
+        // The first URL, in the list's order, of each kind of failure.
+        let first = |seen: Option<usize>, i: usize| Some(seen.map_or(i, |s| s.min(i)));
+        let (mut silent, mut answered, mut refused) = (None, None, 0);
+        let mut dead: Option<(usize, reqwest::Error)> = None;
+        while let Some((i, res)) = probes.next().await {
+            // `None`: the probe's limit ran out, the address connected or not yet given up on.
+            let Some(res) = res else {
+                silent = first(silent, i);
+                continue;
+            };
+            match res {
+                Ok(r) if r.status().is_success() && from_hub(&r) => {
+                    if let Some(line) = self.hubs.picked(i) {
+                        eprintln!("agent-fleet: {line}");
+                    }
+                    return Ok(target(i, true, false));
+                }
+                Ok(r) => {
+                    answered = first(answered, i);
+                    refused += usize::from(r.status() == StatusCode::UNAUTHORIZED);
+                }
+                Err(e) if e.is_connect() => {
+                    if dead.as_ref().is_none_or(|(d, _)| i < *d) {
+                        dead = Some((i, e));
+                    }
+                }
+                Err(_) => silent = first(silent, i),
+            }
+        }
+        match (silent.or(answered), dead) {
+            (None, Some((_, e))) => Err(e),
+            (i, _) => Ok(target(
+                i.unwrap_or(0),
+                false,
+                refused == self.hubs.urls.len(),
+            )),
+        }
+    }
+
+    /// Asks URL `i` for `/schema`: every hub has it, behind the token, and answers it without its
+    /// log's lock.
+    ///
+    /// The limit is ours, not the request's: `timeout` looks at the request before its own clock,
+    /// reqwest at its deadline first. So a machine that stood still past both limits still hears
+    /// that it could not connect, and a dead address does not pass for a silent one (#2144).
+    async fn probe(&self, i: usize) -> (usize, Option<reqwest::Result<reqwest::Response>>) {
+        tokio::time::sleep(NEXT_HUB_AFTER * i as u32).await;
+        let res = self
+            .http
+            .get(format!("{}/schema", self.hubs.urls[i]))
+            .bearer_auth(&self.token)
+            .send();
+        let res = tokio::time::timeout(PROBE_LIMIT, res).await.ok();
+        (i, res)
+    }
+
+    /// Sends the request `build` makes for a hub URL. With a list, a failure, a `401` (a hub is
+    /// there, but another one) or an answer no hub gives leaves that URL. A request no hub took,
+    /// refused so or never connected, goes to the next URL that takes the token.
+    async fn send(
+        &self,
+        build: impl Fn(&str) -> reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let to = |i: usize| build(&self.hubs.urls[i]).bearer_auth(&self.token).send();
+        let target = self.hub().await?;
+        let mut res = to(target.i).await;
+        let untaken = match &res {
+            Ok(r) if r.status() == StatusCode::UNAUTHORIZED => true,
+            Ok(r) if from_hub(r) => return res,
+            // It may have reached the hub through a proxy: not sent twice.
+            Ok(_) => false,
+            Err(e) => e.is_connect(),
+        };
+        self.hubs.failed(target.i);
+        let mut all_refused = target.all_refused;
+        if untaken
+            && target.ours
+            && let Ok(next) = self.hub().await
+        {
+            all_refused = next.all_refused;
+            if next.ours {
+                res = to(next.i).await;
+                if res.is_err() {
+                    self.hubs.failed(next.i);
+                }
+            }
+        }
+        match res {
+            Ok(r) if all_refused && r.status() == StatusCode::UNAUTHORIZED => Ok(every_refused(&r)),
+            res => res,
+        }
     }
 
     async fn post(&self, event: &Value) -> Post {
         let res = self
-            .http
-            .post(self.url("/events"))
-            .bearer_auth(&self.token)
-            .timeout(self.post_timeout)
-            .json(event)
-            .send()
+            .send(|hub| {
+                self.http
+                    .post(format!("{hub}/events"))
+                    .timeout(self.post_timeout)
+                    .json(event)
+            })
             .await;
         let res = match res {
             Ok(r) => {
@@ -383,6 +669,10 @@ impl Client {
             }
         };
         let status = res.status();
+        if status.is_success() && !from_hub(&res) {
+            // Taken for a yes, it would lose the event.
+            return Post::Transient(format!("{status}, but not from a hub"));
+        }
         let body: Value = res.json().await.unwrap_or_default();
         if status.is_success() {
             Post::Ok {
@@ -463,13 +753,14 @@ impl Client {
 
     /// Attaches a picture to the open ask `ask` (#761); never spooled. Returns its name on the hub.
     pub async fn attach_image(&self, ask: &str, bytes: Vec<u8>) -> Result<String> {
+        let bytes = axum::body::Bytes::from(bytes);
         let res = self
-            .http
-            .post(self.url(&format!("/asks/{ask}/images")))
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(60))
-            .body(bytes)
-            .send()
+            .send(|hub| {
+                self.http
+                    .post(format!("{hub}/asks/{ask}/images"))
+                    .timeout(Duration::from_secs(60))
+                    .body(bytes.clone())
+            })
             .await
             .context("hub unreachable")?;
         let status = res.status();
@@ -566,12 +857,8 @@ impl Client {
 
     /// Runs `f` holding the spool lock. Held only for local file work, never across a request.
     fn locked<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.spool.with_extension("lock"))?;
-        flock(&lock, FlockOperation::LockExclusive)?;
-        let _held = Held(lock);
+        let lock = self.spool.with_extension("lock");
+        let _held = crate::lock::lock_blocking_read_only_too(&lock)?;
         f()
     }
 
@@ -599,6 +886,8 @@ impl Client {
     }
 
     fn reject(&self, line: &str, why: &str) -> Result<()> {
+        // `why` holds no quoted value. The rejected file keeps the line alone; a hub's refusal
+        // has its id, status and reason in the verdicts file, an unreadable line nowhere else.
         eprintln!("agent-fleet: moving a spooled event to the rejected file: {why}");
         let mut rej = OpenOptions::new()
             .append(true)
@@ -667,29 +956,18 @@ impl Client {
             if pending == 0 {
                 return Ok((0, None));
             }
-            let flusher = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(self.spool.with_extension("flush"))?;
-            match flock(&flusher, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {
-                    if let Some(line) = &line {
-                        append_line(&self.spool, line)?;
-                    }
-                    Ok((pending, Some(Held(flusher))))
+            // The line goes to the spool either way: this flush sends it, or the one that runs.
+            let flusher = crate::lock::try_lock(&self.spool.with_extension("flush"))?;
+            if let Some(line) = &line {
+                #[cfg(test)]
+                if let Some(hook) = &self.before_spool_append
+                    && flusher.is_none()
+                {
+                    hook();
                 }
-                Err(e) if e == rustix::io::Errno::WOULDBLOCK => {
-                    if let Some(line) = &line {
-                        #[cfg(test)]
-                        if let Some(hook) = &self.before_spool_append {
-                            hook();
-                        }
-                        append_line(&self.spool, line)?;
-                    }
-                    Ok((pending, None))
-                }
-                Err(e) => Err(e.into()),
+                append_line(&self.spool, line)?;
             }
+            Ok((pending, flusher))
         })?;
         if pending == 0 {
             return Ok((Flushed::default(), None));
@@ -728,6 +1006,7 @@ impl Client {
                 }
                 match serde_json::from_str::<Value>(entry) {
                     Err(e) => {
+                        let e = crate::cmdline::without_quoted(&e.to_string());
                         self.reject(entry, &format!("unreadable line: {e}"))?;
                         out.rejected += 1;
                     }
@@ -746,7 +1025,14 @@ impl Client {
                                         why: r.message.clone(),
                                     })?);
                                 }
-                                self.reject(entry, &format!("{} {r}", raw["id"]))?;
+                                let why = format!(
+                                    "{} refused ({}): {}; see {}",
+                                    raw["id"].as_str().unwrap_or("an event without an id"),
+                                    r.status,
+                                    crate::cmdline::without_quoted(&r.message),
+                                    self.spool.with_extension("verdicts.jsonl").display()
+                                );
+                                self.reject(entry, &why)?;
                                 out.rejected += 1;
                             }
                             Post::Transient(why) => {
@@ -788,12 +1074,22 @@ impl Client {
     }
 
     async fn get(&self, path: &str) -> Result<reqwest::Response> {
+        self.get_within(path, Duration::from_secs(10)).await
+    }
+
+    async fn get_within(&self, path: &str, limit: Duration) -> Result<reqwest::Response> {
+        self.get_with(path, limit, |_, r| r).await
+    }
+
+    /// `more` adds to the request, given the URL of the hub it goes to.
+    async fn get_with(
+        &self,
+        path: &str,
+        limit: Duration,
+        more: impl Fn(&str, reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
         let res = self
-            .http
-            .get(self.url(path))
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(10))
-            .send()
+            .send(|hub| more(hub, self.http.get(format!("{hub}{path}")).timeout(limit)))
             .await?;
         if !res.status().is_success() {
             let status = res.status();
@@ -807,8 +1103,76 @@ impl Client {
         Ok(res)
     }
 
+    /// One uploaded file's bytes (#1713).
+    pub async fn file(&self, file: &str) -> Result<Vec<u8>> {
+        let path = format!("/files/{file}");
+        let res = self.get_within(&path, Duration::from_secs(60)).await?;
+        Ok(res.bytes().await?.into())
+    }
+
+    /// Says `host` brings uploaded files to its agents.
+    pub async fn brings_files(&self, host: &str) -> Result<()> {
+        self.get_with("/files", Duration::from_secs(10), |_, r| {
+            r.query(&[("host", host)])
+        })
+        .await
+        .map(drop)
+    }
+
+    /// [`Client::state`], with what kept it from one told apart, for `setup`.
+    pub(crate) async fn hub_says(&self, limit: Duration) -> HubSays {
+        let why = match self.state_within(limit).await {
+            Ok(s) => return HubSays::State(Box::new(s)),
+            Err(e) => e,
+        };
+        if let Some(e) = why.downcast_ref::<reqwest::Error>()
+            && (e.is_connect() || e.is_timeout())
+        {
+            return HubSays::Down;
+        }
+        match why.downcast_ref::<Refused>() {
+            Some(r) if r.status == StatusCode::UNAUTHORIZED => HubSays::Foreign,
+            // A hub says what is wrong in `error`; another program's 404 says nothing there.
+            Some(r) if r.message.is_empty() => HubSays::Foreign,
+            Some(r) => HubSays::Error(r.to_string()),
+            // A state this binary cannot read, or a page that is no hub's.
+            None => match self.get_within("/state", limit).await {
+                Ok(r) if from_hub(&r) => HubSays::Error(format!("{why:#}")),
+                _ => HubSays::Foreign,
+            },
+        }
+    }
+
     pub async fn state(&self) -> Result<State> {
-        let mut state: State = self.get("/state").await?.json().await?;
+        self.state_within(Duration::from_secs(10)).await
+    }
+
+    /// `state`, for a caller that would rather wait for a slow hub than do without it.
+    pub(crate) async fn state_within(&self, limit: Duration) -> Result<State> {
+        // Megabytes: gzip pays over a network and only costs time on this machine (#1664). A hub
+        // that does not know it answers plain. The spool lies beside this instance's hub log.
+        let log = self.spool.with_file_name("hub.db");
+        let zipped = |hub: &str, r: reqwest::RequestBuilder| match on_this_machine(hub)
+            && hub_runs_on(&log)
+        {
+            true => r,
+            false => r.header(ACCEPT_ENCODING, "gzip"),
+        };
+        let res = self.get_with("/state", limit, zipped).await?;
+        let gzip = res
+            .headers()
+            .get(CONTENT_ENCODING)
+            .is_some_and(|e| e == "gzip");
+        let body = res.bytes().await?;
+        let mut state: State = if gzip {
+            let mut plain = Vec::new();
+            flate2::read::GzDecoder::new(&body[..])
+                .read_to_end(&mut plain)
+                .context("unpack the hub's state")?;
+            serde_json::from_slice(&plain)?
+        } else {
+            serde_json::from_slice(&body)?
+        };
         state.read_starts();
         Ok(state)
     }
@@ -817,12 +1181,12 @@ impl Client {
     /// Returns the `ask.answered` id.
     pub async fn answer(&self, ask: &str, answer: &str, approve: bool) -> Result<String> {
         let res = self
-            .http
-            .post(self.url("/board/answer"))
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_secs(10))
-            .json(&serde_json::json!({ "ask": ask, "answer": answer, "approve": approve }))
-            .send()
+            .send(|hub| {
+                self.http
+                    .post(format!("{hub}/board/answer"))
+                    .timeout(Duration::from_secs(10))
+                    .json(&serde_json::json!({ "ask": ask, "answer": answer, "approve": approve }))
+            })
             .await?;
         let status = res.status();
         let body: Value = res.json().await.unwrap_or_default();
@@ -849,6 +1213,54 @@ impl Client {
         Ok(self.get("/flow").await?.json().await?)
     }
 
+    /// `GET /assess` (#2198): the finished tasks as the log has them, of `repo` or of all.
+    pub async fn assess(&self, repo: Option<&str>) -> Result<Vec<crate::assess::Record>> {
+        let query = repo.map_or_else(String::new, |r| format!("?repo={r}"));
+        Ok(self.get(&format!("/assess{query}")).await?.json().await?)
+    }
+
+    pub async fn disk(&self) -> Result<crate::freed::Report> {
+        Ok(self.get("/disk").await?.json().await?)
+    }
+
+    /// `GET /did` (#2008).
+    pub async fn did(&self) -> Result<crate::did::Report> {
+        Ok(self.get("/did").await?.json().await?)
+    }
+
+    /// `GET /phones/devices` (#1853).
+    pub async fn phones(&self) -> Result<Value> {
+        Ok(self.get("/phones/devices").await?.json().await?)
+    }
+
+    /// A request of the operator's that is no event: sent once, never spooled.
+    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let limit = Duration::from_secs(30);
+        let res = self
+            .send(|hub| {
+                self.http
+                    .post(format!("{hub}{path}"))
+                    .timeout(limit)
+                    .json(body)
+            })
+            .await?;
+        if !res.status().is_success() {
+            let status = res.status();
+            let body: Value = res.json().await.unwrap_or_default();
+            return Err(Refused {
+                status,
+                message: body["error"].as_str().unwrap_or("").to_string(),
+            }
+            .into());
+        }
+        Ok(res.json().await?)
+    }
+
+    /// The schema of the hub's events and state: what that hub knows.
+    pub async fn schema(&self) -> Result<Value> {
+        Ok(self.get("/schema").await?.json().await?)
+    }
+
     pub async fn events_after(&self, after: Option<&str>) -> Result<Vec<Event>> {
         let path = match after {
             Some(id) => format!("/events?after={id}"),
@@ -860,13 +1272,42 @@ impl Client {
     /// The whole log, oldest first: `GET /events` pages (1000 at a time), so keep asking after the
     /// last id until a page comes back empty.
     pub async fn all_events(&self) -> Result<Vec<Event>> {
+        self.events_from(None).await
+    }
+
+    /// The log after the event `after`, oldest first; the whole log with `None`.
+    pub async fn events_from(&self, after: Option<&str>) -> Result<Vec<Event>> {
         let mut all: Vec<Event> = Vec::new();
         loop {
-            let page = self.events_after(all.last().map(|e| e.id.as_str())).await?;
+            let page = self
+                .events_after(all.last().map_or(after, |e| Some(e.id.as_str())))
+                .await?;
             if page.is_empty() {
                 return Ok(all);
             }
             all.extend(page);
+        }
+    }
+
+    /// The events of `types` after the event `after`, oldest first; a hub that does not filter
+    /// sends every type, and they are dropped here.
+    pub async fn events_of(&self, types: &[&str], after: Option<&str>) -> Result<Vec<Event>> {
+        let query = format!("/events?types={}", types.join(","));
+        let mut all: Vec<Event> = Vec::new();
+        let mut cursor = after.map(str::to_string);
+        loop {
+            let path = match &cursor {
+                Some(id) => format!("{query}&after={id}"),
+                None => query.clone(),
+            };
+            let page: Vec<Event> = self.get(&path).await?.json().await?;
+            let Some(last) = page.last() else {
+                return Ok(all);
+            };
+            cursor = Some(last.id.clone());
+            all.extend(page.into_iter().filter(|e| {
+                matches!(&e.body, crate::event::Body::Known(k) if types.contains(&k.type_name()))
+            }));
         }
     }
 
@@ -876,14 +1317,16 @@ impl Client {
         after: Option<&str>,
         mut f: impl FnMut(Event) -> Result<()>,
     ) -> Result<()> {
-        let mut req = self
-            .http
-            .get(self.url("/events/stream"))
-            .bearer_auth(&self.token);
-        if let Some(id) = after {
-            req = req.query(&[("after", id)]);
-        }
-        let res = req.send().await?.error_for_status()?;
+        let res = self
+            .send(|hub| {
+                let req = self.http.get(format!("{hub}/events/stream"));
+                match after {
+                    Some(id) => req.query(&[("after", id)]),
+                    None => req,
+                }
+            })
+            .await?
+            .error_for_status()?;
         let mut bytes = res.bytes_stream();
         let mut buf = Vec::new();
         while let Some(chunk) = bytes.next().await {
@@ -894,6 +1337,17 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// The hub's `401`, `r`, saying that no URL of the list took the token.
+fn every_refused(r: &reqwest::Response) -> reqwest::Response {
+    use reqwest::ResponseBuilderExt;
+    axum::http::Response::builder()
+        .status(r.status())
+        .url(r.url().clone())
+        .body(serde_json::json!({ "error": "every hub refused our token" }).to_string())
+        .expect("a status and a body")
+        .into()
 }
 
 /// Removes every complete SSE frame from `buf` and returns its `data`. Works on bytes, so a
@@ -920,6 +1374,98 @@ mod tests {
     use crate::event::*;
     use crate::hub::{Hub, router};
     use axum::response::IntoResponse;
+
+    /// #1899: `setup` calls only a refused token or a page that is no hub's "something else";
+    /// this instance's own hub in trouble is never one to stop.
+    #[tokio::test]
+    async fn a_hub_in_trouble_is_told_apart_from_something_else() {
+        async fn says(status: u16, kind: &'static str, body: &'static str) -> HubSays {
+            let answer = move || async move {
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    [(reqwest::header::CONTENT_TYPE.as_str(), kind)],
+                    body,
+                )
+            };
+            let app = axum::Router::new().fallback(answer);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let dir = tempfile::tempdir().unwrap();
+            let client = Client::new(&url, "t".into(), dir.path().join("spool"));
+            let said = client.hub_says(Duration::from_secs(5)).await;
+            server.abort();
+            said
+        }
+        let json = "application/json";
+        let failed = says(500, json, r#"{"error":"disk full"}"#).await;
+        assert!(matches!(failed, HubSays::Error(w) if w.contains("disk full")));
+        // A state of another build.
+        let other = says(200, json, r#"{"hosts":7}"#).await;
+        assert!(matches!(other, HubSays::Error(_)));
+        let refused = says(401, json, r#"{"error":"no"}"#).await;
+        assert!(matches!(refused, HubSays::Foreign));
+        let page = says(200, "text/html", "<html>").await;
+        assert!(matches!(page, HubSays::Foreign));
+        let lost = says(404, "text/plain", "not found").await;
+        assert!(matches!(lost, HubSays::Foreign));
+        let gone = Client::new("http://127.0.0.1:1", "t".into(), "spool".into());
+        let down = gone.hub_says(Duration::from_secs(5)).await;
+        assert!(matches!(down, HubSays::Down));
+    }
+
+    /// One wait for every command that follows a request: found, refused, and out of time with
+    /// and without a hub that answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_followed_answer_is_taken_refused_or_out_of_time() {
+        let asked = std::cell::Cell::new(0);
+        let sec = Duration::from_secs(1);
+        let run = |answers: fn(u32) -> Result<State>, found: u32| {
+            asked.set(0);
+            let asked = &asked;
+            let fetch = move || {
+                asked.set(asked.get() + 1);
+                std::future::ready(answers(asked.get()))
+            };
+            async move {
+                let pick = |_: State| (asked.get() == found).then_some(found);
+                follow(fetch, "test result", sec, 5 * sec, pick).await
+            }
+        };
+        let up = |_| Ok(State::default());
+        // A hub that restarts is asked again.
+        let back = |n| {
+            if n < 3 {
+                Err(anyhow!("down"))
+            } else {
+                Ok(State::default())
+            }
+        };
+        assert_eq!(run(back, 4).await.unwrap(), Ok(4));
+        assert_eq!(run(up, 99).await.unwrap(), Err(String::new()));
+        assert_eq!(
+            asked.get(),
+            6,
+            "asked once more at the limit, then no longer"
+        );
+        let down = |_| Err(anyhow!("down"));
+        let silent = run(down, 99).await.unwrap().unwrap_err();
+        assert_eq!(silent, "; the hub's last error: down");
+        // An error the hub got over is not why the answer is missing.
+        assert_eq!(run(back, 99).await.unwrap(), Err(String::new()));
+        let refused = |_| {
+            Err(anyhow!(Refused {
+                status: StatusCode::UNAUTHORIZED,
+                message: "no token".into(),
+            }))
+        };
+        let why = run(refused, 1).await.unwrap_err().to_string();
+        assert!(
+            why.starts_with("waiting for the test result: hub refused"),
+            "{why}"
+        );
+        assert_eq!(asked.get(), 1, "a refusal is not asked again");
+    }
 
     #[test]
     fn named_instances_live_under_instances() {
@@ -967,6 +1513,108 @@ mod tests {
         assert_eq!(session_instance(base, DEFAULT_INSTANCE), None);
         assert_eq!(session_instance(base, "../instances/web"), None);
         assert_eq!(session_instance(base, ""), None);
+    }
+
+    /// #1664: the state comes gzipped from a hub reached over a network or a tunnel, plain from one
+    /// on this machine and from a hub that does not know gzip.
+    #[tokio::test]
+    async fn the_state_is_asked_for_gzipped_only_from_another_machine() {
+        type Seen = std::sync::Arc<std::sync::Mutex<Vec<(bool, bool)>>>;
+        // `written`: how many minutes ago the hub's log in this data dir was written, if there is one.
+        for (name, old, written, want) in [
+            ("hub.example", false, None, (true, true)),
+            ("hub.example", false, Some(0), (true, true)),
+            ("hub.example", true, None, (true, false)),
+            ("127.0.0.1", false, Some(0), (false, false)),
+            ("localhost", false, Some(5), (false, false)),
+            // A tunnel; the last one on a machine the hub has moved away from.
+            ("127.0.0.1", false, None, (true, true)),
+            ("localhost", false, Some(60), (true, true)),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            if let Some(min) = written {
+                let f = std::fs::File::create(data.path().join("hub.db")).unwrap();
+                let at = std::time::SystemTime::now() - Duration::from_secs(min * 60);
+                f.set_modified(at).unwrap();
+            }
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let seen = Seen::default();
+            let log = seen.clone();
+            let db = data.path().join("other.db");
+            let hub = Hub::new(Store::open(&db).unwrap()).unwrap();
+            let app = router(hub, "tok".into()).layer(axum::middleware::from_fn(
+                move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+                    let log = log.clone();
+                    async move {
+                        let asked = req.headers().contains_key(ACCEPT_ENCODING);
+                        if old {
+                            req.headers_mut().remove(ACCEPT_ENCODING);
+                        }
+                        let res = next.run(req).await;
+                        let zipped = res.headers().contains_key(CONTENT_ENCODING);
+                        log.lock().unwrap().push((asked, zipped));
+                        res
+                    }
+                },
+            ));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let url = format!("http://{name}:{}", addr.port());
+            let mut c = Client::new(&url, "tok".into(), data.path().join("spool.jsonl"));
+            c.http = reqwest::Client::builder()
+                .resolve(name, addr)
+                .build()
+                .unwrap();
+            let got = c.state().await.unwrap();
+            assert!(got.agents.is_empty());
+            assert_eq!(
+                *seen.lock().unwrap(),
+                [want],
+                "{name}, old {old}, {written:?}"
+            );
+            server.abort();
+        }
+    }
+
+    /// A running hub writes to the write-ahead log first; the file itself can be hours old.
+    #[test]
+    fn a_fresh_write_ahead_log_is_a_running_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let write = |f: &str, min: u64| {
+            let at = std::time::SystemTime::now() - Duration::from_secs(min * 60);
+            let f = std::fs::File::create(dir.path().join(f)).unwrap();
+            f.set_modified(at).unwrap();
+        };
+        assert!(!hub_runs_on(&db), "no log");
+        write("hub.db", 180);
+        assert!(!hub_runs_on(&db), "left behind");
+        write("hub.db-wal", 1);
+        assert!(hub_runs_on(&db));
+        write("hub.db-wal", 180);
+        assert!(!hub_runs_on(&db), "a hub that was killed leaves both");
+    }
+
+    #[test]
+    fn only_an_address_written_as_loopback_is_this_machine() {
+        for url in [
+            "http://127.0.0.1:7710",
+            "http://127.0.1.1",
+            "http://localhost:1",
+            "http://[::1]:7710",
+        ] {
+            assert!(on_this_machine(url), "{url}");
+        }
+        for url in [
+            "http://192.0.2.7:7710",
+            "http://hub.example",
+            "http://127.example",
+            "http://[2001:db8::1]:1",
+            "nonsense",
+            "",
+        ] {
+            assert!(!on_this_machine(url), "{url}");
+        }
     }
 
     async fn start_hub(
@@ -1073,6 +1721,317 @@ mod tests {
         );
         let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         (base, hub)
+    }
+
+    #[test]
+    fn a_hub_list_is_split_and_a_change_is_said_once() {
+        let one = Hubs::parse("http://a:1/");
+        assert_eq!(one.urls, ["http://a:1"]);
+        let two = Hubs::parse(" http://a:1/, http://b:2 ,");
+        assert_eq!(two.urls, ["http://a:1", "http://b:2"]);
+        assert_eq!(Hubs::parse(",").urls, [""], "always one to name");
+
+        assert_eq!(two.picked(0), None, "the first is what a reader expects");
+        two.failed(0);
+        let line = two.picked(1).unwrap();
+        assert_eq!(line, "now using hub http://b:2 (was http://a:1)");
+        two.failed(1);
+        assert_eq!(two.picked(1), None, "the same one again is no change");
+        two.failed(0);
+        assert_eq!(
+            two.pick.lock().unwrap().now,
+            Some(1),
+            "a late failure of a URL already left"
+        );
+        assert!(two.picked(0).is_some(), "back to the first is a change");
+    }
+
+    /// #1427: the first URL refuses the connection and the second is another instance's hub,
+    /// which refuses the token: the third is used, and kept.
+    #[tokio::test]
+    async fn a_hub_list_uses_the_first_that_answers_with_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let foreign = format!("http://{}", other.local_addr().unwrap());
+        let app = router(
+            Hub::new(Store::open(&dir.path().join("other.db")).unwrap()).unwrap(),
+            "another".into(),
+        );
+        let other = tokio::spawn(async move { axum::serve(other, app).await.unwrap() });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+
+        let down = "http://127.0.0.1:1";
+        let list = format!("{down},{foreign},{base}");
+        let c = Client::new(&list, "tok".into(), dir.path().join("spool.jsonl"));
+        assert_eq!(
+            c.write(&block(1)).await.unwrap(),
+            Sent::Accepted { duplicate: false }
+        );
+        assert_eq!(c.events_after(None).await.unwrap().len(), 1);
+        assert_eq!(c.hub_url().await, base);
+        assert_eq!(c.hubs.pick.lock().unwrap().said, 2, "the change was said");
+
+        // The one in use goes away: the write that finds out is sent, not spooled.
+        let c = Client::new(
+            &format!("{down},{base}"),
+            "tok".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        c.hubs.picked(0);
+        assert_eq!(
+            c.write(&block(2)).await.unwrap(),
+            Sent::Accepted { duplicate: false }
+        );
+        assert_eq!(c.hub_url().await, base);
+
+        // The address in use is another hub's by now: the request that finds out moves on.
+        let c = Client::new(
+            &format!("{foreign},{base}"),
+            "tok".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        c.hubs.picked(0);
+        assert_eq!(c.events_after(None).await.unwrap().len(), 2);
+        assert_eq!(c.hub_url().await, base);
+        c.hubs.picked(0);
+        assert_eq!(
+            c.write(&block(3)).await.unwrap(),
+            Sent::Accepted { duplicate: false },
+            "a write moves on too"
+        );
+
+        // Only a hub that refuses the token answers: its 401 is the error, not the dead URL's.
+        let c = Client::new(
+            &format!("{down},{foreign}"),
+            "tok".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        let err = c.events_after(None).await.unwrap_err();
+        let refused = err.downcast_ref::<Refused>().unwrap();
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.message, "missing or wrong bearer token");
+
+        // Every one refuses it: the first is kept, and the error says so. A write is not lost.
+        let spool = dir.path().join("refused.jsonl");
+        let c = Client::new(&format!("{base},{foreign}"), "wrong".into(), spool.clone());
+        let err = c.events_after(None).await.unwrap_err();
+        let refused = err.downcast_ref::<Refused>().unwrap();
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(refused.message, "every hub refused our token");
+        assert_eq!(c.hub_url().await, base);
+        match c.write(&block(4)).await.unwrap() {
+            Sent::Spooled(why) => assert!(why.contains("every hub refused our token"), "{why}"),
+            sent => panic!("{sent:?}"),
+        }
+        assert!(spool.exists());
+        hub.abort();
+        other.abort();
+    }
+
+    /// A stand-in hub that answers while `up`, and otherwise drops the connection. Counts what
+    /// it was asked.
+    async fn switched_hub(
+        up: bool,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(up));
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (is_up, count) = (up.clone(), asked.clone());
+        let app = axum::Router::new().fallback(move || {
+            let (is_up, count) = (is_up.clone(), count.clone());
+            async move {
+                count.fetch_add(1, SeqCst);
+                assert!(is_up.load(SeqCst), "down: drops the connection");
+                axum::Json(serde_json::json!([]))
+            }
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, up, asked)
+    }
+
+    /// #1480: the hub's old address is a web server's now, which answers everything, or nothing it
+    /// knows. Neither is taken for the hub, and a client that was using it leaves it.
+    #[tokio::test]
+    async fn a_hub_list_leaves_an_address_that_is_no_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let page = axum::Router::new().fallback(|| async { "welcome" });
+        for (n, app) in [page, axum::Router::new()].into_iter().enumerate() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let web = format!("http://{}", listener.local_addr().unwrap());
+            let web_server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let spool = dir.path().join(format!("spool{n}.jsonl"));
+            let c = Client::new(&format!("{web},{base}"), "tok".into(), spool);
+            assert_eq!(c.hub_url().await, base);
+            c.hubs.picked(0);
+            assert!(c.events_after(None).await.is_err(), "not sent twice");
+            c.events_after(None).await.unwrap();
+            assert_eq!(c.hub_url().await, base);
+            // Its 200 to a write is no hub's yes: the event is kept, and the hub gets it.
+            c.hubs.picked(0);
+            let sent = c.write(&block(n as u32)).await.unwrap();
+            assert!(matches!(sent, Sent::Spooled(_)), "{sent:?}");
+            assert_eq!(c.flush_spool().await.unwrap().sent, 1);
+            web_server.abort();
+        }
+        hub.abort();
+    }
+
+    /// #1480: with no hub to find, a call looks once, and asks only a URL that took a connection.
+    #[tokio::test]
+    async fn a_hub_list_with_no_hub_up_is_looked_through_once() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let (down, down2) = ("http://127.0.0.1:1", "http://127.0.0.1:2");
+        let (flaky, _, asked) = switched_hub(false).await;
+        let list = format!("{down},{flaky}");
+        let c = Client::new(&list, "tok".into(), dir.path().join("spool.jsonl"));
+        assert!(c.events_after(None).await.is_err());
+        assert_eq!(asked.load(SeqCst), 2, "one probe and the request itself");
+
+        // Callers tell an unreachable hub by its error's kind.
+        let list = format!("{down},{down2}");
+        let c = Client::new(&list, "tok".into(), dir.path().join("spool.jsonl"));
+        let err = c.events_after(None).await.unwrap_err();
+        let err = err.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(err.is_connect(), "{err:?}");
+        assert!(err.url().unwrap().as_str().starts_with(down), "{err}");
+        assert_eq!(c.hub_url().await, down);
+    }
+
+    /// An address that drops packets: a listener whose queue is full, so it takes no connection
+    /// while what is returned with its URL is held.
+    async fn dropping_address() -> (
+        String,
+        (tokio::net::TcpListener, Vec<tokio::net::TcpStream>),
+    ) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1).unwrap();
+        let at = listener.local_addr().unwrap();
+        let mut held = Vec::new();
+        for _ in 0..64 {
+            let connect = tokio::net::TcpStream::connect(at);
+            match tokio::time::timeout(Duration::from_secs(1), connect).await {
+                Ok(stream) => held.push(stream.unwrap()),
+                Err(_) => return (format!("http://{at}"), (listener, held)),
+            }
+        }
+        panic!("the queue of {at} never filled");
+    }
+
+    /// #1563: the shipped wait for a post.
+    #[test]
+    fn a_post_waits_ten_seconds_for_the_hubs_answer() {
+        assert_eq!(POST_TIMEOUT, Duration::from_secs(10));
+    }
+
+    /// #1480: an address that drops packets is a dead one, not a hub that hangs: with nothing
+    /// else no request follows the probes, and it does not hide what another URL answered.
+    #[tokio::test]
+    async fn an_address_that_drops_packets_is_dead_not_silent() {
+        assert!(
+            PROBE_LIMIT >= CONNECT_LIMIT + Duration::from_secs(1),
+            "connecting must end first"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let ((one, _held1), (two, _held2)) = tokio::join!(dropping_address(), dropping_address());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let foreign = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let client = |list: String, token: &str, spool: &str| {
+            Client::new(&list, token.into(), dir.path().join(spool))
+        };
+        let dead = client(format!("{one},{two}"), "tok", "dead.jsonl");
+        let refused = client(format!("{one},{foreign}"), "wrong", "refused.jsonl");
+        let (dead, refused) = tokio::join!(dead.events_after(None), refused.events_after(None));
+
+        let err = dead.unwrap_err();
+        let err = err.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(err.is_connect(), "{err:?}");
+        let asked = err.url().unwrap().path();
+        assert_eq!(asked, "/schema", "the probe's error, no request after it");
+        let err = refused.unwrap_err();
+        let err = err.downcast_ref::<Refused>().expect("the hub's own 401");
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        hub.abort();
+    }
+
+    /// #2144: a machine that stands still while the probes are out, past both their limits, as a
+    /// loaded runner does: what could not be connected to is still dead, and nothing asks it again.
+    #[tokio::test]
+    async fn a_machine_that_stood_still_still_finds_a_dead_address_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let ((one, _held1), (two, _held2)) = tokio::join!(dropping_address(), dropping_address());
+        let c = Client::new(
+            &format!("{one},{two}"),
+            "tok".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        // The test's one thread sleeps through both limits.
+        tokio::spawn(async {
+            tokio::time::sleep(CONNECT_LIMIT - Duration::from_millis(500)).await;
+            std::thread::sleep(PROBE_LIMIT - CONNECT_LIMIT + Duration::from_secs(1));
+        });
+        let err = c.events_after(None).await.unwrap_err();
+        let err = err.downcast_ref::<reqwest::Error>().unwrap();
+        assert!(err.is_connect(), "{err:?}");
+        assert_eq!(err.url().unwrap().path(), "/schema");
+    }
+
+    /// #1427: the first URL coming back does not take a client off the one that works.
+    #[tokio::test]
+    async fn a_hub_list_keeps_the_working_url_until_it_fails() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let (first, first_up, first_asked) = switched_hub(false).await;
+        let (second, second_up, _) = switched_hub(true).await;
+        let list = format!("{first},{second}");
+        let c = Client::new(&list, "tok".into(), dir.path().join("spool.jsonl"));
+        c.events_after(None).await.unwrap();
+        assert_eq!(c.hub_url().await, second);
+
+        first_up.store(true, SeqCst);
+        let before = first_asked.load(SeqCst);
+        for _ in 0..3 {
+            c.events_after(None).await.unwrap();
+        }
+        assert_eq!(c.hub_url().await, second);
+        assert_eq!(first_asked.load(SeqCst), before, "the first is not asked");
+
+        second_up.store(false, SeqCst);
+        assert!(
+            c.events_after(None).await.is_err(),
+            "it had the request: not sent twice"
+        );
+        c.events_after(None).await.unwrap();
+        assert_eq!(c.hub_url().await, first);
+    }
+
+    /// One URL is asked for what the caller wants and nothing else.
+    #[tokio::test]
+    async fn a_single_hub_url_is_never_probed() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let (base, up, asked) = switched_hub(true).await;
+        let c = Client::new(&base, "tok".into(), dir.path().join("spool.jsonl"));
+        c.events_after(None).await.unwrap();
+        assert_eq!(asked.load(SeqCst), 1);
+        up.store(false, SeqCst);
+        assert!(c.events_after(None).await.is_err());
+        up.store(true, SeqCst);
+        c.events_after(None).await.unwrap();
+        assert_eq!(c.hub_url().await, base);
     }
 
     #[tokio::test]
@@ -1483,20 +2442,8 @@ mod tests {
 
         // Check the lock while the first POST is still paused: on the old path GO has not
         // locked it yet, while the fixed path holds it through the append. No timing guess.
-        let probe = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(spool.with_extension("lock"))
-            .unwrap();
-        let replay_can_finish_before_go =
-            match flock(&probe, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => {
-                    flock(&probe, FlockOperation::Unlock).unwrap();
-                    true
-                }
-                Err(rustix::io::Errno::WOULDBLOCK) => false,
-                Err(err) => panic!("spool lock probe failed: {err}"),
-            };
+        let probe = crate::lock::try_lock(&spool.with_extension("lock")).unwrap();
+        let replay_can_finish_before_go = probe.is_some();
         drop(probe);
         release.notify_one();
         if replay_can_finish_before_go {
@@ -1556,41 +2503,6 @@ mod tests {
         assert_eq!(
             *received.lock().unwrap(),
             vec![first.id, writer_id, queued_during_replay.id]
-        );
-        hub.abort();
-    }
-
-    #[tokio::test]
-    async fn a_child_forked_meanwhile_does_not_hold_the_replay_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
-        let c = Client::new(&base, "tok".into(), dir.path().join("spool.jsonl"));
-        // Another thread spawning processes, as the host and the test harness do: each fork
-        // briefly shares every open file, the replay lock's included.
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let forker = std::thread::spawn({
-            let stop = stop.clone();
-            move || {
-                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::process::Command::new("true").status().unwrap();
-                }
-            }
-        });
-        let mut missed = 0;
-        for n in 0..300 {
-            c.spool_append(&serde_json::to_value(block(n)).unwrap())
-                .unwrap();
-            if c.flush_spool().await.unwrap().sent != 1 {
-                missed += 1;
-            }
-        }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        forker.join().unwrap();
-        assert_eq!(
-            missed, 0,
-            "no flush may find the lock still held by a child"
         );
         hub.abort();
     }
@@ -1705,14 +2617,10 @@ mod tests {
     #[tokio::test]
     async fn a_hung_hub_costs_one_timeout_then_writes_spool_in_order() {
         let dir = tempfile::tempdir().unwrap();
-        let hung = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Nothing accepts until the writes are done: the kernel completes each connection and
+        // queues it, so the hub never answers and the queue counts the client's attempts.
+        let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", hung.local_addr().unwrap());
-        let held = tokio::spawn(async move {
-            let mut conns = Vec::new();
-            while let Ok(c) = hung.accept().await {
-                conns.push(c);
-            }
-        });
         let mut c = Client::new(&base, "tok".into(), dir.path().join("spool.jsonl"));
         c.post_timeout = Duration::from_millis(300);
         let events: Vec<_> = (1..5).map(block).collect();
@@ -1720,15 +2628,12 @@ mod tests {
             c.write(&events[0]).await.unwrap(),
             Sent::Spooled(_)
         ));
-        let quick = std::time::Instant::now();
         for e in &events[1..] {
             assert!(matches!(c.write(e).await.unwrap(), Sent::Spooled(_)));
         }
-        assert!(
-            quick.elapsed() < Duration::from_millis(250),
-            "no more timeouts"
-        );
-        held.abort();
+        hung.set_nonblocking(true).unwrap();
+        let connections = std::iter::from_fn(|| hung.accept().ok()).count();
+        assert_eq!(connections, 1, "no more timeouts");
         let ids: Vec<_> = c
             .spool_lines()
             .unwrap()

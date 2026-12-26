@@ -2,15 +2,15 @@
 //! journal (the spool), and `trees.requested`, asked of the other hosts after a retire to take
 //! the trees the agent left there. The guarded retire itself is `super`'s.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::{
-    Decide, Here, PathArgs, clones, done, lock_file, merged_head, run_here,
-    run_unrecorded_rechecked, sweep, unrecorded,
+    Decide, Here, PathArgs, clones, done, merged_head, run_here, run_unrecorded_rechecked, sweep,
+    unrecorded,
 };
 use crate::event::{Envelope, RetireOutcome, RetireResult};
 
@@ -104,7 +104,9 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
         // Two host agents (herdr sessions) on one machine both see the request: one machine
         // lock, and a request already answered when it is taken is left alone.
         let lock = std::env::temp_dir().join("agent-fleet-trees.lock");
-        let Ok(_held) = lock_file(&lock, Duration::ZERO, "another host agent's sweep").await else {
+        let Ok(_held) =
+            crate::lock::lock_file(&lock, Duration::ZERO, "another host agent's sweep").await
+        else {
             seen.remove(&id);
             continue;
         };
@@ -132,13 +134,13 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
                 .values()
                 .filter(|w| w.state.host == host.cfg.host)
                 .map(|w| PathBuf::from(&w.state.repo))
-                .find(|p| crate::spawn::slug_of(p).as_deref() == Some(req.repo.as_str()))
+                .find(|p| crate::fleet_config::slug_of(p).as_deref() == Some(req.repo.as_str()))
         });
         let (ok, text) = match start {
             None => (false, format!("no clone of {} on this host", req.repo)),
             Some(c) => {
                 let clones = clones(state, &host.cfg.host, &c);
-                let merged = |sha: &str| merged_head(&req.repo, sha);
+                let merged = |t: &std::path::Path, sha: &str| merged_head(t, &req.repo, sha);
                 sweep(state, &clones, &req.agent, &merged).await
             }
         };
@@ -156,37 +158,26 @@ pub async fn serve_sweeps(host: &crate::host::Host, seen: &mut std::collections:
     }
 }
 
-/// Follows the hub until the request's `retire.result` arrives. A retire waits on locks (90 s)
-/// and the repository's hook, so the wait is longer than a spawn's poll interval suggests. With
-/// the agent's own session gone, only another session's `expired` answers, at twice
-/// `REQUEST_MAX_AGE` (see `due`): the wait outlasts it by a minute.
+/// How long `retire` waits for the answer of its own host before it leaves the retire queued.
+const RESULT_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// Follows the hub until the request's `retire.result` arrives, for `RESULT_WAIT`: a retire
+/// waits on locks (90 s) and the repository's hook.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<RetireResult> {
-    let deadline = tokio::time::Instant::now()
-        + (crate::spawn::REQUEST_MAX_AGE * 2 + chrono::Duration::minutes(1))
-            .to_std()
-            .unwrap_or(Duration::from_secs(1860));
-    loop {
-        match client.state().await {
-            Ok(s) => {
-                if let Some(r) = s.retire(id)
-                    && let Some((outcome, text)) = r.closed()
-                {
-                    let agent = r.request.agent.clone();
-                    return Ok(RetireResult::new(agent, outcome, text.to_string()));
-                }
-            }
-            Err(e) if e.downcast_ref::<crate::client::Refused>().is_some() => {
-                bail!("waiting for the retire result: {e:#}");
-            }
-            Err(_) => {}
-        }
-        if tokio::time::Instant::now() >= deadline {
-            bail!(
-                "no retire.result for {id} within 31 min — the agent's host may be down, running no session that can answer, or too old an agent-fleet to answer retire requests, or this CLI and the hub run different versions (the host may have answered in a form this CLI does not read: check `agent-fleet doctor` and the hub's version)"
-            );
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    let result = |s: crate::state::State| {
+        let r = s.retire(id)?;
+        let (outcome, text) = r.closed()?;
+        let agent = r.request.agent.clone();
+        Some(RetireResult::new(agent, outcome, text.to_string()))
+    };
+    let (poll, limit) = (Duration::from_secs(1), RESULT_WAIT);
+    let done =
+        crate::client::follow(|| client.state(), "retire result", poll, limit, result).await?;
+    done.map_err(|last| {
+        anyhow!(
+            "no retire.result for {id} within 5 min; it stays queued: read it with `agent-fleet retire --result {id}`. If none ever comes, the agent's host may be down or too old: check `agent-fleet doctor`{last}"
+        )
+    })
 }
 
 /// Why an open request must not run any more: the agent it was asked of is not the one there
@@ -200,8 +191,17 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
         ));
     }
     let idle_rule = r.request.rule.as_deref() == Some(crate::idle::AUTO_RETIRE_RULE);
-    let review_rule = r.request.rule.as_deref() == Some(crate::review::RECORDED_RETIRE_RULE);
+    let review_rule = r.request.rule.as_deref() == Some(crate::state::RECORDED_RETIRE_RULE);
     let ended_rule = r.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE);
+    // No rule takes an agent that came back to a task its exit released (#2215); a retire by
+    // name still does.
+    if (idle_rule || review_rule || ended_rule)
+        && up.is_some_and(|a| crate::recommend::released_by_exit(state, agent, a) > 0)
+    {
+        return Some(format!(
+            "{agent} has an unfinished task its exit released and it has not claimed again"
+        ));
+    }
     // Judged over the whole idle stretch the rule relied on, not from `r.since`: work can
     // arrive between the decision and the request. The task.ended ask is re-judged on the
     // bound it was decided by — a lead tell unanswered past `idle::STALE_TELL` is not
@@ -247,8 +247,51 @@ fn void(state: &crate::state::State, id: &str) -> Option<String> {
     }
 }
 
+/// The host's last question before a pane closes: `void`, and for a retire an idle rule asked,
+/// whether an open PR keeps the agent (#1444). The review rule's reviewer ends with its PR open.
+fn before_close(host: &crate::host::Host, id: &str) -> Option<String> {
+    let view = match host.view() {
+        Ok(v) => v,
+        Err(e) => return Some(format!("the fleet state cannot be read: {e:#}")),
+    };
+    let open = host.open_heads.lock().unwrap().clone();
+    if let Some(why) = kept_by_pr(&view.state, id, open.as_ref()) {
+        return Some(why);
+    }
+    // The lookup can take 15 s: what arrived meanwhile is read after it.
+    match host.view() {
+        Ok(v) => void(&v.state, id),
+        Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
+    }
+}
+
+/// `State::scratch_names` in the view as it is now, for the hold (#1627). A spawn this host
+/// runs is in its view before it takes a scratch dir.
+fn scratch_names(host: &crate::host::Host, agent: &str) -> Result<Vec<String>, String> {
+    let view = host.view().map_err(|e| format!("{e:#}"))?;
+    Ok(view
+        .state
+        .scratch_names(agent)
+        .map(str::to_string)
+        .collect())
+}
+
+/// `open_pr_keeps` for the retire `id`, when an idle rule asked for it.
+fn kept_by_pr(
+    state: &crate::state::State,
+    id: &str,
+    open: &dyn Fn(&str) -> Result<Vec<crate::worktree::OpenHead>>,
+) -> Option<String> {
+    let r = &state.retire(id)?.request;
+    matches!(
+        r.rule.as_deref(),
+        Some(crate::state::TASK_ENDED_RULE | crate::idle::AUTO_RETIRE_RULE)
+    )
+    .then(|| super::open_pr_keeps(state, &r.agent, open))?
+}
+
 fn expired(r: &crate::retire_state::Retire, now: chrono::DateTime<chrono::Utc>) -> bool {
-    now - r.since > crate::spawn::REQUEST_MAX_AGE
+    now - r.since > crate::state::REQUEST_MAX_AGE
 }
 
 /// The open `retire.requested` ids this host should answer: its own, not seen before. One
@@ -271,8 +314,8 @@ pub fn due(
                 // Much later any session may answer `expired`: that touches no pane, and the
                 // agent's session or spawn record may be gone. Not at once: the owner may still
                 // be running a retire it took just before the request expired.
-                && (now - r.since > crate::spawn::REQUEST_MAX_AGE * 2
-                    || crate::spawn::find_spawn(state, &r.request.agent)
+                && (now - r.since > crate::state::REQUEST_MAX_AGE * 2
+                    || crate::state::find_spawn(state, &r.request.agent)
                         .is_some_and(|sp| sp.request.session == session)
                     // The record may have aged out: the full agent id still names its herdr
                     // session (`agent:<host>/<session>/<name>`).
@@ -468,7 +511,13 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
     for (id, mut send) in std::mem::take(&mut served.unsent) {
         // An answer to a request that no longer takes one is dropped; the follow-ups are not.
         if !view.state.retire(&id).is_some_and(|r| r.answerable()) {
-            send.retain(|e| !matches!(e.body, crate::event::Known::RetireResult(_)));
+            // Its detail goes with it: nothing else would say the bytes it splits.
+            send.retain(|e| {
+                !matches!(
+                    e.body,
+                    crate::event::Known::RetireResult(_) | crate::event::Known::DiskFreed(_)
+                )
+            });
         }
         served.deliver(host, id, send).await;
     }
@@ -498,7 +547,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
         // without even that local write it is refused rather than run untracked.
         let interrupted = served.interrupted(&id);
         let journaled = interrupted.clone().flatten();
-        let found = match crate::spawn::find_spawn(state, &req.request.agent) {
+        let found = match crate::state::find_spawn(state, &req.request.agent) {
             Some(_) => None,
             None => unrecorded(state, &req.request.agent, &host.cfg.host)
                 .ok()
@@ -522,7 +571,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     let next = tree
                         .clone()
                         .or_else(|| {
-                            crate::spawn::find_spawn(state, &req.request.agent)?
+                            crate::state::find_spawn(state, &req.request.agent)?
                                 .result()?
                                 .worktree
                                 .clone()
@@ -544,7 +593,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
         } else {
             stale(state, req).map(|why| done(RetireOutcome::Refused, format!("not retired: {why}")))
         };
-        let (done, project) = match crate::spawn::find_spawn(state, &req.request.agent) {
+        let (done, project) = match crate::state::find_spawn(state, &req.request.agent) {
             _ if refusal.is_some() => (refusal.expect("checked"), req.project.clone()),
             None => {
                 let decide = req
@@ -554,10 +603,8 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .and_then(|d| d.parse::<Decide>().ok());
                 match unrecorded(state, &req.request.agent, &host.cfg.host) {
                     Ok(Some(u)) => {
-                        let recheck = || match host.view() {
-                            Ok(v) => void(&v.state, &id),
-                            Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
-                        };
+                        let recheck = || before_close(host, &id);
+                        let names = |a: &str| scratch_names(host, a);
                         let args = PathArgs {
                             state,
                             wt: u.tree.as_deref().unwrap_or_default(),
@@ -566,6 +613,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                             machine: host.cfg.config_dir.clone(),
                             data_dir: &host.cfg.data_dir,
                             rule: req.request.rule.is_some(),
+                            given_up: None,
                             prs: &crate::retire::gh_prs,
                         };
                         (
@@ -574,6 +622,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                                 &args,
                                 Some(&host.cfg.mux),
                                 Some(&recheck),
+                                Some(&names),
                             )
                             .await,
                             req.project.clone(),
@@ -616,12 +665,11 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                     .decide
                     .as_deref()
                     .and_then(|d| d.parse::<Decide>().ok());
-                let recheck = || match host.view() {
-                    Ok(v) => void(&v.state, &id),
-                    Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
-                };
+                let recheck = || before_close(host, &id);
+                let names = |a: &str| scratch_names(host, a);
                 let here = Here {
                     recheck: Some(&recheck),
+                    names: Some(&names),
                     state,
                     sp,
                     host: &host.cfg.host,
@@ -642,6 +690,26 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             }
         };
         let mut send = Vec::new();
+        // A caller on another host did not wait for the answer: it is told (#1390), unless
+        // the refusal below already goes to it.
+        let told = done.blocked.as_ref().is_some_and(|b| b.to == req.by);
+        if !told
+            && req.by.starts_with("agent:")
+            && crate::state::agent_host(&req.by) != Some(host.cfg.host.as_str())
+        {
+            send.push(Envelope::new(
+                host.actor(),
+                &project,
+                crate::event::Known::MsgSent(crate::event::MsgSent {
+                    to: req.by.clone(),
+                    kind: "INFO".into(),
+                    reference: req.request.agent.clone(),
+                    text: done.text.clone(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            ));
+        }
         if let Some(body) = done.blocked {
             send.push(Envelope::new(
                 host.actor(),
@@ -650,7 +718,7 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             ));
         }
         // Without a spawn record there is no repository to look for on other hosts.
-        if let Some(sp) = crate::spawn::find_spawn(state, &req.request.agent) {
+        if let Some(sp) = crate::state::find_spawn(state, &req.request.agent) {
             for r in sweep_requests(
                 state,
                 &req.request.agent,
@@ -665,16 +733,19 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 );
             }
         }
-        // A task-ended retire was the host's own call: the lead hears what it did (#903).
+        // A rule's retire was the host's own call: the lead hears what it did (#903, #1390).
         if done.outcome.removed()
-            && req.request.rule.as_deref() == Some(crate::state::TASK_ENDED_RULE)
-            && let Some(sp) = crate::spawn::find_spawn(state, &req.request.agent)
+            && matches!(
+                req.request.rule.as_deref(),
+                Some(crate::state::TASK_ENDED_RULE | crate::state::RECORDED_RETIRE_RULE)
+            )
+            && let Some(sp) = crate::state::find_spawn(state, &req.request.agent)
         {
             send.push(Envelope::new(
                 host.actor(),
                 &project,
                 crate::event::Known::MsgSent(crate::event::MsgSent {
-                    to: crate::spawn::lead_now(state, sp),
+                    to: crate::state::lead_now(state, sp),
                     kind: "INFO".into(),
                     reference: req.request.agent.clone(),
                     text: done.text.clone(),
@@ -683,12 +754,150 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 }),
             ));
         }
+        let cleared = if done.ok {
+            let said = crate::freed::said_by_answer(&done.text).unwrap_or(0);
+            done.cleared.records(&host.cfg.host, said)
+        } else {
+            Vec::new()
+        };
         let answer = RetireResult::new(req.request.agent.clone(), done.outcome, done.text);
-        send.push(
-            host.presence(crate::event::Known::RetireResult(answer))
-                .re(&id),
-        );
+        let answer = host
+            .presence(crate::event::Known::RetireResult(answer))
+            .re(&id);
+        let details: Vec<_> = cleared
+            .into_iter()
+            .map(|r| {
+                host.presence(crate::event::Known::DiskFreed(r))
+                    .re(&answer.id)
+            })
+            .collect();
+        send.push(answer);
+        send.extend(details);
         served.deliver(host, id, send).await;
+    }
+}
+
+/// `retire` runs with the closed agent's worktree as $1 (the script is the host checkout's copy,
+/// as for `ready`), through `retire::guarded`: locked, and stopped before the script over real
+/// uncommitted changes. Err carries the reason — the changes and how to decide, or the script's
+/// own words: a refusal is a finding, not a retry. `agent` names the closed agent in that text.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_retire<'a>(
+    checkout: &Path,
+    worktree: &str,
+    retire: &str,
+    base: &str,
+    agent: &str,
+    cache: &[PathBuf],
+    extra: &[PathBuf],
+    unproven: &[String],
+    reviewer: bool,
+    transcripts: &[PathBuf],
+    devin: &[String],
+    protect: Option<Box<crate::scan::Protect<'a>>>,
+) -> Result<()> {
+    let patches = PathBuf::new(); // unused: no decision is made on a close
+    let cmd = format!("agent-fleet retire {}", crate::agent_id::short(agent));
+    let plan = super::Plan {
+        checkout,
+        script: Some(retire),
+        base,
+        patches: &patches,
+        decide_cmd: &cmd,
+        cache,
+        extra,
+        unproven,
+        merged: &super::none_merged,
+        reviewer,
+        transcripts,
+        devin,
+        protect,
+        agent: Some(agent),
+    };
+    match super::guarded(&plan, worktree, None, super::HOST_WAIT).await? {
+        (super::Outcome::Refused(why), _) => anyhow::bail!("{why}"),
+        (_, clean) => {
+            if !clean.empty() {
+                eprintln!("agent-fleet host: retire of {worktree}: {}", clean.text());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Retire `worktree` of `repo` with the HOST checkout's `retire` script. Ok and silent when the
+/// repo's fleet.toml has none; Err names a refusal.
+pub(crate) async fn retire_in(
+    host: &crate::host::Host,
+    repo: &str,
+    worktree: &str,
+    agent: &str,
+    by_place: bool,
+) -> Result<()> {
+    let Some(checkout) = host.cfg.checkouts_now()?.remove(repo) else {
+        return Err(crate::fleet_config::no_checkout(repo));
+    };
+    let (cfg, _) = crate::fleet_config::load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    // `by_place`: whether a script found by its place (#1897) runs too. It does where the fleet
+    // removes the tree anyway (a failed spawn), and not on a closed pane, which asked for no
+    // retire.
+    let script = if by_place {
+        crate::retire::script_of(Some(&cfg), &checkout)
+    } else {
+        cfg.retire_script()
+    };
+    match script {
+        Some(r) => {
+            // No view, no proof: the caches, extra trees and claude leftovers stay (doctor
+            // names them once the view is back), and no process stop is proved safe.
+            let view = host.view().ok();
+            let (cache, extra, reviewer) = match &view {
+                Some(v) => (
+                    crate::cache::root()
+                        .map(|root| {
+                            crate::cache::owned_by(&v.state, &host.cfg.host, &root, agent, false)
+                        })
+                        .unwrap_or_default(),
+                    super::extras(
+                        &v.state,
+                        &super::clones(&v.state, &host.cfg.host, &checkout),
+                        worktree,
+                        agent,
+                    ),
+                    crate::state::find_spawn(&v.state, agent).is_some_and(crate::state::made),
+                ),
+                None => (Vec::new(), Default::default(), false),
+            };
+            let transcripts = view.as_ref().map_or_else(Vec::new, |v| {
+                crate::transcripts::for_agent_here(
+                    &cfg,
+                    crate::state::find_spawn(&v.state, agent).map(|s| s.request.profile.as_str()),
+                    worktree,
+                )
+            });
+            let devin = view.as_ref().map_or_else(Vec::new, |v| {
+                crate::devin::sessions_of(&cfg, crate::state::find_spawn(&v.state, agent), worktree)
+            });
+            let protect = view
+                .as_ref()
+                .map(|v| super::protect_for(&v.state, &host.cfg.host, None));
+            run_retire(
+                &checkout,
+                worktree,
+                r,
+                &cfg.base,
+                agent,
+                &cache,
+                &extra.take,
+                &extra.kept,
+                reviewer,
+                &transcripts,
+                &devin,
+                protect,
+            )
+            .await
+        }
+        None => Ok(()),
     }
 }
 
@@ -712,7 +921,7 @@ mod tests {
                 agent: id.into(),
                 host: "h".into(),
                 decide: None,
-                rule: Some(crate::review::RECORDED_RETIRE_RULE.into()),
+                rule: Some(crate::state::RECORDED_RETIRE_RULE.into()),
                 replace_lead: None,
             },
             "host:h".into(),
@@ -774,7 +983,7 @@ mod tests {
             "old",
             "me",
             Some("gone"),
-            now - crate::spawn::REQUEST_MAX_AGE - chrono::Duration::seconds(1),
+            now - crate::state::REQUEST_MAX_AGE - chrono::Duration::seconds(1),
         );
         let mut seen = std::collections::HashSet::new();
         let mut ids: Vec<_> = super::due_sweeps(&s, "me", &mut seen, now)
@@ -836,7 +1045,9 @@ mod tests {
                     worktree: None,
                     replaces: None,
                     handoff: None,
+                    takes_name: None,
                     in_place: false,
+                    mcp: Vec::new(),
                     why: String::new(),
                 },
                 "x".into(),
@@ -896,7 +1107,7 @@ mod tests {
         assert!(stale(&s, &asked(None, Some("up-1"))).is_none());
         s.agents.get_mut(id).unwrap().worked = None;
         // The review rule is stale on work since its own ask too (#712).
-        let review = Some(crate::review::RECORDED_RETIRE_RULE);
+        let review = Some(crate::state::RECORDED_RETIRE_RULE);
         assert!(stale(&s, &asked(review, Some("up-1"))).is_none());
         s.agents.get_mut(id).unwrap().worked = Some(now + chrono::Duration::seconds(1));
         assert!(stale(&s, &asked(review, Some("up-1"))).is_some());
@@ -933,6 +1144,83 @@ mod tests {
         assert!(stale(&s, &asked(idle, Some("up-1"))).is_some());
     }
 
+    /// #2215: the second look of every rule, for an agent that came back to a released task.
+    #[test]
+    fn a_rules_retire_is_stale_on_a_task_the_agents_exit_released() {
+        let now = chrono::Utc::now();
+        let id = "agent:h/s/a";
+        let start = now - chrono::Duration::hours(1);
+        let mut s = crate::state::State::default();
+        for (min, kind, task, data) in [
+            (
+                0,
+                "agent.up",
+                None,
+                serde_json::json!({ "agent": id, "host": "h", "state": "idle" }),
+            ),
+            (
+                1,
+                "task.assigned",
+                Some("task:p/1"),
+                serde_json::json!({ "agent": id }),
+            ),
+            (2, "agent.down", None, serde_json::json!({ "agent": id })),
+            (
+                3,
+                "agent.up",
+                None,
+                serde_json::json!({ "agent": id, "host": "h", "state": "idle" }),
+            ),
+        ] {
+            let body = serde_json::from_value(serde_json::json!({ "type": kind, "data": data }));
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: id.into(),
+            };
+            let body: crate::event::Known = body.unwrap();
+            let mut e = crate::event::Envelope::new(actor, "p", body).into_event();
+            e.ts = start + chrono::Duration::minutes(min);
+            e.id = ulid::Ulid::from_parts(e.ts.timestamp_millis() as u64, min as u128).to_string();
+            e.task = task.map(str::to_string);
+            s.apply(&e);
+        }
+        let life = s.agents[id].life.clone();
+        for rule in [
+            crate::idle::AUTO_RETIRE_RULE,
+            crate::state::TASK_ENDED_RULE,
+            crate::state::RECORDED_RETIRE_RULE,
+        ] {
+            let ask = Retire::requested(
+                crate::event::RetireRequested {
+                    agent: id.into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(rule.into()),
+                    replace_lead: None,
+                },
+                "host:h".into(),
+                "p".into(),
+                now,
+                Some(life.clone()),
+            );
+            assert!(stale(&s, &ask).is_some(), "{rule}");
+        }
+        let by_name = Retire::requested(
+            crate::event::RetireRequested {
+                agent: id.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "host:h".into(),
+            "p".into(),
+            now,
+            Some(life),
+        );
+        assert!(stale(&s, &by_name).is_none());
+    }
+
     /// #712: a lead question that arrived after the review-rule ask voids that ask, even when
     /// the pane has not worked yet.
     #[test]
@@ -967,6 +1255,76 @@ mod tests {
             ),
         );
         assert!(stale(&s, &review_rule_ask(id, now, Some("up-1"))).is_some());
+    }
+
+    /// #1444: the host asks GitHub again before a pane closes for a retire a task-ended rule
+    /// asked; a review rule's reviewer ends with the PR open, and a person's ask is theirs.
+    #[test]
+    fn an_open_pr_is_looked_up_again_before_a_task_ended_close() {
+        let down = |_: &str| anyhow::bail!("gh is down");
+        for (rule, refused) in [
+            (Some(crate::state::TASK_ENDED_RULE), true),
+            (Some(crate::state::RECORDED_RETIRE_RULE), false),
+            (None, false),
+        ] {
+            let mut s = crate::state::State::default();
+            let spawn: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s",
+                "repo": "o/r", "branch": "b", "profile": "p", "brief": "", "why": "t"
+            }))
+            .unwrap();
+            let now = chrono::Utc::now();
+            let spawn = crate::state::Spawn::requested(spawn, "x".into(), "p".into(), now);
+            s.spawns.insert("sp".into(), spawn);
+            let req: crate::event::RetireRequested = serde_json::from_value(serde_json::json!({
+                "agent": "agent:h/s/a", "host": "h", "rule": rule
+            }))
+            .unwrap();
+            let ask =
+                crate::retire_state::Retire::requested(req, "x".into(), "p".into(), now, None);
+            s.retires.insert("e".into(), ask);
+            let why = kept_by_pr(&s, "e", &down);
+            assert_eq!(why.is_some(), refused, "{rule:?}: {why:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn work_that_arrives_during_the_pr_lookup_refuses_the_retire() {
+        let f = fx();
+        let (sock, _) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host(&f, sock);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let up = crate::event::AgentUp {
+            agent: "agent:h/s/t-1".into(),
+            host: "h".into(),
+            kind: None,
+            state: crate::event::AgentState::Idle,
+            pane: Some("p1".into()),
+        };
+        wrote(&store, crate::event::Known::AgentUp(up), 2);
+        let ask: crate::event::RetireRequested = serde_json::from_value(serde_json::json!({
+            "agent": "agent:h/s/t-1", "host": "h", "rule": crate::state::TASK_ENDED_RULE
+        }))
+        .unwrap();
+        let id = wrote(&store, crate::event::Known::RetireRequested(ask), 1);
+        assert_eq!(
+            before_close(&host, &id),
+            None,
+            "nothing stands against it yet"
+        );
+        let store = std::sync::Mutex::new(store);
+        *host.open_heads.lock().unwrap() = std::sync::Arc::new(move |_: &str| {
+            let working = serde_json::from_value(serde_json::json!({
+                "agent": "agent:h/s/t-1", "state": "working"
+            }))
+            .unwrap();
+            let working = crate::event::Known::AgentState(working);
+            wrote(&store.lock().unwrap(), working, 0);
+            Ok(Vec::new())
+        });
+        let why = before_close(&host, &id).expect("refused");
+        assert!(why.contains("new work"), "{why}");
     }
 
     /// #903: the task.ended rule voids its own ask on work since it was written, and on a
@@ -1060,57 +1418,125 @@ mod tests {
     /// #903: a task-ended retire is the host's own call — once it removed the agent the lead
     /// hears what it did.
     #[tokio::test]
-    async fn serve_tells_the_lead_what_a_task_ended_retire_did() {
-        let f = fx();
-        configure(&f);
-        let (sock, _calls) = herdr(f.co.parent().unwrap());
-        let (host, store) = serving_host(&f, sock);
-        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
-        wrote_spawn(&store, &sp);
-        let mut up = Envelope::new(
-            crate::event::Actor {
-                kind: crate::event::ActorKind::Host,
-                id: "host:h".into(),
-            },
-            "s",
-            crate::event::Known::AgentUp(crate::event::AgentUp {
-                agent: "agent:h/s/t-1".into(),
-                host: "h".into(),
-                kind: None,
-                state: crate::event::AgentState::Idle,
-                pane: Some("p1".into()),
-            }),
-        )
-        .into_event();
-        up.ts = chrono::Utc::now() - chrono::Duration::minutes(80);
-        store.append(&up).unwrap();
-        let rid = wrote(
-            &store,
-            crate::event::Known::RetireRequested(crate::event::RetireRequested {
-                agent: "agent:h/s/t-1".into(),
-                host: "h".into(),
-                decide: None,
-                rule: Some(crate::state::TASK_ENDED_RULE.into()),
-                replace_lead: None,
-            }),
-            1,
-        );
-        serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
-        let view = host.view().unwrap();
-        assert_eq!(
-            view.state.retires[&rid].closed().map(|c| c.0),
-            Some(RetireOutcome::Retired),
-            "{:?}",
-            view.state.retires[&rid].closed()
-        );
-        let told = host.replica.lock().unwrap().all().unwrap().iter().any(|e| {
+    async fn serve_tells_the_lead_what_a_rules_retire_did() {
+        for rule in [
+            crate::state::TASK_ENDED_RULE,
+            crate::state::RECORDED_RETIRE_RULE,
+        ] {
+            let f = fx();
+            configure(&f);
+            let (sock, _calls) = herdr(f.co.parent().unwrap());
+            let (host, store) = serving_host(&f, sock);
+            let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+            wrote_spawn(&store, &sp);
+            let mut up = Envelope::new(
+                crate::event::Actor {
+                    kind: crate::event::ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "s",
+                crate::event::Known::AgentUp(crate::event::AgentUp {
+                    agent: "agent:h/s/t-1".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: Some("p1".into()),
+                }),
+            )
+            .into_event();
+            up.ts = chrono::Utc::now() - chrono::Duration::minutes(80);
+            store.append(&up).unwrap();
+            let rid = wrote(
+                &store,
+                crate::event::Known::RetireRequested(crate::event::RetireRequested {
+                    agent: "agent:h/s/t-1".into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: Some(rule.into()),
+                    replace_lead: None,
+                }),
+                1,
+            );
+            serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+            let view = host.view().unwrap();
+            assert_eq!(
+                view.state.retires[&rid].closed().map(|c| c.0),
+                Some(RetireOutcome::Retired),
+                "{:?}",
+                view.state.retires[&rid].closed()
+            );
+            let told = host.replica.lock().unwrap().all().unwrap().iter().any(|e| {
             matches!(
                 &e.body,
                 crate::event::Body::Known(crate::event::Known::MsgSent(m))
                     if m.kind == "INFO" && m.to == "agent:h/s/me" && m.reference == "agent:h/s/t-1"
             )
         });
-        assert!(told, "the lead was not told what the retire did");
+            assert!(told, "the lead was not told what the retire did");
+        }
+    }
+
+    /// #1390: a caller on another host left the retire queued, so the host tells it the answer;
+    /// one on this host waited for it and is not told twice.
+    #[tokio::test]
+    async fn serve_tells_a_caller_on_another_host_what_its_retire_did() {
+        for (by, told) in [("agent:far/s/boss", true), ("agent:h/s/boss", false)] {
+            let f = fx();
+            configure(&f);
+            let (sock, _calls) = herdr(f.co.parent().unwrap());
+            let (host, store) = serving_host(&f, sock);
+            let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+            wrote_spawn(&store, &sp);
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: by.into(),
+            };
+            let ask = Envelope::new(actor, "p", asked(None)).into_event();
+            store.append(&ask).unwrap();
+            serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+            let got = store.all().unwrap().iter().any(|e| {
+                matches!(
+                    &e.body,
+                    crate::event::Body::Known(crate::event::Known::MsgSent(m))
+                        if m.kind == "INFO" && m.to == by
+                )
+            });
+            assert_eq!(got, told, "{by}");
+        }
+    }
+
+    /// #1390: a refusal's `BLOCKED` already goes to a far caller who is the lead: no `INFO`
+    /// beside it.
+    #[tokio::test]
+    async fn serve_tells_a_far_lead_of_a_refusal_once() {
+        let boss = "agent:far/s/boss";
+        let f = fx();
+        configure(&f);
+        std::fs::write(f.wt.join("work-in-progress.rs"), "fn main() {}\n").unwrap();
+        let (sock, _calls) = herdr(f.co.parent().unwrap());
+        let (host, store) = serving_host(&f, sock);
+        let (_, mut sp) = spawned_in(&f, "agent:h/s/t-1");
+        sp.request.lead = Some(boss.into());
+        wrote_spawn(&store, &sp);
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: boss.into(),
+        };
+        let ask = Envelope::new(actor, "p", asked(None)).into_event();
+        store.append(&ask).unwrap();
+        serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
+        let kinds: Vec<_> = store
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                crate::event::Body::Known(crate::event::Known::MsgSent(m)) if m.to == boss => {
+                    Some(m.kind)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["BLOCKED"]);
     }
 
     #[tokio::test]
@@ -1147,9 +1573,12 @@ mod tests {
             checkouts: [("o/r".to_string(), f.co.clone())].into_iter().collect(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let host = crate::host::Host::new(
             cfg,
@@ -1550,6 +1979,7 @@ mod tests {
                 cpu_pct: None,
                 procs: None,
                 cwd: Some(f.wt().into()),
+                behind: None,
             }),
         )
         .into_event();
@@ -1758,19 +2188,27 @@ mod tests {
             s.hosts.insert(
                 h.into(),
                 crate::state::Host {
+                    session: String::new(),
+                    with_cleanup: Vec::new(),
                     disk_free: 0,
                     disk_total: 0,
                     agents: 0,
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    mux_down: None,
+                    away: None,
                     claude_untrusted: None,
                     commit: None,
                     behind_since: None,
                     renames: false,
+                    succeeds: false,
                     scanned_at: None,
+                    heavy_running: None,
+                    homebrew: false,
                     ts: now - chrono::Duration::minutes(ago),
                     started: None,
+                    programs: Vec::new(),
                 },
             );
         }

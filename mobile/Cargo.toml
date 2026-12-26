@@ -1,0 +1,5 @@
+# The phone app, a workspace of its own: the fleet's build and Cargo.lock take nothing from it
+# (#1853).
+[workspace]
+members = ["core", "app"]
+resolver = "3"

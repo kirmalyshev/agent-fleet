@@ -2,11 +2,37 @@
 //! hub client and fleet state reads and writes built on them.
 
 pub(crate) use crate::agent_id::short;
+use crate::client::{DEFAULT_INSTANCE, Refused};
+use crate::cmdline::sh_quote;
 use crate::*;
+use reqwest::StatusCode;
+
+/// How long a command waits for the state of a hub that took its connection.
+const SLOW_HUB: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+/// The pauses between the asks of a command that would else fold the replica.
+const SLOW_HUB_PAUSES: [std::time::Duration; 2] = [
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 5 }),
+    std::time::Duration::from_secs(if cfg!(test) { 0 } else { 15 }),
+];
+
+/// `Ctx::resolve_agent` in a `state` already read.
+pub(crate) fn resolve_in(state: &Result<State>, name: &str) -> Result<String> {
+    // A pane id (`w1:p2`) has a colon too; only `agent:` makes a full id.
+    match (state, name.starts_with("agent:")) {
+        (Ok(s), true) => Ok(s.current(name).to_string()),
+        // With no hub to ask, the id as given: the hub rewrites a replaced one itself.
+        (Err(_), true) => Ok(name.to_string()),
+        (Ok(s), false) => up_named(s, name),
+        (Err(e), false) => bail!("{e:#}"),
+    }
+}
 
 impl tui::Fleet for Ctx {
     async fn snapshot(&self) -> Result<(State, Option<String>)> {
-        self.snapshot_state().await
+        // One ask: the screen is refreshed again anyway, and must not be written over.
+        let got = self.client()?.state_within(SLOW_HUB).await;
+        self.or_replica(got)
     }
 
     async fn flow(&self) -> Result<std::collections::BTreeMap<String, flow::ProjectFlow>> {
@@ -40,34 +66,14 @@ impl tui::Fleet for Ctx {
 
     fn cli(&self) -> Vec<String> {
         // After a self-update the running binary's file is replaced: run the new one.
-        let exe = std::env::current_exe().map_or_else(
+        let exe = crate::cmdline::this_exe().map_or_else(
             |_| "agent-fleet".to_string(),
-            |p| {
-                p.to_string_lossy()
-                    .trim_end_matches(" (deleted)")
-                    .to_string()
-            },
+            |p| p.to_string_lossy().into_owned(),
         );
-        let c = &self.cli;
-        let mut v = vec![
-            exe,
-            "--instance".into(),
-            c.instance.clone(),
-            "--project".into(),
-            c.project.clone(),
-        ];
-        for (flag, val) in [
-            ("--hub", c.hub.clone()),
-            (
-                "--token-file",
-                c.token_file.as_ref().map(|p| p.display().to_string()),
-            ),
-            ("--as", c.me.clone()),
-            ("--host-name", c.host_name.clone()),
-        ] {
-            if let Some(val) = val {
-                v.extend([flag.to_string(), val]);
-            }
+        let mut v = vec![exe];
+        v.extend(self.cli.passed_on());
+        if let Some(me) = &self.cli.me {
+            v.extend(["--as".into(), me.clone()]);
         }
         v
     }
@@ -85,24 +91,18 @@ impl tui::Fleet for Ctx {
     }
 
     async fn other_states(&self) -> Result<Vec<(String, Result<State>)>> {
-        let all = Paths::instance_dirs().context("the instances cannot be listed")?;
         // Under `--hub` or `--token-file` the dir's own hub is another one than the one read.
         let own = (self.cli.hub.is_none() && self.cli.token_file.is_none())
             .then(|| scan::real(&self.paths.dir.to_string_lossy()));
-        let mut out = Vec::new();
-        for (name, dir) in all {
-            if own.as_ref() == Some(&dir) || worktree::no_fleet_files(&[dir.clone().into()]) {
-                continue;
-            }
-            let mut cli = Cli::try_parse_from(["agent-fleet", "tui"])?;
-            (cli.instance, cli.hub, cli.token_file) = (name.clone(), None, None);
-            let ctx = Ctx {
-                cli,
-                paths: Paths { dir: dir.into() },
-            };
-            out.push((name, ctx.snapshot_state().await.map(|(s, _)| s)));
-        }
-        Ok(out)
+        other_instances(own).await
+    }
+
+    fn attribution(&self) -> Result<crate::sweep::Attribution> {
+        attributions(&self.paths.dir)
+    }
+
+    fn checkouts(&self) -> Result<Vec<std::path::PathBuf>> {
+        connected(&self.cli.instance)
     }
 
     fn never_had_fleet(&self) -> bool {
@@ -130,10 +130,66 @@ pub(crate) fn read_token(ctx: &Ctx) -> Result<String> {
     client::read_token(&file)
 }
 
-/// Opens the hub's board in the default browser, signed in: the token rides in the URL fragment,
-/// which the browser never sends to a server, and the page drops it from the address bar.
-pub(crate) fn open_board(hub: &str, token: &str) -> Result<()> {
-    match ui::open_in_browser(&format!("{hub}/#token={token}")) {
+/// A one-time code that signs a browser in to `hub`'s board; `None` when the hub is older
+/// than these codes. Every other failure says what is wrong and what to do, and no token.
+pub(crate) async fn sign_in_code(
+    hub: &str,
+    token: &str,
+    instance: &str,
+    here: bool,
+) -> Result<Option<String>> {
+    // The client spools events only, and this is none.
+    let client = Client::new(hub, token.to_string(), PathBuf::new());
+    let e = match client.post_json("/ui/code", &json!({ "here": here })).await {
+        Ok(answer) => {
+            let code = answer["code"].as_str().context("the hub sent no code")?;
+            return Ok(Some(code.into()));
+        }
+        Err(e) => e,
+    };
+    match e.downcast_ref::<Refused>().map(|r| r.status) {
+        Some(StatusCode::NOT_FOUND) => Ok(None),
+        Some(StatusCode::UNAUTHORIZED) => {
+            bail!("the hub at {hub} refuses the token: this token file is not this hub's")
+        }
+        Some(StatusCode::FORBIDDEN) => bail!(
+            "this token is a scoped one: only the operator's token can open the board signed in"
+        ),
+        Some(_) => Err(e.context(format!("the hub at {hub} gave no sign-in code"))),
+        None => {
+            let named = match instance {
+                DEFAULT_INSTANCE => String::new(),
+                name => format!("--instance {} ", sh_quote(name)),
+            };
+            Err(e.context(format!(
+                "the hub at {hub} does not answer: run `agent-fleet {named}setup`, it starts \
+                 what is down"
+            )))
+        }
+    }
+}
+
+/// The address that signs a browser in to `hub`'s board. A one-time code rides in the URL
+/// fragment, which the browser never sends to a server: the opener's arguments are visible to
+/// every local user. A hub older than the codes gets the token there, as before (#2170).
+pub(crate) async fn signed_in_address(hub: &str, token: &str, instance: &str) -> Result<String> {
+    // For the browser here: the code is then this user's alone (#2209). Under WSL the browser
+    // is Windows', whose connection the Linux side cannot name.
+    let here = std::env::var_os("WSL_DISTRO_NAME").is_none();
+    Ok(match sign_in_code(hub, token, instance, here).await? {
+        Some(code) => format!("{hub}/#code={code}"),
+        None => format!("{hub}/#token={token}"),
+    })
+}
+
+/// Opens the hub's board in the default browser, signed in.
+pub(crate) async fn open_board(hub: &str, token: &str, instance: &str) -> Result<()> {
+    open_address(hub, &signed_in_address(hub, token, instance).await?)
+}
+
+/// Gives the browser `address`, one of `signed_in_address`'s for `hub`.
+pub(crate) fn open_address(hub: &str, address: &str) -> Result<()> {
+    match ui::open_in_browser(address) {
         Ok(()) => {
             println!("opened {hub}/ in the browser");
             Ok(())
@@ -169,9 +225,12 @@ impl Ctx {
             .token_file
             .clone()
             .unwrap_or_else(|| self.paths.token());
+        // A sealed host's token is its own hub's: a token file named for this dir is read
+        // instead (`other_instances`).
+        let named = self.cli.token_file.as_ref() == Some(&self.paths.token());
         Ok(Client::new(
             &self.cli.hub.clone().unwrap_or_else(|| self.paths.hub_url()),
-            match crate::hostseal::held() {
+            match crate::hostseal::held().filter(|_| !named) {
                 Some(t) => t.to_string(),
                 None => client::read_token(&token_file)?,
             },
@@ -204,18 +263,35 @@ impl Ctx {
         self.pane_agent().await
     }
 
-    /// The agent this herdr pane holds, answered by herdr itself.
+    /// The agent of the chat this is the shell of (`mux::taken::chat_here`).
+    fn chat_agent(&self) -> Option<Actor> {
+        if crate::seat::marked() {
+            return None;
+        }
+        let dir = &self.paths.dir;
+        let crate::mux::taken::Shell::Chat(here) =
+            crate::mux::taken::chat_here(dir, crate::seat::var)
+        else {
+            return None;
+        };
+        Some(Actor {
+            kind: ActorKind::Agent,
+            id: format!("agent:{}/{}/{}", self.host_name(), here.session, here.name),
+        })
+    }
+
+    /// The agent this herdr pane holds, answered by herdr itself; in no pane, the chat's.
     async fn pane_agent(&self) -> Result<Actor> {
         if let (Ok("1"), Ok(pane), Ok(sock)) = (
             std::env::var("HERDR_ENV").as_deref(),
             std::env::var("HERDR_PANE_ID"),
             std::env::var("HERDR_SOCKET_PATH"),
         ) {
-            // herdr leaves HERDR_SESSION unset in its default session (#146).
-            let session = std::env::var("HERDR_SESSION").unwrap_or_else(|_| "default".into());
+            let session = agent_id::session_here(|k| std::env::var(k).ok())
+                .context("this pane names no herdr session")?;
             // The pane id stands in only for an agent herdr knows to be unnamed, as `agent-fleet host`
             // does; a failed lookup must not quietly give this agent a second identity.
-            let got = host::herdr_call(&mux::Mux::herdr(sock), "agent.get", json!({ "target": pane }))
+            let got = mux::herdr_call(&mux::Mux::herdr(sock), "agent.get", json!({ "target": pane }))
                 .await
                 .map_err(|err| {
                     anyhow::anyhow!(
@@ -228,6 +304,15 @@ impl Ctx {
                 id: format!("agent:{}/{session}/{name}", self.host_name()),
             });
         }
+        if let Some(chat) = self.chat_agent() {
+            return Ok(chat);
+        }
+        if crate::seat::marked() {
+            bail!(
+                "who is writing? {}; or pass --as agent:<host>/<session>/<name>",
+                crate::seat::MARKED_SHELL
+            );
+        }
         bail!("who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT")
     }
 
@@ -238,7 +323,7 @@ impl Ctx {
         let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"))
             && std::env::var("HERDR_PANE_ID").is_ok()
             && std::env::var("HERDR_SOCKET_PATH").is_ok();
-        if !in_pane {
+        if !in_pane && self.chat_agent().is_none() {
             return self.me().await;
         }
         let pane = self.pane_agent().await?;
@@ -259,35 +344,112 @@ impl Ctx {
         Ok(s)
     }
 
-    /// The hub's state, or the local replica's with a note saying so when the hub is unreachable.
+    /// The hub's state, or the local replica's with a note saying so when the hub is unreachable
+    /// or hangs. A caller that writes or decides must not take a failed read for "no state".
     pub(crate) async fn snapshot_state(&self) -> Result<(State, Option<String>)> {
+        let got = self.state_waiting().await;
+        self.or_replica(got)
+    }
+
+    /// `got`, or the local replica's state when it says the hub is unreachable or hangs.
+    fn or_replica(&self, got: Result<State>) -> Result<(State, Option<String>)> {
         let unreachable = |err: &anyhow::Error| {
             err.downcast_ref::<reqwest::Error>()
                 .is_some_and(|e| e.is_connect() || e.is_timeout())
         };
-        match self.client()?.state().await {
+        match got {
             Ok(s) => Ok((s, None)),
             // Only an unreachable hub falls back; a 401 or a 500 is a problem to see, not hide.
             Err(err) if unreachable(&err) && self.paths.replica().exists() => {
-                let s = State::fold(&self.replica_events()?);
-                let age = s
-                    .last
-                    .as_deref()
-                    .and_then(|id| ulid::Ulid::from_string(id).ok())
-                    .map(|u| ui::ago(Utc::now(), chrono::DateTime::<Utc>::from(u.datetime())))
-                    .unwrap_or_else(|| "?".into());
-                let note = format!("hub unreachable ({err}); local replica, last event {age} ago");
-                Ok((s, Some(note)))
+                self.replica_state(&err)
             }
             Err(err) => Err(err),
         }
     }
 
-    /// The local replica's log, without what the hub has refused since the host last ran.
-    fn replica_events(&self) -> Result<Vec<Event>> {
+    /// `state`, for a command that only shows it, or refuses without it. A hub that took the
+    /// connection is up: busy, or folding its log after a restart. Such a command then fails: a
+    /// fold of the replica costs minutes of a core and slows that hub further (#1374).
+    pub(crate) async fn state_to_show(&self) -> Result<State> {
+        match self.client()?.state_within(SLOW_HUB).await {
+            Err(err)
+                if err
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_timeout() && !e.is_connect()) =>
+            {
+                Err(err.context(format!(
+                    "the hub is up but did not answer within {} s; try again",
+                    SLOW_HUB.as_secs()
+                )))
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_connect)
+                    && self.paths.replica().exists() =>
+            {
+                let (s, note) = self.replica_state(&err)?;
+                if let Some(note) = note {
+                    eprintln!("agent-fleet: {note}");
+                }
+                Ok(s)
+            }
+            r => r,
+        }
+    }
+
+    /// The local replica's state, with a note that names why (`err`) and its age.
+    fn replica_state(&self, err: &anyhow::Error) -> Result<(State, Option<String>)> {
+        // A page at a time: the whole log at once is over a GB on a long-lived replica (#2030).
+        let replica = self.replica()?;
+        let mut s = State::default();
+        let mut after: Option<String> = None;
+        loop {
+            let page = replica.after(after.as_deref(), 1000)?;
+            let Some(last) = page.last() else { break };
+            after = Some(last.id.clone());
+            for e in &page {
+                s.apply(e);
+            }
+        }
+        let age = s
+            .last
+            .as_deref()
+            .and_then(|id| ulid::Ulid::from_string(id).ok())
+            .map(|u| ui::ago(Utc::now(), chrono::DateTime::<Utc>::from(u.datetime())))
+            .unwrap_or_else(|| "?".into());
+        let note = format!("hub unreachable ({err}); local replica, last event {age} ago");
+        Ok((s, Some(note)))
+    }
+
+    /// The local replica, without what the hub has refused since the host last ran.
+    fn replica(&self) -> Result<Store> {
         let replica = Store::open(&self.paths.replica())?;
         self.client()?.apply_verdicts(&replica)?;
-        replica.all()
+        Ok(replica)
+    }
+
+    /// The hub's state, asked again after a pause while the hub is up but does not answer:
+    /// folding the replica in its place costs a core and slows that hub further (#2030).
+    async fn state_waiting(&self) -> Result<State> {
+        let client = self.client()?;
+        for pause in SLOW_HUB_PAUSES {
+            match client.state_within(SLOW_HUB).await {
+                Err(err)
+                    if err
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.is_timeout() && !e.is_connect()) =>
+                {
+                    eprintln!(
+                        "agent-fleet: the hub is slow; asking again in {} s",
+                        pause.as_secs()
+                    );
+                    tokio::time::sleep(pause).await;
+                }
+                r => return r,
+            }
+        }
+        client.state_within(SLOW_HUB).await
     }
 
     /// The hub's event log, or the local replica's when the hub is unreachable.
@@ -298,18 +460,14 @@ impl Ctx {
         };
         match self.client()?.all_events().await {
             Ok(events) => Ok(events),
-            Err(err) if unreachable(&err) && self.paths.replica().exists() => self.replica_events(),
+            Err(err) if unreachable(&err) && self.paths.replica().exists() => self.replica()?.all(),
             Err(err) => Err(err),
         }
     }
 
     /// A full agent id from a short name, among the agents that are up.
     pub(crate) async fn resolve_agent(&self, name: &str) -> Result<String> {
-        // A pane id (`w1:p2`) has a colon too; only `agent:` makes a full id.
-        if name.starts_with("agent:") {
-            return Ok(name.to_string());
-        }
-        up_named(&self.state().await?, name)
+        resolve_in(&self.state().await, name)
     }
 
     /// `me`, a full `agent:` id, or the short name of an agent that is up. A role can be
@@ -410,9 +568,16 @@ impl Ctx {
     pub(crate) async fn ask_id(&self, ask: &str) -> Result<String> {
         let s = self.state().await?;
         match s.asks.get(ask) {
-            Some(crate::state::AskState::Open(_)) => return Ok(ask.to_string()),
-            Some(crate::state::AskState::Answered(_)) => bail!("{ask} is already answered"),
-            Some(crate::state::AskState::Withdrawn(_)) => bail!("{ask} is already withdrawn"),
+            Some(
+                crate::state::AskState::Open(_)
+                | crate::state::AskState::Passed(_)
+                | crate::state::AskState::Pending(_),
+            ) => {
+                return Ok(ask.to_string());
+            }
+            Some(crate::state::AskState::Answered(_) | crate::state::AskState::Withdrawn(_)) => {
+                bail!("{ask} {}", s.closed_how(ask).unwrap_or_default())
+            }
             None => {}
         }
         let task = self.task_id(ask);
@@ -438,6 +603,51 @@ impl Ctx {
             }
         }
     }
+}
+
+/// The extra trees every instance on this machine, and the one in `own`, attributes to its
+/// agents.
+pub(crate) fn attributions(own: &std::path::Path) -> Result<crate::sweep::Attribution> {
+    let mut all = crate::sweep::Attribution::new();
+    let dirs = Paths::instance_dirs().context("the instances cannot be listed")?;
+    let dirs = dirs.into_iter().map(|(_, d)| d.into());
+    for dir in dirs.chain([own.to_path_buf()]) {
+        for (agent, trees) in crate::sweep::read(&dir)? {
+            all.entry(agent).or_default().extend(trees);
+        }
+    }
+    Ok(all)
+}
+
+/// The checkout of every repository connected on this machine: the `[repos]` of `own`'s
+/// fleet.toml and of every other instance's.
+pub(crate) fn connected(own: &str) -> Result<Vec<std::path::PathBuf>> {
+    let dirs = Paths::instance_dirs().context("the instances cannot be listed")?;
+    let mut all = Vec::new();
+    for name in dirs.iter().map(|(name, _)| name.as_str()).chain([own]) {
+        if let Some(dir) = crate::fleet_config::machine_dir(name) {
+            all.extend(crate::fleet_config::registered(&dir)?.into_values());
+        }
+    }
+    Ok(all)
+}
+
+/// The state of each instance on this machine that has a fleet, by name, but the one whose data
+/// dir is `own` (a canonical path).
+pub(crate) async fn other_instances(own: Option<String>) -> Result<Vec<(String, Result<State>)>> {
+    let all = Paths::instance_dirs().context("the instances cannot be listed")?;
+    let mut out = Vec::new();
+    for (name, dir) in all {
+        if own.as_ref() == Some(&dir) || worktree::no_fleet_files(&[dir.clone().into()]) {
+            continue;
+        }
+        let mut cli = Cli::try_parse_from(["agent-fleet", "tui"])?;
+        let paths = Paths { dir: dir.into() };
+        (cli.instance, cli.hub, cli.token_file) = (name.clone(), None, Some(paths.token()));
+        let ctx = Ctx { cli, paths };
+        out.push((name, ctx.snapshot_state().await.map(|(s, _)| s)));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -509,6 +719,169 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("not spooled"), "{err:#}");
         assert!(!data.join("spool.jsonl").exists());
+    }
+
+    /// The context of `args` run by `agent:h/s/a`, with a replica that knows the agent
+    /// `agent:h/s/b` is up.
+    fn ctx_with_replica(dir: &std::path::Path, hub: &str, args: &[&str]) -> Ctx {
+        let token = dir.join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let mut argv = vec!["agent-fleet", "--hub", hub, "--token-file"];
+        argv.extend([token.to_str().unwrap(), "--as", "agent:h/s/a"]);
+        argv.extend(["--project", "p"]);
+        argv.extend(args);
+        let ctx = Ctx {
+            cli: Cli::try_parse_from(argv).unwrap(),
+            paths: Paths {
+                dir: dir.to_path_buf(),
+            },
+        };
+        let up = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: "agent:h/s/b".into(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: None,
+            }),
+        );
+        let replica = Store::open(&ctx.paths.replica()).unwrap();
+        replica.append(&up.into_event()).unwrap();
+        ctx
+    }
+
+    /// Takes connections (the backlog does) and never answers.
+    async fn hung_hub() -> (tokio::net::TcpListener, String) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        (l, url)
+    }
+
+    #[tokio::test]
+    async fn a_command_that_shows_the_state_does_not_fold_the_replica_for_a_hung_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_hub, url) = hung_hub().await;
+        let up = ctx_with_replica(dir.path(), &url, &["ps"]);
+        let err = up.state_to_show().await.unwrap_err();
+        assert!(format!("{err:#}").contains("the hub is up"), "{err:#}");
+        // No hub at all: the replica, as before.
+        let down = ctx_with_replica(dir.path(), "http://127.0.0.1:1", &["ps"]);
+        let s = down.state_to_show().await.unwrap();
+        assert!(s.agents.contains_key("agent:h/s/b"));
+    }
+
+    #[tokio::test]
+    async fn a_hub_slow_once_is_asked_again_before_the_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listener, url) = hung_hub().await;
+        let store = Store::open(&dir.path().join("hub.db")).unwrap();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow_once = axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let n = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        tokio::time::sleep(SLOW_HUB * 3).await;
+                    }
+                    next.run(req).await
+                }
+            },
+        );
+        let app = hub::router(hub::Hub::new(store).unwrap(), "tok".into()).layer(slow_once);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let ctx = ctx_with_replica(dir.path(), &url, &["ps"]);
+        let (s, note) = ctx.snapshot_state().await.unwrap();
+        assert_eq!(note, None);
+        assert!(
+            !s.agents.contains_key("agent:h/s/b"),
+            "the hub's, not the replica's"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replica_longer_than_a_page_is_folded_to_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_with_replica(dir.path(), "http://127.0.0.1:1", &["ps"]);
+        let replica = Store::open(&ctx.paths.replica()).unwrap();
+        for i in 0..1000 {
+            let up = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::AgentUp(crate::event::AgentUp {
+                    agent: format!("agent:h/s/n-{i}"),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: None,
+                }),
+            );
+            replica.append(&up.into_event()).unwrap();
+        }
+        let (s, note) = ctx.snapshot_state().await.unwrap();
+        assert!(note.is_some());
+        assert_eq!(s.agents.len(), 1001);
+    }
+
+    /// An agent seldom repeats a tell that failed: a hub that hangs must not lose it (#1374).
+    #[tokio::test]
+    async fn a_tell_to_a_hub_that_never_answers_is_spooled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_hub, url) = hung_hub().await;
+        let args = ["tell", "b", "FYI", "o/r#1", "kept"];
+        let ctx = ctx_with_replica(dir.path(), &url, &args);
+        // This post waits for an answer that never comes.
+        crate::client::SHORT_POST.set(Some(std::time::Duration::from_secs(3)));
+        crate::cli::tells::tell(&ctx).await.unwrap();
+        let spool = std::fs::read_to_string(ctx.paths.spool()).unwrap();
+        assert!(
+            spool.contains("agent:h/s/b") && spool.contains("kept"),
+            "{spool}"
+        );
+    }
+
+    /// #608: the hub would refuse it later, after the command said it replays.
+    #[tokio::test]
+    async fn a_dep_on_an_unknown_task_is_refused_with_a_hung_hub_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_hub, url) = hung_hub().await;
+        let args = ["dep", "add", "task:p/none", "task:p/other"];
+        let ctx = ctx_with_replica(dir.path(), &url, &args);
+        let err = crate::cli::tasks::dep(&ctx).await.unwrap_err();
+        assert!(err.to_string().contains("no task task:p/none"), "{err:#}");
+        assert!(!ctx.paths.spool().exists());
+    }
+
+    /// The unread brake of a merge and the caps of a spawn are checked against the replica: with
+    /// no state, both would pass.
+    #[tokio::test]
+    async fn a_merge_and_a_spawn_see_the_fleet_with_a_hung_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_hub, url) = hung_hub().await;
+        let ctx = ctx_with_replica(dir.path(), &url, &["ps"]);
+        let brake = crate::cli::merges::brake_state(&ctx).await.unwrap();
+        assert!(brake.agents.contains_key("agent:h/s/b"));
+        let (caps, note) = crate::cli::spawns::caps_state(&ctx).await.unwrap();
+        assert!(caps.agents.contains_key("agent:h/s/b"));
+        assert!(note.unwrap().starts_with("hub unreachable"));
+    }
+
+    #[tokio::test]
+    async fn a_merge_and_a_spawn_are_refused_with_neither_a_hub_nor_a_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ctx_with_replica(dir.path(), "http://127.0.0.1:1", &["ps"]);
+        std::fs::remove_file(ctx.paths.replica()).unwrap();
+        let merge = crate::cli::merges::brake_state(&ctx).await.unwrap_err();
+        assert!(merge.to_string().starts_with("merge refused"), "{merge:#}");
+        let spawn = crate::cli::spawns::caps_state(&ctx).await.unwrap_err();
+        assert!(spawn.to_string().starts_with("spawn refused"), "{spawn:#}");
     }
 
     #[tokio::test]

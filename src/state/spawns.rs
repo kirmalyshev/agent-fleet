@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::agent_id::short;
-use crate::event::is_agent_id;
+use crate::event::{AgentAdopted, is_agent_id};
 
 /// What the fleet assigned an agent on a host: its worktree when one was recorded, and whether
 /// an `--in-place` spawn made that checkout the agent's own home.
@@ -46,6 +46,10 @@ pub struct Spawn {
     /// later incarnation of the same agent id starts at `None`.
     #[serde(default)]
     pub handoff: crate::handoff::Handoff,
+    /// The agent was started by hand and adopted (`agent.adopted`, #1382). The fleet never closes
+    /// it on its own, and its worktree is not the fleet's.
+    #[serde(default)]
+    pub adopted: bool,
 }
 
 impl Spawn {
@@ -62,7 +66,52 @@ impl Spawn {
             since,
             phase: SpawnPhase::Requested,
             handoff: crate::handoff::Handoff::None,
+            adopted: false,
         }
+    }
+
+    /// Whether this spawn may have left a tree on `branch` that no record names: its
+    /// `worktree.create` got no reply, and the mux can finish it after that (#1387). A refused
+    /// create made nothing, so it leaves no tree.
+    pub fn lost_tree(&self, branch: &str) -> bool {
+        !self.request.in_place
+            && self.request.worktree.is_none()
+            && self.request.branch == branch
+            && self.result().is_some_and(|r| {
+                !r.ok
+                    && r.error.as_deref().is_some_and(|e| {
+                        e.starts_with("worktree.create")
+                            && e.contains("did not reply to worktree.create")
+                    })
+            })
+    }
+
+    /// The trees this spawn names: the one it was asked into, then the one its answer names. A
+    /// failed answer's tree counts: it is one the undo could not remove (#196).
+    pub fn trees(&self) -> impl Iterator<Item = &str> {
+        let answered = self.result().and_then(|r| r.worktree.as_deref());
+        [self.request.worktree.as_deref(), answered]
+            .into_iter()
+            .flatten()
+    }
+
+    /// The tree it landed in: an ok answer's.
+    pub fn landed(&self) -> Option<&str> {
+        self.result().filter(|r| r.ok)?.worktree.as_deref()
+    }
+
+    /// The tree the fleet made for it: the answer's, of a spawn given no path. A spawn into an
+    /// existing directory, or in place, names a tree somebody else made.
+    pub fn fleet_made(&self) -> Option<&str> {
+        if self.request.worktree.is_some() || self.request.in_place {
+            return None;
+        }
+        self.result()?.worktree.as_deref()
+    }
+
+    /// Whether it may hold a tree: not answered yet, or answered ok. A failed spawn holds none.
+    pub fn stands(&self) -> bool {
+        self.result().is_none_or(|r| r.ok)
     }
 
     /// The answer's result, once a terminal phase carries one.
@@ -191,6 +240,10 @@ pub struct SpawnWire {
     /// later incarnation of the same agent id starts at `None`.
     #[serde(default, skip_serializing_if = "crate::handoff::Handoff::is_none")]
     pub handoff: crate::handoff::Handoff,
+    /// The agent was started by hand and adopted (`agent.adopted`, #1382). The fleet never closes
+    /// it on its own, and its worktree is not the fleet's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
 }
 
 fn terminal_answer(result: SpawnResult, at: DateTime<Utc>) -> SpawnPhase {
@@ -219,6 +272,7 @@ impl From<SpawnWire> for Spawn {
             since: w.since,
             phase,
             handoff: w.handoff,
+            adopted: w.adopted,
         }
     }
 }
@@ -239,6 +293,7 @@ impl From<Spawn> for SpawnWire {
             since: s.since,
             answered,
             handoff: s.handoff,
+            adopted: s.adopted,
         }
     }
 }
@@ -356,6 +411,10 @@ pub enum EarlyQueueKind {
 /// reducer has no clock).
 pub const SPAWN_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
+/// Past `SPAWN_KEPT`, how much older a marker must be before the state's silence about its agent
+/// means anything.
+pub(crate) const MARK_MARGIN: chrono::Duration = chrono::Duration::hours(1);
+
 /// How long an open PR's last `pr.state` stands unrefreshed (#855).
 pub const PR_OPEN_KEPT: chrono::Duration = chrono::Duration::days(30);
 
@@ -427,9 +486,23 @@ impl State {
             .max_by_key(|sp| sp.since)
     }
 
-    pub(super) fn successful_replacement_of(&self, agent: &str) -> Option<&str> {
-        self.successful_replacement_spawn_of(agent)
-            .map(|sp| sp.request.agent.as_str())
+    /// Each replaced agent and the agent of its `successful_replacement_spawn_of`, in one scan of
+    /// the spawns.
+    pub(super) fn successful_replacements(&self) -> BTreeMap<String, String> {
+        let mut newest: BTreeMap<&str, &Spawn> = BTreeMap::new();
+        for sp in self.spawns.values() {
+            if let Some((_, target)) = self.current_handoff_target(sp) {
+                let slot = newest.entry(&target.request.agent).or_insert(sp);
+                // The later of two equally new ones, as `max_by_key` picks.
+                if sp.since >= slot.since {
+                    *slot = sp;
+                }
+            }
+        }
+        newest
+            .into_iter()
+            .map(|(old, sp)| (old.to_string(), sp.request.agent.clone()))
+            .collect()
     }
 
     /// The latest `spawn.requested` for `agent`, with its request id, if the fleet spawned it.
@@ -443,6 +516,15 @@ impl State {
     /// The latest `spawn.requested` for `agent`, if the fleet spawned it.
     pub fn spawn_of(&self, agent: &str) -> Option<&Spawn> {
         self.spawn_entry_of(agent).map(|(_, s)| s)
+    }
+
+    /// The tree an agent works in: where its spawn started it, else the directory a hand-started
+    /// agent first reported.
+    pub(crate) fn tree_path<'a>(&'a self, agent: &str) -> Option<&'a str> {
+        self.spawn_of(agent)
+            .and_then(|sp| sp.result()?.worktree.as_deref())
+            .filter(|w| !w.is_empty())
+            .or_else(|| self.first_cwd.get(agent).map(String::as_str))
     }
 
     /// Whether `sp` still waits for its answer: its host runs it, however long that takes, or
@@ -581,9 +663,7 @@ impl State {
     pub fn refuses_provenance(&self, e: &Event, own: Option<&str>) -> Option<String> {
         let own = own?;
         let who = e.actor.id.as_str();
-        fn host_of(agent: &str) -> Option<&str> {
-            agent.strip_prefix("agent:")?.split('/').next()
-        }
+        use crate::agent_id::agent_host as host_of;
         let own_host = who.strip_prefix("host:") == Some(own);
         let root = self.is_root(who);
         let crate::event::Body::Known(k) = &e.body else {
@@ -789,6 +869,9 @@ impl State {
             && !(d.ok && retire_owns_landed(&self.retiring, &s.request, d.worktree.as_deref()))
         {
             if d.ok {
+                // The name is taken now, not at the request: a refused spawn ends no wait.
+                self.agents
+                    .apply(&s.request.agent, crate::presence::Move::Settle);
                 self.spawned.insert(s.request.agent.clone());
                 // A borrowed tree's canonical spelling too: the request may carry a
                 // symlink path written away from its host, and the answer's worktree
@@ -861,6 +944,10 @@ impl State {
             agent: d.agent.clone(),
             ok: d.ok,
             error: d.error.clone(),
+            takes_name: self
+                .spawns
+                .get(replacement)
+                .is_some_and(|s| s.request.takes_name == Some(true)),
             at,
         };
         let mut replaced = false;
@@ -872,7 +959,24 @@ impl State {
         }
         if replaced {
             self.inherit_delivered(&d.agent);
+            self.succeed(&target, &d.agent);
         }
+    }
+
+    /// Records that `new` runs the work of the agent the spawn `target` started (#1252), unless
+    /// that id was spawned again since. Whoever handed over to it before is `new`'s too.
+    fn succeed(&mut self, target: &str, new: &str) {
+        let Some(old) = self.spawns.get(target).map(|s| s.request.agent.clone()) else {
+            return;
+        };
+        if old == new || self.spawn_entry_of(&old).is_none_or(|(id, _)| id != target) {
+            return;
+        }
+        for now in self.successors.values_mut().filter(|now| **now == old) {
+            *now = new.into();
+        }
+        self.successors.remove(new);
+        self.successors.insert(old, new.into());
     }
 
     /// A `spawn.requested` naming the queue entry `re` closes it `started`, and so may exist;
@@ -908,6 +1012,152 @@ impl State {
         }
     }
 
+    /// Whether `agent` is one somebody started by hand and the fleet adopted (#1382).
+    pub fn adopted(&self, agent: &str) -> bool {
+        self.spawn_of(agent).is_some_and(|sp| sp.adopted)
+    }
+
+    /// Why the hub refuses an `agent.adopted` (#1382): the agent is not up, has a spawn record
+    /// already, or has another lead; a field is malformed; another agent has the worktree; or
+    /// the writer has no say over it.
+    pub fn refuses_adoption(&self, e: &Event) -> Option<String> {
+        let crate::event::Body::Known(Known::AgentAdopted(d)) = &e.body else {
+            return None;
+        };
+        let name = short(&d.agent);
+        let Some(a) = self.agents.get(&d.agent) else {
+            return Some(format!("{} is not up", d.agent));
+        };
+        // A spawn that failed describes nobody up.
+        if let Some(sp) = self.spawn_of(&d.agent)
+            && (self.spawn_pending(sp, e.ts) || sp.result().is_some_and(|r| r.ok))
+        {
+            return Some(format!(
+                "{name} has a spawn record already, for {}",
+                sp.request.repo
+            ));
+        }
+        let repo_ok = d.repo.split_once('/').is_some_and(|(owner, repo)| {
+            !owner.is_empty() && !repo.is_empty() && !repo.contains('/')
+        });
+        if !repo_ok || d.repo.contains(char::is_whitespace) {
+            return Some(format!("{:?} is not <owner>/<repo>", d.repo));
+        }
+        if d.profile.is_empty() {
+            return Some("an adoption names the agent's profile".into());
+        }
+        if let Some(w) = &d.worktree {
+            if !w.starts_with('/') {
+                return Some(format!("{w}: the worktree must be an absolute path"));
+            }
+            let main = |s: &crate::event::WorktreeState| s.host == a.host && s.repo == *w;
+            if self.worktrees.values().any(|t| main(&t.state)) {
+                return Some(format!("{w} is a main checkout, not a linked worktree"));
+            }
+            let holder = self.spawns.values().find(|sp| {
+                sp.request.host == a.host
+                    && sp.request.agent != d.agent
+                    && self.agents.contains_key(&sp.request.agent)
+                    && sp.result().is_some_and(|r| r.worktree.as_ref() == Some(w))
+            });
+            if let Some(sp) = holder {
+                return Some(format!("{w} is {}'s worktree", short(&sp.request.agent)));
+            }
+        }
+        let known = self.roles.get(&d.agent).and_then(|r| r.lead.as_deref());
+        if let (Some(lead), Some(known)) = (d.lead.as_deref(), known)
+            && lead != known
+        {
+            return Some(format!("{name} reports to {} already", short(known)));
+        }
+        match d.lead.as_deref().or(known) {
+            None => return Some(format!("name the lead of {name}")),
+            Some(lead) if !self.lead_or_root(lead) => {
+                return Some(format!("{} is no lead", short(lead)));
+            }
+            Some(_) => {}
+        }
+        let by = e.actor.id.as_str();
+        // As for a restart; and a lead takes an agent nobody leads.
+        let may = self.may_restart(e.actor.kind, by, &d.agent) || d.lead.as_deref() == Some(by);
+        (!may).then(|| {
+            format!(
+                "{by} may not adopt {name}: only itself, its lead, the root coordinator or a host (a shell outside any agent writes as one)"
+            )
+        })
+    }
+
+    /// An adoption is a spawn that has its answer: the agent runs, in the pane it is up in.
+    fn adopt(&mut self, e: &Event, d: &AgentAdopted) {
+        if self.refuses_adoption(e).is_some() {
+            return;
+        }
+        let Some(a) = self.agents.get(&d.agent) else {
+            return;
+        };
+        let (host, pane) = (a.host.clone(), a.pane.clone());
+        let session = d.agent.split('/').nth(1).unwrap_or_default().to_string();
+        let role = self.roles.get(&d.agent);
+        let level = role.map_or(Level::Implementer, |r| r.level);
+        let domain = role.and_then(|r| r.domain.clone());
+        let lead = d.lead.clone().or_else(|| role.and_then(|r| r.lead.clone()));
+        if let Some(w) = &d.worktree {
+            self.given.insert((host.clone(), w.clone()));
+        }
+        let request = SpawnRequested {
+            name: short(&d.agent).into(),
+            agent: d.agent.clone(),
+            host,
+            session,
+            repo: d.repo.clone(),
+            issue: None,
+            branch: d.branch.clone().unwrap_or_default(),
+            profile: d.profile.clone(),
+            brief: String::new(),
+            level: Some(level),
+            lead: lead.clone(),
+            worktree: d.worktree.clone(),
+            replaces: None,
+            handoff: None,
+            takes_name: None,
+            // With no tree of its own it works in a checkout the fleet neither lends nor removes.
+            in_place: d.worktree.is_none(),
+            expect: None,
+            mcp: Vec::new(),
+            why: "adopted: started by hand".into(),
+        };
+        let mut sp = Spawn::requested(request, e.actor.id.clone(), e.project.clone(), e.ts);
+        if spawn_next(sp.phase.kind(), SpawnStep::Ok) != Some(SpawnPhaseKind::Up) {
+            return;
+        }
+        let result = SpawnResult {
+            branch: d.branch.clone(),
+            agent: d.agent.clone(),
+            ok: true,
+            pane,
+            worktree: d.worktree.clone(),
+            error: None,
+        };
+        sp.phase = SpawnPhase::Up {
+            answer: SpawnAnswer { result, at: e.ts },
+        };
+        sp.adopted = true;
+        self.spawns.insert(e.id.clone(), sp);
+        // A role that names its lead stays as it was declared: its date proves older evidence.
+        if self.roles.get(&d.agent).is_none_or(|r| r.lead != lead) {
+            self.roles.insert(
+                d.agent.clone(),
+                Role {
+                    level,
+                    lead,
+                    domain,
+                    by: e.actor.id.clone(),
+                    since: e.ts,
+                },
+            );
+        }
+    }
+
     /// The `spawn.requested` half of the fold arm, shared by the live path and the replay of
     /// one that folded before its `spawn.queued` did.
     pub(super) fn insert_spawn(
@@ -935,6 +1185,14 @@ impl State {
         if let Some(w) = d.worktree.clone() {
             self.given.insert((d.host.clone(), w));
         }
+        self.successors.remove(&d.agent);
+        self.breaker_step(
+            format!("{}:{}", d.host, d.profile),
+            &crate::stall::BreakerInput::Spawned {
+                agent: &d.agent,
+                at,
+            },
+        );
         let spawn = Spawn::requested(d, by, project, at);
         self.spawns.insert(id.to_string(), spawn);
         if let Some(sp) = target.and_then(|t| self.spawns.get_mut(&t))
@@ -1073,6 +1331,26 @@ impl State {
             .collect()
     }
 
+    /// Whether `agent` is a root coordinator whose first folder is above this host's trees
+    /// (#1828): it holds them and is in none. It works in no tree, so it claims none, or every
+    /// tree below would read as the coordinator's.
+    fn above_the_trees(&self, agent: &str, host: &str, cwd: &str) -> bool {
+        use std::path::Path;
+        let root = self
+            .roles
+            .get(agent)
+            .is_some_and(|r| r.level == crate::event::Level::RootCoordinator);
+        let trees = || {
+            self.worktrees
+                .values()
+                .map(|w| &w.state)
+                .filter(|w| w.host == host)
+                .map(|w| Path::new(&w.path))
+        };
+        root && !trees().any(|t| Path::new(cwd).starts_with(t))
+            && trees().any(|t| t.starts_with(cwd))
+    }
+
     /// `assigned_worktrees`, with whether the assigning spawn was `--in-place` or inherited that
     /// home through a handoff chain: that checkout is the agent's home, where a spawn into an
     /// existing checkout is not.
@@ -1109,7 +1387,10 @@ impl State {
                 continue;
             }
             let Some(tree) = s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone()) else {
-                out.entry(agent).or_insert((s.since, None, false, false));
+                // An adoption that names no worktree says nothing of one: `first_cwd` stands.
+                if !s.adopted {
+                    out.entry(agent).or_insert((s.since, None, false, false));
+                }
                 continue;
             };
             let slot = out.entry(agent).or_insert((s.since, None, false, false));
@@ -1119,7 +1400,9 @@ impl State {
             }
         }
         for (id, a) in &self.agents {
-            if let (true, Some(cwd)) = (a.host == host, self.first_cwd.get(id)) {
+            if let (true, Some(cwd)) = (a.host == host, self.first_cwd.get(id))
+                && !self.above_the_trees(id, host, cwd)
+            {
                 out.entry(id)
                     .or_insert((a.since, Some(cwd.clone()), false, false));
             }
@@ -1256,6 +1539,7 @@ impl State {
                     }
                 }
             }
+            Known::AgentAdopted(d) => self.adopt(e, d),
             // Only the host it names may answer, for the agent it asked for, and only where the
             // spawn table lists the move (#503). When the answer folds first, keep it: the
             // request's own fold applies the valid ones in order.
@@ -1300,6 +1584,25 @@ pub fn lead_of(sp: &Spawn) -> String {
         .unwrap_or_else(|| COORDINATOR.into())
 }
 
+/// What the pane of a spawn is called: its name, with the issue it is for.
+pub(crate) fn label_of(r: &SpawnRequested) -> String {
+    match r.issue {
+        Some(i) => format!("{} #{i}", r.name),
+        None => r.name.clone(),
+    }
+}
+
+/// The lead `sp`'s agent reports to now: its role's, which a handoff of its lead repoints
+/// (#743), else the spawn's (`lead_of`).
+pub fn lead_now(state: &State, sp: &Spawn) -> String {
+    state
+        .roles
+        .get(&sp.request.agent)
+        .and_then(|r| r.lead.clone())
+        .filter(|l| is_agent_id(l))
+        .unwrap_or_else(|| lead_of(sp))
+}
+
 /// The latest fleet spawn of an agent, with its request id: by full id or by its name in the
 /// session.
 pub fn find_spawn_entry<'a>(state: &'a State, agent: &str) -> Option<(&'a String, &'a Spawn)> {
@@ -1322,6 +1625,203 @@ mod tests {
     use crate::state::tests::{
         by, ev, from, handoff_req_ev, ready_by, spawn_answer, spawn_req_ev, spawn_result_ev,
     };
+
+    const LEAD: &str = "agent:h/s/lead";
+    const HAND: &str = "agent:h/s/dv-7";
+
+    /// A lead and `dv-7`, both up with no spawn record; `dv-7` has no role.
+    fn started_by_hand() -> State {
+        let mut s = State::default();
+        s.apply(&crate::state::tests::up_ev(LEAD));
+        s.apply(&crate::state::tests::up_ev(HAND));
+        s.apply(
+            &from(
+                LEAD,
+                Known::AgentRole(AgentRole {
+                    agent: LEAD.into(),
+                    level: Some(Level::DomainLead),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        s
+    }
+
+    fn adoption(by: &str, edit: impl FnOnce(&mut AgentAdopted)) -> Event {
+        let mut d = AgentAdopted {
+            agent: HAND.into(),
+            repo: "o/r".into(),
+            profile: "devin".into(),
+            worktree: Some("/w/dv-7".into()),
+            branch: Some("fix".into()),
+            lead: Some(LEAD.into()),
+        };
+        edit(&mut d);
+        from(by, Known::AgentAdopted(d)).into_event()
+    }
+
+    /// #1382: an adoption gives an agent started by hand the record a spawn would have left,
+    /// once, and its worktree is one the fleet was given.
+    #[test]
+    fn an_adopted_agent_has_a_spawn_record_a_lead_and_a_tree_that_is_not_the_fleet_s() {
+        let mut s = started_by_hand();
+        let e = adoption(HAND, |_| {});
+        assert_eq!(s.refuses_adoption(&e), None);
+        s.apply(&e);
+        let sp = s.spawn_of(HAND).unwrap();
+        assert!(sp.adopted && s.adopted(HAND) && !s.adopted(LEAD));
+        assert_eq!(sp.request.repo, "o/r");
+        assert_eq!(sp.branch(), "fix");
+        let answer = sp.result().unwrap();
+        assert!(answer.ok);
+        assert_eq!(answer.worktree.as_deref(), Some("/w/dv-7"));
+        assert_eq!(s.roles[HAND].lead.as_deref(), Some(LEAD));
+        assert_eq!(s.roles[HAND].level, Level::Implementer);
+        assert!(s.given.contains(&("h".to_string(), "/w/dv-7".to_string())));
+        assert_eq!(s.retire_target(HAND, "h"), None, "never removed");
+        let why = s.refuses_adoption(&adoption(HAND, |_| {})).unwrap();
+        assert!(why.contains("spawn record already"), "{why}");
+        // The board gets the mark, and a state file keeps it.
+        assert!(s.board_projection(Utc::now(), false).adopted(HAND));
+        let kept: State = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert!(kept.adopted(HAND));
+    }
+
+    /// #1430: adopted without a worktree, it keeps the root its first cwd gave it.
+    #[test]
+    fn a_root_coordinator_above_the_trees_claims_none_of_them() {
+        const ROOT: &str = "agent:h/s/coordinator";
+        let mut s = State::default();
+        for (path, repo) in [("/w/repos/a", "/w/repos/a"), ("/w/trees/x", "/w/repos/a")] {
+            let w = serde_json::from_value(serde_json::json!(
+                {"state": {"host": "h", "path": path, "repo": repo, "head": "h", "unpushed": 0,
+                  "dirty": 0, "files": [], "last_commit": Utc::now()},
+                 "since": Utc::now()}
+            ))
+            .unwrap();
+            s.worktrees.insert(path.into(), w);
+        }
+        for agent in [ROOT, "agent:h/s/hand"] {
+            s.agents.insert(
+                agent.into(),
+                serde_json::from_value(
+                    serde_json::json!({"host": "h", "state": "idle", "since": Utc::now()}),
+                )
+                .unwrap(),
+            );
+            s.first_cwd.insert(agent.into(), "/w/repos".into());
+        }
+        let claim = |s: &State, who: &str| {
+            s.assigned_worktrees("h")
+                .into_iter()
+                .find(|(a, _)| a == who)
+                .and_then(|(_, t)| t)
+        };
+        assert_eq!(claim(&s, ROOT).as_deref(), Some("/w/repos"), "no role yet");
+        s.roles.insert(
+            ROOT.into(),
+            serde_json::from_value(serde_json::json!(
+                {"level": "root-coordinator", "by": "x", "since": Utc::now()}
+            ))
+            .unwrap(),
+        );
+        assert_eq!(claim(&s, ROOT), None);
+        assert_eq!(claim(&s, "agent:h/s/hand").as_deref(), Some("/w/repos"));
+        // In a checkout, or in a folder with no tree below, it stays the record.
+        for at in ["/w/repos/a", "/w/repos/a/sub", "/elsewhere"] {
+            s.first_cwd.insert(ROOT.into(), at.into());
+            assert_eq!(claim(&s, ROOT).as_deref(), Some(at));
+        }
+    }
+
+    #[test]
+    fn an_adoption_without_a_worktree_keeps_the_agents_first_cwd() {
+        let mut s = started_by_hand();
+        s.first_cwd.insert(HAND.into(), "/w/dv-7".into());
+        let want = vec![(HAND.to_string(), Some("/w/dv-7".to_string()))];
+        assert_eq!(s.assigned_worktrees("h"), want);
+        s.apply(&adoption(LEAD, |d| d.worktree = None));
+        assert!(s.adopted(HAND));
+        assert_eq!(s.assigned_worktrees("h"), want);
+    }
+
+    #[test]
+    fn an_adoption_that_does_not_hold_is_refused_and_folds_as_nothing() {
+        let mut s = started_by_hand();
+        let other = "agent:h/s/other";
+        s.apply(&crate::state::tests::up_ev(other));
+        let refused = [
+            (adoption(other, |_| {}), "may not adopt"),
+            (
+                adoption(HAND, |d| d.agent = "agent:h/s/gone".into()),
+                "not up",
+            ),
+            (adoption(HAND, |d| d.repo = "r".into()), "<owner>/<repo>"),
+            (adoption(HAND, |d| d.profile.clear()), "profile"),
+            (
+                adoption(HAND, |d| d.worktree = Some("w".into())),
+                "absolute",
+            ),
+            (adoption(HAND, |d| d.lead = None), "name the lead"),
+            (
+                adoption(HAND, |d| d.lead = Some(other.into())),
+                "is no lead",
+            ),
+        ];
+        for (e, want) in refused {
+            let why = s.refuses_adoption(&e).unwrap();
+            assert!(why.contains(want), "{why}");
+            s.apply(&e);
+            assert!(s.spawns.is_empty(), "{want}");
+        }
+        // Its worktree is the main checkout.
+        let mut main = s.clone();
+        let tree = ev(
+            ActorKind::Host,
+            Known::WorktreeState(WorktreeState {
+                host: "h".into(),
+                path: "/w/dv-7".into(),
+                repo: "/w/dv-7".into(),
+                branch: None,
+                head: "abc".into(),
+                unpushed: 0,
+                dirty: 0,
+                dirty_submodules: 0,
+                files: vec![],
+                last_commit: Utc::now(),
+                in_main: false,
+                herdr: false,
+            }),
+        );
+        main.apply(&tree.into_event());
+        let why = main.refuses_adoption(&adoption(HAND, |_| {})).unwrap();
+        assert!(why.contains("main checkout"), "{why}");
+        // Its role names another lead, itself a lead.
+        let mut led = s.clone();
+        for (agent, level, lead) in [
+            (other, Level::DomainLead, None),
+            (HAND, Level::Implementer, Some(other.to_string())),
+        ] {
+            let role = AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead,
+                domain: None,
+            };
+            led.apply(&from(other, Known::AgentRole(role)).into_event());
+        }
+        let why = led.refuses_adoption(&adoption(HAND, |_| {})).unwrap();
+        assert!(why.contains("reports to other already"), "{why}");
+        for by in [LEAD, "host:h"] {
+            assert_eq!(s.refuses_adoption(&adoption(by, |_| {})), None, "{by}");
+        }
+        s.apply(&adoption(HAND, |_| {}));
+        let taken = adoption(LEAD, |d| d.agent = other.into());
+        let why = s.refuses_adoption(&taken).unwrap();
+        assert!(why.contains("dv-7's worktree"), "{why}");
+    }
 
     #[test]
     fn the_spawn_table_moves_only_along_its_listed_edges() {
@@ -1679,6 +2179,7 @@ mod tests {
                     procs: None,
                     cwd: Some("/w/other".into()),
                     ts: now,
+                    behind: None,
                 }),
             },
         );
@@ -1922,16 +2423,19 @@ mod tests {
         first.handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/b".into(),
             old_closed: true,
+            name: Default::default(),
         };
         let mut second = spawn(b, now + chrono::Duration::minutes(1), "/main");
         second.handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/c".into(),
             old_closed: true,
+            name: Default::default(),
         };
         let mut third = spawn(c, now + chrono::Duration::minutes(2), "/main");
         third.handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/moved".into(),
             old_closed: true,
+            name: Default::default(),
         };
         s.spawns.insert("e1".into(), first);
         s.spawns.insert("e2".into(), second);
@@ -1972,6 +2476,7 @@ mod tests {
                     session: None,
                     context_tokens: None,
                     context_session: None,
+                    behind: None,
                 }),
             )
         };
@@ -2208,6 +2713,7 @@ mod tests {
         s.spawns.get_mut(&respawn.id).unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: "agent:h/s/c".into(),
             old_closed: false,
+            name: Default::default(),
         };
         assert_eq!(s.refuses_handoff_request(&request), None);
     }
@@ -2223,7 +2729,16 @@ mod tests {
         };
         let ok = spawn_result_ev(&replacement, b, true, None);
         let s = State::fold([&target, &replacement, &ok]);
-        assert_eq!(s.successful_replacement_of(a), Some(b));
+        let by_scan = s.successful_replacement_spawn_of(a);
+        assert_eq!(by_scan.map(|sp| sp.request.agent.as_str()), Some(b));
+        let all = s.successful_replacements();
+        assert_eq!(all, BTreeMap::from([(a.to_string(), b.to_string())]));
+        // Two equally new records of the handoff: both readings still name the same agent.
+        let mut tied = s.clone();
+        let twin = tied.spawns[&replacement.id].clone();
+        tied.spawns.insert("twin".into(), twin);
+        let by_scan = tied.successful_replacement_spawn_of(a).unwrap();
+        assert_eq!(by_scan.request.agent, tied.successful_replacements()[a]);
     }
 
     #[test]
@@ -2234,7 +2749,8 @@ mod tests {
         // No spawn of `a` ever folded, so the request could not open any incarnation's
         // handoff. Its ok answer alone is not replacement evidence for the PR lifecycle.
         let s = State::fold([&replacement, &ok]);
-        assert!(s.successful_replacement_of(a).is_none());
+        assert!(s.successful_replacement_spawn_of(a).is_none());
+        assert!(s.successful_replacements().is_empty());
     }
 
     #[test]
@@ -2923,7 +3439,7 @@ mod tests {
         let a = "agent:h/s/a";
         let mut s = State::default();
         s.apply(&crate::state::tests::spawn_req_ev(a, None));
-        let later = Utc::now() + crate::spawn::REQUEST_MAX_AGE * 2;
+        let later = Utc::now() + crate::state::REQUEST_MAX_AGE * 2;
         assert!(s.seat_holders(later).is_empty(), "never started: expired");
         let sp = s.spawns.values_mut().next().unwrap();
         sp.set_start_for_test("run", Utc::now());
@@ -2949,5 +3465,73 @@ mod tests {
             ..old
         }));
         assert_eq!(sp.branch(), "b-2");
+    }
+
+    #[test]
+    fn a_spawn_names_its_trees_and_whether_the_fleet_made_one() {
+        let read = |asked: Option<&str>, in_place: bool, answer: Option<(bool, &str)>| {
+            let mut req: SpawnRequested = serde_json::from_value(serde_json::json!({
+                "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+                "branch": "a", "profile": "p", "brief": "x", "why": "t"
+            }))
+            .unwrap();
+            req.worktree = asked.map(Into::into);
+            req.in_place = in_place;
+            let result = answer.map(|(ok, tree)| SpawnResult {
+                branch: None,
+                agent: "agent:h/s/a".into(),
+                ok,
+                pane: None,
+                worktree: Some(tree.into()),
+                error: None,
+            });
+            let at = result.is_some().then(Utc::now);
+            let sp = Spawn::requested(req, "x".into(), "p".into(), Utc::now())
+                .with_answer_for_test(result, at);
+            let own = |t: Option<&str>| t.map(str::to_string);
+            let trees: Vec<String> = sp.trees().map(Into::into).collect();
+            (
+                trees.join(" "),
+                own(sp.landed()),
+                own(sp.fleet_made()),
+                sp.stands(),
+            )
+        };
+        let w = |t: &str| Some(t.to_string());
+        for (what, got, want) in [
+            (
+                "unanswered",
+                read(None, false, None),
+                ("", None, None, true),
+            ),
+            (
+                "given a tree",
+                read(Some("/a"), false, None),
+                ("/a", None, None, true),
+            ),
+            (
+                "new tree",
+                read(None, false, Some((true, "/b"))),
+                ("/b", w("/b"), w("/b"), true),
+            ),
+            (
+                "its undo left it",
+                read(None, false, Some((false, "/b"))),
+                ("/b", None, w("/b"), false),
+            ),
+            (
+                "landed in one",
+                read(Some("/a"), false, Some((true, "/b"))),
+                ("/a /b", w("/b"), None, true),
+            ),
+            (
+                "in place",
+                read(None, true, Some((true, "/b"))),
+                ("/b", w("/b"), None, true),
+            ),
+        ] {
+            let (trees, landed, made, stands) = want;
+            assert_eq!(got, (trees.to_string(), landed, made, stands), "{what}");
+        }
     }
 }

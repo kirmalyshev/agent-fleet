@@ -1,6 +1,8 @@
 //! Tells and mail: the doorbells, their read model and the queries the host's delivery loop asks.
 
 use super::*;
+use crate::event::TellKind;
+use crate::program::Program;
 use chrono::Duration;
 
 /// One agent's `msg.sent`, kept for `broadcast::LOOP_WINDOW`.
@@ -101,13 +103,26 @@ pub const MSG_FRESH: chrono::Duration = chrono::Duration::hours(6);
 /// its recipient's host hands it to the coordinator as a dead letter. Nothing is dropped.
 pub const MSG_EXPIRE: chrono::Duration = chrono::Duration::hours(24);
 
-/// Whether an agent of this program takes a prompt typed mid-turn: Claude Code queues it and
-/// reads it at the next turn boundary. Any other program is never typed into while busy.
+/// Whether an agent of this program takes a prompt typed mid-turn (`Program::queues_input`). An
+/// unknown program is never typed into while busy.
 pub fn queues_input(kind: Option<&str>) -> bool {
-    kind == Some("claude")
+    kind.and_then(Program::in_code)
+        .is_some_and(|p| p.queues_input)
 }
 
 impl Msg {
+    /// Whether this doorbell carries an answer of the operator's: the asker's, or one handed on.
+    pub fn carries_answer(&self) -> bool {
+        self.from == crate::event::BOARD_ACTOR
+            && ["ANSWER", "APPROVED"].contains(&self.kind.as_str())
+    }
+
+    /// Whether this doorbell carries the answer `a`: the operator's, or the answering agent's
+    /// own tell (#1750).
+    pub fn carries_answer_of(&self, a: &super::Answered) -> bool {
+        self.carries_answer() || (self.kind == "ANSWER" && a.by.as_deref() == Some(&self.from))
+    }
+
     /// Why ringing this doorbell now would be a false alarm, if it would: a status report that
     /// waited out a host reconnect. Questions and instructions (`ASK`, `BLOCKED`, ...) never go
     /// stale; past `MSG_EXPIRE` a tell goes to the coordinator (`dead_letters`) or, a quiet
@@ -149,13 +164,19 @@ impl Msg {
 
 impl Msg {
     /// A host's observation about an agent (`HELD`, `IDLE`, `SLOW`, ...): what the
-    /// board already shows, nothing its recipient must act on this minute. It never rings and is
-    /// never digested: it waits unread for the recipient's next `agent-fleet read`, at its next
-    /// turn, and past `MSG_EXPIRE` it drops unrung like any quiet tell. Ringing each one woke a
+    /// board already shows. It is never typed to a working recipient and never digested: it waits
+    /// unread for the recipient's next `agent-fleet read`, and past `MSG_EXPIRE` it drops unrung
+    /// like any quiet tell. Some also ring a recipient at rest (`rings_at_rest`). Ringing each one woke a
     /// lead with its whole context for a status line, about 35 times a day per lead (#1162). A host's `STILL-WAITING`, `SPAWN-FAILED`, `DEADLETTER`,
     /// `DECISION`, `HUNG`, `STALLED`, `QUOTA`, `ACCOUNT`, `ORPHAN` and the root's `WAKE`/`TICK` are calls to act and still ring.
     pub fn silent(&self) -> bool {
         self.from.starts_with("host:") && SILENT_HOST_KINDS.contains(&self.kind.as_str())
+    }
+
+    /// A status line its recipient is rung for, once, when it is idle or done: an agent at rest
+    /// has no next turn to read it at (#1930).
+    pub fn rings_at_rest(&self) -> bool {
+        self.silent() && ["IDLE", "SLOW", UNREAD].contains(&self.kind.as_str())
     }
 }
 
@@ -261,15 +282,17 @@ impl State {
             && self
                 .recipient(&m.to)
                 .is_some_and(|to| Some(to) == self.coordinator())
-            && crate::state::pr_of(&m.reference, &m.text).is_some_and(|(repo, pr)| {
+            && self.pr_in(&m.reference, &m.text).is_some_and(|(repo, pr)| {
                 let key = Self::verdict_key(&repo, pr);
                 let only = |w: &str| {
                     let w = w.trim_matches(crate::state::PUNCT);
                     w.is_empty()
                         || ["merged", "at", "pr"].contains(&w.to_ascii_lowercase().as_str())
                         || (w.len() >= 7 && w.chars().all(|c| c.is_ascii_hexdigit()))
-                        || w.strip_prefix('#') == Some(&pr.to_string())
-                        || w.to_ascii_lowercase() == key
+                        || w.strip_prefix("#pr") == Some(&pr.to_string())
+                        || !self.numbers_apart(&repo)
+                            && w.strip_prefix('#') == Some(&pr.to_string())
+                        || self.refers_to_pr(w, &repo, pr)
                 };
                 self.pr_merged(&key)
                     && [&m.reference, &m.text]
@@ -314,8 +337,9 @@ impl State {
             self.asks
                 .iter()
                 .find(|(_, a)| {
-                    matches!(a, AskState::Open(a)
-                        if a.by == by && on(&a.task) && a.question == said && from_tell(&a.context))
+                    a.open().is_some_and(|a| {
+                        a.by == by && on(&a.task) && a.question == said && from_tell(&a.context)
+                    })
                 })
                 .map(|(id, _)| id)
         } else {
@@ -376,6 +400,13 @@ pub enum TellRaise {
 /// so the root gets no `DECISION` for an ask answered by tell.
 pub fn ask_note(id: &str) -> String {
     format!("[ask {id}: answer, then `agent-fleet ask withdraw {id} --reason answered`]")
+}
+
+/// What a tell that brings a question to a lead says of it (#1750).
+pub fn how_to_answer(id: &str) -> String {
+    format!(
+        "[ask {id}: `agent-fleet ask answer {id} \"<text>\"`; only the operator can decide it: `agent-fleet ask <task> \"<question>\" --passes {id} --rule <rule> --why <why>`]"
+    )
 }
 
 /// A tell whose recipient is not up this long after it was sent goes to the coordinator.
@@ -440,7 +471,37 @@ impl State {
     /// The one writer of a tell's state: `false` when there is no such tell or the table
     /// refuses the move.
     pub(super) fn move_mail(&mut self, id: &str, event: MailEvent) -> bool {
-        self.mail.get_mut(id).is_some_and(|m| m.apply(event))
+        let Some(m) = self.mail.get_mut(id) else {
+            return false;
+        };
+        let moved = m.apply(event);
+        if let (Some(at), Some((due, _))) = (m.ended(), &mut self.mail_due.0) {
+            *due = at.min(*due);
+        }
+        moved
+    }
+
+    /// Drops the tells that ended more than `READ_KEPT` before `now`, an event's `ts`. The map is
+    /// scanned only when one can be due (`MailDue`).
+    pub(super) fn prune_mail(&mut self, now: DateTime<Utc>) {
+        let cut = now - READ_KEPT;
+        let expired = |m: &Mail| m.ended().is_some_and(|at| at < cut);
+        if let Some((due, len)) = self.mail_due.0
+            && due >= cut
+            && len == self.mail.len()
+        {
+            debug_assert!(!self.mail.values().any(expired), "a tell is past due");
+            return;
+        }
+        let mut due = DateTime::<Utc>::MAX_UTC;
+        self.mail.retain(|_, m| {
+            let keep = !expired(m);
+            if keep && let Some(at) = m.ended() {
+                due = due.min(at);
+            }
+            keep
+        });
+        self.mail_due = MailDue(Some((due, self.mail.len())));
     }
 
     /// The tells the digest `digest` stands for.
@@ -478,7 +539,11 @@ impl State {
     pub fn quiet_drops(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
         self.queued()
             .filter(|(_, m)| {
-                m.msg.kind != DEADLETTER && (quiet_kind(&m.msg.kind) || m.msg.silent())
+                m.msg.kind != DEADLETTER
+                    && (quiet_kind(&m.msg.kind)
+                        || m.msg.silent()
+                        // A card's tell dies without a letter: its cards come again (#2173).
+                        || m.msg.kind == TellKind::Card.wire() && m.msg.expired(now))
             })
             .filter_map(|(id, mail)| {
                 let m = &mail.msg;
@@ -508,7 +573,7 @@ impl State {
     /// recipient whose host is gone (both write the same event). A tell to a role nobody holds waits.
     pub fn dead_letters(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         self.queued()
-            .filter(|(_, m)| m.msg.kind != DEADLETTER)
+            .filter(|(_, m)| m.msg.kind != DEADLETTER && m.msg.kind != TellKind::Card.wire())
             // #456: a quiet tell dead anyway — moot, or expired — is the drop of
             // `quiet_drops`, never a relay.
             .filter(|(_, m)| {
@@ -764,9 +829,10 @@ impl State {
 
     /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK, the
     /// merge brake (STOP, HOLD: an unread one stops every merge, so it must not sit in a
-    /// digest) and a human's tell, which is rare and must not sit unseen.
+    /// digest), a card for the person (CARD, #2173) and a human's tell, which is rare and must not sit unseen.
     pub fn digest_bypass(from: &str, kind: &str) -> bool {
-        ["BLOCKED", "ASK", "STOP", "HOLD"].contains(&kind) || from.starts_with("human:")
+        ["BLOCKED", "ASK", "STOP", "HOLD", "CHECKS", "CARD"].contains(&kind)
+            || from.starts_with("human:")
     }
 
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
@@ -938,6 +1004,8 @@ impl State {
     /// Tells to `me` (by id, or by a role it holds) not read yet and not expired at `now`,
     /// delivered or not, oldest first: what `agent-fleet read` shows and acks.
     pub fn unread_for(&self, me: &str, now: DateTime<Utc>) -> Vec<(&String, &Msg)> {
+        // herdr may still call the pane what a rename or a succession replaced.
+        let me = self.current(me);
         let mine = |m: &Msg| m.to == me || self.recipient(&m.to) == Some(me);
         let mut v: Vec<_> = self
             .queued()
@@ -951,18 +1019,21 @@ impl State {
     /// An unread STOP or HOLD (the merge brake, #855) whose ref is `repo#pr`, to `me` or a role
     /// it holds (what `agent-fleet read` shows and releases): the oldest.
     pub fn unread_brake(&self, repo: &str, pr: u64, me: &str) -> Option<(&String, &Msg)> {
-        let target = format!("{repo}#{pr}");
+        // Either form, however the repository numbers: a brake too many only stops a merge.
+        let targets = [format!("{repo}#{pr}"), format!("{repo}#pr{pr}")];
+        let me = self.current(me);
         self.queued()
             .map(|(id, m)| (id, &m.msg))
             .filter(|(_, m)| m.to == me || self.recipient(&m.to) == Some(me))
             .filter(|(_, m)| matches!(m.kind.as_str(), "STOP" | "HOLD"))
-            .filter(|(_, m)| m.reference.eq_ignore_ascii_case(&target))
+            .filter(|(_, m)| targets.iter().any(|t| m.reference.eq_ignore_ascii_case(t)))
             .min_by_key(|(id, m)| (m.since, *id))
     }
 
     /// Whether the last ring of the tell `id` is proven taken by `me` (#811): rung to `me`, not
     /// to another holder of its role.
     pub fn taken(&self, id: &str, me: &str) -> bool {
+        let me = self.current(me);
         matches!(
             self.mail.get(id).map(Mail::state),
             Some(MailState::Delivered { taken: true, to: Some(to), .. }) if to == me
@@ -971,6 +1042,7 @@ impl State {
 
     /// Tells `me` sent that the state still holds, oldest first, with where each is.
     pub fn outbox(&self, me: &str) -> Vec<(&String, &str, DateTime<Utc>, MailStatus)> {
+        let me = self.current(me);
         let mut v: Vec<_> = self
             .mail
             .iter()
@@ -2218,6 +2290,7 @@ mod tests {
         s.spawns.get_mut("r1").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: new.into(),
             old_closed: true,
+            name: Default::default(),
         };
         s.agents
             .insert_away(old.into(), now - chrono::Duration::minutes(11));
@@ -3113,6 +3186,14 @@ mod tests {
         };
         let ask = |q: &str, context: Option<&str>| {
             Known::AskRaised(AskRaised {
+                addressee: None,
+                passes: vec![],
+                note_options: vec![],
+                not_urgent: false,
+                rule: None,
+                why: None,
+                lead: None,
+                reference: None,
                 question: q.into(),
                 options: Vec::new(),
                 recommendation: None,
@@ -3155,9 +3236,15 @@ mod tests {
             "an ask is no blocker"
         );
         s.apply(
-            &from(me, Known::AskWithdrawn(AskWithdrawn { reason: "x".into() }))
-                .re(&by_tell)
-                .into_event(),
+            &from(
+                me,
+                Known::AskWithdrawn(AskWithdrawn {
+                    answer: None,
+                    reason: "x".into(),
+                }),
+            )
+            .re(&by_tell)
+            .into_event(),
         );
         assert_eq!(decide(&s, COORDINATOR, true, "q"), raise, "withdrawn");
 
@@ -4327,5 +4414,37 @@ mod tests {
             assert!(!msg(k, 23).expired(now), "{k} at 23h still rings");
             assert!(msg(k, 25).expired(now), "{k}");
         }
+    }
+
+    #[test]
+    fn a_read_tell_goes_a_day_after_its_read_however_the_reads_and_prunes_are_ordered() {
+        let t0 = Utc::now();
+        let h = |n: i64| t0 + chrono::Duration::hours(n);
+        let mut s = State::default();
+        for id in ["late", "early", "unread"] {
+            let tell = Msg {
+                from: "agent:h/s/a".into(),
+                to: "agent:h/s/b".into(),
+                kind: "FYI".into(),
+                reference: "x#1".into(),
+                text: "t".into(),
+                since: t0,
+            };
+            s.mail.insert(id.into(), crate::tell::Mail::sent(tell));
+            s.prune_mail(t0);
+        }
+        // The later end is folded first: the earlier one must move the due time back.
+        assert!(s.move_mail("late", MailEvent::Drop { at: h(5) }));
+        s.prune_mail(h(5));
+        assert!(s.move_mail("early", MailEvent::Drop { at: h(1) }));
+        let left = |s: &State| s.mail.keys().cloned().collect::<Vec<_>>();
+        s.prune_mail(h(25));
+        assert_eq!(left(&s), ["early", "late", "unread"], "24 h is still kept");
+        s.prune_mail(h(26));
+        assert_eq!(left(&s), ["late", "unread"]);
+        // An event with an older time brings nothing back and drops nothing.
+        s.prune_mail(h(3));
+        s.prune_mail(h(30));
+        assert_eq!(left(&s), ["unread"]);
     }
 }

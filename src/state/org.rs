@@ -6,6 +6,25 @@ use super::*;
 /// `agent.renamed`'s rule for `agent-fleet rename` (#711).
 pub const RENAME: &str = "rename";
 
+/// The state fields that hold what a session said, was told and left of its presence: all that a
+/// herdr pane renamed for a while leaves under the other name (#1533).
+const SESSION_RECORDS: [&str; 14] = [
+    "mail",
+    "recent_tells",
+    "escalated",
+    "reports",
+    "told",
+    "gone",
+    "left_pane",
+    "rotations",
+    "never_started",
+    "first_cwd",
+    "context",
+    "context_dropped",
+    "resets",
+    "tokens",
+];
+
 impl State {
     /// Why the hub refuses an `agent.renamed` of rule `rename` (#711): only a live agent, to a
     /// name herdr takes that nothing names, on its own host and session, in its own pane, on a
@@ -24,7 +43,11 @@ impl State {
         if let Some(why) = self.rename_problem(from, &r.agent, &r.pane, e.ts) {
             return Some(why);
         }
-        let by = e.actor.id.as_str();
+        self.refuses_renamer(&e.actor.id, from)
+    }
+
+    /// Why `by` may not rename `from`.
+    pub(super) fn refuses_renamer(&self, by: &str, from: &str) -> Option<String> {
         let domain = |id: &str| self.roles.get(id).and_then(|r| r.domain.as_deref());
         let may = by == from
             || self.chain(from).contains(&by)
@@ -65,7 +88,11 @@ impl State {
         if self.agents.contains_key(to) {
             return Some(format!("{name} is already up"));
         }
-        if self.mentions(to) {
+        // Its pane close would delete the dir too.
+        if let Some(why) = self.scratch_in_use(to, Some(from)) {
+            return Some(why);
+        }
+        if self.mentions(to) && !self.own_records(to, pane) {
             return Some(format!(
                 "{name} still names an earlier agent's records (a role, tells, keeps): pick another name"
             ));
@@ -77,6 +104,45 @@ impl State {
             return Some(why);
         }
         None
+    }
+
+    /// Whether the records that name `id` are those of the agent now in `pane` (#1533): its herdr
+    /// pane alone was called so for a while. No agent was ever up as `id` in another pane or
+    /// spawned as `id`, and only what a session says and the traces of its presence name it. A
+    /// role, a task, a keep or any other record is somebody's decision about that name.
+    fn own_records(&self, id: &str, pane: &str) -> bool {
+        let here = self
+            .up_in
+            .get(id)
+            .is_none_or(|p| p.as_deref() == Some(pane));
+        here && !self.spawned.contains(id) && !self.named_outside(id, &SESSION_RECORDS)
+    }
+
+    /// Why the hub does not yet take a rename onto a name with records (#1533): a host on
+    /// another build than the hub's (`build`) may still fold it as refused, and keep two ids
+    /// until its next start. The hub's check only: the fold cannot know which build runs it.
+    pub fn takeover_unfollowed(&self, e: &Event, build: Option<&str>) -> Option<String> {
+        let Body::Known(Known::AgentRenamed(r)) = &e.body else {
+            return None;
+        };
+        if r.rule != RENAME || !self.mentions(&r.agent) {
+            return None;
+        }
+        let newest = self.hosts.values().map(|h| h.ts).max()?;
+        let recent = newest - chrono::Duration::days(7);
+        let old: Vec<&str> = self
+            .hosts
+            .iter()
+            .filter(|(_, h)| h.ts >= recent && (build.is_none() || h.commit.as_deref() != build))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        (!old.is_empty()).then(|| {
+            format!(
+                "{} has records of this session, and host {} does not run the hub's build: update both (`agent-fleet self-update`), then rename",
+                crate::agent_id::short(&r.agent),
+                old.join(", ")
+            )
+        })
     }
 
     /// Why the hub refuses a `task.renamed` (#711): the task must exist, the new id be free and
@@ -133,7 +199,12 @@ impl State {
 
     /// Whether any record but the rename aliases names `id`: a rename onto it would merge the
     /// earlier holder's records into the renamed one (#711).
-    fn mentions(&self, id: &str) -> bool {
+    pub(super) fn mentions(&self, id: &str) -> bool {
+        self.named_outside(id, &[])
+    }
+
+    /// `mentions`, but for the state fields `except`.
+    fn named_outside(&self, id: &str, except: &[&str]) -> bool {
         fn names(v: &serde_json::Value, id: &str) -> bool {
             use serde_json::Value;
             match v {
@@ -146,7 +217,19 @@ impl State {
         let Ok(mut v) = serde_json::to_value(self) else {
             return true;
         };
-        v.as_object_mut().map(|m| m.remove("renamed"));
+        if let Some(m) = v.as_object_mut() {
+            // Where an id was up is history, not a record that still addresses it (#1533); so
+            // is what the lead load keeps, which decides nothing about a name (#2055).
+            for field in ["renamed", "up_in", "lead_load"].iter().chain(except) {
+                m.remove(*field);
+            }
+        }
+        // The name a lead is declared under is fleet.toml's, not a record of an agent (#1265).
+        if let Some(leads) = v["standing_leads"].as_object_mut() {
+            for l in leads.values_mut().filter_map(|l| l.as_object_mut()) {
+                l.remove("agent");
+            }
+        }
         names(&v, id)
     }
 
@@ -175,17 +258,48 @@ impl State {
             swap(t);
         }
         let session_of = |id: &str| self.renamed_to(id).and_then(|n| self.agents.get(n));
+        // An earlier session, reported under the name its successor took (#1356).
+        let earlier = |agent: &mut String, session: Option<&str>| {
+            if let Some(prev) = session.and_then(|s| self.session_owner(agent, s)) {
+                *agent = prev.clone();
+            }
+        };
+        match &mut e.body {
+            Known::AgentUp(u) => {
+                if let Some(prev) = u
+                    .pane
+                    .as_deref()
+                    .and_then(|p| self.pane_owner(&u.agent, &u.host, p))
+                {
+                    u.agent = prev.clone();
+                }
+            }
+            Known::AgentSeen(d) => earlier(&mut d.agent, Some(&d.session)),
+            Known::AgentState(d) => earlier(&mut d.agent, d.session.as_deref()),
+            Known::AgentDown(d) => earlier(&mut d.agent, d.session.as_deref()),
+            Known::AgentUsage(d) => earlier(&mut d.agent, d.session.as_deref()),
+            _ => {}
+        }
         match &mut e.body {
             Known::MsgSent(m) => swap(&mut m.to),
             Known::MsgDelivered(m) => swap(&mut m.to),
             Known::DepAdded(d) | Known::DepRemoved(d) => swap(&mut d.on),
             Known::AgentCleared(d) => swap(&mut d.agent),
-            Known::AgentUsage(d) => swap(&mut d.agent),
+            Known::GoalGiven(d) => swap(&mut d.lead),
             Known::Handoff(h) => swap(&mut h.to),
+            Known::ReviewerNamed(d) => swap(&mut d.reviewer),
             Known::TaskAssigned(a) => swap(&mut a.agent),
             Known::AgentRole(r) => {
                 swap(&mut r.agent);
                 if let Some(l) = r.lead.as_mut() {
+                    swap(l);
+                }
+            }
+            Known::AgentUsage(d) => swap(&mut d.agent),
+            Known::TokensUsed(d) => swap(&mut d.agent),
+            Known::AgentAdopted(d) => {
+                swap(&mut d.agent);
+                if let Some(l) = d.lead.as_mut() {
                     swap(l);
                 }
             }
@@ -218,6 +332,39 @@ impl State {
             return None;
         }
         self.renamed.get(id)
+    }
+
+    /// The names `agent`'s scratch dir can be under: its own, then each one a rename replaced
+    /// with it, since the dir keeps the name of the spawn (#711, #1627). A name something holds
+    /// again lost its alias: that dir is the new holder's.
+    pub fn scratch_names<'a>(&'a self, agent: &'a str) -> impl Iterator<Item = &'a str> {
+        let olds = self.renamed.iter().filter(move |(old, now)| {
+            now.as_str() == agent && !self.agents.contains_key(old.as_str())
+        });
+        std::iter::once(agent).chain(olds.map(|(old, _)| old.as_str()))
+    }
+
+    /// Why nothing new may take `id`: it is the spawn-time name of a renamed agent that runs or
+    /// is due back, so that agent's `TMPDIR` is `id`'s scratch dir (#1634, #711). `but`: the
+    /// agent asking for the name, which may take its own back.
+    pub fn scratch_in_use(&self, id: &str, but: Option<&str>) -> Option<String> {
+        let now = self.renamed.get(id)?;
+        let running = self.agents.contains_key(now) || self.agents.returning(now);
+        (running && Some(now.as_str()) != but).then(|| {
+            format!(
+                "{} is still {now}'s scratch dir, from before its rename: pick another name",
+                crate::agent_id::short(id)
+            )
+        })
+    }
+
+    /// The hub's refusal of a spawn under such a name: the two would write into one dir, and
+    /// the new one's pane close would delete it.
+    pub fn refuses_old_name(&self, e: &Event) -> Option<String> {
+        let Body::Known(Known::SpawnRequested(r)) = &e.body else {
+            return None;
+        };
+        self.scratch_in_use(&r.agent, None)
     }
 
     /// Why a rename `e` would split the replicas: a host that reported in the week before it
@@ -282,7 +429,9 @@ impl State {
         let mut agents = std::mem::take(&mut self.agents);
         let mut idle = std::mem::take(&mut self.idle);
         let updates = std::mem::take(&mut self.updates);
-        let restore = |s: &mut State, agents, idle, updates| {
+        let mut tokens = std::mem::take(&mut self.tokens);
+        let restore = |s: &mut State, agents, idle, updates, tokens| {
+            s.tokens = tokens;
             s.agents = agents;
             s.idle = idle;
             s.updates = updates;
@@ -290,20 +439,31 @@ impl State {
         // ponytail: a whole-state round trip per rename; renames are rare. A state that would
         // not round-trip is left as it was (the rename tests prove it does).
         let Ok(mut v) = serde_json::to_value(&*self) else {
-            restore(self, agents, idle, updates);
+            restore(self, agents, idle, updates, tokens);
             return;
         };
         swap(&mut v, from, to);
         let Ok(mut s) = serde_json::from_value::<State>(v) else {
-            restore(self, agents, idle, updates);
+            restore(self, agents, idle, updates, tokens);
             return;
         };
         s.read_starts();
+        // The name a lead is declared under stays: fleet.toml still holds it (#1265). The swap
+        // moves no key here (they are repositories), so both maps are in one order.
+        for (new, old) in s
+            .standing_leads
+            .values_mut()
+            .zip(self.standing_leads.values())
+        {
+            new.agent = old.agent.clone();
+            new.name_due &= new.holder != new.agent;
+        }
         agents.rename(from, to);
         if let Some(e) = idle.remove(from) {
             idle.insert(to.to_string(), e);
         }
-        restore(&mut s, agents, idle, updates);
+        tokens.rename(from, to);
+        restore(&mut s, agents, idle, updates, tokens);
         // `to` is in use now: no older alias of it stands (the swap also pointed every alias of
         // `from` at `to`).
         s.renamed.remove(to);
@@ -342,6 +502,34 @@ impl State {
             .filter(|(id, r)| r.level == Level::RootCoordinator && self.agents.contains_key(id))
             .max_by_key(|(_, r)| r.since)
             .map(|(id, _)| id.as_str())
+    }
+
+    /// The agents the board names by themselves (#1718): the coordinator, then the domain leads
+    /// that are up. Panes offers these; every other tab folds the rest under them.
+    pub fn board_seats(&self) -> Vec<&str> {
+        let root = self.coordinator();
+        let leads = self.roles.iter().filter_map(|(id, r)| {
+            (r.level == Level::DomainLead
+                && Some(id.as_str()) != root
+                && self.agents.contains_key(id))
+            .then_some(id.as_str())
+        });
+        root.into_iter().chain(leads).collect()
+    }
+
+    /// The board seat each other up agent stands under: the first one up its lead chain, past a
+    /// lead that is down. An agent with none above it is not listed, and stands by itself.
+    pub fn folded_under(&self) -> BTreeMap<&str, &str> {
+        let seats = self.board_seats();
+        self.agents
+            .keys()
+            .map(String::as_str)
+            .filter(|id| !seats.contains(id))
+            .filter_map(|id| {
+                let head = self.chain(id).into_iter().find(|l| seats.contains(l))?;
+                Some((id, head))
+            })
+            .collect()
     }
 
     /// The newest root-coordinator role holder, up or down. Rotation recovery needs the id even
@@ -418,7 +606,7 @@ impl State {
     }
 
     /// `id`'s lead in the tree: its declared role's lead, else its spawn record's
-    /// (`spawn::lead_of`, which falls back to `coordinator`). A requester pane that is
+    /// (`lead_of`, which falls back to `coordinator`). A requester pane that is
     /// itself outside the fleet — an agent id with no role and no spawn — acts for the
     /// coordinator: the spawn joins the tree under it.
     pub(crate) fn tree_lead(&self, id: &str) -> Option<String> {
@@ -509,7 +697,7 @@ impl State {
 
     /// Whether `id` holds a lead or root role (implementation-lead, domain-lead,
     /// root-coordinator).
-    pub(super) fn lead_or_root(&self, id: &str) -> bool {
+    pub(crate) fn lead_or_root(&self, id: &str) -> bool {
         matches!(
             self.roles.get(id).map(|r| r.level),
             Some(
@@ -583,10 +771,13 @@ impl State {
                     self.rename(from, &d.agent);
                 }
             }
+            // A successor takes its predecessor's name (#1356).
+            Known::AgentRenamed(d) if d.rule == SUCCEED => self.fold_succession(e, d),
             // The `agent.up` after a rename carries the new id; the role, and every role that
             // names the old id as its lead, move with it (#268).
             Known::AgentRenamed(d) => {
                 if let Some(from) = d.from.as_deref().filter(|f| *f != d.agent) {
+                    self.goals_hear(Heard::Renamed { from, to: &d.agent });
                     // The newer of the two roles wins.
                     if let Some(r) = self.roles.remove(from)
                         && self.roles.get(&d.agent).is_none_or(|n| n.since <= r.since)
@@ -730,6 +921,81 @@ mod tests {
         // The queued message still names the role, not a pane.
         assert_eq!(s.msgs().values().next().unwrap().to, COORDINATOR);
         assert_eq!(s.recipient("agent:h/s/b"), Some("agent:h/s/b"));
+    }
+
+    #[test]
+    fn an_agent_stands_under_the_next_shown_seat_up_its_chain_and_never_nowhere() {
+        let a = |name: &str| format!("agent:h/s/{name}");
+        let mut s = State::default();
+        let up = |s: &mut State, name: &str, level: Level, lead: Option<&str>| {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentUp(AgentUp {
+                        agent: a(name),
+                        host: "h".into(),
+                        kind: None,
+                        state: AgentState::Idle,
+                        pane: None,
+                    }),
+                )
+                .into_event(),
+            );
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentRole(AgentRole {
+                        agent: a(name),
+                        level: Some(level),
+                        lead: lead.map(a),
+                        domain: None,
+                    }),
+                )
+                .into_event(),
+            );
+        };
+        up(&mut s, "root", Level::RootCoordinator, None);
+        up(&mut s, "domain", Level::DomainLead, Some("root"));
+        up(
+            &mut s,
+            "impl-lead",
+            Level::ImplementationLead,
+            Some("domain"),
+        );
+        up(&mut s, "worker", Level::Implementer, Some("impl-lead"));
+        up(&mut s, "loose", Level::Implementer, None);
+        let under = |s: &State, name: &str| {
+            s.folded_under()
+                .get(a(name).as_str())
+                .map(|h| h.to_string())
+        };
+        assert_eq!(s.board_seats(), [a("root"), a("domain")]);
+        assert_eq!(under(&s, "impl-lead"), Some(a("domain")));
+        assert_eq!(under(&s, "worker"), Some(a("domain")));
+        assert_eq!(under(&s, "loose"), None);
+        let down = |s: &mut State, name: &str| {
+            s.apply(
+                &ev(
+                    ActorKind::Host,
+                    Known::AgentDown(AgentDown {
+                        agent: a(name),
+                        reason: None,
+                        session: None,
+                    }),
+                )
+                .into_event(),
+            )
+        };
+        down(&mut s, "impl-lead");
+        assert_eq!(
+            under(&s, "worker"),
+            Some(a("domain")),
+            "past a lead that is down"
+        );
+        down(&mut s, "domain");
+        assert_eq!(under(&s, "worker"), Some(a("root")));
+        down(&mut s, "root");
+        assert_eq!(under(&s, "worker"), None, "by itself");
     }
 
     #[test]
@@ -881,6 +1147,7 @@ mod tests {
                     pane: "w1:p1".into(),
                     from: Some("agent:h/s/w1:p1".into()),
                     rule: "t".into(),
+                    prev: None,
                 }),
             )
             .into_event(),
@@ -908,6 +1175,7 @@ mod tests {
                     pane: "p9".into(),
                     from: Some("agent:h/s/p9".into()),
                     rule: "t".into(),
+                    prev: None,
                 }),
             )
             .into_event(),
@@ -924,6 +1192,7 @@ mod tests {
                 pane: pane.into(),
                 from: Some(old.into()),
                 rule: RENAME.into(),
+                prev: None,
             }),
         )
         .into_event()
@@ -940,6 +1209,82 @@ mod tests {
                 "agent": agent, "host": "h", "state": "idle", "pane": pane } })),
         )
         .into_event()
+    }
+
+    /// The lead load must never refuse or half-do a rename (#2055): what it holds of the agent
+    /// moves with it, and what it still holds of an earlier one under the new name is history.
+    #[test]
+    fn a_rename_of_an_agent_the_lead_load_holds_moves_its_role_task_and_waits() {
+        let (old, new, lead) = ("agent:h/s/old-1", "agent:h/s/new-1", "agent:h/s/lead");
+        let mut s = State::default();
+        for (a, pane) in [(old, "w1:p1"), (lead, "w2:p1")] {
+            s.apply(&up_in(a, pane));
+        }
+        s.follows_renames("h");
+        let role = Known::AgentRole(AgentRole {
+            agent: old.into(),
+            level: Some(Level::Implementer),
+            lead: Some(lead.into()),
+            domain: None,
+        });
+        s.apply(&from(lead, role).into_event());
+        let assign =
+            known(serde_json::json!({ "type": "task.assigned", "data": { "agent": old } }));
+        s.apply(&from(lead, assign).task("task:p/7").into_event());
+        let ready = known(serde_json::json!({ "type": "msg.sent", "data": {
+            "to": lead, "kind": "READY", "ref": "r", "text": "t" } }));
+        s.apply(&from(old, ready).into_event());
+        let tree = crate::state::TreeAreas {
+            lead: lead.into(),
+            repo: "o/r".into(),
+            areas: ["src/sweep".to_string()].into(),
+            at: Utc::now(),
+        };
+        s.lead_load.trees.insert("h:/w/old-1".into(), tree);
+        assert_eq!(s.lead_load.waits.len(), 1);
+        assert!(s.lead_load.active.contains_key(lead));
+        // An earlier agent of the new name led someone: only the load remembers.
+        s.lead_load.active.insert(new.into(), Utc::now());
+
+        let e = rename_by(lead, old, new, "w1:p1");
+        assert_eq!(s.refuses_rename(&e), None);
+        s.apply(&e);
+        assert_eq!(s.renamed_to(old).map(String::as_str), Some(new));
+        assert_eq!(s.roles[new].lead.as_deref(), Some(lead));
+        assert_eq!(s.tasks["task:p/7"].owner(), Some(new));
+        let w = &s.lead_load.waits[0];
+        assert_eq!((w.who.as_str(), w.lead.as_str()), (new, lead));
+
+        // A rename of the lead moves its waits, trees and activity.
+        let led = "agent:h/s/lead-2";
+        s.apply(&rename_by(lead, lead, led, "w2:p1"));
+        assert_eq!(s.lead_load.waits[0].lead, led);
+        assert_eq!(s.lead_load.trees["h:/w/old-1"].lead, led);
+        assert!(s.lead_load.active.contains_key(led) && !s.lead_load.active.contains_key(lead));
+    }
+
+    #[test]
+    fn a_rename_of_another_rule_moves_the_lead_load_after_the_fold() {
+        let (old, new, lead) = ("agent:h/s/w1:p1", "agent:h/s/named", "agent:h/s/lead");
+        let mut s = State::default();
+        for (a, pane) in [(old, "w1:p1"), (lead, "w2:p1")] {
+            s.apply(&up_in(a, pane));
+        }
+        let role = Known::AgentRole(AgentRole {
+            agent: old.into(),
+            level: Some(Level::Implementer),
+            lead: Some(lead.into()),
+            domain: None,
+        });
+        s.apply(&from(lead, role).into_event());
+        let ready = known(serde_json::json!({ "type": "msg.sent", "data": {
+            "to": lead, "kind": "READY", "ref": "r", "text": "t" } }));
+        s.apply(&from(old, ready).into_event());
+        let renamed = known(serde_json::json!({ "type": "agent.renamed", "data": {
+            "agent": new, "pane": "w1:p1", "from": old, "rule": "session" } }));
+        s.apply(&from(lead, renamed).into_event());
+        assert_eq!(s.roles[new].lead.as_deref(), Some(lead));
+        assert_eq!(s.lead_load.waits[0].who, new);
     }
 
     #[test]
@@ -1038,6 +1383,117 @@ mod tests {
         s.apply(&rename_by(new, new, old, "w1:p1"));
         assert_eq!(s.renamed_to(new).map(String::as_str), Some(old));
         assert_eq!(s.renamed_to(old), None, "{:?}", s.renamed);
+    }
+
+    fn tell(by: &str, to: &str, text: &str) -> Event {
+        let body = known(serde_json::json!({ "type": "msg.sent", "data": {
+            "to": to, "kind": "NOTE", "ref": "r", "text": text } }));
+        from(by, body).into_event()
+    }
+
+    fn down(agent: &str) -> Event {
+        let body = known(serde_json::json!({ "type": "agent.down", "data": { "agent": agent } }));
+        from("host:h", body).into_event()
+    }
+
+    /// #1533: `a` in `w1:p1`, `other` in `w2:p1`, and tells from and to `b`, the name the pane
+    /// of `a` had in herdr for a while.
+    fn misnamed() -> (State, [&'static str; 3]) {
+        let ids @ [a, b, other] = ["agent:h/s/a", "agent:h/s/b", "agent:h/s/other"];
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&up_in(a, "w1:p1"));
+        s.apply(&up_in(other, "w2:p1"));
+        s.apply(&tell(b, other, "from b"));
+        s.apply(&tell(other, b, "to b"));
+        (s, ids)
+    }
+
+    #[test]
+    fn a_rename_takes_over_what_its_own_session_left_under_the_name() {
+        let (s, [a, b, other]) = misnamed();
+        // The host may have had the pane up under that name meanwhile, or not.
+        let mut seen = s.clone();
+        for e in [down(a), up_in(b, "w1:p1"), down(b), up_in(a, "w1:p1")] {
+            seen.apply(&e);
+        }
+        assert!(seen.agents.remembers(b));
+        for mut s in [s, seen] {
+            let session = s.agents.get(a).unwrap().session.clone();
+            let e = rename_by(a, a, b, "w1:p1");
+            assert_eq!(s.refuses_rename(&e), None);
+            s.apply(&e);
+            assert_eq!(s.agents.get(b).unwrap().session, session);
+            assert!(!s.agents.contains_key(a));
+            let tells: Vec<_> = s
+                .mail
+                .values()
+                .map(|m| (m.msg.from.as_str(), m.msg.to.as_str()))
+                .collect();
+            assert_eq!(tells, [(b, other), (other, b)]);
+            assert_eq!(s.renamed_to(a).map(String::as_str), Some(b));
+            assert_eq!(s.up_in.get(b), Some(&Some("w1:p1".to_string())));
+            assert!(!s.up_in.contains_key(a), "the new id has the history");
+        }
+    }
+
+    #[test]
+    fn a_rename_onto_the_records_of_another_agent_stays_refused() {
+        let (clean, [a, b, other]) = misnamed();
+        let refused = |s: &State, what: &str| {
+            let why = s.refuses_rename(&rename_by(a, a, b, "w1:p1"));
+            let why = why.unwrap_or_else(|| panic!("{what}: accepted"));
+            assert!(why.contains("earlier agent's records"), "{what}: {why}");
+        };
+        // Another agent was up as `b`: in its own pane, or in both, in either order.
+        for panes in [&["w9:p1"][..], &["w9:p1", "w1:p1"], &["w1:p1", "w9:p1"]] {
+            let mut s = clean.clone();
+            for pane in panes {
+                s.apply(&up_in(b, pane));
+                s.apply(&down(b));
+            }
+            refused(&s, &format!("{panes:?}"));
+            // Presence forgets a day later; where it was up is kept.
+            let mut late = tell(other, a, "later");
+            late.ts += chrono::Duration::hours(30);
+            s.apply(&late);
+            assert!(!s.agents.remembers(b));
+            refused(&s, &format!("{panes:?}, a day later"));
+        }
+        // A role under the name, or a spawn that answered under it, is not the session's.
+        let mut s = clean.clone();
+        let role = AgentRole {
+            agent: b.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        };
+        s.apply(&from(other, Known::AgentRole(role)).into_event());
+        refused(&s, "a role");
+        let mut s = clean.clone();
+        s.spawned.insert(b.into());
+        refused(&s, "a spawn");
+    }
+
+    #[test]
+    fn a_takeover_waits_until_every_host_runs_the_hubs_build() {
+        let (mut s, [a, b, _]) = misnamed();
+        let onto = |new: &str| rename_by(a, a, new, "w1:p1");
+        let why = s.takeover_unfollowed(&onto(b), Some("new")).unwrap();
+        assert!(why.contains("host h does not run the hub's build"), "{why}");
+        assert_eq!(
+            s.takeover_unfollowed(&onto("agent:h/s/c"), Some("new")),
+            None
+        );
+        s.hosts.get_mut("h").unwrap().commit = Some("new".into());
+        assert_eq!(s.takeover_unfollowed(&onto(b), Some("new")), None);
+        assert!(s.takeover_unfollowed(&onto(b), None).is_some(), "unknown");
+        // A host silent for a week does not hold it back.
+        let mut old = s.hosts["h"].clone();
+        old.commit = Some("old".into());
+        old.ts -= chrono::Duration::days(8);
+        s.hosts.insert("h2".into(), old);
+        assert_eq!(s.takeover_unfollowed(&onto(b), Some("new")), None);
     }
 
     #[test]
@@ -1225,6 +1681,34 @@ mod tests {
         );
     }
 
+    /// #1627: an agent's scratch can be under a name it was renamed from, unless that name is
+    /// held again.
+    #[test]
+    fn scratch_names_are_the_agents_own_and_its_free_old_ones() {
+        let mut s = State::default();
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        s.renamed.insert(old.into(), new.into());
+        s.renamed.insert("agent:h/s/x".into(), "agent:h/s/y".into());
+        assert_eq!(s.scratch_names(new).collect::<Vec<_>>(), [new, old]);
+        s.agents.insert_away(old.into(), Utc::now());
+        assert_eq!(s.scratch_names(new).count(), 2, "away holds no name");
+    }
+
+    /// #1634: another agent may not be renamed onto a running agent's scratch name; the agent
+    /// itself may go back to it.
+    #[test]
+    fn a_rename_onto_a_running_agents_scratch_name_is_refused() {
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&up_in(old, "w1:p1"));
+        s.apply(&up_in("agent:h/s/other", "w2:p1"));
+        s.apply(&rename_by(old, old, new, "w1:p1"));
+        let why = s.rename_problem("agent:h/s/other", old, "w2:p1", Utc::now());
+        assert!(why.is_some_and(|w| w.contains("scratch dir")));
+        assert_eq!(s.rename_problem(new, old, "w1:p1", Utc::now()), None);
+    }
+
     #[test]
     fn a_new_holder_of_a_renamed_id_ends_the_alias() {
         let (old, new) = ("agent:h/s/old", "agent:h/s/new");
@@ -1310,6 +1794,7 @@ mod tests {
                     pane: "w1:p1".into(),
                     from: Some("agent:h/s/a".into()),
                     rule: "adopt".into(),
+                    prev: None,
                 }),
             )
             .into_event(),

@@ -1,0 +1,41 @@
+# New people's agents follow docs/START.md as it is on main, with the program Homebrew gives
+# (#2221): every command of that text must be one the released program knows. Runs on a PR that
+# changes the text, and from homebrew.yml after each release for the text on main then.
+name: START.md and the released program
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+    - docs/START.md
+    - scripts/start-commands.py
+    - .github/workflows/start-commands.yml
+
+permissions:
+  contents: read
+
+jobs:
+  released:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+      with:
+        ref: ${{ github.event_name != 'pull_request' && 'main' || '' }}
+    - name: The program the Homebrew formula names
+      timeout-minutes: 3
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        formula=$(gh api repos/kirmalyshev/homebrew-tap/contents/Formula/agent-fleet.rb -H 'Accept: application/vnd.github.raw')
+        # The first url and sha256 of the formula are the Linux program's.
+        url=$(awk '$1 == "url" { gsub(/"/, "", $2); print $2; exit }' <<<"$formula")
+        sha=$(awk '$1 == "sha256" { gsub(/"/, "", $2); print $2; exit }' <<<"$formula")
+        curl -fsSL --retry 3 -o "$RUNNER_TEMP/agent-fleet" "$url"
+        echo "$sha  $RUNNER_TEMP/agent-fleet" | sha256sum -c
+        chmod +x "$RUNNER_TEMP/agent-fleet"
+    - name: It knows every command of START.md
+      timeout-minutes: 3
+      run: scripts/start-commands.py "$RUNNER_TEMP/agent-fleet"

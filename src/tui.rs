@@ -18,10 +18,10 @@ use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::agent_id::short;
-use crate::doctor::{Finding, findings, worktree_of};
+use crate::doctor::{Finding, findings};
 use crate::event::{AgentState, Known, TaskState, TaskStateChanged, TaskUnassigned};
 use crate::flow::ProjectFlow;
-use crate::state::{State, worktree_key};
+use crate::state::{State, worktree_key, worktree_of};
 use crate::ui::ago;
 
 /// What the screen needs from the CLI: reads with a note on where they came from, and writes.
@@ -45,6 +45,15 @@ pub trait Fleet {
     fn host(&self) -> String;
     /// The state of each other instance on this machine that has a fleet, by name.
     async fn other_states(&self) -> Result<Vec<(String, Result<State>)>> {
+        Ok(Vec::new())
+    }
+    /// The extra trees every instance on this machine attributes to its agents
+    /// (`sweep::Attribution`).
+    fn attribution(&self) -> Result<crate::sweep::Attribution> {
+        Ok(Default::default())
+    }
+    /// The checkout of every repository connected on this machine, by any instance.
+    fn checkouts(&self) -> Result<Vec<std::path::PathBuf>> {
         Ok(Vec::new())
     }
     /// Positive proof this machine never had a fleet, so an unreadable state hides no agent.
@@ -182,7 +191,7 @@ async fn step(fleet: &impl Fleet, mut r: Removal) -> Stepped {
     let removed = tokio::task::spawn_blocking(move || rt.block_on(retire(&repo, &path))).await;
     match removed {
         Ok(Ok(())) => {
-            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+            let gh = crate::forge::program();
             Stepped::Done(removed_line(fleet, &gh, &r.repo, &r.path, branch.as_deref()).await)
         }
         Ok(Err(e)) => Stepped::Done(e),
@@ -825,7 +834,9 @@ fn start(app: &mut App, fleet: &impl Fleet, args: Vec<String>, then: Option<Vec<
     app.jobs.push(label.clone());
     app.say(format!("running {label}"));
     std::thread::spawn(move || {
-        let out = std::process::Command::new(&argv[0])
+        let mut cmd = std::process::Command::new(&argv[0]);
+        crate::seat::hand_on(&mut cmd);
+        let out = cmd
             .args(&argv[1..])
             .args(&args)
             .stdin(std::process::Stdio::null())
@@ -890,7 +901,7 @@ fn complete(app: &mut App, buf: &mut String, instance: &str) {
     let word = buf.rsplit(' ').next().unwrap_or("").to_string();
     let mut all: Vec<String> = if buf.contains(' ') {
         let s = &app.state;
-        let profiles: Vec<String> = crate::spawn::find(instance)
+        let profiles: Vec<String> = crate::fleet_config::find(instance)
             .map(|(c, _)| c.profiles.into_keys().collect())
             .unwrap_or_default();
         (s.agents.keys().map(|a| short(a).to_string()))
@@ -1095,7 +1106,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             );
         }
         (Tab::Asks, 'a' | 'A') => {
-            let Some(item) = app.state.inbox().into_iter().nth(at) else {
+            let Some(item) = app.state.inbox_ordered().into_iter().nth(at) else {
                 return;
             };
             if item.answer.is_some() {
@@ -1303,8 +1314,8 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
 }
 
 /// Removes the worktree at `path` of the checkout `repo`: the repo's `.agent-fleet/hook retire`,
-/// else `git worktree remove` (which refuses uncommitted or untracked files). `Err` is the line
-/// to show.
+/// else `sweep::remove_tree`, which refuses uncommitted or untracked files and takes a tree with
+/// clean, pushed submodules. `Err` is the line to show.
 pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
     // Locked, and refused over real uncommitted changes, as every other removal (#120).
     let hook = hook(repo);
@@ -1322,20 +1333,20 @@ pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
     else {
         return Ok(());
     };
-    let out = match hook {
-        Some(h) => {
-            tokio::process::Command::new(h)
-                .args(["retire", path])
-                .output()
-                .await
-        }
-        None => {
-            tokio::process::Command::new("git")
-                .args(["-C", repo, "worktree", "remove", path])
-                .output()
-                .await
-        }
+    let Some(hook) = hook else {
+        let tree = Path::new(path);
+        let head = crate::sweep::git(tree, &["rev-parse", "HEAD"])
+            .await
+            .map_err(|why| format!("refused: {why}"))?;
+        return crate::sweep::remove_tree(tree, head.trim())
+            .await
+            .map_err(|why| format!("refused: {why}"));
     };
+    let _lock = crate::treelock::lift(Path::new(path));
+    let out = tokio::process::Command::new(hook)
+        .args(["retire", path])
+        .output()
+        .await;
     match out {
         Ok(o) if o.status.success() => Ok(()),
         Ok(o) => Err(format!(
@@ -1390,8 +1401,10 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
     }
     // A pane id is herdr's per session: another session's agent is not this socket's pane.
     let session = id.strip_prefix("agent:").and_then(|r| r.split('/').nth(1));
-    if let (Some(s), Ok(here)) = (session, std::env::var("HERDR_SESSION"))
-        && s != here
+    if let (Some(s), Some(here)) = (
+        session,
+        crate::agent_id::session_here(|k| std::env::var(k).ok()),
+    ) && s != here
     {
         return format!(
             "{} runs in herdr session {s}; focus it from there",
@@ -1402,7 +1415,7 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
         return "focus works from inside the agent's herdr session".into();
     };
     let target = serde_json::json!({ "target": pane });
-    match crate::host::herdr_call(&crate::mux::Mux::herdr(&sock), "agent.focus", target).await {
+    match crate::mux::herdr_call(&crate::mux::Mux::herdr(&sock), "agent.focus", target).await {
         Ok(_) => format!("focused {}", short(id)),
         Err(e) => format!("focus failed: {e:#}"),
     }
@@ -1510,6 +1523,25 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         .map(|(i, r)| if i % 2 == 1 { r.bg(ZEBRA) } else { r })
         .collect();
     let empty = rows.is_empty();
+    // The sessions outside the fleet go right under the agents, apart from the table: no
+    // row of theirs can be selected, so no key reaches one.
+    let group = match app.tab {
+        // The table keeps its header and three rows.
+        Tab::Agents => outside_group(&app.state, now, table.width, table.height.saturating_sub(4)),
+        _ => Vec::new(),
+    };
+    let mut table = table;
+    if !group.is_empty() {
+        let height = group.len() as u16;
+        let own = (rows.len().max(1) as u16 + 1).min(table.height.saturating_sub(height));
+        let under = Rect {
+            y: table.y + own,
+            height,
+            ..table
+        };
+        f.render_widget(Paragraph::new(group), under.intersection(table));
+        table.height = own;
+    }
     let t = Table::new(rows, widths)
         .header(Row::new(header).style(Style::new().fg(DIM)))
         .row_highlight_style(Style::new().fg(Color::Black).bg(Color::White))
@@ -1744,6 +1776,52 @@ fn agents(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
+/// The group of sessions outside the fleet (`ui::outside`), in at most `height` lines, the
+/// ones that do not fit counted; empty when there are none, or no room for one row.
+fn outside_group(s: &State, now: DateTime<Utc>, width: u16, height: u16) -> Vec<Line<'static>> {
+    let all = crate::ui::outside(s);
+    let mut lines = vec![
+        Line::raw(""),
+        Line::styled(crate::ui::OUTSIDE_TITLE, Style::new().bold()),
+    ];
+    // The note on one line where it fits, else broken after its first clause.
+    let note = crate::ui::OUTSIDE_NOTE;
+    let parts = match note.split_once("; ") {
+        Some((a, b)) if note.len() > width as usize => vec![format!("{a};"), b.to_string()],
+        _ => vec![note.to_string()],
+    };
+    lines.extend(
+        parts
+            .into_iter()
+            .map(|p| Line::styled(p, Style::new().fg(DIM))),
+    );
+    let room = (height as usize).saturating_sub(lines.len());
+    if all.is_empty() || room == 0 {
+        return Vec::new();
+    }
+    let shown = if all.len() <= room {
+        all.len()
+    } else {
+        room - 1
+    };
+    lines.extend(all.iter().take(shown).map(|u| {
+        Line::raw(format!(
+            "  {:<8} {:<16} {:>7}  {}",
+            u.program,
+            u.host,
+            ago(now, u.running_since()),
+            u.cwd.as_deref().map(home).unwrap_or_else(|| "?".into())
+        ))
+    }));
+    if shown < all.len() {
+        lines.push(Line::styled(
+            format!("  and {} more: agent-fleet ps", all.len() - shown),
+            Style::new().fg(DIM),
+        ));
+    }
+    lines
+}
+
 fn worktrees(app: &App, now: DateTime<Utc>) -> View<'_> {
     let s = &app.state;
     let busy = |key: &str| {
@@ -1861,11 +1939,14 @@ fn hosts(app: &App, now: DateTime<Utc>) -> View<'_> {
             let pressure = h.pressure(&crate::state::Limits::default());
             let bad = !pressure.is_empty();
             let load_bad = h.machine.as_ref().is_some_and(|m| {
-                m.cores > 0 && m.load5 > crate::spawn::DEFAULT_MAX_LOAD_PER_CORE * m.cores as f64
+                m.cores > 0
+                    && m.load5 > crate::fleet_config::DEFAULT_MAX_LOAD_PER_CORE * m.cores as f64
             });
             let disk_bad = h.disk_total > 0
                 && h.disk_free
-                    < crate::spawn::disk_floor_bytes(crate::spawn::DEFAULT_MIN_DISK_FREE_GB);
+                    < crate::fleet_config::disk_floor_bytes(
+                        crate::fleet_config::DEFAULT_MIN_DISK_FREE_GB,
+                    );
             let (load, mem) = h.machine.as_ref().map_or_else(
                 || ("-".into(), "-".into()),
                 |m| {
@@ -2239,12 +2320,35 @@ fn resources(app: &App, now: DateTime<Utc>) -> View<'_> {
     )
 }
 
+/// A command line of an ask (#1641) stands out under the machine it is for, and shows what a
+/// reader would not see; any other line is as the asker wrote it.
+fn context_line(line: &str) -> Line<'static> {
+    let Some((machine, command)) = crate::state::parse_command_line(line) else {
+        return Line::raw(line.to_string());
+    };
+    let shown: String = command
+        .chars()
+        .map(|c| match crate::state::is_hidden_char(c) {
+            true => format!("⟨U+{:04X}⟩", u32::from(c)),
+            false => c.to_string(),
+        })
+        .collect();
+    let on = machine.map_or("run:".into(), |m| format!("run on {m}:"));
+    Line::from(vec![
+        Span::styled(format!("{on}  "), Style::new().fg(DIM)),
+        Span::styled(shown, Style::new().bold()),
+    ])
+}
+
+/// The board's Inbox in its order (#1239): what blocks work, then oldest; not urgent last.
 fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
-    let inbox = app.state.inbox();
+    let inbox = app.state.inbox_ordered();
     let rows = inbox
         .iter()
         .map(|i| {
             let (state, color) = match &i.answer {
+                None if i.blocks => ("blocks", Color::Red),
+                None if i.ask.not_urgent => ("later", DIM),
                 None => ("open", Color::Yellow),
                 Some(a) if a.acked.is_some() => ("seen", DIM),
                 Some(_) => ("answered", Color::Green),
@@ -2267,14 +2371,53 @@ fn asks(app: &App, now: DateTime<Utc>) -> View<'_> {
                 i.ask.task.as_deref().unwrap_or("no task")
             )),
         ])];
-        for (n, o) in i.ask.options.iter().enumerate() {
-            l.push(Line::raw(format!("  {}. {o}", n + 1)));
+        if i.blocks {
+            l.push(Line::styled(
+                "blocks work: answer this first",
+                Style::new().fg(Color::Red),
+            ));
+        } else if i.ask.not_urgent {
+            l.push(Line::raw("not urgent").fg(DIM));
         }
-        if let Some(r) = &i.ask.recommendation {
-            l.push(Line::raw(format!("recommends: {r}")));
-        }
+        // The context keeps the asker's lines and paragraphs.
         if let Some(c) = &i.ask.context {
-            l.push(Line::raw(c.clone()).fg(DIM));
+            l.extend(c.lines().map(context_line));
+        }
+        for (n, o) in i.ask.options.iter().enumerate() {
+            let rec = i.ask.recommendation.as_deref().is_some_and(|r| {
+                r == o
+                    || o.split(" — ").next() == Some(r)
+                    || r.trim().parse::<usize>().ok() == Some(n + 1)
+            });
+            let note = if i.ask.note_options.contains(o) {
+                "  (answer with a note)"
+            } else {
+                ""
+            };
+            let line = format!(
+                "  {}. {o}{note}{}",
+                n + 1,
+                if rec { "  ← recommended" } else { "" }
+            );
+            l.push(if rec {
+                Line::styled(line, Style::new().bold())
+            } else {
+                Line::raw(line)
+            });
+        }
+        if let Some(r) = &i.ask.recommendation
+            && !i
+                .ask
+                .options
+                .iter()
+                .any(|o| o == r || o.split(" — ").next() == Some(r.as_str()))
+            // A number marks its option above; one with no such option is shown as written.
+            && !r
+                .trim()
+                .parse::<usize>()
+                .is_ok_and(|n| (1..=i.ask.options.len()).contains(&n))
+        {
+            l.push(Line::raw(format!("recommends: {r}")));
         }
         if let Some(a) = &i.answer {
             let how = if a.approve { "approved" } else { "answered" };
@@ -2536,7 +2679,6 @@ fn output(f: &mut Frame, out: &Output, scroll: u16) {
 mod tests {
     use super::*;
     use crate::state::Agent;
-    use clap::Parser;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -2617,6 +2759,19 @@ mod tests {
         let e = retire(r, w).await.unwrap_err();
         assert!(e.starts_with("refused") && wt.exists(), "{e}");
         std::fs::remove_file(wt.join("work.txt")).unwrap();
+        // A clean, pushed submodule is no reason to keep it, though plain git wants `--force`.
+        let up = dir.path().join("up");
+        std::fs::create_dir(&up).unwrap();
+        g(&up, &["init", "-q", "-b", "main"]);
+        g(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
+        let allow = "protocol.file.allow=always";
+        let url = up.to_str().unwrap();
+        g(&wt, &["-c", allow, "submodule", "add", "-q", url, "s"]);
+        g(&wt, &["commit", "-q", "-m", "sub"]);
+        std::fs::write(wt.join("s/work.txt"), "x").unwrap();
+        let e = retire(r, w).await.unwrap_err();
+        assert!(e.starts_with("refused") && wt.exists(), "{e}");
+        std::fs::remove_file(wt.join("s/work.txt")).unwrap();
         retire(r, w).await.unwrap();
         assert!(!wt.exists());
     }
@@ -2713,7 +2868,7 @@ mod tests {
         std::fs::create_dir(&repo).unwrap();
         for args in [
             vec!["init", "-q"],
-            vec!["remote", "add", "origin", "https://host.example/o/r"],
+            vec!["remote", "add", "origin", "https://github.com/o/r"],
         ] {
             let ok = std::process::Command::new("git")
                 .arg("-C")
@@ -2996,6 +3151,14 @@ mod tests {
             ),
             ev(
                 Known::AskRaised(AskRaised {
+                    addressee: None,
+                    passes: vec![],
+                    note_options: vec![],
+                    not_urgent: false,
+                    rule: None,
+                    why: None,
+                    lead: None,
+                    reference: None,
                     question: "ship it?".into(),
                     options: vec!["yes".into(), "no".into()],
                     recommendation: Some("yes".into()),
@@ -3338,6 +3501,7 @@ mod tests {
                 procs: Some(3),
                 cwd: None,
                 ts: Utc::now(),
+                behind: None,
             });
             state.agents.insert(format!("agent:h/s/{id}"), a);
         }
@@ -3372,6 +3536,38 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         cells.chunks(w).map(|l| l.concat() + "\n").collect()
+    }
+
+    #[test]
+    fn the_agents_tab_lists_sessions_outside_the_fleet_under_it_and_counts_them_as_none() {
+        let fleets = [Told(Default::default())];
+        let mut app = App::new();
+        assert!(!screen(&app, &fleets).contains(crate::ui::OUTSIDE_TITLE));
+        for pid in 0..40u32 {
+            app.state.unmanaged.insert(
+                format!("h:{pid}"),
+                crate::state::Unmanaged {
+                    host: "h".into(),
+                    pid,
+                    program: "claude".into(),
+                    cwd: Some(format!("/w/x{pid}")),
+                    since: Utc::now() - chrono::Duration::minutes(i64::from(100 - pid)),
+                    started: None,
+                    ts: None,
+                },
+            );
+        }
+        let out = screen(&app, &fleets);
+        assert!(out.contains(crate::ui::OUTSIDE_TITLE), "{out}");
+        assert!(out.contains(crate::ui::OUTSIDE_NOTE), "{out}");
+        assert!(
+            out.contains("/w/x0") && out.contains("more: agent-fleet ps"),
+            "{out}"
+        );
+        assert!(out.contains("0 agents, 0 working"), "{out}");
+        assert_eq!(app.rows(), 0, "no row of theirs can be selected");
+        app.tab = Tab::Tasks;
+        assert!(!screen(&app, &fleets).contains(crate::ui::OUTSIDE_TITLE));
     }
 
     #[tokio::test]
@@ -3593,6 +3789,7 @@ mod tests {
                 procs: None,
                 cwd: Some("/w/x/src".into()),
                 ts: Utc::now(),
+                behind: None,
             })
         });
         let fleets = [
@@ -3655,8 +3852,8 @@ mod tests {
             "6 Asks",
             "open",
             "ship it?",
-            "1. yes",
-            "recommends: yes",
+            // #1239: the recommended option is marked on it, not repeated below.
+            "1. yes  ← recommended",
             "A Approve",
         ] {
             assert!(screen(&term).contains(want), "missing {want:?}");

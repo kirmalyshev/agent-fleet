@@ -1,11 +1,21 @@
 //! The command line: the clap definitions of every command and subcommand, and the parsers of
 //! their argument values.
 
+pub(crate) mod assess;
+pub(crate) mod chat;
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
+pub(crate) mod found;
 pub(crate) mod gate;
+pub(crate) mod goals;
 pub(crate) mod kill;
+pub(crate) mod leads;
 pub(crate) mod merges;
+pub(crate) mod onboard;
+pub(crate) mod peek;
+pub(crate) mod phones;
+pub(crate) mod prs;
+pub(crate) mod remote_board;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
 pub(crate) mod teardown;
@@ -28,7 +38,8 @@ pub(crate) struct Cli {
         hide_default_value = true
     )]
     pub(crate) instance: String,
-    /// Hub URL [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
+    /// Hub URL, or a comma-separated list of the same hub's URLs: the first that answers is used
+    /// until it fails [default: the one this instance's hub wrote, else http://127.0.0.1:7710].
     #[arg(long, global = true, env = "AGENT_FLEET_HUB")]
     pub(crate) hub: Option<String>,
     /// Bearer token file [default: <data dir>/token].
@@ -45,12 +56,41 @@ pub(crate) struct Cli {
         default_value = "default"
     )]
     pub(crate) project: String,
+    /// `--project` was typed: `default` and the variable are not the writer's word for one.
+    #[arg(skip)]
+    pub(crate) project_given: bool,
     /// This machine's name in agent and host ids; `agent-fleet host` and the CLI must agree on it
     /// [default: the system hostname].
     #[arg(long, global = true, env = "AGENT_FLEET_HOST")]
     pub(crate) host_name: Option<String>,
     #[command(subcommand)]
     pub(crate) cmd: Cmd,
+}
+
+impl Cli {
+    /// The global flags as given, for a command this one starts, but for `--as`: each caller
+    /// says whose that command is. A new global flag is added here.
+    pub(crate) fn passed_on(&self) -> Vec<String> {
+        let mut v = vec![
+            "--instance".into(),
+            self.instance.clone(),
+            "--project".into(),
+            self.project.clone(),
+        ];
+        for (flag, val) in [
+            ("--hub", self.hub.clone()),
+            (
+                "--token-file",
+                self.token_file.as_ref().map(|p| p.display().to_string()),
+            ),
+            ("--host-name", self.host_name.clone()),
+        ] {
+            if let Some(val) = val {
+                v.extend([flag.to_string(), val]);
+            }
+        }
+        v
+    }
 }
 
 #[derive(Subcommand)]
@@ -64,7 +104,8 @@ pub(crate) enum Cmd {
         #[arg(long)]
         db: Option<PathBuf>,
         /// Read the log and fold it, read-only, and exit 0 when this binary can run it. A hub
-        /// follows a replaced binary only after this passes.
+        /// follows a replaced binary only after this passes. The folded state is saved beside the
+        /// log (`hub.state.json`), so the start that follows is short.
         #[arg(long)]
         check: bool,
     },
@@ -83,8 +124,9 @@ pub(crate) enum Cmd {
         /// herdr's socket. Required unless the machine's fleet.toml sets `mux = "orca"` or `"tmux"`.
         #[arg(long, env = "HERDR_SOCKET_PATH")]
         herdr_socket: Option<PathBuf>,
+        /// The session's name. In a herdr pane it may be left out.
         #[arg(long, env = "HERDR_SESSION")]
-        session: String,
+        session: Option<String>,
         /// A repository whose worktrees to watch even when no agent works in it, as
         /// `<owner/repo>=<checkout>` also the checkout a `spawn.requested` runs against.
         /// Repeatable. Adds to the repos connected with `agent-fleet repo add` (re-read at each
@@ -130,6 +172,9 @@ pub(crate) enum Cmd {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// What a host starts to run one merge gate apart from itself (#1412).
+    #[command(hide = true)]
+    JobRun { dir: PathBuf },
     /// Report a release gate run to the hub: `started` (prints `gate.started <run>`), one `lane`
     /// per lane, `finished` with the verdict, so a release is a state the board shows. A red
     /// `finished` also opens one unowned root-cause task for the run.
@@ -144,12 +189,46 @@ pub(crate) enum Cmd {
     },
     /// What every agent is doing.
     Ps,
+    /// The agents that run already and the fleet does not know: T3 Code's chats and the programs
+    /// the hosts' scan sees. It only reads, and prints no text of a chat.
+    Found {
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        change: FoundChange,
+    },
     /// What each agent's process tree holds on this machine, by kind: the agent CLI, MCP servers by name, browsers, dev servers, tests, builds; processes no agent owns come last.
     Top,
+    /// Print what is on an agent's screen, without opening its window. It only reads, and for
+    /// an agent of this machine only.
+    Peek {
+        /// The agent's short name or full id.
+        agent: String,
+    },
+    /// How many more agents each host has room for, heavy and light, from its last health
+    /// report and what its agents held in the last day; the line names what gave none. It
+    /// changes nothing.
+    Room,
     /// Every host that is up pulls `main` in the clone its binary was built from, rebuilds and
     /// restarts when the pulled commits change the binary, and prints the commit each one then
-    /// runs. A dirty clone or one not on `main` refuses.
-    SelfUpdate,
+    /// runs. A dirty clone or one not on `main` refuses. A host with a merge under way is
+    /// skipped, and named.
+    SelfUpdate {
+        /// Only this host.
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// What the next release would be: the newest commit of `origin/main` whose checks all
+    /// passed, its number and its notes. Run in a whole clone; `gh` answers for the checks. It
+    /// changes nothing.
+    Release {
+        /// Print the plan. The only thing this command does yet.
+        #[arg(long, required = true)]
+        plan: bool,
+        /// Write the release notes to this file.
+        #[arg(long)]
+        notes: Option<std::path::PathBuf>,
+    },
     /// Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as
     /// its own, past its timers and pressure triggers (stale target caches go even with room;
     /// Docker prune and repo cleans keep their gates), and prints its report: the space freed
@@ -166,9 +245,60 @@ pub(crate) enum Cmd {
     /// program on PATH and one default rule. Never overwrites an existing file. Lists the
     /// user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux).
     Init,
+    /// From the installed program to a working board: writes the settings, starts the hub and
+    /// the host in panes, connects a repository, starts the coordinator and opens the board.
+    /// Does only what is not done yet, so run it again after a restart. Never installs or signs
+    /// in. Without a terminal it asks nothing.
+    Setup {
+        /// Only print the steps for the agent that sets the fleet up for a person, as this
+        /// version does it. Looks at nothing and changes nothing.
+        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed", "service"])]
+        guide: bool,
+        /// Only look: each thing in one line. Changes nothing; exits 1 while something is to fix.
+        #[arg(long, conflicts_with_all = ["remove", "repo", "checkout", "program", "port"])]
+        check: bool,
+        /// Take away what `setup` started: its panes, and the herdr server if it started that.
+        /// Settings, log, token and worktrees stay. Refused while the fleet runs agents.
+        #[arg(long, conflicts_with_all = ["repo", "checkout", "program", "port", "session"])]
+        remove: bool,
+        /// The repository to connect, `owner/repo` [default: the checkout you stand in].
+        #[arg(long)]
+        repo: Option<String>,
+        /// Its checkout [default: the folder you stand in].
+        #[arg(long)]
+        checkout: Option<PathBuf>,
+        /// The checkout's `origin` is on no forge: connect it with none, only git.
+        #[arg(long)]
+        no_forge: bool,
+        /// The agent program that runs the coordinator.
+        #[arg(long)]
+        program: Option<String>,
+        /// The herdr or tmux session [default: the one `setup` used before; else with herdr a
+        /// named fleet's own name; else the one you are in, else `default`, or `fleet` with
+        /// tmux].
+        #[arg(long)]
+        session: Option<String>,
+        /// The hub's port on this machine, when the usual one (7710) is taken.
+        #[arg(long)]
+        port: Option<u16>,
+        /// On trial, may change or go away: only give the person's own chats the skill `fleet`
+        /// (Claude Code, Codex), or with `--remove` take only it away. Works on any fleet and
+        /// touches nothing else.
+        #[arg(long, conflicts_with_all = ["guide", "check", "repo", "checkout", "no_forge", "program", "session", "port", "agreed", "service"])]
+        chat_skill: bool,
+        /// What the person said yes to; repeatable. Recorded with the time and version. setup
+        /// knows it only from whoever passes this: it cannot prove that a person said it.
+        #[arg(long, value_enum, conflicts_with_all = ["check", "remove"])]
+        agreed: Vec<onboard::Agreed>,
+        /// Make the hub, the host and, with tmux, its server services that start with the
+        /// computer. Linux with systemd; needs `--agreed services` or a yes typed here. A fleet
+        /// that already runs is not moved yet.
+        #[arg(long, conflicts_with_all = ["check", "remove"])]
+        service: bool,
+    },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
-    /// with the project rules to read for it. With `claude` or `omp`, start that program in this
+    /// with the project rules to read for it. With `claude`, `omp` or `cursor`, start that program in this
     /// terminal with the prompt loaded; its first message has it take the root-coordinator role.
     /// Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs
     /// and probes and wakes the coordinator only on change.
@@ -176,7 +306,7 @@ pub(crate) enum Cmd {
     Coordinator {
         #[command(subcommand)]
         cmd: Option<CoordinatorCmd>,
-        /// The agent program to start (`claude` or `omp`). Omit to print the prompt.
+        /// The agent program to start (`claude`, `omp` or `cursor`). Omit to print the prompt.
         program: Option<String>,
         /// Start Claude in this herdr pane (at a shell prompt) instead of this terminal.
         #[arg(long, requires = "program")]
@@ -212,6 +342,22 @@ pub(crate) enum Cmd {
     Task {
         #[command(subcommand)]
         cmd: TaskCmd,
+    },
+    /// Goals: what should be true in the end. A name is `x` or `goal:x` (a-z, 0-9, -).
+    Goal {
+        #[command(subcommand)]
+        cmd: GoalCmd,
+    },
+    /// The goals that are not closed: words, version, lead, state, what they wait for.
+    Goals {
+        /// Only those you lead.
+        #[arg(long)]
+        mine: bool,
+    },
+    /// Open a pull request, or comment on one, on a OneDev server. On GitHub use `gh`.
+    Pr {
+        #[command(subcommand)]
+        cmd: PrCmd,
     },
     /// Dependencies between tasks: <task> is blocked by <on>.
     Dep {
@@ -253,8 +399,11 @@ pub(crate) enum Cmd {
     /// only your own processes, orphans `doctor` proved, and processes the watch reported hung
     /// that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a
     /// hub/host whose instance and data dir no registered instance owns, the dir under a temp
-    /// root or your tree) counts as your own like anything else. A refusal kills nothing and
-    /// is logged.
+    /// root or your tree) counts as your own like anything else; so does a hub whose --db and
+    /// --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your
+    /// pane started after you did, wherever it runs (its environment carries your pane), and an
+    /// `agent-fleet` command there other than `hub`/`host` is no daemon. A refusal kills
+    /// nothing and is logged.
     Kill {
         #[arg(required = true)]
         pids: Vec<u32>,
@@ -305,8 +454,13 @@ pub(crate) enum Cmd {
         /// heavy job may run in the foreground.
         #[arg(long, required_unless_present = "heavy")]
         detach: bool,
+        /// With `--heavy`: print the queue instead: what runs, who waits and what holds the
+        /// next one.
+        #[arg(long, requires = "heavy", conflicts_with_all = ["detach", "cmd"])]
+        list: bool,
         /// The command to run, after `--`.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        // No `allow_hyphen_values`: an unknown flag here would be queued as a command.
+        #[arg(required_unless_present = "list", trailing_var_arg = true)]
         cmd: Vec<String>,
     },
     /// Hooks for agent harnesses.
@@ -325,13 +479,50 @@ pub(crate) enum Cmd {
         #[arg(long)]
         note: Option<String>,
     },
+    /// From a chat outside the fleet: give the coordinator a task, in the person's own words
+    /// (#2192). Prints its id and how to hear of it with `follow`.
+    HandIn {
+        /// `owner/name`.
+        #[arg(long)]
+        repo: String,
+        /// What the chat's agent adds (files, guesses, a summary), kept apart from the words.
+        #[arg(long)]
+        note: Option<String>,
+        /// `-` reads them from the standard input.
+        #[arg(required = true)]
+        words: Vec<String>,
+    },
+    /// Wait for the next news of a task handed in with `hand-in`: a question, or the report.
+    /// Ends by itself after 110 minutes without any, and prints the command that waits on.
+    Follow {
+        task: String,
+        /// Questions shown already, not told again.
+        #[arg(long, value_delimiter = ',')]
+        seen: Vec<String>,
+        /// Do not wait: say where it stands.
+        #[arg(long)]
+        now: bool,
+    },
     /// Raise a question for an operator (`ask <task> <question>`), or manage open asks:
-    /// `ls` lists them, `withdraw` drops one that went stale without answering it.
+    /// `ls` lists them, `show` prints one with its choices, `withdraw` drops one that went stale
+    /// without answering it.
     Ask {
         #[command(subcommand)]
         cmd: Option<AskCmd>,
         task: Option<String>,
+        /// At most 300 characters; put the facts in --context and the choices in --option.
         question: Option<String>,
+        /// The rule by which this is the operator's decision, e.g. "merge approval"; the card
+        /// shows it and the record groups on it. Required to raise an ask.
+        #[arg(long)]
+        rule: Option<String>,
+        /// One sentence: why the rule applies here. Required to raise an ask.
+        #[arg(long)]
+        why: Option<String>,
+        /// A question of your team that this card passes on to the operator (its ask id);
+        /// repeatable. The operator's answer reaches its asker too.
+        #[arg(long)]
+        passes: Vec<String>,
         /// An option the operator picks; repeatable. Its text is the button, so write it
         /// self-contained ("push the branch", not "b") and never restate the options in the
         /// question. "label — one-line detail" puts the detail under the label on the card,
@@ -342,14 +533,40 @@ pub(crate) enum Cmd {
         /// primary button.
         #[arg(long = "rec")]
         recommendation: Option<String>,
-        /// Context shown under the question; its http(s) URLs become links, and a
-        /// "Label: <url>" line becomes an "Open <label>" link.
-        #[arg(long)]
+        /// Context shown under the question. A line holds at most 280 characters (links not
+        /// counted) and one link. http(s) URLs and owner/repo#n become links, and a
+        /// "Label: <url>" line becomes an "Open <label>" link. Write one item per line:
+        ///
+        /// - owner/repo#101 developer tool: also deletes old test databases
+        /// - owner/repo#102 two-way sync: users edit fields, the other side gets the change
+        /// All are green and need one approval. This only asks for reviews; nothing merges.
+        #[arg(long, verbatim_doc_comment, allow_hyphen_values = true)]
+        // a list starts "- "
+        // The example is as `ask` takes it: its last line stands right under the list.
+        #[allow(clippy::doc_lazy_continuation)]
         context: Option<String>,
+        /// A command for the operator to run goes here, never into the question, which says what
+        /// it does in plain words; repeatable. The card shows each in its own block with a Copy
+        /// button. One line, at most 1000 characters, no invisible characters. It is written
+        /// into the context as `$ <machine>: <command>`.
+        #[arg(long = "run", value_name = "COMMAND", allow_hyphen_values = true)]
+        run: Vec<String>,
+        /// The machine the `--run` commands are for [default: this one].
+        #[arg(long, value_name = "MACHINE", requires = "run")]
+        run_on: Option<String>,
         /// A picture (PNG, JPEG, GIF or WebP) the board shows on the card; repeatable. The ask
         /// is then sent, never spooled: its pictures go up right after it.
         #[arg(long = "image", value_name = "FILE")]
         images: Vec<PathBuf>,
+        /// The lead who runs the work the question is about, named on the card: a full `agent:`
+        /// id or the short name of an agent that is up [default: your own lead; you, when you
+        /// are a lead; the task's lead, when you are the root coordinator; you, when there is none].
+        #[arg(long)]
+        lead: Option<String>,
+        /// The issue or PR the question is about; without `--lead`, its task's lead is named
+        /// [default: the task's issue].
+        #[arg(long = "ref", value_name = "OWNER/REPO#N", value_parser = parse_reference)]
+        reference: Option<String>,
     },
     /// Declare an agent's level of responsibility (root-coordinator, domain-lead,
     /// implementation-lead, implementer), or with no level show its role, its chain of leads
@@ -380,10 +597,15 @@ pub(crate) enum Cmd {
         /// What the work is, for a target with no issue: the task's title and `@@TITLE@@`.
         #[arg(long)]
         title: Option<String>,
+        /// Start the reviewer of this PR, `<owner/repo>#<pr>`, and name it (`agent-fleet
+        /// reviewer`): a lead or the root only. TARGET is then a repository, the profile defaults
+        /// to `reviewer`, and the agent gets its own new worktree and branch.
+        #[arg(long, value_name = "PR", conflicts_with_all = ["branch", "in_place"])]
+        reviews: Option<String>,
         /// Extra context for the rules and the `@@SCOPE@@` token.
         #[arg(long)]
         scope: Option<String>,
-        /// The agent's name [default: the profile's prefix + the issue number, or the title's words].
+        /// The agent's name [default: the profile's prefix + the issue number, or the title's words; for a domain-lead the title's words alone].
         #[arg(long)]
         name: Option<String>,
         /// The new worktree's branch [default: the name].
@@ -415,9 +637,17 @@ pub(crate) enum Cmd {
         /// Print the decision and the rendered brief; write nothing.
         #[arg(long)]
         dry_run: bool,
+        /// The goal the work is for [default: the one goal of your own open tasks]. Set once
+        /// the agent is up, so a queued spawn does not carry it.
+        #[arg(long, conflicts_with = "no_wait")]
+        goal: Option<String>,
         /// Write `spawn.requested` and return without waiting for the result.
         #[arg(long)]
         no_wait: bool,
+        /// An MCP server the agent keeps besides its profile's `mcp`, by exact name; its host
+        /// looks it up and fails the spawn on an unknown one. Claude only. Repeatable.
+        #[arg(long, value_name = "NAME", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        mcp: Vec<String>,
         /// Fail (exit 75) instead of queueing a spawn refused because the host is over its load,
         /// disk, memory or swap limit. Without it the refusal is queued: this host retries it
         /// until the limits allow, for up to 2 h, then tells you.
@@ -473,17 +703,29 @@ pub(crate) enum Cmd {
     /// has no agent for must be closed by hand first. A domain-lead or root-coordinator is a
     /// standing lead and is refused unless `--replace-lead <reason>` replaces it.
     /// `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover
-    /// the handoff could not close; the worktree is the replacement's.
+    /// the handoff could not close; the worktree is the replacement's. For an agent on another
+    /// host the retire is queued and the command returns at once: read the answer with
+    /// `--result <event id>` (an agent that asked is also sent it).
     Retire {
         /// The agent: a name or full id.
-        #[arg(required_unless_present = "worktree", conflicts_with = "worktree")]
+        #[arg(required_unless_present_any = ["worktree", "result"], conflicts_with = "worktree")]
         agent: Option<String>,
+        /// Print the answer to an earlier retire, named by the `retire.requested` id it printed.
+        #[arg(long, value_name = "EVENT_ID", conflicts_with_all = ["agent", "worktree", "decide", "replace_lead", "pane_only"])]
+        result: Option<String>,
         /// A worktree to retire by path instead, locally and with no agent lifecycle record.
         /// The tree still has to prove the fleet made it: a spawn's record, the marker a
         /// spawn left in its git admin dir, or a `worktree.state` record headed at a sha a
         /// fleet PR ended on.
         #[arg(long)]
         worktree: Option<String>,
+        /// With --worktree: carry out a give-up of a tree with no owner, on the host's record
+        /// that you were asked about it, that you are the root coordinator, or that the operator
+        /// gave it up. It must be clean and pushed. An idle shell's pane in it is closed; an idle
+        /// shell outside every pane is left running. Who runs it is the agent of this pane: --as
+        /// is not read, so over ssh only what the operator gave up goes.
+        #[arg(long, requires = "worktree", conflicts_with = "decide")]
+        give_up: bool,
         /// What to do with real uncommitted changes: delete, keep, or stash.
         #[arg(long)]
         decide: Option<retire::Decide>,
@@ -511,6 +753,15 @@ pub(crate) enum Cmd {
         /// listed at the end; the first that does not come back stops the run.
         #[arg(long)]
         all: bool,
+        /// An MCP server the agent gets besides the ones it runs with, by exact name; an unknown
+        /// one is refused and the agent left as it was. Claude only. Repeatable.
+        #[arg(long, value_name = "NAME", conflicts_with = "all", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        mcp: Vec<String>,
+    },
+    /// Say whose a worktree is, when the fleet has no record of it (`claim`).
+    Worktree {
+        #[command(subcommand)]
+        cmd: WorktreeCmd,
     },
     /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
     /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
@@ -533,7 +784,9 @@ pub(crate) enum Cmd {
     /// new name, the old one still reaches it, and its task, roles, keeps and PR stay with it.
     /// Its worktree and branch keep their names. The agent itself, its lead chain, its own
     /// domain's lead or the root coordinator may; a name already up or still named by a record,
-    /// one herdr refuses, or an agent on a host too old to follow renames is refused.
+    /// one herdr refuses, or an agent on a host too old to follow renames is refused. A name only
+    /// earlier sessions of the same job left is taken over with its records. So is one only this
+    /// same session's own tells name, from a time its herdr pane alone was called so.
     Rename {
         /// The agent: its short name or full id, old or new.
         agent: String,
@@ -544,8 +797,10 @@ pub(crate) enum Cmd {
     /// Give a PR's verdict: writes `review.verdict` — the only evidence `merge` reads — and,
     /// only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail.
     /// The fold counts it when the writer is the reviewer the host spawned for the PR at this
-    /// sha, or a lead or root; the PR's own implementer's verdict is refused, naming its
-    /// writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the
+    /// sha, the one `agent-fleet reviewer` named, or a lead or root when the PR's author is known (a
+    /// READY tell names it). The author's own verdict is refused, naming its writer: the
+    /// implementer's or, when no worker announced the PR, that of the lead that did. A CHANGES
+    /// is a veto anyone may write. In a herdr pane the writer is the
     /// pane's agent; a `--as` that disagrees is refused.
     Verdict {
         /// `<owner/repo>#<pr>`.
@@ -555,10 +810,19 @@ pub(crate) enum Cmd {
         /// The reviewed head's full sha (40 hex digits).
         sha: String,
     },
+    /// Name the reviewer of a PR (`review.named`, #1265): a lead or the root only, never the PR's
+    /// author or yourself. It holds for every later head of the PR until it ends: that agent's
+    /// `review-posted` settles the review owed and its verdict counts. A later naming replaces it.
+    Reviewer {
+        /// `<owner/repo>#<pr>`.
+        target: String,
+        /// The reviewer: its short name while it is up, or its full agent id.
+        agent: String,
+    },
     /// Record the independent reviewer's posted review: the durable `review.posted` evidence
     /// `merge` reads. The reviewer still posts its findings on the PR as the human-readable
     /// trail; this event is what the fold keeps. Only the reviewer the lifecycle names for the
-    /// PR at this sha counts.
+    /// PR at this sha, or the one `agent-fleet reviewer` named, counts.
     ReviewPosted {
         /// `<owner/repo>#<pr>`.
         target: String,
@@ -567,7 +831,7 @@ pub(crate) enum Cmd {
         /// The findings count the review comment's last line carries.
         findings: u64,
     },
-    /// Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` READY at the
+    /// Merge an approved PR (or, with `--batch`, several checked together): only when the PR lifecycle keeps a `review.verdict` READY at the
     /// head sha (a READY at an ancestor sha carries across clean merges of the base) written by
     /// the PR's reviewer, a lead or a root — never by the PR's own implementer — its head is
     /// still `sha`, a due independent reviewer has written `review.posted` (unless
@@ -577,10 +841,24 @@ pub(crate) enum Cmd {
     /// merge); then `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host`
     /// names the host it runs on, asked through the hub.
     Merge {
-        /// `<owner/repo>#<pr>`.
+        /// `<owner/repo>#<pr>`; with `--batch`, `<owner/repo>`.
         target: String,
         /// The approved head sha (7 to 40 hex digits).
-        sha: String,
+        #[arg(required_unless_present = "batch")]
+        sha: Option<String>,
+        /// Check the repository's approved PRs as one stack and merge those it covers, instead
+        /// of one PR.
+        #[arg(long, conflicts_with_all = ["sha", "allow_pin_rewind", "skip_review"])]
+        batch: bool,
+        /// The most PRs one batch takes.
+        #[arg(long, default_value_t = 4, requires = "batch")]
+        max: usize,
+        /// The batch's PRs, merged in this order; one that may not is said and left out.
+        #[arg(long, value_delimiter = ',', value_name = "PR", requires = "batch")]
+        only: Vec<u64>,
+        /// Print the batch this run would take, and do nothing.
+        #[arg(long, requires = "batch")]
+        dry_run: bool,
         /// Let a submodule pin move backwards, with the reason printed.
         #[arg(long, value_name = "REASON")]
         allow_pin_rewind: Option<String>,
@@ -588,9 +866,13 @@ pub(crate) enum Cmd {
         #[arg(long, value_name = "REASON")]
         skip_review: Option<String>,
     },
-    /// Ring an agent's doorbell: `[agent-fleet <from>→<to>] TYPE ref: text (event <id>; ack: agent-fleet read)`.
+    /// Ring an agent's doorbell: `[fleet <from>→<to>] TYPE ref: text (ack <id>)`.
     /// An `ASK` or `BLOCKED` to the root or a lead also raises the ask or blocker on its task (the
     /// one REF names, if yours or your report's, else your one open task); re-sent, not again.
+    /// A `READY` must name its pull request as `<owner/repo>#<pr>`, in REF or in the text,
+    /// and the PR's head sha in the text.
+    /// One that does not move the PR, as another agent is its implementer, is sent with a note
+    /// on stderr of what is missing.
     Tell {
         /// An agent that is up (full id or short name), or `coordinator`: the root coordinator,
         /// whoever holds the role when the message is delivered.
@@ -607,6 +889,10 @@ pub(crate) enum Cmd {
         /// Put it before the text: after it, it is part of the text.
         #[arg(long)]
         force: bool,
+        /// With `GO`: the goal of the task REF names, else of the agent's one open task. Put it
+        /// before the text.
+        #[arg(long)]
+        goal: Option<String>,
     },
     /// Tell an audience: exactly one of `--all`, `--repo`, `--holders` (with `--host` to narrow it),
     /// `--host` or `--leads`. Only the root coordinator and domain leads send it; from any other
@@ -635,14 +921,33 @@ pub(crate) enum Cmd {
     },
     /// Read your own tells: every one sent to you (or to a role you hold) not read yet, delivered
     /// or not, oldest first with its original sender and time; each is then acked (`msg.read`),
-    /// so it stops being rung again. Run it at every turn start.
-    Read,
+    /// so it stops being rung again. Run it at every turn start, and never cut its output: what
+    /// you cut away counts as read.
+    Read {
+        /// Show tells already read, whole, and change nothing: the last 30, or more when the last
+        /// `read` marked more. A tell read over 24 hours ago is gone.
+        #[arg(long)]
+        again: bool,
+    },
     /// Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not
     /// read yet), `read`, `dead-lettered` or `dropped`.
     Sent,
     /// Slow work now: per lead the five open tasks furthest past their expected time, the
     /// blocked chains and the open asks. The root gets the same text once a day as `DIGEST`.
     Digest,
+    /// The leads that are up: whether each is free, busy or overloaded, with its numbers, and
+    /// which is no longer needed. `--for` names the lead new work goes to. It starts nobody.
+    Leads {
+        /// Only the leads of this repository, `owner/name`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// An issue (`owner/name#12`, or `12` with `--repo`), or what is to be done, in words.
+        #[arg(long = "for", value_name = "WHAT")]
+        work: Option<String>,
+    },
+    /// How long a task may take, by rules from the record (#2198): the usual time and the slow
+    /// quarter of its repository, and of the tasks alike it; and what kind its title says.
+    Assess(assess::Args),
     /// Scorecard per routing profile (or agent program): speed, quality and predictability,
     /// computed from the events the hub already logs. `--log` prints the fleet's own vitals
     /// instead: doorbell latency and loss, event lag, host and hub load.
@@ -660,6 +965,21 @@ pub(crate) enum Cmd {
         /// idle seat-hours today.
         #[arg(long, conflicts_with_all = ["log", "wakes"])]
         flow: bool,
+        /// The disk space the fleet cleared: total, since when, by day and by kind, how many
+        /// cleanups and the averages. All of the log, not a window.
+        #[arg(long, conflicts_with_all = ["log", "flow", "wakes", "since"])]
+        disk: bool,
+        /// What the fleet did over 7 days, 30 days and all of the log: PRs merged and sent back,
+        /// READY to merged, and the questions to the operator and to each lead.
+        #[arg(long, conflicts_with_all = ["log", "flow", "disk", "wakes", "since"])]
+        did: bool,
+        /// Tokens spent: per task, per lead with its team, and per day and model, output and
+        /// input apart. The last `--since` days, `14d` by default; 90 days are kept.
+        #[arg(long, conflicts_with_all = ["log", "flow", "disk", "did", "wakes"])]
+        tokens: bool,
+        /// With `--tokens`: input as new input, cache write and cache read.
+        #[arg(long, requires = "tokens")]
+        parts: bool,
         /// Count the root coordinator's wakes in `--from`..`--to` of this hub log (its
         /// `hub.db`, opened read-only, no hub needed): as logged and as #812's rules give them.
         /// Counts only.
@@ -690,6 +1010,10 @@ pub(crate) enum Cmd {
         /// root coordinator about the others (not again while its last tell is pending).
         #[arg(long)]
         apply: bool,
+        /// Only say who of the agents up on this machine would come back if the multiplexer's
+        /// server ended now, and why not. Reads this machine's files and the log; changes nothing.
+        #[arg(long, conflicts_with_all = ["json", "apply"])]
+        comeback: bool,
     },
     /// One-shot #785 migration: end every open task the record already decided — one whose
     /// GitHub record closed, a bare task whose owner is gone, or a task of a repository no
@@ -712,7 +1036,8 @@ pub(crate) enum Cmd {
         #[arg(long, required = true)]
         json: bool,
     },
-    /// The board in the browser (live, every status), or with --text here.
+    /// The board in the browser (live, every status), or with --text here. Over ssh: the line
+    /// that opens it on your own computer.
     Ui {
         /// Print the board here instead of opening it in the browser.
         #[arg(long)]
@@ -720,7 +1045,65 @@ pub(crate) enum Cmd {
         /// Print the board's address instead of opening it (the token is not in it).
         #[arg(long, conflicts_with = "text")]
         url: bool,
+        /// Print an address that signs a browser in once, within 10 minutes: for a chat. Of the
+        /// fleet's agents, only the coordinator may.
+        #[arg(long, conflicts_with_all = ["text", "url"])]
+        link: bool,
     },
+    /// Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one
+    /// phone. Only in a terminal of your own.
+    Pair,
+    /// The phones paired with this hub and when each was last seen.
+    Devices {
+        #[command(subcommand)]
+        cmd: Option<DevicesCmd>,
+    },
+}
+
+/// Taking a found T3 Code chat into the fleet, and giving it back (#2193).
+#[derive(clap::Args, Debug)]
+pub(crate) struct FoundChange {
+    /// Ask the person about chats to take in: raises the card under this task, which says what
+    /// changes for them. Then `--take` each line on its yes.
+    #[arg(long, value_name = "TASK", requires = "chat", conflicts_with_all = ["take", "release"])]
+    pub propose: Option<String>,
+    /// With `--propose`, once for each chat: `<id> <started> <name> <owner/repo> <profile> <lead>`.
+    /// `<id>` and `<started>` are `id` and `since` of `--json`; `<name>` a short new agent name
+    /// from the title; `<profile>` one of the repository's fleet.toml; `<lead>` a lead that is up,
+    /// or the coordinator. The task is one of yours (`task add` makes one).
+    #[arg(long, value_name = "LINE", requires = "propose")]
+    pub chat: Vec<String>,
+    /// Take this chat in, by its id. It needs every option below, and the person's yes: the card
+    /// of `--propose` that names it, answered `Take them in`.
+    #[arg(long, requires_all = ["started", "name", "repo", "profile", "lead", "card"])]
+    pub take: Option<String>,
+    /// When the chat started, as `found --json` says it.
+    #[arg(long, requires = "take")]
+    pub started: Option<String>,
+    /// Its agent's name, one no agent had before.
+    #[arg(long, requires = "take")]
+    pub name: Option<String>,
+    #[arg(long, requires = "take")]
+    pub repo: Option<String>,
+    #[arg(long, requires = "take")]
+    pub profile: Option<String>,
+    #[arg(long, requires = "take")]
+    pub lead: Option<String>,
+    /// The `ask.raised` id of the card the person answered.
+    #[arg(long, requires = "take")]
+    pub card: Option<String>,
+    /// The host session it is an agent of; default: its lead's, on this machine.
+    #[arg(long)]
+    pub session: Option<String>,
+    /// Give the taken chat of this name back. The chat itself is not touched.
+    #[arg(long, conflicts_with = "take")]
+    pub release: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum DevicesCmd {
+    /// Forget a phone: its open connections close at once.
+    Remove { name: String },
 }
 
 fn parse_expect(s: &str) -> Result<i64, String> {
@@ -832,13 +1215,163 @@ pub(crate) enum RepoCmd {
         /// `owner/repo`.
         repo: String,
         dir: Option<PathBuf>,
+        /// The `origin` is on no forge: connect it with none, only git (no pull requests,
+        /// issues or checks). Written to `[forge]` of fleet.toml.
+        #[arg(long)]
+        no_forge: bool,
     },
-    /// The connected repositories and their checkouts.
+    /// The connected repositories, their checkouts and a word on their scripts.
     Ls,
+    /// Which of the scripts the fleet calls (`.agent-fleet/ready.sh`, `retire.sh`, `clean.sh`,
+    /// `left.sh`) a repository has, and why one is not usable. Runs none of them.
+    Check {
+        /// `owner/repo` [default: every connected one, and the checkout you stand in].
+        repo: Option<String>,
+    },
+    /// Have one of your agents analyse how a repository cleans up and propose changes to its own
+    /// tools: it builds only what the owner accepts, in a draft pull request. `--print` and `--write` give you their starting points instead.
+    #[command(group(clap::ArgGroup::new("what").args(["print", "write"])))]
+    Sample {
+        /// `owner/repo` [default: the checkout you stand in].
+        #[arg(conflicts_with = "what")]
+        repo: Option<String>,
+        /// The agent's profile [default: what the rules pick].
+        #[arg(long, conflicts_with = "what")]
+        profile: Option<String>,
+        /// Start it without asking.
+        #[arg(long, conflicts_with = "what")]
+        yes: bool,
+        /// Print one.
+        #[arg(long, value_parser = ["ready", "retire", "clean", "left", "brief"])]
+        print: Option<String>,
+        /// Put the missing scripts into the checkout you stand in. Overwrites, commits and
+        /// pushes nothing.
+        #[arg(long)]
+        write: bool,
+    },
     /// Disconnect a repository; its checkout is left alone. Its open tasks end canceled —
     /// the record is out of this machine's sight — unless another live host still serves it,
     /// and only what the caller's identity may end (run as the coordinator for all of it).
     Rm { repo: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum PrCmd {
+    /// The pull request of the branch you stand on, made if none is open. The branch must be
+    /// pushed, with the server at your commit.
+    Open {
+        /// As in `[forge]`, e.g. team/app.
+        repo: String,
+        #[arg(long)]
+        title: String,
+        /// The description, from a file; `-` reads stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        /// The branch it goes into; the default branch unless said.
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Comment on a pull request, under your agent's name.
+    Comment {
+        repo: String,
+        number: u64,
+        /// The text, from a file; `-` or nothing reads stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum GoalCmd {
+    /// Write down a goal: a lead, the coordinator or the person.
+    ///
+    /// Without --project: the project of your open work, else of this folder's repository. The
+    /// coordinator writes a goal for a lead, so only a connected repository's folder says it.
+    Add {
+        name: String,
+        /// What should be true, in one or two sentences (at most 500 characters).
+        text: String,
+        /// How we will know it (at most 500 characters).
+        #[arg(long)]
+        known: Option<String>,
+        /// For work that was open already: the person accepts it or not. The coordinator only.
+        #[arg(long)]
+        proposed: bool,
+        /// The Start new text's event id, where the goal's words and --known are quoted from
+        /// it: without it the goal waits for the person's yes.
+        #[arg(long)]
+        re: Option<String>,
+        /// Take a typed --project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
+    },
+    /// Give a goal to a lead.
+    Give { goal: String, agent: String },
+    /// Move a goal to another project: its lead or the coordinator.
+    Move {
+        goal: String,
+        /// At most 100 characters.
+        project: String,
+        /// Take a project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
+    },
+    /// Say you work to this version of the goal's words: its lead.
+    Confirm { goal: String, version: u32 },
+    /// One line on where the goal stands: its lead.
+    Said {
+        goal: String,
+        /// At most 300 characters.
+        text: String,
+    },
+    /// New words for a goal, on the version you read. Where the words are the person's, this
+    /// asks them; else its lead changes them.
+    #[command(group = clap::ArgGroup::new("new").required(true).multiple(true))]
+    Change {
+        goal: String,
+        version: u32,
+        /// At most 500 characters.
+        #[arg(long, group = "new")]
+        text: Option<String>,
+        /// How we will know it; empty takes it away (at most 500 characters).
+        #[arg(long, group = "new")]
+        known: Option<String>,
+        /// At most 500 characters.
+        #[arg(long)]
+        why: String,
+    },
+    /// Ask the person whether the goal is reached: its lead, on the words it confirmed.
+    Close {
+        goal: String,
+        version: u32,
+        /// One thing that was reached; repeat for several (at most 10, each at most 200
+        /// characters).
+        #[arg(long, required = true)]
+        reached: Vec<String>,
+        /// What is left, if anything (at most 500 characters).
+        #[arg(long)]
+        left: Option<String>,
+    },
+    /// Take back your proposal to close: the goal is open again.
+    Return {
+        goal: String,
+        /// At most 500 characters.
+        why: Option<String>,
+    },
+    /// Say the goal waits for something no agent is on: its lead.
+    Wait {
+        goal: String,
+        /// At most 500 characters.
+        what: String,
+        /// `operator`, or a name in words (at most 100 characters).
+        #[arg(long)]
+        on: String,
+        /// `owner/repo#n`: the wait ends with the pull request (at most 100 characters).
+        #[arg(long)]
+        pr: Option<String>,
+    },
+    /// The wait is over (`agent-fleet goals` shows each one's id).
+    Waited { wait: String },
 }
 
 #[derive(Subcommand)]
@@ -863,6 +1396,9 @@ pub(crate) enum TaskCmd {
         /// A task this one waits on; repeat for several.
         #[arg(long, value_name = "TASK")]
         after: Vec<String>,
+        /// The goal the task is for [default: the one goal of your own open tasks].
+        #[arg(long)]
+        goal: Option<String>,
     },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {
@@ -907,6 +1443,33 @@ pub(crate) enum TaskCmd {
 pub(crate) enum AskCmd {
     /// The open asks: id, age, task, asker and the head of each question.
     Ls,
+    /// One question for reading: who asks, the choices, the recommendation, the context, and
+    /// its answer once it has one. Changes nothing and marks nothing as read. Exit code 1 for
+    /// an id the state does not hold.
+    Show {
+        /// The `ask.raised` id, as `ask ls` prints it.
+        ask: String,
+        /// The same as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Answer a question that is for you: an implementer's to its lead, or any such question as
+    /// the root coordinator. The asker is told it is yours, not the operator's.
+    Answer { ask: String, text: String },
+    /// Every question in the log, open or not, with its answer, the operator's tick and the time
+    /// to answer, and sums per rule and per asker (#1741). Questions between agents too.
+    Log {
+        /// Only those asked in this window: `24h`, `7d`. Default: the whole log.
+        #[arg(long, value_parser = parse_window)]
+        since: Option<i64>,
+        /// Every field, as JSON.
+        #[arg(long)]
+        json: bool,
+        /// Judgements to count beside the ticks, never as ticks: a JSON array of
+        /// {"id", "rule", "avoidable", "reason", "by"}; avoidable: true, false or "unclear".
+        #[arg(long)]
+        guesses: Option<PathBuf>,
+    },
     /// Withdraw an open ask that went stale, without answering it — it decides nothing, so
     /// the asker, an agent on its lead chain or the root coordinator may; the hub refuses
     /// anyone else and an ask already answered or withdrawn. <ask> is the `ask.raised` id,
@@ -916,6 +1479,20 @@ pub(crate) enum AskCmd {
         /// Why the ask no longer needs an answer.
         #[arg(long)]
         reason: String,
+        /// What the operator answered in chat, when that is why. It is kept in the record and
+        /// decides nothing by itself. `-` reads it from the standard input.
+        #[arg(long)]
+        answer: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum WorktreeCmd {
+    /// Record a worktree with no owner as yours: accepted only when your own session's
+    /// transcript shows the command that made it. Run it in your agent's herdr pane.
+    Claim {
+        /// The worktree.
+        path: PathBuf,
     },
 }
 
@@ -924,11 +1501,20 @@ pub(crate) enum HookCmd {
     /// PreToolUse hook for Claude Code and Devin CLI: reads the tool call on stdin and refuses
     /// (exit 2) a shell command that runs a raw kill, pkill or killall, starts an agent outside
     /// herdr, or types into another agent's herdr pane (use `agent-fleet tell`).
-    Bash,
+    Bash {
+        /// The call is Grok Build's: one whose tool or command this does not recognise is
+        /// refused, not passed.
+        #[arg(long)]
+        grok: bool,
+    },
     /// Claude Code status-line command: records the `rate_limits` it is fed for the host to
     /// publish as `agent.quota`, then runs an optional wrapped command on the same stdin and
     /// passes its stdout through. Always exits 0.
     Statusline {
+        /// Print the fleet's own short line (context used, the 5 hour and week limits) when
+        /// there is no command, or it fails or takes over 5 s. A spawned claude runs with it.
+        #[arg(long)]
+        line: bool,
         /// The status line to wrap, as `-- <cmd> <args>…`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
@@ -941,6 +1527,13 @@ pub(crate) enum HookCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// PostToolUse hook of the coordinator's chat, for `AskUserQuestion`: says so when the
+    /// answer was a line of the fleet's and not the person's. Always exits 0.
+    Answered {
+        /// Ignored: a hook exits 0 on any error, argument errors included.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// PostToolUse hook for Claude Code and Devin CLI: hands the agent the tells its host left in
     /// its pane's mailbox while it was busy (`additionalContext`). Always exits 0.
     Mail {
@@ -948,8 +1541,9 @@ pub(crate) enum HookCmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// PostToolUse hook for Claude Code: when the agent has unread tells, prints them and marks them read, so a tell sent during a
-    /// long turn arrives at the next tool call. Silent with none. Always exits 0.
+    /// PostToolUse hook for Claude Code: when the agent has unread tells, prints them, so a tell sent during a
+    /// long turn arrives at the next tool call. It marks them read once the session's transcript
+    /// shows their text, and prints again what the harness dropped or cut. Silent with none. Always exits 0.
     Unread {
         /// Ignored: a hook exits 0 on any error, argument errors included.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1004,6 +1598,16 @@ fn parse_level(s: &str) -> Result<Level, String> {
     })
 }
 
+/// `owner/repo#n`, as an ask's card links it.
+fn parse_reference(s: &str) -> Result<String, String> {
+    match crate::state::pr_of(s, "") {
+        Some((slug, n)) if [format!("{slug}#{n}"), format!("{slug}#pr{n}")].contains(&s.into()) => {
+            Ok(s.to_string())
+        }
+        _ => Err(format!("not <owner/repo>#<number>: {s}")),
+    }
+}
+
 fn parse_lock(s: &str) -> Result<(String, PathBuf), String> {
     match s.split_once('=') {
         Some((name, dir)) if !name.is_empty() && !dir.is_empty() => {
@@ -1050,9 +1654,229 @@ pub(crate) enum DepCmd {
     Rm { task: String, on: String },
 }
 
+/// The derived parser lists every command in one function, whose frame in a debug build was 1.6 MiB
+/// when this was written: with the test's own, more than a test thread's 2 MiB. The program parses
+/// on its main thread, with 8. So a test parses on a thread of that size: in a test build these two
+/// stand before clap's in every `Cli::…` call.
+#[cfg(test)]
+impl Cli {
+    pub(crate) fn try_parse_from<I, T>(args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let args: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+        on_a_main_stack(|| <Self as Parser>::try_parse_from(args))
+    }
+
+    pub(crate) fn command() -> clap::Command {
+        on_a_main_stack(<Self as clap::CommandFactory>::command)
+    }
+}
+
+#[cfg(test)]
+fn on_a_main_stack<T: Send>(parse: impl FnOnce() -> T + Send) -> T {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(8 << 20);
+        let parsed = thread.spawn_scoped(scope, parse).expect("a thread");
+        parsed.join().expect("the parse")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const START: &str = include_str!("../docs/START.md");
+    const USE: &str = include_str!("../docs/USE.md");
+
+    /// The cells of START.md's table of programs, a row each, without the head.
+    fn program_rows() -> Vec<Vec<&'static str>> {
+        START
+            .lines()
+            .skip_while(|l| !l.starts_with("| Program |"))
+            .skip(2)
+            .take_while(|l| l.starts_with('|'))
+            .map(|l| l.trim_matches('|').split('|').map(str::trim).collect())
+            .collect()
+    }
+
+    /// The program's name in `fleet.toml`, which the first cell gives in brackets.
+    fn kind_of(row: &[&'static str]) -> Option<&'static str> {
+        Some(row[0].split_once("(`")?.1.trim_end_matches("`)"))
+    }
+
+    #[test]
+    fn the_start_page_names_the_programs_the_code_knows() {
+        let rows = program_rows();
+        let mut kinds: Vec<&str> = rows.iter().filter_map(|r| kind_of(r)).collect();
+        let mut known = crate::program::offered();
+        kinds.sort();
+        known.sort();
+        assert_eq!(
+            kinds, known,
+            "docs/START.md's table and program::offered() differ"
+        );
+        let d = tempfile::tempdir().unwrap();
+        for row in &rows {
+            assert_eq!(row.len(), 6, "{row:?}");
+            let (worker, coordinator) = (row[2], row[3]);
+            let Some(kind) = kind_of(row) else {
+                assert!(
+                    !worker.starts_with("yes") && !coordinator.starts_with("yes"),
+                    "{row:?}"
+                );
+                continue;
+            };
+            // Cursor's row is open until it is decided which of its two programs the fleet takes.
+            if kind == "cursor" {
+                continue;
+            }
+            assert!(worker.starts_with("yes"), "{row:?}");
+            let runs = setup::coordinator_argv(kind, d.path(), "P".into(), None).is_ok();
+            assert_eq!(coordinator.starts_with("yes"), runs, "{row:?}");
+        }
+    }
+
+    /// Every `agent-fleet ...` on a page, with a word for each `<placeholder>`.
+    fn commands_on(page: &str) -> Vec<Vec<String>> {
+        let mut found = Vec::new();
+        let mut in_code = false;
+        for line in page.lines() {
+            if line.starts_with("```") {
+                in_code = !in_code;
+                continue;
+            }
+            let spans: Vec<&str> = if !in_code {
+                line.split('`').skip(1).step_by(2).collect()
+            } else if line.starts_with("agent-fleet ") {
+                // What it is piped into is not ours to parse.
+                line.split(" | ").take(1).collect()
+            } else {
+                line.split('"').skip(1).step_by(2).collect()
+            };
+            for span in spans.iter().filter(|s| s.starts_with("agent-fleet ")) {
+                let mut words = Vec::new();
+                for (i, part) in span.split('"').enumerate() {
+                    if i % 2 == 1 {
+                        words.push(part.to_string());
+                        continue;
+                    }
+                    // `<a b>` becomes `1`, which is a name and a number.
+                    let mut plain = String::new();
+                    let mut depth = 0;
+                    for c in part.chars() {
+                        match c {
+                            '<' => {
+                                depth += 1;
+                                plain.push('1');
+                            }
+                            '>' => depth -= 1,
+                            _ if depth == 0 => plain.push(c),
+                            _ => {}
+                        }
+                    }
+                    words.extend(plain.split_whitespace().map(str::to_string));
+                }
+                found.push(words);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_thread_too_small_for_the_parser_parses_all_the_same() {
+        let small = std::thread::Builder::new().stack_size(512 << 10);
+        let parsed = small.spawn(|| Cli::try_parse_from(["agent-fleet", "ps"]).is_ok());
+        assert!(parsed.unwrap().join().unwrap());
+    }
+
+    /// Fails on a command that this command line does not accept.
+    fn accepted(commands: Vec<Vec<String>>) {
+        use clap::error::ErrorKind;
+        for words in commands {
+            let Err(e) = Cli::command().try_get_matches_from(&words) else {
+                continue;
+            };
+            // The page may name a command without its arguments.
+            let named_only = matches!(
+                e.kind(),
+                ErrorKind::MissingRequiredArgument
+                    | ErrorKind::MissingSubcommand
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+                    | ErrorKind::DisplayVersion
+            );
+            assert!(named_only, "{words:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn each_command_on_the_start_and_use_pages_exists() {
+        let (start, used) = (commands_on(START), commands_on(USE));
+        assert!(start.len() > 15, "{start:?}");
+        assert!(used.len() > 12, "{used:?}");
+        accepted(start.into_iter().chain(used).collect());
+    }
+
+    /// #2192: `setup --chat-skill` writes the skill and nothing else, so no other flag of setup
+    /// but `--remove` goes with it, where it would be dropped unsaid.
+    #[test]
+    fn chat_skill_takes_no_flag_of_setup_but_remove() {
+        let cli = Cli::command();
+        let setup = cli.find_subcommand("setup").expect("setup");
+        let parsed = |more: &[String]| {
+            let line = ["agent-fleet", "setup", "--chat-skill"].map(String::from);
+            Cli::try_parse_from(line.iter().chain(more))
+        };
+        assert!(parsed(&["--remove".into()]).is_ok());
+        for arg in setup.get_arguments() {
+            let Some(flag) = arg.get_long() else { continue };
+            if ["chat-skill", "remove"].contains(&flag) {
+                continue;
+            }
+            let mut more = vec![format!("--{flag}")];
+            if arg.get_action().takes_values() {
+                let values = arg.get_possible_values();
+                more.push(values.first().map_or("1", |v| v.get_name()).to_string());
+            }
+            let refused = parsed(&more).err().map(|e| e.kind());
+            assert_eq!(
+                refused,
+                Some(clap::error::ErrorKind::ArgumentConflict),
+                "--{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_command_and_flag_of_the_setup_guide_exists() {
+        let guide = cli::onboard::GUIDE;
+        let commands = commands_on(guide);
+        // A command written where `commands_on` does not look would go unchecked.
+        let written = guide.matches("agent-fleet ").count();
+        assert_eq!(commands.len(), written, "{commands:?}");
+        accepted(commands);
+        let cli = Cli::command();
+        let setup = cli.find_subcommand("setup").expect("setup");
+        let flags: Vec<String> = setup
+            .get_arguments()
+            .filter_map(|a| Some(format!("--{}", a.get_long()?)))
+            .collect();
+        // The guide names a flag on its own too: each is one of setup's or of every command, and
+        // none of setup's is left out.
+        for span in guide.split('`').filter(|s| s.starts_with("--")) {
+            let flag = span.split(' ').next().unwrap_or(span);
+            let global = cli.get_arguments().any(|a| {
+                a.is_global_set() && a.get_long().is_some_and(|l| flag == format!("--{l}"))
+            });
+            let known = global || flags.iter().any(|f| f == flag);
+            assert!(known, "{flag} is no flag of setup");
+        }
+        // On trial (#2192): setting up does not offer it, so the guide says nothing of it.
+        for flag in flags.iter().filter(|f| *f != "--chat-skill") {
+            assert!(guide.contains(flag.as_str()), "the guide leaves out {flag}");
+        }
+    }
 
     #[test]
     fn a_repo_arg_with_an_equals_inside_a_path_stays_a_path() {
@@ -1168,7 +1992,7 @@ mod tests {
         .cmd
         {
             Cmd::Ask {
-                cmd: Some(AskCmd::Withdraw { ask, reason }),
+                cmd: Some(AskCmd::Withdraw { ask, reason, .. }),
                 ..
             } => {
                 assert_eq!(ask, "task:p/1");
@@ -1180,6 +2004,12 @@ mod tests {
             Cli::try_parse_from(["agent-fleet", "ask", "withdraw", "x"]).is_err(),
             "--reason is required"
         );
+        let with_ref =
+            |r: &str| Cli::try_parse_from(["agent-fleet", "ask", "task:p/1", "q", "--ref", r]);
+        assert!(with_ref("o/r#7").is_ok());
+        for bad in ["7", "r#7", "o/r#x", "o/r"] {
+            assert!(with_ref(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -1222,6 +2052,24 @@ mod tests {
             Some(30 * 60)
         );
         assert!(Cli::try_parse_from(["agent-fleet", "spawn", "o/r#1", "--expect", "0m"]).is_err());
+    }
+
+    #[test]
+    fn mcp_is_a_repeatable_name_and_never_for_all_agents() {
+        let mcp = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.cmd) {
+            Ok(Cmd::Spawn { mcp, .. } | Cmd::Restart { mcp, .. }) => Some(mcp),
+            _ => None,
+        };
+        for cmd in [["spawn", "o/r#1"], ["restart", "a"]] {
+            let with = |more: &[&str]| mcp(&[&["agent-fleet"][..], &cmd[..], more].concat());
+            assert_eq!(with(&[]).unwrap(), Vec::<String>::new());
+            assert_eq!(with(&["--mcp", "a", "--mcp", "b"]).unwrap(), ["a", "b"]);
+            assert_eq!(with(&["--mcp", ""]), None);
+        }
+        assert_eq!(
+            mcp(&["agent-fleet", "restart", "--all", "--mcp", "a"]),
+            None
+        );
     }
 
     #[test]
@@ -1281,6 +2129,8 @@ mod tests {
             scorecard::By::Kind
         );
         assert!(Cli::try_parse_from(["agent-fleet", "stats", "--by", "bogus"]).is_err());
+        assert!(Cli::try_parse_from(["agent-fleet", "stats", "--disk", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["agent-fleet", "stats", "--disk", "--since", "7d"]).is_err());
     }
 
     #[test]
@@ -1297,5 +2147,28 @@ mod tests {
         assert!(
             Cli::try_parse_from(["agent-fleet", "hook", "signal", "--bogus", "x", "-f"]).is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod run_flags {
+    #[test]
+    fn an_unknown_flag_of_run_is_refused_and_the_commands_own_pass() {
+        let parse = |line: &str| super::Cli::try_parse_from(line.split(' '));
+        for ok in [
+            "agent-fleet run --heavy -- cargo test --release",
+            "agent-fleet run --heavy cargo test --release",
+            "agent-fleet run --heavy --list",
+        ] {
+            assert!(parse(ok).is_ok(), "{ok}");
+        }
+        for refused in [
+            "agent-fleet run --heavy --lsit",
+            "agent-fleet run --heavy --verbose cargo test",
+            "agent-fleet run --heavy --list cargo",
+            "agent-fleet run --detach --list",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
     }
 }

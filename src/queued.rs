@@ -11,6 +11,7 @@
 //! request wins and no start is ever written twice. `Left` also tracks `told`: the requester's
 //! `SPAWN-FAILED` (`msg.sent` `re` = the entry) is owed until it folds.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration as Wait;
@@ -187,6 +188,13 @@ pub const MAX_WAIT: Duration = Duration::hours(2);
 /// How often the host retries its queue.
 const EVERY: Duration = Duration::minutes(2);
 
+/// [`EVERY`], or the shorter interval a test sets, so that it need not sit through one.
+fn every() -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_QUEUE_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    set.map_or(EVERY, Duration::seconds)
+}
+
 /// A `Trying` this old has lost its child (the 60 s limit kills its group, and any
 /// `spawn.requested` it wrote would have folded): the pass retries it as a newer attempt.
 const TRY_STALE: Duration = Duration::seconds(90);
@@ -194,6 +202,10 @@ const TRY_STALE: Duration = Duration::seconds(90);
 /// `agent-fleet spawn --no-queue`'s exit status for a refusal over the limits (EX_TEMPFAIL):
 /// the retry keeps the entry queued.
 pub const EXIT_OVER_LIMITS: i32 = 75;
+
+/// The status of a retry whose target host cannot start an agent (`spawn::CannotStart`,
+/// EX_UNAVAILABLE): the entry stays queued, and younger ones, maybe for other hosts, are tried.
+pub const EXIT_CANNOT_START: i32 = 69;
 
 #[derive(Debug, PartialEq)]
 pub enum Step {
@@ -350,7 +362,7 @@ pub fn shape(q: &Queued) -> Result<(), String> {
 
 /// The arguments of the retry: the same spawn, written as its requester, never queued again;
 /// `--queued` is what links its `spawn.requested` back to the entry (`re`).
-fn retry_args(id: &str, q: &Queued) -> Vec<String> {
+pub(crate) fn retry_args(id: &str, q: &Queued) -> Vec<String> {
     let mut a = vec!["--as".into(), q.by.clone()];
     a.extend(q.request.args.iter().cloned());
     a.extend([
@@ -365,6 +377,8 @@ fn retry_args(id: &str, q: &Queued) -> Vec<String> {
 /// What the host's queue pass has seen: when it last ran.
 #[derive(Default)]
 pub struct Seen {
+    /// Why each entry's last retry could not start there, for the tell that drops it.
+    waits: BTreeMap<String, String>,
     last: Option<DateTime<Utc>>,
 }
 
@@ -399,7 +413,7 @@ async fn tell(host: &Host, s: &State, id: &str, q: &Queued, text: String) -> boo
 /// first. It stops trying at the first start, so the next sees the load that one adds, and at
 /// the first refusal for the limits, so nothing younger jumps the queue.
 pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
-    match std::env::current_exe() {
+    match crate::cmdline::this_exe() {
         Ok(exe) => serve_with(host, s, seen, &exe).await,
         Err(e) => eprintln!("agent-fleet host: queued spawn: no own binary: {e}"),
     }
@@ -407,7 +421,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 
 pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe: &Path) {
     let now = Utc::now();
-    if seen.last.is_some_and(|t| now - t < EVERY) {
+    if seen.last.is_some_and(|t| now - t < every()) {
         return;
     }
     seen.last = Some(now);
@@ -429,7 +443,7 @@ pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe
                     "spawn of {} queued {} min ago still cannot start: {}; dropped from the queue — spawn it again when the host has room",
                     q.request.target,
                     (now - q.since).num_minutes(),
-                    q.request.reason
+                    seen.waits.get(&id).unwrap_or(&q.request.reason)
                 );
                 // Only the close: the tell is owed by the folded `Left`, so a close the fold
                 // refused (a drop or a start got there first) tells nobody anything.
@@ -477,6 +491,11 @@ pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe
                         unqueue(host, &id, Unqueued::Started, String::new()).await;
                     }
                     Ok(o) if o.status.code() == Some(EXIT_OVER_LIMITS) => done = true,
+                    Ok(o) if o.status.code() == Some(EXIT_CANNOT_START) => {
+                        let why = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        eprintln!("agent-fleet host: queued spawn {}: {why}", q.request.target);
+                        seen.waits.insert(id, why);
+                    }
                     // Not run, or cut off at the timeout (it may have written its request):
                     // `Trying` goes stale and the next pass retries it as a newer attempt;
                     // `MAX_WAIT` still bounds it.
@@ -817,19 +836,27 @@ mod tests {
         s.hosts.insert(
             "box".into(),
             crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,
                 agents: 0,
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
+                programs: Vec::new(),
             },
         );
         let mut failed = queued("box", "agent:box/s/l", 1, now);
@@ -893,19 +920,27 @@ mod tests {
         s.hosts.insert(
             "box".into(),
             crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
                 disk_free: 1,
                 disk_total: 2,
                 agents: 0,
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now - Duration::minutes(5),
                 started: None,
+                programs: Vec::new(),
             },
         );
         assert!(

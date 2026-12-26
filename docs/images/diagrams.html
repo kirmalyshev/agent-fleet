@@ -20,6 +20,7 @@
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 var(--f-body);
   -webkit-font-smoothing:antialiased}
 figure{margin:0 auto;padding:12px;width:790px;box-sizing:border-box;background:var(--bg)}
+figure.narrow{width:500px}
 .fig{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:12px}
 .fig svg{display:block;width:100%;height:auto}
 .cap{margin-top:10px;background:var(--accent-soft);border-radius:8px;padding:9px 14px;
@@ -298,6 +299,56 @@ svg .tn{font-family:var(--f-mono);font-size:12px;font-weight:500}
 </svg>
 </div></figure>
 
+<!-- The front page: phone-width figures. -->
+<!-- The front page: phone-width figures. Both halves are complete from the first frame; only the
+     question marks and ticks move (drawn by bottleneck() below, a loop of one cycle). -->
+<figure id="bottleneck" data-cycle="7.2" class="narrow"><div class="fig">
+<svg viewBox="0 0 476 688" role="img" aria-label="Without a fleet, questions from eight coding agents pile up on you; with agent-fleet, leads and a coordinator answer most of them and fewer reach you.">
+  <text x="238" y="24" text-anchor="middle" style="font-size:20px;font-weight:700;fill:var(--bad)">Without: every question is yours</text>
+  <line x1="238" y1="88" x2="238" y2="314" class="edge-s"/>
+  <line x1="226" y1="134" x2="238" y2="134" class="edge-s"/>
+  <rect x="8" y="108" width="218" height="52" rx="8" style="fill:#1c1b22"/><circle cx="23" cy="124" r="6" style="fill:#d9730d"/><text x="36" y="129" style="font-size:15px;font-weight:700;fill:#fff">Claude Code</text><text x="18" y="151" style="font-family:monospace;font-size:13px;fill:#ffd479">Which plan goes first?</text>
+  <line x1="250" y1="134" x2="238" y2="134" class="edge-s"/>
+  <rect x="250" y="108" width="218" height="52" rx="8" style="fill:#1c1b22"/><circle cx="265" cy="124" r="6" style="fill:#0f8a6d"/><text x="278" y="129" style="font-size:15px;font-weight:700;fill:#fff">Codex</text><text x="260" y="151" style="font-family:monospace;font-size:13px;fill:#ffd479">Limit reached until 17:00</text>
+  <line x1="226" y1="194" x2="238" y2="194" class="edge-s"/>
+  <rect x="8" y="168" width="218" height="52" rx="8" style="fill:#1c1b22"/><circle cx="23" cy="184" r="6" style="fill:#6b4fd8"/><text x="36" y="189" style="font-size:15px;font-weight:700;fill:#fff">Cursor</text><text x="18" y="211" style="font-family:monospace;font-size:13px;fill:#ffd479">Run this command? (y/n)</text>
+  <line x1="250" y1="194" x2="238" y2="194" class="edge-s"/>
+  <rect x="250" y="168" width="218" height="52" rx="8" style="fill:#1c1b22"/><circle cx="265" cy="184" r="6" style="fill:#1d6fd6"/><text x="278" y="189" style="font-size:15px;font-weight:700;fill:#fff">Gemini CLI</text><text x="260" y="211" style="font-family:monospace;font-size:13px;fill:#ffd479">Allow edit to cart.js?</text>
+  <line x1="226" y1="254" x2="238" y2="254" class="edge-s"/>
+  <rect x="8" y="228" width="218" height="52" rx="8" style="fill:#1c1b22"/><circle cx="23" cy="244" r="6" style="fill:#c2327a"/><text x="36" y="249" style="font-size:15px;font-weight:700;fill:#fff">Antigravity</text><text x="18" y="271" style="font-family:monospace;font-size:13px;fill:#ffd479">Trust this folder? (y/n)</text>
+  <line x1="250" y1="254" x2="238" y2="254" class="edge-s"/>
+  <rect x="250" y="228" width="218" height="52" rx="8" style="fill:#1c1b22"/><circle cx="265" cy="244" r="6" style="fill:#57606a"/><text x="278" y="249" style="font-size:15px;font-weight:700;fill:#fff">Copilot</text><text x="260" y="271" style="font-family:monospace;font-size:13px;fill:#ffd479">Push to this branch?</text>
+  <line x1="226" y1="314" x2="238" y2="314" class="edge-s"/>
+  <rect x="8" y="288" width="218" height="52" rx="8" style="fill:#1c1b22"/><circle cx="23" cy="304" r="6" style="fill:#8a6d00"/><text x="36" y="309" style="font-size:15px;font-weight:700;fill:#fff">OpenCode</text><text x="18" y="331" style="font-family:monospace;font-size:13px;fill:#ffd479">Stuck: tests keep failing</text>
+  <line x1="250" y1="314" x2="238" y2="314" class="edge-s"/>
+  <rect x="250" y="288" width="218" height="52" rx="8" style="fill:#1c1b22"/><circle cx="265" cy="304" r="6" style="fill:#c0392b"/><text x="278" y="309" style="font-size:15px;font-weight:700;fill:#fff">Devin</text><text x="260" y="331" style="font-family:monospace;font-size:13px;fill:#ffd479">Waiting for your review</text>
+  <rect x="178" y="42" width="120" height="46" rx="10" class="host"/><text x="238" y="72" text-anchor="middle" style="font-size:19px;font-weight:600">You</text>
+  <line x1="8" y1="358" x2="468" y2="358" class="edge-m"/>
+  <text x="238" y="388" text-anchor="middle" style="font-size:20px;font-weight:700;fill:var(--ok)">With agent-fleet: fewer reach you</text>
+  <path d="M238 444 L238 468 M238 512 L117 540 M238 512 L359 540 M117 582 L117 604 M359 582 L359 604" class="edge"/>
+  <rect x="178" y="402" width="120" height="42" rx="10" class="host"/><text x="238" y="429" text-anchor="middle" style="font-size:19px;font-weight:600">You</text>
+  <rect x="128" y="468" width="220" height="44" rx="10" class="hub"/><text x="238" y="496" text-anchor="middle" style="font-size:18px;font-weight:600">Coordinator</text>
+  <rect x="47" y="540" width="140" height="42" rx="10" class="box"/><text x="117" y="567" text-anchor="middle" style="font-size:17px;font-weight:600">Lead</text>
+  <rect x="289" y="540" width="140" height="42" rx="10" class="box"/><text x="359" y="567" text-anchor="middle" style="font-size:17px;font-weight:600">Lead</text>
+  <rect x="4" y="604" width="226" height="84" rx="12" style="fill:none;stroke:#0f6b6e;stroke-width:1.5"/>
+  <rect x="246" y="604" width="226" height="84" rx="12" style="fill:none;stroke:#0f6b6e;stroke-width:1.5"/>
+  <rect x="8" y="610" width="107" height="34" rx="8" class="box"/><circle cx="20" cy="627" r="5" style="fill:#d9730d"/><text x="29" y="632" style="font-size:14px">Claude Code</text>
+  <rect x="119" y="610" width="107" height="34" rx="8" class="box"/><circle cx="131" cy="627" r="5" style="fill:#0f8a6d"/><text x="140" y="632" style="font-size:14px">Codex</text>
+  <rect x="8" y="648" width="107" height="34" rx="8" class="box"/><circle cx="20" cy="665" r="5" style="fill:#c2327a"/><text x="29" y="670" style="font-size:14px">Antigravity</text>
+  <rect x="119" y="648" width="107" height="34" rx="8" class="box"/><circle cx="131" cy="665" r="5" style="fill:#c0392b"/><text x="140" y="670" style="font-size:14px">Devin</text>
+  <rect x="250" y="610" width="107" height="34" rx="8" class="box"/><circle cx="262" cy="627" r="5" style="fill:#2e7d32"/><text x="271" y="632" style="font-size:14px">Oh My Pi</text>
+  <rect x="361" y="610" width="107" height="34" rx="8" class="box"/><circle cx="373" cy="627" r="5" style="fill:#d9730d"/><text x="382" y="632" style="font-size:14px">Claude Code</text>
+  <rect x="250" y="648" width="107" height="34" rx="8" class="box"/><circle cx="262" cy="665" r="5" style="fill:#0f8a6d"/><text x="271" y="670" style="font-size:14px">Codex</text>
+  <rect x="361" y="648" width="107" height="34" rx="8" class="box"/><circle cx="373" cy="665" r="5" style="fill:#d9730d"/><text x="382" y="670" style="font-size:14px">Claude Code</text>
+  <g class="fx"></g>
+</svg>
+</div></figure>
+
+<!-- One request down the team and back. Cycle 24 s; the last 2 s hold the result. Drawn by team(). -->
+<figure id="team" data-cycle="24" class="narrow"><div class="fig">
+<svg viewBox="0 0 476 524" role="img" aria-label="One request goes down from you to the coordinator, the leads and the agents, and comes back done."><g class="fx"></g></svg>
+</div></figure>
+
 <script>
 // The tape loops seamlessly: a second copy of its chips follows the first, 876 px on.
 var chips = document.getElementById('chips'), copy = chips.cloneNode(true);
@@ -347,10 +398,210 @@ var STEPPERS = {
   }}
 };
 
+/* The problem picture. Every mark is a function of t modulo the cycle, so the loop has no seam and
+   the first frame already shows a full heap, questions on their way and answers given. */
+var NS = 'http://www.w3.org/2000/svg';
+function ease(p) { return (1 - Math.cos(Math.PI * p)) / 2; }
+function along(pts, p) {
+  var len = [], sum = 0, i;
+  for (i = 1; i < pts.length; i++) {
+    len.push(Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+    sum += len[i - 1];
+  }
+  var d = p * sum;
+  for (i = 0; i < len.length - 1 && d > len[i]; i++) d -= len[i];
+  var k = len[i] ? d / len[i] : 0;
+  return [pts[i][0] + (pts[i + 1][0] - pts[i][0]) * k, pts[i][1] + (pts[i + 1][1] - pts[i][1]) * k];
+}
+function mark(g, kind, at, scale, opacity) {
+  if (opacity <= 0.02 || scale <= 0.02) return;
+  var m = document.createElementNS(NS, 'g');
+  m.setAttribute('transform', 'translate(' + at[0].toFixed(1) + ',' + at[1].toFixed(1) + ') scale(' + scale.toFixed(3) + ')');
+  m.setAttribute('opacity', Math.min(1, opacity).toFixed(2));
+  m.innerHTML = '<circle r="11" style="fill:var(--' + (kind === '?' ? 'signal' : 'ok') + ');stroke:#fff;stroke-width:1.5"/>' +
+    (kind === '?' ? '<text y="5.5" text-anchor="middle" style="font-size:16px;font-weight:700;fill:#fff">?</text>'
+      : '<path d="M-5 0 L-1.5 4 L5.5 -4" style="fill:none;stroke:#fff;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round"/>');
+  g.appendChild(m);
+}
+// The heap beside "You": places on the left, mirrored on the right.
+var HEAP = [[166,76],[147,79],[128,77],[108,80],[89,78],[157,61],[137,62],[117,61],[98,64],[166,47],[146,45],[127,46]];
+function bottleneck(fig, t) {
+  var g = fig.querySelector('.fx'), C = +fig.dataset.cycle;
+  g.textContent = '';
+  function age(start) { return ((t - start) % C + C) % C; }
+  var heap = [];
+  HEAP.forEach(function (h) { heap.push(h, [476 - h[0], h[1]]); });
+  heap.forEach(function (h) { mark(g, '?', h, 1, 1); });
+
+  // Without: two questions per agent per cycle, each up the trunk and onto the heap.
+  var ORDER = [0, 5, 2, 7, 1, 4, 3, 6];
+  for (var i = 0; i < 16; i++) {
+    var a = ORDER[i % 8], right = a % 2, y = 134 + 60 * (a >> 1), spot = heap[(i * 7) % heap.length];
+    var x = right ? 250 : 226, s = age(i * C / 16), T = 2.1;
+    if (s < T) {
+      mark(g, '?', along([[x, y], [238, y], [238, 100], [spot[0] < 238 ? 172 : 304, 84], spot], ease(s / T)),
+        Math.min(1, 0.4 + s * 3), s * 6);
+    } else if (s < T + 0.5) {  // lands with a small swell
+      mark(g, '?', spot, 1 + 0.3 * Math.sin(Math.PI * (s - T) / 0.5), 1);
+    }
+  }
+
+  // With: a lead answers most, the coordinator some, and one per cycle reaches You.
+  var TO = ['lead', 'lead', 'coord', 'lead', 'lead', 'lead', 'lead', 'coord', 'lead', 'you', 'coord', 'lead'];
+  TO.forEach(function (to, i) {
+    var right = i % 2, lx = right ? 359 : 117;
+    // Routes pass beside the labels, never across them.
+    var pts = [[lx, 606], [lx, 588], [lx + 46, 580]], T = 1.0;
+    if (to === 'lead') pts.push([lx + 66, 543]);
+    else {
+      var cx = right ? 326 : 150;
+      pts.push([lx + 46, 542], [cx, 510]);
+      if (to === 'coord') { pts.push([right ? 344 : 132, 471]); T = 1.8; }
+      else { pts.push([318, 490], [318, 456], [296, 405]); T = 2.3; }
+    }
+    var s = age(i * C / TO.length - 1.1), end = pts[pts.length - 1];
+    var hold = to === 'you' ? 1.4 : 0, done = s - T - hold;
+    if (s < T) mark(g, '?', along(pts, ease(s / T)), Math.min(1, 0.4 + s * 3), s * 6);
+    else if (done < 0) mark(g, '?', end, 1 + 0.25 * Math.max(0, Math.sin(Math.PI * (s - T) / 0.5)), 1);
+    else if (done < 1.1) mark(g, 'ok', end, 1 + 0.3 * Math.max(0, Math.sin(Math.PI * done / 0.4)), (1.1 - done) / 0.35);
+  });
+}
+
+/* One request down the team and back. Like bottleneck(), every mark is a function of t. Moving
+   chips are drawn under the boxes, so none of them ever covers a word. */
+var LEADS = [{x: 94, name: 'App'}, {x: 238, name: 'Release'}, {x: 382, name: 'Server'}];
+// x: the agent's column; area: its lead; go: its review starts, by `by`; ok: merged.
+var TASKS = [
+  {x: 46, area: 0, name: ['Recipe', 'list'], go: 10, ok: 11.8, by: 'lead', mac: true},
+  {x: 142, area: 0, name: ['Offline', 'mode'], go: 10.6, fix: 12.2, again: 13.2, ok: 14, by: 'lead'},
+  {x: 238, area: 1, name: ['Store', 'page text'], ask: 15, told: 18.2, go: 18.3, ok: 19.4, by: 'lead'},
+  {x: 334, area: 2, name: ['Sign-in'], go: 9.4, ok: 11.6, by: 'other agent'},
+  {x: 430, area: 2, name: ['Sync'], go: 10.8, ok: 12, by: 'lead'}
+];
+var SAY = [[0, 'You ask for one thing'], [2, 'The coordinator splits it into areas'],
+  [5.6, 'Each lead splits its area into tasks'], [7.8, 'Agents work at once, one on a Mac'],
+  [9.6, 'Its lead or another agent reviews it'], [12.2, 'One goes back, is fixed, and returns'],
+  [15, 'One question only you can answer'], [17.2, 'You answer, and the work goes on'],
+  [19.4, 'Finished work joins on the way up'], [22, 'The agents are closed and cleaned up']];
+function team(fig, t) {
+  var out = '', under = '';
+  // An area is done when its tasks are; their chips then rise together for a second.
+  var DONE = LEADS.map(function (l, i) {
+    return Math.max.apply(null, TASKS.filter(function (k) { return k.area === i; }).map(function (k) { return k.ok; }));
+  });
+  function text(x, y, s, size, extra) {
+    return '<text x="' + x + '" y="' + y + '" text-anchor="middle" style="font-size:' + size + 'px;' + (extra || '') + '">' + s + '</text>';
+  }
+  function txt(x, y, s, size, extra) { out += text(x, y, s, size, extra); }
+  function box(x, y, w, h, cls, more) {
+    out += '<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" rx="10" class="' + cls + '"' + (more || '') + '/>';
+  }
+  function line(x1, y1, x2, y2) { under += '<path d="M' + x1 + ' ' + y1 + ' L' + x2 + ' ' + y2 + '" style="stroke:var(--line);stroke-width:2"/>'; }
+  // A chip that travels along pts from time a to time b.
+  function send(a, b, pts, lines, colour, w) {
+    if (t < a || t >= b) return;
+    var p = (t - a) / (b - a), at, h = lines.length > 1 ? 40 : 30;
+    if (pts.length < 3) at = along(pts, ease(p));
+    else if (p < 0.35) at = along(pts.slice(0, 2), ease(p / 0.35));
+    else at = along(pts.slice(1), ease(Math.max(0, p - 0.65) / 0.35));
+    under += '<g transform="translate(' + at[0].toFixed(1) + ',' + at[1].toFixed(1) + ')">' +
+      '<rect x="' + (-w / 2) + '" y="' + (-h / 2) + '" width="' + w + '" height="' + h + '" rx="12" style="fill:var(--' + colour + ')"/>' +
+      lines.map(function (s, i) {
+        return text(0, lines.length > 1 ? -3 + 16 * i : 6, s, 16, 'font-weight:600;fill:#fff');
+      }).join('') + '</g>';
+  }
+  var bold = 'font-weight:600', muted = 'fill:var(--muted)';
+  var asking = t >= 15 && t < 16.6, answering = t >= 17.2 && t < 18.2;
+
+  line(238, 118, 238, 164);
+  LEADS.forEach(function (l) { line(238, 208, l.x, 256); });
+  TASKS.forEach(function (k) { line(LEADS[k.area].x, 300, k.x, 350); });
+
+  // Down: the request breaks into areas, each area into tasks.
+  send(2, 3.6, [[238, 96], [238, 141], [238, 186]], ['iOS app'], 'accent', 100);
+  LEADS.forEach(function (l, i) {
+    send(4.2, 5.8, [[238 + (i - 1) * 104, 184], [l.x, 232], [l.x, 280]], [l.name], 'accent', 96);
+  });
+  TASKS.forEach(function (k) { send(6.4, 7.9, [[k.x, 278], [k.x, 325], [k.x, 392]], k.name, 'accent', 90); });
+  // Up: an area's finished tasks join at its lead, then the areas join into the result.
+  TASKS.forEach(function (k) {
+    var a = DONE[k.area];
+    var lead = LEADS[k.area].x;
+    send(a, a + 1.2, [[k.x, 392], [k.x, 325], [lead + (k.x - lead) * 0.85, 278]], k.name, 'ok', 90);
+  });
+  LEADS.forEach(function (l, i) {
+    send(20.4, 21.4, [[l.x, 278], [l.x, 232], [238 + (i - 1) * 40, 182]], ['✓ ' + l.name], 'ok', 96);
+  });
+  send(21.4, 22, [[238, 184], [238, 141], [238, 96]], ['✓ App ready'], 'ok', 124);
+  // The one question, up to you, and its answer back down.
+  send(15.2, 16.6, [[238, 392], [238, 96]], ['?'], 'signal', 40);
+  send(17.2, 18.2, [[238, 96], [238, 392]], ['Free'], 'signal', 70);
+
+  var asked = ' style="stroke:var(--signal);stroke-width:3"';
+  // You: the request stays; under it, the question, your answer, the result.
+  box(103, 4, 270, 114, t >= 22 ? 'okbox' : 'host');
+  txt(238, 24, 'You', 16, bold + ';' + muted);
+  txt(238, 48, '“Build an iOS app', 20, bold);
+  txt(238, 71, 'for my recipes”', 20, bold);
+  if (t >= 22) txt(238, 104, '✓ The app is ready to try', 19, bold + ';fill:var(--ok)');
+  else if (t >= 17.2 && t < 19.4) txt(238, 103, 'Free or paid? → “Free”', 17, bold);
+  else if (t >= 16.6 && t < 17.2) {
+    box(148, 83, 180, 29, 'box', asked);
+    txt(238, 103, 'Free or paid?', 19, bold);
+  }
+
+  box(148, 164, 180, 44, t >= 3 && t < 4.6 ? 'hub' : t >= 21.4 ? 'okbox' : 'box', asking || answering ? asked : '');
+  txt(238, 192, (t >= 21.4 ? '✓ ' : '') + 'Coordinator', 19, bold);
+
+  LEADS.forEach(function (l, i) {
+    var done = t >= DONE[i] + 1;
+    var reviewing = TASKS.some(function (k) {
+      return k.area === i && k.by === 'lead' && t >= k.go && t < k.ok && !(k.fix && t >= k.fix && t < k.again);
+    });
+    box(l.x - 68, 256, 136, 44, done ? 'okbox' : reviewing || (t >= 5.6 && t < 6.8) ? 'hub' : 'box',
+      i === 1 && (asking || answering) ? asked : '');
+    txt(l.x, 283, (done ? '✓ ' : '') + (t >= 5.6 ? l.name + ' lead' : 'Lead'), 17, bold);
+  });
+
+  TASKS.forEach(function (k) {
+    var x = k.x - 45;
+    if (t < 7.8 || t >= 20.8) {
+      box(x, 350, 90, 112, 'box-soft', ' style="stroke-dasharray:5 4"');
+      if (t >= 20.8) txt(k.x, 411, 'closed', 16, muted);
+      return;
+    }
+    var fixing = k.fix && t >= k.fix && t < k.again, status = null, cls = 'box', colour = '';
+    if (k.ask && t >= k.ask && t < k.told) { status = ['asks', 'you']; cls = 'host'; colour = 'fill:var(--signal)'; }
+    else if (t >= k.ok) { status = ['✓ merged']; cls = 'okbox'; colour = 'fill:var(--ok)'; }
+    else if (fixing) { status = ['fixing']; cls = 'badbox'; colour = 'fill:var(--bad)'; }
+    else if (t >= k.go) { status = ['review by', k.by]; cls = 'hub'; colour = 'fill:var(--accent)'; }
+    box(x, 350, 90, 112, cls);
+    k.name.forEach(function (s, i) { txt(k.x, 372 + 19 * i, s, 17, bold); });
+    if (status) status.forEach(function (s, i) { txt(k.x, 415 + 17 * i, s, s.length > 9 ? 14 : 15.5, bold + ';' + colour); });
+    else {
+      // The bar fills until the work goes to review.
+      var p = Math.min(1, (t - 7.8) / (k.go - 7.8));
+      out += '<rect x="' + (x + 12) + '" y="414" width="66" height="9" rx="4.5" style="fill:var(--line)"/>' +
+        '<rect x="' + (x + 12) + '" y="414" width="' + Math.max(9, 66 * p).toFixed(1) + '" height="9" rx="4.5" style="fill:var(--accent)"/>';
+    }
+    if (k.mac) {
+      out += '<rect x="' + (x + 21) + '" y="438" width="48" height="19" rx="5" style="fill:var(--ink)"/>';
+      txt(k.x, 452, 'Mac', 14, bold + ';fill:#fff');
+    }
+  });
+
+  var say = SAY.filter(function (s) { return t >= s[0]; }).pop()[1];
+  box(8, 474, 460, 46, 'hub', ' style="stroke:none"');
+  txt(238, 504, say, 20, bold);
+  fig.querySelector('.fx').innerHTML = under + out;
+}
+
 function seek(id, t) {
   var fig = document.getElementById(id), svg = fig.querySelector('svg');
   svg.pauseAnimations();
   svg.setCurrentTime(t);
+  if (id === 'bottleneck') bottleneck(fig, t);
+  if (id === 'team') team(fig, t);
   var st = STEPPERS[id];
   if (!st) return;
   var n = st.steps.length, i = Math.floor(t * 1000 / st.ms) % n;

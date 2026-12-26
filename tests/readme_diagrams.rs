@@ -3,15 +3,21 @@
 
 use std::path::Path;
 
-/// (heading, gif file) — the README section each diagram illustrates.
-const DIAGRAMS: &[(&str, &str)] = &[
-    ("# agent-fleet", "hub-and-hosts.gif"),
-    ("## How it works", "claim.gif"),
-    ("## How it works", "routing.gif"),
-    ("## How it works", "task-life.gif"),
-    ("## How it works", "doorbell.gif"),
-    ("## How it works", "agent-states.gif"),
-    ("## How it works", "cleanup.gif"),
+/// (document, heading, gif file) — the section each diagram illustrates.
+const DIAGRAMS: &[(&str, &str, &str)] = &[
+    ("README.md", "## The problem", "bottleneck.gif"),
+    ("README.md", "## How it works", "team.gif"),
+    ("docs/GUIDE.md", "## How it works", "hub-and-hosts.gif"),
+    ("docs/GUIDE.md", "## How it works", "claim.gif"),
+    ("docs/GUIDE.md", "## How it works", "doorbell.gif"),
+    ("docs/GUIDE.md", "## How a task is routed", "routing.gif"),
+    ("docs/GUIDE.md", "## The life of a task", "task-life.gif"),
+    (
+        "docs/GUIDE.md",
+        "## When an agent stops",
+        "agent-states.gif",
+    ),
+    ("docs/GUIDE.md", "### Clean up worktrees", "cleanup.gif"),
 ];
 
 /// The manual's sections that left the README for docs/GUIDE.md: each keeps its heading, and so
@@ -34,10 +40,10 @@ const MOVED: &[&str] = &[
     "## Security",
 ];
 
-/// The README text under `heading`, up to the next heading of any level (code blocks skipped).
-fn section(readme: &str, heading: &str) -> String {
-    let mut lines = readme.lines().skip_while(|l| *l != heading);
-    assert!(lines.next().is_some(), "README has no heading {heading:?}");
+/// The text under `heading`, up to the next heading of any level (code blocks skipped).
+fn section(text: &str, heading: &str) -> String {
+    let mut lines = text.lines().skip_while(|l| *l != heading);
+    assert!(lines.next().is_some(), "no heading {heading:?}");
     let mut in_code = false;
     let mut out = String::new();
     for l in lines {
@@ -51,18 +57,30 @@ fn section(readme: &str, heading: &str) -> String {
     out
 }
 
+/// The alt text of the image `path` in `body`: `![alt](path)`, or `<img alt="..." src="path">`
+/// where the page sets the width.
+fn alt<'a>(body: &'a str, path: &str) -> Option<&'a str> {
+    if let Some(at) = body.find(&format!("]({path})")) {
+        return body[..at].rsplit_once("![").map(|(_, alt)| alt);
+    }
+    let at = body.find(&format!("src=\"{path}\""))?;
+    let (_, tag) = body[..at].rsplit_once("<img ")?;
+    tag.split_once("alt=\"")?.1.split('"').next()
+}
+
 #[test]
 fn each_diagram_is_a_small_gif_under_its_heading() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
-    for (heading, gif) in DIAGRAMS {
-        let link = format!("](docs/images/{gif})");
-        let body = section(&readme, heading);
-        let at = body
-            .find(&link)
-            .unwrap_or_else(|| panic!("{gif} is not linked under {heading:?}"));
-        let alt_start = body[..at].rfind("![").expect("an image link");
-        let alt = &body[alt_start + 2..at];
+    for (doc, heading, gif) in DIAGRAMS {
+        let text = std::fs::read_to_string(root.join(doc)).unwrap();
+        let body = section(&text, heading);
+        let path = if doc.starts_with("docs/") {
+            format!("images/{gif}")
+        } else {
+            format!("docs/images/{gif}")
+        };
+        let alt = alt(&body, &path)
+            .unwrap_or_else(|| panic!("{gif} is not an image under {heading:?} in {doc}"));
         assert!(
             !alt.contains(']') && !alt.contains('\n'),
             "{gif} is not linked as an image"
@@ -90,7 +108,7 @@ fn the_diagrams_can_be_rendered_again() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/images");
     let src = std::fs::read_to_string(dir.join("diagrams.html")).unwrap();
     let script = std::fs::read_to_string(dir.join("render-diagrams.py")).unwrap();
-    for (_, gif) in DIAGRAMS {
+    for (_, _, gif) in DIAGRAMS {
         let id = gif.trim_end_matches(".gif");
         assert!(
             src.contains(&format!("id=\"{id}\" data-cycle=")),
@@ -121,17 +139,15 @@ fn the_readme_is_a_short_front_page_and_the_guide_keeps_the_manual() {
     assert!(flat.contains("host-spawned reviewer"), "{life}");
     assert!(flat.contains("a lead or the root"), "{life}");
     assert!(flat.contains("review = \"sonnet\""), "{life}");
-    // Every link into the guide names a heading the guide has (a `#` line in a code block is
-    // not one).
-    let mut in_code = false;
-    let anchors: Vec<String> = guide
-        .lines()
-        .filter(|l| {
-            in_code ^= l.starts_with("```");
-            !in_code && l.starts_with('#')
-        })
-        .map(slug)
-        .collect();
+    // Every link into the guide or the start page names one heading there (a `#` line in a code
+    // block is not one), and no heading of theirs comes twice.
+    let start = std::fs::read_to_string(root.join("docs/START.md")).unwrap();
+    let targets = [("GUIDE.md", anchors(&guide)), ("START.md", anchors(&start))];
+    for (page, anchors) in &targets {
+        for (i, a) in anchors.iter().enumerate() {
+            assert!(!anchors[..i].contains(a), "docs/{page} has #{a} twice");
+        }
+    }
     let mut docs = vec![root.join("README.md"), root.join("CONTRIBUTING.md")];
     for entry in std::fs::read_dir(root.join("docs")).unwrap() {
         let path = entry.unwrap().path();
@@ -141,15 +157,31 @@ fn the_readme_is_a_short_front_page_and_the_guide_keeps_the_manual() {
     }
     for doc in docs {
         let text = std::fs::read_to_string(&doc).unwrap();
-        for (i, _) in text.match_indices("GUIDE.md#") {
-            let anchor: String = text[i + 9..].chars().take_while(|c| *c != ')').collect();
-            assert!(
-                anchors.contains(&anchor),
-                "{} links to GUIDE.md#{anchor}, which has no heading",
-                doc.display()
-            );
+        for (page, anchors) in &targets {
+            let link = format!("{page}#");
+            for (i, _) in text.match_indices(&link) {
+                let rest = &text[i + link.len()..];
+                let anchor: String = rest.chars().take_while(|c| *c != ')').collect();
+                assert!(
+                    anchors.contains(&anchor),
+                    "{} links to {link}{anchor}, which has no heading",
+                    doc.display()
+                );
+            }
         }
     }
+}
+
+/// The anchors of `text`'s headings, code blocks skipped.
+fn anchors(text: &str) -> Vec<String> {
+    let mut in_code = false;
+    text.lines()
+        .filter(|l| {
+            in_code ^= l.starts_with("```");
+            !in_code && l.starts_with('#')
+        })
+        .map(slug)
+        .collect()
 }
 
 /// GitHub's anchor for a heading line: lowercase, punctuation dropped, spaces to dashes.

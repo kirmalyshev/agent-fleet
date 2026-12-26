@@ -100,6 +100,7 @@ mod tests {
                 Known::RestartRequested(RestartRequested {
                     agent: a.into(),
                     host: "h".into(),
+                    mcp: Vec::new(),
                 }),
             )
         };

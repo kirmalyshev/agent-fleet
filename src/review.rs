@@ -14,15 +14,18 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration, Utc};
 
+use crate::agent_id::agent_place;
+use crate::brief::render;
 use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
+use crate::fleet_config::{FleetConfig, load_in};
 use crate::host::Host;
-use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_project};
-pub(crate) use crate::state::{MADE, borrowed, made, made_parts, pr_of, sha_of, task_of};
-use crate::state::{State, TRUST_REF};
+use crate::state::name_problem;
+use crate::state::{
+    MADE, State, TRUST_REF, find_spawn, made, made_parts, pr_of, sha_of, task_of, task_project,
+};
 
 pub(crate) mod release;
 
-pub(crate) use crate::state::RECORDED_RETIRE_RULE;
 /// When the PR lifecycle recorded a review by `agent`, if it has. `Reviewed` exists only once
 /// that reviewer's spawn result landed, so a post still pending on that proof never answers this.
 /// The recording is durable evidence: a newer READY, a terminal merge or a reopen does not erase it.
@@ -178,6 +181,46 @@ pub struct Skip {
     /// `<host> <repo> <pr slug>#<pr>` when the skip is a claude reviewer refused for an untrusted folder:
     /// the tell's ref is then `TRUST_REF@` this, which the fold reads as a held cause (#585).
     pub trust: Option<String>,
+    /// What stays the same while the reason does, when `why` does not: it carries a load that
+    /// changes every tick. One key is told once (#1316). `None`: `why` itself is.
+    pub key: Option<Box<str>>,
+}
+
+/// The key of a refusal that passes by itself: a host over its limits, a full cap, a quota.
+const WAITS: &str = "waits";
+
+impl Skip {
+    /// Whether nothing but time is in the way: the host asks again every tick.
+    fn waits(&self) -> bool {
+        self.key
+            .as_deref()
+            .is_some_and(|k| k.split("; ").all(|part| part.ends_with(WAITS)))
+    }
+
+    /// The text to log and tell, the first time this refusal is seen for its PR and sha.
+    fn first(&self, warned: &mut HashSet<String>) -> Option<String> {
+        if !warned.insert(self.said()) {
+            return None;
+        }
+        Some(if self.waits() {
+            format!(
+                "{}; the host retries by itself and says when it starts one",
+                self.why
+            )
+        } else {
+            self.why.clone()
+        })
+    }
+
+    /// What `warned` keeps of it.
+    fn said(&self) -> String {
+        self.key.as_deref().unwrap_or(&self.why).to_string()
+    }
+}
+
+/// How the keys of one PR's refusals at `sha` start.
+fn refusal_key(slug: &str, pr: u64, sha: &str) -> String {
+    format!("reviewer for {}#{pr} at {sha}: ", slug.to_ascii_lowercase())
 }
 
 impl From<String> for Skip {
@@ -187,6 +230,7 @@ impl From<String> for Skip {
             tell: None,
             pr: None,
             trust: None,
+            key: None,
         }
     }
 }
@@ -200,6 +244,8 @@ pub struct Want {
     /// durable READY of a PR closed outside `agent-fleet merge` must not resurrect one.
     pub repo: String,
     pub pr: u64,
+    /// The READY's sha, checked to be a commit of the PR before the spawn (#1316).
+    pub sha: String,
     pub request: SpawnRequested,
 }
 
@@ -276,12 +322,26 @@ struct WorkerFacts {
     force_light: bool,
 }
 
-/// `agent:<host>/<session>/<name>`'s host and session.
-fn agent_place(agent: &str) -> Option<(&str, &str)> {
-    let mut parts = agent.strip_prefix("agent:")?.split('/');
-    let host = parts.next()?;
-    let session = parts.next()?;
-    (!host.is_empty() && !session.is_empty()).then_some((host, session))
+/// The repository the worker of `ready` was spawned in: its spawn's (`sp`), since the tree is the
+/// spawn's too, else the READY's own copy, kept because the spawn record prunes first. The host
+/// that owes the reviewer and the merge gate that predicts it both ask here.
+pub(crate) fn worker_repo<'a>(
+    sp: Option<&'a crate::state::Spawn>,
+    ready: &'a crate::pr_lifecycle::Ready,
+) -> Option<&'a str> {
+    sp.map(|sp| sp.request.repo.as_str())
+        .or(ready.repo.as_deref())
+}
+
+/// The profile the worker of `ready` runs: the one its READY recorded, else its spawn's (`sp`).
+pub(crate) fn worker_profile<'a>(
+    sp: Option<&'a crate::state::Spawn>,
+    ready: &'a crate::pr_lifecycle::Ready,
+) -> Option<&'a str> {
+    ready
+        .profile
+        .as_deref()
+        .or_else(|| sp.map(|sp| sp.request.profile.as_str()))
 }
 
 /// A connected repository's fleet.toml and its `review_brief` template, read.
@@ -379,14 +439,10 @@ pub fn due(
                 tell: Some(lead_of(s, worker, ready_lead.clone())),
                 pr: Some((slug.clone(), pr)),
                 trust: None,
+                key: None,
             })
         };
-        // The tree is the spawn's, so its repository wins over the READY's copy, as in merge's
-        // `reviewer_candidate`: both judge the same tree.
-        let Some(worker_repo) = sp
-            .map(|sp| sp.request.repo.clone())
-            .or_else(|| ready.repo.clone())
-        else {
+        let Some(worker_repo) = worker_repo(sp, ready).map(str::to_string) else {
             out.push(owed(format!("{worker}'s repository is unknown")));
             continue;
         };
@@ -394,11 +450,7 @@ pub fn due(
             out.push(owed(format!("{worker_repo} is not connected on {host}")));
             continue;
         };
-        let Some(profile) = ready
-            .profile
-            .clone()
-            .or_else(|| sp.map(|sp| sp.request.profile.clone()))
-        else {
+        let Some(profile) = worker_profile(sp, ready).map(str::to_string) else {
             continue;
         };
         let Some(rvs) = repo
@@ -437,6 +489,9 @@ pub fn due(
         out.push(
             pick(s, &facts, repos, rvs, (&slug, pr, &ready.sha)).map_err(|mut e| {
                 e.pr = Some((slug.clone(), pr));
+                e.key = e
+                    .key
+                    .map(|k| format!("{}{k}", refusal_key(&slug, pr, &ready.sha)).into());
                 e
             }),
         );
@@ -445,7 +500,7 @@ pub fn due(
     // what is wrong. They never prove a valid review is due; the lifecycle alone does that.
     for (id, report) in &s.reports {
         if !report.kind.eq_ignore_ascii_case("READY")
-            || pr_of(&report.reference, &report.text).is_some() && sha_of(&report.text).is_some()
+            || s.pr_in(&report.reference, &report.text).is_some() && sha_of(&report.text).is_some()
         {
             continue;
         }
@@ -648,12 +703,16 @@ fn relieve(
     (kind, quota): (&str, &str),
     (worker_host, repo, pinned): (&str, &str, bool),
 ) -> Result<Placement, String> {
+    let cannot = crate::spawn::no_start(s, &place.host);
     let over = crate::spawn::host_pressure(cfg, s, &place.host);
-    if !place.fresh || over.is_empty() {
+    if !place.fresh || (over.is_empty() && cannot.is_none()) {
         return Ok(place);
     }
     // A pin is strict, as in `choose_host`: overload refuses, never reroutes.
     if pinned {
+        if let Some(why) = &cannot {
+            return Err(why.clone());
+        }
         return Err(format!(
             "host {} (the review profile's pin) is over its spawn limits: {}",
             place.host,
@@ -679,7 +738,8 @@ fn relieve(
         )
     });
     for h in others {
-        if crate::spawn::host_pressure(cfg, s, h).is_empty()
+        if crate::spawn::no_start(s, h).is_none()
+            && crate::spawn::host_pressure(cfg, s, h).is_empty()
             && crate::spawn::quota_gate(cfg, s, h, quota, now).is_none()
             && !untrusted(s, kind, h, repo)
         {
@@ -688,6 +748,11 @@ fn relieve(
                 fresh: true,
             });
         }
+    }
+    if let Some(why) = cannot {
+        return Err(format!(
+            "{why} No other host that connects {repo} can take the review."
+        ));
     }
     Err(format!(
         "host {} is over its spawn limits ({}) and no other host that connects {repo} is under them",
@@ -698,7 +763,7 @@ fn relieve(
 
 /// Whether a `kind` reviewer in `repo` on `host` would meet Claude Code's trust dialog (#487).
 pub(crate) fn untrusted(s: &State, kind: &str, host: &str, repo: &str) -> bool {
-    kind == "claude"
+    crate::program::start::claude_setup(kind)
         && s.hosts
             .get(host)
             .and_then(|x| x.claude_untrusted.as_ref())
@@ -774,6 +839,8 @@ fn pick(
     let cfg = &repos[&w.repo].cfg;
     let now = Utc::now();
     let mut skipped = Vec::new();
+    // The same refusals without what changes every tick (#1316).
+    let mut keys = Vec::new();
     let mut last: Option<Skip> = None;
     let mut attempts = 0;
     let mut trusted_out = 0;
@@ -789,13 +856,16 @@ fn pick(
         });
         if let Some(c) = cap {
             skipped.push(format!("{rv} skipped: at cap {c}"));
+            keys.push(format!("{rv} {WAITS}"));
             continue;
         }
         let on = prof.host.as_deref().unwrap_or(&w.host);
         if let Some(reason) =
-            crate::spawn::quota_gate(cfg, s, on, &crate::spawn::quota_kind(prof), now)
+            crate::spawn::quota_gate(cfg, s, on, &crate::fleet_config::quota_kind(prof), now)
+                .or_else(|| s.profile_held(on, rv, now))
         {
             skipped.push(format!("{rv} skipped: {reason} on {on}"));
+            keys.push(format!("{rv} {WAITS}"));
             continue;
         }
         attempts += 1;
@@ -812,6 +882,7 @@ fn pick(
                     .split_once(" not started: ")
                     .map_or(sk.why.as_str(), |x| x.1);
                 skipped.push(format!("{rv} skipped: {reason}"));
+                keys.push(format!("{rv} {}", sk.key.as_deref().unwrap_or(reason)));
                 trusted_out += usize::from(sk.trust.is_some());
                 last = Some(sk);
             }
@@ -834,6 +905,7 @@ fn pick(
         trust: last
             .and_then(|l| l.trust)
             .filter(|_| trusted_out == attempts),
+        key: (!keys.is_empty()).then(|| keys.join("; ").into()),
     })
 }
 
@@ -950,6 +1022,7 @@ fn want(
         tell: Some(lead.clone()),
         pr: None,
         trust: None,
+        key: None,
     };
     // The spawn-time check (#713): the author's tree is borrowed only while its HEAD is the PR
     // head right now. A tree that moved — or whose record is stale — is not a failed review
@@ -982,7 +1055,7 @@ fn want(
         }
         sk
     })?;
-    let quota = crate::spawn::quota_kind(&repo.cfg.profiles[rv]);
+    let quota = crate::fleet_config::quota_kind(&repo.cfg.profiles[rv]);
     let pinned = prof.host.is_some();
     let place = relieve(
         s,
@@ -991,7 +1064,10 @@ fn want(
         (&prof.kind, &quota),
         (&w.host, opened_repo, pinned),
     )
-    .map_err(skip)?;
+    .map_err(|why| Skip {
+        key: Some(WAITS.into()),
+        ..skip(why)
+    })?;
     let (tree, branch) = if place.fresh {
         (None, name.clone())
     } else {
@@ -1052,6 +1128,7 @@ After posting the review comment and before closing the task, record its evidenc
         task,
         repo: slug.to_string(),
         pr,
+        sha: sha.to_string(),
         request: SpawnRequested {
             branch,
             name,
@@ -1068,7 +1145,9 @@ After posting the review comment and before closing the task, record its evidenc
             in_place: false,
             replaces: None,
             handoff: None,
+            takes_name: None,
             expect: None,
+            mcp: Vec::new(),
             why: format!(
                 "{worker} READY {slug}#{pr} at {sha}; profile {}{MADE}{rv:?}",
                 w.profile
@@ -1089,7 +1168,13 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
         git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]).unwrap_or_else(|| "origin/main".into());
     let show = |f: &str| git(&["show", &format!("{base}:.agent-fleet/{f}")]);
     // `cfg_dir`: where the brief is read when the base branch has no fleet.toml.
-    let (mut cfg, cfg_dir, mut note) = match show("fleet.toml") {
+    // One that only adds to the machine's file holds no profiles: the working tree's load reads
+    // both.
+    let at_base = show("fleet.toml");
+    let adds = at_base
+        .as_deref()
+        .is_some_and(crate::fleet_config::is_addition);
+    let (mut cfg, cfg_dir, mut note) = match at_base.filter(|_| !adds) {
         Some(src) => (
             FleetConfig::parse(&src).with_context(|| format!("{base}:.agent-fleet/fleet.toml"))?,
             None,
@@ -1097,7 +1182,7 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
         ),
         None => {
             let (cfg, cfg_dir) = load_in(dir, machine)?;
-            let note = dir.join(".agent-fleet/fleet.toml").exists().then(|| {
+            let note = (!adds && dir.join(".agent-fleet/fleet.toml").exists()).then(|| {
                 format!(
                     "{base}:.agent-fleet/fleet.toml unreadable in {}, using the working tree's",
                     dir.display()
@@ -1203,35 +1288,99 @@ fn missing_tasks(
     out
 }
 
-/// Whether GitHub still has `<owner/repo>#<pr>` open. `AGENT_FLEET_GH` names the binary, as in
-/// the rest of the fleet; an unreadable PR is no proof either way and is retried next tick.
-async fn pr_open(repo: &str, pr: u64) -> Result<bool> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-    pr_open_with(&gh, repo, pr).await
+/// The PR's head when `sha` is no commit of `<repo>#<pr>`, `None` when the PR holds it (#1316).
+async fn foreign_sha(gh: &str, repo: &str, pr: u64, sha: &str) -> Result<Option<String>> {
+    use crate::pr_lifecycle::same_sha;
+    let of = crate::forge::pr_commits(gh, repo, pr).await?;
+    let held = same_sha(&of.head, sha) || of.commits.iter().any(|oid| same_sha(oid, sha)) || of.cut;
+    Ok((!held).then_some(of.head))
 }
 
-async fn pr_open_with(gh: &str, repo: &str, pr: u64) -> Result<bool> {
-    let n = pr.to_string();
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        tokio::process::Command::new(gh)
-            .args(["pr", "view", &n, "-R", repo, "--json", "state"])
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .with_context(|| format!("gh pr view {n} -R {repo}: timed out"))?
-    .with_context(|| format!("run gh pr view {n} -R {repo}"))?;
-    if !out.status.success() {
-        anyhow::bail!(
-            "gh pr view {n} -R {repo}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+/// Who is told that the READY of `<repo>#<pr>` names a commit the PR does not hold, and what: its
+/// worker while it is up, else the worker's lead.
+fn foreign_tell(
+    s: &State,
+    repo: &str,
+    pr: u64,
+    sha: &str,
+    head: &str,
+) -> Option<crate::event::MsgSent> {
+    let ready = s.open_pr(repo, pr)?.ready.as_ref()?;
+    let to = if s.agents.contains_key(&ready.worker) {
+        ready.worker.clone()
+    } else {
+        lead_of(s, &ready.worker, ready.lead.clone())
+    };
+    Some(crate::event::MsgSent {
+        to,
+        kind: "BLOCKED".into(),
+        reference: format!("{repo}#{pr}"),
+        text: format!(
+            "no review of {repo}#{pr} starts: the READY names {sha}, which is no commit of that PR. Its head is {head}; send READY again at the head"
+        ),
+        closes: Vec::new(),
+        group: None,
+    })
+}
+
+/// What GitHub last said of a PR, and when: whether it is open (`still_open`), and that it does
+/// not hold a sha (`held`, under that refusal's key).
+type Checks = BTreeMap<(String, u64), (bool, DateTime<Utc>)>;
+
+/// Whether the review the READY of `<repo>#<pr>` asks for may start at `sha`: only at a commit
+/// the PR holds. That it holds none is told once, but asked again after a minute: GitHub may show
+/// a pushed commit late, and a READY sent again at the same sha is the same review. When GitHub
+/// does not say, the next tick asks again.
+async fn held(
+    host: &Host,
+    state: &State,
+    warned: &mut HashSet<String>,
+    checks: &mut Checks,
+    (gh, now): (&str, DateTime<Utc>),
+    (repo, pr, sha): (&str, u64, &str),
+) -> bool {
+    let key = format!("{}foreign", refusal_key(repo, pr, sha));
+    let asked = (key.clone(), pr);
+    if checks
+        .get(&asked)
+        .is_some_and(|(_, at)| now - *at < Duration::minutes(1))
+    {
+        return false;
     }
-    let v: serde_json::Value =
-        serde_json::from_slice(&out.stdout).context("gh pr view: bad JSON")?;
-    Ok(v["state"].as_str() == Some("OPEN"))
+    let head = match foreign_sha(gh, repo, pr, sha).await {
+        Ok(None) => {
+            checks.remove(&asked);
+            warned.remove(&key);
+            return true;
+        }
+        Ok(Some(head)) => head,
+        Err(e) => {
+            warn_once(
+                warned,
+                format!(
+                    "{repo}#{pr}: its commits could not be read ({e:#}): no reviewer this tick"
+                ),
+            );
+            return false;
+        }
+    };
+    checks.insert(asked, (false, now));
+    if warned.contains(&key) {
+        return false;
+    }
+    let Some(tell) = foreign_tell(state, repo, pr, sha, &head) else {
+        return false;
+    };
+    eprintln!(
+        "agent-fleet host: review: {repo}#{pr}: tells {} ({}): {}",
+        tell.to,
+        tell.kind,
+        crate::cmdline::unlogged(&tell.text)
+    );
+    if host.publish(host.presence(Known::MsgSent(tell))).await {
+        warned.insert(key);
+    }
+    false
 }
 
 /// The host's tick: reads each connected repository's fleet.toml, then writes each due
@@ -1239,11 +1388,12 @@ async fn pr_open_with(gh: &str, repo: &str, pr: u64) -> Result<bool> {
 /// asked again next tick; one it took is in the replica, so `due` skips it. `warned` keeps each
 /// problem to one log line.
 /// Whether GitHub calls `<repo>#<pr>` open now, through `check`; one answer is kept (open
-/// 1 min, not open 1 h) in `open_checks`. Not open or not known: false, logged once (#610).
+/// 1 min, not open 1 h) in `open_checks`. Not open or not known: false, logged once (#610). A
+/// repository GitHub does not know is asked for again after an hour, not each tick (#1611).
 // ponytail: one gh call an hour per stale lifecycle PR per host; end such lifecycles if it adds up.
 async fn still_open<F, Fut>(
     (repo, pr): &(String, u64),
-    open_checks: &mut BTreeMap<(String, u64), (bool, DateTime<Utc>)>,
+    open_checks: &mut Checks,
     warned: &mut HashSet<String>,
     now: DateTime<Utc>,
     check: F,
@@ -1261,29 +1411,33 @@ where
         };
         (now - *at < keep).then_some(*open)
     });
-    let open = match cached {
+    match cached {
         Some(open) => open,
         None => match check().await {
             Ok(open) => {
                 open_checks.insert(key, (open, now));
+                if !open {
+                    warn_once(
+                        warned,
+                        format!(
+                            "{repo}#{pr} is no longer open: no reviewer is owed for its durable READY"
+                        ),
+                    );
+                }
                 open
             }
             Err(e) => {
+                if crate::forge::says_no_such_repo(&format!("{e:#}")) {
+                    open_checks.insert(key, (false, now));
+                }
                 warn_once(
                     warned,
                     format!("{repo}#{pr} could not be checked open ({e:#}): no reviewer this tick"),
                 );
-                return false;
+                false
             }
         },
-    };
-    if !open {
-        warn_once(
-            warned,
-            format!("{repo}#{pr} is no longer open: no reviewer is owed for its durable READY"),
-        );
     }
-    open
 }
 
 /// Logs `msg` once per host process; true the first time.
@@ -1299,7 +1453,19 @@ pub async fn serve(
     host: &Host,
     state: &State,
     warned: &mut HashSet<String>,
-    open_checks: &mut BTreeMap<(String, u64), (bool, DateTime<Utc>)>,
+    open_checks: &mut Checks,
+) {
+    let gh = crate::forge::program();
+    serve_with(host, state, warned, open_checks, (&gh, Utc::now())).await;
+}
+
+/// `serve` with its `gh` binary and its clock given.
+async fn serve_with(
+    host: &Host,
+    state: &State,
+    warned: &mut HashSet<String>,
+    open_checks: &mut Checks,
+    (gh, now): (&str, DateTime<Utc>),
 ) {
     let checkouts = match host.cfg.checkouts_now() {
         Ok(c) => c,
@@ -1322,7 +1488,6 @@ pub async fn serve(
             }
         }
     }
-    let now = Utc::now();
     // The reviewer of the last attempt, still up, gets the new sha as a delta (#454): its tell
     // first, then the event that moves the lifecycle, so a lost event only repeats the tell. A
     // PR it is not owed for falls through to the cold spawn below.
@@ -1343,7 +1508,19 @@ pub async fn serve(
             open_checks,
             warned,
             now,
-            || pr_open(&h.event.repo, h.event.pr),
+            || crate::forge::pr_open(gh, &h.event.repo, h.event.pr),
+        )
+        .await
+        {
+            continue;
+        }
+        if !held(
+            host,
+            state,
+            warned,
+            open_checks,
+            (gh, now),
+            (&h.event.repo, h.event.pr, &h.event.sha),
         )
         .await
         {
@@ -1373,7 +1550,7 @@ pub async fn serve(
     for w in due(state, &host.cfg.host, &host.cfg.session, &repos) {
         // A skip already said once says nothing new: no GitHub call for it.
         if let Err(e) = &w
-            && warned.contains(&e.why)
+            && warned.contains(&e.said())
         {
             continue;
         }
@@ -1389,7 +1566,10 @@ pub async fn serve(
             continue;
         }
         if let Some(key) = key
-            && !still_open(&key, open_checks, warned, now, || pr_open(&key.0, key.1)).await
+            && !still_open(&key, open_checks, warned, now, || {
+                crate::forge::pr_open(gh, &key.0, key.1)
+            })
+            .await
         {
             continue;
         }
@@ -1397,10 +1577,14 @@ pub async fn serve(
             Ok(w) => w,
             Err(e) => {
                 // Told once, like the log line: no spawn is written, so nothing else shows it.
-                if warn_once(warned, e.why.clone())
-                    && let Some(lead) = e.tell
-                {
-                    let why = e.why.clone();
+                let Some(text) = e.first(warned) else {
+                    continue;
+                };
+                // The fleet's own words, with git's or a path: nothing else may show them.
+                let shown = crate::cmdline::without_userinfo(&text);
+                eprintln!("agent-fleet host: review: {shown}");
+                let said = e.said();
+                if let Some(lead) = e.tell {
                     let reference = e
                         .trust
                         .map_or_else(|| "review".to_string(), |t| format!("{TRUST_REF}@{t}"));
@@ -1408,7 +1592,7 @@ pub async fn serve(
                         to: lead,
                         kind: "BLOCKED".into(),
                         reference,
-                        text: e.why,
+                        text,
                         closes: Vec::new(),
                         group: None,
                     });
@@ -1416,13 +1600,25 @@ pub async fn serve(
                         eprintln!(
                             "agent-fleet host: review: the lead was not told; asked again next tick"
                         );
-                        warned.remove(&why);
+                        warned.remove(&said);
                     }
                 }
                 continue;
             }
         };
-        crate::spawn::canonicalize_worktree_at_writer(&mut w.request, &host.cfg.host);
+        if !held(
+            host,
+            state,
+            warned,
+            open_checks,
+            (gh, now),
+            (&w.repo, w.pr, &w.sha),
+        )
+        .await
+        {
+            continue;
+        }
+        crate::handoff::canonicalize_worktree_at_writer(&mut w.request, &host.cfg.host);
         let project = task_project(&w.request.repo).to_string();
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
         let (agent, lead, why) = (
@@ -1436,7 +1632,26 @@ pub async fn serve(
         {
             continue;
         }
-        eprintln!("agent-fleet host: review: {why}");
+        let why = crate::cmdline::unlogged(&why);
+        eprintln!("agent-fleet host: review: spawn requested for {agent}: {why}");
+        // The lead heard that none started: say that one does now (#1316).
+        let refused = refusal_key(&w.repo, w.pr, &w.sha);
+        if warned.iter().any(|k| k.starts_with(&refused))
+            && let Some(to) = lead.clone()
+        {
+            warned.retain(|k| !k.starts_with(&refused));
+            let started = Known::MsgSent(crate::event::MsgSent {
+                to,
+                kind: "INFO".into(),
+                reference: format!("{}#{}", w.repo, w.pr),
+                text: format!("the reviewer that waited is being started now: {agent}"),
+                closes: Vec::new(),
+                group: None,
+            });
+            if !host.publish(host.presence(started)).await {
+                eprintln!("agent-fleet host: review: the lead was not told that {agent} starts");
+            }
+        }
         let task_ok = host
             .publish(
                 ev(Known::TaskCreated(TaskCreated {
@@ -1524,6 +1739,30 @@ pub async fn serve(
 
 #[cfg(test)]
 mod tests {
+    /// #1644: a reviewer is not placed where no agent can start.
+    #[test]
+    fn a_review_is_not_placed_where_no_agent_can_start() {
+        let c = FleetConfig::parse(
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\nprefix = \"p-\"\n[[rules]]\nprofile = \"p\"\n",
+        )
+        .unwrap();
+        let mut s = State::default();
+        let h: crate::state::Host = serde_json::from_value(serde_json::json!({
+            "agents": 0, "disk_free": 1, "disk_total": 0, "ts": Utc::now(),
+            "mux_down": "no agent can start here: x.",
+        }))
+        .unwrap();
+        s.hosts.insert("h".into(), h);
+        let place = Placement {
+            host: "h".into(),
+            fresh: true,
+        };
+        let e = relieve(&s, &c, place, ("claude", "claude"), ("h", "o/r", false))
+            .err()
+            .unwrap();
+        assert!(e.starts_with("host h: no agent can start here: x."), "{e}");
+    }
+
     #[test]
     fn placement_compares_slugs_case_insensitively() {
         let mut s = State::default();
@@ -1559,7 +1798,9 @@ mod tests {
                 &format!("#!/bin/sh\nprintf '{{\"state\":\"{state}\"}}\\n'\n"),
             );
             assert_eq!(
-                pr_open_with(gh.to_str().unwrap(), "o/r", 7).await.unwrap(),
+                crate::forge::pr_open(gh.to_str().unwrap(), "o/r", 7)
+                    .await
+                    .unwrap(),
                 open,
                 "{state}"
             );
@@ -1752,16 +1993,23 @@ mod tests {
             .collect()
     }
 
-    /// #454: a READY at a new sha while the first reviewer is still up hands it the delta; a
-    /// reviewer that is gone, blocked, retiring, elsewhere or whose spawn record is pruned
-    /// leaves the cold spawn of `due` as it was.
-    #[test]
-    fn a_standing_reviewer_that_is_up_gets_the_delta_and_any_other_case_spawns_cold() {
-        const NEW: &str = "ffffffffffffffffffffffffffffffffffffffff";
+    /// `reviewer` up on h in `state`.
+    fn up(reviewer: &str, state: AgentState) -> Known {
+        Known::AgentUp(AgentUp {
+            agent: reviewer.into(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state,
+            pane: Some("w:1".into()),
+        })
+    }
+
+    /// `o/r#12` reviewed at `SHA` by a reviewer that is still up: the state, that reviewer and the
+    /// id of its spawn.
+    fn standing() -> (State, String, String) {
         let mut s = worker("devin");
         tell(&mut s, "READY", "o/r#12", SHA);
-        let r = repos(TOML, None);
-        let w = oks(&s, &r).remove(0);
+        let w = oks(&s, &repos(TOML, None)).remove(0);
         let reviewer = w.request.agent.clone();
         let host_actor = |body| {
             Envelope::new(
@@ -1788,16 +2036,12 @@ mod tests {
             .re(&spawn_id)
             .into_event(),
         );
-        let up = |state| {
-            Known::AgentUp(AgentUp {
-                agent: reviewer.clone(),
-                host: "h".into(),
-                kind: Some("claude".into()),
-                state,
-                pane: Some("w:1".into()),
-            })
-        };
-        apply(&mut s, ActorKind::Host, "host:h", up(AgentState::Idle));
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            up(&reviewer, AgentState::Idle),
+        );
         apply(
             &mut s,
             ActorKind::Agent,
@@ -1809,6 +2053,154 @@ mod tests {
                 findings: 1,
             }),
         );
+        (s, reviewer, spawn_id)
+    }
+
+    /// The host `h`, a checkout of `o/r` with `TOML`, and a `gh` that calls every PR open at the
+    /// commits last given to `holds`; `tick` runs the review pass at `min` minutes from now and
+    /// returns what it wrote: (type, tell kind or empty, text or sha).
+    struct Ticks {
+        dir: tempfile::TempDir,
+        host: std::sync::Arc<Host>,
+        gh: String,
+        warned: HashSet<String>,
+        checks: Checks,
+        start: DateTime<Utc>,
+        seen: usize,
+    }
+
+    impl Ticks {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let co = crate::spawn::tests::checkout(dir.path());
+            std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+            std::fs::write(co.join(".agent-fleet/fleet.toml"), TOML).unwrap();
+            let cfg = crate::spawn::tests::host_cfg(dir.path(), dir.path().join("sock"), false);
+            let host = crate::spawn::tests::host_of(dir.path(), cfg);
+            let gh = dir.path().join("gh");
+            let commits = dir.path().join("commits.json");
+            crate::write_script(
+                &gh,
+                &format!(
+                    "#!/bin/sh\ncase \"$*\" in\n*commits*) cat '{}' ;;\n*) echo '{{\"state\":\"OPEN\"}}' ;;\nesac\n",
+                    commits.display()
+                ),
+            );
+            Ticks {
+                gh: gh.to_str().unwrap().into(),
+                dir,
+                host,
+                warned: HashSet::new(),
+                checks: Checks::new(),
+                start: Utc::now(),
+                seen: 0,
+            }
+        }
+
+        fn holds(&self, sha: &str) {
+            let v = serde_json::json!({ "headRefOid": sha, "commits": [{ "oid": sha }] });
+            std::fs::write(self.dir.path().join("commits.json"), v.to_string()).unwrap();
+        }
+
+        async fn tick(&mut self, s: &State, min: i64) -> Vec<(&'static str, String, String)> {
+            let at = (self.gh.as_str(), self.start + Duration::minutes(min));
+            serve_with(&self.host, s, &mut self.warned, &mut self.checks, at).await;
+            let log = self.host.replica.lock().unwrap().all().unwrap();
+            let new = log[self.seen..]
+                .iter()
+                .filter_map(|e| match &e.body {
+                    crate::event::Body::Known(Known::MsgSent(m)) => {
+                        Some(("tell", m.kind.clone(), m.text.clone()))
+                    }
+                    crate::event::Body::Known(Known::SpawnRequested(r)) => {
+                        Some(("spawn", String::new(), r.brief.clone()))
+                    }
+                    crate::event::Body::Known(Known::ReviewHandoff(h)) => {
+                        Some(("handoff", String::new(), h.sha.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.seen = log.len();
+            new
+        }
+    }
+
+    /// The (type, tell kind) of what a tick wrote.
+    fn kinds<'a>(wrote: &'a [(&'static str, String, String)]) -> Vec<(&'a str, &'a str)> {
+        wrote.iter().map(|(t, k, _)| (*t, k.as_str())).collect()
+    }
+
+    /// #1316: the host's tick starts no reviewer at a sha the PR does not hold and says so once;
+    /// once the PR holds that same sha, the review starts.
+    #[tokio::test]
+    async fn a_foreign_sha_starts_no_reviewer_until_the_pr_holds_it() {
+        let mut t = Ticks::new();
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let head = "a".repeat(40);
+        t.holds(&head);
+        let wrote = t.tick(&s, 0).await;
+        assert_eq!(kinds(&wrote), [("tell", "BLOCKED")], "{wrote:?}");
+        assert!(wrote[0].2.contains(&head), "{wrote:?}");
+        assert!(t.tick(&s, 2).await.is_empty(), "asked again, told once");
+        t.holds(SHA);
+        let wrote = t.tick(&s, 4).await;
+        assert_eq!(kinds(&wrote), [("spawn", "")], "{wrote:?}");
+        assert!(wrote[0].2.contains(SHA), "{wrote:?}");
+    }
+
+    /// #1316: the same for the reviewer that is still up: neither the delta nor a cold spawn.
+    #[tokio::test]
+    async fn a_foreign_sha_is_not_handed_to_the_standing_reviewer_until_the_pr_holds_it() {
+        const NEW: &str = "ffffffffffffffffffffffffffffffffffffffff";
+        let (mut s, _, _) = standing();
+        tell(&mut s, "READY", "o/r#12", NEW);
+        let mut t = Ticks::new();
+        t.holds(SHA);
+        let wrote = t.tick(&s, 0).await;
+        assert_eq!(kinds(&wrote), [("tell", "BLOCKED")], "{wrote:?}");
+        assert!(t.tick(&s, 2).await.is_empty());
+        t.holds(NEW);
+        let wrote = t.tick(&s, 4).await;
+        assert_eq!(
+            kinds(&wrote),
+            [("tell", "REVIEW"), ("handoff", "")],
+            "{wrote:?}"
+        );
+    }
+
+    /// #1316: a busy host is told once, whatever its load; when the reviewer starts, one `INFO`.
+    #[tokio::test]
+    async fn a_reviewer_that_waited_for_a_busy_host_is_announced_when_it_starts() {
+        let mut t = Ticks::new();
+        t.holds(SHA);
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let mut load = |l: f64| {
+            health(&mut s, "h", &["o/r"], &[]);
+            s.hosts.get_mut("h").unwrap().machine = crate::spawn::tests::machine_host(l).machine;
+            s.clone()
+        };
+        let wrote = t.tick(&load(100.0), 0).await;
+        assert_eq!(kinds(&wrote), [("tell", "BLOCKED")], "{wrote:?}");
+        assert!(t.tick(&load(120.0), 2).await.is_empty());
+        let wrote = t.tick(&load(0.1), 4).await;
+        assert_eq!(
+            kinds(&wrote),
+            [("spawn", ""), ("tell", "INFO")],
+            "{wrote:?}"
+        );
+    }
+
+    /// #454: a READY at a new sha while the first reviewer is still up hands it the delta; a
+    /// reviewer that is gone, blocked, retiring, elsewhere or whose spawn record is pruned
+    /// leaves the cold spawn of `due` as it was.
+    #[test]
+    fn a_standing_reviewer_that_is_up_gets_the_delta_and_any_other_case_spawns_cold() {
+        const NEW: &str = "ffffffffffffffffffffffffffffffffffffffff";
+        let (mut s, reviewer, spawn_id) = standing();
+        let r = repos(TOML, None);
         tell(&mut s, "READY", "o/r#12", NEW);
         let got = handoffs(&s, "h", "s");
         let [h] = got.as_slice() else {
@@ -1835,7 +2227,7 @@ mod tests {
             &mut blocked,
             ActorKind::Host,
             "host:h",
-            up(AgentState::Blocked),
+            up(&reviewer, AgentState::Blocked),
         );
         let mut pruned = s.clone();
         pruned.spawns.remove(&spawn_id);
@@ -1881,6 +2273,48 @@ mod tests {
             "the lifecycle evidence must name the full sha, not only the collision-prone name prefix: {}",
             w.request.why
         );
+    }
+
+    /// #2215: a worker whose multiplexer went for over a day comes back with its repository
+    /// known, and its READY still starts a reviewer. A closed one's record is dropped as before.
+    #[test]
+    fn a_worker_back_after_its_multiplexer_went_still_gets_its_reviewer() {
+        let asked = |reason: &str| {
+            let mut s = worker("devin");
+            let ago = |hours| chrono::Utc::now() - chrono::Duration::hours(hours);
+            // Spawned long ago: its age alone keeps no record.
+            for sp in s.spawns.values_mut() {
+                sp.since = ago(72);
+                sp.set_answered_for_test(Some(ago(72)));
+            }
+            let mut down = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                Known::AgentDown(crate::event::AgentDown {
+                    agent: "agent:h/s/dv-7".into(),
+                    reason: Some(reason.into()),
+                    session: None,
+                }),
+            )
+            .into_event();
+            down.ts = ago(30);
+            s.apply(&down);
+            apply(
+                &mut s,
+                ActorKind::Host,
+                "host:h",
+                up("agent:h/s/dv-7", AgentState::Working),
+            );
+            tell(&mut s, "READY", "o/r#12", SHA);
+            due(&s, "h", "s", &repos(TOML, None))
+        };
+        let lost = asked("gone from herdr");
+        assert!(matches!(lost[..], [Ok(_)]), "{lost:?}");
+        let closed = asked("pane closed");
+        assert!(!closed.iter().any(Result::is_ok), "{closed:?}");
     }
 
     /// #569: no new worktree for review. The reviewer opens in the tree its author's spawn
@@ -2150,6 +2584,43 @@ mod tests {
         assert_eq!(e.pr, Some(("o/r".to_string(), 12)), "{e:?}");
     }
 
+    /// #1382: an agent started by hand sent its READY before it was adopted; the adoption still
+    /// starts its reader.
+    #[test]
+    fn an_adopted_agent_s_ready_starts_a_reader() {
+        let mut s = worker("devin");
+        s.spawns.clear();
+        s.roles.clear();
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::AgentRole(crate::event::AgentRole {
+                agent: "agent:h/s/lead".into(),
+                level: Some(crate::event::Level::DomainLead),
+                lead: None,
+                domain: None,
+            }),
+        );
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
+        assert!(format!("{e:?}").contains("repository is unknown"), "{e:?}");
+        apply(
+            &mut s,
+            ActorKind::Agent,
+            "agent:h/s/dv-7",
+            Known::AgentAdopted(crate::event::AgentAdopted {
+                agent: "agent:h/s/dv-7".into(),
+                repo: "o/r".into(),
+                profile: "devin".into(),
+                worktree: Some("/w/dv-7".into()),
+                branch: Some("dv-7".into()),
+                lead: Some("agent:h/s/lead".into()),
+            }),
+        );
+        assert_eq!(oks(&s, &repos(TOML, None)).len(), 1);
+    }
+
     /// #610: the open check gates every due result. Not open, or not known: nothing is told
     /// and nothing spawns. One answer is cached (open 1 min, not open 1 h), so a stale PR costs
     /// one GitHub call an hour.
@@ -2184,6 +2655,18 @@ mod tests {
             "an unknown answer tells nobody this tick"
         );
         assert!(!checks.contains_key(&other), "a failed check is not cached");
+        // #1611: no such repository is an answer. It is kept for the hour, then asked again.
+        let gone = ("r/1541".to_string(), 12);
+        let unknown = "gh pr view 12 -R r/1541: GraphQL: Could not resolve to a Repository with the name 'r/1541'. (repository)";
+        calls.set(0);
+        for (hours, asked) in [(0, 1), (0, 1), (2, 2)] {
+            let at = now + Duration::hours(hours);
+            let answer = || ask(Err(anyhow::anyhow!(unknown)));
+            assert!(!still_open(&gone, &mut checks, &mut warned, at, answer).await);
+            assert_eq!(calls.get(), asked);
+        }
+        let said: Vec<_> = warned.iter().filter(|m| m.contains("r/1541")).collect();
+        assert_eq!(said.len(), 1, "said once, and not that it closed: {said:?}");
     }
 
     /// #713: no recorded tree to borrow (unanswered, failed, or in place in the host's own
@@ -2480,6 +2963,80 @@ mod tests {
         load(&mut s, "h", 0.1);
         let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
         assert_eq!(w.request.host, "h");
+    }
+
+    /// #1316: two busy refusals in a row are one tell, though the load in them differs; a refusal
+    /// of another kind, or at another sha, is told too.
+    #[test]
+    fn a_busy_refusal_is_told_once_per_pr_and_sha() {
+        let load = |s: &mut State, l: f64| {
+            health(s, "h", &["o/r"], &[]);
+            s.hosts.get_mut("h").unwrap().machine = crate::spawn::tests::machine_host(l).machine;
+        };
+        let refusal =
+            |s: &State, toml: &str| due(s, "h", "s", &repos(toml, None)).remove(0).unwrap_err();
+        let mut warned = HashSet::new();
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        load(&mut s, 100.0);
+        let one = refusal(&s, TOML);
+        load(&mut s, 120.0);
+        let two = refusal(&s, TOML);
+        assert_ne!(one.why, two.why, "the load is in the text");
+        let text = one.first(&mut warned).expect("the first is told");
+        assert!(text.contains("retries by itself"), "{text}");
+        assert_eq!(two.first(&mut warned), None, "the second is not");
+        assert!(
+            warned
+                .iter()
+                .all(|k| k.starts_with(&refusal_key("other/repo", 7, SHA))),
+            "the start of the reviewer finds it: {warned:?}"
+        );
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
+        let other = refusal(&s, &pinned);
+        let text = other.first(&mut warned).expect("another reason is told");
+        assert!(!text.contains("retries by itself"), "{text}");
+        tell(&mut s, "READY", "other/repo#7", &SHA.replace('0', "f"));
+        assert!(
+            refusal(&s, TOML).first(&mut warned).is_some(),
+            "another sha is told"
+        );
+    }
+
+    /// #1316: a review starts only at a commit the PR holds; its head and an earlier commit are
+    /// both one, another repository's is not, and no answer decides nothing.
+    #[tokio::test]
+    async fn a_sha_the_pr_does_not_hold_is_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let gh = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            crate::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
+            p.to_str().unwrap().to_string()
+        };
+        let (old, foreign) = ("a".repeat(40), "b".repeat(40));
+        let ok = gh(
+            "ok",
+            &format!(
+                "echo '{{\"headRefOid\":\"{SHA}\",\"commits\":[{{\"oid\":\"{old}\"}},{{\"oid\":\"{SHA}\"}}]}}'"
+            ),
+        );
+        for held in [SHA, old.as_str()] {
+            assert_eq!(foreign_sha(&ok, "o/r", 7, held).await.unwrap(), None);
+        }
+        assert_eq!(
+            foreign_sha(&ok, "o/r", 7, &foreign).await.unwrap(),
+            Some(SHA.to_string())
+        );
+        for (name, body) in [("fails", "exit 1"), ("empty", "echo '{}'")] {
+            assert!(
+                foreign_sha(&gh(name, body), "o/r", 7, SHA).await.is_err(),
+                "{name}"
+            );
+        }
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#7", &foreign);
+        let m = foreign_tell(&s, "o/r", 7, &foreign, SHA).expect("somebody is told");
+        assert!(m.text.contains(&format!("Its head is {SHA}")), "{}", m.text);
     }
 
     /// #747: a pinned reviewer never leaves its pin: over the limits it is skipped.
@@ -3426,7 +3983,7 @@ mod tests {
         let mut by = |kind, id: &str, mut req: SpawnRequested, name: &str| {
             req.agent = format!("agent:h/s/{name}");
             apply(&mut s, kind, id, Known::SpawnRequested(Box::new(req)));
-            made(crate::spawn::find_spawn(&s, &format!("agent:h/s/{name}")).unwrap())
+            made(crate::state::find_spawn(&s, &format!("agent:h/s/{name}")).unwrap())
         };
         assert!(
             by(ActorKind::Host, "host:h", w.request.clone(), "a"),
@@ -3534,6 +4091,32 @@ mod tests {
     }
 
     #[test]
+    fn a_base_file_that_only_adds_to_the_machines_still_has_its_reviewers() {
+        let d = tempfile::tempdir().unwrap();
+        let co = d.path().join("co");
+        let machine = d.path().join("machine");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("fleet.toml"), TOML).unwrap();
+        sh(d.path(), &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "ready = \"./dev ready\"\n",
+        )
+        .unwrap();
+        sh(&co, &["add", "."]);
+        sh(&co, &["commit", "-q", "-m", "keys"]);
+        sh(&co, &["push", "-q", "origin", "main"]);
+        sh(&co, &["fetch", "-q", "origin"]);
+        let (repo, note) = load(&co, Some(&machine)).unwrap();
+        assert_eq!(note, None);
+        assert!(!repo.cfg.profiles["devin"].review.is_empty());
+        assert_eq!(repo.cfg.ready.as_deref(), Some("./dev ready"));
+    }
+
+    #[test]
     fn a_base_branch_review_profile_the_working_tree_lacks_is_dropped_and_said() {
         let d = tempfile::tempdir().unwrap();
         let co = d.path().join("co");
@@ -3618,7 +4201,12 @@ mod tests {
         let (_d, tree, sha) = git_tree();
         let t = tree.to_string_lossy().into_owned();
         let (s, r) = running_review(&t, &sha, RELEASE_TOML);
-        let got = release::due(&s, "h", "s", &r);
+        // #902: an idle that only a file's words told releases no pane.
+        assert!(
+            release::due(&s, "h", "s", &r, &|_| true).is_empty(),
+            "unproven"
+        );
+        let got = release::due(&s, "h", "s", &r, &|_| false);
         let [d] = got.as_slice() else {
             panic!("{got:?}")
         };
@@ -3627,13 +4215,30 @@ mod tests {
             ("agent:h/s/dv-7", Some("w:7"), 12, sha.as_str())
         );
         assert_eq!(d.tree, t);
+        let mut adopted = s.clone();
+        for sp in adopted.spawns.values_mut() {
+            sp.adopted = sp.request.agent == "agent:h/s/dv-7";
+        }
+        assert!(
+            release::due(&adopted, "h", "s", &r, &|_| false).is_empty(),
+            "adopted"
+        );
         // `keep` (the default) changes nothing; another host's tick owes nothing.
         let (keep, kr) = running_review(&t, &sha, TOML);
-        assert!(release::due(&keep, "h", "s", &kr).is_empty(), "keep");
-        assert!(release::due(&s, "other", "s", &r).is_empty(), "other host");
+        assert!(
+            release::due(&keep, "h", "s", &kr, &|_| false).is_empty(),
+            "keep"
+        );
+        assert!(
+            release::due(&s, "other", "s", &r, &|_| false).is_empty(),
+            "other host"
+        );
         // A reviewer in its own light tree is no reason to close the author's pane.
         let (light, lr) = running_review("/w/not-a-git-tree", &sha, RELEASE_TOML);
-        assert!(release::due(&light, "h", "s", &lr).is_empty(), "light");
+        assert!(
+            release::due(&light, "h", "s", &lr, &|_| false).is_empty(),
+            "light"
+        );
         // A claude author reviews itself: its profile names no `review`.
         let claude = RELEASE_TOML.replace(
             "[[rules]]\nprofile = \"devin\"",
@@ -3646,7 +4251,7 @@ mod tests {
             }
         }
         assert!(
-            release::due(&cs, "h", "s", &repos(&claude, None)).is_empty(),
+            release::due(&cs, "h", "s", &repos(&claude, None), &|_| false).is_empty(),
             "claude"
         );
         // Mid-turn (working or blocked): not at rest, not released.
@@ -3657,19 +4262,25 @@ mod tests {
         ] {
             let mut busy = s.clone();
             busy.agents.get_mut("agent:h/s/dv-7").unwrap().state = state;
-            assert!(release::due(&busy, "h", "s", &r).is_empty(), "{state:?}");
+            assert!(
+                release::due(&busy, "h", "s", &r, &|_| false).is_empty(),
+                "{state:?}"
+            );
         }
         let mut done = s.clone();
         done.agents.get_mut("agent:h/s/dv-7").unwrap().state = AgentState::Done;
         assert_eq!(
-            release::due(&done, "h", "s", &r).len(),
+            release::due(&done, "h", "s", &r, &|_| false).len(),
             1,
             "done is at rest"
         );
         // Already released (its pane gone, so it is not up): never closed twice.
         let mut down = s.clone();
         down.agents.remove("agent:h/s/dv-7");
-        assert!(release::due(&down, "h", "s", &r).is_empty(), "down");
+        assert!(
+            release::due(&down, "h", "s", &r, &|_| false).is_empty(),
+            "down"
+        );
     }
 
     #[tokio::test]
@@ -3844,6 +4455,14 @@ mod tests {
         assert_eq!(release::fix_due(&s, "h", "s", &r).len(), 1);
         let keep = repos(TOML, None);
         assert!(release::fix_due(&s, "h", "s", &keep).is_empty(), "keep");
+        let mut adopted = s.clone();
+        for sp in adopted.spawns.values_mut() {
+            sp.adopted = true;
+        }
+        assert!(
+            release::fix_due(&adopted, "h", "s", &r).is_empty(),
+            "adopted"
+        );
         let mut up = s.clone();
         apply(
             &mut up,

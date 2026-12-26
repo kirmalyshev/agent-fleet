@@ -2,6 +2,10 @@
 //! restart (`unseen-rings.json`), the pane mailbox and `hook mail`, and the doorbell text.
 
 use super::*;
+use crate::mux::Question;
+use crate::state::Msg;
+
+mod seat;
 
 /// How long a ring waits for its program's `prompt` (`Host::took_turn`): the hook posts to the
 /// hub and the replica follows it.
@@ -11,8 +15,27 @@ const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 
 const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// A ring held by a dialog or an unreadable screen this long alerts the recipient's lead (#832).
 const HELD_ALERT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 * 60 });
+/// How long a ring waits for herdr to show the agent `working` again. A test that expects none
+/// sits it out; one that expects it is woken by the event.
+const SAW_WORKING: Duration = Duration::from_secs(20);
+// A test that sits this wait out shortens it, for its own thread only: every other test waits
+// as the product does, so a slow machine misses no answer (#1563).
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_SAW_WORKING: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn saw_working_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_SAW_WORKING.get() {
+        return short;
+    }
+    SAW_WORKING
+}
 /// How long after a queued ring the host waits before it looks for the text on the screen.
-const QUEUE_CHECK: Duration = Duration::from_secs(2);
+const QUEUE_CHECK_SHIPPED: Duration = Duration::from_secs(2);
+const QUEUE_CHECK: Duration = if cfg!(test) {
+    Duration::from_millis(500)
+} else {
+    QUEUE_CHECK_SHIPPED
+};
 
 impl Host {
     /// Rings doorbells for this host's agents. `msg.delivered` is written only after this host
@@ -61,8 +84,9 @@ impl Host {
                 e.id = dead_letter_id(std::slice::from_ref(id));
                 if self.publish(e).await {
                     eprintln!(
-                        "agent-fleet host: {id} handed to the coordinator: {}",
-                        letter.text
+                        "agent-fleet host: {id} handed to the coordinator: {}, {}",
+                        letter.kind,
+                        crate::cmdline::unlogged(&letter.text)
                     );
                 }
             }
@@ -133,16 +157,16 @@ impl Host {
                 .cfg
                 .config_dir
                 .as_deref()
-                .map(crate::setup::tell_digest_sec)
+                .map(crate::fleet_config::tell_digest_sec)
             {
-                None => crate::setup::DEFAULT_TELL_DIGEST_SEC,
+                None => crate::fleet_config::DEFAULT_TELL_DIGEST_SEC,
                 Some(Ok(sec)) => sec,
                 Some(Err(err)) => {
                     if !digest_cfg_warned {
                         eprintln!("agent-fleet host: [tells] digest_sec: {err:#}; using default");
                         digest_cfg_warned = true;
                     }
-                    crate::setup::DEFAULT_TELL_DIGEST_SEC
+                    crate::fleet_config::DEFAULT_TELL_DIGEST_SEC
                 }
             };
             let mut digest_plan = view.state.tell_digest(
@@ -180,6 +204,53 @@ impl Host {
                     self.wake.notify_one();
                 }
             }
+            // The cards that wait on the person go into the coordinator's conversation when
+            // that is a T3 Code chat (#2173). With a terminal the person has the board.
+            let root = view.state.coordinator().filter(|c| self.mine(c));
+            let in_a_chat = matches!(self.cfg.mux.agents(), crate::mux::Mux::T3Code(_))
+                || root.is_some_and(|c| {
+                    let panes = self.panes.read();
+                    panes
+                        .agents()
+                        .any(|(p, l)| p == crate::mux::SEAT_PANE && l.agent == *c)
+                });
+            if in_a_chat
+                && let Some(life) = root.and_then(|c| view.state.agents.get(c))
+                && let Some(plain) = view.state.card_tell(now, "")
+                && let Some(tell) = view
+                    .state
+                    .card_tell(now, &format!("END_{}", ulid::Ulid::new()))
+            {
+                // The same cards to the same session in one hour are one event; the hour lets
+                // cards whose tell died be written again. The end mark is new each time.
+                let hour = (now.timestamp() / 3600).to_string();
+                let ids = [plain.text, life.life.clone(), hour];
+                let mut e = self.presence(Known::MsgSent(tell));
+                e.id = dead_letter_id(&ids);
+                if self.publish(e).await {
+                    self.wake.notify_one();
+                }
+            }
+            // The tells of this host's agents that are unread and never rung again say why.
+            for (id, u) in &unread {
+                let Some(to) = view.state.recipient(&u.msg.to).filter(|to| self.mine(to)) else {
+                    continue;
+                };
+                let why = if u.rings >= u.msg.max_rings() {
+                    format!("rung {} times and not read: not rung again", u.rings)
+                } else if view.state.merge_already_said(u.msg) {
+                    "merge.done already says it".to_string()
+                } else if view.state.stopped_on_account(to) {
+                    "it is stopped on its account".to_string()
+                } else {
+                    continue;
+                };
+                hold(&mut rings, id, to, why);
+            }
+            // The tells for each chat this pass: they go as one line.
+            let mut for_chat: std::collections::BTreeMap<String, Vec<seat::Due>> = BTreeMap::new();
+            // Recipients a ring was typed to this pass: one is enough to make them read.
+            let mut woke: HashSet<String> = HashSet::new();
             // Delivered and not read (`msg.read`) once its backoff is up: rung again, like a first
             // ring, except that its old ring on the screen proves nothing. An expired one rests.
             let due = unread
@@ -201,26 +272,51 @@ impl Host {
                 .map(|(id, u)| (id, u.msg, (u.rings > 0).then_some(u.rings)));
             for (id, msg, cycle) in pending.iter().map(|(id, m)| (id, *m, None)).chain(due) {
                 let again = cycle.is_some();
-                if dead.contains(id) || digest_plan.held.contains(id) || msg.expired(now) {
+                // Handed to the coordinator, or dropped, above: each says so there.
+                if dead.contains(id) || msg.expired(now) {
                     continue;
                 }
-                // A host's status line waits for the recipient's next `read` (`Msg::silent`).
-                if msg.silent() {
+                // Resolved per pass: a message to `coordinator` follows the role to its holder now.
+                let Some(to) = view.state.recipient(&msg.to) else {
+                    hold(&mut rings, id, &msg.to, "nobody holds that role");
+                    continue;
+                };
+                let mine = self.mine(to);
+                // Says why this host's ring waits; another host's tell is not this one's to say.
+                let skip = |rings: &mut HashMap<String, Ring>, why: &str| {
+                    if mine {
+                        hold(rings, id, to, why);
+                    }
+                };
+                if digest_plan.held.contains(id) {
+                    skip(&mut rings, "it goes in the coordinator's next digest");
+                    continue;
+                }
+                // A host's status line waits for the recipient's next `read` (`Msg::silent`);
+                // the ones that ring do so once (`Msg::rings_at_rest`).
+                if msg.silent() && (again || !msg.rings_at_rest()) {
+                    skip(
+                        &mut rings,
+                        "a status line, it waits for the recipient's read",
+                    );
                     continue;
                 }
                 // A digest whose batched tells all moved on — read, as their acks written
                 // before the window closed land after it — stands for nothing: it never
                 // rings, first time or again (#456).
                 if view.state.digest_spent(id) {
+                    skip(&mut rings, "its digest stands for nothing anymore");
                     continue;
                 }
-                // Resolved per pass: a message to `coordinator` follows the role to its holder now.
-                let Some(to) = view.state.recipient(&msg.to) else {
+                // Its successor is about to take the name: the tell waits for that one (#1356).
+                if view.state.rings_held(to, now) {
+                    skip(&mut rings, "its successor is about to take the name");
                     continue;
-                };
+                }
                 // A pane outside the fleet tree is rung for its tell once, never again
                 // on the fleet's own initiative.
                 if again && view.state.outside_tree(to) {
+                    skip(&mut rings, "outside the fleet tree, it is rung once");
                     continue;
                 }
                 // A status report that waited out a reconnect went in this pass's digest.
@@ -234,13 +330,37 @@ impl Host {
                         .find(|(_, l)| l.agent == to)
                         .map(|(p, l)| (p.clone(), l.state, l.working, l.name.clone()))
                 };
+                // This host has not followed a succession yet: that pane is the earlier session's.
+                if target
+                    .as_ref()
+                    .is_some_and(|(pane, ..)| view.state.earlier_pane(to, pane))
+                {
+                    skip(
+                        &mut rings,
+                        "this host still has the pane of its earlier session",
+                    );
+                    continue;
+                }
                 // A restart's pane takes no doorbell: it rings once the agent is back.
                 if target
                     .as_ref()
                     .is_some_and(|(pane, ..)| self.restart_holds(pane))
                 {
+                    skip(&mut rings, "a restart holds its pane");
                     continue;
                 }
+                // Its files are here before the text that names them is typed; while they are
+                // on their way, the other tells ring.
+                let text = match &target {
+                    Some(_) => match self.brought(&msg.text) {
+                        Some(text) => text,
+                        None => {
+                            skip(&mut rings, "its files are still on their way");
+                            continue;
+                        }
+                    },
+                    None => String::new(),
+                };
                 let key = self.key_of(to);
                 let ring = rings.entry(id.clone()).or_default();
                 // A busy agent that cannot take typed input finds its doorbell in its pane's
@@ -249,8 +369,10 @@ impl Host {
                 // is taken back and rung as usual.
                 let mailbox = target
                     .as_ref()
-                    .filter(|(_, state, ..)| {
-                        *state == AgentState::Working
+                    // A chat has no hook that takes mail.
+                    .filter(|(pane, state, ..)| {
+                        !self.cfg.mux.is_chat(pane)
+                            && *state == AgentState::Working
                             && !crate::state::queues_input(
                                 view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
                             )
@@ -327,6 +449,7 @@ impl Host {
                             // The mailbox file was read at a tool call: the text is in context.
                             taken: true,
                         };
+                        self.recovered(Counted::Ring, crate::host::short(to));
                         let how = format!("{} to {} at a tool call", how(cycle), msg.to);
                         self.deliver(ring, id, key, cycle, delivered, &how).await;
                         continue;
@@ -337,7 +460,10 @@ impl Host {
                     ring.apply(id, Move::TakeBack);
                 }
                 match &ring.state {
-                    Delivery::Handed => continue,
+                    Delivery::Handed => {
+                        ring.skip(id, to, "it is in a digest the log does not show yet");
+                        continue;
+                    }
                     // Said already, and the fold does not show it yet: write it again only after
                     // `RETRY_AFTER` (a lost or refused write); never type it again.
                     Delivery::Delivered { written, .. } => {
@@ -349,9 +475,11 @@ impl Host {
                     }
                     // Typed once and not seen: acknowledged if it shows, never typed again.
                     // A retransmit's id is there already (its first ring): no proof.
-                    Delivery::Unseen { cycle: Some(_), .. } => continue,
-                    Delivery::Unseen { .. } => {
-                        let Some((pane, ..)) = &target else {
+                    Delivery::Unseen { cycle: seen, .. } => {
+                        let first = seen.is_none();
+                        ring.skip(id, to, "typed once and not seen, it is not typed again");
+                        // A retransmit's id is on the screen from its first ring: no proof.
+                        let Some((pane, ..)) = target.as_ref().filter(|_| first) else {
                             continue;
                         };
                         let shown = crate::stuck::screen_of(&self, pane).await;
@@ -362,9 +490,30 @@ impl Host {
                     }
                     _ => {}
                 }
+                if msg.silent() {
+                    // Never queued into a turn, nor left in its mailbox.
+                    if let Some((_, state, ..)) = &target
+                        && !matches!(state, AgentState::Idle | AgentState::Done)
+                    {
+                        let why = format!("{state:?}: a status line waits until it is idle");
+                        ring.skip(id, to, why);
+                        continue;
+                    }
+                    if woke.contains(to) {
+                        ring.skip(id, to, "another ring was just typed to it");
+                        continue;
+                    }
+                }
                 if let Some(file) = mailbox {
-                    let text =
-                        doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
+                    let text = doorbell(
+                        &msg.from,
+                        &msg.to,
+                        &msg.kind,
+                        &msg.reference,
+                        &text,
+                        id,
+                        again,
+                    );
                     match post_mail(&file, &text) {
                         Ok(()) => {
                             let at = chrono::Utc::now();
@@ -389,11 +538,17 @@ impl Host {
                     continue;
                 }
                 let Some((pane, state, before, _)) = target else {
+                    if mine {
+                        ring.skip(id, to, "no pane on this host runs it");
+                    }
                     continue;
                 };
                 // Never type into a blocked agent, or a busy one that cannot queue input; retry a
                 // failed ring at most once a minute.
-                let queue = state == AgentState::Working
+                // The chat is never written to while it works.
+                let chat = self.cfg.mux.is_chat(&pane);
+                let queue = !chat
+                    && state == AgentState::Working
                     && crate::state::queues_input(
                         view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
                     );
@@ -402,12 +557,21 @@ impl Host {
                     (ring.held, ring.alerted) = (None, false);
                 }
                 if !queue && !matches!(state, AgentState::Idle | AgentState::Done) {
-                    if ring.apply(id, Move::Block) {
-                        eprintln!("agent-fleet host: {id} waits: {} is {state:?}", msg.to);
-                    }
+                    ring.apply(id, Move::Block);
+                    ring.skip(id, to, format!("it is {state:?}"));
                     continue;
                 }
                 if ring.tried.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
+                    continue;
+                }
+                if chat {
+                    for_chat.entry(pane).or_default().push(seat::Due {
+                        id: id.to_string(),
+                        msg: msg.clone(),
+                        text,
+                        cycle,
+                        key,
+                    });
                     continue;
                 }
                 ring.tried = Some(Instant::now());
@@ -419,53 +583,59 @@ impl Host {
                         .running(&pane)
                         .is_none_or(|l| l.state != AgentState::Working)
                 {
+                    ring.skip(id, to, "its turn ended while the ring was prepared");
                     continue;
+                }
+                // A send into a chat with an open question answers it (#2227): read it now.
+                // A card also waits for the turn to end.
+                if queue && msg.kind == crate::event::TellKind::Card.wire() {
+                    ring.skip(id, to, "a card waits for its turn to end");
+                    continue;
+                }
+                match self.cfg.mux.question(&pane).await {
+                    Question::Clear => {}
+                    Question::Open => {
+                        ring.apply(id, Move::Block);
+                        ring.skip(id, to, "its chat has an open question");
+                        continue;
+                    }
+                    Question::Unread => {
+                        ring.apply(id, Move::Block);
+                        ring.skip(id, to, "whether its chat has a question cannot be read");
+                        let why = "its chat cannot be read for an open question";
+                        self.held_alert(ring, &view.state, to, msg, why).await;
+                        continue;
+                    }
                 }
                 // herdr's state lags a dialog, `idle` or `done` with one still up too (#823): read
                 // the screen before any ring, and never ring over one.
                 let shown = crate::stuck::screen_of(&self, &pane).await;
-                if shown.as_deref().is_none_or(crate::stuck::dialog_open) {
-                    if ring.apply(id, Move::Block) {
-                        eprintln!(
-                            "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",
-                            msg.to
-                        );
-                    }
-                    let since = *ring.held.get_or_insert_with(Instant::now);
-                    if !ring.alerted && since.elapsed() >= HELD_ALERT {
-                        let why = if shown.is_some() {
-                            "dialog open"
-                        } else {
-                            "screen unreadable"
-                        };
-                        // Never a lead outside the tree, as `stuck::tell`.
-                        if let Some(lead) = crate::doctor::escalate(&view.state, to)
-                            .filter(|l| view.state.in_tree(l))
-                            .or_else(|| view.state.coordinator())
-                        {
-                            ring.alerted = true;
-                            self.publish(self.presence(Known::MsgSent(MsgSent {
-                                to: lead.to_string(),
-                                kind: "STALLED".into(),
-                                reference: to.to_string(),
-                                text: format!(
-                                    "{} held {}m: {why}; the {} {} from {} is not rung",
-                                    crate::host::short(to),
-                                    since.elapsed().as_secs() / 60,
-                                    msg.kind,
-                                    msg.reference,
-                                    crate::host::short(&msg.from)
-                                ),
-                                closes: Vec::new(),
-                                group: None,
-                            })))
-                            .await;
-                        }
-                    }
+                if shown
+                    .as_deref()
+                    .is_none_or(crate::program::screen::dialog_open)
+                {
+                    ring.apply(id, Move::Block);
+                    ring.skip(id, to, "blocked on a dialog (or screen unreadable)");
+                    let why = if shown.is_some() {
+                        "dialog open"
+                    } else {
+                        "screen unreadable"
+                    };
+                    self.held_alert(ring, &view.state, to, msg, why).await;
                     continue;
                 }
                 // The screen is clear: a later dialog is held from its own start.
                 (ring.held, ring.alerted) = (None, false);
+                // Nor at a usage or rate limit: herdr's word stands until the next screen pass
+                // (#1605), which records the limit, so no alert from here.
+                if shown
+                    .as_deref()
+                    .is_some_and(|t| crate::stuck::at_limit(&view.state, to, t, now))
+                {
+                    ring.apply(id, Move::Block);
+                    ring.skip(id, to, "it is at its limit");
+                    continue;
+                }
                 // Already on the screen (a retry after a missed check, or a lost
                 // `msg.delivered`): acknowledge, never type it twice.
                 if queue
@@ -478,7 +648,15 @@ impl Host {
                 }
                 let devin =
                     view.state.agents.get(to).and_then(|a| a.kind.as_deref()) == Some("devin");
-                let text = doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
+                let text = doorbell(
+                    &msg.from,
+                    &msg.to,
+                    &msg.kind,
+                    &msg.reference,
+                    &text,
+                    id,
+                    again,
+                );
                 // A queued ring is already `working`: there is no new turn to wait for.
                 let params = if queue {
                     json!({ "target": pane, "text": text })
@@ -495,14 +673,17 @@ impl Host {
                     .view()
                     .is_ok_and(|v| v.state.recipient(&msg.to) == Some(to));
                 if !holds || !role || !self.still(&key) {
+                    ring.skip(id, to, "its pane, role or session changed under the ring");
                     ring.tried = None;
                     continue;
                 }
                 // The type and its record are work a restart would cut short; in `Draining`
                 // the new process rings it again, as no `msg.delivered` was written.
-                let Some(_busy) = self.busy_guard(format!("doorbell {id}")) else {
+                let Some(_busy) = self.ring_guard(format!("doorbell {id}")) else {
+                    ring.skip(id, to, "this host restarts for an update");
                     continue;
                 };
+                woke.insert(to.to_string());
                 ring.attempts += 1;
                 let attempt = ring.attempts;
                 bump(&self.n.rings);
@@ -544,7 +725,8 @@ impl Host {
                             && !again
                             && self.queued_visible(&pane, id).await != Some(true) =>
                     {
-                        bump(&self.n.ring_failures);
+                        let what = "The doorbell was typed into a busy pane and did not show there. It is not typed again.";
+                        self.failed(Counted::Ring, crate::host::short(to), what);
                         eprintln!(
                             "agent-fleet host: ALERT {id} to {}: typed into a busy pane, not seen in its input after {}s (or its screen was unreadable); left pending, not typed again",
                             msg.to,
@@ -553,8 +735,10 @@ impl Host {
                     }
                     // herdr may keep a Devin pane `working` throughout (#310): its doorbell in
                     // the transcript is the delivery, never a second typing.
-                    Ok(_)
+                    Ok(answer)
                         if queue
+                            // tmux saw it on the screen itself; its poller may not have.
+                            || answer["saw_state"] == "working"
                             || self.saw_working(&pane, before).await
                             || (devin && self.queued_visible(&pane, id).await == Some(true)) =>
                     {
@@ -568,7 +752,8 @@ impl Host {
                             AgentState::Working
                         } else {
                             no_turn.insert(to.to_string());
-                            bump(&self.n.ring_failures);
+                            let what = "The doorbell was typed, but the agent's program started no turn on it.";
+                            self.failed(Counted::Ring, crate::host::short(to), what);
                             eprintln!(
                                 "agent-fleet host: {id} to {}: `working` seen but no `prompt` from its program in {}s; recorded as done",
                                 msg.to,
@@ -579,6 +764,7 @@ impl Host {
                         // Replaced while the ring was being confirmed: what was seen is
                         // the new program's, and it is rung itself.
                         if !self.still(&key) {
+                            self.forget_failures(to);
                             continue;
                         }
                         // Proven taken only for a ring typed into a pane that was not busy and
@@ -595,19 +781,31 @@ impl Host {
                             session: None,
                             taken,
                         };
+                        // A queued retransmit is only counted as rung: nothing shows it arrived.
+                        if observed == AgentState::Working && !(queue && again) {
+                            self.recovered(Counted::Ring, crate::host::short(to));
+                        }
                         let how = format!("{} to {}", how(cycle), msg.to);
-                        self.deliver(ring, id, key, cycle, delivered, &how).await;
+                        self.deliver(ring, id, key.clone(), cycle, delivered, &how)
+                            .await;
                         self.save_unseen(&rings, &mut saved);
                     }
                     Ok(_) => {
-                        bump(&self.n.ring_failures);
+                        let what = "The doorbell was typed, but the agent was not seen to start on it. It is tried again.";
+                        self.failed(Counted::Ring, crate::host::short(to), what);
                         eprintln!(
                             "agent-fleet host: {id}: prompted, but no `working` seen; will retry"
                         )
                     }
                     Err(err) => {
-                        bump(&self.n.ring_failures);
-                        if queue && err.downcast_ref::<NotTaken>().is_none() {
+                        let unsure = queue && err.downcast_ref::<NotTaken>().is_none();
+                        let what = if unsure {
+                            "The typing into the pane ended in an error. The doorbell may be there, so it is not typed again."
+                        } else {
+                            "The doorbell could not be typed into the pane. It is tried again."
+                        };
+                        self.failed(Counted::Ring, crate::host::short(to), what);
+                        if unsure {
                             eprintln!(
                                 "agent-fleet host: {id}: {err}; herdr may have it, not typed again"
                             );
@@ -620,9 +818,21 @@ impl Host {
                         }
                     }
                 }
+                // Gone while herdr was asked: the failure just listed is no one's to act on.
+                if !self.still(&key) {
+                    self.forget_failures(to);
+                }
+            }
+            for (pane, due) in for_chat {
+                self.ring_chat(&pane, &mut rings, due, &view.state).await;
             }
             self.save_unseen(&rings, &mut saved);
         }
+    }
+
+    /// Whether `agent` is one of this host's.
+    fn mine(&self, agent: &str) -> bool {
+        crate::agent_id::agent_host(agent) == Some(self.cfg.host.as_str())
     }
 
     /// `agent`'s program left: every attempt made on it is an older one now.
@@ -631,6 +841,8 @@ impl Host {
         *inc.life.entry(agent.to_string()).or_default() += 1;
         // What herdr was asked before this is about the program that left.
         inc.asked.insert(agent.to_string(), Instant::now());
+        drop(inc);
+        self.forget_failures(agent);
     }
 
     /// The attempt key of `to` as it is now.
@@ -766,6 +978,8 @@ impl Host {
         let mut owed = owed.clone();
         // The log still has the session before the change: a stamp from it would mislead.
         if self.owes_up(&owed.to) {
+            let why = "typed; msg.delivered waits for the agent.up of its new session";
+            ring.skip(id, &owed.to, why);
             return;
         }
         owed.session = self.view().ok().and_then(|v| {
@@ -801,6 +1015,7 @@ impl Host {
             session: None,
             taken: false,
         };
+        self.recovered(Counted::Ring, crate::host::short(&key.to));
         let how = format!("delivered to {to} (seen queued)");
         self.deliver(ring, id, key, cycle, delivered, &how).await;
     }
@@ -871,9 +1086,43 @@ impl Host {
         }
     }
 
+    /// A ring that could not be typed since `HELD_ALERT` ago is told to the recipient's lead,
+    /// once.
+    async fn held_alert(&self, ring: &mut Ring, state: &State, to: &str, msg: &Msg, why: &str) {
+        let since = *ring.held.get_or_insert_with(Instant::now);
+        if ring.alerted || since.elapsed() < HELD_ALERT {
+            return;
+        }
+        // Never a lead outside the tree, as `stuck::tell`.
+        let Some(lead) = crate::doctor::escalate(state, to)
+            .filter(|l| state.in_tree(l))
+            .or_else(|| state.coordinator())
+        else {
+            return;
+        };
+        ring.alerted = true;
+        eprintln!("agent-fleet host: a tell to {to} is held, {why}: {lead} is told");
+        self.publish(self.presence(Known::MsgSent(MsgSent {
+            to: lead.to_string(),
+            kind: "STALLED".into(),
+            reference: to.to_string(),
+            text: format!(
+                "{} held {}m: {why}; the {} {} from {} is not rung",
+                crate::host::short(to),
+                since.elapsed().as_secs() / 60,
+                msg.kind,
+                msg.reference,
+                crate::host::short(&msg.from)
+            ),
+            closes: Vec::new(),
+            group: None,
+        })))
+        .await;
+    }
+
     /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
     async fn saw_working(&self, pane: &str, before: u64) -> bool {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let deadline = tokio::time::Instant::now() + saw_working_wait();
         loop {
             let next = self.seen.notified();
             let now = self.panes.read().running(pane).map(|l| l.working);
@@ -898,9 +1147,29 @@ struct Ring {
     /// Since when a dialog or an unreadable screen has held the ring, and whether its lead was told.
     held: Option<Instant>,
     alerted: bool,
+    /// The last reason said for not ringing it: each is logged once.
+    said: Option<String>,
+    /// The line last sent into the coordinator's chat, and how often its messages held it then.
+    sent: Option<(String, usize)>,
+}
+
+/// `Ring::skip` for a tell that may have no ring yet.
+fn hold(rings: &mut HashMap<String, Ring>, id: &str, to: &str, why: impl Into<String>) {
+    rings.entry(id.to_string()).or_default().skip(id, to, why);
 }
 
 impl Ring {
+    /// Says why `id` is not rung, unless that was the last thing said of it; `true`: said.
+    fn skip(&mut self, id: &str, to: &str, why: impl Into<String>) -> bool {
+        let why = why.into();
+        if self.said.as_ref() == Some(&why) {
+            return false;
+        }
+        eprintln!("agent-fleet host: {id} to {to} waits: {why}");
+        self.said = Some(why);
+        true
+    }
+
     /// Moves, or changes nothing: a move `tell::next_delivery` does not list is refused.
     fn apply(&mut self, id: &str, event: Move) -> bool {
         let next = next_delivery(&self.state, &event);
@@ -1040,7 +1309,7 @@ pub(crate) fn take_mail(mailbox: &Path) -> Option<String> {
         .collect();
     (!rings.is_empty()).then(|| {
         format!(
-            "agent-fleet: tells sent to you while you worked. Run `agent-fleet read` now and act on them:\n{}",
+            "agent-fleet: tells sent to you while you worked. Run `agent-fleet read` now, never cut its output, and act on them:\n{}",
             rings.join("\n")
         )
     })
@@ -1104,10 +1373,21 @@ fn typed_taken(queue: bool, observed: AgentState, proven: bool) -> bool {
     !queue && observed == AgentState::Working && proven
 }
 
-/// The text typed into the agent. The `[agent-fleet …]` prefix marks it as machine-sent, never a human turn.
-pub fn doorbell(from: &str, to: &str, kind: &str, reference: &str, text: &str, id: &str) -> String {
+/// The text typed into the agent. The `[fleet …]` prefix marks it as machine-sent, never a human
+/// turn. `again`: it rang before and was not read, so it says how to acknowledge, for an agent
+/// that never saw a brief.
+pub fn doorbell(
+    from: &str,
+    to: &str,
+    kind: &str,
+    reference: &str,
+    text: &str,
+    id: &str,
+    again: bool,
+) -> String {
+    let how = if again { "; run agent-fleet read" } else { "" };
     format!(
-        "[agent-fleet {}→{}] {kind} {reference}: {text} (event {id}; ack: agent-fleet read)",
+        "[fleet {}→{}] {kind} {reference}: {text} (ack {id}{how})",
         short(from),
         short(to)
     )
@@ -1116,11 +1396,13 @@ pub fn doorbell(from: &str, to: &str, kind: &str, reference: &str, text: &str, i
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event::ActorKind;
     use crate::host::tests::{
-        DIALOG, FakeHerdr, agent_info, break_writes, coordinator_role, devin_screen, fake_host,
-        host_on_fake, host_on_fake_msg, host_on_fake_prog, host_with_delivered,
+        DIALOG, FakeHerdr, agent_info, break_writes, caught_up, coordinator_role, devin_screen,
+        fake_host, host_on_fake, host_on_fake_msg, host_on_fake_prog, host_with_delivered,
         host_with_delivered_kind, observed, tell, types, until,
     };
+    use crate::tell::{doorbell_id, names_tell};
 
     #[test]
     fn doorbell_is_prefixed() {
@@ -1131,11 +1413,35 @@ mod tests {
             "task:p/7",
             "please look",
             "01ABC",
+            false,
         );
         assert_eq!(
             d,
-            "[agent-fleet lead→impl] REVIEW task:p/7: please look (event 01ABC; ack: agent-fleet read)"
+            "[fleet lead→impl] REVIEW task:p/7: please look (ack 01ABC)"
         );
+        let again = doorbell("a", "b", "GO", "r#1", "x", "01ABC", true);
+        assert_eq!(
+            again,
+            "[fleet a→b] GO r#1: x (ack 01ABC; run agent-fleet read)"
+        );
+        assert_eq!(doorbell_id(&again), Some("01ABC"));
+    }
+
+    #[test]
+    fn a_tells_line_is_read_in_the_old_and_the_new_form() {
+        for line in [
+            "[agent-fleet a→b] GO r#1: do (ack 9) (event 01ABC; ack: agent-fleet read)",
+            "[fleet a→b] GO r#1: do (event 9) (ack 01ABC)",
+        ] {
+            assert_eq!(doorbell_id(line), Some("01ABC"), "{line}");
+        }
+        // As `agent-fleet read` and `hook unread` print it: the id closes the line.
+        for line in ["x (event 01ABC)", "x (ack 01ABC)"] {
+            assert!(names_tell(line, "01ABC"), "{line}");
+            assert!(!names_tell(line, "01AB"), "{line}");
+        }
+        assert_eq!(doorbell_id("[fleet a→b] quoted (event 01ABC)"), None);
+        assert_eq!(doorbell_id("my own prompt (ack 01ABC)"), None);
     }
 
     /// A relayed tell to `coordinator`, as another agent writes it, timestamped `at`.
@@ -1172,13 +1478,25 @@ mod tests {
         host_with_delivered_kind(dir, status, ago_min, rings, read, program, managed, "ASK").await
     }
 
+    /// The ring was typed, and the check that reads the screen after it is over.
+    async fn rung_and_checked(fake: &FakeHerdr) {
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
+    }
+
+    /// #1563: a test build reads sooner; the product waits two seconds.
+    #[test]
+    fn a_queued_ring_is_read_back_after_two_seconds() {
+        assert_eq!(QUEUE_CHECK_SHIPPED, Duration::from_secs(2));
+    }
+
     /// #504: a tell typed once into an agent that then restarts is rung to the new one.
     #[tokio::test]
     async fn an_unseen_ring_is_typed_again_to_a_restarted_agent() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1);
         host.agent_down("w:1", "agent left the pane").await;
         let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
@@ -1199,14 +1517,14 @@ mod tests {
             .unwrap();
         let first = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1);
         first.abort();
         let _ = first.await;
         fake.set("idle").await;
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
     }
 
@@ -1229,7 +1547,7 @@ mod tests {
         fake.set("idle").await;
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
     }
 
@@ -1290,7 +1608,7 @@ mod tests {
         let first = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
         assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         // One more pass, which saves what the loop holds now.
         host.wake.notify_one();
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1696,7 +2014,10 @@ mod tests {
         }
         let prompts = fake.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1, "{prompts:?}");
-        assert!(prompts[0].contains("agent-fleet read"), "{prompts:?}");
+        assert!(
+            prompts[0].contains("; run agent-fleet read)"),
+            "{prompts:?}"
+        );
         assert_eq!(
             delivered_count(&host),
             2,
@@ -1866,7 +2187,7 @@ mod tests {
         let prompts = fake.prompts.lock().unwrap().clone();
         assert_eq!(prompts.len(), 1);
         assert!(
-            prompts[0].starts_with("[agent-fleet lead→a] FYI x: hi"),
+            prompts[0].starts_with("[fleet lead→a] FYI x: hi"),
             "{prompts:?}"
         );
     }
@@ -2218,6 +2539,158 @@ mod tests {
         assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 0);
     }
 
+    /// A tell from this host's watch to `a`, sent `ago_min` ago.
+    fn host_line(host: &Host, kind: &str, ago_min: i64) {
+        let mut e = tell(kind).into_event();
+        e.actor = crate::event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        e.ts -= chrono::Duration::minutes(ago_min);
+        // The log keeps an `UNREAD` letter only while the tell it names is queued: here one of
+        // `a`'s own, to an agent with no pane.
+        if kind == "UNREAD" {
+            let mut unread = tell("ASK").into_event();
+            unread.actor.id = "agent:h/s/a".into();
+            if let Body::Known(Known::MsgSent(d)) = &mut unread.body {
+                d.to = "agent:h/s/lead".into();
+            }
+            e.re = Some(unread.id.clone());
+            host.replica.lock().unwrap().append(&unread).unwrap();
+        }
+        host.replica.lock().unwrap().append(&e).unwrap();
+        host.wake.notify_one();
+    }
+
+    /// #1930: an agent idle at its prompt has no next turn to read a status line at.
+    #[tokio::test]
+    async fn a_status_line_rings_an_agent_that_has_been_idle_for_long() {
+        for kind in ["IDLE", "SLOW", "UNREAD"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+            host_line(&host, kind, 20);
+            tokio::spawn(host.clone().delivery_loop());
+            host.wake.notify_one();
+            assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+            let typed = fake.prompts.lock().unwrap()[0].clone();
+            assert!(typed.contains(&format!(" {kind} ")), "{typed}");
+            fake.set("working").await;
+            assert!(until(|| types(&host).contains(&"msg.delivered".to_string())).await);
+        }
+    }
+
+    /// #1930, #1162: a working agent is not typed a status line; it rings when the turn ends.
+    #[tokio::test]
+    async fn a_status_line_waits_while_the_agent_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        host_line(&host, "IDLE", 1);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("ASK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        // The agent's own tell is queued: the pass that typed it left the line.
+        assert!(until(|| types(&host).contains(&"msg.delivered".to_string())).await);
+        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+        assert!(fake.prompts.lock().unwrap()[0].contains(" ASK "));
+        fake.set("idle").await;
+        host.wake.notify_one();
+        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
+        assert!(fake.prompts.lock().unwrap()[1].contains(" IDLE "));
+    }
+
+    /// #1930: a status line is rung once, however long it then stays unread.
+    #[tokio::test]
+    async fn a_status_line_rung_once_is_not_rung_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let append = |e: crate::event::Event| host.replica.lock().unwrap().append(&e).unwrap();
+        let actor = |kind, id: &str| crate::event::Actor {
+            kind,
+            id: id.into(),
+        };
+        // In the fleet tree: a pane outside it is never rung again for any tell.
+        for (agent, level, lead) in [
+            ("agent:h/s/a", Level::Implementer, Some("agent:h/s/lead")),
+            ("agent:h/s/lead", Level::RootCoordinator, None),
+        ] {
+            let role = Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(Into::into),
+                domain: None,
+            });
+            append(Envelope::new(actor(ActorKind::Agent, agent), "p", role).into_event());
+        }
+        // Both rung once 50 min ago and unread. The line's id sorts first, so without its cap
+        // it is typed before the lead's `ASK`, which is due again.
+        let now = chrono::Utc::now();
+        for (id, kind, from) in [
+            (
+                "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "SLOW",
+                actor(ActorKind::Host, "host:h"),
+            ),
+            (
+                "01BX5ZZKBKACTAV9WEVGEMMVRZ",
+                "ASK",
+                actor(ActorKind::Agent, "agent:h/s/lead"),
+            ),
+        ] {
+            let mut sent = tell(kind).into_event();
+            (sent.id, sent.actor) = (id.into(), from);
+            sent.ts = now - chrono::Duration::hours(1);
+            append(sent);
+            let rung = Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/a".into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+                taken: false,
+            });
+            let mut rung = Envelope::new(actor(ActorKind::Host, "host:h"), "p", rung).into_event();
+            rung.re = Some(id.into());
+            rung.ts = now - chrono::Duration::minutes(50);
+            append(rung);
+        }
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+        let typed = fake.prompts.lock().unwrap()[0].clone();
+        assert!(typed.contains(" ASK "), "{typed}");
+    }
+
+    /// #1930: a host that drains for an update still rings while it waits for other work.
+    #[tokio::test]
+    async fn a_draining_host_rings_while_other_work_holds_the_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let _spawn = host.busy_guard("spawn of x");
+        let until_at = tokio::time::Instant::now() + Duration::from_secs(600);
+        assert!(host.drain("abc".into(), until_at));
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("ASK").into_event())
+            .unwrap();
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| !fake.prompts.lock().unwrap().is_empty()).await);
+    }
+
+    #[test]
+    fn a_skip_is_said_once_for_each_reason() {
+        let mut ring = Ring::default();
+        assert!(ring.skip("e", "agent:h/s/a", "it is Blocked"));
+        assert!(!ring.skip("e", "agent:h/s/a", "it is Blocked"));
+        assert!(ring.skip("e", "agent:h/s/a", "it is at its limit"));
+    }
+
     #[tokio::test]
     async fn a_busy_claude_agent_gets_the_tell_queued() {
         let dir = tempfile::tempdir().unwrap();
@@ -2273,6 +2746,9 @@ mod tests {
     async fn an_idle_agent_whose_screen_cannot_be_read_is_not_rung() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        // The watcher reads an idle agent's screen too: only the ring's read counts below.
+        caught_up(&host, &fake, ("idle", AgentState::Idle)).await;
+        fake.reads.lock().unwrap().clear();
         *fake.unreadable.lock().unwrap() = true;
         host.replica
             .lock()
@@ -2352,6 +2828,9 @@ mod tests {
     async fn a_cleared_dialog_resets_the_held_time() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", false)).await;
+        // The watcher reads an idle agent's screen too, and under load only now: its failed read
+        // came within the same moment as the ring's, and was counted with it (#1675).
+        caught_up(&host, &fake, ("idle", AgentState::Idle)).await;
         *fake.unreadable.lock().unwrap() = true;
         // A readable screen then types nothing that lands, so the ring stays to be rung.
         *fake.refuse.lock().unwrap() = true;
@@ -2382,17 +2861,34 @@ mod tests {
                     |e| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.kind == "STALLED"),
                 )
             };
-        let pass = async || {
-            tokio::time::sleep(RETRY_AFTER + Duration::from_millis(100)).await;
+        // Each step waits until the loop has seen the screen as it then was: a slow answer to a
+        // fixed sleep left the readable screen unseen, and the held time rightly ran on (#1675).
+        let errors = || host.stats().herdr_errors;
+        let next_pass = async || {
+            tokio::time::sleep(RETRY_AFTER).await;
             host.wake.notify_one();
-            tokio::time::sleep(Duration::from_millis(200)).await;
         };
-        // The first pass holds it; the screen is readable for the next one.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = errors();
+        host.wake.notify_one();
+        assert!(
+            until(|| errors() > before).await,
+            "held by the first dialog"
+        );
         *fake.unreadable.lock().unwrap() = false;
-        pass().await;
+        next_pass().await;
+        assert!(
+            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            "typed, so the screen was read clear"
+        );
+        let before = errors();
         *fake.unreadable.lock().unwrap() = true;
-        pass().await;
+        next_pass().await;
+        assert!(
+            until(|| errors() > before).await,
+            "held by the second dialog"
+        );
+        // The pass that counted the second hold sends its alert, if any, right after.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(!alerted(), "held only since the second dialog");
     }
 
@@ -2424,7 +2920,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "it was typed once");
         assert!(!types(&host).contains(&"msg.delivered".to_string()));
     }
@@ -2434,7 +2930,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3500)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
         assert!(!types(&host).contains(&"msg.delivered".to_string()));
         // Past RETRY_AFTER, still unseen: no second typing.
@@ -2447,6 +2943,8 @@ mod tests {
             if types(&host).contains(&"msg.delivered".to_string()) {
                 break;
             }
+            // The loop looks again when woken, not only on its own 10 s tick.
+            host.wake.notify_one();
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(types(&host).contains(&"msg.delivered".to_string()));
@@ -2458,10 +2956,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3000)).await;
+        rung_and_checked(&fake).await;
         assert_eq!(fake.prompts.lock().unwrap().len(), 1);
         fake.set("idle").await;
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        tokio::time::sleep(QUEUE_CHECK * 3).await;
         assert_eq!(
             fake.prompts.lock().unwrap().len(),
             1,
@@ -2476,6 +2974,8 @@ mod tests {
         let idle = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
         let (host, fake, _) =
             host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&idle, true)).await;
+        // This ring waits out the `working` that never comes.
+        SHORT_SAW_WORKING.set(Some(Duration::from_secs(3)));
         host.program_screens(&host.view().unwrap().state).await;
         host.wake.notify_one();
         let delivered = || types(&host).contains(&"msg.delivered".to_string());
@@ -2489,6 +2989,12 @@ mod tests {
         }
         assert!(ok, "delivered off the transcript");
         assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
+    }
+
+    /// #1563: the shipped bound.
+    #[test]
+    fn a_ring_waits_twenty_seconds_for_working() {
+        assert_eq!(SAW_WORKING, Duration::from_secs(20));
     }
 
     #[tokio::test]
@@ -2517,7 +3023,7 @@ mod tests {
         // `hook mail` at the agent's next tool call takes it: that is the delivery.
         let got = take_mail(&mailbox).unwrap();
         assert!(
-            got.contains("[agent-fleet lead→a] OK x: hi") && got.contains("ack: agent-fleet read"),
+            got.contains("[fleet lead→a] OK x: hi") && got.contains("(ack "),
             "{got}"
         );
         assert!(take_mail(&mailbox).is_none(), "taken once");
@@ -3095,5 +3601,133 @@ mod tests {
                 .any(|e| matches!(e.body, Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST)),
             "no digest written"
         );
+    }
+
+    /// A stand-in claude that notes each line it is typed and works for 1 s on each turn.
+    const SHORT_TURN: &str = r#"#!/bin/bash
+box() { printf '%s\n' '────────────────────' '❯ ' '────────────────────'; }
+stty -echo; clear; box
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$(dirname "$0")/typed"
+  while IFS= read -r -t 0.2 more; do line=$more; done
+  clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box; sleep 1; clear; printf '%s\n' "$line"; box
+done
+"#;
+
+    /// The test's own tmux server, gone with the test.
+    struct TmuxServer(String);
+    impl Drop for TmuxServer {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("tmux")
+                .args(["-L", &self.0, "kill-server"])
+                .output();
+        }
+    }
+
+    /// #1760: the process table takes 3 s to read and the turn is over in 1 s. The doorbell is
+    /// typed once and counts as delivered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_turn_shorter_than_a_read_of_the_process_table_is_rung_once() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            assert!(
+                std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+                "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
+            );
+            eprintln!("tmux unavailable: skipped");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // A host knows an agent by its process's name. Linux takes a script's from its file, macOS
+        // from the interpreter as the `#!` line spells it (#1940), so that is named `claude` too.
+        let claude = dir.path().join("claude");
+        let shell = dir.path().join("sh").join("claude");
+        std::fs::create_dir(dir.path().join("sh")).unwrap();
+        std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
+        let script = SHORT_TURN.replacen("/bin/bash", &shell.to_string_lossy(), 1);
+        crate::write_script(&claude, &script);
+        let run = dir.path().file_name().unwrap().to_string_lossy();
+        let tmux = Arc::new(
+            crate::mux::Tmux::new(&format!("d{}", run.trim_start_matches(".tmp")), "s").unwrap(),
+        );
+        let mux = crate::mux::Mux::Tmux(tmux.clone());
+        let _server = TmuxServer(format!("agent-fleet-d{}", run.trim_start_matches(".tmp")));
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let made = herdr_call(
+            &mux,
+            "workspace.create",
+            json!({ "cwd": cwd, "label": "a", "focus": false }),
+        )
+        .await
+        .unwrap();
+        let pane = made["root_pane"]["pane_id"].as_str().unwrap().to_string();
+        let start = json!({ "pane_id": pane, "kind": claude, "name": "a", "args": [],
+            "timeout_ms": 60_000 });
+        // The new window's shell takes a moment to be there.
+        let started = loop {
+            match herdr_call(&mux, "agent.start", start.clone()).await {
+                Err(e) if format!("{e:#}").contains("agent_pane_busy") => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                started => break started.unwrap(),
+            }
+        };
+        let ready = json!({ "target": pane, "until": ["idle"], "timeout_ms": 60_000 });
+        herdr_call(&mux, "agent.wait", ready).await.unwrap();
+
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            mux,
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            heavy_root: None,
+            lower: false,
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+            scratch: None,
+        };
+        let client = Client::new(
+            "http://127.0.0.1:1",
+            "t".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        let replica = Store::open(&dir.path().join("replica.db")).unwrap();
+        let host = Arc::new(Host::new(cfg, client, replica));
+        let epoch = host.agent_up(&pane, &started["agent"]).await;
+        host.watch_pane(pane.clone(), epoch);
+        let mut sent = tell("ASK").into_event();
+        sent.ts = chrono::Utc::now();
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        // From here on a full read of the pane is slower than the whole turn.
+        tmux.slow_table
+            .store(3_000, std::sync::atomic::Ordering::Relaxed);
+        tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+
+        let typed = || {
+            std::fs::read_to_string(dir.path().join("typed"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains(&sent.id))
+                .count()
+        };
+        let delivered = || types(&host).iter().any(|t| t == "msg.delivered");
+        for _ in 0..600 {
+            if delivered() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(delivered(), "typed {} times", typed());
+        assert_eq!(typed(), 1);
     }
 }

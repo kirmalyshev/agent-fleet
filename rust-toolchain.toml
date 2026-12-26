@@ -1,0 +1,5 @@
+# The one toolchain of CI, the hosts' own builds and the agents. rustup installs it on first use.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

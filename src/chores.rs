@@ -10,115 +10,19 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration as Wait;
 
-use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::agent_id::short;
 use crate::event::{
     AgentState, BlockerResolved, Envelope, Known, MsgSent, TaskState, TaskStateChanged,
 };
-use crate::host::{Host, herdr_call, short};
+use crate::fleet_config::{NudgeCfg, QueueCfg, SweepCfg, WatchCfg};
+use crate::host::Host;
+use crate::mux::herdr_call;
 use crate::state::State;
 pub(crate) use crate::state::{Record, record_of};
-
-/// `[chores]` in fleet.toml. Every part is off unless its table is present.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    pub nudge: Option<NudgeCfg>,
-    pub queue: Option<QueueCfg>,
-    pub sweep: Option<SweepCfg>,
-    /// `[chores.watch.<name>]`: things on this host whose failure doctor should show.
-    #[serde(default)]
-    pub watch: BTreeMap<String, WatchCfg>,
-}
-
-/// `[chores.nudge]`: which agents get the nudges, and what else counts as an unsent prompt.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NudgeCfg {
-    /// The programs nudged (`agent.kind`).
-    #[serde(default = "default_kinds")]
-    pub kinds: Vec<String>,
-    /// A line near the bottom of the screen holding one of these means a message sits queued
-    /// behind a busy turn, so Enter sends it. The program's own hint is always one.
-    #[serde(default)]
-    pub unsent_hints: Vec<String>,
-}
-
-fn default_kinds() -> Vec<String> {
-    vec!["devin".into()]
-}
-
-/// `[chores.queue]`: issues waiting for a seat.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QueueCfg {
-    /// One entry per line: `owner/repo#N [scope words]`. `#` starts a comment. A line that is
-    /// not an issue reference is left alone. Absolute, or `~/…`.
-    pub file: String,
-    /// Short names for a repository: with `"dv-" = "owner/repo"`, the line `dv-12` is
-    /// `owner/repo#12`. The longest matching prefix wins; the rest of the word must be digits.
-    #[serde(default)]
-    pub aliases: BTreeMap<String, String>,
-    /// Optional admission limit: while this profile's `cap` is used up for the repository, the
-    /// queue spawns nothing. It never picks the spawn's profile: the rules do, as for
-    /// `spawn <ref>`, and `spawn` itself refuses a rule-selected profile at its own cap.
-    #[serde(default)]
-    pub profile: Option<String>,
-    /// Only the host with this name drains the queue; absent, every host that has the file.
-    #[serde(default)]
-    pub on: Option<String>,
-    /// Ignored since #486: the rules choose the host. Still read so an old fleet.toml loads.
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub spawn_host: Option<String>,
-    /// The agent the spawns are written as (`spawn --as`), and so the new agent's lead:
-    /// `agent:<host>/<session>/<name>`. The host has no agent identity of its own.
-    #[serde(default, rename = "as")]
-    pub write_as: Option<String>,
-}
-
-/// `[chores.sweep]`: a command run in the project checkout.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SweepCfg {
-    /// The program and its arguments, run without a shell, in the checkout.
-    pub run: Vec<String>,
-    #[serde(default = "default_every")]
-    pub every_min: u64,
-    /// Only the host with this name runs it; absent, every host that serves the checkout.
-    #[serde(default)]
-    pub on: Option<String>,
-    /// Other checkouts of the same project (absolute, or `~/…`): the command runs in each of
-    /// them after the owning one, so a merged worktree of a second repository is retired too.
-    #[serde(default)]
-    pub also: Vec<String>,
-}
-
-fn default_every() -> u64 {
-    5
-}
-
-/// `[chores.watch.<name>]`: one thing a host reports as `watch.reported` when it changes. Set
-/// exactly one of `log` and `unit`. Names are unique per host.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WatchCfg {
-    /// A log file (absolute, or `~/…`): not ok while its last non-empty line holds `bad`.
-    #[serde(default)]
-    pub log: Option<String>,
-    /// The text that marks a bad last line of `log`.
-    #[serde(default)]
-    pub bad: Option<String>,
-    /// A systemd user unit: not ok while its ActiveState is `failed`.
-    #[serde(default)]
-    pub unit: Option<String>,
-    /// Only the host with this name reports it; absent, every host that serves the checkout.
-    #[serde(default)]
-    pub on: Option<String>,
-}
 
 const WATCH_LINE: usize = 300;
 
@@ -146,7 +50,7 @@ fn judge_unit(show: &str) -> (bool, String) {
 async fn read_watch(w: &WatchCfg) -> Option<(bool, String)> {
     if let (Some(log), Some(bad)) = (&w.log, &w.bad) {
         use std::io::{Read, Seek, SeekFrom};
-        let mut f = match std::fs::File::open(expand(log)) {
+        let mut f = match std::fs::File::open(crate::tmpdir::expand(log)) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Some((true, String::new()));
@@ -178,40 +82,6 @@ async fn read_watch(w: &WatchCfg) -> Option<(bool, String)> {
             eprintln!("agent-fleet host: watch {unit}: {e:#}");
             None
         }
-    }
-}
-
-impl Config {
-    /// What fleet.toml may not say: an empty command, a zero interval.
-    pub fn check(&self, profiles: &BTreeMap<String, crate::spawn::Profile>) -> Result<(), String> {
-        if let Some(s) = &self.sweep
-            && (s.run.is_empty() || s.every_min == 0)
-        {
-            return Err("[chores.sweep] needs a `run` command and every_min >= 1".into());
-        }
-        for (name, w) in &self.watch {
-            let log_ok = w.log.is_some()
-                && w.unit.is_none()
-                && w.bad.as_ref().is_some_and(|b| !b.is_empty());
-            let unit_ok = w.unit.is_some() && w.log.is_none() && w.bad.is_none();
-            if name.is_empty() || !(log_ok || unit_ok) {
-                return Err(format!(
-                    "[chores.watch.{name}] needs `log` with a non-empty `bad`, or `unit` alone"
-                ));
-            }
-        }
-        if let Some(pr) = self.queue.as_ref().and_then(|q| q.profile.as_ref()) {
-            match profiles.get(pr) {
-                None => return Err(format!("[chores.queue] profile {pr:?} is unknown")),
-                Some(p) if p.cap.is_none() => {
-                    return Err(format!(
-                        "[chores.queue] profile {pr:?} has no `cap`: a queue limit needs a seat count"
-                    ));
-                }
-                _ => {}
-            }
-        }
-        Ok(())
     }
 }
 
@@ -361,7 +231,7 @@ pub fn cooling(s: &State, now: DateTime<Utc>) -> HashSet<String> {
         .filter(|sp| match (sp.result(), sp.answered()) {
             (Some(_), Some(t)) => now - t < COOLDOWN,
             (None, _) if !s.spawn_pending(sp, now) => {
-                let over = now - (sp.since + crate::spawn::REQUEST_MAX_AGE);
+                let over = now - (sp.since + crate::state::REQUEST_MAX_AGE);
                 over >= Duration::zero() && over < COOLDOWN
             }
             _ => false,
@@ -428,7 +298,7 @@ pub fn next(cur: Option<&Slot>, mv: &Move, now: DateTime<Utc>) -> Option<Next> {
             Some(if ok { Next::Done } else { cool(at) })
         }
         (Some(Slot::Requested { at, .. }), Move::Tick) => {
-            let expired = *at + crate::spawn::REQUEST_MAX_AGE;
+            let expired = *at + crate::state::REQUEST_MAX_AGE;
             (now >= expired).then(|| cool(expired))
         }
         (Some(Slot::Cooling { until }), Move::Tick) => (now >= *until).then_some(Next::Slot(None)),
@@ -579,7 +449,7 @@ pub fn classify(screen: &str, hints: &[String]) -> Option<Sight> {
             .iter()
             .any(|h| !h.is_empty() && l.contains(h.as_str()))
     });
-    let text = crate::stuck::queued_text(screen).unwrap_or_default();
+    let text = crate::program::screen::queued_text(screen).unwrap_or_default();
     if busy || hinted || !text.is_empty() {
         return Some(Sight::Unsent { text, busy });
     }
@@ -796,15 +666,6 @@ pub struct Seen {
     watched: Arc<std::sync::Mutex<HashMap<String, (bool, String)>>>,
 }
 
-fn expand(p: &str) -> PathBuf {
-    match p.strip_prefix("~/") {
-        Some(rest) => directories::BaseDirs::new()
-            .map(|d| d.home_dir().join(rest))
-            .unwrap_or_else(|| PathBuf::from(p)),
-        None => PathBuf::from(p),
-    }
-}
-
 async fn keys(host: &Host, pane: &str, ks: &[&str]) -> bool {
     herdr_call(
         &host.cfg.mux,
@@ -844,7 +705,7 @@ pub(crate) async fn nudge(
     seen: &mut Seen,
     now: DateTime<Utc>,
 ) {
-    let prefix = crate::spawn::agent_prefix(&host.cfg.host, &host.cfg.session);
+    let prefix = crate::agent_id::agent_prefix(&host.cfg.host, &host.cfg.session);
     seen.nudgers
         .retain(|(id, session), _| s.agents.get(id).is_some_and(|a| a.session == *session));
     for (id, a) in &s.agents {
@@ -868,7 +729,7 @@ pub(crate) async fn nudge(
             continue;
         };
         // A selection dialog takes an Enter as an answer: never type into one.
-        if crate::stuck::dialog_open(&screen) {
+        if crate::program::screen::dialog_open(&screen) {
             continue;
         }
         let n = seen
@@ -930,20 +791,10 @@ pub(crate) async fn nudge(
 
 /// Spawn what the queue's free seats allow, by running this binary's own `spawn` in the
 /// project checkout, so the queue goes through the same routing, caps and brief as a person.
-/// Whether `gh issue view --json state` says the issue is closed; `None` when it says nothing
-/// usable (the caller then does not spawn).
-fn closed_in(json: &[u8]) -> Option<bool> {
-    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
-    Some(v["state"].as_str()?.eq_ignore_ascii_case("closed"))
-}
-
-/// Whether the entry's issue is closed, asked of `gh` (`AGENT_FLEET_GH` names it), 20 s at most.
+/// Whether the entry's issue is closed, asked of its forge (`AGENT_FLEET_GH` names `gh`).
 async fn issue_closed(e: &Entry, gh: &str) -> Option<bool> {
     let (repo, n) = e.target.split_once('#')?;
-    let mut c = tokio::process::Command::new(gh);
-    c.args(["issue", "view", n, "-R", repo, "--json", "state"]);
-    let out = crate::kill::limited(c, Wait::from_secs(20)).await.ok()?;
-    out.status.success().then(|| closed_in(&out.stdout))?
+    crate::forge::issue_closed(gh, repo, n).await
 }
 
 /// The arguments of the `agent-fleet spawn` that takes one queue entry.
@@ -979,7 +830,7 @@ async fn queue(
     bins: &Bins,
     now: DateTime<Utc>,
 ) {
-    let file = expand(&cfg.file);
+    let file = crate::tmpdir::expand(&cfg.file);
     let text = match std::fs::read_to_string(&file) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
@@ -991,7 +842,12 @@ async fn queue(
     let (live, pending) = issue_sets(s, now);
     let cold = cooling(s, now);
     // An entry in flight or cooling holds its line but not a seat: the next one goes first.
-    let entries = parse_queue(&text, &cfg.aliases);
+    // Its entries name issues, which a repository that is not on GitHub does not have.
+    let mut entries = parse_queue(&text, &cfg.aliases);
+    entries.retain(|e| {
+        let repo = e.target.split_once('#').map_or("", |(r, _)| r);
+        crate::forge::to_ask(repo) == crate::forge::Forge::GitHub
+    });
     let slots = seen
         .slots
         .entry(file.clone())
@@ -1120,6 +976,7 @@ async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
                 .lines()
                 .filter(|l| l.starts_with("removed") || l.starts_with("freed"))
             {
+                let l = crate::cmdline::without_userinfo(l);
                 eprintln!("agent-fleet host: sweep: {l}");
             }
             if !o.status.success() {
@@ -1127,98 +984,12 @@ async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
                     "agent-fleet host: sweep {:?} exited {}: {}",
                     cfg.run,
                     o.status,
-                    String::from_utf8_lossy(&o.stderr).trim()
+                    crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
                 );
             }
         }
         Err(e) => eprintln!("agent-fleet host: sweep {:?}: {e:#}", cfg.run),
     }
-}
-
-/// `gh api graphql` asking after all of `recs` at once: `r<i>` aliases keep the caller's
-/// indexing. `issueOrPullRequest` covers a task's number either way the record was made —
-/// a union takes no field directly, so `state` aliases per fragment and `verdict` reads
-/// whichever came back.
-fn records_query(recs: &[u64]) -> String {
-    let mut q =
-        String::from("query($owner:String!,$name:String!){repository(owner:$owner,name:$name){");
-    for (i, n) in recs.iter().enumerate() {
-        q.push_str(&format!(
-            "r{i}:issueOrPullRequest(number:{n}){{... on Issue{{issueState:state stateReason}} ... on PullRequest{{prState:state}}}}"
-        ));
-    }
-    q.push_str("}}");
-    q
-}
-
-/// The terminal state `node`'s record gives the task: a merged pull request or an issue
-/// closed as completed completes it, anything else closed cancels it, and open — or a
-/// missing or errored node — is no verdict.
-fn verdict(node: &serde_json::Value) -> Option<TaskState> {
-    let state = node["issueState"]
-        .as_str()
-        .or_else(|| node["prState"].as_str())?;
-    match state {
-        "MERGED" => Some(TaskState::Completed),
-        "CLOSED" => Some(if node["stateReason"].as_str() == Some("COMPLETED") {
-            TaskState::Completed
-        } else {
-            TaskState::Canceled
-        }),
-        _ => None,
-    }
-}
-
-/// What `repo`'s records ended as, asked of `gh` (`AGENT_FLEET_GH` names it) in batches.
-/// The answer holds only the records GitHub closed — an open or unknown one leaves its
-/// task alone. One alias's error answers for that record alone; an answer with no
-/// `data.repository` at all is a failed read, never "everything open".
-/// `-f` keeps `owner`/`name` strings: a numeric name must not become an Int variable.
-pub(crate) async fn record_states(
-    gh: &str,
-    repo: &str,
-    recs: &[u64],
-) -> Result<BTreeMap<u64, TaskState>> {
-    let (o, n) = repo.split_once('/').context("repo is owner/name")?;
-    let mut out = BTreeMap::new();
-    for chunk in recs.chunks(50) {
-        let owner = format!("owner={o}");
-        let name = format!("name={n}");
-        let query = format!("query={}", records_query(chunk));
-        let mut c = tokio::process::Command::new(gh);
-        c.args(["api", "graphql", "-f", &owner, "-f", &name, "-f", &query]);
-        let got = crate::kill::limited(c, Wait::from_secs(30))
-            .await
-            .with_context(|| format!("gh api graphql for {repo}"))?;
-        // `gh` prints the response — partial `errors` and all — even when it then exits
-        // nonzero. A record that errored answers null and is left alone; an answer that
-        // holds no `data.repository` at all — a bad query, a dead token — fails the batch.
-        let v: serde_json::Value = serde_json::from_slice(&got.stdout).with_context(|| {
-            format!(
-                "gh api graphql for {repo}: {}",
-                String::from_utf8_lossy(&got.stderr).trim()
-            )
-        })?;
-        if v["data"]["repository"].is_null() {
-            let why = v["errors"]
-                .as_array()
-                .map(|es| {
-                    es.iter()
-                        .filter_map(|e| e["message"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| String::from_utf8_lossy(&got.stderr).trim().to_string());
-            bail!("gh api graphql for {repo}: {why}");
-        }
-        for (i, n) in chunk.iter().enumerate() {
-            if let Some(s) = verdict(&v["data"]["repository"][format!("r{i}")]) {
-                out.insert(*n, s);
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// The one live host that ends `repo`'s record-closed tasks: the first by name of those
@@ -1266,7 +1037,10 @@ async fn close_ended(
         let Some(rec) = record_of(id, t.url.as_deref(), checkouts) else {
             continue;
         };
-        if checkouts.contains_key(&rec.repo) && ends_repo(s, &host.cfg.host, &rec.repo, now) {
+        if checkouts.contains_key(&rec.repo)
+            && ends_repo(s, &host.cfg.host, &rec.repo, now)
+            && crate::forge::to_ask(&rec.repo) == crate::forge::Forge::GitHub
+        {
             by_repo
                 .entry(rec.repo.clone())
                 .or_default()
@@ -1278,7 +1052,7 @@ async fn close_ended(
     let mut ended: Vec<Ended> = Vec::new();
     for (repo, want) in by_repo {
         let recs: Vec<u64> = want.iter().map(|(_, _, r)| r.n).collect();
-        let got = match record_states(gh, &repo, &recs).await {
+        let got = match crate::forge::record_states(gh, &repo, &recs).await {
             Ok(g) => g,
             Err(e) => {
                 eprintln!("agent-fleet host: tasks: {e:#}");
@@ -1424,14 +1198,14 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     {
         let flag = seen.checking.clone();
         let (h, s2, co) = (host.clone(), s.clone(), checkouts.clone());
-        let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+        let gh = crate::forge::program();
         tokio::spawn(async move {
             close_ended(&h, &s2, &co, &gh, now).await;
             flag.store(false, Ordering::SeqCst);
         });
     }
     for (repo, dir) in checkouts {
-        let fc = match crate::spawn::load_in(&dir, host.cfg.config_dir.as_deref()) {
+        let fc = match crate::fleet_config::load_in(&dir, host.cfg.config_dir.as_deref()) {
             Ok((fc, _)) => fc,
             Err(e) => {
                 eprintln!("agent-fleet host: chores: {repo}: {e:#}");
@@ -1461,9 +1235,9 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             });
             // One spawn per pass: a hung `spawn` must not hold the host's loop for long.
             let seats = free.min(1);
-            match std::env::current_exe() {
+            match crate::cmdline::this_exe() {
                 Ok(exe) => {
-                    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+                    let gh = crate::forge::program();
                     queue(s, q, seats, &dir, seen, &Bins { exe, gh }, now).await;
                 }
                 Err(e) => eprintln!("agent-fleet host: queue: no own binary to spawn with: {e}"),
@@ -1520,7 +1294,11 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
                 let (running, key) = (seen.sweeping.clone(), repo.clone());
                 let (sw, dir) = (sw.clone(), dir.clone());
                 tokio::spawn(async move {
-                    let extra = sw.also.iter().map(|d| expand(d)).collect::<Vec<_>>();
+                    let extra = sw
+                        .also
+                        .iter()
+                        .map(|d| crate::tmpdir::expand(d))
+                        .collect::<Vec<_>>();
                     sweep(sw.clone(), dir).await;
                     for d in extra {
                         sweep(sw.clone(), d).await;
@@ -1537,6 +1315,13 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pr_form_of_a_forge_that_numbers_apart_is_no_queue_entry() {
+        let aliases = BTreeMap::from([("app-".to_string(), "team/app".to_string())]);
+        assert!(!is_target("team/app#pr2"));
+        assert_eq!(alias_target("app-pr2", &aliases), None);
+    }
 
     fn t(min: i64) -> DateTime<Utc> {
         "2026-11-21T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
@@ -1595,7 +1380,8 @@ mod tests {
 
     #[test]
     fn sweep_also_lists_more_checkouts() {
-        let c: Config = toml::from_str("[sweep]\nrun = [\"x\"]\nalso = [\"/a\", \"~/b\"]").unwrap();
+        let c: crate::fleet_config::ChoresConfig =
+            toml::from_str("[sweep]\nrun = [\"x\"]\nalso = [\"/a\", \"~/b\"]").unwrap();
         assert_eq!(c.sweep.unwrap().also, ["/a", "~/b"]);
     }
 
@@ -1612,7 +1398,11 @@ mod tests {
 
     #[test]
     fn a_watch_names_a_log_with_bad_or_a_unit_alone() {
-        let c = |t: &str| toml::from_str::<Config>(t).unwrap().check(&BTreeMap::new());
+        let c = |t: &str| {
+            toml::from_str::<crate::fleet_config::ChoresConfig>(t)
+                .unwrap()
+                .check(&BTreeMap::new())
+        };
         assert!(c("[watch.a]\nlog = \"~/x.log\"\nbad = \"refused\"").is_ok());
         assert!(c("[watch.a]\nunit = \"u\"").is_ok());
         assert!(c("[watch.a]\nlog = \"x\"").is_err());
@@ -1696,7 +1486,9 @@ mod tests {
             worktree: None,
             replaces: None,
             handoff: None,
+            takes_name: None,
             in_place: false,
+            mcp: Vec::new(),
             why: String::new(),
         };
         let mut st = State::default();
@@ -1714,14 +1506,6 @@ mod tests {
         let h = holders(&st, t(0));
         let names: Vec<&str> = h.iter().map(|s| s.request.name.as_str()).collect();
         assert_eq!(names, ["fresh", "other"]);
-    }
-
-    #[test]
-    fn closed_issue_is_read_from_gh_state_and_unknown_is_not_closed() {
-        assert_eq!(closed_in(br#"{"state":"CLOSED"}"#), Some(true));
-        assert_eq!(closed_in(br#"{"state":"OPEN"}"#), Some(false));
-        assert_eq!(closed_in(b"{}"), None);
-        assert_eq!(closed_in(b"not json"), None);
     }
 
     #[test]
@@ -1777,7 +1561,9 @@ mod tests {
                 worktree: None,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 in_place: false,
+                mcp: Vec::new(),
                 why: String::new(),
             };
             crate::state::Spawn::requested(req, String::new(), String::new(), t(since))
@@ -1995,12 +1781,18 @@ mod tests {
 
     #[test]
     fn config_needs_a_capped_known_profile() {
-        let c: Config = toml::from_str("[queue]\nfile = \"q\"\nprofile = \"d\"").unwrap();
+        let c: crate::fleet_config::ChoresConfig =
+            toml::from_str("[queue]\nfile = \"q\"\nprofile = \"d\"").unwrap();
         assert!(c.check(&BTreeMap::new()).unwrap_err().contains("unknown"));
-        let s: Config = toml::from_str("[sweep]\nrun = []").unwrap();
+        let s: crate::fleet_config::ChoresConfig = toml::from_str("[sweep]\nrun = []").unwrap();
         assert!(s.check(&BTreeMap::new()).is_err());
-        assert!(toml::from_str::<Config>("[sweep]\nrun = [\"x\"]\nbogus = 1").is_err());
-        let h: Config = toml::from_str(
+        assert!(
+            toml::from_str::<crate::fleet_config::ChoresConfig>(
+                "[sweep]\nrun = [\"x\"]\nbogus = 1"
+            )
+            .is_err()
+        );
+        let h: crate::fleet_config::ChoresConfig = toml::from_str(
             "[queue]\nfile = \"q\"\nprofile = \"d\"\non = \"a\"\nspawn_host = \"b\"\n[sweep]\nrun = [\"x\"]\non = \"a\"",
         )
         .unwrap();
@@ -2184,101 +1976,6 @@ mod tests {
     }
 
     #[test]
-    fn a_records_query_asks_every_record_of_one_repository() {
-        let q = records_query(&[3, 7, 8]);
-        assert_eq!(
-            q,
-            "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){\
-             r0:issueOrPullRequest(number:3){... on Issue{issueState:state stateReason} ... on PullRequest{prState:state}}\
-             r1:issueOrPullRequest(number:7){... on Issue{issueState:state stateReason} ... on PullRequest{prState:state}}\
-             r2:issueOrPullRequest(number:8){... on Issue{issueState:state stateReason} ... on PullRequest{prState:state}}}}"
-        );
-    }
-
-    #[test]
-    fn a_closed_record_is_completed_when_it_says_done_and_canceled_else() {
-        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
-        assert_eq!(
-            verdict(&v(r#"{"issueState":"CLOSED","stateReason":"COMPLETED"}"#)),
-            Some(TaskState::Completed)
-        );
-        for reason in ["\"NOT_PLANNED\"", "\"DUPLICATE\"", "\"REOPENED\"", "null"] {
-            assert_eq!(
-                verdict(&v(&format!(
-                    r#"{{"issueState":"CLOSED","stateReason":{reason}}}"#
-                ))),
-                Some(TaskState::Canceled),
-                "{reason}"
-            );
-        }
-        assert_eq!(
-            verdict(&v(r#"{"issueState":"OPEN","stateReason":null}"#)),
-            None
-        );
-        assert_eq!(
-            verdict(&v(r#"{"prState":"MERGED"}"#)),
-            Some(TaskState::Completed)
-        );
-        assert_eq!(
-            verdict(&v(r#"{"prState":"CLOSED"}"#)),
-            Some(TaskState::Canceled)
-        );
-        assert_eq!(verdict(&v(r#"{"prState":"OPEN"}"#)), None);
-        assert_eq!(verdict(&v("null")), None, "a record GitHub does not know");
-    }
-
-    #[tokio::test]
-    async fn one_bad_record_fails_only_itself() {
-        // `gh` exits nonzero over a per-field `errors` list yet still prints the data that
-        // answered: the good alias's verdict lands, the bad one is left alone (#785).
-        let dir = tempfile::tempdir().unwrap();
-        let gh = dir.path().join("gh");
-        crate::write_script(
-            &gh,
-            concat!(
-                "#!/bin/sh\nprintf '%s ' \"$@\" > \"$0.args\"\nprintf '%s' '{\"data\":{\"repository\":{",
-                "\"r0\":{\"issueState\":\"CLOSED\",\"stateReason\":\"COMPLETED\"},",
-                "\"r1\":null}},",
-                "\"errors\":[{\"message\":\"Could not resolve\"}]}'\nexit 1\n"
-            ),
-        );
-        let got = record_states(gh.to_str().unwrap(), "o/p", &[1, 2])
-            .await
-            .unwrap();
-        assert_eq!(got.get(&1), Some(&TaskState::Completed));
-        assert_eq!(got.get(&2), None);
-        // `-f` keeps owner/name strings: a numeric repo name must stay a String variable.
-        let args = std::fs::read_to_string(dir.path().join("gh.args")).unwrap();
-        assert!(args.contains("-f owner=o"), "{args}");
-        assert!(args.contains("-f name=p"), "{args}");
-        assert!(!args.contains("-F "), "{args}");
-        let bad = dir.path().join("gh-bad");
-        crate::write_script(&bad, "#!/bin/sh\necho 'boom' >&2\nexit 1\n");
-        assert!(
-            record_states(bad.to_str().unwrap(), "o/p", &[1])
-                .await
-                .is_err()
-        );
-        // A response that holds no `data.repository` — a bad query, a dead token — is a
-        // failed read, never "everything open".
-        let erronly = dir.path().join("gh-erronly");
-        crate::write_script(
-            &erronly,
-            concat!(
-                "#!/bin/sh\nprintf '%s' '{\"errors\":[{\"message\":",
-                "\"Cannot make selections on issueOrPullRequest\"}]}'\nexit 1\n"
-            ),
-        );
-        let err = record_states(erronly.to_str().unwrap(), "o/p", &[1])
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("issueOrPullRequest"),
-            "the GraphQL error surfaces: {err:#}"
-        );
-    }
-
-    #[test]
     fn the_first_live_serving_host_writes() {
         let now = t(0);
         let host = |name: &str, repos: &[&str], ago: i64| {
@@ -2341,12 +2038,18 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: vec!["o/p".into()],
+                numbers_apart: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,
                 behind_since: None,
                 renames: None,
+                succeeds: None,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: None,
+                with_cleanup: None,
+                programs: None,
             })),
         ))
         .await
@@ -2419,9 +2122,12 @@ mod tests {
             checkouts: BTreeMap::new(),
             config_dir: None,
             locks: Vec::new(),
+            heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,
+            scratch: None,
         };
         let host = Arc::new(Host::new(
             cfg,

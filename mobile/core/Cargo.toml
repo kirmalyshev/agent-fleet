@@ -1,0 +1,29 @@
+[package]
+name = "agent-fleet-phone"
+version = "0.1.1"
+edition = "2024"
+license = "MIT"
+description = "The phone's side of agent-fleet: pairing, the encrypted connection, the loopback forwarder."
+publish = false
+
+[dependencies]
+# The hub's own version and features (Cargo.toml at the root).
+snow = { version = "0.10.3", default-features = false, features = ["std", "default-resolver", "use-curve25519", "use-chacha20poly1305", "use-blake2", "use-getrandom"] }
+getrandom = "0.4"
+subtle = "2"
+zeroize = "1.9"
+httparse = "1.10"
+keyring-core = "1.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1.55", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["protected"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.55", features = ["rt-multi-thread"] }

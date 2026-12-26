@@ -16,12 +16,11 @@ async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<Stri
     let sock = std::env::var_os("HERDR_SOCKET_PATH")
         .map(mux::Mux::herdr)
         .ok_or("this is no herdr pane: HERDR_SOCKET_PATH is unset")?;
-    // Without HERDR_SESSION the caller is in herdr's default session, as `kill` reads it (#762).
-    let here = std::env::var("HERDR_SESSION").unwrap_or_else(|_| "default".into());
+    let here = agent_id::session_here(|k| std::env::var(k).ok()).ok_or("this is no herdr pane")?;
     if here != session {
         return Err(format!("it runs in herdr session {session}, not {here}"));
     }
-    let info = host::herdr_call(&sock, "pane.process_info", json!({ "pane_id": pane }))
+    let info = mux::herdr_call(&sock, "pane.process_info", json!({ "pane_id": pane }))
         .await
         .map_err(|e| format!("{e:#}"))?;
     let shell = info["process_info"]["shell_pid"]
@@ -31,11 +30,11 @@ async fn handoff_shells(state: &State, agent: &str, me: &str) -> Result<Vec<Stri
 }
 
 /// The tree `handoff --worktree`/`--fresh` asks for (#779); clap refuses both together.
-fn handoff_tree_of(worktree: Option<&str>, fresh: bool) -> spawn::Tree {
+fn handoff_tree_of(worktree: Option<&str>, fresh: bool) -> crate::handoff::Tree {
     match (worktree, fresh) {
-        (Some(p), _) => spawn::Tree::At(p.to_string()),
-        (None, true) => spawn::Tree::Fresh,
-        (None, false) => spawn::Tree::Recorded,
+        (Some(p), _) => crate::handoff::Tree::At(p.to_string()),
+        (None, true) => crate::handoff::Tree::Fresh,
+        (None, false) => crate::handoff::Tree::Recorded,
     }
 }
 
@@ -46,6 +45,11 @@ fn holds(state: Option<&State>, task: &str, agent: &str) -> bool {
         .is_some_and(|t| t.owner() == Some(agent))
 }
 
+/// The `task.state` that closed `task`, which a claim of it names.
+fn finished_by(state: &State, task: &str) -> Option<String> {
+    state.tasks.get(task)?.terminal().map(str::to_string)
+}
+
 /// Whether the waiting spawn CLI may still assign `task` for a host older than #376. A finished
 /// task is not unowned work: assigning it would be an unintended reclaim.
 fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
@@ -54,6 +58,109 @@ fn spawn_fallback_may_assign(state: Option<&State>, task: &str) -> bool {
             .get(task)
             .is_none_or(|t| !t.state().is_terminal() && t.owner().is_none())
     })
+}
+
+/// `repo sample [owner/repo]` (#1902): the spawn that has one of the person's agents write or
+/// improve the repository's scripts, after saying what it starts. `None`: nothing to start.
+pub(crate) async fn sample_agent(
+    ctx: &Ctx,
+    repo: Option<String>,
+    profile: Option<String>,
+    yes: bool,
+) -> Result<Option<Cmd>> {
+    let repo = match repo {
+        Some(r) => r,
+        None => {
+            let cwd = std::env::current_dir()?;
+            scan::repo_of(&cwd.to_string_lossy())
+                .await
+                .and_then(|top| crate::fleet_config::slug_of(std::path::Path::new(&top)))
+                .context("not in a checkout with an origin remote: name the repository")?
+        }
+    };
+    let name = crate::repo_scripts::sample_name(&repo);
+    let (cfg, _) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
+    let (state, note) = caps_state(ctx).await?;
+    if let Some(n) = note {
+        eprintln!("agent-fleet: {n}");
+    }
+    if let Some(agent) = crate::repo_scripts::sample_open(&state, &repo, Utc::now()) {
+        println!("{agent} is already on {repo}'s scripts");
+        return Ok(None);
+    }
+    let issue = crate::brief::Issue {
+        repo: repo.clone(),
+        title: "fleet scripts".into(),
+        labels: Vec::new(),
+    };
+    let overrides = spawn::Overrides {
+        profile: profile.as_deref(),
+        host: None,
+        level: None,
+    };
+    let d = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name())?;
+    println!(
+        "Starting an agent on {repo}: {} (profile {}) on {}. It analyses read-only, reports and \
+         proposes; it builds only what the owner accepts, in a draft pull request.",
+        cfg.profiles[&d.profile].kind, d.profile, d.host
+    );
+    if !yes {
+        use std::io::{IsTerminal, Write};
+        if !std::io::stdin().is_terminal() {
+            bail!("not a terminal to ask in: pass --yes to start it");
+        }
+        print!("Start it? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut said = String::new();
+        std::io::stdin().read_line(&mut said)?;
+        if !matches!(said.trim(), "y" | "Y" | "yes") {
+            return Ok(None);
+        }
+    }
+    // One file for a repository, written anew each time.
+    let brief = ctx.paths.dir.join(format!("{name}.md"));
+    std::fs::create_dir_all(&ctx.paths.dir)?;
+    let me = ctx.me().await?.id;
+    std::fs::write(&brief, sample_brief(&repo, &me))
+        .with_context(|| format!("write {}", brief.display()))?;
+    let brief = brief.to_string_lossy().into_owned();
+    Ok(Some(sample_spawn(
+        &repo, &name, &brief, &d.profile, &d.host,
+    )?))
+}
+
+/// The brief that goes to the agent: the one in the binary, for `repo`, reporting to `lead`. A
+/// result left on the agent's own screen reaches nobody.
+fn sample_brief(repo: &str, lead: &str) -> String {
+    format!(
+        "Repository: {repo}\n\n{}\nSend your report and proposals:\n`agent-fleet tell {lead} ASK {repo} \
+         \"<the owner's yes is needed: report, then numbered proposals>\"`\nWhen you are done, send \
+         the result (the pull request's link, or in one line why there is none):\n`agent-fleet tell {lead} DONE {repo} \"<result>\"`\n",
+        crate::repo_scripts::BRIEF
+    )
+}
+
+/// The `spawn` that `repo sample` runs.
+/// `profile` and `host` are what the person agreed to: the spawn decides neither again.
+fn sample_spawn(repo: &str, name: &str, brief: &str, profile: &str, host: &str) -> Result<Cmd> {
+    // `--no-queue`: a queued retry would run `repo sample` again, not the spawn.
+    let args = [
+        "agent-fleet",
+        "spawn",
+        repo,
+        "--title",
+        "fleet scripts",
+        "--name",
+        name,
+        "--brief",
+        brief,
+        "--profile",
+        profile,
+        "--host",
+        host,
+        "--no-queue",
+    ];
+    Ok(Cli::try_parse_from(args)?.cmd)
 }
 
 /// The `spawn.requested` of a spawn; `queued` is the entry it retries, its `re`.
@@ -84,10 +191,98 @@ fn unqueue_report(s: &State, id: &str, target: &str) -> Result<String> {
     }
 }
 
+/// The PR `--reviews` names.
+fn reviewed_pr(target: &str) -> Result<(String, u64)> {
+    match spawn::parse_target(target)? {
+        (slug, Some(pr)) => Ok((slug, pr)),
+        _ => bail!("--reviews takes <owner/repo>#<pr>, not {target}"),
+    }
+}
+
+/// Why `by` cannot start `agent` as the reviewer of the PR, checked before the spawn is written
+/// (#1268); `None` when it can.
+fn review_spawn_refused(s: &State, slug: &str, pr: u64, agent: &str, by: &str) -> Option<String> {
+    if !s.lead_or_root(by) {
+        return Some(format!(
+            "{by} is no lead or root; ask your lead or the root to run this spawn"
+        ));
+    }
+    if s.pr_ended(&State::verdict_key(slug, pr)) {
+        return Some("the PR is merged or closed".into());
+    }
+    s.open_pr(slug, pr)
+        .and_then(|o| crate::pr_lifecycle::naming_refused(o, agent, by))
+        .map(|why| format!("{why}; start another agent with --name"))
+}
+
+/// Who a `--reviews` spawn is written as. It names the PR's reviewer, so in a herdr pane it is the
+/// pane's own agent, as for `agent-fleet reviewer` (#1268). The host's retry of a queued spawn is
+/// written as its requester instead, whatever pane the host runs in: that requester was pinned
+/// when the spawn was queued, and the retry must be exactly the entry's command.
+async fn reviews_writer(ctx: &Ctx, state: &State, queued: Option<&str>) -> Result<Actor> {
+    let Some(id) = queued else {
+        return ctx.pane_pinned_me().await;
+    };
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    match state.queued.get(id) {
+        Some(q) if q.phase.open() && queued::retry_args(id, q) == given => ctx.me().await,
+        _ => bail!("--queued {id} is not the retry of a queued --reviews spawn"),
+    }
+}
+
+/// The agent name a spawn without `--name` gets.
+///
+/// A domain lead is named for its job, the title's words: no profile prefix and no issue number,
+/// both of which change while the job stays (#1356).
+fn default_name(
+    level: Level,
+    prefix: &str,
+    issue: Option<u64>,
+    reviews: Option<&(String, u64)>,
+    title: &str,
+) -> String {
+    if level == Level::DomainLead {
+        return crate::brief::title_slug(title, 32);
+    }
+    match (issue, reviews) {
+        (Some(n), _) => format!("{prefix}{n}"),
+        (None, Some((_, pr))) => format!("{prefix}rv{pr}"),
+        // herdr caps an agent name at 32 characters.
+        (None, None) => format!(
+            "{prefix}{}",
+            crate::brief::title_slug(title, 32usize.saturating_sub(prefix.len()))
+        ),
+    }
+}
+
+/// What a reviewer started with `--reviews` is told after the ordinary brief, which is written
+/// for an implementer.
+fn review_brief(slug: &str, pr: u64) -> String {
+    format!(
+        "## You review {slug}#{pr}\n\n\
+         You are the named reviewer of this pull request, at its head and every later one. This \
+         section goes before anything above that says to change code.\n\n\
+         - Read the diff at the PR's head. Change, commit, push and merge nothing.\n\
+         - Post your findings as a comment on the PR.\n\
+         - `agent-fleet review-posted {slug}#{pr} <full head sha> <number of findings>`\n\
+         - `agent-fleet verdict {slug}#{pr} READY|CHANGES <full head sha>`\n\
+         - After CHANGES, review the next head the same way.\n"
+    )
+}
+
+/// The state a spawn checks caps, quotas and "already up" against. With none it is refused: an
+/// empty fleet passes every one of them.
+pub(crate) async fn caps_state(ctx: &Ctx) -> Result<(State, Option<String>)> {
+    ctx.snapshot_state().await.context(
+        "spawn refused: no state of the fleet, so caps, quotas and agents already up cannot be checked; run it again when the hub answers",
+    )
+}
+
 pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     let Cmd::Spawn {
         target,
         title,
+        reviews,
         scope,
         name,
         branch,
@@ -99,7 +294,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         expect,
         set,
         dry_run,
+        goal,
         no_wait,
+        mcp,
         no_queue,
         queued,
     } = &ctx.cli.cmd
@@ -107,51 +304,108 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         unreachable!()
     };
     let (repo, issue_n) = spawn::parse_target(target)?;
+    let reviews = reviews.as_deref().map(reviewed_pr).transpose()?;
+    if let Some((slug, pr)) = &reviews
+        && issue_n.is_some()
+    {
+        bail!(
+            "--reviews {slug}#{pr} takes a target with no issue: `agent-fleet spawn {repo} --reviews {slug}#{pr}`"
+        );
+    }
+    // A reviewer needs no --title: the PR says what the work is.
+    let title = &title.clone().or_else(|| {
+        reviews
+            .as_ref()
+            .map(|(slug, pr)| format!("review {slug}#{pr}"))
+    });
     let issue = match (issue_n, title) {
         (Some(_), Some(_)) => bail!("--title is for a target with no issue"),
-        (Some(n), None) => spawn::gh_issue(&repo, n).await?,
-        (None, Some(t)) => spawn::Issue {
+        (Some(n), None) => crate::brief::gh_issue(&repo, n).await?,
+        (None, Some(t)) => crate::brief::Issue {
             repo: repo.clone(),
             title: t.clone(),
             labels: Vec::new(),
         },
         (None, None) => bail!("{repo} names no issue: say what the work is with --title"),
     };
-    let (cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &repo)?;
-    // With no fleet state, caps and quotas are consulted as empty — say so.
-    let (state, note) = ctx.snapshot_state().await.unwrap_or_else(|e| {
-        (
-            State::default(),
-            Some(format!(
-                "no fleet state ({e:#}); caps and quotas not consulted"
-            )),
-        )
-    });
+    if let Some((slug, _)) = &reviews {
+        crate::forge::require_github(slug)?;
+    }
+    let (mut cfg, cfg_dir) = crate::fleet_config::find_for(&ctx.cli.instance, &repo)?;
+    if reviews.is_some() {
+        // A reviewer drains the review backlog, so the backlog never holds one (#565).
+        cfg.review.max_waiting = None;
+    }
+    let (state, note) = caps_state(ctx).await?;
     if let Some(n) = note {
         eprintln!("agent-fleet: {n}");
     }
-    let d = match spawn::decide(
-        &cfg,
-        &issue,
-        &spawn::Overrides {
-            profile: profile.as_deref(),
-            host: host.as_deref(),
-            level: *level,
-        },
-        &state,
-        &ctx.host_name(),
-    ) {
+    let profile = profile
+        .as_deref()
+        .or_else(|| reviews.is_some().then_some("reviewer"));
+    if reviews.is_some()
+        && let Some(p) = profile
+        && !cfg.profiles.contains_key(p)
+    {
+        bail!(
+            "fleet.toml has no profile `{p}` to start the reviewer with; name one with --profile"
+        );
+    }
+    let me = match &reviews {
+        Some(_) => Ok(reviews_writer(ctx, &state, queued.as_deref()).await?),
+        None => ctx.me().await,
+    };
+    let overrides = spawn::Overrides {
+        profile,
+        host: host.as_deref(),
+        level: *level,
+    };
+    let decided = spawn::decide(&cfg, &issue, &overrides, &state, &ctx.host_name());
+    // Before anything is written, a queue entry included: a review that would not count starts no
+    // agent (#1268). Over the limits there is no decision yet, so the one an empty fleet would get
+    // stands in for it.
+    let unlimited = match &decided {
+        Err(e) if e.downcast_ref::<spawn::OverLimits>().is_some() => spawn::decide(
+            &cfg,
+            &issue,
+            &overrides,
+            &State::default(),
+            &ctx.host_name(),
+        )
+        .ok(),
+        _ => None,
+    };
+    if let Some(d) = decided.as_ref().ok().or(unlimited.as_ref()) {
+        if let (Some((slug, pr)), Ok(me)) = (&reviews, &me) {
+            let prefix = &cfg.profiles[&d.profile].prefix;
+            let name = name.clone().unwrap_or_else(|| {
+                default_name(d.level, prefix, issue_n, reviews.as_ref(), &issue.title)
+            });
+            let agent = format!("agent:{}/{}/{name}", d.host, cfg.session);
+            if let Some(why) = review_spawn_refused(&state, slug, *pr, &agent, &me.id) {
+                bail!("--reviews {slug}#{pr} refused: {why}");
+            }
+        } else if issue_n.is_none()
+            && let Some(why) =
+                crate::fleet_config::uncounted_review(&repo, &issue.title, &d.profile)
+        {
+            bail!("{why}");
+        }
+    }
+    let d = match decided {
         Ok(d) => d,
+        // Queued already: it waits for the multiplexer, as it waits for room.
+        Err(e) if e.downcast_ref::<spawn::CannotStart>().is_some() && queued.is_some() => {
+            eprintln!("{e:#}");
+            std::process::exit(queued::EXIT_CANNOT_START);
+        }
         Err(e) if e.downcast_ref::<spawn::OverLimits>().is_some() && !*dry_run => {
             if *no_queue {
                 eprintln!("agent-fleet: {e:#}");
                 std::process::exit(queued::EXIT_OVER_LIMITS);
             }
             // Kept, not lost (#374): this host retries it until the limits allow.
-            let me = ctx
-                .me()
-                .await
-                .map_err(|m| anyhow::anyhow!("{e:#}; not queued: {m:#}"))?;
+            let me = me.map_err(|m| anyhow::anyhow!("{e:#}; not queued: {m:#}"))?;
             let target_ref = match issue_n {
                 Some(n) => format!("{repo}#{n}"),
                 None => repo.clone(),
@@ -188,7 +442,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 reason: reason.clone(),
             });
             let id = ctx
-                .write(Envelope::new(me, spawn::task_project(&repo), body))
+                .write(Envelope::new(me, state::task_project(&repo), body))
                 .await?;
             let place = ctx
                 .client()?
@@ -206,24 +460,29 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         Err(e) => return Err(e),
     };
     let prof = &cfg.profiles[&d.profile];
+    spawn::check_mcp_kind(&d.profile, &prof.kind, mcp)?;
     // A lead writes no code — it reads, routes and merges — so it runs in the host's
     // own checkout of the repo: --in-place asks for that outright, and --branch (which
     // conflicts with it) is a lead's opt-out back to a worktree.
     let in_place_flag = *in_place;
     let in_place = spawn::in_place(in_place_flag, branch, d.level);
-    let name = name.clone().unwrap_or_else(|| match issue_n {
-        Some(n) => format!("{}{n}", prof.prefix),
-        // herdr caps an agent name at 32 characters.
-        None => format!(
-            "{}{}",
-            prof.prefix,
-            spawn::title_slug(&issue.title, 32usize.saturating_sub(prof.prefix.len()))
-        ),
+    let name = name.clone().unwrap_or_else(|| {
+        default_name(
+            d.level,
+            &prof.prefix,
+            issue_n,
+            reviews.as_ref(),
+            &issue.title,
+        )
     });
-    if let Some(why) = spawn::name_problem(&name) {
+    if let Some(why) = crate::state::name_problem(&name) {
         bail!("{why}");
     }
-    let handmade_review = spawn::handmade_review_note(&cfg, &name, &issue.title, &d.profile);
+    // A reviewer that --reviews names counts, so the warning is not for it.
+    let handmade_review = reviews
+        .is_none()
+        .then(|| crate::fleet_config::handmade_review_note(&cfg, &name, &issue.title, &d.profile))
+        .flatten();
     let branch_given = branch.is_some();
     let branch = branch.clone().unwrap_or_else(|| name.clone());
     let agent = format!("agent:{}/{}/{name}", d.host, cfg.session);
@@ -238,15 +497,14 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     {
         bail!("a spawn for {agent} is already pending");
     }
-    let me = ctx.me().await;
     let lead = match &me {
         Ok(a) => a.id.clone(),
         Err(_) if *dry_run => "?".into(),
         Err(e) => return Err(anyhow::anyhow!("{e:#}")),
     };
     let task = match issue_n {
-        Some(n) => spawn::task_id(&repo, n),
-        None => spawn::title_task_id(&repo, &name),
+        Some(n) => crate::state::task_id(&repo, n),
+        None => crate::brief::title_task_id(&repo, &name),
     };
     let target_ref = match issue_n {
         Some(n) => format!("{repo}#{n}"),
@@ -269,25 +527,60 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         ("SCOPE", scope.as_deref().unwrap_or("")),
         ("HOST", d.host.as_str()),
         ("LEVEL", &d.level.to_string()),
-        ("LEAD", &spawn::lead_name(&state, &lead)),
+        ("LEAD", &crate::handoff::lead_name(&state, &lead)),
         ("HANDOFF", ""),
     ] {
         vals.insert(k.into(), v.to_string());
     }
     let src = std::fs::read_to_string(cfg_dir.join(&cfg.brief))
         .with_context(|| format!("read {}", cfg_dir.join(&cfg.brief).display()))?;
-    let brief = spawn::render(spawn::brief_body(&src), &vals)?;
-    let machine = spawn::machine_dir(&ctx.cli.instance)
+    let brief = crate::brief::render(crate::brief::brief_body(&src), &vals)?;
+    let machine = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
+    let brief = match &reviews {
+        Some((slug, pr)) => format!("{brief}\n{}", review_brief(slug, *pr)),
+        None => brief,
+    };
     let brief = match brief_file {
         Some(f) => {
             std::fs::read_to_string(f).with_context(|| format!("read brief {}", f.display()))?
         }
         None => setup::brief_for(d.level, brief, &machine)?,
     };
+    // Said after a brief of the spawner's own too: it may not know.
+    let brief = match crate::forge::to_ask(&repo) {
+        crate::forge::Forge::None if d.level != Level::RootCoordinator => {
+            format!("{brief}\n\n{}", crate::brief::no_forge(d.level, &branch))
+        }
+        _ => brief,
+    };
     if brief.trim().is_empty() {
         bail!("the brief is empty");
     }
+    // What the spawner wrote itself: the scope, or a whole brief file (#1750).
+    let written = brief_file
+        .as_ref()
+        .map_or_else(|| scope.as_deref().unwrap_or(""), |_| brief.as_str());
+    if d.level == Level::Implementer && sends_to_the_operator(written) {
+        eprintln!(
+            "agent-fleet: warning: your brief tells {name} to ask the operator; an implementer's question goes to its lead. Write \"bring it to me\""
+        );
+    }
+    // The work's goal stands first in the brief: a lead cannot confirm words it has not read.
+    let work_goal = (goal.as_deref().map(super::goals::goal_id))
+        // A caller with no name has no goal to pass on; the spawn says so further down.
+        .or_else(|| {
+            me.as_ref()
+                .ok()
+                .and_then(|a| super::goals::inherited(&state, &a.id))
+        });
+    let brief = match &work_goal {
+        Some(g) => {
+            let lead = matches!(d.level, Level::DomainLead | Level::ImplementationLead);
+            super::goals::brief_head(&state, g, lead)? + &brief
+        }
+        None => brief,
+    };
     if *dry_run {
         println!("spawn {target_ref} \"{}\"", issue.title);
         println!("rule      {}", d.why);
@@ -309,6 +602,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         println!("level     {}", d.level);
         println!("lead      {lead}");
         println!("task      {task}");
+        if let Some((slug, pr)) = &reviews {
+            println!("review    named the reviewer of {slug}#{pr}");
+        }
         if let Some(note) = &handmade_review {
             println!("review    {note}");
         }
@@ -331,13 +627,16 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         "spawn {target_ref} → {} ({}) on {} as {name} · {}",
         d.profile, prof.kind, d.host, d.why
     );
+    if let Some(why) = crate::spawn::session_refused(&state, &d.host, &cfg.session) {
+        bail!(why);
+    }
     let me = me.map_err(|e| anyhow::anyhow!("{e:#}"))?;
     // A queue retry that runs twice (its claim went stale with the hub unreachable)
     // repeats the task writes below; only the first request counts.
     if !state.tasks.contains_key(&task) {
         let created = Envelope::new(
             me.clone(),
-            spawn::task_project(&repo),
+            state::task_project(&repo),
             Known::TaskCreated(TaskCreated {
                 title: issue.title.clone(),
                 url: issue_n.map(|n| format!("https://github.com/{repo}/issues/{n}")),
@@ -348,7 +647,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
     // What the waiting CLI may still need to assign with (a host older than #376).
     let assign = Envelope::new(
         me.clone(),
-        spawn::task_project(&repo),
+        state::task_project(&repo),
         Known::TaskAssigned(TaskAssigned {
             expect: Some(expect),
             agent: agent.clone(),
@@ -368,22 +667,54 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         profile: d.profile.clone(),
         brief,
         level: Some(d.level),
-        lead: Some(lead),
+        // The root coordinator reports to nobody, also when a person's shell started it.
+        lead: (d.level != Level::RootCoordinator).then_some(lead),
         worktree: None,
         replaces: None,
         handoff: None,
+        takes_name: None,
         in_place,
         expect: Some(expect),
+        mcp: mcp.clone(),
         why: d.why.clone(),
     };
-    let request = spawn_request(me, &ctx.cli.project, req, queued.as_deref());
+    // An earlier run of this name may have left its task finished; this one opens it again.
+    let reopens = issue_n
+        .is_none()
+        .then(|| finished_by(&state, &task))
+        .flatten();
+    let request = spawn_request(me.clone(), &ctx.cli.project, req, queued.as_deref());
     let id = ctx.write(request).await?;
     if let Some(note) = &handmade_review {
         eprintln!("warning: {note}");
     }
+    // Named once the agent is up, so a failed spawn replaces no earlier naming; with --no-wait
+    // there is no later moment to do it.
+    let waited = if *no_wait {
+        Ok(())
+    } else {
+        spawn::wait_result(&ctx.client()?, &id).await
+    };
+    if let (Some((slug, pr)), Ok(())) = (&reviews, &waited)
+        && let Err(e) =
+            super::merges::write_naming(ctx, me.clone(), slug, *pr, agent_id.clone()).await
+    {
+        eprintln!(
+            "warning: {agent_id} is not named the reviewer of {slug}#{pr}, so its verdict will not count: {e:#}; run `agent-fleet reviewer {slug}#{pr} {agent_id}`"
+        );
+    }
+    // Queued, failed or not waited for: the goal is not set, and nothing else would say so.
+    if (*no_wait || waited.is_err())
+        && let Some(g) = &work_goal
+    {
+        eprintln!(
+            "agent-fleet: {g} is not set on {task}; once {agent_id} is up: \
+             `agent-fleet task add {task} --to {agent_id} --goal {g}`"
+        );
+    }
+    waited?;
     // The host assigns the task on an ok `spawn.result`, issue or not (#376).
     if !no_wait {
-        spawn::wait_result(&ctx.client()?, &id).await?;
         // The host only logs a failed assignment: say it here, where someone reads it.
         // An unowned open task is assigned here, for a host older than #376; a 409 then
         // means the host did it after all.
@@ -402,7 +733,17 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
                 .and_then(|t| t.owner().map(str::to_string))
         });
         let may_assign = spawn_fallback_may_assign(state.as_ref(), &task);
+        // Still closed as it was before the request: not one this agent has finished since.
+        let reopens = reopens
+            .filter(|t| state.as_ref().and_then(|s| finished_by(s, &task)).as_ref() == Some(t));
         match owner.as_deref() {
+            _ if reopens.is_some() => {
+                let claim = assign.clone().re(reopens.unwrap_or_default());
+                match ctx.client()?.write_exclusive(&claim).await {
+                    Ok(_) => println!("task.assigned {task} (opened again)"),
+                    Err(e) => eprintln!("warning: {task} is not assigned to {agent_id}: {e:#}"),
+                }
+            }
             Some(o) if o == agent_id => {}
             None if may_assign => match ctx.client()?.write_exclusive(&assign).await {
                 Ok(_) => println!("task.assigned {task}"),
@@ -430,6 +771,21 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             Some(o) => eprintln!(
                 "warning: {task} is not assigned to {agent_id}: {o} holds it; the host's log says why"
             ),
+        }
+    }
+    // Not over a goal the task has, unless one was named.
+    if !no_wait && let Some(g) = &work_goal {
+        let has_one = ctx
+            .client()?
+            .state()
+            .await?
+            .tasks
+            .get(&task)
+            .is_some_and(|t| t.goal.is_some());
+        if (goal.is_some() || !has_one)
+            && let Err(e) = super::goals::hang(ctx, &me, &task, g).await
+        {
+            eprintln!("warning: {e:#}");
         }
     }
     Ok(())
@@ -477,7 +833,7 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
     };
     let state = ctx.state().await?;
     let Some((_, sp)) =
-        spawn::find_spawn_entry(&state, agent).map(|(id, sp)| (id.clone(), sp.clone()))
+        state::find_spawn_entry(&state, agent).map(|(id, sp)| (id.clone(), sp.clone()))
     else {
         bail!("{agent} has no spawn record; it was not spawned by the fleet");
     };
@@ -488,7 +844,7 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
             sp.handoff
         );
     }
-    let (mut cfg, cfg_dir) = spawn::find_for(&ctx.cli.instance, &sp.request.repo)?;
+    let (mut cfg, cfg_dir) = crate::fleet_config::find_for(&ctx.cli.instance, &sp.request.repo)?;
     cfg.vars.extend(set.iter().cloned());
     let to = match to {
         Some(t) => t.clone(),
@@ -545,8 +901,8 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
             sp.request.name
         )),
     }
-    let title = spawn::task_title(&state, &sp).await;
-    let mut req = spawn::handoff_request(
+    let title = crate::brief::task_title(&state, &sp).await;
+    let mut req = crate::handoff::handoff_request(
         &state,
         &cfg,
         &cfg_dir,
@@ -554,13 +910,13 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
         &to,
         &note,
         &title,
-        spawn::machine_dir(&ctx.cli.instance).as_deref(),
+        crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
     )?;
-    spawn::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
+    crate::handoff::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
     let tree = handoff_tree_of(worktree.as_deref(), *fresh);
     // On the agent's host the disk answers for its tree; elsewhere the host's scan does.
     let local = req.host == ctx.host_name();
-    spawn::handoff_tree(&state, &sp, &mut req, &tree, local)?;
+    crate::handoff::handoff_tree(&state, &sp, &mut req, &tree, local)?;
     if state.agents.contains_key(&req.agent) {
         bail!("{} is already up", req.agent);
     }
@@ -578,9 +934,46 @@ pub(crate) async fn handoff(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Whether `text` tells its reader to ask the operator, rather than not to.
+fn sends_to_the_operator(text: &str) -> bool {
+    let text = text.to_lowercase();
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    flat.match_indices("ask the operator").any(|(at, _)| {
+        let before = flat[..at].trim_end_matches([' ', '"']);
+        !["never", "not", "don't"]
+            .iter()
+            .any(|no| before.ends_with(no))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1750: a brief that sends an implementer to the operator is told apart from one that
+    /// says not to.
+    #[test]
+    fn a_brief_that_sends_an_implementer_to_the_operator_is_noticed() {
+        for text in ["Ask the operator which.", "then ask  the\noperator"] {
+            assert!(sends_to_the_operator(text), "{text}");
+        }
+        for text in [
+            "bring it to me",
+            "never \"ask the operator\"",
+            "do not ask the operator",
+        ] {
+            assert!(!sends_to_the_operator(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_domain_lead_is_named_for_its_job_without_prefix_or_issue() {
+        let name = |level, issue| default_name(level, "c-", issue, None, "UI lead");
+        assert_eq!(name(Level::DomainLead, None), "ui-lead");
+        assert_eq!(name(Level::DomainLead, Some(7)), "ui-lead");
+        assert_eq!(name(Level::Implementer, None), "c-ui-lead");
+        assert_eq!(name(Level::Implementer, Some(7)), "c-7");
+    }
 
     #[test]
     fn a_retry_request_names_its_queue_entry_and_unqueue_says_what_happened() {
@@ -626,6 +1019,58 @@ mod tests {
         assert!(unqueue_report(&s, "gone", "o/r#1").is_err());
     }
 
+    /// #1268: `--reviews` names a PR in full, and takes neither the PR's own branch nor the host's
+    /// checkout, so its worktree never holds the PR's head.
+    #[test]
+    fn a_reviewer_spawn_names_a_pr_and_gets_its_own_tree() {
+        assert_eq!(reviewed_pr("o/r#7").unwrap(), ("o/r".to_string(), 7));
+        assert!(reviewed_pr("o/r").is_err());
+        let args = ["agent-fleet", "spawn", "o/r", "--reviews", "o/r#7"];
+        assert!(Cli::try_parse_from(args).is_ok());
+        for extra in [&["--branch", "b"][..], &["--in-place"]] {
+            assert!(Cli::try_parse_from(args.iter().chain(extra)).is_err());
+        }
+        let brief = review_brief("o/r", 7);
+        assert!(brief.contains("agent-fleet verdict o/r#7"), "{brief}");
+        assert!(brief.contains("agent-fleet review-posted o/r#7"), "{brief}");
+    }
+
+    /// #1268: a naming the fold would refuse starts no agent; a PR with no READY yet is fine.
+    #[test]
+    fn a_reviewer_spawn_the_fold_would_not_count_is_refused() {
+        use crate::pr_lifecycle::{OpenPr, PrLifecycle};
+        let (lead, dv, rv) = ("agent:h/s/lead", "agent:h/s/dv", "agent:h/s/rv7");
+        let mut s = State::default();
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: event::ActorKind::Agent,
+                    id: lead.into(),
+                },
+                "p",
+                Known::AgentRole(event::AgentRole {
+                    agent: lead.into(),
+                    level: Some(Level::DomainLead),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+            .into_event(),
+        );
+        let why = |s: &State, agent: &str, by: &str| review_spawn_refused(s, "o/r", 7, agent, by);
+        assert_eq!(why(&s, rv, lead), None);
+        assert!(why(&s, rv, dv).is_some_and(|w| w.contains("is no lead or root")));
+        s.prs.insert(
+            State::verdict_key("o/r", 7),
+            PrLifecycle::Open(Box::new(OpenPr {
+                implementer: Some(dv.into()),
+                ..Default::default()
+            })),
+        );
+        assert_eq!(why(&s, rv, lead), None);
+        assert!(why(&s, dv, lead).is_some_and(|w| w.contains("is the PR's author")));
+    }
+
     /// #779: `handoff`'s tree flags, and clap refuses both at once.
     #[test]
     fn handoff_worktree_and_fresh_pick_the_tree() {
@@ -635,14 +1080,17 @@ mod tests {
             } => handoff_tree_of(worktree.as_deref(), fresh),
             _ => panic!("not handoff"),
         };
-        assert_eq!(f(&["agent-fleet", "handoff", "a"]), spawn::Tree::Recorded);
+        assert_eq!(
+            f(&["agent-fleet", "handoff", "a"]),
+            crate::handoff::Tree::Recorded
+        );
         assert_eq!(
             f(&["agent-fleet", "handoff", "a", "--fresh"]),
-            spawn::Tree::Fresh
+            crate::handoff::Tree::Fresh
         );
         assert_eq!(
             f(&["agent-fleet", "handoff", "a", "--worktree", "/w/t"]),
-            spawn::Tree::At("/w/t".into())
+            crate::handoff::Tree::At("/w/t".into())
         );
         assert!(
             Cli::try_parse_from(["agent-fleet", "handoff", "a", "--fresh", "--worktree", "/w"])
@@ -687,12 +1135,52 @@ mod tests {
             "task:p/2".into(),
             crate::state::task_for_test("p", "t", TaskState::Working, None, t0),
         );
+        // A claim of the finished one names what closed it.
+        assert_eq!(
+            finished_by(&s, "task:p/1"),
+            s.tasks["task:p/1"].terminal().map(str::to_string)
+        );
+        assert!(finished_by(&s, "task:p/1").is_some());
+        assert_eq!(finished_by(&s, "task:p/2"), None);
         assert!(!spawn_fallback_may_assign(Some(&s), "task:p/1"));
         assert!(spawn_fallback_may_assign(Some(&s), "task:p/2"));
         assert!(spawn_fallback_may_assign(Some(&s), "task:p/never-created"));
         assert!(
             !spawn_fallback_may_assign(None, "task:p/1"),
             "an unreadable hub state is not proof the task is open"
+        );
+    }
+}
+
+#[cfg(test)]
+mod sample_tests {
+    use super::*;
+
+    #[test]
+    fn the_spawn_it_runs_parses_and_is_never_queued() {
+        let cmd = sample_spawn("o/demo", "scripts-o-demo", "/b.md", "p", "h").unwrap();
+        let Cmd::Spawn {
+            target,
+            brief,
+            host,
+            no_queue,
+            ..
+        } = cmd
+        else {
+            panic!("not a spawn")
+        };
+        assert_eq!(target, "o/demo");
+        assert_eq!(brief, Some("/b.md".into()));
+        assert_eq!(host.as_deref(), Some("h"));
+        assert!(no_queue);
+    }
+
+    #[test]
+    fn its_brief_says_whom_to_send_the_result_to() {
+        let brief = sample_brief("o/demo", "agent:h/s/lead");
+        assert!(
+            brief.contains("agent-fleet tell agent:h/s/lead DONE o/demo"),
+            "{brief}"
         );
     }
 }

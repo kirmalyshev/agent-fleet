@@ -6,12 +6,13 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 
+use crate::agent_id::short;
+use crate::brief::{brief_body, current_tasks, render, spawn_task, task_title};
 use crate::event::*;
+use crate::fleet_config::no_checkout;
+use crate::fleet_config::{FleetConfig, load_in};
 use crate::host::Host;
-use crate::spawn::{
-    FleetConfig, brief_body, current_tasks, load_in, name_problem, no_checkout, render, short,
-    spawn_task, task_title,
-};
+use crate::state::name_problem;
 use crate::state::{Spawn, State};
 
 /// What a handoff can move, and what it must not mistake for a clean empty list.
@@ -106,6 +107,21 @@ pub(crate) fn handoff_tell_result(
 ) -> Option<MsgSent> {
     r.replaces.as_deref()?;
     let old = old_agent.rsplit('/').next().unwrap_or(old_agent);
+    // The successor has the name already (#1356): nobody addresses anything anew.
+    if crate::state::is_prev_of(old_agent, &r.agent) {
+        let how = r.why.strip_prefix("handoff: ").unwrap_or(&r.why);
+        return Some(MsgSent {
+            to: lead.to_string(),
+            kind: "HANDOFF".into(),
+            reference: r.name.clone(),
+            text: format!(
+                "{} runs in a fresh session ({how}). Its name, tasks, tells and agents are the same; address it as before.",
+                r.name
+            ),
+            closes: Vec::new(),
+            group: None,
+        });
+    }
     // A handoff's why is `handoff: <old> → <profile> (<extra>)`: say the old name once.
     let how = match r.why.strip_prefix(&format!("handoff: {old} → ")) {
         Some(rest) => format!(", profile {rest}"),
@@ -148,6 +164,39 @@ pub(crate) fn handoff_tell_result(
         closes: Vec::new(),
         group: None,
     })
+}
+
+/// The tell to `lead` about a successor that is up and has still to take the name `name`: it is
+/// addressed by that name all along, and the old session is `prev` from then on.
+/// `left` says the old session still runs.
+pub(crate) fn name_pending_tell(
+    r: &SpawnRequested,
+    lead: &str,
+    name: &str,
+    prev: &str,
+    left: bool,
+) -> MsgSent {
+    let how = r.why.strip_prefix("handoff: ").unwrap_or(&r.why);
+    let mut text = format!(
+        "{} goes on in a fresh session ({how}), which is up as {} and takes the name within minutes. Address it as {} all along.",
+        short(name),
+        r.name,
+        short(name)
+    );
+    if left {
+        text.push_str(&format!(
+            " Its old session still runs. Once `agent-fleet ps` shows that one as {}, `agent-fleet retire {prev} --pane-only` closes its pane without its worktree.",
+            short(prev)
+        ));
+    }
+    MsgSent {
+        to: lead.to_string(),
+        kind: "HANDOFF".into(),
+        reference: short(name).to_string(),
+        text,
+        closes: Vec::new(),
+        group: None,
+    }
 }
 
 /// The HANDOFF paragraph a takeover brief opens with.
@@ -236,16 +285,20 @@ pub fn handoff_request(
         bail!("handoff of {}: {why}", old.name);
     }
     // A handoff to the agent's own profile is a fresh session of it (#457): the next free
-    // `<name>-N`, never the agent it replaces nor one up, down or spawned under that name.
+    // `<name>-N`, never the agent it replaces nor one up, down or spawned under that name, and
+    // never a name the hub refuses as a running agent's scratch dir (#1634).
     let id_of = |n: &str| format!("agent:{}/{}/{n}", old.host, cfg.session);
+    let in_use = |id: &str| state.scratch_in_use(id, None).is_some();
     let taken = |id: &str| {
         id == old.agent
+            || in_use(id)
             || state.life(id, Utc::now()) != crate::presence::Life::Unknown
             || state.spawns.values().any(|s| s.request.agent == id)
     };
     // A cut name can equal another agent's: two long names sharing their first 30 characters.
     if old.name == name
         || old.name.starts_with(&format!("{name}-"))
+        || in_use(&id_of(&name))
         || (cut && taken(&id_of(&name)))
     {
         // Cut so `<base>-N` fits herdr's 32. Without an issue the base is the old name itself
@@ -263,7 +316,22 @@ pub fn handoff_request(
             bail!("handoff of {}: {why}", old.name);
         }
     }
-    let level = old.level.unwrap_or(Level::Implementer);
+    let mut level = old.level.unwrap_or(Level::Implementer);
+    // A domain lead has one name for as long as its job exists (#1356): its successor works
+    // under `<name>-next` and takes the name once it is up. Its brief names it by that name.
+    let role = state.roles.get(&old.agent).map(|r| r.level);
+    let mut called = name.clone();
+    let mut takes_name = None;
+    if role.unwrap_or(level) == Level::DomainLead
+        && let Some(next) = state.next_id(&old.agent, &old.host, Utc::now(), taken)
+    {
+        called = crate::agent_id::short(&old.agent).to_string();
+        name = crate::agent_id::short(&next).to_string();
+        takes_name = Some(true);
+        // The role stays with the name, also one declared after the spawn: the successor's own
+        // would replace it there.
+        level = Level::DomainLead;
+    }
     // The lead it reports to now: a handoff of its own lead repoints its role (#743).
     let lead = state
         .roles
@@ -301,7 +369,7 @@ pub fn handoff_request(
         _ => extra.to_string(),
     };
     for (k, v) in [
-        ("NAME", name.as_str()),
+        ("NAME", called.as_str()),
         ("KIND", to),
         ("PROGRAM", p.kind.as_str()),
         ("SLUG", old.repo.as_str()),
@@ -354,7 +422,14 @@ pub fn handoff_request(
         // the new `handoff` field; the next release writes both.
         replaces: Some(old.agent.clone()),
         handoff: None,
+        takes_name,
         in_place: old.in_place,
+        // The work still needs them; another program cannot take them by name.
+        mcp: if crate::program::start::claude_setup(&p.kind) {
+            old.mcp.clone()
+        } else {
+            Vec::new()
+        },
         why,
     })
 }
@@ -460,11 +535,8 @@ pub fn handed_tree_problem(
         .filter(|s| {
             s.request.host == *host
                 && s.request.repo == old.repo
-                && s.request.worktree.is_none()
-                && !s.request.in_place
-                && s.result().is_some_and(|r| {
-                    r.ok && r.worktree.as_deref().is_some_and(|t| same_tree(t, tree))
-                })
+                && s.stands()
+                && s.fleet_made().is_some_and(|t| same_tree(t, tree))
         })
         .max_by_key(|s| s.since)
     else {
@@ -491,18 +563,11 @@ pub fn handed_tree_problem(
     // answered ok or not answered yet.
     let holder = state.spawns.values().find(|s| {
         let a = s.request.agent.as_str();
-        let names = [
-            s.request.worktree.as_deref(),
-            s.result().and_then(|r| r.worktree.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|t| same_tree(t, tree));
         let up = state.agents.contains_key(a) && state.superseded(a).is_none();
         a != old.agent
             && a != me
-            && names
-            && s.result().is_none_or(|r| r.ok)
+            && s.stands()
+            && s.trees().any(|t| same_tree(t, tree))
             && (s.since > maker.since || up)
     });
     if let Some(h) = holder {
@@ -629,7 +694,11 @@ pub async fn host_handoff_request(
         .checkouts_now()?
         .remove(&sp.request.repo)
         .ok_or_else(|| no_checkout(&sp.request.repo))?;
-    let (cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    let (mut cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
+    // A host told its session by flag has none in its environment for fleet.toml to take.
+    if cfg.session.is_empty() {
+        cfg.session.clone_from(&host.cfg.session);
+    }
     let mut req = handoff_request(
         state,
         &cfg,
@@ -689,7 +758,7 @@ pub async fn hand_off(
         ))
         .await
     {
-        crate::host::PublishOutcome::Written => Ok(()),
+        crate::host::PublishOutcome::Written { .. } => Ok(()),
         // The hub's status and text, or the transport error: the HANDOFF? ring and log name it.
         crate::host::PublishOutcome::Refused(why) | crate::host::PublishOutcome::Unwritten(why) => {
             bail!("the handoff spawn.requested was not written: {why}")
@@ -989,6 +1058,65 @@ mod tests {
         assert!(handoff_moves(&s, &r).tasks.is_empty());
     }
 
+    /// A handoff of `old` (spawned as `name`) to `to`, with `old` up and each of `renamed`
+    /// (scratch name, agent now) folded: the new agent's id, and the hub's answer to it.
+    fn handed_over(
+        old: &str,
+        name: &str,
+        to: &str,
+        level: Level,
+        renamed: &[(&str, &str)],
+    ) -> (String, Option<String>) {
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "@@HANDOFF@@").unwrap();
+        let mut r = req(Some("/w/x".into()));
+        (r.name, r.agent, r.level) = (name.into(), old.into(), Some(level));
+        r.issue = Some(5);
+        let mut s = State::default();
+        s.follows_successions("h", true);
+        for agent in std::iter::once(old).chain(renamed.iter().map(|(_, now)| *now)) {
+            up_in(&mut s, agent, "w1:p1", Path::new("/w/x"));
+        }
+        for (was, now) in renamed {
+            s.renamed.insert((*was).into(), (*now).into());
+        }
+        let out = handoff_request(&s, &c, dir.path(), &spawn_of(r), to, "", "t", None).unwrap();
+        let agent = out.agent.clone();
+        let asked = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(out))).into_event();
+        (agent, s.refuses_old_name(&asked))
+    }
+
+    /// #1634: a lead's successor is spawned as `<name>-next` and renamed, so its scratch keeps
+    /// that name. The next handoff takes another.
+    #[test]
+    fn a_leads_second_handoff_takes_a_name_the_hub_accepts() {
+        let lead = "agent:h/s/ui-lead";
+        let renamed = [("agent:h/s/ui-lead-next", lead)];
+        let (agent, refused) = handed_over(lead, "ui-lead", "sonnet", Level::DomainLead, &renamed);
+        assert_eq!(refused, None, "{agent}");
+        assert_eq!(agent, "agent:h/s/ui-lead-next-2");
+    }
+
+    /// #1634: the name made from the issue is the one the renamed agent itself was spawned with.
+    #[test]
+    fn a_renamed_implementers_handoff_takes_a_name_the_hub_accepts() {
+        let foo = "agent:h/s/foo";
+        let level = Level::Implementer;
+        let (agent, refused) = handed_over(foo, "s-5", "sonnet", level, &[("agent:h/s/s-5", foo)]);
+        assert_eq!(refused, None, "{agent}");
+    }
+
+    /// #1634: handed to another profile, the name made from the issue can be the scratch name
+    /// of a renamed agent that is still up; `taken` is asked of it too.
+    #[test]
+    fn a_handoffs_first_name_is_not_a_running_agents_scratch_name() {
+        let level = Level::Implementer;
+        let renamed = [("agent:h/s/s-5", "agent:h/s/foo")];
+        let (agent, refused) = handed_over("agent:h/s/dv-5", "dv-5", "sonnet", level, &renamed);
+        assert_eq!(refused, None, "{agent}");
+    }
+
     /// #743: an agent spawned with `--title`, whose work is now two tasks of another project,
     /// is handed off: REF and TASK come from its repo and its tasks, the note names the other
     /// task, its lead is the one its role names now, and a token nothing gives names `--set`.
@@ -1179,6 +1307,38 @@ mod tests {
             "{}",
             m.text
         );
+    }
+
+    /// #1356: a successor that has the name is addressed as the agent before it was.
+    #[test]
+    fn a_lead_that_kept_its_name_is_announced_as_the_same_agent() {
+        let mut r = req(None);
+        r.name = "ui-lead".into();
+        r.agent = "agent:h/s/ui-lead".into();
+        r.replaces = Some("agent:h/s/ui-lead-prev".into());
+        r.why = "handoff: ui-lead → claude".into();
+        let old = "agent:h/s/ui-lead-prev";
+        let m = handoff_tell_result(&r, "agent:h/s/me", &[], &[], true, true, old).unwrap();
+        assert_eq!(
+            m.text,
+            "ui-lead runs in a fresh session (ui-lead → claude). Its name, tasks, tells and agents are the same; address it as before."
+        );
+    }
+
+    /// #1381: the retire it advises names the old session's id to come, never the lead's.
+    #[test]
+    fn a_lead_whose_name_is_still_moving_is_never_advised_to_be_retired() {
+        let mut r = req(None);
+        r.name = "ui-lead-next".into();
+        r.why = "handoff: ui-lead → claude".into();
+        let (name, prev) = ("agent:h/s/ui-lead", "agent:h/s/ui-lead-prev");
+        let m = name_pending_tell(&r, "agent:h/s/me", name, prev, true);
+        assert!(m.text.contains("Address it as ui-lead all along"));
+        let retire = "`agent-fleet retire agent:h/s/ui-lead-prev --pane-only`";
+        assert!(m.text.contains(retire), "{}", m.text);
+        assert_eq!(m.text.matches("retire").count(), 1, "{}", m.text);
+        let m = name_pending_tell(&r, "agent:h/s/me", name, prev, false);
+        assert!(!m.text.contains("retire"), "{}", m.text);
     }
 
     #[test]
@@ -1653,6 +1813,27 @@ mod tests {
             .unwrap()
             .name;
         assert_eq!(n2, "dv-directory-sort-new-options-2");
+    }
+
+    /// #1271: the successor does the same work, so it needs the servers named for it. A program
+    /// that cannot keep them by name gets none: its spawn would be refused.
+    #[test]
+    fn a_handoff_carries_the_named_mcp_servers_to_a_claude_successor() {
+        let c = cfg(CFG).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("b.md"), "@@NAME@@").unwrap();
+        let mut r = req(Some("/w".into()));
+        r.profile = "opus".into();
+        r.mcp = vec!["db".into(), "logs".into()];
+        let sp = spawn_of(r);
+        let to = |profile: &str| {
+            let s = State::default();
+            handoff_request(&s, &c, dir.path(), &sp, profile, "", "", None)
+                .unwrap()
+                .mcp
+        };
+        assert_eq!(to("sonnet"), ["db", "logs"]);
+        assert!(to("devin").is_empty());
     }
 
     #[test]

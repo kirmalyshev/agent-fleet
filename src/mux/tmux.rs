@@ -5,9 +5,9 @@
 //! window, marked `@fleet` when the fleet made it (only such a window or its panes is ever
 //! closed); a pane is a tmux pane (`%N`), its fleet name the pane option `@fleet_name`.
 //!
-//! tmux knows no agents: a pane's agent is the shallowest `kill::AGENTS` program of its process
+//! tmux knows no agents: a pane's agent is the shallowest `kill::agents` program of its process
 //! tree (its own process first), its state the screen's verdict (`screen_status`), else
-//! `unknown`. Only programs whose screen tells their state (`READABLE`) are started. tmux pushes
+//! `unknown`. Only programs whose screen tells their state (`screen::readable`) are started. tmux pushes
 //! no events, so presence is the shared poller's diffs (`mux::feed`), as on Orca. No agent
 //! session ids, so no resume. A method with no tmux equivalent fails as `unknown_method`.
 
@@ -22,8 +22,11 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
+use crate::cmdline::sh_quote;
 use crate::mux::NotTaken;
 use crate::mux::{CALL_TIMEOUT, Feed, Pane, Panes, Shot, WAIT_POLL, acted};
+
+pub(super) mod view;
 
 /// The pane option holding a pane's fleet name; the window option marking a fleet window and
 /// the one holding the worktree `worktree.create` made for it.
@@ -31,15 +34,33 @@ const OPT_NAME: &str = "@fleet_name";
 const OPT_FLEET: &str = "@fleet";
 const OPT_WORKTREE: &str = "@fleet_worktree";
 
-/// One pane a line: the path last, since only it may hold a tab. `#{pid}` is the server's.
-const LIST_FMT: &str = "#{pane_id}\t#{window_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_dead}\t#{pid}\t#{@fleet_name}\t#{pane_current_path}";
+/// What parts the fields of a `-F` line. Printable: a client without UTF-8 writes `_` for a tab
+/// or any other control character.
+const SEP: &str = "|~|";
+
+/// `display-message`'s "pid start_time" as an identity: anything else is none, as two empty
+/// answers would else be "the same server".
+fn server_id(out: &str) -> Result<String> {
+    let mut words = out.split_whitespace().map(str::parse::<u64>);
+    match (words.next(), words.next(), words.next()) {
+        (Some(Ok(pid)), Some(Ok(started)), None) => Ok(format!("{pid} {started}")),
+        _ => anyhow::bail!("tmux display-message: no pid and start time in {out:?}"),
+    }
+}
+
+/// How often a poll reads the list again for a pane that is ending.
+const ENDING_READS: u32 = 3;
+
+/// One pane a line: the path last, since it alone may hold `SEP`. `#{pid}` is the server's.
+const LIST_FMT: &str = "#{pane_id}|~|#{window_id}|~|#{pane_pid}|~|#{pane_current_command}|~|#{pane_dead}|~|#{pid}|~|#{@fleet_name}|~|#{pane_current_path}";
+
+/// A `-F` line that starts with `id` and is not of its shape.
+fn unreadable(line: &str) -> anyhow::Error {
+    anyhow::anyhow!("tmux listed a line this cannot read: {line:?}")
+}
 
 /// `pane_current_command` of a pane at its shell.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
-
-/// The agent programs whose state `screen_status` can read off their screen. Any other one
-/// would show `unknown` for good, and the spawn's wait for it to go idle could never end.
-const READABLE: &[&str] = &["claude", "codex", "devin", "agy"];
 
 /// A new session's size: tmux gives a detached one 80x24, too small for an agent's screen.
 const SIZE: (&str, &str) = ("220", "50");
@@ -64,7 +85,7 @@ struct Row {
 
 impl Row {
     fn parse(line: &str) -> Option<Row> {
-        let f: Vec<&str> = line.split('\t').collect();
+        let f: Vec<&str> = line.split(SEP).collect();
         if f.len() < 8 {
             return None;
         }
@@ -76,19 +97,25 @@ impl Row {
             dead: f[4] == "1",
             server: f[5].parse().ok()?,
             name: Some(f[6].to_string()).filter(|n| !n.is_empty()),
-            cwd: f[7..].join("\t"),
+            cwd: f[7..].join(SEP),
         })
     }
 }
 
 /// The agent program running in the pane whose process is `pid`: the shallowest
-/// `kill::AGENTS` process of its tree, `pid` itself first, so an agent's own child program (a
+/// `kill::agents` process of its tree, `pid` itself first, so an agent's own child program (a
 /// codex under claude) is not taken for the pane's agent.
 fn agent_in(t: &crate::kill::Table, pid: u32) -> Option<&'static str> {
+    agent_proc(t, pid).map(|(_, kind)| kind)
+}
+
+/// `agent_in`, with the agent's own pid.
+fn agent_proc(t: &crate::kill::Table, pid: u32) -> Option<(u32, &'static str)> {
     let agent = |p: u32| {
         t.get(&p)
-            .and_then(|proc_| crate::kill::AGENTS.iter().find(|&&a| a == proc_.name))
-            .copied()
+            .and_then(|proc_| crate::program::Program::of_process(&proc_.name))
+            // The kind is what herdr calls it, not the process name.
+            .map(|program| (p, program.kind))
     };
     if let Some(a) = agent(pid) {
         return Some(a);
@@ -115,47 +142,42 @@ fn agent_in(t: &crate::kill::Table, pid: u32) -> Option<&'static str> {
     None
 }
 
-/// What the screen proves of a `kind` agent's state, in herdr's words. The program's own
-/// reader (`stuck::screen_reader`, codex's) when it gives a verdict. Else, for claude only:
-/// its interrupt line is `working`, else a dialog or a blocking screen `blocked`, else its
-/// empty input box `idle`. Anything else is `unknown`.
+/// Whether `agent` is still an agent program under `pane`, read from `/proc` alone: what
+/// `agent_in` would find again, for the price of a few small files (#1748). `false` also where
+/// that cannot be told (no `/proc`, a Cursor under another name): the caller then looks again.
+fn still_under(pane: u32, agent: u32) -> bool {
+    let stat = |pid: u32| crate::platform::glance(pid).map(|g| (g.name, g.zombie, g.ppid));
+    let Some((comm, dead, mut parent)) = stat(agent) else {
+        return false;
+    };
+    if dead || !crate::kill::agents().contains(&comm.as_str()) {
+        return false;
+    }
+    let mut at = agent;
+    while at != pane {
+        if parent <= 1 {
+            return false;
+        }
+        at = parent;
+        if at != pane {
+            let Some((.., above)) = stat(at) else {
+                return false;
+            };
+            parent = above;
+        }
+    }
+    true
+}
+
+/// What the screen proves of a `kind` agent's state, in herdr's words (`state_on_screen`).
 fn screen_status(kind: &str, screen: &str) -> &'static str {
     use crate::event::AgentState;
-    if let Some(read) = crate::stuck::screen_reader(kind)
-        && let Some(s) = read(screen, chrono::Utc::now(), *chrono::Local::now().offset())
-    {
-        return match s.state {
-            AgentState::Idle => "idle",
-            AgentState::Working => "working",
-            AgentState::Blocked => "blocked",
-            AgentState::Done => "done",
-            AgentState::Unknown => "unknown",
-        };
-    }
-    if kind == "agy" {
-        return match crate::stuck::agy_screen(screen) {
-            Some(AgentState::Working) => "working",
-            Some(_) => "idle",
-            None => "unknown",
-        };
-    }
-    if kind != "claude" {
-        return "unknown";
-    }
-    let working = screen
-        .lines()
-        .zip(crate::stuck::chrome_lines(Some("claude"), screen))
-        .any(|(l, chrome)| chrome && l.contains("esc to interrupt"));
-    if working {
-        "working"
-    } else if crate::stuck::dialog_open(screen)
-        || crate::spawn::blocking_screen(Some(kind), screen).is_some()
-    {
-        "blocked"
-    } else if crate::spawn::claude_ready(screen) {
-        "idle"
-    } else {
-        "unknown"
+    match crate::program::screen::state_on_screen(kind, screen) {
+        Some(AgentState::Idle) => "idle",
+        Some(AgentState::Working) => "working",
+        Some(AgentState::Blocked) => "blocked",
+        Some(AgentState::Done) => "done",
+        Some(AgentState::Unknown) | None => "unknown",
     }
 }
 
@@ -212,6 +234,24 @@ fn scrubbed(keys: impl Iterator<Item = OsString>) -> Vec<OsString> {
     .collect()
 }
 
+/// Whether a failed tmux command's words say that no server is there: none runs, it has no
+/// session left, or it ended while it was asked.
+pub(crate) fn server_gone(err: &str) -> bool {
+    let words = [
+        "no server running",
+        // A server with no session left (`exit-empty off`) resolves no target at all.
+        "no current target",
+        // The connection ended before the reply: the server shut down (killed, or exiting empty
+        // before `exit-empty off`) or died. tmux 3.4 and 3.6 say the same of both.
+        "server exited unexpectedly",
+    ];
+    // Only a socket that is not there, or that nobody listens on: a path too long, or a file
+    // that is no socket, is a broken setup, not an empty server.
+    let no_socket = err.contains("error connecting to")
+        && (err.contains("(No such file or directory)") || err.contains("(Connection refused)"));
+    no_socket || words.iter().any(|w| err.contains(w))
+}
+
 /// A failed `tmux what -t target`: a target tmux cannot find — gone with its window, its
 /// session or its whole server — is `NotTaken` and named herdr's way (`pane_not_found`,
 /// `workspace_not_found`, `session_not_found`): tmux did nothing. Any other failure, a socket
@@ -224,18 +264,8 @@ fn refusal(what: &str, target: &str, err: &str) -> anyhow::Error {
         "no such pane",
         "no such window",
         "no such session",
-        "no server running",
-        // A server with no session left (`exit-empty off`) resolves no target at all.
-        "no current target",
-        // The server's shutdown reply (killed, or exiting empty before `exit-empty off`), so
-        // every target is gone. A crash is "lost server", which stays an error.
-        "server exited unexpectedly",
     ];
-    // Only a socket that is not there, or that nobody listens on: a path too long, or a file
-    // that is no socket, is a broken setup, not an empty server.
-    let no_socket = err.contains("error connecting to")
-        && (err.contains("(No such file or directory)") || err.contains("(Connection refused)"));
-    if !no_socket && !missing.iter().any(|m| err.contains(m)) {
+    if !server_gone(err) && !missing.iter().any(|m| err.contains(m)) {
         return anyhow::anyhow!("tmux {what}: {err}");
     }
     let code = match target.chars().next() {
@@ -248,8 +278,20 @@ fn refusal(what: &str, target: &str, err: &str) -> anyhow::Error {
 
 /// tmux, on the fleet's own server.
 pub struct Tmux {
+    /// Test: how long a poll waits between its pane list and the process table.
+    #[cfg(test)]
+    pub(crate) after_rows: AtomicU64,
+    /// Test: how much longer a read of the process table takes.
+    #[cfg(test)]
+    pub(crate) slow_table: AtomicU64,
     /// The server's name (`tmux -L`).
     socket: String,
+    /// Where `setup --service` puts the unit of that server. With one there, only it starts
+    /// the server (#1901).
+    unit: std::path::PathBuf,
+    /// Test: what the unit says, in place of systemd's word.
+    #[cfg(test)]
+    pub(crate) unit_says: std::sync::Mutex<Option<crate::service_unit::Away>>,
     /// The tmux session: the host's fleet session.
     session: String,
     /// The fleet instance its panes' `agent-fleet` talks to (`spawn::pane_identity`).
@@ -273,13 +315,46 @@ impl Tmux {
         if session.is_empty() || session.contains(['.', ':']) {
             bail!("session {session:?}: tmux cannot target a session named with `.` or `:`");
         }
+        let unit = crate::service_unit::dir()
+            .unwrap_or_default()
+            .join(crate::service_unit::name(instance, "tmux"));
         Ok(Self {
+            unit,
+            #[cfg(test)]
+            unit_says: std::sync::Mutex::default(),
             socket: format!("agent-fleet-{instance}"),
             session: session.to_string(),
             instance: instance.to_string(),
             server: AtomicU32::new(0),
+            #[cfg(test)]
+            after_rows: AtomicU64::new(0),
+            #[cfg(test)]
+            slow_table: AtomicU64::new(0),
             feed: OnceLock::new(),
         })
+    }
+
+    /// Test: this server under the unit file `file`, which says `says`.
+    #[cfg(test)]
+    pub(crate) fn under_unit(
+        mut self,
+        file: &std::path::Path,
+        says: crate::service_unit::Away,
+    ) -> Self {
+        self.unit = file.to_path_buf();
+        self.unit_says = std::sync::Mutex::new(Some(says));
+        self
+    }
+
+    /// The name of its server, as `-L` takes it.
+    pub(crate) fn server_name(&self) -> &str {
+        &self.socket
+    }
+
+    /// The command that shows a person the fleet's session, for a shell.
+    pub(crate) fn attach_command(&self) -> String {
+        let (server, session) = (sh_quote(&self.socket), sh_quote(&self.session));
+        format!("tmux -L {server} attach -t {session}")
     }
 
     /// `<server>/<session>`, for the host's start line: `tmux -L <server> attach -t <session>`.
@@ -312,17 +387,44 @@ impl Tmux {
     /// its last session). Started inside a tree, it would sit there as a stray the orphan scan
     /// could offer to kill, and every fleet pane with it. Each window gets its own `-c`.
     fn command(&self, args: &[&str]) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new("tmux");
+        // The first `new-session` starts the server: outside the scope of a limited agent's
+        // command, when this is one (#2216). A server that runs already stays where it is.
+        let wrap = match args.first() {
+            Some(&"new-session") => {
+                let tmp = std::env::var_os("TMUX_TMPDIR").map(std::path::PathBuf::from);
+                crate::limits::start_outside(tmp.as_deref())
+            }
+            _ => Vec::new(),
+        };
+        let mut cmd = match wrap.split_first() {
+            Some((first, rest)) => {
+                let mut c = tokio::process::Command::new(first);
+                c.args(rest).arg("tmux");
+                c
+            }
+            None => tokio::process::Command::new("tmux"),
+        };
         for k in scrubbed(std::env::vars_os().map(|(k, _)| k)) {
             cmd.env_remove(k);
         }
-        cmd.args(["-L", &self.socket, "-f", "/dev/null"])
-            .args(args.iter().map(|a| arg(a)))
-            .current_dir("/");
+        // `-u`: without UTF-8 the screen read back has `_` for its boxes and prompts.
+        cmd.args(["-u", "-L", &self.socket, "-f", "/dev/null"]);
+        // A server started here would hold the socket its unit's needs, inside the service of
+        // whoever asked.
+        if crate::service_unit::made(&self.unit) {
+            cmd.arg("-N");
+        }
+        cmd.args(args.iter().map(|a| arg(a))).current_dir("/");
         cmd
     }
 
     async fn run_in(&self, args: &[&str], stdin: Option<&str>) -> Result<String> {
+        self.run_then(args, &[], stdin).await
+    }
+
+    /// `run_in`, with a second command in the same client: one process less for a typed key
+    /// (#1748). A failed first command leaves the second unrun.
+    async fn run_then(&self, args: &[&str], then: &[&str], stdin: Option<&str>) -> Result<String> {
         use tokio::io::AsyncWriteExt;
         let what = args.first().copied().unwrap_or_default();
         let target = args
@@ -332,6 +434,10 @@ impl Tmux {
             .copied()
             .unwrap_or_default();
         let mut cmd = self.command(args);
+        if !then.is_empty() {
+            // Its own `;` argument is what tmux splits commands at.
+            cmd.arg(";").args(then.iter().map(|a| arg(a)));
+        }
         cmd.stdin(if stdin.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -374,7 +480,12 @@ impl Tmux {
             .run(&["list-panes", "-s", "-t", &self.target(), "-F", LIST_FMT])
             .await
         {
-            Ok(out) => out.lines().filter_map(Row::parse).collect(),
+            // A line with no pane id is the rest of a path with a newline in it.
+            Ok(out) => out
+                .lines()
+                .filter(|l| l.starts_with('%'))
+                .map(|l| Row::parse(l).ok_or_else(|| unreadable(l)))
+                .collect::<Result<_>>()?,
             Err(e) if crate::mux::mux_gone(&e, &["session_not_found"]) => Vec::new(),
             Err(e) => return Err(e),
         };
@@ -383,16 +494,82 @@ impl Tmux {
         Ok(rows)
     }
 
+    /// The server's pid and start time: it answers with no session left too.
+    pub(super) async fn server(&self) -> Result<String> {
+        let out = self
+            .run(&["display-message", "-p", "#{pid} #{start_time}"])
+            .await?;
+        server_id(&out)
+    }
+
+    /// The unit's name and word while its server does not answer; `None`: it answers, or there
+    /// is no unit, and then a window starts a server.
+    pub(crate) async fn away(&self) -> Option<(String, crate::service_unit::Away)> {
+        if !crate::service_unit::made(&self.unit) {
+            return None;
+        }
+        // Any other fault is the window's to report.
+        let none = self.server().await.err()?.is::<NotTaken>();
+        let name = self.unit.file_name()?.to_string_lossy().into_owned();
+        if !none {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(says) = *self.unit_says.lock().unwrap() {
+            return Some((name, says));
+        }
+        let says = crate::service_unit::ask(&name).await;
+        Some((name, says))
+    }
+
+    /// The pid of a server that answers beside its unit, which did not start it.
+    pub(crate) async fn outside_its_unit(&self) -> Option<String> {
+        if !crate::service_unit::made(&self.unit) {
+            return None;
+        }
+        let server = self.server().await.ok()?;
+        let pid = server.split_whitespace().next()?.to_string();
+        let name = self.unit.file_name()?.to_str()?;
+        let main = crate::service_unit::property(name, "MainPID").await;
+        (!main.is_empty() && main != pid).then_some(pid)
+    }
+
+    /// Whether the session has `pane`.
+    pub(super) async fn lists(&self, pane: &str) -> Result<bool> {
+        Ok(self.rows().await?.iter().any(|r| r.id == pane))
+    }
+
     async fn screen(&self, pane: &str) -> Result<String> {
         self.run(&["capture-pane", "-p", "-t", pane]).await
     }
 
     /// Each row with its agent and that agent's state.
     async fn panes(&self) -> Result<Vec<(Row, Pane)>> {
-        let rows = self.rows().await?;
+        let mut rows = self.rows().await?;
+        #[cfg(test)]
+        tokio::time::sleep(Duration::from_millis(
+            self.after_rows.load(Ordering::Relaxed),
+        ))
+        .await;
         let t = tokio::task::spawn_blocking(crate::kill::table)
             .await
             .context("ps")??;
+        #[cfg(test)]
+        tokio::time::sleep(Duration::from_millis(
+            self.slow_table.load(Ordering::Relaxed),
+        ))
+        .await;
+        // A row with a pid no process has is a pane on its way out, not one its agent left
+        // (a live shell is in the table): ask again until tmux drops it.
+        for _ in 0..ENDING_READS {
+            let ending = |r: &Row| !r.dead && !t.contains_key(&r.pid);
+            if !rows.iter().any(ending) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let now = self.rows().await?;
+            rows.retain(|r| !ending(r) || now.iter().any(|n| n.id == r.id));
+        }
         let mut out = Vec::with_capacity(rows.len());
         for r in rows {
             // A dead pane's pid is stale: it proves no agent.
@@ -459,6 +636,9 @@ impl Tmux {
         );
         self.run_in(&["load-buffer", "-b", &buf, "-"], Some(text))
             .await?;
+        // No `-S`, unlike the pane view: this is a message, not keys. tmux 3.8a spells out its
+        // control characters but newline, tab, CR, BS and BEL, so none of it can end the
+        // bracketed paste early.
         self.run(&["paste-buffer", "-d", "-p", "-b", &buf, "-t", pane])
             .await
             .map(|_| ())
@@ -530,6 +710,16 @@ impl Tmux {
                 ])
                 .await?
             }
+            // Said in words to whoever opens a window while the unit has no server.
+            Err(e) if e.is::<NotTaken>() => {
+                return Err(match self.away().await {
+                    Some((name, away)) => {
+                        let why = crate::service_unit::words(&name, away);
+                        NotTaken(format!("{why} ({e:#})")).into()
+                    }
+                    None => e,
+                });
+            }
             Err(e) => return Err(e),
         };
         let made = made.trim();
@@ -567,7 +757,7 @@ impl Tmux {
             &["worktree", "remove", "--force", tree][..],
             &["branch", "-D", branch][..],
         ] {
-            if let Err(e) = crate::spawn::git(checkout, args).await {
+            if let Err(e) = crate::git::text(checkout, args).await {
                 eprintln!("agent-fleet host: tmux: undo worktree {tree}: {e:#}");
             }
         }
@@ -590,7 +780,7 @@ impl Tmux {
         let tree = path.to_string_lossy().into_owned();
         std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
         let base = Some(s("base")).filter(|b| !b.is_empty()).unwrap_or("HEAD");
-        crate::spawn::git(checkout, &["worktree", "add", &tree, "-b", branch, base]).await?;
+        crate::git::text(checkout, &["worktree", "add", &tree, "-b", branch, base]).await?;
         let tree = crate::scan::real(&tree);
         let mut res = match self.window_in(&tree, s("label")).await {
             Ok(res) => res,
@@ -622,8 +812,9 @@ impl Tmux {
     /// `workspace_not_found`. From the session's own list: tmux answers a `-t` at a gone window
     /// with nothing, not an error.
     async fn fleet_window(&self, win: &str) -> Result<(String, String)> {
-        let fmt =
-            format!("#{{window_id}}\t#{{window_name}}\t#{{{OPT_FLEET}}}\t#{{{OPT_WORKTREE}}}");
+        let fmt = format!(
+            "#{{window_id}}{SEP}#{{window_name}}{SEP}#{{{OPT_FLEET}}}{SEP}#{{{OPT_WORKTREE}}}"
+        );
         let list = match self
             .run(&["list-windows", "-t", &self.target(), "-F", &fmt])
             .await
@@ -634,11 +825,16 @@ impl Tmux {
         };
         // The id, or the window's name: a spawn cut off before its pane was named still has
         // its window under the spawn's label, and a restarted host holds nothing else (#729).
-        let hits: Vec<Vec<&str>> = list
-            .lines()
-            .map(|l| l.splitn(4, '\t').collect::<Vec<_>>())
-            .filter(|f| f[0] == win || f[1] == win)
-            .collect();
+        let mut hits: Vec<Vec<&str>> = Vec::new();
+        for line in list.lines().filter(|l| l.starts_with('@')) {
+            let f: Vec<&str> = line.splitn(4, SEP).collect();
+            let [id, name, ..] = f[..] else {
+                return Err(unreadable(line));
+            };
+            if id == win || name == win {
+                hits.push(f);
+            }
+        }
         // Two windows of one exact name: which one a close would kill is a guess, and a
         // close that guesses is one that can kill the wrong agent's. Refuse instead (#729).
         if hits.len() > 1 {
@@ -679,6 +875,45 @@ impl Tmux {
             };
             if tokio::time::Instant::now() >= deadline {
                 return Err(last.context(format!("timeout: not {until:?} after {ms} ms")));
+            }
+            tokio::time::sleep(WAIT_POLL).await;
+        }
+    }
+
+    /// After a prompt: samples `pane`'s screen alone, whose agent was read before the typing,
+    /// and answers the state of `until` it saw. A full read of a pane walks the process table,
+    /// which takes seconds on a busy host: a short turn passes between two of them, and the
+    /// ring that started it is typed again (#1760). A screen that cannot be read is `unknown`.
+    async fn watch_screen(
+        &self,
+        pane: &str,
+        kind: &str,
+        until: &Value,
+        ms: u64,
+    ) -> Result<&'static str> {
+        let until: Vec<&str> = until
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let seen = match self.screen(pane).await {
+                Ok(screen) => screen_status(kind, &screen),
+                Err(_) => "unknown",
+            };
+            if until.contains(&seen) {
+                // The screen alone does not say whose it is: the pane must still hold the
+                // program that was typed to.
+                let (_, now) = self.pane(pane).await?;
+                if now.kind.as_deref() != Some(kind) {
+                    anyhow::bail!("{pane} no longer runs {kind}");
+                }
+                return Ok(seen);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("timeout: not {until:?} after {ms} ms: {pane} is {seen}");
             }
             tokio::time::sleep(WAIT_POLL).await;
         }
@@ -736,13 +971,33 @@ impl Tmux {
             }
             "pane.process_info" => {
                 let (r, _) = self.pane(&s("pane_id")).await?;
-                Ok(json!({ "process_info": { "shell_pid": r.pid } }))
+                Ok(json!({ "process_info": { "shell_pid": r.pid, "window_id": r.window } }))
             }
             "workspace.create" => self.window_in(&s("cwd"), &s("label")).await,
             "worktree.create" => {
                 let root = crate::scan::herdr_worktrees()
                     .context("no worktree directory (herdr's) for tmux worktrees")?;
                 self.worktree_create_in(&root, &p).await
+            }
+            // tmux ends its server with its last window again, at once when it has none.
+            "server.end_when_empty" => {
+                self.run(&["set-option", "-s", "exit-empty", "on"]).await?;
+                Ok(json!({}))
+            }
+            "server.pid" => {
+                let pid = self.run(&["display-message", "-p", "#{pid}"]).await?;
+                Ok(json!({ "pid": pid.trim().parse::<u32>()? }))
+            }
+            // The windows the fleet opened that are still there, and the server's own socket.
+            "server.fleet_windows" => {
+                let fmt = format!("#{{{OPT_FLEET}}}{SEP}#{{window_id}}{SEP}#{{socket_path}}");
+                let list = self.run(&["list-windows", "-a", "-F", &fmt]).await?;
+                let ours: Vec<Value> = list
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("1")?.strip_prefix(SEP)?.split_once(SEP))
+                    .map(|(window, socket)| json!({ "window": window, "socket": socket }))
+                    .collect();
+                Ok(json!({ "windows": ours }))
             }
             "pane.send_input" => {
                 let (pane, text) = (s("pane_id"), s("text"));
@@ -804,10 +1059,13 @@ impl Tmux {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if !READABLE.contains(&program.as_str()) {
+                // Any other one would show `unknown` for good, and the spawn's wait for it to go
+                // idle could never end.
+                let readable: Vec<&str> = crate::program::screen::readable().collect();
+                if !readable.contains(&program.as_str()) {
                     return Err(NotTaken(format!(
                         "unsupported_program: tmux cannot tell {program}'s state from its screen (only {}); run it on herdr or Orca",
-                        READABLE.join(", ")
+                        readable.join(", ")
                     ))
                     .into());
                 }
@@ -828,7 +1086,7 @@ impl Tmux {
                             .filter_map(Value::as_str)
                             .map(str::to_string),
                     )
-                    .map(|a| crate::rotate::sh_quote(&a))
+                    .map(|a| crate::cmdline::sh_quote(&a))
                     .collect::<Vec<_>>()
                     .join(" ");
                 self.type_text(&r.id, &line).await?;
@@ -855,7 +1113,7 @@ impl Tmux {
                 Ok(json!({}))
             }
             "agent.prompt" => {
-                let (r, _) = self.pane(&s("target")).await?;
+                let (r, before) = self.pane(&s("target")).await?;
                 self.type_text(&r.id, &s("text")).await?;
                 // Typed: a failure from here on is not `NotTaken`, or a ring is typed twice.
                 self.run(&["send-keys", "-t", &r.id, "Enter"])
@@ -863,9 +1121,16 @@ impl Tmux {
                     .map_err(acted)?;
                 if p["wait"].is_object() {
                     let ms = p["wait"]["timeout_ms"].as_u64().unwrap_or(30_000);
-                    self.wait_state(&r.id, &p["wait"]["until"], ms)
-                        .await
-                        .map_err(acted)?;
+                    let until = &p["wait"]["until"];
+                    match &before.kind {
+                        Some(kind) => {
+                            let saw = self.watch_screen(&r.id, kind, until, ms).await;
+                            // `saw_state`: what this call saw itself, for a turn too short
+                            // for the poller to see (#1760).
+                            return Ok(json!({ "saw_state": saw.map_err(acted)? }));
+                        }
+                        None => self.wait_state(&r.id, until, ms).await.map_err(acted)?,
+                    }
                 }
                 Ok(json!({}))
             }
@@ -908,7 +1173,7 @@ impl Tmux {
                     args.push("--force");
                 }
                 args.push(&tree);
-                crate::spawn::git(Path::new(&main), &args)
+                crate::git::text(Path::new(&main), &args)
                     .await
                     .map_err(acted)?;
                 Ok(json!({}))
@@ -941,9 +1206,56 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
 
+    /// `/proc` answers only for an agent under the pane: not for another program there, not for
+    /// an agent under another pane, not for one that is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_remembered_agent_counts_only_while_it_runs_under_the_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        // A link, not a copy: nothing written here is executed.
+        let claude = dir.path().join("claude");
+        std::os::unix::fs::symlink("/bin/bash", &claude).unwrap();
+        // Each waits on its stdin, which closes with the test.
+        let start = |program: &std::path::Path| {
+            std::process::Command::new(program)
+                .args(["-c", "read -r line"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut agent = start(&claude);
+        let mut plain = start(std::path::Path::new("/bin/bash"));
+        let me = std::process::id();
+        assert!(still_under(me, agent.id()));
+        assert!(
+            still_under(agent.id(), agent.id()),
+            "the pane's own process"
+        );
+        assert!(!still_under(plain.id(), agent.id()), "another pane");
+        assert!(!still_under(me, plain.id()), "no agent program");
+        assert!(!still_under(me, 0), "none remembered");
+        agent.kill().unwrap();
+        // Not reaped: a zombie once the signal has landed.
+        crate::wait_gone(agent.id());
+        assert!(!still_under(me, agent.id()), "exited and not yet reaped");
+        agent.wait().unwrap();
+        assert!(!still_under(me, agent.id()), "gone");
+        plain.kill().unwrap();
+        plain.wait().unwrap();
+    }
+
+    #[test]
+    fn a_server_is_known_by_a_pid_and_a_start_time_only() {
+        assert_eq!(server_id("41 1700000000\n").unwrap(), "41 1700000000");
+        for out in ["", "\n", "41", "41 then", "41 17 3"] {
+            assert!(server_id(out).is_err(), "{out:?}");
+        }
+    }
+
     #[test]
     fn a_list_panes_line_is_a_row_and_a_short_one_none() {
-        let r = Row::parse("%3\t@2\t4242\tzsh\t0\t77\tw-1\t/trees/w 1\twith a tab").unwrap();
+        let r =
+            Row::parse("%3|~|@2|~|4242|~|zsh|~|0|~|77|~|w-1|~|/trees/w 1|~|with a tab").unwrap();
         assert_eq!(
             (r.id.as_str(), r.window.as_str(), r.pid, r.server),
             ("%3", "@2", 4242, 77)
@@ -951,14 +1263,14 @@ mod tests {
         assert_eq!((r.command.as_str(), r.dead), ("zsh", false));
         assert_eq!(r.name.as_deref(), Some("w-1"));
         assert_eq!(
-            r.cwd, "/trees/w 1\twith a tab",
+            r.cwd, "/trees/w 1|~|with a tab",
             "only the path, last, may hold a tab"
         );
-        let unnamed = Row::parse("%4\t@2\t1\tclaude\t1\t77\t\t/").unwrap();
+        let unnamed = Row::parse("%4|~|@2|~|1|~|claude|~|1|~|77|~||~|/").unwrap();
         assert_eq!(unnamed.name, None, "no @fleet_name: no fleet name");
         assert!(unnamed.dead);
-        assert!(Row::parse("%4\t@2\tnot-a-pid\tzsh\t0\t77\t\t/").is_none());
-        assert!(Row::parse("%4\t@2").is_none());
+        assert!(Row::parse("%4|~|@2|~|not-a-pid|~|zsh|~|0|~|77|~||~|/").is_none());
+        assert!(Row::parse("%4|~|@2").is_none());
     }
 
     #[test]
@@ -1055,6 +1367,7 @@ mod tests {
             let e = refusal("list-panes", "=s", err);
             assert!(e.downcast_ref::<NotTaken>().is_none(), "{e:#}");
         }
+        assert!(!server_gone("lost server"), "stays a failed look");
         let e = refusal("send-keys", "%3", "lost server");
         assert!(e.downcast_ref::<NotTaken>().is_none(), "{e:#}");
         assert!(!crate::mux::mux_gone(&e, &["pane_not_found"]));
@@ -1065,6 +1378,37 @@ mod tests {
         let t = Tmux::new("i", "s").unwrap();
         let cmd = t.command(&["list-panes"]);
         assert_eq!(cmd.as_std().get_current_dir(), Some(Path::new("/")));
+    }
+
+    #[tokio::test]
+    async fn a_window_asked_for_with_the_unit_down_is_refused_in_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("unit");
+        std::fs::write(&file, crate::service_unit::MARK).unwrap();
+        let instance = format!("t{}-words", std::process::id());
+        let t = Tmux::new(&instance, "s").unwrap();
+        let t = t.under_unit(&file, crate::service_unit::Away::Down);
+        let asked = json!({ "cwd": "/", "label": "x" });
+        let e = t.call("workspace.create", asked).await.unwrap_err();
+        assert!(e.is::<NotTaken>(), "{e:#}");
+        assert!(format!("{e:#}").contains("unit is not running"), "{e:#}");
+    }
+
+    #[test]
+    fn under_a_unit_setup_wrote_no_command_starts_a_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("unit");
+        let no_start = || {
+            let t = Tmux::new("i", "s").unwrap();
+            let t = t.under_unit(&file, crate::service_unit::Away::OnItsWay);
+            let cmd = t.command(&["new-session"]);
+            cmd.as_std().get_args().any(|a| a == "-N")
+        };
+        assert!(!no_start(), "no unit");
+        std::fs::write(&file, "a unit made by hand\n").unwrap();
+        assert!(!no_start(), "not setup's");
+        std::fs::write(&file, format!("{}\n[Unit]\n", crate::service_unit::MARK)).unwrap();
+        assert!(no_start());
     }
 
     #[test]
@@ -1083,7 +1427,7 @@ mod tests {
         let busy = format!("✻ Thinking… (3s · esc to interrupt)\n{boxed}");
         assert_eq!(screen_status("claude", &busy), "working");
         assert_eq!(screen_status("claude", "$ "), "unknown");
-        // A program with its own classifier gets its verdict (`stuck::codex_screen`).
+        // A program with its own classifier gets its verdict (`Program::screen`).
         assert_eq!(screen_status("codex", "› \n"), "idle");
         assert_eq!(screen_status("agy", "anything"), "unknown");
         let rule = "─".repeat(60);
@@ -1110,6 +1454,8 @@ mod tests {
         assert_eq!(agent_in(&t, 10), Some("claude"), "not its codex child");
         assert_eq!(agent_in(&t, 20), Some("devin"));
         assert_eq!(agent_in(&t, 99), None);
+        let cursor = crate::kill::parse_ps("50 1 zsh\n51 50 cursor-agent\n");
+        assert_eq!(agent_in(&cursor, 50), Some("cursor"));
         let shell = crate::kill::parse_ps("40 1 zsh\n41 40 sleep\n");
         assert_eq!(agent_in(&shell, 40), None);
     }
@@ -1136,7 +1482,11 @@ mod tests {
                 eprintln!("tmux unavailable: skipped");
                 return None;
             }
-            let inst = format!("t{}-{}", std::process::id(), rand_suffix());
+            // The counter keeps two tests of one run apart: a clock can give both the same value
+            // (macOS counts whole microseconds), and the first to end kills the server they share.
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let inst = format!("t{}-{}-{n}", std::process::id(), rand_suffix());
             Some(Server {
                 tmux: std::sync::Arc::new(Tmux::new(&inst, "fleet").unwrap()),
             })
@@ -1189,6 +1539,27 @@ mod tests {
         let fake = dir.join("claude");
         std::fs::copy(sh, &fake).unwrap();
         fake.to_string_lossy().into_owned()
+    }
+
+    /// A pane that ends between the list and the process table is not one its agent left: that
+    /// would take the agent down before its close, which then cleans nothing.
+    #[tokio::test]
+    async fn a_pane_that_ends_during_a_poll_is_gone_not_left_by_its_agent() {
+        let Some(srv) = Server::start() else { return };
+        let t = srv.tmux.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let claude = format!("{} -c 'sleep 600 & wait'", fake_claude(dir.path()));
+        srv.tmux(&["new-session", "-d", "-s", "fleet", "sleep 600"]);
+        let pane = srv.tmux(&["new-window", "-d", "-P", "-F", "#{pane_id}", &claude]);
+        let pane = pane.trim().to_string();
+        t.after_rows.store(1000, Ordering::Relaxed);
+        let reading = t.clone();
+        let poll = tokio::spawn(async move { reading.poll().await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        srv.tmux(&["kill-pane", "-t", &pane]);
+        let panes = poll.await.unwrap().unwrap();
+        assert!(!panes.contains_key(&pane), "it is gone");
+        assert_eq!(panes.len(), 1, "the other pane stays");
     }
 
     /// #729: two windows of one exact name — a close would have to guess which, so it is
@@ -1631,7 +2002,11 @@ mod tests {
                 "i",
             ],
         );
-        let root = d.path().join("trees");
+        // The root is behind a link, as a person's may be and as every temp folder of a Mac is
+        // (`/var`): the tree is answered by its real path, the one `git worktree list` says.
+        std::fs::create_dir(d.path().join("there")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("there"), d.path().join("linked")).unwrap();
+        let root = d.path().join("linked").join("trees");
         let made = t
             .worktree_create_in(
                 &root,
@@ -1640,7 +2015,9 @@ mod tests {
             .await
             .unwrap();
         let tree = made["worktree"]["path"].as_str().unwrap().to_string();
-        assert_eq!(tree, root.join("repo").join("w-1").to_string_lossy());
+        let named = root.join("repo").join("w-1");
+        assert_eq!(tree, crate::scan::real(&named.to_string_lossy()));
+        assert_ne!(tree, named.to_string_lossy());
         assert_eq!(
             made["workspace"]["worktree"]["checkout_path"],
             tree.as_str()

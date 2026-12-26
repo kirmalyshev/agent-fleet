@@ -402,12 +402,85 @@ pub fn next_delivery(state: &Delivery, event: &Move) -> Option<Delivery> {
     })
 }
 
+/// One tell as `agent-fleet read` prints it: its original sender and time, never the reader's.
+pub fn mail_line(id: &str, m: &crate::state::Msg) -> String {
+    format!(
+        "{}  [fleet {}→{}] {} {}: {} (ack {id})",
+        m.since.format("%Y-%m-%d %H:%M:%SZ"),
+        crate::agent_id::short(&m.from),
+        crate::agent_id::short(&m.to),
+        m.kind,
+        m.reference,
+        m.text
+    )
+}
+
+/// A tell's line, as (how it opens, how its id opens): the form written before #1562, then the
+/// one written now. Text on a screen or in a session stays in the old form for days, and a host
+/// may be rolled back, so every reader takes both.
+const TELL_FORMS: [(&str, &str); 2] = [("[agent-fleet ", "(event "), ("[fleet ", "(ack ")];
+
+/// The text inside `prompt` when the whole of it is one paste as Claude Code writes a long typed
+/// line; `None` for a paste with anything around it.
+fn pasted(prompt: &str) -> Option<&str> {
+    let rest = prompt.strip_prefix("<pasted_content id=\"")?;
+    let (paste, body) = rest.split_once("\">\n")?;
+    let end = format!("\n</pasted_content id=\"{paste}\">");
+    body.trim_end().strip_suffix(&end)
+}
+
+/// The event id in a tell's line typed as a prompt, `None` for any other prompt. A long line
+/// reaches the program's hooks and its transcript wrapped as a paste (#2160).
+pub(crate) fn doorbell_id(prompt: &str) -> Option<&str> {
+    let prompt = prompt.trim_start();
+    let line = pasted(prompt).unwrap_or(prompt).trim_start();
+    let (_, mark) = TELL_FORMS.iter().find(|(open, _)| line.starts_with(open))?;
+    let (_, tail) = line.rsplit_once(mark)?;
+    tail.split([';', ')']).next().map(str::trim)
+}
+
+/// Whether `text` names the tell `id` as a printed tell (`mail_line`) ends.
+pub(crate) fn names_tell(text: &str, id: &str) -> bool {
+    TELL_FORMS
+        .iter()
+        .any(|(_, mark)| text.contains(&format!("{mark}{id})")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn at(n: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(n, 0).unwrap()
+    }
+
+    #[test]
+    fn a_doorbell_wrapped_as_a_paste_is_still_one() {
+        let bell = "[fleet a→b] GO r#1: a long text (ack 01A)";
+        let wrap =
+            |text: &str| format!("<pasted_content id=\"9f\">\n{text}\n</pasted_content id=\"9f\">");
+        for (what, prompt, want) in [
+            ("wrapped", wrap(bell), Some("01A")),
+            (
+                "with blank lines around",
+                format!("\n\n{}\n", wrap(bell)),
+                Some("01A"),
+            ),
+            (
+                "a person's words first",
+                format!("look: {}", wrap(bell)),
+                None,
+            ),
+            (
+                "a person's words after",
+                format!("{}\nwhy?", wrap(bell)),
+                None,
+            ),
+            ("words first inside", wrap(&format!("look: {bell}")), None),
+            ("cut off", wrap(bell)[..40].to_string(), None),
+        ] {
+            assert_eq!(doorbell_id(&prompt), want, "{what}");
+        }
     }
 
     #[test]

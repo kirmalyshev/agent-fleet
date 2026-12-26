@@ -1,13 +1,14 @@
 //! `agent-fleet doctor`: what needs a human look, read off the state. Pure, like the reducer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
+use crate::event::Behind;
 use crate::event::{AgentState, Level};
 use crate::state::{Agent, Hold, State, Worktree};
-pub(crate) use crate::state::{workers, worktree_of};
+use crate::state::{workers, worktree_of};
 use crate::ui::{ago, at, dur, hold};
 use crate::update::short;
 
@@ -72,23 +73,71 @@ pub const SPAWN_FAILED: Duration = Duration::hours(1);
 /// longer while the host still runs the commit it failed on (nothing will ask it again until
 /// `origin/main` moves); one a live host left unanswered is a finding from `UPDATE_UNANSWERED`
 /// after it.
-pub const UPDATE_FAILED: Duration = Duration::hours(2);
+pub const UPDATE_FAILED: Duration = Duration::seconds(UPDATE_UNANSWERED.num_seconds() + 45 * 60);
 /// A failed update is kept past `UPDATE_FAILED` only while its host reported this recently.
 pub const UPDATE_HOST_RECENT: Duration = Duration::hours(24);
-/// Above the longest an update can take to answer: the wait for another update's lock plus a
-/// build (`update::LOCK_WAIT` + `update::BUILD`, 65 min), with room for the git steps.
-pub const UPDATE_UNANSWERED: Duration = Duration::minutes(75);
+/// Above the longest an update can take to answer: the wait for another update's lock, one for
+/// a seat in the heavy queue, the lock again and the build, with 5 minutes for the git steps.
+pub const UPDATE_UNANSWERED: Duration = Duration::seconds(
+    (2 * crate::update::LOCK_WAIT.as_secs()
+        + crate::update::SEAT_WAIT.as_secs()
+        + crate::update::BUILD.as_secs()) as i64
+        + 5 * 60,
+);
+/// How long a host's updates may keep getting no seat in the heavy queue before it is a finding.
+pub const UPDATE_NO_SEAT: Duration = Duration::hours(1);
 /// A `proc.hung` report confirmed this recently is kill proof: three watch ticks.
 pub const HUNG_FRESH: Duration = Duration::minutes(6);
 /// A hot-group report this old is stale: the host scans every five minutes.
 pub const HOG_FRESH: Duration = Duration::minutes(10);
+/// A scan time this old stands still, and a tree that has held it this long is named (#2399): a
+/// host scans every 5 minutes, longer on a loaded machine, so six scans are no false finding.
+pub const SCAN_HELD: Duration = Duration::minutes(30);
 /// A stopped hot group stays visible this long.
 pub const HOG_STOPPED: Duration = Duration::hours(1);
-/// A host whose `host.health` is older than this is not compared for `build`.
+/// A host whose last `host.health` is older than this is not live (`host_live`).
 pub const HOST_LIVE: Duration = Duration::minutes(10);
+
+/// Whether a host whose last report came at `last` is live at `now`: `HOST_LIVE` old still is.
+pub fn host_live(last: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now - last <= HOST_LIVE
+}
+
 /// Hosts that agree on a commit `origin/main` left behind this long are a `build` finding: the
 /// self-update (asked within 5 min, done in minutes) did not take.
 pub const BEHIND: Duration = Duration::minutes(15);
+/// A host behind this long with a merge on it is a `build` finding: merges may be what keeps the
+/// merged change from being rolled out (#1468).
+const HELD_BY_MERGE: Duration = Duration::minutes(10);
+
+/// Why the newest update `host` answered failed: it says what clears it.
+fn last_failure<'s>(s: &'s State, host: &str) -> Option<&'s str> {
+    let newest = s
+        .updates
+        .values()
+        .filter_map(|u| Some((u.since, u.results.get(host)?)))
+        .max_by_key(|(since, _)| *since)?;
+    newest.1.error()
+}
+
+/// `update waits for a merge since …`, in place of `name`'s other `build` line, once it has been
+/// behind for `HELD_BY_MERGE`. The caller saw a merge on it.
+pub fn waits_for_merge(out: &mut Vec<Finding>, s: &State, name: &str, now: DateTime<Utc>) {
+    let Some(h) = s.hosts.get(name) else { return };
+    let Some(since) = h.behind_since.filter(|t| now - *t >= HELD_BY_MERGE) else {
+        return;
+    };
+    out.retain(|f| !(f.kind == "build" && f.subject == name));
+    out.push(finding(
+        "build",
+        name,
+        format!(
+            "update waits for a merge since {}: runs {}, behind origin/main",
+            at(now, since),
+            short(h.commit.as_deref())
+        ),
+    ));
+}
 /// Files every branch touches; sharing them is not duplicate work.
 const SHARED_BY_ALL: &[&str] = &[
     "bun.lock",
@@ -101,9 +150,9 @@ const SHARED_BY_ALL: &[&str] = &[
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
-    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `browser`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name` and `path` are added by `main`; `bug` by `self_check`.
+    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -118,6 +167,125 @@ fn finding(kind: &'static str, subject: impl Into<String>, detail: String) -> Fi
     }
 }
 
+/// #1882: what this machine lacks. `missing` is `setup::missing`'s answer.
+pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
+    missing
+        .into_iter()
+        .map(|(program, line)| finding("missing", program, line))
+        .collect()
+}
+
+/// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for it.
+pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
+    match crate::seat::read(data_dir) {
+        crate::seat::Read::Unreadable(why) => vec![finding(
+            "coordinator-seat",
+            "coordinator",
+            format!(
+                "{why}. The fleet starts and ends nothing for the coordinator while this file \
+                 cannot be read; an older agent-fleet cannot read a newer file"
+            ),
+        )],
+        _ => Vec::new(),
+    }
+}
+
+/// #1469: this machine's `brief.md` or `coordinator.md` is behind the shipped text.
+pub fn shipped_findings(dir: &std::path::Path, instance: &str) -> Vec<Finding> {
+    crate::shipped::stale(dir)
+        .into_iter()
+        .map(|s| finding("shipped", s.path.display().to_string(), s.detail(instance)))
+        .collect()
+}
+
+/// The programs of this machine's own folder: where each comes from, and why a file there is no
+/// program. A refused file protects no process of its program from being stopped.
+pub fn program_findings(
+    local: &[(&str, std::path::PathBuf)],
+    refused: &[(std::path::PathBuf, String)],
+) -> Vec<Finding> {
+    let local = local.iter().map(|(kind, file)| {
+        let detail = format!("a program of this machine, from {}", file.display());
+        finding("program", *kind, detail)
+    });
+    let refused = refused.iter().map(|(file, why)| {
+        let detail = format!("refused, so the fleet does not know its program: {why}");
+        finding("program-refused", file.display().to_string(), detail)
+    });
+    local.chain(refused).collect()
+}
+
+/// The programs each host said it knows (#2007).
+pub fn host_program_findings(s: &State) -> Vec<Finding> {
+    let listed = s.hosts.iter().filter(|(_, h)| !h.programs.is_empty());
+    listed
+        .map(|(name, h)| {
+            let of = |source: &str| {
+                let kinds = h.programs.iter().filter(|p| p.source == source);
+                let kinds: Vec<&str> = kinds.map(|p| p.kind.as_str()).collect();
+                (!kinds.is_empty()).then(|| format!("{source}: {}", kinds.join(", ")))
+            };
+            let said: Vec<String> = ["built-in", "shipped", "local"]
+                .into_iter()
+                .filter_map(of)
+                .collect();
+            finding("program", name.clone(), said.join("; "))
+        })
+        .collect()
+}
+
+/// The profiles of the connected repositories whose kind this machine does not know, so that
+/// its host refuses to spawn them.
+pub fn unknown_kind_findings(
+    host: &str,
+    checkouts: &BTreeMap<String, std::path::PathBuf>,
+    machine: Option<&std::path::Path>,
+) -> Vec<Finding> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for (repo, checkout) in checkouts {
+        // A fleet.toml that does not load is another finding's to tell.
+        let Ok((cfg, _)) = crate::fleet_config::load_in(checkout, machine) else {
+            continue;
+        };
+        for (name, profile) in &cfg.profiles {
+            if let Some(why) = crate::program::unknown(&profile.kind)
+                && seen.insert((name.clone(), profile.kind.clone()))
+            {
+                out.push(finding(
+                    "program-unknown",
+                    format!("profile {name}"),
+                    format!("{repo}: a spawn of it on host {host} is refused: {why}"),
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// This machine's Grok Build is of another major version than the fleet's guard was proven on.
+/// `here` is `setup::grok_here`'s answer.
+pub fn grok_findings(here: Option<(std::path::PathBuf, Option<String>)>) -> Vec<Finding> {
+    let major = |v: &str| v.split('.').next().map(str::to_string);
+    let proven = crate::program::grok::PROVEN_VERSION;
+    let Some((program, Some(line))) = here else {
+        return Vec::new();
+    };
+    // `grok 2.0.25 (…)`
+    let here = line.split_whitespace().nth(1).unwrap_or_default();
+    if major(here) == major(proven) {
+        return Vec::new();
+    }
+    vec![finding(
+        "unproven",
+        program.display().to_string(),
+        format!(
+            "Grok Build {here} is here; the fleet's guard was proven on {proven} and not on this \
+             major version: run scripts/grok-live-proof.sh from the agent-fleet repository"
+        ),
+    )]
+}
+
 /// Agents herdr lists in the fleet's session that the hub has no record of (`panes`: pane id and
 /// the name herdr gives it): live agents nobody can reach through the fleet (#206).
 pub fn unknown_panes(
@@ -126,7 +294,7 @@ pub fn unknown_panes(
     session: &str,
     panes: &[(String, Option<String>)],
 ) -> Vec<Finding> {
-    let prefix = crate::spawn::agent_prefix(host, session);
+    let prefix = crate::agent_id::agent_prefix(host, session);
     panes
         .iter()
         // herdr's empty name is no name (the host takes it so)
@@ -165,7 +333,7 @@ pub fn name_mismatches(
     session: &str,
     panes: &[(String, Option<String>)],
 ) -> Vec<Finding> {
-    let prefix = crate::spawn::agent_prefix(host, session);
+    let prefix = crate::agent_id::agent_prefix(host, session);
     panes
         .iter()
         .filter_map(|(pane, name)| {
@@ -174,7 +342,7 @@ pub fn name_mismatches(
                 .agents
                 .iter()
                 .find(|(id, a)| id.starts_with(&prefix) && a.pane.as_deref() == Some(pane))?;
-            let ours = crate::spawn::short(id);
+            let ours = crate::agent_id::short(id);
             if ours == name {
                 return None;
             }
@@ -258,7 +426,7 @@ pub fn devin_mail_hooks(s: &State, host: &str, home: &std::path::Path) -> Vec<Fi
         .collect()
 }
 
-/// `review-capacity` (#565): a repository whose implementer profiles (those its rules name, of a
+/// `review-capacity` (#565): a repository whose implementer profiles (those `rules_for` it name, of a
 /// kind that cannot run review subagents: not claude) have
 /// no reviewer configured, or whose reviewer candidates cannot all start now: no seat under the
 /// `cap`, no quota, or Claude Code untrusted on every live host that connects the repository. One
@@ -266,13 +434,12 @@ pub fn devin_mail_hooks(s: &State, host: &str, home: &std::path::Path) -> Vec<Fi
 pub fn review_capacity(
     s: &State,
     repo: &str,
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     now: DateTime<Utc>,
 ) -> Option<Finding> {
     // Claude workers run review subagents themselves: they need no reviewer profile.
     let implementers: std::collections::BTreeSet<&String> = cfg
-        .rules
-        .iter()
+        .rules_for(repo)
         .flat_map(|r| &r.profile)
         .filter(|p| cfg.profiles.get(*p).is_some_and(|p| p.kind != "claude"))
         .collect();
@@ -284,7 +451,7 @@ pub fn review_capacity(
     let hosts: Vec<&String> = s
         .hosts
         .iter()
-        .filter(|(_, h)| now - h.ts <= HOST_LIVE && h.repos.iter().any(|r| r == repo))
+        .filter(|(_, h)| host_live(h.ts, now) && h.repos.iter().any(|r| r == repo))
         .map(|(n, _)| n)
         .collect();
     if implementers.is_empty() {
@@ -299,7 +466,7 @@ pub fn review_capacity(
             let Some(prof) = cfg.profiles.get(*rv) else {
                 continue;
             };
-            let kind = crate::spawn::quota_kind(prof);
+            let kind = crate::fleet_config::quota_kind(prof);
             if let Some(c) = prof
                 .cap
                 .filter(|c| crate::spawn::profile_load(s, rv, repo) >= *c as usize)
@@ -359,10 +526,10 @@ pub struct SeatIdle {
 pub fn seat_idle(
     s: &State,
     repo: &str,
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     now: DateTime<Utc>,
 ) -> Vec<SeatIdle> {
-    let project = crate::spawn::task_project(repo);
+    let project = crate::state::task_project(repo);
     let mut queued: Vec<String> = s
         .tasks
         .iter()
@@ -458,7 +625,7 @@ impl SeatIdle {
 pub fn seat_findings(
     s: &State,
     repo: &str,
-    cfg: &crate::spawn::FleetConfig,
+    cfg: &crate::fleet_config::FleetConfig,
     now: DateTime<Utc>,
 ) -> Vec<Finding> {
     seat_idle(s, repo, cfg, now)
@@ -582,6 +749,27 @@ fn mb(kb: u64) -> String {
     format!("{:.0} MB", kb as f64 / 1024.0)
 }
 
+/// Adds to each `tmp` line what the host's last list of leftover scratch says keeps the dir.
+pub fn say_what_keeps(found: &mut [Finding], kept: &std::collections::BTreeMap<String, String>) {
+    for f in found {
+        // `<size> in <path>`, then what else is said, each after `; `.
+        let path = f.detail.split_once(" in ").map(|(_, rest)| rest);
+        let why = path
+            .and_then(|p| p.split("; ").next())
+            .and_then(|p| kept.get(p));
+        match why.map(String::as_str) {
+            Some(crate::sweep::leftover::WOULD_GO) => f.detail.push_str("; nothing keeps it"),
+            Some(why) => f.detail = format!("{}; kept: {why}", f.detail),
+            None => {}
+        }
+    }
+}
+
+/// `tmp`: the sums of the host's last look at the leftover scratch folders (#2443).
+pub fn leftover_finding(sums: String) -> Finding {
+    finding("tmp", "leftover-scratch", sums)
+}
+
 /// `tmp`: each scratch dir on this machine's disk (`base/<session>/<name>`, see `tmpdir`), in a
 /// session `host`'s agents or spawns use, that holds files, with its size, named as `host`'s
 /// agent. One whose agent is not up says so: nothing removed it (a pane closed while no host ran,
@@ -625,9 +813,12 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
             let b = crate::tmpdir::size(&ae.path());
             if b > 0 {
                 let up = if s.agents.contains_key(&id) {
-                    ""
+                    String::new()
+                } else if let Some(until) = s.agents.lost_until(&id, chrono::Utc::now()) {
+                    // Nobody is asked to delete it (#2215).
+                    format!("; kept until {} for its return", until.format("%F %R UTC"))
                 } else {
-                    "; no agent up"
+                    "; no agent up".into()
                 };
                 let detail = format!("{} in {}{up}", mb(b / 1024), ae.path().display());
                 out.push(finding("tmp", &id, detail));
@@ -641,10 +832,8 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
 /// stray worktrees), with its size, owner by positive proof or unknown, and whether the owner is
 /// up. Report only.
 pub fn temp_findings(s: &State, host: &str, min: u64, procs: &crate::scan::Procs) -> Vec<Finding> {
-    let mut roots = vec![std::path::PathBuf::from("/tmp")];
-    if cfg!(target_os = "macos") {
-        roots.push(std::path::PathBuf::from("/private/tmp"));
-    }
+    let tmp = crate::platform::FACTS.tmp;
+    let roots: Vec<_> = tmp.iter().map(std::path::PathBuf::from).collect();
     let own = crate::tmpdir::cache_base();
     let cands =
         crate::tempscan::candidates(&roots, &crate::transcripts::scratch_root(), own.as_deref());
@@ -665,13 +854,14 @@ pub const SCRATCHPAD_MIN: u64 = 100 * 1024 * 1024;
 
 /// `scratchpad` (#1179): each Claude scratchpad (`<root>/s/<id>/scratchpad`, `root` being
 /// `transcripts::scratch_root`) of at least `min` bytes, with its size and its owner: the
-/// processes holding it open (`probe`), else "owner gone". Only a listing: no sweep removes a
-/// scratchpad, since an owner gone is a proof by absence (#902).
+/// processes holding it open (`probe`), else by the live sessions of `configs`
+/// (`transcripts::live_owners`, the sweep's own proof). Only a listing: the disk sweep decides
+/// what goes (`sweep::sweep_scratchpads`).
 pub async fn scratchpad_findings(
     root: &std::path::Path,
     min: u64,
     probe: crate::sweep::Prober,
-    owner: fn(&str) -> Result<bool, String>,
+    configs: Result<Vec<std::path::PathBuf>, String>,
 ) -> Vec<Finding> {
     let mut pads: Vec<_> = std::fs::read_dir(root.join("s"))
         .into_iter()
@@ -681,25 +871,35 @@ pub async fn scratchpad_findings(
         .filter(|p| p.is_dir())
         .collect();
     pads.sort();
+    let id = |pad: &std::path::Path| {
+        pad.parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let big: Vec<_> = pads
+        .into_iter()
+        .filter_map(|pad| {
+            let (b, exact) = crate::tmpdir::size_known(&pad);
+            (b >= min).then_some((pad, b, exact))
+        })
+        .collect();
+    if big.is_empty() {
+        return Vec::new();
+    }
+    // Asked once for all of them: it reads every live session's transcript.
+    let ids: Vec<String> = big.iter().map(|p| id(&p.0)).collect();
+    let owned = configs.and_then(|c| crate::transcripts::live_owners(&c, &ids));
     let mut out = Vec::new();
-    for pad in pads {
-        let (b, exact) = crate::tmpdir::size_known(&pad);
-        if b < min {
-            continue;
-        }
+    for (pad, b, exact) in big {
         let owner = match probe(&pad).await {
-            Ok(p) if p.holders.is_empty() => {
-                let id = pad
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                match owner(&id) {
-                    Ok(false) => "owner gone".to_string(),
-                    Ok(true) => "owner up, its Claude session is live".to_string(),
-                    Err(e) => format!("owner unproven: {e}"),
+            Ok(p) if p.holders.is_empty() => match &owned {
+                Ok(l) if l.contains(&id(&pad)) => {
+                    "owner up, its Claude session is live".to_string()
                 }
-            }
+                Ok(_) => "owner gone".to_string(),
+                Err(e) => format!("owner unproven: {e}"),
+            },
             Ok(p) => format!(
                 "owner up, held by pid {}",
                 p.holders
@@ -721,6 +921,48 @@ pub async fn scratchpad_findings(
         ));
     }
     out
+}
+
+/// How long `doctor` runs before it skips the checks that walk disks and ask other programs.
+pub const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `doctor`'s time budget, and what it left out. A check that has started is not cut short.
+pub struct Budget {
+    until: std::time::Instant,
+    skipped: Vec<&'static str>,
+}
+
+impl Budget {
+    pub fn new(limit: std::time::Duration) -> Self {
+        Self {
+            until: std::time::Instant::now() + limit,
+            skipped: Vec::new(),
+        }
+    }
+
+    /// Whether there is time for `check`; when not, it is named in `finding`.
+    pub fn allows(&mut self, check: &'static str) -> bool {
+        let left = std::time::Instant::now() < self.until;
+        if !left {
+            self.skipped.push(check);
+        }
+        left
+    }
+
+    /// `skipped`: what was not looked at, so a short list never reads as a clean one.
+    pub fn finding(&self) -> Option<Finding> {
+        (!self.skipped.is_empty()).then(|| {
+            finding(
+                "skipped",
+                "doctor",
+                format!(
+                    "out of time, not checked: {}; run `agent-fleet doctor` again when the \
+                     machine is less busy",
+                    self.skipped.join(", ")
+                ),
+            )
+        })
+    }
 }
 
 /// `fleet-toml`: a connected checkout whose `.agent-fleet/fleet.toml` has no local edit but
@@ -749,6 +991,290 @@ pub fn stale_fleet_toml_findings(
                     ),
                 )
             })
+        })
+        .collect()
+}
+
+/// #1989: `agent-fleet merge` here cannot rebuild a repository's built files without the Bun its
+/// rebuild script pins. Only a script with a `# needs-bun: <file>` line says so. The script and
+/// that file are read at the default branch, as a merge reads them, and the script is never run.
+/// Bun is looked for as the script does: on `path`, then in `installed`, its installer's place.
+pub fn bun_findings(
+    checkouts: &std::collections::BTreeMap<String, std::path::PathBuf>,
+    path: &std::ffi::OsStr,
+    installed: Option<&std::path::Path>,
+) -> Vec<Finding> {
+    let version = |dir: &std::path::Path| {
+        let out = std::process::Command::new(dir.join("bun"))
+            .arg("--version")
+            .output()
+            .ok()?;
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (out.status.success() && !line.is_empty()).then_some(line)
+    };
+    let mut on_path = None;
+    checkouts
+        .iter()
+        .filter_map(|(repo, dir)| {
+            let git = |a: &[&str]| crate::worktree::git(dir, a);
+            let base = git(&["rev-parse", "--abbrev-ref", "origin/HEAD"])?;
+            let base = base.trim();
+            let script = git(&["show", &format!("{base}:.agent-fleet/rebuild.sh")])?;
+            let file = script
+                .lines()
+                .find_map(|l| l.strip_prefix("# needs-bun:"))?;
+            let package = git(&["show", &format!("{base}:{}", file.trim())])?;
+            let package: serde_json::Value = serde_json::from_str(&package).ok()?;
+            let want = package["packageManager"].as_str()?.strip_prefix("bun@")?;
+            // It goes into a command line a person runs: a version and nothing else.
+            if !want
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+            {
+                return None;
+            }
+            let on_path = on_path
+                .get_or_insert_with(|| {
+                    std::env::split_paths(path)
+                        .find(|d| d.join("bun").is_file())
+                        .and_then(|d| version(&d))
+                })
+                .as_deref();
+            let there = installed.and_then(version);
+            if on_path == Some(want) || there.as_deref() == Some(want) {
+                return None;
+            }
+            let place = installed.map_or_else(
+                || "its installer's place".to_string(),
+                |d| d.display().to_string(),
+            );
+            Some(finding(
+                "missing",
+                repo,
+                format!(
+                    "agent-fleet merge on this machine cannot rebuild the built files of {repo}: \
+                     needs Bun {want}, found {} on PATH and {} in {place}. Install it: \
+                     curl -fsSL https://bun.sh/install | bash -s bun-v{want} (checked with this \
+                     shell's PATH; a host service that merges has a PATH of its own)",
+                    on_path.unwrap_or("none"),
+                    there.as_deref().unwrap_or("none"),
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// The docs schedule the tick every 5 minutes. Six of those leave room for slow ticks (each
+/// `gh` and probe call may take 15 s), ones skipped behind the lock and a short sleep of the
+/// machine, and still report within the half hour a change already waits before it wakes.
+pub const TICK_STALE: Duration = Duration::minutes(30);
+
+/// `tick`: on the root coordinator's host, no `coordinator tick` completed lately, so nothing
+/// schedules it or its scheduler entry fails. `dir` is the machine's config dir. Report only.
+pub fn tick_findings(
+    s: &State,
+    host: &str,
+    dir: &std::path::Path,
+    instance: &str,
+    now: DateTime<Utc>,
+) -> Option<Finding> {
+    let root = s.coordinator()?;
+    if s.agents.get(root)?.host != host {
+        return None;
+    }
+    let id = format!("{host}:coordinator-tick");
+    let by_host = match crate::fleet_config::host_tick(dir) {
+        Ok(by_host) => by_host,
+        // Said also while a cron job still ticks: the host does not.
+        Err(e) => return Some(finding("tick", id, format!("the host runs no tick: {e:#}"))),
+    };
+    let path = crate::tick::completed_path(dir);
+    // The host ticks less often over many repositories: two missed ticks are not yet stale.
+    let repos = crate::fleet_config::registered(dir).map_or(0, |r| r.len());
+    let interval = crate::tick::scheduled::every(repos).as_secs();
+    let limit = TICK_STALE.max(Duration::seconds(3 * interval as i64));
+    let what = match crate::tick::read_completed(&path) {
+        Ok(Some(at)) if now - at <= limit => return None,
+        Ok(Some(at)) => format!(
+            "`coordinator tick` last completed {} minutes ago",
+            (now - at).num_minutes()
+        ),
+        Ok(None) => "`coordinator tick` has never completed on this machine".into(),
+        Err(e) => {
+            return Some(finding(
+                "tick",
+                format!("{host}:coordinator-tick"),
+                format!(
+                    "unknown whether `coordinator tick` runs: {}: {e:#}",
+                    path.display()
+                ),
+            ));
+        }
+    };
+    let flag = match instance {
+        crate::client::DEFAULT_INSTANCE => String::new(),
+        name => format!(" --instance {name}"),
+    };
+    let fix = if by_host {
+        format!(
+            "The host of this machine runs it: is `agent-fleet host{flag}` up, and what does its \
+             log say?"
+        )
+    } else {
+        let exe = crate::cmdline::this_exe().map_or_else(
+            |_| "agent-fleet".into(),
+            |p| crate::cmdline::sh_quote(&p.to_string_lossy()),
+        );
+        format!(
+            "`[vars] host_tick` is off, so schedule it (docs/GUIDE.md): cron `*/5 * * * * {exe} \
+             coordinator tick{flag}` with a PATH that holds `gh`; on macOS the LaunchAgent there, \
+             not cron"
+        )
+    };
+    Some(finding(
+        "tick",
+        id,
+        format!(
+            "{what}: red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is \
+             not refreshed. {fix}"
+        ),
+    ))
+}
+
+/// `bundles`: the files a retire wrote for commits only a tree's reflog held (#1891), in `dir`.
+/// Nothing removes them: their number and size are said, so that growth is seen.
+pub fn bundle_findings(host: &str, dir: &std::path::Path) -> Option<Finding> {
+    let sizes: Vec<u64> = (std::fs::read_dir(dir).ok()?.flatten())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "bundle"))
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .collect();
+    if sizes.is_empty() {
+        return None;
+    }
+    Some(finding(
+        "bundles",
+        format!("{host}:bundles"),
+        format!(
+            "{} file(s), {} KB, in {}: commits of retired trees that only their reflog held. \
+             Nothing removes them; `git fetch <file> 'refs/kept/*:refs/restored/*'` in the \
+             repository brings one back",
+            sizes.len(),
+            sizes.iter().sum::<u64>().div_ceil(1024),
+            dir.display()
+        ),
+    ))
+}
+
+/// `coordinator`: the root coordinator's session is not as a coordinator start leaves it (#1965),
+/// as after a `--resume` typed by hand. `stands` is its folder and the configured one, where they
+/// differ; `bare`: it runs without the fleet's settings. Report only: nothing is restarted.
+pub fn coordinator_start_finding(
+    host: &str,
+    instance: &str,
+    stands: Option<(&std::path::Path, &std::path::Path)>,
+    bare: bool,
+) -> Option<Finding> {
+    let folder = stands.map(|(at, cwd)| {
+        format!(
+            "stands in {} and not in [coordinator] cwd {}",
+            at.display(),
+            cwd.display()
+        )
+    });
+    let settings = bare.then(|| "runs without the fleet's settings (the lean start)".to_string());
+    let lost: Vec<String> = [folder, settings].into_iter().flatten().collect();
+    if lost.is_empty() {
+        return None;
+    }
+    let flag = match instance {
+        crate::client::DEFAULT_INSTANCE => String::new(),
+        name => format!(" --instance {name}"),
+    };
+    Some(finding(
+        "coordinator",
+        format!("{host}:coordinator-start"),
+        format!(
+            "the coordinator {}: resumed by hand, or by its program's own restart? Put it right \
+             in its session: write the handover, then `agent-fleet coordinator rotate{flag}`",
+            lost.join(" and ")
+        ),
+    ))
+}
+
+/// `lead`: each standing lead the machine's fleet.toml declares (`[leads]`, #1265) that is not up,
+/// and that the hub has no slot for yet; once its host declared it, `standing::findings` tells.
+pub fn lead_findings(
+    s: &State,
+    leads: &std::collections::BTreeMap<String, crate::fleet_config::LeadDecl>,
+) -> Vec<Finding> {
+    leads
+        .iter()
+        .filter(|(repo, _)| !s.standing_leads.contains_key(&repo.to_ascii_lowercase()))
+        .filter(|(repo, d)| !s.declared_lead_up(repo, &d.host, &d.name))
+        .map(|(repo, d)| {
+            finding(
+                "lead",
+                &d.name,
+                format!(
+                    "the standing lead of {repo} (fleet.toml [leads], host {}) is not up: start it, profile {}, brief {}",
+                    d.host, d.profile, d.brief
+                ),
+            )
+        })
+        .collect()
+}
+
+/// `watch`: the machine's `[idle]` in `dir` does not load, so this host retires no agent for
+/// an ended task (#1422).
+pub fn idle_findings(dir: &std::path::Path) -> Option<Finding> {
+    let e = crate::fleet_config::idle_repos(dir).err()?;
+    Some(finding(
+        "watch",
+        dir.join("fleet.toml").display().to_string(),
+        format!("{e:#}; no agent is retired for an ended task until this is fixed"),
+    ))
+}
+
+/// #1968: the agents whose program runs an older version than the one installed. `looked` is
+/// what this machine shows now (`behind::look`); an agent not in it is as its host sampled it.
+pub fn behind_findings(s: &State, looked: &BTreeMap<String, Option<Behind>>) -> Vec<Finding> {
+    s.agents
+        .iter()
+        .filter_map(|(id, a)| {
+            let b = match looked.get(id) {
+                Some(b) => b.as_ref(),
+                None => a.usage.as_ref()?.behind.as_ref(),
+            }?;
+            let kind = a.kind.as_deref().unwrap_or("its program");
+            Some(finding(
+                "behind",
+                id.clone(),
+                format!(
+                    "runs {kind} {}, {} is installed: `agent-fleet restart {id}`",
+                    b.running, b.installed
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// #2012: the repositories whose checks got slower.
+pub fn ci_findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
+    s.ci.iter()
+        .filter_map(|(repo, h)| {
+            let c = h.slower(now)?;
+            let job = c.why.map_or(String::new(), |why| format!("; {why}"));
+            Some(finding(
+                "slow-ci",
+                repo.clone(),
+                format!(
+                    "checks take {} s, {} s before{job}; from head {}, seen {}",
+                    c.now,
+                    c.before,
+                    c.slow.head.get(..8).unwrap_or(&c.slow.head),
+                    c.slow.since.format("%d %b %H:%M UTC"),
+                ),
+            ))
         })
         .collect()
 }
@@ -1044,6 +1570,75 @@ pub fn extra_findings(s: &State, host: &str) -> Vec<Finding> {
         .collect()
 }
 
+/// The linked worktrees on `host` that no agent is in, no spawn record names and no mark gives
+/// an owner (#1830), by their key in the state.
+pub(crate) fn ownerless<'a>(s: &'a State, host: &str) -> Vec<(&'a String, &'a Worktree)> {
+    let workers = workers(s);
+    s.worktrees
+        .iter()
+        .filter(|(k, w)| {
+            let path = &w.state.path;
+            w.state.host == host
+                && *path != w.state.repo
+                && !workers.contains_key(*k)
+                && !s
+                    .spawns
+                    .values()
+                    .any(|sp| sp.trees().any(|tree| tree == path))
+                && crate::scan::marked_agent(path).is_none()
+                // Gone from disk: nothing to own or free.
+                && std::path::Path::new(path).join(".git").exists()
+        })
+        .collect()
+}
+
+/// What holds the tree at `path` on `host`: unsaved work and running processes.
+pub(crate) fn holds(s: &State, host: &str, path: &str) -> String {
+    let key = crate::state::worktree_key(host, path);
+    let mut held = Vec::new();
+    if let Some(w) = s.worktrees.get(&key) {
+        if w.state.unpushed > 0 {
+            held.push(format!("{} unpushed commits", w.state.unpushed));
+        }
+        if w.state.dirty > 0 {
+            held.push(format!("{} uncommitted files", w.state.dirty));
+        }
+    }
+    if let Some(p) = s.worktree_procs.get(&key).filter(|p| p.procs.procs > 0) {
+        held.push(format!("running {}", p.procs.names.join(", ")));
+    }
+    match held.is_empty() {
+        true => "nothing unsaved, no process".to_string(),
+        false => held.join(", "),
+    }
+}
+
+/// `ownerless`: each of `ownerless`, with its size and what holds it. A name that fits one agent
+/// is only the likely maker, not a proof (#1210).
+pub fn ownerless_findings(s: &State, host: &str) -> Vec<Finding> {
+    ownerless(s, host)
+        .into_iter()
+        .map(|(k, w)| {
+            let path = std::path::Path::new(&w.state.path);
+            let (bytes, exact) = crate::tmpdir::size_known(path);
+            let at_least = if exact { "" } else { "at least " };
+            let held = holds(s, host, &w.state.path);
+            let maker = path
+                .file_name()
+                .and_then(|n| crate::cache::tree_owner(s, n.to_str()?))
+                .map_or_else(String::new, |a| format!("; likely maker by its name: {a}"));
+            finding(
+                "ownerless",
+                k,
+                format!(
+                    "no owner, {at_least}{}; holds: {held}{maker}",
+                    mb(bytes / 1024)
+                ),
+            )
+        })
+        .collect()
+}
+
 /// `doctor --apply`'s cache step: remove each down agent's attributed cache directory only
 /// after the process probe proves nothing has it open; report what happened in the finding.
 pub async fn cache_apply(s: &State, host: &str, root: &std::path::Path) -> Vec<Finding> {
@@ -1097,15 +1692,6 @@ fn spawned_since(s: &State, agent: &str, since: DateTime<Utc>) -> bool {
         })
 }
 
-/// #1069: a question the agent put to its lead (a BLOCKED tell: raised by it, owned by the
-/// recipient) is answered once the lead told it something since; that is no hold, so the lead is
-/// not rung HELD with the question it already answered.
-pub(crate) fn answered(s: &State, id: &str, b: &crate::state::Blocker) -> bool {
-    b.by == id
-        && b.owner.as_deref().is_some_and(|o| s.is_lead_of(o, id))
-        && s.told.get(id).is_some_and(|t| *t > b.since)
-}
-
 /// The intentional hold on an agent's open task: an open blocker, else an unfinished dep.
 /// `None` when no open task of its is held.
 pub fn held(s: &State, id: &str) -> Option<String> {
@@ -1114,7 +1700,7 @@ pub fn held(s: &State, id: &str) -> Option<String> {
             continue;
         }
         for b in s.blockers.values() {
-            if b.task.as_deref() == Some(tid) && !answered(s, id, b) {
+            if b.task.as_deref() == Some(tid) && !s.blocker_answered(id, b) {
                 let mut d = format!("held: {}", b.what);
                 if let Some(o) = &b.owner {
                     d += &format!(" · {o}");
@@ -1136,20 +1722,9 @@ pub fn held(s: &State, id: &str) -> Option<String> {
     declared_wait(s, id)
 }
 
-/// How long after a declared wait the agent may still be seen working before the wait counts as
-/// over: the turn that raised it is still ending.
-const WAIT_GRACE: Duration = Duration::minutes(2);
-
-/// An agent's own `agent-fleet wait` (#254): a blocker on no task, no owner, raised by the agent
-/// itself (a `BLOCKED` tell always has an owner). It lapses once the agent works again.
+/// An agent's own `agent-fleet wait` ([`State::wait_of`]), as `held` says it.
 pub fn declared_wait(s: &State, id: &str) -> Option<String> {
-    let worked = s.agents.get(id).and_then(|a| a.worked);
-    let b = s
-        .blockers
-        .values()
-        .filter(|b| b.task.is_none() && b.owner.is_none() && b.by == id)
-        .filter(|b| worked.is_none_or(|w| w <= b.since + WAIT_GRACE))
-        .max_by_key(|b| b.since)?;
+    let b = s.wait_of(id)?;
     Some(match &b.unblocks_when {
         Some(w) => format!("held: {} · until {w}", b.what),
         None => format!("held: {}", b.what),
@@ -1311,10 +1886,10 @@ pub fn deaf(
     Some((
         start,
         format!(
-            "{} {} from {} unread for {}m",
+            "{} {} from {} delivered, not acknowledged for {}m",
             m.kind,
             m.reference,
-            crate::host::short(&m.from),
+            crate::agent_id::short(&m.from),
             (now - m.since).num_minutes()
         ),
     ))
@@ -1604,7 +2179,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
 pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<Finding> {
     let mut out = Vec::new();
     for (name, h) in &s.hosts {
-        if now - h.ts > HOST_LIVE {
+        if !host_live(h.ts, now) {
             continue;
         }
         if let (Some(limit), Some(m)) = (heavy.swap_used, &h.machine)
@@ -1630,6 +2205,27 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 detail += &format!("; largest: {}", top.join(", "));
             }
             out.push(finding("host", name, detail));
+        }
+        // A host whose multiplexer is down or away has its own finding. One with no scan yet
+        // counts from its start, and only if it lists its programs: an older one may never send
+        // a scan time.
+        let since = h
+            .scanned_at
+            .or_else(|| h.started.filter(|_| !h.programs.is_empty()));
+        if h.mux_down.is_none()
+            && h.away.is_none()
+            && let Some(since) = since.filter(|t| now - *t >= SCAN_HELD)
+        {
+            out.push(finding(
+                "scan",
+                name,
+                format!(
+                    "no worktree scan that every repository answered since {}: a remote handoff \
+                     onto this host cannot tell. `agent-fleet doctor` on it names the worktree \
+                     or repository, if one holds it",
+                    at(now, since)
+                ),
+            ));
         }
     }
     // #458: a failed coordinator rotation, until a new session of it comes up.
@@ -1675,8 +2271,8 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         // A lead spawned `--in-place`, or a domain lead or the root in its repository's main
         // checkout, shares it on purpose (#702, #775).
         if let Some((key, w)) = wt
-            && !crate::spawn::find_spawn(s, id)
-                .is_some_and(|sp| crate::review::borrowed(s, sp) || sp.request.in_place)
+            && !crate::state::find_spawn(s, id)
+                .is_some_and(|sp| crate::state::borrowed(s, sp) || sp.request.in_place)
             && !(w.state.path == w.state.repo
                 && s.roles
                     .get(id)
@@ -1878,7 +2474,23 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         let key = format!("{}:{}", o.host, o.pid);
         // A stray in a live agent's tree is reported, not killable: nobody's `kill` should
         // reach into a worktree an agent still runs.
-        let how = if p.report_only() {
+        let how = if o.why.starts_with(crate::scan::LEFT_REPORT) {
+            format!(
+                "reparented {}, {}; started {} — a person can: kill {}",
+                o.pid,
+                o.why,
+                ago(now, o.started),
+                o.pid
+            )
+        } else if o.why.starts_with(crate::scan::LEFT) {
+            format!(
+                "reparented {}, {}; started {} — kill: agent-fleet kill {}",
+                o.pid,
+                o.why,
+                ago(now, o.started),
+                o.pid
+            )
+        } else if p.report_only() {
             format!("reparented {}, {}", o.pid, o.why)
         } else {
             format!(
@@ -1993,6 +2605,28 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             if age >= UPDATE_FAILED && !still_failed {
                 break;
             }
+            // A try that got no seat in the heavy queue is no failure by itself: said once
+            // such tries, unanswered ones among them, have gone on for `UPDATE_NO_SEAT`.
+            let no_seat = |u: &crate::state::Update| {
+                u.results.get(host).is_none_or(|r| {
+                    r.error()
+                        .is_some_and(|e| e.starts_with(crate::update::NO_SEAT))
+                })
+            };
+            let mut asked = u.since;
+            if r.is_some() && no_seat(u) {
+                let first = by_since
+                    .iter()
+                    .skip_while(|o| o.since > u.since)
+                    .filter(|o| o.host.as_deref().is_none_or(|t| t == host))
+                    .take_while(|o| no_seat(o))
+                    .last()
+                    .map_or(u.since, |o| o.since);
+                if now - first < UPDATE_NO_SEAT {
+                    break;
+                }
+                asked = first;
+            }
             let why = match r {
                 Some(r) if !r.ok() => {
                     format!("failed: {}", r.error().unwrap_or("no error reported"))
@@ -2006,7 +2640,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 format!("host:{host}"),
                 format!(
                     "self-update asked {} ago by {}: {why}",
-                    ago(now, u.since),
+                    ago(now, asked),
                     u.by
                 ),
             ));
@@ -2035,11 +2669,11 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 "{} (pid {}{up}{}) hung {}: {} — kill: agent-fleet kill {}",
                 h.command
                     .as_deref()
-                    .map_or("?".into(), crate::watch::short_cmd),
+                    .map_or("?".into(), crate::cmdline::short_cmd),
                 h.pid,
                 h.agent
                     .as_deref()
-                    .map(|a| format!(", {}", crate::host::short(a)))
+                    .map(|a| format!(", {}", crate::agent_id::short(a)))
                     .unwrap_or_default(),
                 h.since.map_or("?".into(), |t| ago(now, t)),
                 h.evidence.as_deref().unwrap_or("?"),
@@ -2179,6 +2813,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             ),
         ));
     }
+    for (agent, detail) in crate::standing::findings(s, now) {
+        out.push(finding("lead", agent, detail));
+    }
     for w in s.watches.values().filter(|w| !w.ok) {
         out.push(finding(
             "watch",
@@ -2190,7 +2827,7 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
     // its host rang the lead (`UNMANAGED`), like `unanswered`.
     for (id, a) in &s.agents {
         if s.idle.get(id).is_some_and(|e| e.unmanaged.is_some())
-            && crate::spawn::find_spawn(s, id).is_none()
+            && crate::state::find_spawn(s, id).is_none()
         {
             let wt = worktree_of(s, a)
                 .map(|(_, w)| w.state.path.clone())
@@ -2208,10 +2845,10 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             "unmanaged",
             format!("{}:pid {}", u.host, u.pid),
             format!(
-                "{} running outside herdr in {} for {}",
+                "{} running outside the fleet in {} for {}",
                 u.program,
                 u.cwd.as_deref().unwrap_or("?"),
-                ago(now, u.since)
+                ago(now, u.running_since())
             ),
         ));
     }
@@ -2241,15 +2878,18 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
     }
     for sp in s.spawns.values() {
         match sp.result() {
-            None if now - sp.since >= SPAWN_UNANSWERED => out.push(finding(
-                "spawn",
-                &sp.request.agent,
-                format!(
+            None if now - sp.since >= SPAWN_UNANSWERED => {
+                let r = &sp.request;
+                let mut why = format!(
                     "host {} has not picked it up ({} ago)",
-                    sp.request.host,
+                    r.host,
                     ago(now, sp.since)
-                ),
-            )),
+                );
+                if let Some(w) = crate::spawn::session_refused(s, &r.host, &r.session) {
+                    why = format!("{why}: {w}");
+                }
+                out.push(finding("spawn", &r.agent, why));
+            }
             Some(r)
                 if !r.ok
                     && sp.answered().is_some_and(|t| now - t < SPAWN_FAILED)
@@ -2264,47 +2904,66 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             _ => {}
         }
     }
-    // Hosts that reported lately but run different builds: one of them missed an update.
+    // A fact, not a fault: a host may be one that never runs agents (#1644).
+    for (name, h) in s.hosts.iter().filter(|(_, h)| host_live(h.ts, now)) {
+        if let Some(why) = &h.mux_down {
+            out.push(finding("host", name, why.clone()));
+        }
+        if let Some(why) = &h.away {
+            out.push(finding("away", name, why.clone()));
+        }
+    }
+    // Hosts that reported lately and missed an update they could take. That they run different
+    // builds says nothing by itself: a macOS host follows only published ones (#1751), and
+    // reports `behind_since` once it has one to take, or has waited too long for one.
     let hosts: Vec<_> = s
         .hosts
         .iter()
-        .filter(|(_, h)| now - h.ts < HOST_LIVE)
+        .filter(|(_, h)| host_live(h.ts, now))
         .collect();
-    let live: Vec<(&String, Option<&str>)> = hosts
-        .iter()
-        .map(|(n, h)| (*n, h.commit.as_deref()))
-        .collect();
-    if live.iter().any(|(_, c)| *c != live[0].1) {
-        for (name, commit) in &live {
-            let others: Vec<String> = live
+    let differ = hosts.iter().any(|(_, h)| h.commit != hosts[0].1.commit);
+    for (name, h) in &hosts {
+        let others = || {
+            let others: Vec<String> = hosts
                 .iter()
                 .filter(|(n, _)| n != name)
-                .map(|(n, c)| format!("{n} {}", short(*c)))
+                .map(|(n, h)| format!("{n} {}", short(h.commit.as_deref())))
                 .collect();
-            out.push(finding(
-                "build",
-                *name,
-                format!(
-                    "runs {}; {} (agent-fleet self-update)",
-                    short(*commit),
-                    others.join(", ")
-                ),
-            ));
-        }
-    } else {
-        // They agree, on a commit `origin/main` has moved past.
-        for (name, h) in &hosts {
-            if let Some(since) = h.behind_since.filter(|t| now - *t >= BEHIND) {
-                out.push(finding(
-                    "build",
-                    *name,
-                    format!(
-                        "runs {}, behind origin/main for {} (agent-fleet self-update)",
-                        short(h.commit.as_deref()),
-                        ago(now, since)
-                    ),
-                ));
+            others.join(", ")
+        };
+        let runs = short(h.commit.as_deref());
+        let detail = match h.behind_since.filter(|t| now - *t >= BEHIND) {
+            // It has no clone, so it is never behind and `self-update` cannot help it.
+            _ if h.homebrew && differ => format!(
+                "runs {runs}; {} ({})",
+                others(),
+                crate::cmdline::HOMEBREW_UPDATE
+            ),
+            _ if h.homebrew => continue,
+            Some(since) => format!(
+                "runs {runs}, behind origin/main for {}{} (agent-fleet self-update; a macOS host takes only a published build){}",
+                ago(now, since),
+                if differ {
+                    format!("; {}", others())
+                } else {
+                    String::new()
+                },
+                last_failure(s, name)
+                    .map(|why| format!("; its last update failed: {why}"))
+                    .unwrap_or_default()
+            ),
+            // No commit: nothing tells what it runs, so nothing would ever call it behind.
+            None if differ && h.commit.is_none() => {
+                format!("runs {runs}; {} (agent-fleet self-update)", others())
             }
+            None => continue,
+        };
+        out.push(finding("build", *name, detail));
+    }
+    // In place of the line above: what the update waits for, whether or not the hosts agree.
+    for (name, _) in &hosts {
+        if crate::update::merge_under_way(s, name, now).is_some() {
+            waits_for_merge(&mut out, s, name, now);
         }
     }
     for (key, r) in &s.resources {
@@ -2374,11 +3033,95 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             ),
         ));
     }
+    out.extend(ci_findings(s, now));
     out
 }
 
 #[cfg(test)]
 mod tests {
+    /// #2399: a scan time that stands still is a finding; a host that is down, silent or too old
+    /// to send one is not.
+    #[test]
+    fn a_scan_time_that_stands_still_is_a_finding() {
+        let now = DateTime::<Utc>::UNIX_EPOCH + Duration::days(100);
+        let old = now - SCAN_HELD;
+        let host = crate::state::Host {
+            disk_free: 50_000_000_000,
+            disk_total: 100_000_000_000,
+            agents: 0,
+            machine: None,
+            disk: None,
+            repos: Vec::new(),
+            mux_down: None,
+            away: None,
+            claude_untrusted: None,
+            commit: None,
+            behind_since: None,
+            renames: false,
+            succeeds: false,
+            scanned_at: Some(old),
+            heavy_running: None,
+            homebrew: false,
+            with_cleanup: Vec::new(),
+            session: String::new(),
+            ts: now,
+            started: Some(old),
+            programs: vec![crate::state::KnownProgram {
+                kind: "claude".into(),
+                source: "built-in".into(),
+            }],
+        };
+        let said = |h: &crate::state::Host| {
+            let mut s = State::default();
+            s.hosts.insert("h".into(), h.clone());
+            let f = findings(&s, now);
+            let scans = f.iter().filter(|f| f.kind == "scan");
+            scans
+                .inspect(|f| assert!(!f.detail.contains("  "), "{}", f.detail))
+                .count()
+        };
+        let with = |change: &dyn Fn(&mut crate::state::Host)| {
+            let mut h = host.clone();
+            change(&mut h);
+            said(&h)
+        };
+        assert_eq!(said(&host), 1);
+        assert_eq!(
+            with(&|h| h.scanned_at = Some(old + Duration::seconds(1))),
+            0
+        );
+        assert_eq!(with(&|h| h.scanned_at = None), 1, "none since its start");
+        assert_eq!(with(&|h| (h.scanned_at, h.started) = (None, Some(now))), 0);
+        let older = |h: &mut crate::state::Host| (h.scanned_at, h.programs) = (None, Vec::new());
+        assert_eq!(with(&older), 0, "too old to send one");
+        assert_eq!(with(&|h| h.ts = now - HOST_LIVE - Duration::seconds(1)), 0);
+        assert_eq!(with(&|h| h.mux_down = Some("down".into())), 0);
+        assert_eq!(with(&|h| h.away = Some("away".into())), 0);
+    }
+
+    #[test]
+    fn a_tmp_line_says_what_the_list_says_keeps_the_folder() {
+        let kept = std::collections::BTreeMap::from([
+            ("/t/s/a".to_string(), "a standing agent".to_string()),
+            ("/t/s/b".to_string(), "would go".to_string()),
+        ]);
+        let line = |path: &str| {
+            let detail = format!("3 MB in {path}; no agent up");
+            finding("tmp", "agent:h/s/x", detail)
+        };
+        let mut found = [line("/t/s/a"), line("/t/s/b"), line("/t/s/ab")];
+        say_what_keeps(&mut found, &kept);
+        let said: Vec<&str> = found.iter().map(|f| f.detail.as_str()).collect();
+        assert_eq!(
+            said,
+            [
+                "3 MB in /t/s/a; no agent up; kept: a standing agent",
+                "3 MB in /t/s/b; no agent up; nothing keeps it",
+                "3 MB in /t/s/ab; no agent up",
+            ]
+        );
+    }
+
     /// `kill`'s attempt check: an explicit proof only through `may_kill`, legacy group
     /// evidence only for a process started by its table read, and neither refuses.
     #[test]
@@ -2731,6 +3474,7 @@ mod tests {
         s.spawns.get_mut("sp").unwrap().handoff = crate::handoff::Handoff::Replaced {
             by: fresh.into(),
             old_closed: true,
+            name: Default::default(),
         };
         s.agents
             .insert(fresh.into(), agent(AgentState::Idle, now, "/w/l", 0, 1));
@@ -2790,6 +3534,7 @@ mod tests {
                 procs: Some(3),
                 cwd: Some(cwd.into()),
                 ts: since,
+                behind: None,
             }),
         }
     }
@@ -3070,6 +3815,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             })
         };
         // First seen elsewhere: the tree is not its home.
@@ -3085,6 +3831,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             }),
         ));
         assert_eq!(
@@ -3104,6 +3851,7 @@ mod tests {
                 session: None,
                 context_tokens: None,
                 context_session: None,
+                behind: None,
             }),
         ));
         assert_eq!(
@@ -3165,6 +3913,112 @@ mod tests {
         again.set_result_for_test(None);
         s.spawns.insert("c".into(), again);
         assert!(extra_findings(&s, "h").is_empty(), "respawning");
+    }
+
+    #[test]
+    fn an_ownerless_finding_leaves_out_the_owned_and_names_processes_and_a_likely_maker() {
+        let now = Utc::now();
+        let d = tempfile::tempdir().unwrap();
+        let mut s = State::default();
+        let path = |dir: &str| d.path().join(dir).to_string_lossy().into_owned();
+        for dir in ["main", "occupied", "spawned", "busy", "shots-dv-1"] {
+            let p = d.path().join(dir);
+            std::fs::create_dir_all(p.join(".git")).unwrap();
+            let mut w = tree("/x", &[], 0, 0, now);
+            w.state.path = path(dir);
+            if dir == "main" {
+                w.state.repo = path(dir);
+            }
+            s.worktrees.insert(worktree_key("h", &w.state.path), w);
+        }
+        s.agents.insert(
+            "agent:h/s/in-1".into(),
+            agent(AgentState::Working, now, &path("occupied"), 0, 0),
+        );
+        let mut spawn = successful_cache_spawn("agent:h/s/dv-2", now);
+        spawn.set_result_for_test(Some(crate::event::SpawnResult {
+            branch: None,
+            agent: "agent:h/s/dv-2".into(),
+            ok: true,
+            pane: None,
+            worktree: Some(path("spawned")),
+            error: None,
+        }));
+        s.spawns.insert("a".into(), spawn);
+        s.spawns
+            .insert("b".into(), successful_cache_spawn("agent:h/s/dv-1", now));
+        s.worktree_procs.insert(
+            worktree_key("h", &path("busy")),
+            crate::state::Procs {
+                procs: crate::event::WorktreeProcs {
+                    host: "h".into(),
+                    path: path("busy"),
+                    procs: 1,
+                    rss_kb: 1024,
+                    cpu_pct: 1,
+                    names: vec!["bun".into()],
+                    pids: vec![42],
+                    orphaned: false,
+                    read_at: None,
+                },
+                ts: now,
+            },
+        );
+        let f = ownerless_findings(&s, "h");
+        let named: Vec<&str> = f.iter().map(|f| &f.subject[..]).collect();
+        let want = [
+            format!("h:{}", path("busy")),
+            format!("h:{}", path("shots-dv-1")),
+        ];
+        assert_eq!(
+            named, want,
+            "no main checkout, agent's or spawn's tree: {f:#?}"
+        );
+        assert!(f[0].detail.ends_with("holds: running bun"), "{f:#?}");
+        assert!(
+            f[1].detail
+                .ends_with("; likely maker by its name: agent:h/s/dv-1"),
+            "{f:#?}"
+        );
+    }
+
+    #[test]
+    fn a_tree_nobody_owns_is_named_with_its_size_and_what_holds_it() {
+        let now = Utc::now();
+        let d = tempfile::tempdir().unwrap();
+        let mut s = State::default();
+        for (dir, unpushed, dirty) in [("kept", 2, 1), ("free", 0, 0), ("marked", 0, 0)] {
+            let p = d.path().join(dir);
+            let gd = d.path().join(format!("{dir}.git"));
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::create_dir_all(&gd).unwrap();
+            std::fs::write(p.join(".git"), format!("gitdir: {}", gd.display())).unwrap();
+            std::fs::write(p.join("x"), vec![0u8; 2 << 20]).unwrap();
+            if dir == "marked" {
+                std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-1").unwrap();
+            }
+            let mut w = tree("/x", &[], unpushed, dirty, now);
+            w.state.path = p.to_string_lossy().into_owned();
+            s.worktrees.insert(worktree_key("h", &w.state.path), w);
+        }
+        let f = ownerless_findings(&s, "h");
+        let detail = |dir: &str| {
+            let path = d.path().join(dir);
+            let subject = format!("h:{}", path.display());
+            f.iter()
+                .find(|f| f.subject == subject)
+                .map(|f| &f.detail[..])
+        };
+        assert_eq!(
+            detail("kept"),
+            Some("no owner, 2 MB; holds: 2 unpushed commits, 1 uncommitted files")
+        );
+        assert_eq!(
+            detail("free"),
+            Some("no owner, 2 MB; holds: nothing unsaved, no process")
+        );
+        assert_eq!(detail("marked"), None, "its mark names its owner");
+        assert!(ownerless_findings(&s, "mac").is_empty(), "another host's");
     }
 
     #[test]
@@ -3292,19 +4146,27 @@ mod tests {
         s.hosts.insert(
             "mac".into(),
             crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
+                programs: Vec::new(),
             },
         );
         s.updates.insert(
@@ -3326,17 +4188,32 @@ mod tests {
         s.updates
             .insert("b".into(), up(5, None, vec![ans(true, None)]));
         assert!(findings(&s, now).is_empty());
+        // No seat in the heavy queue: said once such tries have gone on for an hour, with why.
+        let no_seat = format!("{} in 20 min: held by load", crate::update::NO_SEAT);
+        let try_at = |mins| up(mins, Some("mac"), vec![ans(false, Some(&no_seat))]);
+        s.updates.clear();
+        s.updates.insert("new".into(), try_at(5));
+        s.updates.insert("mid".into(), try_at(30));
+        assert!(findings(&s, now).is_empty(), "half an hour");
+        s.updates.insert("old".into(), try_at(65));
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
+        assert!(f[0].detail.contains("held by load"), "{f:#?}");
+        assert!(f[0].detail.contains("asked 1h"), "{f:#?}");
         // Never answered by a live host: a finding once old enough, not before.
         s.updates.clear();
         s.updates.insert("c".into(), up(3, Some("mac"), vec![]));
         assert!(findings(&s, now).is_empty(), "too soon");
-        s.updates.insert("c".into(), up(80, Some("mac"), vec![]));
+        let late = UPDATE_UNANSWERED.num_minutes() + 5;
+        s.updates.insert("c".into(), up(late, Some("mac"), vec![]));
         let f = findings(&s, now);
         assert!(f[0].detail.contains("not answered"), "{f:#?}");
         // Asked of another host, or an hour old: nothing.
-        s.updates.insert("c".into(), up(80, Some("other"), vec![]));
+        s.updates
+            .insert("c".into(), up(late, Some("other"), vec![]));
         assert!(findings(&s, now).is_empty());
-        s.updates.insert("c".into(), up(150, Some("mac"), vec![]));
+        let gone = UPDATE_FAILED.num_minutes() + 30;
+        s.updates.insert("c".into(), up(gone, Some("mac"), vec![]));
         assert!(findings(&s, now).is_empty());
     }
 
@@ -3345,19 +4222,27 @@ mod tests {
         use crate::state::HostUpdate;
         let now = Utc::now();
         let host = |ago_min: i64| crate::state::Host {
+            session: String::new(),
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: false,
             ts: now - Duration::minutes(ago_min),
             started: None,
+            programs: Vec::new(),
         };
         let up = |mins: i64, results: Vec<(String, HostUpdate)>| crate::state::Update {
             by: "host:ops".into(),
@@ -3407,7 +4292,8 @@ mod tests {
 
     #[test]
     fn the_unanswered_limit_is_above_the_longest_an_update_takes_to_answer() {
-        let longest = crate::update::LOCK_WAIT + crate::update::BUILD;
+        use crate::update::{BUILD, LOCK_WAIT, SEAT_WAIT};
+        let longest = LOCK_WAIT + SEAT_WAIT + LOCK_WAIT + BUILD;
         assert!(UPDATE_UNANSWERED > Duration::from_std(longest).unwrap());
         assert!(UPDATE_FAILED > UPDATE_UNANSWERED);
     }
@@ -3418,19 +4304,27 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |commit: &str| crate::state::Host {
+            session: String::new(),
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: false,
             ts: now,
             started: None,
+            programs: Vec::new(),
         };
         let failed = HostUpdate::Failed {
             commit: Some("aaa".into()),
@@ -3476,19 +4370,27 @@ mod tests {
         s.hosts.insert(
             "mac".into(),
             crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: Some(now - Duration::minutes(5)),
+                programs: Vec::new(),
             },
         );
         let result = |ok: bool, commit: &str| {
@@ -3521,27 +4423,27 @@ mod tests {
         // request, so the request (newer than its start) is not the "ignored" kind.
         s.updates.clear();
         s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(600));
-        s.updates.insert("r".into(), up(65, vec![]));
+        s.updates.insert("r".into(), up(115, vec![]));
         assert!(
             findings(&s, now).is_empty(),
-            "65 min: a build can still be running"
+            "115 min: a build can still be waiting"
         );
-        s.updates.insert("r".into(), up(80, vec![]));
+        s.updates.insert("r".into(), up(130, vec![]));
         assert_eq!(findings(&s, now).len(), 1);
         // Exactly the request limit at host start: ignored; a minute less: not.
-        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(64));
-        s.updates.insert("r".into(), up(80, vec![]));
+        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(114));
+        s.updates.insert("r".into(), up(130, vec![]));
         assert!(findings(&s, now).is_empty(), "stale (16 min) at start");
-        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(65));
+        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(115));
         assert_eq!(
             findings(&s, now).len(),
             1,
             "15 min old at start: within the slack"
         );
         // A stale request that the host did answer still reports its result.
-        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(65));
+        s.hosts.get_mut("mac").unwrap().started = Some(now - Duration::minutes(115));
         s.updates
-            .insert("r".into(), up(80, vec![result(false, "aaa")]));
+            .insert("r".into(), up(130, vec![result(false, "aaa")]));
         assert_eq!(findings(&s, now).len(), 1);
     }
 
@@ -3551,19 +4453,27 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |reported_ago: Duration| crate::state::Host {
+            session: String::new(),
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: false,
             ts: now - reported_ago,
             started: None,
+            programs: Vec::new(),
         };
         s.updates.insert(
             "a".into(),
@@ -3607,35 +4517,43 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let host = |started_min_ago: i64| crate::state::Host {
+            session: String::new(),
+            with_cleanup: Vec::new(),
             disk_free: 50_000_000_000,
             disk_total: 100_000_000_000,
             agents: 0,
             machine: None,
             disk: None,
             repos: Vec::new(),
+            mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: false,
             ts: now,
             started: Some(now - Duration::minutes(started_min_ago)),
+            programs: Vec::new(),
         };
         s.updates.insert(
             "r".into(),
             crate::state::Update {
                 by: "host:ops".into(),
-                since: now - Duration::minutes(90),
+                since: now - Duration::minutes(140),
                 host: None,
                 target: None,
                 results: Default::default(),
             },
         );
-        // Started 60 min ago: the request was 30 min old then, past the limit: ignored.
-        s.hosts.insert("mac".into(), host(60));
+        // Started 110 min ago: the request was 30 min old then, past the limit: ignored.
+        s.hosts.insert("mac".into(), host(110));
         assert!(findings(&s, now).is_empty());
-        // Started 80 min ago: it was 10 min old, fresh: the host should have answered.
-        s.hosts.insert("mac".into(), host(80));
+        // Started 130 min ago: it was 10 min old, fresh: the host should have answered.
+        s.hosts.insert("mac".into(), host(130));
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
     }
@@ -4210,25 +5128,116 @@ mod tests {
         assert!(findings(&s, now).is_empty(), "inside the grace");
     }
 
+    /// #1751: a macOS host that waits for CI's build differs from the Linux ones for an hour at a
+    /// time, and is no finding until it says it is behind.
     #[test]
-    fn hosts_running_different_builds_are_a_finding() {
+    fn a_host_waiting_for_a_published_build_is_no_finding_until_it_says_it_is_behind() {
         let now = Utc::now();
         let mut s = State::default();
-        let host = |s: &mut State, name: &str, commit: Option<&str>, age: i64| {
+        let host = |s: &mut State, name: &str, commit: Option<&str>, since: Option<i64>| {
             let h = crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
+                away: None,
+                claude_untrusted: None,
+                commit: commit.map(str::to_string),
+                behind_since: since.map(|m| now - Duration::minutes(m)),
+                renames: false,
+                succeeds: false,
+                scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
+                ts: now,
+                started: None,
+                programs: Vec::new(),
+            };
+            s.hosts.insert(name.into(), h);
+        };
+        host(&mut s, "linux", Some("2222222bbbb"), None);
+        host(&mut s, "mac", Some("1111111aaaa"), None);
+        assert!(findings(&s, now).is_empty(), "the ordinary wait");
+        host(&mut s, "mac", Some("1111111aaaa"), Some(120));
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("build", "mac")], "{f:#?}");
+        assert_eq!(
+            f[0].detail,
+            "runs 1111111, behind origin/main for 2h00m; linux 2222222 (agent-fleet self-update; a macOS host takes only a published build)"
+        );
+        // Why it did not take the last one; an answer since then that is no failure ends that.
+        let answered = |s: &mut State, id: &str, ago: i64, result| {
+            let u = crate::state::Update {
+                by: "host:mac".into(),
+                since: now - Duration::minutes(ago),
+                host: Some("mac".into()),
+                target: None,
+                results: [("mac".to_string(), result)].into(),
+            };
+            s.updates.insert(id.into(), u);
+        };
+        let failed = crate::state::HostUpdate::Failed {
+            commit: Some("1111111aaaa".into()),
+            error: Some("the clone is on a branch: check main out".into()),
+        };
+        answered(&mut s, "old", 30, failed);
+        let behind = |s: &State| {
+            let f = findings(s, now);
+            let build = f.into_iter().find(|f| f.kind == "build").unwrap();
+            build.detail
+        };
+        assert!(
+            behind(&s)
+                .ends_with("; its last update failed: the clone is on a branch: check main out"),
+            "{}",
+            behind(&s)
+        );
+        let current = crate::state::HostUpdate::Current { commit: None };
+        answered(&mut s, "new", 1, current);
+        assert!(!behind(&s).contains("failed"), "{}", behind(&s));
+        s.updates.clear();
+        // A host that does not say what it runs can never be called behind.
+        host(&mut s, "mac", None, None);
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("build", "mac")], "{f:#?}");
+        assert_eq!(
+            f[0].detail,
+            "runs unknown; linux 2222222 (agent-fleet self-update)"
+        );
+    }
+
+    #[test]
+    fn hosts_running_different_builds_are_a_finding() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let host = |s: &mut State, name: &str, commit: Option<&str>, age: i64| {
+            let h = crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
+                disk_free: 50_000_000_000,
+                disk_total: 100_000_000_000,
+                agents: 0,
+                machine: None,
+                disk: None,
+                repos: Vec::new(),
+                mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now - Duration::minutes(age),
                 started: None,
+                programs: Vec::new(),
             };
             s.hosts.insert(name.into(), h);
         };
@@ -4239,16 +5248,53 @@ mod tests {
             findings(&s, now).is_empty(),
             "a long-silent host is not compared"
         );
+        // At exactly `HOST_LIVE` a host is live for every finding (#1541).
+        let mut edge = s.clone();
+        host(&mut edge, "edge", Some("2222222"), HOST_LIVE.num_minutes());
+        let e = edge.hosts.get_mut("edge").unwrap();
+        e.mux_down = Some("no answer".into());
+        e.behind_since = Some(now - BEHIND);
+        let f = findings(&edge, now);
+        for kind in ["host", "build"] {
+            assert!(kinds(&f).contains(&(kind, "edge")), "{kind}: {f:#?}");
+        }
         host(&mut s, "c", None, 0);
         let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("build", "c")], "{f:#?}");
         assert_eq!(
-            kinds(&f),
-            vec![("build", "a"), ("build", "b"), ("build", "c")],
-            "{f:#?}"
+            f[0].detail,
+            "runs unknown; a 1111111, b 1111111 (agent-fleet self-update)"
+        );
+    }
+
+    #[test]
+    fn a_homebrew_host_on_another_build_is_told_brew_upgrade_and_not_self_update() {
+        let now = Utc::now();
+        let host = |commit: &str, homebrew: bool| {
+            let body = serde_json::json!({
+                "disk_free": 50_000_000_000u64, "disk_total": 100_000_000_000u64,
+                "agents": 0, "commit": commit, "homebrew": homebrew, "ts": now,
+            });
+            serde_json::from_value::<crate::state::Host>(body).unwrap()
+        };
+        let detail = |brew: &str| {
+            let mut s = State::default();
+            s.hosts.insert("a".into(), host("1111111aaaa", false));
+            s.hosts.insert("b".into(), host(brew, true));
+            findings(&s, now)
+                .iter()
+                .filter(|f| f.kind == "build")
+                .map(|f| format!("{}: {}", f.subject, f.detail))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            detail("2222222bbbb"),
+            ["b: runs 2222222; a 1111111 (installed with Homebrew: `brew upgrade agent-fleet`)"]
         );
         assert_eq!(
-            f[2].detail,
-            "runs unknown; a 1111111, b 1111111 (agent-fleet self-update)"
+            detail("1111111aaaa"),
+            [""; 0],
+            "the same build: nothing to say"
         );
     }
 
@@ -4258,19 +5304,27 @@ mod tests {
         let mut s = State::default();
         let host = |s: &mut State, name: &str, behind_min: Option<i64>| {
             let h = crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
                 disk_free: 50_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
+                programs: Vec::new(),
             };
             s.hosts.insert(name.into(), h);
         };
@@ -4286,7 +5340,36 @@ mod tests {
         assert_eq!(kinds(&f), vec![("build", "a"), ("build", "b")], "{f:#?}");
         assert_eq!(
             f[0].detail,
-            "runs 1111111, behind origin/main for 40m (agent-fleet self-update)"
+            "runs 1111111, behind origin/main for 40m (agent-fleet self-update; a macOS host takes only a published build)"
+        );
+        // #1468: held by a merge, it is said from 10 min on, and in place of that line.
+        for name in ["a", "b"] {
+            s.merges.insert(
+                name.into(),
+                crate::state::Merge {
+                    request: crate::event::MergeRequested {
+                        repo: "o/r".into(),
+                        pr: 7,
+                        sha: "abc1234".into(),
+                        host: name.into(),
+                        allow_pin_rewind: None,
+                        skip_review: None,
+                    },
+                    by: "agent:h/s/me".into(),
+                    project: "p".into(),
+                    result: None,
+                    run: Default::default(),
+                    since: now,
+                },
+            );
+        }
+        host(&mut s, "b", Some(11));
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("build", "a"), ("build", "b")], "{f:#?}");
+        let since = at(now, now - Duration::minutes(11));
+        assert_eq!(
+            f[1].detail,
+            format!("update waits for a merge since {since}: runs 1111111, behind origin/main")
         );
     }
 
@@ -5382,7 +6465,7 @@ mod tests {
         let f = findings(&s, now);
         let u = f.iter().find(|f| f.kind == "unmanaged").unwrap();
         assert_eq!(u.subject, "h:pid 77");
-        assert!(u.detail.contains("devin") && u.detail.contains("/w/x"));
+        assert_eq!(u.detail, "devin running outside the fleet in /w/x for 20m");
     }
 
     #[test]
@@ -5433,6 +6516,137 @@ mod tests {
         );
         assert!(f[0].detail.contains("5h 95% used until"), "{}", f[0].detail);
         assert!(f[1].detail.contains("out of quota"), "{}", f[1].detail);
+    }
+
+    #[test]
+    fn a_declared_lead_that_is_not_up_is_named_and_one_up_under_another_name_is_not() {
+        let decl = crate::fleet_config::LeadDecl {
+            name: "lead-x".into(),
+            profile: "claude".into(),
+            host: "h".into(),
+            brief: "~/b.md".into(),
+        };
+        let leads = BTreeMap::from([("o/r".to_string(), decl)]);
+        let fold = |s: &mut State, ty: &str, data: serde_json::Value| {
+            let body: crate::event::Known =
+                serde_json::from_value(serde_json::json!({ "type": ty, "data": data })).unwrap();
+            let actor = crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            };
+            s.apply(&crate::event::Envelope::new(actor, "p", body).into_event());
+        };
+        let up = |s: &mut State, agent: &str| {
+            let data = serde_json::json!({ "agent": agent, "host": "h", "state": "idle" });
+            fold(s, "agent.up", data);
+        };
+        let f = lead_findings(&State::default(), &leads);
+        assert_eq!(
+            (f.len(), f[0].kind, f[0].subject.as_str()),
+            (1, "lead", "lead-x")
+        );
+        assert!(f[0].detail.contains("o/r") && f[0].detail.contains("not up"));
+        // Declared by its host: its slot speaks for it, so one lead is never named twice.
+        let mut s = State::default();
+        let declared = serde_json::json!({ "host": "h", "leads": [{ "repo": "O/R",
+            "agent": "agent:h/s/lead-x", "profile": "claude", "brief": "~/b.md" }] });
+        fold(&mut s, "lead.declared", declared);
+        assert!(lead_findings(&s, &leads).is_empty());
+        // The same name on another host is another agent.
+        let mut s = State::default();
+        up(&mut s, "agent:k/s/lead-x");
+        assert_eq!(lead_findings(&s, &leads).len(), 1);
+        up(&mut s, "agent:h/s/lead-x");
+        assert!(lead_findings(&s, &leads).is_empty());
+        // Up under a new name, as a handoff leaves it: known by its domain.
+        let mut s = State::default();
+        up(&mut s, "agent:h/s/lead-x-2");
+        assert_eq!(lead_findings(&s, &leads).len(), 1);
+        let role = |domain: &str| {
+            serde_json::json!({ "agent": "agent:h/s/lead-x-2", "level": "domain-lead",
+                "domain": domain })
+        };
+        fold(&mut s, "agent.role", role("elsewhere"));
+        assert_eq!(lead_findings(&s, &leads).len(), 1);
+        fold(&mut s, "agent.role", role("o/r"));
+        assert!(lead_findings(&s, &leads).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_without_the_bun_a_repositorys_rebuild_pins_is_named() {
+        let t = tempfile::tempdir().unwrap();
+        let sh = |d: &std::path::Path, a: &[&str]| {
+            let o = std::process::Command::new("git")
+                .arg("-C")
+                .arg(d)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(a)
+                .output()
+                .unwrap();
+            assert!(
+                o.status.success(),
+                "{a:?}: {}",
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        let (origin, co, other) = (t.path().join("o"), t.path().join("c"), t.path().join("p"));
+        std::fs::create_dir(&origin).unwrap();
+        sh(&origin, &["init", "-q", "--bare", "-b", "main"]);
+        sh(t.path(), &["clone", "-q", origin.to_str().unwrap(), "p"]);
+        let put = |script: &str| {
+            std::fs::create_dir_all(other.join(".agent-fleet")).unwrap();
+            std::fs::create_dir_all(other.join("web")).unwrap();
+            std::fs::write(other.join(".agent-fleet/rebuild.sh"), script).unwrap();
+            let package = "{\"packageManager\": \"bun@1.2.3\"}";
+            std::fs::write(other.join("web/package.json"), package).unwrap();
+            sh(&other, &["add", "."]);
+            sh(&other, &["commit", "-qm", "x", "--allow-empty"]);
+            sh(&other, &["push", "-q", "origin", "HEAD:main"]);
+        };
+        // Run, it would leave a mark: it is only read.
+        let mark = t.path().join("ran");
+        put(&format!(
+            "# needs-bun: web/package.json\ntouch {}\n",
+            mark.display()
+        ));
+        sh(t.path(), &["clone", "-q", origin.to_str().unwrap(), "c"]);
+        let repos = std::collections::BTreeMap::from([("o/r".to_string(), co.clone())]);
+        let (on_path, installed) = (t.path().join("path"), t.path().join("installed"));
+        std::fs::create_dir(&on_path).unwrap();
+        std::fs::create_dir(&installed).unwrap();
+        let fake = |dir: &std::path::Path, v: &str| {
+            crate::write_script(&dir.join("bun"), &format!("#!/bin/sh\necho {v}\n"));
+        };
+        let look = || bun_findings(&repos, on_path.as_os_str(), Some(&installed));
+
+        let f = look();
+        assert_eq!(kinds(&f), vec![("missing", "o/r")], "{f:#?}");
+        let said = &f[0].detail;
+        assert!(
+            said.contains("needs Bun 1.2.3, found none on PATH and none in"),
+            "{said}"
+        );
+        assert!(said.contains("bash -s bun-v1.2.3"), "{said}");
+
+        fake(&on_path, "1.0.0");
+        assert!(look()[0].detail.contains("found 1.0.0 on PATH and none in"));
+        fake(&installed, "1.2.3");
+        assert!(look().is_empty(), "the installer's place has it");
+        std::fs::remove_file(installed.join("bun")).unwrap();
+        fake(&on_path, "1.2.3");
+        assert!(look().is_empty(), "the PATH has it");
+        std::fs::remove_file(on_path.join("bun")).unwrap();
+
+        // Whatever branch the checkout is on, the default branch's script counts.
+        sh(&co, &["checkout", "-q", "-b", "elsewhere"]);
+        std::fs::remove_file(co.join(".agent-fleet/rebuild.sh")).unwrap();
+        assert_eq!(look().len(), 1);
+
+        put("npm run build\n");
+        sh(&co, &["fetch", "-q", "origin"]);
+        assert!(look().is_empty(), "a script without the line says nothing");
+        assert!(!mark.exists());
     }
 
     #[test]
@@ -5768,6 +6982,8 @@ mod tests {
         s.hosts.insert(
             "h".into(),
             crate::state::Host {
+                session: String::new(),
+                with_cleanup: Vec::new(),
                 disk_free: 1_000_000_000,
                 disk_total: 100_000_000_000,
                 agents: 0,
@@ -5778,8 +6994,7 @@ mod tests {
                     cores: 8,
                     memory_used: 1_000_000_000,
                     memory_total: 32_000_000_000,
-                    swap_used: 0,
-                    swap_total: 0,
+                    ..Default::default()
                 }),
                 disk: Some(crate::event::DiskReport {
                     sampled_at: now,
@@ -5792,13 +7007,19 @@ mod tests {
                     }],
                 }),
                 repos: Vec::new(),
+                mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
                 renames: false,
+                succeeds: false,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: false,
                 ts: now,
                 started: None,
+                programs: Vec::new(),
             },
         );
         let f = findings(&s, now);
@@ -5958,6 +7179,7 @@ mod tests {
                     procs: None,
                     cwd: Some(cwd),
                     ts: Utc::now(),
+                    behind: None,
                 }),
                 session: String::new(),
                 life: String::new(),
@@ -6019,6 +7241,15 @@ profile = "devin"
             f.detail
         );
 
+        // #1347: only the rules that route the repository count, up to its own default.
+        let scoped = cfg(&toml("").replace(
+            "[[rules]]",
+            "[repos]\n\"o/r\" = \"/r\"\n[[rules]]\nrepos = [\"o/r\"]\nprofile = \"sonnet\"\n[[rules]]",
+        ))
+        .unwrap();
+        assert!(review_capacity(&s, "o/r", &scoped, now).is_none());
+        assert!(review_capacity(&s, "o/other", &scoped, now).is_some());
+
         let c = cfg(&toml(r#"review = ["codex", "sonnet"]"#)).unwrap();
         assert!(review_capacity(&s, "o/r", &c, now).is_none());
         let out = |exhausted| crate::state::Quota {
@@ -6041,7 +7272,7 @@ profile = "devin"
     #[test]
     fn an_idle_agent_at_cap_while_work_queues_is_a_seat_finding() {
         let now = Utc::now();
-        let cfg = crate::spawn::FleetConfig::parse(
+        let cfg = crate::fleet_config::FleetConfig::parse(
             r#"
 session = "s"
 brief = "b.md"
@@ -6105,7 +7336,7 @@ profile = "devin"
         // Below the cap a spawn is not refused.
         s.agents
             .insert(id.into(), agent(AgentState::Idle, ago(20), "/w/a", 0, 0));
-        let roomy = crate::spawn::FleetConfig::parse(
+        let roomy = crate::fleet_config::FleetConfig::parse(
             "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\ncap = 2\n[[rules]]\nprofile = \"devin\"\n",
         )
         .unwrap();
@@ -6128,8 +7359,24 @@ profile = "devin"
         let small = d.path().join("s/def/scratchpad");
         std::fs::create_dir_all(&small).unwrap();
         std::fs::write(small.join("x"), "x").unwrap();
+        // One live session, this process: its transcript says `said`.
+        let config = d.path().join("claude");
+        std::fs::create_dir_all(config.join("sessions")).unwrap();
+        std::fs::create_dir_all(config.join("projects/p")).unwrap();
+        let me = std::process::id();
+        std::fs::write(
+            config.join(format!("sessions/{me}.json")),
+            format!(r#"{{"pid":{me},"sessionId":"live"}}"#),
+        )
+        .unwrap();
+        let said = |text: &str| {
+            std::fs::write(config.join("projects/p/live.jsonl"), text).unwrap();
+        };
+        let configs = || Ok(vec![config.clone()]);
         let idle: crate::sweep::Prober = |_| Box::pin(async { Ok(Default::default()) });
-        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(false)).await;
+        // It only quotes the id: its own recorded scratchpad is another one (#1956).
+        said(r#"{"scratchpadDirectory":"/tmp/claude-1/s/xyz/scratchpad","out":"s/abc"}"#);
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, configs()).await;
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(f[0].detail.contains("3 MB") && f[0].detail.contains("owner gone"));
         let busy: crate::sweep::Prober = |_| {
@@ -6140,10 +7387,13 @@ profile = "devin"
                 })
             })
         };
-        let f = scratchpad_findings(d.path(), 1 << 20, busy, |_| Ok(false)).await;
+        let f = scratchpad_findings(d.path(), 1 << 20, busy, configs()).await;
         assert!(f[0].detail.contains("owner up, held by pid 42"), "{f:?}");
-        let f = scratchpad_findings(d.path(), 1 << 20, idle, |_| Ok(true)).await;
+        said(r#"{"scratchpadDirectory":"/tmp/claude-1/s/abc/scratchpad"}"#);
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, configs()).await;
         assert!(f[0].detail.contains("session is live"), "{f:?}");
+        let f = scratchpad_findings(d.path(), 1 << 20, idle, Err("no repos".into())).await;
+        assert!(f[0].detail.contains("owner unproven: no repos"), "{f:?}");
     }
 
     #[test]
@@ -6213,5 +7463,154 @@ profile = "devin"
             .find(|l| l.starts_with("agent:h/s/held"))
             .unwrap();
         assert!(row.contains(" held "), "{row}");
+    }
+
+    /// #1361: never ran, stale, fresh, unreadable; silent off the root's host or with no root.
+    #[test]
+    fn a_tick_that_no_scheduler_runs_is_reported_on_the_root_host() {
+        use super::*;
+        let now: DateTime<Utc> = "2026-12-04T12:00:00Z".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = crate::tick::completed_path(dir.path());
+        let mut s = State::default();
+        let find = |s: &State, host: &str| {
+            tick_findings(s, host, dir.path(), "default", now).map(|f| f.detail)
+        };
+        assert_eq!(find(&s, "h"), None, "no root");
+
+        s.roles.insert(
+            "agent:h/s/root".into(),
+            crate::state::Role {
+                level: crate::event::Level::RootCoordinator,
+                lead: None,
+                domain: None,
+                by: "agent:h/s/root".into(),
+                since: now,
+            },
+        );
+        assert_eq!(find(&s, "h"), None, "the root is not up");
+        s.agents.insert(
+            "agent:h/s/root".into(),
+            agent(AgentState::Idle, now, "/r", 0, 0),
+        );
+        assert_eq!(find(&s, "other"), None, "not the root's host");
+
+        let never = find(&s, "h").unwrap();
+        assert!(never.contains("never completed"), "{never}");
+        assert!(
+            never.contains("`CHECKS`") && never.contains("coordinator tick`"),
+            "{never}"
+        );
+        let named = tick_findings(&s, "h", dir.path(), "p", now).unwrap();
+        assert!(
+            named.detail.contains("`agent-fleet host --instance p` up"),
+            "{}",
+            named.detail
+        );
+        assert!(!named.detail.contains("cron"), "{}", named.detail);
+
+        // Switched off: a scheduler of one's own, started by the path the program has.
+        let toml = dir.path().join("fleet.toml");
+        std::fs::write(&toml, "[vars]\nhost_tick = \"off\"\n").unwrap();
+        let off = tick_findings(&s, "h", dir.path(), "p", now).unwrap().detail;
+        let exe = crate::cmdline::sh_quote(&crate::cmdline::this_exe().unwrap().to_string_lossy());
+        assert!(
+            off.contains(&format!("{exe} coordinator tick --instance p`")),
+            "{off}"
+        );
+
+        // A word that is neither: said even when a tick just completed.
+        std::fs::write(&toml, "[vars]\nhost_tick = \"no\"\n").unwrap();
+        crate::tick::write_completed(&path, now).unwrap();
+        let bad = find(&s, "h").unwrap();
+        assert!(
+            bad.contains("host_tick") && bad.contains("\"off\""),
+            "{bad}"
+        );
+        std::fs::remove_file(&toml).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        crate::tick::write_completed(&path, now - TICK_STALE).unwrap();
+        assert_eq!(find(&s, "h"), None, "fresh");
+        crate::tick::write_completed(&path, now - Duration::minutes(31)).unwrap();
+        let stale = find(&s, "h").unwrap();
+        assert!(stale.contains("last completed 31 minutes ago"), "{stale}");
+
+        std::fs::write(&path, "not a time").unwrap();
+        let bad = find(&s, "h").unwrap();
+        assert!(bad.starts_with("unknown whether"), "{bad}");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let bad = find(&s, "h").unwrap();
+        assert!(bad.starts_with("unknown whether"), "{bad}");
+    }
+
+    #[test]
+    fn a_hosts_programs_are_listed_by_where_they_come_from() {
+        let report: Vec<_> = [serde_json::json!({
+            "id": ulid::Ulid::new().to_string(), "v": 1, "ts": "2026-01-01T00:00:00Z",
+            "project": "p", "actor": { "kind": "host", "id": "host:h" }, "type": "host.health",
+            "data": { "host": "h", "disk_free": 1, "disk_total": 2, "agents": 0, "programs": [
+                { "kind": "pi", "source": "local" },
+                { "kind": "claude", "source": "built-in" },
+                { "kind": "codex", "source": "built-in" },
+            ]},
+        })]
+        .iter()
+        .map(|v| crate::event::parse_strict(v).unwrap().into_event())
+        .collect();
+        let got = host_program_findings(&State::fold(&report));
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].subject, "h");
+        assert_eq!(got[0].detail, "built-in: claude, codex; local: pi");
+        assert!(host_program_findings(&State::default()).is_empty());
+    }
+
+    #[test]
+    fn a_profile_of_an_unknown_kind_is_listed_once() {
+        let d = tempfile::tempdir().unwrap();
+        let fleet = d.path().join(".agent-fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
+        std::fs::write(
+            fleet.join("fleet.toml"),
+            "session = \"s\"\nbrief = \"b.md\"\n[profiles.ok]\nkind = \"claude\"\n\
+             [profiles.odd]\nkind = \"no-such-program\"\n[[rules]]\nprofile = \"ok\"\n",
+        )
+        .unwrap();
+        let checkouts = ["o/a", "o/b"]
+            .map(|r| (r.to_string(), d.path().to_path_buf()))
+            .into();
+        let got = unknown_kind_findings("h", &checkouts, None);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].subject, "profile odd");
+        assert!(got[0].detail.contains("on host h is refused"), "{got:?}");
+        assert!(got[0].detail.contains("no-such-program.toml"), "{got:?}");
+    }
+
+    #[test]
+    fn a_grok_of_another_major_version_is_named_and_the_proven_one_is_not() {
+        let here =
+            |line: Option<&str>| grok_findings(Some(("/x/grok".into(), line.map(String::from))));
+        assert!(here(Some("grok 2.9.0 (abc)")).is_empty());
+        assert!(here(None).is_empty(), "another program of that name");
+        assert!(grok_findings(None).is_empty());
+        let got = here(Some("grok 3.0.1 (abc)"));
+        assert!(got[0].detail.contains("3.0.1"), "{got:?}");
+    }
+
+    #[test]
+    fn a_spent_budget_names_every_check_it_skipped() {
+        let mut time = Budget::new(std::time::Duration::from_secs(3600));
+        assert!(time.allows("temp folders"));
+        assert!(time.finding().is_none());
+        let mut spent = Budget::new(std::time::Duration::ZERO);
+        assert!(!spent.allows("temp folders"));
+        assert!(!spent.allows("scratchpads"));
+        let said = spent.finding().unwrap();
+        assert!(
+            said.detail.contains("temp folders, scratchpads"),
+            "{}",
+            said.detail
+        );
     }
 }

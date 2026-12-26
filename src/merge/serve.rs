@@ -7,13 +7,15 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 use super::{
-    Ask, Config, Merged, NotOpen, Pr, checkout, gh, head_matches, machine_config, merged_line,
-    pr_view, run, terminal_done,
+    Ask, Config, Detach, Merged, NotOpen, Pr, checkout, head_matches, machine_config, merged_line,
+    pr_view, run_detaching, terminal_done,
 };
-use crate::event::Envelope;
+use super::{GateStep, UpdateFirst, merge_work};
+use crate::event::{Envelope, Known, MergeStarted, MergeWait, MergeWaiting};
 
 /// The `merge.requested` ids this host should act on, each once: (to run, to answer
-/// `expired`). Its own and unanswered; one older than a spawn request may be is expired.
+/// `expired`). Its own and unanswered, also one a restart cut off or never saw (#1388); one
+/// whose asker has stopped waiting (`merge::WAIT`) is expired.
 pub fn due(
     state: &crate::state::State,
     host: &str,
@@ -24,7 +26,7 @@ pub fn due(
     let (mut run, mut expired) = (vec![], vec![]);
     for (id, m) in &state.merges {
         if m.request.host == host && m.result.is_none() && seen.insert(id.clone()) {
-            if now - m.since <= crate::spawn::REQUEST_MAX_AGE {
+            if (now - m.since).to_std().is_ok_and(|age| age <= super::WAIT) || now < m.since {
                 run.push(id.clone());
             } else {
                 expired.push(id.clone());
@@ -60,29 +62,10 @@ fn terminal_watch_due(state: &crate::state::State, host: &str) -> Vec<String> {
 /// whose answer never went out (#1225); `None` otherwise, and when GitHub cannot say. The
 /// terminal watch then writes its `merge.done`.
 async fn queued_answer(a: &Ask<'_>) -> Option<String> {
-    let (owner, name) = a.repo.split_once('/')?;
-    let out = gh(
-        a.gh,
-        &[
-            "api",
-            "graphql",
-            "-f",
-            "query=query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isInMergeQueue headRefOid}}}",
-            "-f",
-            &format!("o={owner}"),
-            "-f",
-            &format!("r={name}"),
-            "-F",
-            &format!("n={}", a.pr),
-        ],
-        &[],
-    )
-    .await
-    .ok()?;
-    let v: serde_json::Value = serde_json::from_str(&out).ok()?;
-    let pr = &v["data"]["repository"]["pullRequest"];
-    let queued =
-        pr["isInMergeQueue"].as_bool()? && head_matches(pr["headRefOid"].as_str()?, a.sha).is_ok();
+    let (queued, head) = crate::forge::in_merge_queue(a.via(), a.repo, a.pr)
+        .await
+        .ok()??;
+    let queued = queued && head_matches(&head, a.sha).is_ok();
     queued.then(|| format!("#{} is in the merge queue at {}", a.pr, a.sha))
 }
 
@@ -120,7 +103,7 @@ fn terminal_watch_done(
 /// restart selects the still-open request again.
 async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state::Merge) {
     let r = &m.request;
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::forge::program();
     let none = || bail!("no checkout");
     let ask = Ask {
         gh: &gh,
@@ -135,6 +118,7 @@ async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state
         machine: &Config::default(),
         checkout: &none,
         tick: Duration::from_secs(1),
+        gh_limit: crate::forge::LIMIT,
     };
     follow_terminal(
         (&r.repo, r.pr, &r.sha, r.skip_review.as_deref()),
@@ -210,6 +194,64 @@ async fn answer(host: &crate::host::Host, id: &str, ok: bool, text: String) {
     }
 }
 
+/// A request whose gate job was started is followed, however old it is: the job has its result.
+fn followed(
+    data_dir: &std::path::Path,
+    mut todo: Vec<String>,
+    expired: Vec<String>,
+) -> (Vec<String>, Vec<String>) {
+    let (adopted, expired): (Vec<_>, Vec<_>) = expired
+        .into_iter()
+        .partition(|id| crate::job::has(data_dir, id));
+    todo.extend(adopted);
+    (todo, expired)
+}
+
+/// A wait shorter than this is not said.
+const SAY_AFTER: Duration = Duration::from_secs(10);
+
+/// What one asked merge has told the hub of its wait.
+enum Told {
+    /// It has not waited yet.
+    Nothing,
+    /// It waits since `since`; `said` is what the hub was told, once the wait was long enough.
+    Waiting {
+        since: tokio::time::Instant,
+        said: Option<MergeWait>,
+    },
+    Started,
+}
+
+impl Told {
+    /// The event `step` calls for at `now`: a wait once it is long and then only as its reason
+    /// changes, the start once, and no wait after the start.
+    fn step(&mut self, step: GateStep, now: tokio::time::Instant) -> Option<Known> {
+        let why = match step {
+            GateStep::Starts if matches!(self, Self::Started) => return None,
+            GateStep::Starts => {
+                *self = Self::Started;
+                return Some(Known::MergeStarted(MergeStarted {}));
+            }
+            GateStep::Waits(why) => why,
+        };
+        if matches!(self, Self::Nothing) {
+            *self = Self::Waiting {
+                since: now,
+                said: None,
+            };
+        }
+        let Self::Waiting { since, said } = self else {
+            return None;
+        };
+        let long = said.is_some() || now.duration_since(*since) >= SAY_AFTER;
+        if !long || said.as_ref() == Some(&why) {
+            return None;
+        }
+        *said = Some(why.clone());
+        Some(Known::MergeWaiting(MergeWaiting { why }))
+    }
+}
+
 /// The host's side: each merge asked of this host runs in its own task (a gate takes minutes,
 /// the spawn loop must not wait on it) and is answered with `merge.result`, plus `merge.done`.
 // ponytail: two host agents on one host (two herdr sessions) both run it; the second finds the
@@ -220,6 +262,7 @@ pub fn serve(
     terminal_seen: &mut std::collections::HashSet<String>,
 ) {
     let Ok(view) = host.view() else { return };
+    super::stack::end_dead(host, &view.state);
     for id in terminal_watch_due(&view.state, &host.cfg.host) {
         if terminal_seen.insert(id.clone())
             && let Some(m) = view.state.merges.get(&id).cloned()
@@ -229,6 +272,7 @@ pub fn serve(
         }
     }
     let (todo, expired) = due(&view.state, &host.cfg.host, seen, chrono::Utc::now());
+    let (todo, expired) = followed(&host.cfg.data_dir, todo, expired);
     for id in expired {
         let Some(m) = view.state.merges.get(&id).cloned() else {
             continue;
@@ -237,7 +281,7 @@ pub fn serve(
         tokio::spawn(async move {
             // Another run (a crash after `gh pr merge`, a second host agent) may have merged it.
             let r = &m.request;
-            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+            let gh = crate::forge::program();
             let none = || bail!("no checkout");
             let ask = Ask {
                 gh: &gh,
@@ -252,6 +296,7 @@ pub fn serve(
                 machine: &Config::default(),
                 checkout: &none,
                 tick: Duration::from_secs(1),
+                gh_limit: crate::forge::LIMIT,
             };
             let (ok, text, terminal) = match pr_view(&ask).await {
                 Ok(p) if p.state == "MERGED" && head_matches(&p.head, &r.sha).is_ok() => {
@@ -268,7 +313,7 @@ pub fn serve(
                     Some(queued) => (true, queued, None),
                     None => (
                         false,
-                        "expired: not picked up within 15 min, so not run here".to_string(),
+                        "expired: not run within 75 min, so not run here".to_string(),
                         None,
                     ),
                 },
@@ -294,10 +339,11 @@ pub fn serve(
             let r = &m.request;
             // A self-update drain waits for this: a restart mid-gate would kill it half done.
             // Draining: the restarted host runs it (or answers it expired).
-            let Some(_busy) = host.busy_guard(format!("merge of {}#{}", r.repo, r.pr)) else {
+            let work = || merge_work(&r.repo, r.pr);
+            let Some(mut busy) = host.busy_guard(work()) else {
                 return;
             };
-            let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+            let gh = crate::forge::program();
             let machine = host.cfg.config_dir.clone();
             let here = host
                 .cfg
@@ -336,8 +382,65 @@ pub fn serve(
                 machine: &machine_merge,
                 checkout: &co,
                 tick: Duration::from_secs(1),
+                gh_limit: crate::forge::LIMIT,
             };
-            let out = run(&ask, &|l| said.lock().unwrap().push(l)).await;
+            // Published in the order they happen, and all of them before the answer.
+            let (step, mut steps) = tokio::sync::mpsc::unbounded_channel::<GateStep>();
+            let teller = tokio::spawn({
+                let (host, id, project) = (host.clone(), id.clone(), m.project.clone());
+                // A host that restarted finds what it said before.
+                let mut told = match m.waiting() {
+                    Some(why) => Told::Waiting {
+                        since: tokio::time::Instant::now(),
+                        said: Some(why.clone()),
+                    },
+                    None => Told::Nothing,
+                };
+                async move {
+                    while let Some(step) = steps.recv().await {
+                        if let Some(body) = told.step(step, tokio::time::Instant::now()) {
+                            let e = Envelope::new(host.actor(), &project, body).re(&id);
+                            host.publish(e).await;
+                        }
+                    }
+                }
+            });
+            let on = |s| {
+                // The teller ends only once `step` is dropped.
+                let _ = step.send(s);
+            };
+            let detach = Detach {
+                host: &host,
+                request: &id,
+                on: &on,
+            };
+            let out = loop {
+                let say = |l| said.lock().unwrap().push(l);
+                let out = run_detaching(&ask, Some(&detach), None, &say).await;
+                match out {
+                    // A due update goes before this gate (#1468): wait with no guard, so
+                    // nothing waits for a merge that is not running.
+                    Err(e) => match e.downcast::<UpdateFirst>() {
+                        Ok(first) => {
+                            eprintln!("agent-fleet host: {}: {first}", work());
+                            drop(busy);
+                            loop {
+                                on(GateStep::Waits(update_wait(host.update_target())));
+                                let a_look = Duration::from_secs(1);
+                                if tokio::time::timeout(a_look, first.wait()).await.is_ok() {
+                                    break;
+                                }
+                            }
+                            match host.busy_guard(work()) {
+                                Some(again) => busy = again,
+                                None => return,
+                            }
+                        }
+                        Err(e) => break Err(e),
+                    },
+                    out => break out,
+                }
+            };
             let mut text = said.into_inner().unwrap();
             let ok = match out {
                 // A check of a repeated run fails while the first run's merge is queued.
@@ -384,10 +487,30 @@ pub fn serve(
                     false
                 }
             };
-            let text = crate::spawn::tail(&text.join("\n"));
-            eprintln!("agent-fleet host: merge of {}#{}: {text}", r.repo, r.pr);
+            drop(step);
+            if let Err(e) = teller.await {
+                eprintln!("agent-fleet host: {}: telling its wait: {e}", work());
+            }
+            let text = crate::cmdline::tail(&text.join("\n"));
+            let said = crate::cmdline::unlogged(&text);
+            let end = if ok { "answered" } else { "failed" };
+            eprintln!(
+                "agent-fleet host: merge of {}#{} {end}: {said}",
+                r.repo, r.pr
+            );
             answer(&host, &id, ok, text).await;
+            drop(busy);
         });
+    }
+}
+
+/// Why a gate waits while a self-update of its host goes first.
+fn update_wait(target: Option<String>) -> MergeWait {
+    match target {
+        Some(target) => MergeWait::SelfUpdate { target },
+        None => MergeWait::Other {
+            text: "a self-update of its host goes first".into(),
+        },
     }
 }
 
@@ -398,6 +521,36 @@ mod tests {
     use chrono::Utc;
 
     use crate::merge::tests::H;
+
+    /// #1607: nothing under 10 s, then only what changes, and nothing after the start.
+    #[test]
+    fn a_wait_is_told_once_it_is_long_and_then_as_it_changes() {
+        let mut told = Told::Nothing;
+        let t0 = tokio::time::Instant::now();
+        let mut at = |step: GateStep, s: u64| told.step(step, t0 + Duration::from_secs(s));
+        let gate = |pr| GateStep::Waits(MergeWait::Gate { pr });
+        let waits = |why| Some(Known::MergeWaiting(MergeWaiting { why }));
+        assert_eq!(at(gate(6), 0), None);
+        assert_eq!(at(gate(6), 9), None, "a short wait is not said");
+        assert_eq!(at(gate(6), 10), waits(MergeWait::Gate { pr: 6 }));
+        assert_eq!(at(gate(6), 40), None, "never per poll");
+        assert_eq!(at(gate(8), 41), waits(MergeWait::Gate { pr: 8 }));
+        let update = update_wait(Some("abc".into()));
+        let said = at(GateStep::Waits(update.clone()), 42);
+        assert_eq!(
+            said,
+            waits(update),
+            "a change of a long wait is said at once"
+        );
+        let started = Some(Known::MergeStarted(MergeStarted {}));
+        assert_eq!(at(GateStep::Starts, 50), started);
+        assert_eq!(
+            at(GateStep::Starts, 51),
+            None,
+            "the job's note is read again"
+        );
+        assert_eq!(at(gate(9), 90), None);
+    }
 
     /// #1225: a PR in GitHub's queue at the asked head is a merge under way, not one not run.
     #[tokio::test]
@@ -425,9 +578,23 @@ mod tests {
                 machine: &Config::default(),
                 checkout: &none,
                 tick: Duration::from_secs(1),
+                gh_limit: crate::forge::LIMIT,
             };
             assert_eq!(queued_answer(&ask).await.is_some(), want, "{queued} {head}");
         }
+    }
+
+    #[test]
+    fn an_old_request_with_a_job_is_followed_not_expired() {
+        let data = tempfile::tempdir().unwrap();
+        let job = data.path().join("jobs/o_r-7-abc-main");
+        std::fs::create_dir_all(&job).unwrap();
+        let spec = serde_json::json!({ "request": "old", "checkout": "/x", "repo": "o/r",
+            "pr": 7, "base": "main", "gate": "g", "head": "abc" });
+        std::fs::write(job.join("spec.json"), spec.to_string()).unwrap();
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (todo, expired) = followed(data.path(), ids(&["new"]), ids(&["old", "gone"]));
+        assert_eq!((todo, expired), (ids(&["new", "old"]), ids(&["gone"])));
     }
 
     #[test]
@@ -438,7 +605,8 @@ mod tests {
         let mut state = State::default();
         for (id, host, age_min, answered) in [
             ("mine", "box", 1, false),
-            ("old", "box", 20, false),
+            ("cut-off", "box", 40, false),
+            ("old", "box", 80, false),
             ("answered", "box", 1, true),
             ("theirs", "mac", 1, false),
         ] {
@@ -459,6 +627,7 @@ mod tests {
                         ok: true,
                         text: String::new(),
                     }),
+                    run: Default::default(),
                     since: now - chrono::Duration::minutes(age_min),
                 },
             );
@@ -466,9 +635,15 @@ mod tests {
         let mut seen = Default::default();
         assert_eq!(
             due(&state, "box", &mut seen, now),
-            (vec!["mine".to_string()], vec!["old".to_string()])
+            (
+                vec!["cut-off".to_string(), "mine".to_string()],
+                vec!["old".to_string()]
+            )
         );
         assert_eq!(due(&state, "box", &mut seen, now), (vec![], vec![]), "once");
+        // A restarted host has seen nothing: it takes the unanswered ones up again.
+        let (run, _) = due(&state, "box", &mut Default::default(), now);
+        assert_eq!(run, ["cut-off", "mine"]);
         assert_eq!(
             head_matches(H, "xyz"),
             Err("\"xyz\" is not a sha (7 to 40 hex digits)".into())
@@ -504,6 +679,7 @@ mod tests {
                         ok,
                         text: String::new(),
                     }),
+                    run: Default::default(),
                     since: Utc::now(),
                 },
             );

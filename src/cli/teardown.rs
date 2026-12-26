@@ -3,6 +3,21 @@
 
 use crate::*;
 
+/// Who asks for a sweep or a restart: any agent, and a person outside a pane as this machine's
+/// host. In a pane, and in a chat that is nobody (#2193), a failed identity lookup is an error:
+/// the ask must not be written as the host (#527).
+pub(crate) async fn asker(ctx: &Ctx) -> Result<Actor> {
+    let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"));
+    match ctx.me().await {
+        Ok(a) => Ok(a),
+        Err(e) if in_pane || crate::seat::marked() => Err(e),
+        Err(_) => Ok(Actor {
+            kind: ActorKind::Host,
+            id: format!("host:{}", ctx.host_name()),
+        }),
+    }
+}
+
 pub(crate) async fn sweep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let Cmd::Sweep { host } = &ctx.cli.cmd else {
         unreachable!()
@@ -21,17 +36,7 @@ pub(crate) async fn sweep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         None if up.is_empty() => bail!("no host has reported in the last 3 minutes"),
         None => up,
     };
-    // Any agent may ask; a shell outside a pane asks as this machine's host. In a pane a failed
-    // identity lookup is an error: the ask must not be written as the host (#527).
-    let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"));
-    let by = match ctx.me().await {
-        Ok(a) => a,
-        Err(e) if in_pane => return Err(e),
-        Err(_) => Actor {
-            kind: ActorKind::Host,
-            id: format!("host:{}", ctx.host_name()),
-        },
-    };
+    let by = asker(ctx).await?;
     if let Some(wait) = crate::sweep::ask_floor_left(&s, host.as_deref(), now) {
         bail!(
             "a sweep was asked {} s ago; ask again in {} s (the floor is {} min)",
@@ -145,20 +150,47 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         decide,
         replace_lead,
         pane_only,
+        result,
+        give_up,
     } = &ctx.cli.cmd
     else {
         unreachable!()
     };
+    if let Some(id) = result {
+        return retire_result(ctx, id).await;
+    }
     if let Some(wt) = worktree {
         let state = ctx.state().await?;
+        if *give_up {
+            let host = ctx.host_name();
+            let caller = crate::signal::who(&host).await.map(|(agent, _)| agent);
+            let sock = std::env::var_os("HERDR_SOCKET_PATH").map(crate::mux::Mux::herdr);
+            let (ok, text) = crate::leftovers::give_up(
+                &state,
+                &host,
+                &ctx.paths.dir,
+                crate::fleet_config::machine_dir(&ctx.cli.instance),
+                sock.as_ref(),
+                wt,
+                caller.as_deref(),
+            )
+            .await;
+            if ok {
+                println!("{text}");
+                return Ok(());
+            }
+            eprintln!("{text}");
+            std::process::exit(1);
+        }
         let done = retire::run_path(&retire::PathArgs {
             state: &state,
             wt,
             host: &ctx.host_name(),
             decide: *decide,
-            machine: spawn::machine_dir(&ctx.cli.instance),
+            machine: crate::fleet_config::machine_dir(&ctx.cli.instance),
             data_dir: &ctx.paths.dir,
             rule: false,
+            given_up: None,
             prs: &crate::retire::gh_prs,
         })
         .await;
@@ -217,6 +249,14 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         format!("{ty} {id}: if the hub did take it, {target_host} still runs it")
     })?;
     println!("{ty} {id}");
+    // Another host's retire waits on its locks and hook, or on the host itself: queued, not
+    // waited for (#1390).
+    if target_host != host {
+        eprintln!(
+            "{agent}: queued for host {target_host}; read its answer with `agent-fleet retire --result {id}`"
+        );
+        return Ok(());
+    }
     eprintln!("{agent}: asked host {target_host} to retire it");
     let done = retire::wait_result(&ctx.client()?, &id).await?;
     if done.ok {
@@ -251,25 +291,43 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// `retire --result`: what a queued retire came to, and what the other hosts did with the
+/// trees its agent left there. Fails while there is no answer.
+async fn retire_result(ctx: &Ctx, id: &str) -> Result<()> {
+    // Only shown: a busy hub is waited for, never replaced by a fold of the replica (#1374).
+    let state = ctx.state_to_show().await?;
+    let Some(r) = state.retire(id) else {
+        bail!("no retire.requested {id} here: one is kept for 24 h");
+    };
+    let (agent, host) = (&r.request.agent, &r.request.host);
+    let Some((outcome, text)) = r.closed() else {
+        bail!("{agent}: no answer from host {host} yet");
+    };
+    let done = crate::event::RetireResult::new(agent.clone(), outcome, text.to_string());
+    if !done.ok {
+        eprintln!("{}", done.text);
+        std::process::exit(1);
+    }
+    println!("{}", done.text);
+    for w in state.sweeps.values() {
+        if w.retire.as_deref() == Some(id) {
+            let answer = w.result().map_or("no answer yet", |r| r.text.as_str());
+            println!("on {}: {answer}", w.request.host);
+        }
+    }
+    Ok(())
+}
+
 /// How long the CLI waits for a host's answer: the turn's end, the exit and the resume.
 const RESTART_WAIT: std::time::Duration =
     std::time::Duration::from_secs((crate::restart::IDLE_BOUND_MIN + 15) * 60);
 
 pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
-    let Cmd::Restart { agent, all } = &ctx.cli.cmd else {
+    let Cmd::Restart { agent, all, mcp } = &ctx.cli.cmd else {
         unreachable!()
     };
     let state = ctx.state().await?;
-    // Outside a pane a person asks, written as this machine's host, as `sweep` does.
-    let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"));
-    let by = match ctx.me().await {
-        Ok(a) => a,
-        Err(e) if in_pane => return Err(e),
-        Err(_) => Actor {
-            kind: ActorKind::Host,
-            id: format!("host:{}", ctx.host_name()),
-        },
-    };
+    let by = asker(ctx).await?;
     let here = ctx.host_name();
     let ids: Vec<String> = match agent {
         Some(a) => vec![ctx.resolve_agent(a).await?],
@@ -283,7 +341,7 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
     let mut left = ids.iter();
     let mut broke = None;
     for id in left.by_ref() {
-        let name = crate::spawn::short(id);
+        let name = crate::agent_id::short(id);
         if *all && *id == by.id {
             skipped.push(format!("{name}: the caller"));
             continue;
@@ -309,6 +367,7 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
         let body = Known::RestartRequested(crate::event::RestartRequested {
             agent: id.clone(),
             host: up.host.clone(),
+            mcp: mcp.clone(),
         });
         let e = Envelope::new(by.clone(), &ctx.cli.project, body);
         let request = e.id.clone();
@@ -348,7 +407,7 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
         println!("skipped:\n  {}", skipped.join("\n  "));
     }
     if let Some(why) = broke {
-        let rest: Vec<&str> = left.map(|id| crate::spawn::short(id)).collect();
+        let rest: Vec<&str> = left.map(|id| crate::agent_id::short(id)).collect();
         if !rest.is_empty() {
             eprintln!("stopped; not restarted: {}", rest.join(", "));
         }

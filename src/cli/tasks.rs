@@ -2,6 +2,7 @@
 //! `migrate` (#785), and `repo rm`, which disconnects a repository and cancels its open tasks
 //! unless another live host still serves it.
 
+use crate::client::Refused;
 use crate::*;
 
 /// The one-shot backlog sweep: cancel every open task with no live owner and resolve the
@@ -179,7 +180,7 @@ async fn repo_rm(ctx: &Ctx, dir: &std::path::Path, repo: &str) -> Result<()> {
         .tasks
         .iter()
         .filter(|(_, t)| {
-            !t.state().is_terminal() && spawn::names_repo(repo, &t.project, t.url.as_deref())
+            !t.state().is_terminal() && crate::brief::names_repo(repo, &t.project, t.url.as_deref())
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -301,7 +302,7 @@ async fn migrate_tasks(
         }
     }
     if let Some(dir) = cfg_dir
-        && let Ok(mine) = setup::registered(dir)
+        && let Ok(mine) = crate::fleet_config::registered(dir)
     {
         connected.extend(mine);
     }
@@ -319,7 +320,7 @@ async fn migrate_tasks(
         // removed it and it is not up again — a kept retire outlives a same-id respawn.
         let owner_gone = match t.owner_or_last_owner() {
             Some(owner) => {
-                !state.agents.remembers(owner)
+                !state.agents.may_be_remembered(owner, chrono::Utc::now())
                     || (!state.agents.contains_key(owner) && state.retire_removed(owner))
             }
             None => t.state() != TaskState::Submitted,
@@ -343,12 +344,12 @@ async fn migrate_tasks(
                 }
             }
             None => {
-                if let Some((p, _)) = spawn::issue_of(id) {
+                if let Some((p, _)) = state::issue_of(id) {
                     // A record no connected repository resolves: gone, or ambiguous between
                     // two of the same name — which stays, as it does for the hosts' check.
                     match connected
                         .keys()
-                        .filter(|r| spawn::task_project(r) == p)
+                        .filter(|r| state::task_project(r) == p)
                         .count()
                     {
                         0 if owner_gone => repo_gone.push(id.clone()),
@@ -358,7 +359,7 @@ async fn migrate_tasks(
                     stay += 1;
                 } else if !connected
                     .keys()
-                    .any(|r| spawn::task_project(r) == t.project)
+                    .any(|r| state::task_project(r) == t.project)
                 {
                     repo_gone.push(id.clone());
                 } else {
@@ -370,7 +371,7 @@ async fn migrate_tasks(
     let mut closed: Vec<(String, TaskState)> = Vec::new();
     for (repo, want) in by_repo {
         let recs: Vec<u64> = want.iter().map(|(_, r, _)| r.n).collect();
-        match chores::record_states(gh, &repo, &recs).await {
+        match crate::forge::record_states(gh, &repo, &recs).await {
             Ok(got) => {
                 for (id, rec, gone) in want {
                     match got.get(&rec.n) {
@@ -518,7 +519,7 @@ pub(crate) async fn rm_repo(ctx: &Ctx) -> Result<()> {
     else {
         unreachable!()
     };
-    let dir = spawn::machine_dir(&ctx.cli.instance)
+    let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     repo_rm(ctx, &dir, repo).await?;
     Ok(())
@@ -528,12 +529,12 @@ pub(crate) async fn migrate(ctx: &Ctx) -> Result<()> {
     let Cmd::Migrate { apply } = &ctx.cli.cmd else {
         unreachable!()
     };
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let gh = crate::forge::program();
     migrate_tasks(
         ctx,
         &gh,
         *apply,
-        spawn::machine_dir(&ctx.cli.instance).as_deref(),
+        crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
     )
     .await?;
     Ok(())
@@ -552,6 +553,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             lead,
             queued,
             after,
+            goal,
         } => {
             let task = ctx.task_id(task);
             let project = ctx.project_of(&task);
@@ -566,7 +568,16 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     "hub unreachable ({err}); task add is exclusive, so it is refused, not spooled"
                 )
             })?;
-            if !known.tasks.contains_key(&task) {
+            let new = !known.tasks.contains_key(&task);
+            // Asked for: refused before anything is written. Inherited: only for new work.
+            let goal = match goal {
+                Some(g) => Some(cli::goals::goal_id(g)),
+                None => new.then(|| cli::goals::inherited(&known, &me.id)).flatten(),
+            };
+            if let Some(g) = &goal {
+                cli::goals::open_goal(&known, g)?;
+            }
+            if new {
                 let title = title.clone().unwrap_or_else(|| task.clone());
                 let created = Envelope::new(
                     me.clone(),
@@ -591,12 +602,18 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     );
                 }
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+                if let Some(g) = &goal {
+                    cli::goals::hang(ctx, &me, &task, g).await?;
+                }
                 println!("{task} queued, no owner");
                 return Ok(());
             }
             if known.owner_of(&task) == Some(agent.as_str()) {
                 println!("{task} is already assigned to {agent}");
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+                if let Some(g) = &goal {
+                    cli::goals::hang(ctx, &me, &task, g).await?;
+                }
                 return Ok(());
             }
             let assigned = claim_of(&known, me.clone(), &project, &task, &agent, lead.clone());
@@ -604,6 +621,9 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             client.write_exclusive(&assigned).await?;
             println!("task.assigned {id}: {task} → {agent}");
             add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+            if let Some(g) = &goal {
+                cli::goals::hang(ctx, &me, &task, g).await?;
+            }
         }
         TaskCmd::Rm { orphaned: true, .. } => {
             sweep_orphaned_tasks(ctx).await?;
@@ -641,7 +661,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             ctx.task_event(task, Known::TaskState(TaskStateChanged { state }))
                 .await?;
         }
-        TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state().await?, *all, now)),
+        TaskCmd::Ls { all } => print!("{}", ui::tasks(&ctx.state_to_show().await?, *all, now)),
         TaskCmd::Rename {
             task,
             new_slug,
@@ -834,31 +854,133 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         cmd: sub,
         task,
         question,
+        rule,
+        why,
+        passes,
         options,
         recommendation,
         context,
+        run,
+        run_on,
         images,
+        lead,
+        reference,
     } = &ctx.cli.cmd
     else {
         unreachable!()
     };
     match sub {
-        Some(AskCmd::Ls) => print!("{}", ui::asks(&ctx.state().await?, now)),
-        Some(AskCmd::Withdraw { ask, reason }) => {
+        Some(AskCmd::Ls) => print!("{}", ui::asks(&ctx.state_to_show().await?, now)),
+        Some(AskCmd::Show { ask, json }) => {
+            let state = ctx.state_to_show().await?;
+            let Some(card) = ui::Card::of(&state, ask, now) else {
+                bail!(
+                    "no question {}: the id is unknown, or it was closed too long ago to be kept",
+                    ui::visible(ask)
+                );
+            };
+            match json {
+                true => println!("{}", serde_json::to_string_pretty(&card)?),
+                false => print!("{}", card.text()),
+            }
+        }
+        Some(AskCmd::Answer { ask, text }) => {
             let id = ctx.ask_id(ask).await?;
+            let me = ctx.me().await?;
+            if me.kind != ActorKind::Agent {
+                bail!("a person answers on the board");
+            }
+            let body = Known::AskAnswered(AskAnswered {
+                avoidable: None,
+                answer: text.trim().into(),
+                approve: false,
+                approves: None,
+                msg: ulid::Ulid::new().to_string(),
+            });
+            // Not spooled: the hub may refuse it, and the one who answers must hear that.
+            let e = Envelope::new(me, &ctx.cli.project, body).re(&id);
+            ctx.client()?.write_unspooled(&e).await?;
+            println!("answered {id}; its asker is told");
+        }
+        Some(AskCmd::Log {
+            since,
+            json,
+            guesses,
+        }) => {
+            let guesses: Vec<asklog::Guess> = match guesses {
+                Some(f) => serde_json::from_slice(
+                    &std::fs::read(f).with_context(|| format!("read {}", f.display()))?,
+                )
+                .with_context(|| format!("{}: not a list of guesses", f.display()))?,
+                None => Vec::new(),
+            };
+            let events = ctx.client()?.events_of(&asklog::TYPES, None).await?;
+            let since = since.map(|s| now - chrono::Duration::seconds(s));
+            let record = asklog::record(&events, &guesses, since);
+            match json {
+                true => println!("{}", serde_json::to_string_pretty(&record)?),
+                false => print!("{}", asklog::text(&record)),
+            }
+        }
+        Some(AskCmd::Withdraw {
+            ask,
+            reason,
+            answer,
+        }) => {
+            let id = ctx.ask_id(ask).await?;
+            let answer = answer.clone();
+            let answer = answer.map(cli::chat::words_or_stdin).transpose()?;
             let e = Envelope::new(
                 ctx.me().await?,
                 &ctx.cli.project,
                 Known::AskWithdrawn(AskWithdrawn {
+                    answer,
                     reason: reason.clone(),
                 }),
             );
-            ctx.write(e.re(&id)).await?;
+            if let Err(err) = ctx.write(e.re(&id)).await {
+                return Err(match err.downcast_ref::<Refused>() {
+                    Some(r) if r.message.contains(hub::WAITS_FOR_PRESS) => {
+                        anyhow::anyhow!("{err:#}; {}", answer_on_board(&ctx.cli.instance))
+                    }
+                    _ => err,
+                });
+            }
         }
         None => {
             let (Some(task), Some(question)) = (task, question) else {
                 bail!("raise an ask: agent-fleet ask <task> <question>");
             };
+            let given = |s: &Option<String>| {
+                s.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+            };
+            // An implementer's question goes to its lead, which needs no rule: that says why a
+            // decision is the operator's. With no state it is raised for the operator, so
+            // that no question is lost.
+            let state = ctx.state().await;
+            let addressee = match &state {
+                Ok(s) if passes.is_empty() => s.addressee_of(&ctx.me().await?.id),
+                _ => None,
+            };
+            let (rule, why) = (given(rule), given(why));
+            if addressee.is_none() && (rule.is_none() || why.is_none()) {
+                bail!("{}", without_rule(std::env::args().skip(1)));
+            }
+            let length = question.chars().count();
+            if length > hub::MAX_ASK_QUESTION {
+                bail!(
+                    "the question is {length} characters, at most {}: move the facts to --context and the choices to --option",
+                    hub::MAX_ASK_QUESTION
+                );
+            }
+            let machine = run_on.clone().unwrap_or_else(|| ctx.host_name());
+            let context = with_commands(context.as_deref(), &machine, run)?;
+            if let Some(why) = context.as_deref().and_then(wall_of_text) {
+                bail!("{why}");
+            }
             // Every picture is read and checked before anything is raised.
             let mut pictures = Vec::new();
             for p in images {
@@ -875,15 +997,55 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             if pictures.len() > hub::MAX_ASK_IMAGES {
                 bail!("an ask carries at most {} pictures", hub::MAX_ASK_IMAGES);
             }
+            let lead = match lead {
+                Some(l) => Some(crate::cli::ctx::resolve_in(&state, l)?),
+                None => None,
+            };
+            let waits_on = state.as_ref().ok().and_then(|s| {
+                addressee.as_ref().map(|to| {
+                    let lead = s.recipient(to).map(|l| s.running_now(l));
+                    lead.filter(|l| s.agents.contains_key(l))
+                        .or_else(|| s.coordinator().map(str::to_string))
+                })
+            });
+            let (lead, reference) = match state {
+                Ok(s) => {
+                    let me = ctx.me().await?.id;
+                    let (lead, reference, fallback) =
+                        s.ask_names(&me, &ctx.task_id(task), lead, reference.clone());
+                    if fallback {
+                        eprintln!(
+                            "agent-fleet: no lead is known for this work, so the card names you; name another with --lead <agent>"
+                        );
+                    }
+                    (lead, reference)
+                }
+                // No hub and no replica: the ask is still spooled, with what was given.
+                Err(e) => {
+                    eprintln!("agent-fleet: the lead is not looked up ({e:#})");
+                    (lead, reference.clone())
+                }
+            };
             let body = Known::AskRaised(AskRaised {
+                addressee: addressee.clone(),
+                passes: passes.clone(),
+                note_options: vec![],
+                not_urgent: false,
+                rule,
+                why,
+                lead,
+                reference,
                 question: question.clone(),
                 options: options.clone(),
                 recommendation: recommendation.clone(),
-                context: context.clone(),
+                context,
                 cause: None,
             });
             if pictures.is_empty() {
-                ctx.task_event(task, body).await?;
+                let id = ctx.task_event(task, body).await?;
+                if let Some(to) = waits_on {
+                    ring_lead(ctx, to, &id, question, options, recommendation.as_deref()).await?;
+                }
                 return Ok(());
             }
             let task = ctx.task_id(task);
@@ -891,6 +1053,9 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             let (client, id) = (ctx.client()?, e.id.clone());
             client.write_unspooled(&e).await?;
             println!("ask.raised {id}");
+            if let Some(to) = waits_on {
+                ring_lead(ctx, to, &id, question, options, recommendation.as_deref()).await?;
+            }
             // Every picture is tried; the ask stands either way, so raising it again would
             // only make a second one.
             let mut failed = Vec::new();
@@ -914,9 +1079,540 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// Tells whoever a new question waits on (#1750), and the asker whom that is.
+async fn ring_lead(
+    ctx: &Ctx,
+    to: Option<String>,
+    id: &str,
+    question: &str,
+    options: &[String],
+    recommendation: Option<&str>,
+) -> Result<()> {
+    let Some(to) = to else {
+        println!("no lead or coordinator is up: the operator sees it");
+        return Ok(());
+    };
+    let mut text = question.to_string();
+    if !options.is_empty() {
+        text = format!("{text} Options: {}.", options.join(" | "));
+    }
+    if let Some(r) = recommendation {
+        text = format!("{text} Recommended: {r}.");
+    }
+    let body = Known::MsgSent(MsgSent {
+        to: to.clone(),
+        kind: "ASK".into(),
+        reference: id.into(),
+        text: format!("{text} {}", crate::state::how_to_answer(id)),
+        closes: Vec::new(),
+        group: None,
+    });
+    ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
+        .await?;
+    println!("sent to {to}: it answers or passes it on");
+    Ok(())
+}
+
+/// The way on from a card that waits for a press (#2173): the hub does not know the instance
+/// this command names it by.
+fn answer_on_board(instance: &str) -> String {
+    let flag = match instance {
+        crate::client::DEFAULT_INSTANCE => String::new(),
+        name => format!(" --instance {name}"),
+    };
+    format!("answer it on the board: agent-fleet{flag} ui")
+}
+
+/// The rules by which a question is the operator's, as `ask` names them when it gets none. A
+/// suggestion: any name is taken.
+const RULE_NAMES: [&str; 10] = [
+    "my lead cannot decide this",
+    "merge approval",
+    "deploy or shared environment",
+    "money",
+    "deleting or irreversible",
+    "sending or publishing outside",
+    "access or login",
+    "personal or customer data",
+    "product choice",
+    "fleet settings or guards",
+];
+
+/// The arguments of an `ask` with both flags: what was given of `--rule` and `--why` stays, an
+/// empty one goes, and a missing one comes with its placeholder, so the parser takes the line.
+fn with_both(args: impl Iterator<Item = String>) -> Vec<String> {
+    let mut args = args.peekable();
+    let mut out = Vec::new();
+    let (mut rule, mut why) = (false, false);
+    while let Some(a) = args.next() {
+        let (flag, joined) = match a.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (a.as_str(), None),
+        };
+        let given = match flag {
+            "--rule" => &mut rule,
+            "--why" => &mut why,
+            _ => {
+                out.push(a);
+                continue;
+            }
+        };
+        let value = match joined {
+            Some(v) => Some(v.to_string()),
+            None => args.next_if(|v| !v.starts_with("--")),
+        };
+        if value.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+            *given = true;
+            out.push(flag.to_string());
+            out.extend(value);
+        }
+    }
+    for (given, flag, placeholder) in [(rule, "--rule", "<rule>"), (why, "--why", "<one sentence>")]
+    {
+        if !given {
+            out.extend([flag.to_string(), placeholder.to_string()]);
+        }
+    }
+    out
+}
+
+/// What `ask` says when `--rule` or `--why` is missing (#1741): it raised nothing, and this is
+/// the command to run again. About the form only: no reason given is judged.
+fn without_rule(args: impl Iterator<Item = String>) -> String {
+    let plain = |a: &str| {
+        !a.is_empty()
+            && a.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:=#@,".contains(c))
+    };
+    let mut again = String::from("agent-fleet");
+    for a in with_both(args) {
+        again.push(' ');
+        if plain(&a) {
+            again.push_str(&a);
+        } else {
+            again.push_str(&crate::cmdline::sh_quote(&a));
+        }
+    }
+    format!(
+        "nothing was raised: a question to the operator names the rule that makes it theirs and why. Run it again with both:\n\n  {again}\n\nRules: {}; or name your own.",
+        RULE_NAMES.join(", ")
+    )
+}
+
+/// `--context` with a command line for each `--run` under it (#1641). Every command line, one
+/// written by hand too, is checked: the operator copies it and runs what they read.
+fn with_commands(context: Option<&str>, machine: &str, run: &[String]) -> Result<Option<String>> {
+    if machine.is_empty() || machine.contains(|c: char| c == ':' || c.is_whitespace()) {
+        bail!("--run-on takes a machine's name, with no space or colon: {machine:?}");
+    }
+    let mut lines = Vec::new();
+    for command in run {
+        let command = command.trim_matches(' ');
+        // The mark is the card's to write, and never part of what is copied.
+        let command = command.strip_prefix("$ ").unwrap_or(command).trim_start();
+        if command.is_empty() {
+            bail!("--run takes a command");
+        }
+        refuse_hidden(command)?;
+        lines.push(crate::state::command_line(machine, command));
+    }
+    let context = context.map(str::trim_end).filter(|c| !c.is_empty());
+    let all = match (context, lines.is_empty()) {
+        (context, true) => context.map(String::from),
+        (None, false) => Some(lines.join("\n")),
+        (Some(context), false) => Some(format!("{context}\n\n{}", lines.join("\n"))),
+    };
+    for line in all.iter().flat_map(|c| c.lines()) {
+        if let Some((_, command)) = crate::state::parse_command_line(line) {
+            refuse_hidden(command)?;
+            let length = command.chars().count();
+            if length > hub::MAX_ASK_COMMAND {
+                bail!(
+                    "a command is {length} characters, at most {}; nothing was raised. Put it in a script and ask for that",
+                    hub::MAX_ASK_COMMAND
+                );
+            }
+        }
+    }
+    Ok(all)
+}
+
+fn refuse_hidden(command: &str) -> Result<()> {
+    if let Some(c) = command.chars().find(|c| crate::state::is_hidden_char(*c)) {
+        bail!(
+            "a command holds U+{:04X}, which a reader does not see or which reorders the text; nothing was raised. A command is one line: repeat --run for each",
+            u32::from(c)
+        );
+    }
+    Ok(())
+}
+
+/// Why `--context` reads as a wall of text on the card (#1498): a line too long to take in, or
+/// several links run together. `None` for text the board can draw as it stands.
+pub(crate) fn wall_of_text(context: &str) -> Option<String> {
+    let why = context.lines().enumerate().find_map(|(at, line)| {
+        // A command has its own limit, and is no list of links.
+        if crate::state::parse_command_line(line).is_some() {
+            return None;
+        }
+        let (mut length, mut links) = (0, 0);
+        // A link runs to the next space, quote or angle bracket, as the board reads it.
+        for piece in line
+            .trim()
+            .split_inclusive(|c: char| c.is_whitespace() || "<>\"'".contains(c))
+        {
+            let url = ["https://", "http://"]
+                .iter()
+                .filter_map(|scheme| piece.find(scheme))
+                .min();
+            match url {
+                Some(start) => {
+                    links += 1;
+                    let end =
+                        piece.trim_end_matches(|c: char| c.is_whitespace() || "<>\"'".contains(c));
+                    length += piece[..start].chars().count() + piece[end.len()..].chars().count();
+                }
+                None => length += piece.chars().count(),
+            }
+        }
+        let line = at + 1;
+        if length > hub::MAX_ASK_CONTEXT_LINE {
+            Some(format!(
+                "--context line {line} is {length} characters without its links, at most {}",
+                hub::MAX_ASK_CONTEXT_LINE
+            ))
+        } else if links > hub::MAX_ASK_LINE_LINKS {
+            Some(format!(
+                "--context line {line} has {links} links, at most {}",
+                hub::MAX_ASK_LINE_LINKS
+            ))
+        } else {
+            None
+        }
+    })?;
+    Some(format!(
+        "{why}; nothing was raised. Write one item per line with \"- \", the link inside its item, \
+         and the consequence on a last line of its own (real line breaks, not \\n):\n\n{}",
+        hub::ASK_CONTEXT_EXAMPLE
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_way_on_from_a_refused_chat_answer_names_a_named_fleet() {
+        assert_eq!(
+            answer_on_board("default"),
+            "answer it on the board: agent-fleet ui"
+        );
+        assert_eq!(
+            answer_on_board("work"),
+            "answer it on the board: agent-fleet --instance work ui"
+        );
+    }
+
+    /// #1741: the command to run again is one the parser takes, whatever was given of the two
+    /// flags.
+    #[test]
+    fn the_command_to_run_again_parses_with_each_flag_once() {
+        let base = ["ask", "task:p/1", "q", "--option", "a"];
+        for given in [
+            &[][..],
+            &["--rule", "money"],
+            &["--why", "w"],
+            &["--rule", "", "--why", "w"],
+            &["--rule= ", "--why=w"],
+            &["--rule", "--why", "w"],
+        ] {
+            let args = base.iter().chain(given).map(|a| a.to_string());
+            let again = with_both(args);
+            let line = std::iter::once("agent-fleet".to_string()).chain(again.clone());
+            let cli = Cli::try_parse_from(line).unwrap_or_else(|e| panic!("{again:?}: {e}"));
+            let Cmd::Ask {
+                rule, why, options, ..
+            } = cli.cmd
+            else {
+                panic!("{again:?}");
+            };
+            assert!(rule.is_some_and(|r| !r.trim().is_empty()), "{again:?}");
+            assert!(why.is_some_and(|w| !w.trim().is_empty()), "{again:?}");
+            assert_eq!(options, ["a"]);
+        }
+    }
+
+    /// #1498: a long line and two links on one line are refused; a list, and a long address
+    /// inside a short line, are not.
+    #[test]
+    fn ask_context_refuses_a_wall_of_text_and_takes_a_list() {
+        assert_eq!(wall_of_text(hub::ASK_CONTEXT_EXAMPLE), None);
+        let long_url = format!("https://example.com/{}", "a".repeat(400));
+        for fine in [
+            "я".repeat(280),
+            format!("- {long_url} the preview"),
+            format!("{} {long_url}", "x".repeat(279)),
+            format!("Preview: <{long_url}>\r\nLogs: {long_url}"),
+            [&"x".repeat(200)[..]; 5].join("\n"),
+        ] {
+            assert_eq!(wall_of_text(&fine), None, "{fine}");
+        }
+        let why = wall_of_text(&format!("short\n{}", "я".repeat(281))).unwrap();
+        assert!(why.contains("line 2 is 281 characters"), "{why}");
+        assert!(why.ends_with(hub::ASK_CONTEXT_EXAMPLE), "{why}");
+        assert!(wall_of_text(&format!("{} {long_url}", "x".repeat(280))).is_some());
+        let why = wall_of_text("see https://example.com/1 (https://example.com/2)").unwrap();
+        assert!(why.contains("line 1 has 2 links"), "{why}");
+    }
+
+    /// #1641: `--run` writes a line per command under the facts, and what would not be copied
+    /// as it reads is refused, however the line was written.
+    #[test]
+    fn ask_run_writes_command_lines_and_refuses_what_a_reader_cannot_see() {
+        let run = |context: Option<&str>, run: &[&str]| {
+            let run: Vec<String> = run.iter().map(|c| c.to_string()).collect();
+            with_commands(context, "laptop", &run)
+        };
+        assert_eq!(run(Some("Facts."), &[]).unwrap().unwrap(), "Facts.");
+        assert_eq!(run(None, &[]).unwrap(), None);
+        let long = format!("echo {}", "x".repeat(400));
+        let all = run(Some("Facts.\n"), &["kill 1 2", "$ ls -a ", &long])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            all,
+            format!("Facts.\n\n$ laptop: kill 1 2\n$ laptop: ls -a\n$ laptop: {long}")
+        );
+        assert_eq!(wall_of_text(&all), None);
+        assert_eq!(
+            run(None, &["curl https://a.example https://b.example"])
+                .unwrap()
+                .as_deref()
+                .and_then(wall_of_text),
+            None
+        );
+        for c in [
+            '\n',
+            '\t',
+            '\u{1b}',
+            '\u{a0}',
+            '\u{200b}',
+            '\u{202e}',
+            '\u{2028}',
+            '\u{2066}',
+            '\u{feff}',
+            '\u{e0041}',
+        ] {
+            let why = run(None, &[&format!("rm{c}x")]).unwrap_err().to_string();
+            assert!(why.contains(&format!("U+{:04X}", u32::from(c))), "{why}");
+        }
+        assert!(run(Some("$ rm \u{202e}x"), &[]).is_err());
+        assert!(run(None, &["  "]).is_err());
+        assert!(run(None, &[&"x".repeat(1001)]).is_err());
+        assert!(run(None, &[&"я".repeat(1000)]).is_ok());
+        assert!(with_commands(None, "my laptop", &[]).is_err());
+    }
+
+    /// `ask show` of an id the state does not hold: one line and a failure (exit code 1).
+    #[tokio::test]
+    async fn ask_show_of_an_unknown_id_fails_in_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+        args.push(token.to_str().unwrap());
+        args.extend(["ask", "show", "01NO\u{1b}SUCH"]);
+        let ctx = Ctx {
+            cli: Cli::try_parse_from(args).unwrap(),
+            paths: Paths {
+                dir: dir.path().to_path_buf(),
+            },
+        };
+        let e = ask(&ctx, Utc::now()).await.unwrap_err().to_string();
+        assert!(e.starts_with("no question 01NO⟨U+001B⟩SUCH:"), "{e}");
+        assert!(!e.contains('\n'), "{e}");
+        server.abort();
+    }
+
+    /// #1498: agents are shown the example the refusal shows.
+    #[test]
+    fn the_help_and_the_shipped_texts_show_the_context_example() {
+        let help = crate::cli::Cli::command()
+            .find_subcommand_mut("ask")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for text in [
+            help.as_str(),
+            include_str!("../../docs/brief.example.md"),
+            include_str!("../../agents/coordinator.md"),
+        ] {
+            for line in hub::ASK_CONTEXT_EXAMPLE.lines() {
+                assert!(text.contains(line), "{line} is not in: {text}");
+            }
+        }
+    }
+
+    /// #1252: `ask` writes the caller's lead and its task's issue; the root, whose task names
+    /// no lead, is named itself: an ask is never refused for a missing lead.
+    #[tokio::test]
+    async fn ask_writes_the_lead_and_the_reference_and_falls_back_to_the_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let (root, lead, worker) = ("agent:h/s/root", "agent:h/s/lead", "agent:h/s/w");
+        let seed = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
+        let by = |id: &str, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: id.into(),
+            };
+            Envelope::new(actor, "r", body).task("task:r/7")
+        };
+        let role = |agent: &str, level, lead: Option<&str>| {
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(str::to_string),
+                domain: None,
+            })
+        };
+        for e in [
+            by(root, role(root, Level::RootCoordinator, None)),
+            by(root, role(worker, Level::Implementer, Some(lead))),
+            by(
+                root,
+                Known::TaskCreated(TaskCreated {
+                    title: "t".into(),
+                    url: Some("https://github.com/o/r/issues/7".into()),
+                }),
+            ),
+        ] {
+            seed.write_exclusive(&e).await.unwrap();
+        }
+        let run = |me: &str, extra: &[&str]| {
+            let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+            args.push(token.to_str().unwrap());
+            args.extend(["--as", me, "--project", "r", "ask", "task:r/7", "q"]);
+            args.extend(["--rule", "money", "--why", "It costs money."]);
+            args.extend(extra);
+            Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths { dir: data.clone() },
+            }
+        };
+        let now = Utc::now();
+        ask(&run(worker, &[]), now).await.unwrap();
+        ask(&run(root, &[]), now).await.unwrap();
+        let named = run(root, &["--lead", "agent:h/s/x", "--ref", "o/r#9"]);
+        ask(&named, now).await.unwrap();
+        // #1750: with its lead up, the implementer's ask and its ASK tell are for that lead,
+        // which is told; the others' are for the operator.
+        for e in [
+            by(root, role(lead, Level::DomainLead, None)),
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                Known::AgentUp(AgentUp {
+                    agent: lead.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            ),
+            by(
+                root,
+                Known::TaskAssigned(TaskAssigned {
+                    agent: worker.into(),
+                    lead: Some(lead.into()),
+                    expect: None,
+                }),
+            ),
+        ] {
+            seed.write_exclusive(&e).await.unwrap();
+        }
+        ask(&run(worker, &[]), now).await.unwrap();
+        let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+        args.push(token.to_str().unwrap());
+        args.extend([
+            "--as",
+            worker,
+            "--project",
+            "r",
+            "tell",
+            lead,
+            "ASK",
+            "task:r/7",
+            "which?",
+        ]);
+        let told = Ctx {
+            cli: Cli::try_parse_from(args).unwrap(),
+            paths: Paths { dir: data.clone() },
+        };
+        crate::cli::tells::tell(&told).await.unwrap();
+        let events = seed.all_events().await.unwrap();
+        let addressed: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::AskRaised(d)) => Some(d.addressee.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(addressed, [Some(lead), None, None, Some(lead), Some(lead)]);
+        let rung: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) => Some(m),
+                _ => None,
+            })
+            .filter(|m| m.to == lead && m.kind == "ASK")
+            .collect();
+        assert_eq!(rung.len(), 2);
+        assert!(
+            rung.iter()
+                .all(|m| m.text.contains("agent-fleet ask answer"))
+        );
+        let raised: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::AskRaised(d)) => {
+                    Some((d.lead.as_deref(), d.reference.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            raised,
+            [
+                (Some(lead), Some("o/r#7")),
+                (Some(root), Some("o/r#7")),
+                (Some("agent:h/s/x"), Some("o/r#9")),
+                (Some(lead), Some("o/r#7")),
+                (Some(lead), Some("o/r#7"))
+            ]
+        );
+        server.abort();
+    }
 
     /// #608: a dep on a task a spooled event creates is not refused offline.
     #[tokio::test]
@@ -1205,7 +1901,9 @@ mod tests {
         };
         repo_rm(&ctx, &cfg, "o/p").await.unwrap();
         assert!(
-            !setup::registered(&cfg).unwrap().contains_key("o/p"),
+            !crate::fleet_config::registered(&cfg)
+                .unwrap()
+                .contains_key("o/p"),
             "the checkout left the machine's config"
         );
         let s = seed.state().await.unwrap();
@@ -1258,12 +1956,18 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: vec!["o/p".into()],
+                numbers_apart: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,
                 behind_since: None,
                 renames: None,
+                succeeds: None,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: None,
+                with_cleanup: None,
+                programs: None,
             })),
         ))
         .await
@@ -1302,7 +2006,11 @@ mod tests {
             paths: Paths { dir: data },
         };
         repo_rm(&ctx, &cfg, "o/p").await.unwrap();
-        assert!(!setup::registered(&cfg).unwrap().contains_key("o/p"));
+        assert!(
+            !crate::fleet_config::registered(&cfg)
+                .unwrap()
+                .contains_key("o/p")
+        );
         assert_eq!(
             seed.state().await.unwrap().tasks["task:p/1"].state(),
             TaskState::Working,
@@ -1376,12 +2084,18 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: vec!["o/p".into()],
+                numbers_apart: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,
                 behind_since: None,
                 renames: None,
+                succeeds: None,
                 scanned_at: None,
+                heavy_running: None,
+                homebrew: None,
+                with_cleanup: None,
+                programs: None,
             })),
         );
         report.ts = Utc::now() - chrono::Duration::minutes(30);

@@ -17,16 +17,46 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 mod herdr;
+mod joined;
 mod orca;
 mod t3code;
+pub(crate) mod taken;
 mod tmux;
+pub(crate) mod view;
 
 pub(crate) use herdr::{
     HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
 };
+pub(crate) use joined::{Away, Joined, SEAT_PANE, times_shown};
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
-pub(crate) use t3code::{Settings as T3Settings, T3Code};
-pub(crate) use tmux::Tmux;
+#[cfg(test)]
+pub(crate) use t3code::tests::{SIGNED_OUT, serve, signed_out};
+pub(crate) use t3code::{
+    Chat, Chats, FirstRun, Ledger as T3Ledger, RunFailures, Settings as T3Settings, T3Code,
+};
+pub(crate) use tmux::{Tmux, server_gone as tmux_server_gone};
+
+/// What a thread with no screen says of a question to the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Question {
+    Clear,
+    Open,
+    /// It cannot be read, or does not say: as good as open, and somebody must hear of it.
+    Unread,
+}
+
+/// Which run of a multiplexer's server answers: equal before and after means it did not end and
+/// come back in between. Compared, never read.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ServerId(String);
+
+#[cfg(test)]
+impl ServerId {
+    /// A server that is not the one that answers.
+    pub(crate) fn other() -> Self {
+        ServerId("another server".into())
+    }
+}
 
 /// Which multiplexer a host runs its agents in: machine fleet.toml
 /// `mux = "herdr" | "orca" | "tmux" | "t3code"`.
@@ -40,6 +70,8 @@ pub enum Mux {
     Tmux(Arc<Tmux>),
     /// T3 Code, through its MCP endpoint (`mux/t3code.rs`).
     T3Code(Arc<T3Code>),
+    /// One of the others, and the coordinator's chat beside it (`mux/joined.rs`).
+    Joined(Arc<Joined>),
 }
 
 /// The same herdr socket, or the very same Orca or tmux.
@@ -50,24 +82,225 @@ impl PartialEq for Mux {
             (Mux::Orca(a), Mux::Orca(b)) => Arc::ptr_eq(a, b),
             (Mux::Tmux(a), Mux::Tmux(b)) => Arc::ptr_eq(a, b),
             (Mux::T3Code(a), Mux::T3Code(b)) => Arc::ptr_eq(a, b),
+            (Mux::Joined(a), Mux::Joined(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
 }
 
+/// Whether `pane` is the id of a chat: a seat or a taken one.
+pub(crate) fn chat_pane(pane: &str) -> bool {
+    pane == joined::SEAT_PANE || pane.starts_with(taken::PANE)
+}
+
 impl Mux {
+    /// The multiplexer the agents run in: what every question about their panes is asked of.
+    pub(crate) fn agents(&self) -> &Mux {
+        match self {
+            Mux::Joined(j) => &j.agents,
+            other => other,
+        }
+    }
+
+    /// Whether `pane` is a chat beside the terminal program's panes: the seated coordinator's
+    /// or a taken one. A tell reaches it as a line, sent only while it is proved idle.
+    pub(crate) fn is_chat(&self, pane: &str) -> bool {
+        matches!(self, Mux::Joined(_)) && chat_pane(pane)
+    }
+
+    /// Whether `pane` is a terminal with processes to ask after; a chat is none, and asking
+    /// it would read as a listing that failed.
+    pub(crate) fn has_processes(&self, pane: &str) -> bool {
+        !self.is_chat(pane)
+    }
+
+    /// The messages of the taken chat in `pane`, to see whether a line sent there arrived.
+    pub(crate) async fn chat_messages(&self, pane: &str) -> Option<String> {
+        match self {
+            Mux::Joined(j) => j.chat_messages(pane).await,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_herdr(&self) -> bool {
+        matches!(self.agents(), Mux::Herdr(_))
+    }
+
+    /// `agent-fleet` as a line into a chat names it.
+    pub(crate) fn chat_command(&self) -> String {
+        match self {
+            Mux::Joined(j) => j.command(),
+            _ => "agent-fleet".into(),
+        }
+    }
+
+    /// The `t3` program the coordinator's chat is written to with, by its full path.
+    #[cfg(test)]
+    pub(crate) fn give_t3(&self, program: PathBuf) {
+        if let Mux::Joined(j) = self {
+            j.give_t3(program);
+        }
+    }
+
+    /// Whether the coordinator sits in a chat whose server has been silent for long: nobody
+    /// hands out work until it is open again.
+    pub(crate) fn coordinator_away(&self) -> Option<Away> {
+        match self {
+            Mux::Joined(j) => j.away(),
+            _ => None,
+        }
+    }
+
+    /// How long a seated chat's server is silent before `coordinator_away` says it.
+    #[cfg(test)]
+    pub(crate) fn set_away_after(&self, after: std::time::Duration) {
+        if let Mux::Joined(j) = self {
+            j.set_away_after(after);
+        }
+    }
+
+    /// This port with the chats beside it, as a host of `session` has it: the coordinator's seat
+    /// (`crate::seat`) and the taken chats (`mux/taken.rs`). Always built, and both files are
+    /// read at each listing, so a chat needs no restart of the host. Without the files every
+    /// answer is this port's own.
+    pub(crate) fn with_seat(self, data_dir: &Path, session: &str, instance: &str) -> Mux {
+        Mux::Joined(Arc::new(Joined::new(
+            self,
+            data_dir.to_path_buf(),
+            session,
+            instance,
+        )))
+    }
+
+    /// The server that answers now; `Err` when that cannot be told. herdr's process at its
+    /// socket, tmux's server process, Orca's runtime, T3 Code's MCP session, each of which ends
+    /// with its server.
+    pub(crate) async fn server(&self) -> Result<ServerId> {
+        match self {
+            Mux::Herdr(sock) => herdr::server(sock).await,
+            Mux::Orca(o) => o.server().await,
+            Mux::Tmux(t) => t.server().await,
+            Mux::T3Code(t) => t.server().await,
+            // The chat lives and dies on its own side (`lists`): a pane's server is the agents'.
+            Mux::Joined(j) => return Box::pin(j.agents.server()).await,
+        }
+        .map(ServerId)
+    }
+
+    /// Whether the multiplexer lists `pane` now; `Err` when it does not say. No server is no
+    /// list on tmux, so `false` alone proves no close: `server` must answer the same after it.
+    pub(crate) async fn lists(&self, pane: &str) -> Result<bool> {
+        match self {
+            Mux::Herdr(_) => herdr::lists(self, pane).await,
+            Mux::Orca(o) => Ok(o.panes().await?.contains_key(pane)),
+            Mux::Tmux(t) => t.lists(pane).await,
+            Mux::T3Code(t) => t.lists(pane).await,
+            Mux::Joined(j) => j.lists(pane).await,
+        }
+    }
+
     /// Whether the backend implements `agent.rename`; the host reports it as `renames`. The match
     /// is exhaustive: a new backend must answer here, and implement the call, first (#759).
     pub fn renames(&self) -> bool {
         match self {
             Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) | Mux::T3Code(_) => true,
+            Mux::Joined(j) => j.agents.renames(),
+        }
+    }
+
+    /// Why a failed `ping` means no agent can start, with what opens the multiplexer again.
+    pub fn unreached(&self, session: &str) -> String {
+        match self {
+            Mux::Herdr(_) => format!(
+                "the herdr session `{session}` is not running. Open it with `herdr --session {session}`."
+            ),
+            Mux::Orca(_) => "Orca is not ready. Open Orca on that machine.".into(),
+            Mux::Tmux(_) => "tmux cannot be run on that machine.".into(),
+            Mux::T3Code(_) => "T3 Code cannot be reached. Start its server on that machine.".into(),
+            Mux::Joined(j) => j.agents.unreached(session),
+        }
+    }
+
+    /// [`Tmux::away`]: only tmux has a server that a unit starts.
+    pub(crate) async fn server_away(&self) -> Option<(String, crate::service_unit::Away)> {
+        match self.agents() {
+            Mux::Tmux(t) => t.away().await,
+            _ => None,
         }
     }
 
     /// Whether a pane is a terminal with a shell the host can type setup lines into (env exports,
     /// a readiness probe). T3 Code's is a thread: such a line would reach the agent as a prompt.
     pub fn has_shell(&self) -> bool {
-        !matches!(self, Mux::T3Code(_))
+        !matches!(self.agents(), Mux::T3Code(_))
+    }
+
+    /// The taken chat (#2193) in `pane`.
+    pub(crate) fn taken_chat(&self, pane: &str) -> Option<taken::Chat> {
+        match self {
+            Mux::Joined(j) => j.taken_chat(pane),
+            _ => None,
+        }
+    }
+
+    /// The taken chats of this host.
+    pub(crate) fn taken_chats(&self) -> Vec<taken::Chat> {
+        match self {
+            Mux::Joined(j) => j.taken_chats(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the chat in `pane` was given back.
+    pub(crate) fn released(&self, pane: &str) -> bool {
+        match self {
+            Mux::Joined(j) => j.released(pane),
+            _ => false,
+        }
+    }
+
+    /// Whether a send into `pane` could answer a question it has open. A terminal's dialog is
+    /// read from its screen instead.
+    pub(crate) async fn question(&self, pane: &str) -> Question {
+        match self {
+            Mux::T3Code(t) => t.question(pane).await,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Question::Clear,
+            Mux::Joined(j) => j.question(pane).await,
+        }
+    }
+
+    /// What became of the run the brief started, on a multiplexer that runs the agent itself and
+    /// so can fail it with no screen to show it; a terminal's screen is read instead.
+    pub(crate) async fn first_run(&self, target: &str) -> Result<FirstRun> {
+        match self {
+            Mux::T3Code(t) => t.first_run(target).await,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => Ok(FirstRun::Started),
+            Mux::Joined(j) => Box::pin(j.agents.first_run(target)).await,
+        }
+    }
+
+    /// Which of `panes` (the pane, whether its failure is on record) hold a failed run, where
+    /// the multiplexer says so (T3 Code); nothing on every terminal.
+    pub(crate) async fn run_failures(&self, panes: &[(String, bool)]) -> RunFailures {
+        match self {
+            Mux::T3Code(t) => t.run_failures(panes).await,
+            Mux::Herdr(_) | Mux::Orca(_) | Mux::Tmux(_) => (Vec::new(), None),
+            Mux::Joined(j) => Box::pin(j.agents.run_failures(panes)).await,
+        }
+    }
+
+    /// Whether a `kind` agent's state here is nothing but the words of a file: tmux knows no
+    /// states and reads them off the screen.
+    pub(crate) fn state_from_a_file(&self, kind: Option<&str>) -> bool {
+        matches!(self.agents(), Mux::Tmux(_)) && crate::program::screen::word_of_a_file(kind)
+    }
+
+    /// A tmux that no test runs a command on.
+    #[cfg(test)]
+    pub(crate) fn tmux_for_test() -> Self {
+        Mux::Tmux(Arc::new(
+            tmux::Tmux::new("test", "s").expect("a name tmux takes"),
+        ))
     }
 
     /// herdr at `sock`.
@@ -82,6 +315,17 @@ impl Mux {
         Mux::Orca(Arc::new(o))
     }
 
+    /// Which multiplexer it is, as `[mux]` spells it.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Mux::Herdr(_) => "herdr",
+            Mux::Orca(_) => "orca",
+            Mux::Tmux(_) => "tmux",
+            Mux::T3Code(_) => "t3code",
+            Mux::Joined(j) => j.agents.kind(),
+        }
+    }
+
     /// For the host's start line: `herdr=<socket>`, as it always read, `orca=<cli>`, or
     /// `tmux=<server>/<session>`.
     pub fn describe(&self) -> String {
@@ -90,6 +334,7 @@ impl Mux {
             Mux::Orca(o) => format!("orca={}", o.bin.display()),
             Mux::Tmux(t) => format!("tmux={}", t.describe()),
             Mux::T3Code(t) => format!("t3code={}", t.describe()),
+            Mux::Joined(j) => j.describe(),
         }
     }
 
@@ -101,6 +346,7 @@ impl Mux {
             Mux::Orca(o) => Some(&o.instance),
             Mux::Tmux(t) => Some(&t.instance),
             Mux::T3Code(t) => Some(&t.instance),
+            Mux::Joined(j) => j.agents.told_instance(),
         }
     }
 
@@ -114,13 +360,14 @@ impl Mux {
             Mux::Tmux(t) => t.holds(procs, pid),
             // Its agents are T3 Code's children and no pane's: no pid is known to be the fleet's.
             Mux::T3Code(_) => false,
+            Mux::Joined(j) => j.agents.holds(procs, pid),
         }
     }
 
     /// Whether a closed workspace took its panes with it: herdr's and tmux's (a window) do;
     /// Orca's `workspace.close` is a no-op (#700).
     pub fn workspace_close_closes_panes(&self) -> bool {
-        !matches!(self, Mux::Orca(_) | Mux::T3Code(_))
+        !matches!(self.agents(), Mux::Orca(_) | Mux::T3Code(_))
     }
 
     /// Whether herdr's worktree dir is this host's orphan ground (#721): a herdr host's, and a
@@ -130,6 +377,7 @@ impl Mux {
         match self {
             Mux::Herdr(_) | Mux::Tmux(_) => true,
             Mux::Orca(_) | Mux::T3Code(_) => false,
+            Mux::Joined(j) => j.agents.reads_herdr_ground(),
         }
     }
 }
@@ -137,28 +385,48 @@ impl Mux {
 /// The host's multiplexer: herdr needs its socket; Orca and tmux need none. tmux runs the
 /// fleet `session` as a tmux session on the instance's own server (`Tmux::new`, in `mux/tmux.rs`).
 pub fn for_host(
-    kind: crate::setup::MuxKind,
+    kind: crate::fleet_config::MuxKind,
     herdr_socket: Option<PathBuf>,
     instance: &str,
     session: &str,
     t3code: Option<T3Settings>,
 ) -> Result<Mux> {
     match (kind, herdr_socket) {
-        (crate::setup::MuxKind::Orca, _) => Ok(Mux::orca(ORCA_BIN, instance)),
-        (crate::setup::MuxKind::T3Code, _) => match t3code {
+        (crate::fleet_config::MuxKind::Orca, _) => Ok(Mux::orca(ORCA_BIN, instance)),
+        (crate::fleet_config::MuxKind::T3Code, _) => match t3code {
             Some(s) => Ok(Mux::T3Code(Arc::new(T3Code::new(s, instance)?))),
             None => bail!(
                 "mux = \"t3code\" needs a [t3code] section in the machine's fleet.toml: url, token_file, project"
             ),
         },
-        (crate::setup::MuxKind::Tmux, _) => Ok(Mux::Tmux(Arc::new(Tmux::new(instance, session)?))),
-        (crate::setup::MuxKind::Herdr, Some(s)) => Ok(Mux::herdr(s)),
-        (crate::setup::MuxKind::Herdr, None) => {
+        (crate::fleet_config::MuxKind::Tmux, _) => {
+            Ok(Mux::Tmux(Arc::new(Tmux::new(instance, session)?)))
+        }
+        (crate::fleet_config::MuxKind::Herdr, Some(s)) => Ok(Mux::herdr(s)),
+        (crate::fleet_config::MuxKind::Herdr, None) => {
             bail!(
                 "no herdr socket: pass --herdr-socket (or HERDR_SOCKET_PATH), or set mux = \"orca\", \"tmux\" or \"t3code\" in the machine's fleet.toml"
             )
         }
     }
+}
+
+/// Whether an agent in `pane` is a taken chat (#2193).
+pub(crate) fn taken_pane(pane: &str) -> bool {
+    pane.starts_with(taken::PANE)
+}
+
+/// The `[t3code]` section of the machine's `config_dir` as the adapter takes it; `data_dir`
+/// holds its ledger of launched threads.
+pub(crate) fn t3_settings(config_dir: &Path, data_dir: &Path) -> Result<Option<T3Settings>> {
+    Ok(
+        crate::fleet_config::t3code_config(config_dir)?.map(|c| T3Settings {
+            url: c.url,
+            token_file: c.token_file,
+            project: c.project,
+            data_dir: data_dir.to_path_buf(),
+        }),
+    )
 }
 
 /// How often the shared poller reads the multiplexer's panes.
@@ -399,7 +667,7 @@ pub(crate) mod tests {
 
     #[test]
     fn t3code_needs_its_section_has_no_shell_and_reads_no_herdr_ground() {
-        use crate::setup::MuxKind;
+        use crate::fleet_config::MuxKind;
         let e = for_host(MuxKind::T3Code, None, "i", "s", None).unwrap_err();
         assert!(format!("{e:#}").contains("[t3code]"), "{e:#}");
         let d = tempfile::tempdir().unwrap();
@@ -481,7 +749,7 @@ pub(crate) mod tests {
 
     #[test]
     fn herdr_needs_its_socket_and_orca_none() {
-        use crate::setup::MuxKind;
+        use crate::fleet_config::MuxKind;
         assert!(matches!(
             for_host(MuxKind::Orca, None, "i", "s", None).unwrap(),
             Mux::Orca(_)
@@ -501,7 +769,7 @@ pub(crate) mod tests {
 
     #[test]
     fn tmux_needs_no_socket_is_told_its_instance_and_its_window_takes_its_panes() {
-        use crate::setup::MuxKind;
+        use crate::fleet_config::MuxKind;
         let m = for_host(MuxKind::Tmux, Some("/s".into()), "inst", "sess", None).unwrap();
         assert!(
             matches!(m, Mux::Tmux(_)),
@@ -528,5 +796,27 @@ pub(crate) mod tests {
         );
         assert!(!herdr.holds(&procs, 3));
         assert!(herdr.workspace_close_closes_panes());
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+
+    /// #2227, #2193: the start line names what is joined, and without a file it is the
+    /// multiplexer's own.
+    #[test]
+    fn the_start_line_names_the_chats_that_are_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = Mux::herdr("/s").with_seat(dir.path(), "s", "i");
+        assert!(port.is_herdr() && port.kind() == "herdr");
+        assert_eq!(port.describe(), "herdr=/s");
+        std::fs::write(crate::seat::path(dir.path()), "{").unwrap();
+        assert_eq!(port.describe(), "herdr=/s and a coordinator's seat");
+        std::fs::write(taken::path(dir.path()), "{").unwrap();
+        assert_eq!(
+            port.describe(),
+            "herdr=/s and a coordinator's seat and taken chats"
+        );
     }
 }

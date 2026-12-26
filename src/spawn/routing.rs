@@ -1,14 +1,14 @@
 //! Routing: which profile and host a spawn takes (`decide`). fleet.toml's rules match an issue's
 //! title and labels, and the pick is held to its host's load, disk, memory and quota limits.
 
-use std::path::Path;
-
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use serde_json::Value;
 
-use super::{FleetConfig, quota_kind};
+use super::quota_kind;
+use crate::brief::Issue;
+use crate::cmdline::has_word;
 use crate::event::*;
+use crate::fleet_config::{FleetConfig, SPAWN_DISK};
 use crate::state::State;
 pub(crate) use crate::state::quota_block_reason;
 
@@ -17,50 +17,6 @@ pub(crate) use crate::state::quota_block_reason;
 /// default; `--branch` is the opt-out.
 pub fn in_place(flag: bool, branch: &Option<String>, level: Level) -> bool {
     flag || (branch.is_none() && matches!(level, Level::DomainLead | Level::RootCoordinator))
-}
-
-/// What `gh issue view` brings: the title and labels the rules match on.
-#[derive(Debug, Clone)]
-pub struct Issue {
-    /// `owner/repo`: a profile's cap counts only this repo's agents.
-    pub repo: String,
-    pub title: String,
-    pub labels: Vec<String>,
-}
-
-/// `gh issue view <n> -R <owner/repo> --json title,labels`. `AGENT_FLEET_GH` names the binary.
-pub async fn gh_issue(repo: &str, n: u64) -> Result<Issue> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-    let out = tokio::process::Command::new(gh)
-        .args([
-            "issue",
-            "view",
-            &n.to_string(),
-            "-R",
-            repo,
-            "--json",
-            "title,labels",
-        ])
-        .output()
-        .await
-        .context("run gh issue view")?;
-    if !out.status.success() {
-        bail!(
-            "gh issue view {n} -R {repo}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let v: Value = serde_json::from_slice(&out.stdout).context("gh issue view: bad JSON")?;
-    Ok(Issue {
-        repo: repo.to_string(),
-        title: v["title"].as_str().unwrap_or_default().to_string(),
-        labels: v["labels"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|l| l["name"].as_str().map(str::to_string))
-            .collect(),
-    })
 }
 
 /// `<owner/repo>#<issue>`.
@@ -79,65 +35,6 @@ pub fn parse_target(s: &str) -> Result<(String, Option<u64>)> {
         })
         .transpose()?;
     Ok((repo.to_string(), n))
-}
-
-pub(crate) use crate::state::name_problem;
-/// An agent-name tail from a title: lowercase words joined by `-`, at most `max` characters.
-pub fn title_slug(title: &str, max: usize) -> String {
-    let mut out = String::new();
-    for c in title.chars() {
-        if out.len() >= max {
-            break;
-        }
-        if c.is_ascii_alphanumeric() {
-            out.push(c.to_ascii_lowercase());
-        } else if !out.is_empty() && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    out.trim_end_matches('-').to_string()
-}
-
-/// `owner/repo` from a git remote URL, or `None` when it isn't a GitHub remote.
-fn slug_from_url(url: &str) -> Option<String> {
-    let rest = url.trim().strip_suffix(".git").unwrap_or(url.trim());
-    let rest = rest
-        .strip_prefix("git@github.com:")
-        .or_else(|| rest.strip_prefix("https://github.com/"))
-        .or_else(|| rest.strip_prefix("http://github.com/"))
-        .or_else(|| rest.strip_prefix("ssh://git@github.com/"))?;
-    let mut parts = rest.split('/');
-    let (owner, repo) = (parts.next()?, parts.next()?);
-    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
-        return None;
-    }
-    Some(format!("{owner}/{repo}"))
-}
-
-/// The `owner/repo` slug of a checkout's `origin` remote, for `--repo <dir>` without `slug=`.
-pub fn slug_of(dir: &Path) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "remote", "get-url", "origin"])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| slug_from_url(&String::from_utf8_lossy(&out.stdout)))
-        .flatten()
-}
-
-/// `word` occurs in `text` case-insensitively and not as part of a longer word.
-pub(crate) fn has_word(text: &str, word: &str) -> bool {
-    let (t, w) = (text.as_bytes(), word.as_bytes());
-    let edge = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
-    if w.is_empty() || t.len() < w.len() {
-        return false;
-    }
-    (0..=t.len() - w.len()).any(|i| {
-        t[i..i + w.len()].eq_ignore_ascii_case(w)
-            && (i == 0 || !edge(t[i - 1]))
-            && (i + w.len() == t.len() || !edge(t[i + w.len()]))
-    })
 }
 
 /// The first keyword of the rule that hits, if any. Only the issue routes: `--scope` narrows the
@@ -206,11 +103,21 @@ impl std::fmt::Display for OverLimits {
 
 impl std::error::Error for OverLimits {}
 
+/// The only hosts that could take the spawn cannot start an agent (#1644): refused at once;
+/// one already queued waits.
+#[derive(Debug)]
+pub struct CannotStart(pub String);
+
+impl std::fmt::Display for CannotStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CannotStart {}
+
 /// Load per core within which hosts count as equal, so spawns do not flip between them (#738).
 const LOAD_MARGIN: f64 = 0.1;
-
-/// What a spawn's own worktree and build take (#577): 3-5 GB a cargo target, measured.
-pub const SPAWN_DISK: u64 = 5_000_000_000;
 
 pub(crate) fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
     let Some(h) = state.hosts.get(host) else {
@@ -276,6 +183,7 @@ fn choose_host(
     cfg: &FleetConfig,
     state: &State,
     repo: &str,
+    profile: &str,
     kind: &str,
     rule: &HostRule,
     why: &mut Vec<String>,
@@ -284,7 +192,11 @@ fn choose_host(
     // A host that stopped reporting is down, not loaded: a plain refusal, never `OverLimits`
     // (which `spawn` queues for a host that would come back) (#109).
     let down = host_down(state, &preferred, Utc::now());
-    let preferred_pressure = match &down {
+    let cannot = down
+        .is_none()
+        .then(|| no_start(state, &preferred))
+        .flatten();
+    let preferred_pressure = match down.as_ref().or(cannot.as_ref()) {
         Some(d) => vec![d.clone()],
         None => host_pressure(cfg, state, &preferred),
     };
@@ -293,6 +205,9 @@ fn choose_host(
     }
     if let (Some(d), HostRule::Strict(_)) = (&down, rule) {
         bail!("{d}");
+    }
+    if let (Some(d), HostRule::Strict(_)) = (&cannot, rule) {
+        return Err(CannotStart(d.clone()).into());
     }
     let mut detail = format!(
         "host {preferred} is over its spawn limits: {}",
@@ -335,12 +250,19 @@ fn choose_host(
         if h.machine.is_some() && !h.repos.iter().any(|r| r == repo) {
             continue;
         }
+        if let Some(reason) = no_start(state, host) {
+            why.push(format!("{host} skipped: {reason}"));
+            continue;
+        }
         let pressure = host_pressure(cfg, state, host);
         if !pressure.is_empty() {
             why.push(format!("{host} skipped: {}", pressure.join("; ")));
             continue;
         }
-        if let Some(reason) = quota_gate(cfg, state, host, kind, Utc::now()) {
+        let now = Utc::now();
+        if let Some(reason) = quota_gate(cfg, state, host, kind, now)
+            .or_else(|| state.profile_held(host, profile, now))
+        {
             why.push(format!("{host} skipped: {reason}"));
             continue;
         }
@@ -372,7 +294,21 @@ fn choose_host(
     if let Some(d) = down {
         bail!("{d}; no allowed host can take it");
     }
+    if let Some(d) = cannot {
+        let none = if allowed.is_empty() {
+            ""
+        } else {
+            " No allowed host can take it."
+        };
+        return Err(CannotStart(format!("{d}{none}")).into());
+    }
     Err(OverLimits(format!("{detail}; no allowed host can take it")).into())
+}
+
+/// Why no agent can start on `host`, if its report says so.
+pub(crate) fn no_start(state: &State, host: &str) -> Option<String> {
+    let why = state.hosts.get(host)?.mux_down.as_ref()?;
+    Some(format!("host {host}: {why}"))
 }
 
 pub(crate) use crate::state::HOST_DOWN_AFTER;
@@ -415,24 +351,19 @@ pub fn decide(
             (p.to_string(), Vec::new(), None, Vec::new())
         }
         None => {
-            let (i, kw) = cfg
-                .rules
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (i, r.keywords.as_deref().and_then(|k| rule_match(k, issue))))
-                .find(|(i, r)| {
-                    cfg.rules[*i]
-                        .keywords
-                        .as_deref()
-                        .is_none_or(|k| k.is_empty())
-                        || r.is_some()
-                })
+            let (rule, kw) = cfg
+                .rules_for(&issue.repo)
+                .map(|r| (r, r.keywords.as_deref().and_then(|k| rule_match(k, issue))))
+                .find(|(r, kw)| r.is_default() || kw.is_some())
                 .context("fleet.toml: no rule applies")?;
-            let rule = &cfg.rules[i];
-            why.push(match &kw {
+            let mut step = match &kw {
                 Some(k) => format!("matched {k:?}"),
                 None => "default rule".into(),
-            });
+            };
+            if rule.repos.is_some() {
+                step.push_str(&format!(" for {}", issue.repo));
+            }
+            why.push(step);
             (
                 rule.profile
                     .first()
@@ -483,7 +414,8 @@ pub fn decide(
     };
     let level = o.level.or(rule_level).unwrap_or(Level::Implementer);
     // Review backlog (#565): queued like a load refusal, retried until a merge or review drains
-    // it. Reviewers never come through here; leads are not implementers.
+    // it. The host's reviewers never come through here, and `spawn --reviews` sets no `max_waiting`;
+    // leads are not implementers.
     if level == Level::Implementer
         && let Some(max) = cfg.review.max_waiting
         && let Some(w) =
@@ -501,13 +433,9 @@ pub fn decide(
     let load = |profile: &str| profile_load(state, profile, &issue.repo);
     let no_quota = |profile: &str| {
         let host = rule_for(profile).preferred().to_string();
-        quota_gate(
-            cfg,
-            state,
-            &host,
-            &quota_kind(&cfg.profiles[profile]),
-            Utc::now(),
-        )
+        let now = Utc::now();
+        quota_gate(cfg, state, &host, &quota_kind(&cfg.profiles[profile]), now)
+            .or_else(|| state.profile_held(&host, profile, now))
     };
     // A rule that lists several profiles: the least-loaded one with a seat and quota; the list
     // order breaks ties. Load counts this repo's agents and pending requests on every host,
@@ -544,6 +472,7 @@ pub fn decide(
                 cfg,
                 state,
                 &issue.repo,
+                &profile,
                 &quota_kind(&cfg.profiles[&profile]),
                 &rule_for(&profile),
                 &mut why,
@@ -601,6 +530,7 @@ pub fn decide(
         cfg,
         state,
         &issue.repo,
+        &profile,
         &quota_kind(&cfg.profiles[&profile]),
         &rule_for(&profile),
         &mut why,
@@ -613,20 +543,76 @@ pub fn decide(
     })
 }
 
+/// Why no host would ever take a request for `session` on `host`: its host runs another one, and
+/// skips the request without a word (#1902). None for a host that has not said which it runs.
+pub fn session_refused(state: &State, host: &str, session: &str) -> Option<String> {
+    let runs = &state.hosts.get(host)?.session;
+    (!runs.is_empty() && runs != session).then(|| {
+        format!(
+            "the agent-fleet host on {host} runs herdr session `{runs}`, not `{session}`, so it \
+             would never start this agent; set `session = \"{runs}\"` in fleet.toml, or run this \
+             in that session"
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::spawn::tests::{CFG, actor, agy_valid, cfg, issue, machine_host, req};
 
     #[test]
+    fn the_pr_form_of_a_forge_that_numbers_apart_is_no_spawn_target() {
+        assert!(parse_target("team/app#pr2").is_err());
+    }
+
+    /// #1881: a profile whose agents never start is routed round, like one out of quota.
+    #[test]
+    fn a_held_profile_falls_back_or_is_refused_with_the_reason() {
+        let c = cfg(CFG).unwrap();
+        let mut s = State::default();
+        let pick = |s: &State, profile: Option<&str>| {
+            let o = Overrides {
+                profile,
+                ..Default::default()
+            };
+            decide(&c, &issue("x", &[]), &o, s, "h")
+        };
+        let usual = pick(&s, None).unwrap();
+        let fallback = c.profiles[&usual.profile].fallback.clone();
+        s.breakers.insert(
+            format!("{}:{}", usual.host, usual.profile),
+            crate::stall::Breaker::Open {
+                opened: Utc::now(),
+                since: Utc::now(),
+            },
+        );
+        let e = format!("{:#}", pick(&s, Some(&usual.profile)).unwrap_err());
+        assert!(e.contains("never started work"), "{e}");
+        let got = pick(&s, None).unwrap();
+        assert_eq!(Some(got.profile), fallback);
+        assert!(got.why.contains("never started work"), "{}", got.why);
+
+        // Half an hour on, the probe goes through.
+        s.breakers.insert(
+            format!("{}:{}", usual.host, usual.profile),
+            crate::stall::Breaker::Open {
+                opened: Utc::now() - crate::stall::BREAKER_WAIT,
+                since: Utc::now() - crate::stall::BREAKER_WAIT,
+            },
+        );
+        assert_eq!(pick(&s, None).unwrap().profile, usual.profile);
+    }
+
+    #[test]
     fn a_name_herdr_would_refuse_is_refused_with_the_rule_and_an_example() {
         for ok in ["r-1154", "s-294", "a", "dv_303", &"x".repeat(32)] {
-            assert_eq!(super::name_problem(ok), None, "{ok}");
+            assert_eq!(crate::state::name_problem(ok), None, "{ok}");
         }
-        let why = super::name_problem("r-1.1.54").unwrap();
+        let why = crate::state::name_problem("r-1.1.54").unwrap();
         assert!(why.contains("r-1154, not r-1.1.54"), "{why}");
         for bad in ["", "R-1", "1-r", "-r", "r 1", "r/1", &"x".repeat(33)] {
-            assert!(super::name_problem(bad).is_some(), "{bad:?}");
+            assert!(crate::state::name_problem(bad).is_some(), "{bad:?}");
         }
     }
 
@@ -637,24 +623,13 @@ mod tests {
         assert!(parse_target("o/r#x").is_err());
         assert!(parse_target("just-a-name").is_err());
         assert_eq!(
-            title_slug("Directory: sort NEW options!", 30),
+            crate::brief::title_slug("Directory: sort NEW options!", 30),
             "directory-sort-new-options"
         );
-        assert_eq!(title_slug("Directory: sort new options", 10), "directory");
-    }
-
-    #[test]
-    fn slug_from_remote_urls() {
-        for url in [
-            "git@github.com:acme/thing.git",
-            "https://github.com/acme/thing.git",
-            "https://github.com/acme/thing",
-            "ssh://git@github.com/acme/thing",
-        ] {
-            assert_eq!(slug_from_url(url).as_deref(), Some("acme/thing"), "{url}");
-        }
-        assert_eq!(slug_from_url("git@example.org:acme/thing"), None);
-        assert_eq!(slug_from_url("/local/path"), None);
+        assert_eq!(
+            crate::brief::title_slug("Directory: sort new options", 10),
+            "directory"
+        );
     }
 
     #[test]
@@ -675,6 +650,54 @@ mod tests {
         assert_eq!(pick("x", &["mobile"]).host, "mac.local");
         assert_eq!(pick("x", &["design"]).profile, "devin"); // label:design needs rule's label
         assert_eq!(pick("do some research", &[]).profile, "opus");
+    }
+
+    /// #1347: `repos` limits a rule to those repositories, and holds together with `match`.
+    #[test]
+    fn a_rule_with_repos_routes_only_those_repositories() {
+        let c = cfg(r#"
+session = "s"
+brief = "b.md"
+[repos]
+"o/r" = "/r"
+"o/other" = "/other"
+[profiles.devin]
+kind = "devin"
+prefix = "dv-"
+[profiles.sonnet]
+kind = "claude"
+prefix = "s-"
+[profiles.opus]
+kind = "claude"
+prefix = "o-"
+[[rules]]
+match = ["research"]
+repos = ["o/r"]
+profile = "opus"
+[[rules]]
+repos = ["o/r"]
+profile = "sonnet"
+host = "mac.local"
+[[rules]]
+profile = "devin"
+"#)
+        .unwrap();
+        let pick = |repo: &str, title: &str| {
+            let i = Issue {
+                repo: repo.into(),
+                ..issue(title, &[])
+            };
+            decide(&c, &i, &Overrides::default(), &State::default(), "h").unwrap()
+        };
+        let d = pick("o/r", "x");
+        assert_eq!((&*d.profile, &*d.host), ("sonnet", "mac.local"));
+        assert!(d.why.contains("default rule for o/r"), "{}", d.why);
+        assert_eq!(pick("O/R", "x").profile, "sonnet", "any case");
+        let d = pick("o/other", "x");
+        assert_eq!((&*d.profile, &*d.host), ("devin", "h"));
+        // `repos` and `match`: both must hold.
+        assert_eq!(pick("o/r", "some research").profile, "opus");
+        assert_eq!(pick("o/other", "some research").profile, "devin");
     }
 
     #[test]
@@ -712,9 +735,62 @@ mod tests {
         assert_eq!(c.profiles["omp"].fallback, None);
     }
 
+    /// #1644: a host that does not reach its multiplexer takes no spawn; only where a spawn
+    /// goes changes.
+    #[test]
+    fn a_host_where_no_agent_can_start_is_refused_or_rerouted_from() {
+        let host = |mux_down: Option<&str>| {
+            let mut h: crate::state::Host = serde_json::from_value(serde_json::json!({
+                "agents": 0, "disk_free": 50_000_000_000u64, "disk_total": 100_000_000_000u64,
+                "repos": ["o/r"], "ts": Utc::now(), "mux_down": mux_down,
+            }))
+            .unwrap();
+            h.machine = Some(
+                serde_json::from_value(serde_json::json!({
+                    "load1": 1.0, "load5": 1.0, "load15": 1.0, "cores": 8,
+                    "memory_used": 1, "memory_total": 32_000_000_000u64,
+                }))
+                .unwrap(),
+            );
+            h
+        };
+        let c = cfg(CFG).unwrap();
+        let mut s = State::default();
+        let why = "no agent can start here: the herdr session `s` is not running.";
+        s.hosts.insert("laptop".into(), host(Some(why)));
+        s.hosts.insert("backup".into(), host(None));
+        let pinned = Overrides {
+            host: Some("laptop"),
+            ..Default::default()
+        };
+        // Named, or the rule's only one: refused with the sentence, and not for the limits,
+        // which `spawn` would queue.
+        for o in [pinned, Overrides::default()] {
+            let e = decide(&c, &issue("x", &[]), &o, &s, "laptop").unwrap_err();
+            assert!(e.downcast_ref::<CannotStart>().is_some(), "{e:#}");
+            assert_eq!(e.to_string(), format!("host laptop: {why}"));
+        }
+        let open = cfg(&CFG.replace(
+            "[[rules]]\nprofile = \"devin\"",
+            "[[rules]]\nprofile = \"devin\"\nhost = [\"laptop\", \"backup\"]",
+        ))
+        .unwrap();
+        let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(d.host, "backup", "{:?}", d.why);
+        s.hosts.insert("backup".into(), host(Some(why)));
+        let e = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap_err();
+        assert!(e.downcast_ref::<CannotStart>().is_some(), "{e:#}");
+        assert!(
+            e.to_string().ends_with("No allowed host can take it."),
+            "{e:#}"
+        );
+    }
+
     #[test]
     fn machine_pressure_refuses_or_reroutes_a_spawn_host() {
         let host = |load5, cores, disk_free| crate::state::Host {
+            session: String::new(),
+            with_cleanup: Vec::new(),
             disk_free,
             disk_total: 100_000_000_000,
             agents: 0,
@@ -725,8 +801,7 @@ mod tests {
                 cores,
                 memory_used: 1_000_000_000,
                 memory_total: 32_000_000_000,
-                swap_used: 0,
-                swap_total: 0,
+                ..Default::default()
             }),
             disk: Some(DiskReport {
                 sampled_at: Utc::now(),
@@ -739,13 +814,19 @@ mod tests {
                 }],
             }),
             repos: vec!["o/r".into()],
+            mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
             renames: false,
+            succeeds: false,
             scanned_at: None,
+            heavy_running: None,
+            homebrew: false,
             ts: Utc::now(),
             started: None,
+            programs: Vec::new(),
         };
         let c = cfg(CFG).unwrap();
         let mut s = State::default();
@@ -1091,7 +1172,9 @@ host = ["rule-a", "rule-b"]
             worktree: None,
             replaces: None,
             handoff: None,
+            takes_name: None,
             in_place: false,
+            mcp: Vec::new(),
             why: String::new(),
         };
         let at = |t| crate::state::Spawn::requested(req.clone(), "a".into(), "o/r".into(), t);
@@ -1183,7 +1266,9 @@ profile = "work"
                 worktree: None,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 in_place: false,
+                mcp: Vec::new(),
                 why: String::new(),
             };
             s.apply(
@@ -1378,7 +1463,9 @@ profile = ["devin", "codex", "agy"]
                 worktree: None,
                 replaces: None,
                 handoff: None,
+                takes_name: None,
                 in_place: false,
+                mcp: Vec::new(),
                 why: String::new(),
             };
             let req_ev = Envelope::new(

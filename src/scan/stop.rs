@@ -210,6 +210,17 @@ pub async fn stop_identified_guarded(
     grace: std::time::Duration,
     protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
 ) -> Result<String, String> {
+    stop_identified_proven(them, grace, protected, &HashSet::new()).await
+}
+
+/// `stop_identified_guarded`, where the proof also covers the `agent-fleet` processes in
+/// `proven` (test daemons, `retire::scratch_leaks`): they are not fleet-owned.
+pub async fn stop_identified_proven(
+    them: &[Leftover],
+    grace: std::time::Duration,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
+    proven: &HashSet<u32>,
+) -> Result<String, String> {
     if them.is_empty() {
         return Err("no processes named".into());
     }
@@ -226,7 +237,10 @@ pub async fn stop_identified_guarded(
             .is_some_and(|p| !p.zombie && p.started.is_some() && p.started == l.started)
     };
     let now = read().await?;
-    let guarded = fleet_pids(&now);
+    let mut guarded = fleet_pids(&now);
+    guarded.retain(|pid| {
+        !(proven.contains(pid) && now.0.get(pid).is_some_and(|p| p.name == "agent-fleet"))
+    });
     for l in them {
         if now.0.contains_key(&l.pid)
             && (guarded.contains(&l.pid) || now.under_any(l.pid, &guarded))
@@ -407,6 +421,19 @@ mod tests {
     use super::*;
     use crate::scan::alive;
 
+    /// The pid a shell writes into `file`, once its whole line is there: the shell makes the
+    /// file before it writes it (#1797).
+    async fn announced(file: &std::path::Path) -> u32 {
+        for _ in 0..20 {
+            let text = std::fs::read_to_string(file).unwrap_or_default();
+            if let Some((pid, _)) = text.split_once('\n') {
+                return pid.parse().unwrap();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("the group member did not announce itself");
+    }
+
     /// A real `run --detach`-style group: TERM takes it while the leader is the recorded
     /// process; a group whose leader is gone is never signalled — its pgid may be a
     /// stranger's.
@@ -503,13 +530,7 @@ mod tests {
         assert_eq!(line, format!("stopped group {pid} KILL"), "{line}");
         let _ = child.wait();
         // The member is init's to reap now: dead is what matters, zombie or gone.
-        for _ in 0..20 {
-            if Procs::read().0.get(&member).is_none_or(|p| p.zombie) {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        panic!("member {member} ignored TERM and survived the group's KILL");
+        crate::wait_gone(member);
     }
 
     #[tokio::test]
@@ -588,15 +609,7 @@ mod tests {
             .unwrap();
         assert!(out.status.success());
         let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        let mut child = 0;
-        for _ in 0..20 {
-            if let Ok(n) = std::fs::read_to_string(&child_file) {
-                child = n.trim().parse().unwrap();
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert_ne!(child, 0, "the group member announced itself");
+        let child = announced(&child_file).await;
         let procs = Procs::read();
         let started = procs.0.get(&pid).and_then(|p| p.started);
         let protect = |_: &Procs, p: u32| p == child;
@@ -646,15 +659,7 @@ mod tests {
             .unwrap();
         assert!(out.status.success());
         let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
-        let mut child = 0;
-        for _ in 0..20 {
-            if let Ok(n) = std::fs::read_to_string(&child_file) {
-                child = n.trim().parse().unwrap();
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert_ne!(child, 0, "the group member announced itself");
+        let child = announced(&child_file).await;
         let procs = Procs::read();
         let started = procs.0.get(&pid).and_then(|p| p.started);
         stop_identified(

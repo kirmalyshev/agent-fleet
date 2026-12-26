@@ -1,62 +1,14 @@
 //! `dev agents` and `dev prs`: open PRs with their health (checks, mergeable), and the fleet's
 //! agents working on them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
-use serde::Deserialize;
+use anyhow::Result;
 
 use crate::state::State;
 
-/// An open PR, as `gh pr list --json number,title,headRefName,isDraft,url,mergeable,
-/// statusCheckRollup` gives it.
-#[derive(Debug, Deserialize)]
-pub struct OpenPr {
-    pub number: u64,
-    pub title: String,
-    #[serde(rename = "headRefName")]
-    pub branch: String,
-    #[serde(rename = "isDraft")]
-    pub draft: bool,
-    pub url: String,
-    /// `MERGEABLE`, `CONFLICTING` or `UNKNOWN`.
-    #[serde(default)]
-    pub mergeable: String,
-    #[serde(rename = "statusCheckRollup", default)]
-    pub checks: Option<Vec<Check>>,
-    /// The head commit; only the coordinator tick asks for it.
-    #[serde(rename = "headRefOid", default)]
-    pub head: String,
-    /// `APPROVED`, `CHANGES_REQUESTED`, `REVIEW_REQUIRED` or empty; only the tick asks for it.
-    #[serde(rename = "reviewDecision", default)]
-    pub review: String,
-}
-
-/// A check run (`status`, `conclusion`) or a commit status (`state`).
-#[derive(Debug, Default, Deserialize)]
-pub struct Check {
-    #[serde(default)]
-    status: Option<String>,
-    #[serde(default)]
-    conclusion: Option<String>,
-    #[serde(default)]
-    state: Option<String>,
-    /// A check run's name; a commit status has a `context` instead.
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    context: Option<String>,
-}
-
-impl Check {
-    fn failed(&self) -> bool {
-        matches!(
-            self.conclusion.as_deref(),
-            Some("FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE")
-        ) || matches!(self.state.as_deref(), Some("FAILURE" | "ERROR"))
-    }
-}
+pub use crate::forge::{Check, OpenPr};
 
 /// The first failed check, for a tell that says which one: its name, and `cancelled` or
 /// `failed`.
@@ -73,6 +25,46 @@ pub fn failing(pr: &OpenPr) -> Option<(&str, &'static str)> {
         "failed"
     };
     Some((name, word))
+}
+
+/// #2012: how long `pr`'s checks took: from the first one's start to the end of the last of
+/// `required` (of all when none is), and each one's run. `None` when a required one did not run
+/// (missing, or skipped under every entry of its name: the head did not do the work the others
+/// are timed by) or a time is not said.
+pub fn times(pr: &OpenPr, required: &BTreeSet<String>) -> Option<crate::event::CiTimes> {
+    let at = |t: &Option<String>| {
+        let t = chrono::DateTime::parse_from_rfc3339(t.as_deref()?).ok()?;
+        // GitHub's zero time stands for "not yet".
+        (t.timestamp() > 0).then(|| t.timestamp())
+    };
+    let mut start = None;
+    let mut end = None;
+    let mut jobs = BTreeMap::new();
+    let mut missing: BTreeSet<&str> = required.iter().map(String::as_str).collect();
+    for c in pr.checks.iter().flatten() {
+        let Some(name) = c.name.as_deref().or(c.context.as_deref()) else {
+            continue;
+        };
+        let counts = required.is_empty() || required.contains(name);
+        if c.conclusion.as_deref() == Some("SKIPPED") {
+            continue;
+        }
+        missing.remove(name);
+        let (from, to) = (at(&c.started), at(&c.completed));
+        if let Some(from) = from {
+            start = Some(start.map_or(from, |s: i64| s.min(from)));
+        }
+        if counts {
+            end = end.max(Some(to?));
+        }
+        if let (Some(from), Some(to)) = (from, to) {
+            jobs.insert(name.to_string(), u64::try_from(to - from).unwrap_or(0));
+        }
+    }
+    let secs = u64::try_from(end? - start?).ok()?;
+    missing
+        .is_empty()
+        .then_some(crate::event::CiTimes { secs, jobs })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -156,26 +148,9 @@ fn cell(pr: Option<&OpenPr>, width: usize, colour: bool) -> String {
     }
 }
 
-/// The open PRs of `slug` (only yours when `mine`): one `gh pr list`. `AGENT_FLEET_GH` names the
-/// binary.
-pub fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-    let mut c = std::process::Command::new(&gh);
-    c.args([
-        "pr", "list", "-R", slug, "--state", "open", "--limit", "200",
-    ])
-    .args([
-        "--json",
-        "number,title,headRefName,isDraft,url,mergeable,statusCheckRollup",
-    ]);
-    if mine {
-        c.args(["--author", "@me"]);
-    }
-    let out = c.output()?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(serde_json::from_slice(&out.stdout)?)
+/// The open PRs of `slug` (only yours when `mine`), none for a repository on no forge we ask.
+pub async fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    crate::forge::open_prs_listed(slug, mine).await
 }
 
 fn agent_state(s: &State, id: &str) -> String {
@@ -201,7 +176,7 @@ pub fn agents(
         "AGENT", "STATE", "SLOT", "BRANCH", "PR"
     );
     let mut any = false;
-    for (key, ids) in crate::doctor::workers(s) {
+    for (key, ids) in crate::state::workers(s) {
         let Some(w) = s.worktrees.get(&key).map(|w| &w.state) else {
             continue;
         };
@@ -219,7 +194,7 @@ pub fn agents(
             any = true;
             out += &format!(
                 "{:<24} {:<8} {slot:>4} {branch:<28} {} {}\n",
-                crate::host::short(&id),
+                crate::agent_id::short(&id),
                 agent_state(s, &id),
                 cell(pr, 14, colour),
                 w.path
@@ -241,14 +216,14 @@ pub fn prs(
     repos: &[(String, PathBuf, Result<Vec<OpenPr>>)],
     colour: bool,
 ) -> String {
-    let workers = crate::doctor::workers(s);
+    let workers = crate::state::workers(s);
     let mut out = String::new();
     for (slug, dir, prs) in repos {
         let prs = match prs {
             Ok(p) if p.is_empty() => continue,
             Ok(p) => p,
             Err(e) => {
-                out += &format!("{slug}\n  gh failed: {e:#}\n");
+                out += &format!("{slug}\n  PRs unknown: {e:#}\n");
                 continue;
             }
         };
@@ -274,7 +249,7 @@ pub fn prs(
             );
             on.sort_unstable();
             on.dedup();
-            let on: Vec<&str> = on.into_iter().map(crate::host::short).collect();
+            let on: Vec<&str> = on.into_iter().map(crate::agent_id::short).collect();
             let on = if on.is_empty() {
                 "-".into()
             } else {
@@ -384,6 +359,7 @@ mod tests {
                         procs: None,
                         cwd: Some(cwd.into()),
                         ts: now,
+                        behind: None,
                     }),
                 },
             );
@@ -439,6 +415,6 @@ mod tests {
         // The other repository's agent on a branch of the same name is not this PR's.
         assert!(!out.contains(" o "), "{out}");
         assert!(!out.contains("o/empty"), "{out}");
-        assert!(out.contains("o/x\n  gh failed: no gh"), "{out}");
+        assert!(out.contains("o/x\n  PRs unknown: no gh"), "{out}");
     }
 }

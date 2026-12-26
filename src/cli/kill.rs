@@ -10,7 +10,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // judgement below reads a later table, so a pid reused after this read fails the
     // same-attempt check before TERM instead of being judged as the process it replaced.
     let pinned = scan::Procs::read();
-    let t = kill::table()?;
+    let mut t = kill::table()?;
     // The registered instances, under the platform base: it ignores
     // AGENT_FLEET_HOME but on Linux follows the caller's XDG_DATA_HOME, so absence
     // from this list is no proof of anything — only the location evidence is.
@@ -18,7 +18,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     let me = std::process::id();
     let host = ctx.host_name();
     let state = ctx
-        .state()
+        .state_to_show()
         .await
         .inspect_err(|e| eprintln!("agent-fleet kill: no state, so no orphan or hung proof: {e:#}"))
         .ok();
@@ -88,10 +88,11 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             })
             .collect();
         // The `ios` preset as the host reads it, from this machine's connected repos.
-        let machine = spawn::machine_dir(&ctx.cli.instance);
-        let ios = machine
-            .as_deref()
-            .is_some_and(|m| setup::registered(m).is_ok_and(|r| spawn::ios_on(&r, Some(m))));
+        let machine = crate::fleet_config::machine_dir(&ctx.cli.instance);
+        let ios = machine.as_deref().is_some_and(|m| {
+            crate::fleet_config::registered(m)
+                .is_ok_and(|r| crate::fleet_config::ios_on(&r, Some(m)))
+        });
         let sample = watch::Sample::take(&claimed, waiting, ios).await;
         claimed
             .iter()
@@ -104,7 +105,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     // The caller's worktree is the one the fleet assigned at spawn (`spawn.result`), or, for
     // a hand-started agent, where its host first saw it; never its pane's live cwd, which
     // follows a `cd`; and never a main checkout. No record fails closed.
-    let (homes, led) = match (&state, ctx.me().await) {
+    let (mut homes, led) = match (&state, ctx.me().await) {
         (Some(s), Ok(a)) => {
             let here: Vec<_> = s
                 .worktrees
@@ -155,6 +156,17 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     let started = sp.0.get(&p).and_then(|x| x.started);
                     kill::killed_by(&s.killed, &host, &a.id, p, started)
                 }));
+                // Started from the caller's own pane, after its agent (#1241): a server it
+                // backgrounded from its scratch folder, a test it ran in a clone elsewhere.
+                // The daemon and login-session refusals still come first in `judge_in`.
+                if let Some(agent) = kill::agent_of(&t, me) {
+                    let started = |p: u32| sp.0.get(&p).and_then(|x| x.started);
+                    h.marked.extend(
+                        pids.iter()
+                            .copied()
+                            .filter(|&p| kill::from_own_pane(p, agent, &scan::env_mark, &started)),
+                    );
+                }
                 // One that hides its environment (`PR_SET_DUMPABLE=0`) is its job by
                 // the session it started in (#470). No login-shell list: none is.
                 if let Ok(logins) = kill::login_shells() {
@@ -200,6 +212,10 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     h.held.push(t);
                 }
             }
+            // The caller's own fleet scratch is as much its ground as a tree (#1440).
+            if let Some(base) = tmpdir::base() {
+                h.held.extend(own_scratch(s, &host, &a.id, &base));
+            }
             // No list of logins: no held ground at all, rather than a person's shell.
             match kill::login_shells() {
                 Ok(l) => h.sessions = l,
@@ -231,6 +247,35 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     };
     let hung_ok =
         |pid: u32| matches!(checked.get(&pid), Some(None)) && kept_by_another(pid).is_none();
+    // A test stand-in proven the caller's own is no agent (`standin`, #1801). The tree it is
+    // in is the caller's, and each signal to one of its processes reads the proof again.
+    let base = tmpdir::base();
+    let owner = state
+        .as_ref()
+        .zip(caller.as_deref())
+        .map(|(s, a)| standin::Owner::of(s, &host, a, base.as_deref()));
+    let agent_named: std::collections::HashSet<u32> = t
+        .keys()
+        .copied()
+        .filter(|&p| kill::is_agent_program(&t, p))
+        .collect();
+    let named = |p: u32| agent_named.contains(&p);
+    let mut standins: std::collections::HashMap<u32, (u32, standin::Member)> = Default::default();
+    if let Some(owner) = &owner {
+        for &pid in pids {
+            if let Some(tree) = standin::holding(&live, pid, owner, &named) {
+                standins.extend(tree.members.iter().map(|&m| (m.pid, (tree.server, m))));
+            }
+        }
+    }
+    for &pid in standins.keys() {
+        homes.marked.insert(pid);
+        if let Some(p) = t.get_mut(&pid)
+            && named(pid)
+        {
+            p.name = "stand-in".into();
+        }
+    }
     // A provable test daemon — an `agent-fleet hub`/`host` whose instance and data
     // dir no registered instance owns, AND whose data dir sits under a temp root or
     // a tree the caller holds — loses the daemon refusal; the judge's worktree and
@@ -245,7 +290,46 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         tmpdir::cache_base().as_deref(),
         led.iter().map(String::as_str),
     ));
-    let is_test: std::collections::HashMap<u32, bool> = pids
+    // A scratch host that hides its environment, by the database it holds open on the caller's own
+    // ground (#1589): that proves it a throwaway and the caller's in one.
+    // The scratch dirs go first: they are small, and the search for the database has a limit.
+    let mut db_grounds: Vec<String> = tmpdir::cache_base().map_or_else(Vec::new, |base| {
+        led.iter()
+            .filter_map(|a| kill::scratch_ground(&base, a))
+            .collect()
+    });
+    db_grounds.extend(homes.mine.iter().cloned());
+    let hidden: std::collections::HashSet<u32> = pids
+        .iter()
+        .copied()
+        .filter(|pid| {
+            registered.as_deref().is_some_and(|reg| {
+                t.get(pid).is_some_and(|p| {
+                    kill::own_hidden_host(*pid, p, reg, &db_grounds, &homes.others)
+                })
+            })
+        })
+        .collect();
+    homes.marked.extend(&hidden);
+    // A hub on the caller's session scratchpad (#2033): the session is the one the caller's
+    // agent process runs, by its own record.
+    // With no list of instances nothing is proven, so no scratchpad counts either.
+    let pads: Vec<String> = kill::agent_of(&t, me)
+        .filter(|_| registered.is_some())
+        .map_or_else(Vec::new, |agent| {
+            let configs = transcripts::config_dirs_here(Ok(Vec::new()), None).unwrap_or_default();
+            transcripts::scratchpads_of(&configs, agent)
+                .iter()
+                .map(|p| scan::real(&p.to_string_lossy()))
+                .collect()
+        });
+    let clients: Vec<String> = t
+        .keys()
+        .copied()
+        .filter(|&p| kill::is_agent_program(&t, p))
+        .filter_map(|p| scan::env_value(p, "AGENT_FLEET_HUB"))
+        .collect();
+    let mut is_test: std::collections::HashMap<u32, bool> = pids
         .iter()
         .map(|&pid| {
             (
@@ -265,7 +349,22 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             )
         })
         .collect();
-    let test_daemon = |pid: u32| is_test.get(&pid).copied().unwrap_or(false);
+    let in_pad = kill::admit_scratchpad_hubs(
+        &t,
+        pids,
+        &pads,
+        registered.as_deref().unwrap_or_default(),
+        &clients,
+        &mut homes.marked,
+        &mut is_test,
+    );
+    // An `agent-fleet` command (no `hub` or `host`) the caller's own job or pane started is
+    // no daemon either: a test's `dev clean` child (#1241).
+    let test_daemon = |pid: u32| {
+        is_test.get(&pid).copied().unwrap_or(false)
+            || hidden.contains(&pid)
+            || (homes.marked.contains(&pid) && t.get(&pid).is_some_and(kill::fleet_cli))
+    };
     // Why a held-tree kill was allowed, read before the process (and its cwd) can be
     // gone; the whole-table cwd answer avoids a per-pid `lsof` where there is one.
     let held: std::collections::HashMap<u32, String> = if homes.held.is_empty() {
@@ -274,7 +373,7 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         pids.iter()
             .filter_map(|&pid| {
                 let tree = kill::held_in(&homes, cwd_of_live(pid).as_deref())?;
-                Some((pid, format!("; cwd in your worktree {tree}")))
+                Some((pid, format!("; cwd in your worktree or scratch {tree}")))
             })
             .collect()
     };
@@ -306,6 +405,15 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                         "{why}; {} keeps it (pid {}: {}), so no hung report counts",
                         k.agent, k.pid, k.why
                     );
+                }
+                if let Some(hint) = kill::hidden_hint(&t, pid).filter(|_| kill::hides(pid)) {
+                    why = format!("{why}; {hint}");
+                }
+                if let Some(hint) = kill::daemon_hint(&t, pid) {
+                    why = format!("{why}; {hint}");
+                }
+                if let Some(Err(no)) = in_pad.get(&pid) {
+                    why = format!("{why}; not a throwaway of your session: {no}");
                 }
                 (pid, why)
             })
@@ -356,7 +464,17 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     }
     let mut failed: std::collections::BTreeMap<u32, String> = Default::default();
     let mut signal = |pid: u32, sig| {
-        if let Some(err) = send(pid, sig) {
+        let unproven =
+            owner
+                .as_ref()
+                .zip(standins.get(&pid))
+                .is_some_and(|(owner, &(server, member))| {
+                    !standin::still(server, member, owner, &named)
+                });
+        if let Some(err) = unproven
+            .then(|| "no longer proven a test stand-in; not signalled".to_string())
+            .or_else(|| send(pid, sig))
+        {
             failed.insert(pid, err);
             false
         } else {
@@ -442,6 +560,30 @@ pub(crate) async fn run(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// The fleet scratch folders of `me` on `host` (#1440): the one a spawn on this host gave it,
+/// under its name of then too (#711), unless another agent is up under that one. None for a
+/// hand-started agent, which was given none, or a caller of another host.
+fn own_scratch(s: &state::State, host: &str, me: &str, base: &std::path::Path) -> Vec<String> {
+    if !me.starts_with(&format!("agent:{host}/")) {
+        return Vec::new();
+    }
+    let spawned = s
+        .spawns
+        .values()
+        .any(|sp| sp.request.host == host && sp.request.agent == me);
+    let olds = s
+        .renamed
+        .iter()
+        .filter(|(old, new)| *new == me && !s.agents.contains_key(old))
+        .map(|(old, _)| old.as_str());
+    spawned
+        .then_some(me)
+        .into_iter()
+        .chain(olds)
+        .filter_map(|n| kill::scratch_ground(base, n))
+        .collect()
+}
+
 /// The live keep covering `pid` whose owner is not `caller`: no hung report counts against it.
 fn keep_of_another<'a>(
     state: &'a state::State,
@@ -525,5 +667,18 @@ mod tests {
         }
         assert_eq!(by(70, None, now), None, "not covered");
         assert_eq!(by(60, None, now + chrono::Duration::hours(2)), None, "over");
+    }
+
+    /// #1440: the folder is the one the fleet gave this very agent on this host.
+    #[test]
+    fn a_callers_own_scratch_is_a_spawned_agents_only() {
+        let mut s = state::State::default();
+        s.renamed
+            .insert("agent:h/s/old".into(), "agent:h/s/new".into());
+        let base = std::path::Path::new("/nonexistent-scratch");
+        let own = |me: &str, host: &str| own_scratch(&s, host, me, base);
+        assert_eq!(own("agent:h/s/new", "h"), ["/nonexistent-scratch/s/old"]);
+        assert!(own("agent:h/s/new", "other").is_empty(), "another host's");
+        assert!(own("agent:h/s/hand", "h").is_empty(), "never given one");
     }
 }

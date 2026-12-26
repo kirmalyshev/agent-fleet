@@ -1,0 +1,249 @@
+//! The agent programs the fleet knows: what is true of a program stands in one file and nowhere
+//! else (#1823). Most can be a data file, `programs/<kind>.toml` (`file.rs`); one that needs code
+//! is a module under `program/`. A `Program` has no default, so a new module does not compile
+//! until it answers every question.
+//!
+//! In events, state and fleet.toml a program is its `kind`, a string. An unknown kind is allowed
+//! there and has no `Program`: the caller says what holds for it.
+
+use crate::event::StuckCause;
+
+pub(crate) mod account;
+mod agy;
+mod claude;
+mod codex;
+pub(crate) mod cursor;
+pub(crate) mod devin;
+mod file;
+pub(crate) mod grok;
+pub(crate) mod screen;
+pub(crate) mod start;
+#[cfg(test)]
+mod template;
+
+pub(crate) use cursor::CURSOR;
+pub(crate) use grok::GROK;
+
+pub(crate) struct Program {
+    /// Its name in fleet.toml, in events, and as herdr calls it.
+    pub kind: &'static str,
+    /// Its process's name, and its executable's on `PATH`. Unlike the kind for cursor alone.
+    pub process: &'static str,
+    pub offered: Offer,
+    /// Whether it takes a prompt typed mid-turn and reads it at the next turn boundary. Any
+    /// other program is never typed into while busy.
+    pub queues_input: bool,
+    /// Whether a T3 Code chat of it may be taken in (#2193): the fleet's line was tried into
+    /// one. Any other is listed only.
+    pub takes_in: bool,
+    /// The hook signal that proves a compaction of its context.
+    pub compaction: Compaction,
+    /// Its own directory in the user's cache dir, which no agent owns, whatever its name.
+    pub cache_dir: Option<&'static str>,
+    /// The limit its own notice ends a turn with, for good or for longer than the stall grace:
+    /// waiting that out would only leave the work parked.
+    pub ends_turn_with: Option<StuckCause>,
+    /// The tell that was the prompt of the turn its `Stop` hook just ended, read from the
+    /// session's transcript (#2160); `None`: it does not prove that, so the tell is rung again.
+    pub turn_prompt: Option<fn(&std::path::Path) -> Option<String>>,
+    /// What Shift+Enter in its pane types (#2093): the bytes its input box takes for a new line;
+    /// `None`: not known, and the terminal's own Enter goes to it.
+    pub newline: Option<&'static str>,
+    /// How its screen is read.
+    pub screen: screen::ProgramScreen,
+    /// How it is started, resumed and made the coordinator.
+    pub start: start::Start,
+    /// Where it reads the person's own skills, for one that `setup` may give a skill (#2192).
+    pub skills: Option<PersonalSkills>,
+    /// Where its quota is read, and whose sessions it leaves.
+    pub account: account::Account,
+    /// The version of the program whose executable is `path`, for an installation that keeps one
+    /// per version side by side; `None` when its path does not tell.
+    pub version_of: Option<fn(&std::path::Path) -> Option<String>>,
+    /// Which of its command lines are no session.
+    pub commands: Commands,
+    /// How `setup --check` asks it whether it is signed in; `None`: the fleet cannot tell.
+    pub sign_in: Option<SignIn>,
+    /// Where a host counts the tokens it spent (#1721).
+    pub token_log: TokenLog,
+}
+
+/// Where a program writes down what its answers cost.
+#[derive(Clone, Copy)]
+pub(crate) enum TokenLog {
+    /// Nowhere the fleet reads: the totals its work is in say they are partial.
+    No,
+    /// Claude Code's transcripts, under each config dir's `projects`.
+    Transcripts,
+    /// Codex's rollout files, under the folder this gives for the user's home.
+    Rollouts(fn(&std::path::Path) -> std::path::PathBuf),
+}
+
+/// `$var` when the program reads it, else `dot` under the home directory; `skills/` is in it.
+#[derive(Clone, Copy)]
+pub(crate) struct PersonalSkills {
+    pub var: Option<&'static str>,
+    pub dot: &'static str,
+}
+
+/// A run of the program that only says whether it is signed in.
+pub(crate) struct SignIn {
+    pub status: &'static [&'static str],
+    /// Its answer read; `None` when it proves neither.
+    pub says: fn(&str) -> Option<bool>,
+    /// The command a person signs in with.
+    pub login: &'static str,
+}
+
+/// The command lines of a program that start no session: the hook that refuses an agent outside
+/// herdr lets them pass.
+pub(crate) struct Commands {
+    /// First words that only look or set up, beside those of every program (`--version`, `doctor`,
+    /// `auth status`: `kill/hook.rs`).
+    pub admin: &'static [&'static str],
+    /// A run that answers and exits.
+    pub one_shot: OneShot,
+    /// Its npm package: `npx` and the like start the program too.
+    pub package: Option<&'static str>,
+}
+
+/// How a program is told to answer once and exit.
+pub(crate) enum OneShot {
+    /// It cannot, or nobody has looked: each run counts as a session.
+    No,
+    /// Any of these options, wherever it stands.
+    Option(&'static [&'static str]),
+    /// This word, before any other that is not an option.
+    Word(&'static str),
+}
+
+/// Whether `init` looks for the program and writes it a profile.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Offer {
+    No,
+    /// With a place in the example rules and their fallback chain.
+    Rules,
+    /// Outside that chain: its profile is the default only when no other program is there.
+    Alone,
+}
+
+/// Which hook tells that a program compacted its context.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Compaction {
+    /// The one before it (`compacting`): the program compacts whenever that fires.
+    Before,
+    /// Only the one after it (`compacted`): the program fires the other for every attempt, a
+    /// failed one included, so that one says nothing (#651).
+    After,
+}
+
+impl Compaction {
+    /// The compaction signal of the program of `kind`; an unknown one's is `Before`.
+    pub fn of(kind: &str) -> Self {
+        Program::in_code(kind).map_or(Compaction::Before, |p| p.compaction)
+    }
+}
+
+/// The programs that are code, each because a file cannot say all of it (its module's head).
+const IN_CODE: [&Program; 6] = [
+    &claude::CLAUDE,
+    &codex::CODEX,
+    &devin::DEVIN,
+    &agy::AGY,
+    &cursor::PROGRAM,
+    &grok::PROGRAM,
+];
+
+/// Every program this machine knows, in the order `init` lists them.
+pub(crate) fn all() -> &'static [&'static Program] {
+    &file::registry().all
+}
+
+/// The process name of every program: anything running one outside a pane is unmanaged.
+pub(crate) fn processes() -> &'static [&'static str] {
+    &file::registry().processes
+}
+
+/// Every program this machine knows, and where it comes from: `built-in`, `shipped` or `local`.
+pub(crate) fn listed() -> Vec<(&'static str, &'static str)> {
+    let source = |p: &&Program| (p.kind, file::source(p.kind));
+    all().iter().map(source).collect()
+}
+
+/// The programs of this machine's own folder, with their files.
+pub(crate) fn local() -> &'static [(&'static str, std::path::PathBuf)] {
+    &file::registry().local
+}
+
+/// Why `kind` cannot be started on this machine; `None` when the fleet knows it.
+pub(crate) fn unknown(kind: &str) -> Option<String> {
+    if Program::of(kind).is_some() {
+        return None;
+    }
+    let folder = file::folder().map_or_else(
+        || "the programs folder".to_string(),
+        |d| d.display().to_string(),
+    );
+    let why = refused()
+        .iter()
+        .find(|(file, _)| file.file_stem().is_some_and(|s| s == kind))
+        .map_or_else(String::new, |(_, why)| {
+            format!(" (the file there was refused: {why})")
+        });
+    Some(format!(
+        "kind \"{kind}\" is no program the fleet knows: put {kind}.toml in {folder} and restart \
+         the host{why}"
+    ))
+}
+
+/// The files of this machine's own folder that are no program, and why.
+pub(crate) fn refused() -> &'static [(std::path::PathBuf, String)] {
+    &file::registry().refused
+}
+
+/// The kinds `init` looks for.
+pub(crate) fn offered() -> Vec<&'static str> {
+    let offered = all().iter().copied().filter(|p| p.offered != Offer::No);
+    offered.map(|p| p.kind).collect()
+}
+
+impl Program {
+    pub fn of(kind: &str) -> Option<&'static Program> {
+        all().iter().copied().find(|p| p.kind == kind)
+    }
+
+    /// As `of`, among the programs in code alone, and reading no file: for the reducer, which
+    /// asks only what no file may set.
+    pub fn in_code(kind: &str) -> Option<&'static Program> {
+        IN_CODE.iter().copied().find(|p| p.kind == kind)
+    }
+
+    /// The program a process of this name runs. Cursor's and Grok's processes get their name
+    /// from `kill::name_program` first.
+    pub fn of_process(name: &str) -> Option<&'static Program> {
+        all().iter().copied().find(|p| p.process == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_is_found_by_its_kind_and_by_its_process() {
+        for p in all() {
+            assert_eq!(Program::of(p.kind).unwrap().kind, p.kind);
+            assert_eq!(Program::of_process(p.process).unwrap().kind, p.kind);
+        }
+        assert_eq!(Program::of_process("cursor-agent").unwrap().kind, "cursor");
+        assert!(Program::of_process("cursor").is_none());
+        assert!(Program::of("cursor-agent").is_none());
+        assert!(Program::of("bash").is_none());
+    }
+
+    #[test]
+    fn an_unknown_program_compacts_as_most_do() {
+        assert!(Compaction::of("bash") == Compaction::Before);
+        assert!(Compaction::of("devin") == Compaction::After);
+    }
+}

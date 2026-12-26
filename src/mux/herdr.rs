@@ -11,6 +11,8 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use super::Mux;
 
+pub(super) mod view;
+
 /// herdr socket protocol this build understands.
 pub const HERDR_PROTOCOL: u64 = 22;
 
@@ -69,7 +71,37 @@ impl NotTaken {
 /// A herdr that accepts and never replies must not outlast a caller's deadline (#420); the
 /// timeout is not `NotTaken`, since the request may have been acted on.
 async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> {
-    send_within(sock, method, params, super::CALL_TIMEOUT).await
+    send_within(sock, method, params, limit(method)).await
+}
+
+/// How long herdr may take to answer `method`. It answers `worktree.create` only once the tree
+/// is checked out, which on a loaded host takes minutes: given up on, the spawn fails and the
+/// tree still lands (#1387).
+fn limit(method: &str) -> std::time::Duration {
+    if method == "worktree.create" {
+        std::time::Duration::from_secs(5 * 60)
+    } else {
+        super::CALL_TIMEOUT
+    }
+}
+
+/// Connects and writes what the socket takes at once, with nothing between the two: herdr 0.9.5
+/// reads a request it finds when it accepts the connection, and one that comes later only 100 ms
+/// after (#1748). An `await` between them is such a delay. Neither call blocks: a full backlog is
+/// an error. The request is in the socket when this returns, up to the count it returns.
+fn connect_and_write(sock: &Path, req: &[u8]) -> std::io::Result<(UnixStream, usize)> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+    let fd = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    // macOS makes no socket close-on-exec and non-blocking in one call.
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    let mut stream = std::os::unix::net::UnixStream::from(fd);
+    stream.set_nonblocking(true)?;
+    rustix::net::connect(&stream, &SocketAddrUnix::new(sock)?)?;
+    let sent = match std::io::Write::write(&mut stream, req) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
+        written => written?,
+    };
+    Ok((UnixStream::from_std(stream)?, sent))
 }
 
 async fn send_within(
@@ -78,12 +110,12 @@ async fn send_within(
     params: Value,
     within: std::time::Duration,
 ) -> Result<(Value, Sub)> {
-    let stream = UnixStream::connect(sock)
-        .await
+    let req = json!({ "id": "fleet", "method": method, "params": params });
+    let req = format!("{req}\n").into_bytes();
+    let (stream, sent) = connect_and_write(sock, &req)
         .map_err(|e| NotTaken(format!("connect herdr at {}: {e}", sock.display())))?;
     let (rd, mut wr) = stream.into_split();
-    let req = json!({ "id": "fleet", "method": method, "params": params });
-    wr.write_all(format!("{req}\n").as_bytes()).await?;
+    wr.write_all(&req[sent..]).await?;
     let mut lines = BufReader::new(rd).lines();
     let line = tokio::time::timeout(within, lines.next_line())
         .await
@@ -94,6 +126,25 @@ async fn send_within(
         return Err(NotTaken(format!("herdr {method}: {err}")).into());
     }
     Ok((res["result"].take(), Sub::Herdr { lines, _wr: wr }))
+}
+
+/// The process serving `sock`, by its pid and, where the system tells it, its start.
+pub(super) async fn server(sock: &Path) -> Result<String> {
+    // The peer of a connected socket is whoever listens on it: nothing is asked.
+    let stream = UnixStream::connect(sock).await?;
+    let pid = stream.peer_cred()?.pid().context("herdr: no peer pid")?;
+    let started = crate::platform::started_exact(pid.try_into()?)
+        .context("herdr: no start time of the server process")?;
+    Ok(format!("{pid} {started}"))
+}
+
+/// `pane.get`: herdr's own word on whether it has `pane`.
+pub(super) async fn lists(mux: &Mux, pane: &str) -> Result<bool> {
+    match herdr_call(mux, "pane.get", json!({ "pane_id": pane })).await {
+        Ok(_) => Ok(true),
+        Err(e) if mux_gone(&e, &["pane_not_found"]) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// The agent an `agent.get` reply describes, or `None` when its pane holds none: herdr 0.9.5
@@ -121,6 +172,7 @@ pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value>
         Mux::Orca(o) => o.call(method, params).await,
         Mux::Tmux(t) => t.call(method, params).await,
         Mux::T3Code(t) => t.call(method, params).await,
+        Mux::Joined(j) => j.call(method, params).await,
     }
 }
 
@@ -136,12 +188,52 @@ pub(crate) async fn herdr_subscribe(mux: &Mux, subscriptions: Value) -> Result<S
         Mux::Orca(o) => Ok(Sub::Polled(o.subscribe(&subscriptions).await?)),
         Mux::Tmux(t) => Ok(Sub::Polled(t.subscribe(&subscriptions).await?)),
         Mux::T3Code(t) => Ok(Sub::Polled(t.subscribe(&subscriptions).await?)),
+        Mux::Joined(j) => j.subscribe(&subscriptions).await,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_request_is_in_the_socket_before_anything_can_be_awaited() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let (_stream, sent) = connect_and_write(&path, b"ping\n").unwrap();
+        assert_eq!(sent, 5);
+        let (mut got, _) = listener.accept().unwrap();
+        got.set_nonblocking(true).unwrap();
+        let mut bytes = [0; 8];
+        assert_eq!(
+            got.read(&mut bytes).unwrap(),
+            5,
+            "a read at accept finds it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_larger_than_the_socket_takes_at_once_arrives_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (got, _) = listener.accept().await.unwrap();
+            let (rd, mut wr) = got.into_split();
+            let line = BufReader::new(rd).lines().next_line().await.unwrap();
+            wr.write_all(b"{\"result\":{}}\n").await.unwrap();
+            line.unwrap()
+        });
+        let text = "x".repeat(1 << 20);
+        let params = json!({ "text": text });
+        herdr_call(&Mux::herdr(&path), "pane.send_text", params)
+            .await
+            .unwrap();
+        let line: Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+        assert_eq!(line["params"]["text"], text);
+    }
 
     #[tokio::test]
     async fn a_herdr_that_never_replies_ends_at_the_deadline() {
@@ -159,6 +251,31 @@ mod tests {
         .unwrap();
         assert!(e.to_string().contains("did not reply to agent.get"), "{e}");
         assert!(!mux_gone(&e, &[""]), "a stalled call is not a refusal");
+    }
+
+    /// #1387: a create answered well after the ordinary limit is the spawn's tree; any other
+    /// call that slow is still given up on.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_worktree_create_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("h.sock");
+        let l = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (rd, mut wr) = s.into_split();
+                    let _req = BufReader::new(rd).lines().next_line().await;
+                    tokio::time::sleep(super::super::CALL_TIMEOUT * 3).await;
+                    let _ = wr.write_all(b"{\"result\":{\"made\":true}}\n").await;
+                });
+            }
+        });
+        let mux = Mux::herdr(sock);
+        let got = herdr_call(&mux, "worktree.create", json!({})).await;
+        assert_eq!(got.unwrap()["made"], true);
+        let e = herdr_call(&mux, "agent.get", json!({})).await.unwrap_err();
+        assert!(e.to_string().contains("did not reply to agent.get"), "{e}");
     }
 
     #[test]

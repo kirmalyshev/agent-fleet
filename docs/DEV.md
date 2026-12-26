@@ -149,6 +149,17 @@ The loader rejects:
 A shell's `${VAR}` is left as is, so `run = "serve --port ${PORT}"` with
 `env = { PORT = "{port.api}" }` works.
 
+## Retiring a worktree
+
+`agent-fleet retire`, by name or by path, and the host's cleanup of a dead agent's tree stop the
+services of the tree they remove, so nobody has to run `dev down` first. A service is stopped
+only if that tree's own dev state records it and its leader still runs with the recorded start
+time, and only once every other check of the retire has passed: a refused retire stops nothing.
+The report says `stopped dev services: …`. Anything else (a leaderless group, a process that left
+the group, a service somebody keeps) stays, and the refusal names `./dev down --release`. With a
+`retire` script, the script judges the tree first and what still runs is stopped after the tree
+is gone.
+
 ## Slots
 
 - The main checkout is slot 0. A linked worktree claims the lowest free slot ≥ 1 on first use
@@ -193,11 +204,19 @@ never tests against the fleet they run:
 ./dev up hub                          # builds, starts a hub on 17710 + 10 * slot, data in {state}/fleet
 set -a; eval "$(./dev env)"; set +a   # this shell's agent-fleet now talks to it
 agent-fleet ps
-./dev up host                         # optional, from a herdr pane: a host reporting to it
+./dev up host                         # optional: a scratch host reporting to it, on tmux
 ./dev down --release                  # stops both and deletes the hub's data
 ```
 
 `./dev env` sets `AGENT_FLEET_HUB`, `AGENT_FLEET_TOKEN_FILE` and `AGENT_FLEET_INSTANCE=dev-<id>`;
 the instance keeps the shell's spool and replica in `<data dir>/instances/dev-<id>`, away from
-your real fleet's. `down` never leaves the hub or host running, which `agent-fleet kill` refuses
-to stop.
+your real fleet's. `down` stops both; `agent-fleet kill` may refuse them.
+
+An agent starts a test hub or host this way and no other, in its worktree or in a clone: `down`
+knows what it started, by pid and start time, and `kill` would have to guess.
+
+`host` is a **scratch host**: its data dir is a folder of its own directly in `/tmp`, so it takes
+no multiplexer it was not given and does nothing that reaches the live fleet
+([PROTOCOL.md](PROTOCOL.md#scratch-hosts)). It runs its own tmux server (tmux must be installed),
+and connects this checkout only when that is in disposable space too: to try a spawn, clone into
+`/tmp` and run `./dev up hub host` there. `down` ends its agents with it and deletes the folder.

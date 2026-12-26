@@ -1,0 +1,1724 @@
+//! Worktrees nobody owns (#1830): the host asks the likely maker once, then that agent's lead,
+//! and keeps one card per host for the trees neither answered for. It deletes nothing: a claim
+//! marks the tree, a lead removes what nothing needs, and the operator's answer on the card goes
+//! to the root coordinator.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration as Wait, Instant, SystemTime};
+
+use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::event::{ActorKind, AskRaised, AskWithdrawn, GiveupResult, Known, MsgSent};
+use crate::host::Host;
+use crate::mux::Mux;
+use crate::state::{AskState, Giveup, State, Worktree};
+
+/// How long the one asked has before the next is.
+const ANSWER_IN: Duration = Duration::minutes(30);
+/// The least time between two cards nobody answered: a tree that joins waits for it, and a card
+/// somebody else withdrew does not come straight back.
+const CARD_EVERY: Duration = Duration::hours(1);
+/// How long a tree the operator gave up may still stand before it is on a card again.
+const GIVEN_UP_FOR: Duration = Duration::days(1);
+/// A tree younger than this may still get its mark from the hook that saw it made.
+const SETTLE: Wait = Wait::from_secs(15 * 60);
+/// The most trees one card lists; the rest come on the next.
+const LISTED: usize = 12;
+/// The pass walks the disk, so it does not run at each turn of the host's loop.
+const PASS_EVERY: Wait = Wait::from_secs(60);
+
+/// Where one ownerless tree stands. No entry: nobody was asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "stage", rename_all = "snake_case")]
+pub enum Stage {
+    Maker {
+        to: String,
+        at: DateTime<Utc>,
+    },
+    Lead {
+        to: String,
+        at: DateTime<Utc>,
+    },
+    /// On the card. `asked`: a maker or a lead was asked about it first.
+    Card {
+        #[serde(default)]
+        asked: bool,
+    },
+    GivenUp {
+        at: DateTime<Utc>,
+    },
+    Kept,
+}
+
+/// The transition table. A tree that gets an owner, or goes, loses its entry instead.
+fn may(from: Option<&Stage>, to: &Stage) -> bool {
+    use Stage::*;
+    matches!(
+        (from, to),
+        (None, Maker { .. } | Lead { .. } | Card { asked: false })
+            | (Some(Maker { .. }), Lead { .. } | Card { asked: true })
+            | (Some(Lead { .. }), Card { asked: true })
+            | (Some(Card { asked: false }), Maker { .. } | Lead { .. })
+            // An answer wins over an asking begun since the card that lists the tree.
+            | (Some(Maker { .. } | Lead { .. } | Card { .. }), Kept | GivenUp { .. })
+            | (Some(GivenUp { .. }), Card { asked: true })
+    )
+}
+
+/// What the host remembers between passes.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Ledger {
+    #[serde(default)]
+    trees: BTreeMap<String, Stage>,
+    /// When the last card was raised.
+    #[serde(default)]
+    raised: Option<DateTime<Utc>>,
+    /// The answered card already applied.
+    #[serde(default)]
+    applied: Option<String>,
+}
+
+impl Ledger {
+    fn put(&mut self, path: &str, to: Stage) -> bool {
+        let ok = may(self.trees.get(path), &to);
+        if ok {
+            self.trees.insert(path.to_string(), to);
+        }
+        ok
+    }
+}
+
+/// One ownerless tree as a pass sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tree {
+    pub path: String,
+    /// The likely maker, while it is up.
+    pub maker: Option<String>,
+    /// Who answers for the likely maker's task: asked when the maker does not.
+    pub lead: Option<String>,
+    /// Somebody is using it: it goes on no card.
+    pub busy: bool,
+}
+
+/// The host's latest card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Card {
+    pub id: String,
+    pub question: String,
+    /// The operator is answering it now.
+    pub pending: bool,
+    pub open: bool,
+    pub answer: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    Ask {
+        to: String,
+        path: String,
+        lead: bool,
+    },
+    /// Raise one card listing these.
+    Raise(Vec<String>),
+    Withdraw(String),
+}
+
+/// Puts the answer of `card` on its trees, once. True when the answer named one.
+fn apply_answer(ledger: &mut Ledger, card: Option<&Card>, now: DateTime<Utc>) -> bool {
+    let Some(c) = card else { return false };
+    let Some(answer) = &c.answer else {
+        return false;
+    };
+    if ledger.applied.as_ref() == Some(&c.id) {
+        return false;
+    }
+    let said = verdicts(answer, &listed(&c.question));
+    // One that names no tree: the card comes back, not at once.
+    if said.is_empty() {
+        ledger.raised = Some(now);
+    }
+    let named = !said.is_empty();
+    for (path, keep) in said {
+        let to = match keep {
+            true => Stage::Kept,
+            false => Stage::GivenUp { at: now },
+        };
+        ledger.put(&path, to);
+    }
+    ledger.applied = Some(c.id.clone());
+    named
+}
+
+/// What a pass does, and the ledger after it.
+pub fn plan(
+    trees: &[Tree],
+    mut ledger: Ledger,
+    card: Option<&Card>,
+    now: DateTime<Utc>,
+) -> (Vec<Step>, Ledger) {
+    let mut steps = Vec::new();
+    // `Kept` stays: an agent may work in a kept tree for a while, and it is not asked again.
+    ledger
+        .trees
+        .retain(|p, s| *s == Stage::Kept || trees.iter().any(|t| t.path == *p));
+    let answered = apply_answer(&mut ledger, card, now);
+    for t in trees {
+        let due = |at: &DateTime<Utc>| now - *at >= ANSWER_IN;
+        let lead = || {
+            t.lead.clone().map(|to| {
+                (
+                    Stage::Lead {
+                        to: to.clone(),
+                        at: now,
+                    },
+                    Some((to, true)),
+                )
+            })
+        };
+        let carded = (Stage::Card { asked: true }, None);
+        let first = || match &t.maker {
+            Some(m) => Some((
+                Stage::Maker {
+                    to: m.clone(),
+                    at: now,
+                },
+                Some((m.clone(), false)),
+            )),
+            None => lead(),
+        };
+        let next = match ledger.trees.get(&t.path) {
+            None => Some(first().unwrap_or((Stage::Card { asked: false }, None))),
+            // Nobody was there to ask: somebody may be now.
+            Some(Stage::Card { asked: false }) => first(),
+            Some(Stage::Maker { to, at }) if due(at) || t.maker.as_ref() != Some(to) => {
+                let other = t.lead.as_ref() != Some(to);
+                Some(other.then(lead).flatten().unwrap_or(carded))
+            }
+            Some(Stage::Lead { at, .. }) if due(at) => Some(carded),
+            Some(Stage::GivenUp { at }) if now - *at >= GIVEN_UP_FOR => Some(carded),
+            _ => None,
+        };
+        let Some((stage, ask)) = next else {
+            continue;
+        };
+        if ledger.put(&t.path, stage)
+            && let Some((to, lead)) = ask
+        {
+            steps.push(Step::Ask {
+                to,
+                path: t.path.clone(),
+                lead,
+            });
+        }
+    }
+    let wanted: Vec<String> = ledger
+        .trees
+        .iter()
+        .filter(|(p, s)| {
+            matches!(s, Stage::Card { .. }) && trees.iter().any(|t| t.path == **p && !t.busy)
+        })
+        .map(|(p, _)| p.clone())
+        .take(LISTED)
+        .collect();
+    let open = card.filter(|c| c.open);
+    if card.is_some_and(|c| c.pending) {
+        return (steps, ledger);
+    }
+    let same = open.is_some_and(|c| {
+        let has = listed(&c.question);
+        has.len() == wanted.len() && wanted.iter().all(|p| has.contains(p))
+    });
+    let soon = !answered && ledger.raised.is_some_and(|at| now - at < CARD_EVERY);
+    if wanted.is_empty() {
+        steps.extend(open.map(|c| Step::Withdraw(c.id.clone())));
+    } else if !same && !soon {
+        steps.extend(open.map(|c| Step::Withdraw(c.id.clone())));
+        steps.push(Step::Raise(wanted));
+        ledger.raised = Some(now);
+    }
+    (steps, ledger)
+}
+
+/// Whether `caller` may carry out a give-up of the tree at `path`, on the host's own record of
+/// what it asked (#1830): anyone once the operator gave it up; else the one asked about it, or
+/// the root coordinator. `None`: a person at a shell.
+fn gives_up(
+    stage: Option<&Stage>,
+    caller: Option<&str>,
+    root: Option<&str>,
+) -> Result<(), &'static str> {
+    let is_root = caller.is_some() && caller == root;
+    match stage {
+        Some(Stage::GivenUp { .. }) => Ok(()),
+        Some(Stage::Kept) => Err("the operator kept it"),
+        Some(Stage::Maker { to, .. } | Stage::Lead { to, .. })
+            if is_root || caller == Some(to.as_str()) =>
+        {
+            Ok(())
+        }
+        Some(Stage::Card { .. }) if is_root => Ok(()),
+        Some(Stage::Card { .. }) => Err(
+            "it is on the operator's card with no answer: until then only the root coordinator \
+             gives it up",
+        ),
+        Some(_) => Err("only the one asked about it, or the root coordinator, gives it up"),
+        None => Err("the host asked nobody about it"),
+    }
+}
+
+/// The checks of `retire --worktree <path> --give-up` that are not the retire's own: the tree
+/// still has no owner, the caller may give it up, and nothing in it is unsaved or unpushed.
+/// `data_dir` holds the host's record.
+pub fn may_give_up(
+    s: &State,
+    host: &str,
+    data_dir: &Path,
+    path: &str,
+    caller: Option<&str>,
+) -> Result<(), String> {
+    let tree = crate::scan::real(path);
+    let file = data_dir.join("ownerless.json");
+    let mut ledger: Ledger = std::fs::read_to_string(&file)
+        .map_err(|e| e.to_string())
+        .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+        .map_err(|e| format!("{}: {e}", file.display()))?;
+    let known = |p: &String| crate::scan::real(p) == tree;
+    // An answer on the card counts from the moment it is given, not from the next pass.
+    apply_answer(&mut ledger, card_of(s, host).as_ref(), Utc::now());
+    let stage = ledger.trees.iter().find(|(p, _)| known(p)).map(|(_, s)| s);
+    gives_up(stage, caller, s.coordinator()).map_err(|why| {
+        let who = caller.unwrap_or("no agent's pane, and --as is not read");
+        format!("{tree}: {why} (run from: {who})")
+    })?;
+    if !crate::doctor::ownerless(s, host)
+        .iter()
+        .any(|(_, w)| known(&w.state.path))
+    {
+        return Err(format!("{tree} has an owner now, or is not in the scan"));
+    }
+    clean_and_pushed(Path::new(&tree))
+}
+
+/// How old a `giveup.requested` may be and still be carried out: one that waited for its host
+/// longer is asked again by whoever still means it.
+const GIVEUP_WAIT: Duration = Duration::minutes(10);
+
+/// `retire --worktree <path> --give-up` on this host: `may_give_up`, the idle shells' panes, then
+/// the retire. Whether the tree went, and what to print.
+pub async fn give_up(
+    s: &State,
+    host: &str,
+    data_dir: &Path,
+    machine: Option<PathBuf>,
+    mux: Option<&Mux>,
+    path: &str,
+    caller: Option<&str>,
+) -> (bool, String) {
+    let tree = crate::scan::real(path);
+    let cleared = match may_give_up(s, host, data_dir, &tree, caller) {
+        Ok(()) => crate::retire::close_idle_shells(mux, &tree).await,
+        Err(why) => Err(why),
+    };
+    let removable = match cleared {
+        Ok(left) => still_removable(&tree, &left)
+            .await
+            .map(|proof| (left, proof)),
+        Err(why) => Err(why),
+    };
+    let (left, proof) = match removable {
+        Ok(removable) => removable,
+        Err(why) => return (false, format!("{why}; nothing removed")),
+    };
+    // Cleared by the retire, past its refusals and under its locks.
+    let did = std::sync::Mutex::new(None);
+    let clear = || {
+        let (wrote, done) = match crate::sweep::deletions::clear(Path::new(&tree), &proof) {
+            Ok(wrote) => (wrote, Ok(())),
+            Err(stopped) => (stopped.did, Err(stopped.why)),
+        };
+        *did.lock().unwrap_or_else(|e| e.into_inner()) = wrote;
+        done
+    };
+    let args = crate::retire::PathArgs {
+        state: s,
+        wt: &tree,
+        host,
+        decide: None,
+        machine,
+        data_dir,
+        rule: false,
+        given_up: Some(&left),
+        prs: &crate::retire::gh_prs,
+    };
+    let done = crate::retire::run_path_after(&args, Some(&clear)).await;
+    let mut text = done.text;
+    // Said whether the tree went or not.
+    if let Some(wrote) = did.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        text = format!("{text}\n{wrote}");
+    }
+    if done.ok {
+        let line = format!("removed {tree}; last commit {}", proof.tip);
+        eprintln!("agent-fleet: give-up: {line}");
+        text = format!("{text}\n{line}");
+    }
+    for pid in left.iter().filter(|_| done.ok) {
+        text += &format!("\nleft running: an idle shell outside every herdr pane (pid {pid})");
+    }
+    (done.ok, text)
+}
+
+/// The answer to one `giveup.requested` of this host.
+async fn answer_giveup(
+    s: &State,
+    g: &Giveup,
+    data_dir: &Path,
+    machine: Option<PathBuf>,
+    mux: Option<&Mux>,
+    now: DateTime<Utc>,
+) -> (bool, String) {
+    let path = g.request.path.as_str();
+    if now - g.since > GIVEUP_WAIT {
+        return (
+            false,
+            format!("{path}: asked too long ago; nothing removed"),
+        );
+    }
+    // A host that restarted between the removal and its answer.
+    if !Path::new(path).exists() {
+        return (true, format!("{path} is gone"));
+    }
+    // A person at a shell writes as their host: only the operator's give up lets them.
+    let caller = (g.by_kind == ActorKind::Agent).then_some(g.by.as_str());
+    give_up(s, &g.request.host, data_dir, machine, mux, path, caller).await
+}
+
+/// How long a refusal is held back before it is answered. A machine runs one host agent per
+/// herdr session, all under one host name, and only the one that lists the pane of a tree's
+/// shell can close it: the others refuse, and theirs must not be the answer.
+const HOLD_REFUSAL: Duration = Duration::minutes(3);
+
+/// What this host agent took up: the refusal it is holding back, or `None` once it answered.
+pub type Taken = BTreeMap<String, Option<(DateTime<Utc>, String)>>;
+
+/// The `giveup.requested` this host agent has something to do for: naming its host, unanswered,
+/// and either new to it or with a refusal it held long enough. Forgets the answered ones.
+fn due_giveups(
+    s: &State,
+    host: &str,
+    taken: &mut Taken,
+    now: DateTime<Utc>,
+) -> Vec<(String, Giveup, Option<String>)> {
+    taken.retain(|id, _| s.giveups.get(id).is_some_and(|g| g.result.is_none()));
+    s.giveups
+        .iter()
+        .filter(|(_, g)| g.request.host == host && g.result.is_none())
+        .filter_map(|(id, g)| {
+            let held = match taken.get(id) {
+                None => None,
+                Some(Some((at, why))) if now - *at >= HOLD_REFUSAL => Some(why.clone()),
+                Some(_) => return None,
+            };
+            Some((id.clone(), g.clone(), held))
+        })
+        .collect()
+}
+
+/// A held refusal, once due: another host agent may have removed the tree meanwhile.
+fn after_hold(path: &str, why: String) -> (bool, String) {
+    if Path::new(path).exists() {
+        (false, why)
+    } else {
+        (true, format!("{path} is gone"))
+    }
+}
+
+/// The host's side of `giveup.requested`. One host agent of the machine works at a time.
+pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
+    let Ok(view) = host.view() else { return };
+    for (id, g, held) in due_giveups(&view.state, &host.cfg.host, taken, Utc::now()) {
+        let lock = std::env::temp_dir().join("agent-fleet-giveup.lock");
+        let Ok(_one) =
+            crate::lock::lock_file(&lock, Wait::ZERO, "another host agent's give-up").await
+        else {
+            return;
+        };
+        let Some(_busy) = host.busy_guard(format!("give-up of {}", g.request.path)) else {
+            return;
+        };
+        // Read again under the lock: the one before this may have answered it.
+        let Ok(view) = host.view() else { return };
+        if view
+            .state
+            .giveups
+            .get(&id)
+            .is_none_or(|g| g.result.is_some())
+        {
+            continue;
+        }
+        let (ok, text) = match held {
+            Some(why) => after_hold(&g.request.path, why),
+            None => {
+                let got = answer_giveup(
+                    &view.state,
+                    &g,
+                    &host.cfg.data_dir,
+                    host.cfg.config_dir.clone(),
+                    Some(&host.cfg.mux),
+                    Utc::now(),
+                )
+                .await;
+                if !got.0 {
+                    taken.insert(id, Some((Utc::now(), got.1)));
+                    continue;
+                }
+                got
+            }
+        };
+        taken.insert(id.clone(), None);
+        let result = Known::GiveupResult(GiveupResult { ok, text });
+        host.publish(host.presence(result).re(&id)).await;
+    }
+}
+
+/// Nothing is lost with the tree (`sweep::deletions`).
+fn clean_and_pushed(tree: &Path) -> Result<(), String> {
+    crate::sweep::deletions::prove(tree, SystemTime::now()).map(drop)
+}
+
+/// The proof again, past the idle shells' panes. A tree that is not clean may have nothing in
+/// it but the shells left running.
+async fn still_removable(
+    tree: &str,
+    left: &[u32],
+) -> Result<crate::sweep::deletions::Proof, String> {
+    let path = Path::new(tree);
+    let proof = crate::sweep::deletions::prove(path, SystemTime::now())?;
+    if !proof.clean() {
+        let probe = crate::sweep::real_probe(path).await?;
+        if probe.holders.iter().any(|pid| !left.contains(pid)) {
+            return Err(format!("{tree} has a process in it"));
+        }
+    }
+    Ok(proof)
+}
+
+/// The trees a card's question lists, in its order: its lines `<n>. <path> | …`.
+fn listed(question: &str) -> Vec<String> {
+    question
+        .lines()
+        .filter_map(|line| {
+            let (n, rest) = line.split_once(". ")?;
+            n.parse::<usize>().ok()?;
+            Some(rest.split_once(" | ")?.0.to_string())
+        })
+        .collect()
+}
+
+/// What an answer says of each tree it names: `keep 1, 3; give up 2`, or `keep all`. `true` is
+/// keep. A part between `;` or lines holds clauses, each begun by a verb. A word this cannot
+/// read (`all except 3`, `not`) makes its whole part say nothing, and so does the whole answer
+/// for a tree it says both of: a tree wrongly kept is never listed again.
+fn verdicts(answer: &str, listed: &[String]) -> Vec<(String, bool)> {
+    let mut said: BTreeMap<&String, Option<bool>> = BTreeMap::new();
+    for part in answer.to_lowercase().split([';', '\n']) {
+        let mut words = part
+            .split([',', ' ', '\t'])
+            .map(|w| w.trim_end_matches('.'))
+            .filter(|w| !w.is_empty() && *w != "and");
+        let mut verb = None;
+        let mut here = Vec::new();
+        let read = loop {
+            let Some(word) = words.next() else {
+                break true;
+            };
+            match word {
+                "keep" => verb = Some(true),
+                "give" if words.next() == Some("up") => verb = Some(false),
+                _ => {
+                    let Some(keep) = verb else {
+                        break false;
+                    };
+                    if word == "all" {
+                        here.extend(listed.iter().map(|p| (p, keep)));
+                    } else if let Some(p) = word
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| listed.get(n.checked_sub(1)?))
+                    {
+                        here.push((p, keep));
+                    } else {
+                        break false;
+                    }
+                }
+            }
+        };
+        if !read {
+            continue;
+        }
+        for (path, keep) in here {
+            said.entry(path)
+                .and_modify(|v| *v = v.filter(|v| *v == keep))
+                .or_insert(Some(keep));
+        }
+    }
+    said.into_iter()
+        .filter_map(|(p, v)| Some((p.clone(), v?)))
+        .collect()
+}
+
+fn cause(host: &str) -> String {
+    format!("ownerless@{host}")
+}
+
+/// The latest card of `host` the state still holds.
+fn card_of(s: &State, host: &str) -> Option<Card> {
+    let cause = cause(host);
+    s.asks
+        .iter()
+        .filter(|(_, a)| a.ask().cause.as_ref() == Some(&cause))
+        .max_by_key(|(_, a)| a.ask().since)
+        .map(|(id, a)| Card {
+            id: id.clone(),
+            question: a.ask().question.clone(),
+            pending: matches!(a, AskState::Pending(_)),
+            open: matches!(a, AskState::Open(_) | AskState::Passed(_)),
+            answer: match a {
+                AskState::Answered(x) => Some(x.answer.clone()),
+                _ => None,
+            },
+        })
+}
+
+/// Who the name of the tree's directory points at, under the name it has now. A name that is
+/// one agent's own wins over one it only extends (`o-x-lead` is not `o-x`'s).
+fn maker_of(s: &State, path: &str) -> Option<String> {
+    let dir = Path::new(path).file_name()?.to_str()?;
+    let mut id = crate::cache::id_named(s, dir).or_else(|| crate::cache::tree_owner(s, dir))?;
+    let mut seen = vec![id.clone()];
+    while let Some(next) = s.renamed.get(&id) {
+        if seen.contains(next) {
+            break;
+        }
+        id = next.clone();
+        seen.push(id.clone());
+    }
+    Some(id)
+}
+
+/// The likely maker of the tree at `path` in the checkout `repo` while it is up, and who to ask
+/// next: the maker's own lead, else the repository's domain lead, else whoever its tells
+/// escalate to.
+fn who(s: &State, path: &str, repo: &str, now: DateTime<Utc>) -> (Option<String>, Option<String>) {
+    let maker = maker_of(s, path);
+    let root = s.coordinator();
+    let own = maker
+        .as_deref()
+        .and_then(|m| s.roles.get(m)?.lead.as_deref())
+        .filter(|l| s.agents.contains_key(l) && root != Some(*l))
+        .map(str::to_string);
+    let lead = own
+        .or_else(|| {
+            let name = Path::new(repo).file_name()?.to_str()?;
+            s.repo_lead(name, now)
+        })
+        .or_else(|| {
+            let m = maker.as_deref()?;
+            crate::doctor::escalate(s, m).map(str::to_string)
+        });
+    (maker.filter(|m| s.agents.contains_key(m)), lead)
+}
+
+fn ask_text(path: &str, host: &str, lead: bool) -> String {
+    match lead {
+        false => format!(
+            "the worktree {path} on host {host} has no owner, and its name says you made it. If you did, run \
+             `agent-fleet worktree claim {path}`."
+        ),
+        true => format!(
+            "the worktree {path} on host {host} has no owner, and the agent its name points to did not take it. \
+             Look inside: if nothing in it is needed, run `agent-fleet retire --worktree {path} \
+             --give-up` there. It takes no unsaved or unpushed work; the operator gets a card \
+             for what stays."
+        ),
+    }
+}
+
+/// The card: what to answer, then one line a tree with its size, age, likely maker and contents.
+fn question(s: &State, host: &str, paths: &[String], sizes: &[(u64, bool)]) -> String {
+    let mut out = format!(
+        "Worktrees on {host} that no agent claimed. Keep or give up each: a tree given up is \
+         removed with `agent-fleet retire --worktree <path> --give-up`, and its branch stays. Answer one, or several like \
+         `keep 1, 3; give up 2`."
+    );
+    for (i, path) in paths.iter().enumerate() {
+        let (bytes, exact) = sizes.get(i).copied().unwrap_or_default();
+        let at_least = if exact { "" } else { "at least " };
+        let age = crate::sweep::made_at(path)
+            .and_then(|m| m.elapsed().ok())
+            .map_or_else(
+                || "age unknown".to_string(),
+                |a| format!("{} days old", a.as_secs() / 86400),
+            );
+        let maker = maker_of(s, path)
+            .map_or_else(|| "maker unknown".to_string(), |m| format!("maybe {m}'s"));
+        let inside = crate::doctor::holds(s, host, path);
+        out += &format!(
+            "\n{}. {path} | {at_least}{} MB, {age}, {maker}; {inside}",
+            i + 1,
+            bytes >> 20
+        );
+    }
+    out
+}
+
+/// Each tree's bytes and whether all of it was read, walked off the host's loop.
+async fn sizes(paths: Vec<String>) -> Vec<(u64, bool)> {
+    let walk = move || {
+        paths
+            .iter()
+            .map(|p| crate::tmpdir::size_known(Path::new(p)))
+            .collect()
+    };
+    tokio::task::spawn_blocking(walk).await.unwrap_or_default()
+}
+
+fn options(n: usize) -> Vec<String> {
+    let mut out = vec!["keep all".to_string(), "give up all".to_string()];
+    for i in 1..=n {
+        out.push(format!("keep {i}"));
+        out.push(format!("give up {i}"));
+    }
+    out
+}
+
+/// Whether the pass takes the tree at `path`: one it already knows, or one old enough.
+fn settled(path: &str, known: bool, now: SystemTime) -> bool {
+    known
+        || crate::sweep::made_at(path)
+            .and_then(|made| now.duration_since(made).ok())
+            .is_some_and(|age| age >= SETTLE)
+}
+
+/// How long after its state last changed a tree still counts as in use.
+const QUIET_FOR: Duration = Duration::hours(1);
+
+/// Whether somebody is using the tree: something that is no shell runs in it, or what git says
+/// of it changed lately. Nobody is asked to give such a tree up (#1830).
+fn busy(s: &State, w: &Worktree, now: DateTime<Utc>) -> bool {
+    let key = crate::state::worktree_key(&w.state.host, &w.state.path);
+    let runs = s.worktree_procs.get(&key).is_some_and(|p| {
+        p.procs
+            .names
+            .iter()
+            .any(|n| !crate::sweep::SHELLS.contains(&n.trim_start_matches('-')))
+    });
+    runs || now - w.since < QUIET_FOR
+}
+
+/// The ownerless trees of `host` somebody may be asked about: not the merge gate's own, which
+/// only the fleet uses and the gate makes again (#1970). This narrows the question only.
+fn asked_about<'a>(s: &'a State, host: &str) -> Vec<&'a Worktree> {
+    crate::doctor::ownerless(s, host)
+        .into_iter()
+        .map(|(_, w)| w)
+        .filter(|w| !crate::merge::is_gate_tree(&w.state.repo, &w.state.path))
+        .collect()
+}
+
+/// Only the disk says a kept tree is gone for good.
+fn forget_gone(ledger: &mut Ledger) {
+    ledger
+        .trees
+        .retain(|p, s| *s != Stage::Kept || Path::new(p).join(".git").exists());
+}
+
+/// Walk the trees at `paths` and raise their card. A task of its own: the walk is long, and the
+/// host's loop does not wait for it.
+async fn raise(host: Arc<Host>, paths: Vec<String>) {
+    let sizes = sizes(paths.clone()).await;
+    let name = host.cfg.host.as_str();
+    let view = match host.view() {
+        Ok(view) => view,
+        Err(err) => return eprintln!("agent-fleet host: replica: {err}"),
+    };
+    let card = host.presence(Known::AskRaised(AskRaised {
+        question: question(&view.state, name, &paths, &sizes),
+        options: options(paths.len()),
+        recommendation: None,
+        context: None,
+        cause: Some(cause(name)),
+        note_options: vec![],
+        not_urgent: false,
+        lead: None,
+        reference: None,
+        rule: Some("only a person decides on work nobody owns".into()),
+        why: Some("No maker or lead answered for these trees.".into()),
+        addressee: None,
+        passes: vec![],
+    }));
+    if !host.publish(card).await {
+        eprintln!("agent-fleet host: the ownerless-worktree card was not sent");
+    }
+}
+
+/// What the loop remembers: when the pass last ran, and the card still being written.
+#[derive(Default)]
+pub struct Seen {
+    at: Option<Instant>,
+    raising: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Ask about this host's ownerless trees and keep its card.
+pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
+    // No pass while a card is being written: it would not see it, and might raise another.
+    if seen.raising.as_ref().is_some_and(|t| !t.is_finished())
+        || seen.at.is_some_and(|at| at.elapsed() < PASS_EVERY)
+    {
+        return;
+    }
+    seen.at = Some(Instant::now());
+    let now = Utc::now();
+    let name = host.cfg.host.as_str();
+    let file = host.cfg.data_dir.join("ownerless.json");
+    let before: Ledger = match std::fs::read_to_string(&file) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(ledger) => ledger,
+            // Unread, it would ask everyone again.
+            Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ledger::default(),
+        Err(err) => return eprintln!("agent-fleet host: {}: {err}", file.display()),
+    };
+    let mut ledger = before.clone();
+    forget_gone(&mut ledger);
+    let trees: Vec<Tree> = asked_about(s, name)
+        .into_iter()
+        .filter(|w| {
+            let known = before.trees.contains_key(&w.state.path);
+            settled(&w.state.path, known, SystemTime::now())
+        })
+        .map(|w| {
+            let (maker, lead) = who(s, &w.state.path, &w.state.repo, now);
+            Tree {
+                path: w.state.path.clone(),
+                maker,
+                lead,
+                busy: busy(s, w, now),
+            }
+        })
+        .collect();
+    let (steps, after) = plan(&trees, ledger, card_of(s, name).as_ref(), now);
+    // Saved first: a pass that cannot remember what it asked asks nothing.
+    if after != before {
+        let tmp = file.with_extension("json.tmp");
+        let saved = serde_json::to_vec_pretty(&after)
+            .map_err(std::io::Error::other)
+            .and_then(|b| std::fs::write(&tmp, b))
+            .and_then(|()| std::fs::rename(&tmp, &file));
+        if let Err(err) = saved {
+            return eprintln!("agent-fleet host: {}: {err}", file.display());
+        }
+    }
+    for step in steps {
+        let event = match step {
+            Step::Ask { to, path, lead } => host.presence(Known::MsgSent(MsgSent {
+                to,
+                kind: "OWNERLESS".into(),
+                text: ask_text(&path, name, lead),
+                reference: path,
+                closes: Vec::new(),
+                group: None,
+            })),
+            Step::Raise(paths) => {
+                seen.raising = Some(tokio::spawn(raise(host.clone(), paths)));
+                continue;
+            }
+            Step::Withdraw(ask) => host
+                .presence(Known::AskWithdrawn(AskWithdrawn {
+                    reason: "the list of ownerless worktrees changed".into(),
+                    answer: None,
+                }))
+                .re(ask),
+        };
+        if !host.publish(event).await {
+            eprintln!("agent-fleet host: an ownerless-worktree event was not sent");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{
+        Actor, ActorKind, AgentDown, AgentRole, AgentState, AgentUp, AnswerHeld, AskAnswered,
+        Envelope, Event, Level,
+    };
+
+    fn tree(path: &str, maker: Option<&str>, lead: Option<&str>) -> Tree {
+        Tree {
+            path: path.into(),
+            maker: maker.map(Into::into),
+            lead: lead.map(Into::into),
+            busy: false,
+        }
+    }
+
+    fn card(id: &str, paths: &[&str], answer: Option<&str>) -> Card {
+        let lines: String = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("\n{}. {p} | 1 MB", i + 1))
+            .collect();
+        Card {
+            id: id.into(),
+            question: format!("Worktrees. Answer like `keep 1`.{lines}"),
+            pending: false,
+            open: answer.is_none(),
+            answer: answer.map(Into::into),
+        }
+    }
+
+    fn ask(to: &str, path: &str, lead: bool) -> Step {
+        Step::Ask {
+            to: to.into(),
+            path: path.into(),
+            lead,
+        }
+    }
+
+    fn raise(paths: &[&str]) -> Step {
+        Step::Raise(paths.iter().map(|p| p.to_string()).collect())
+    }
+
+    #[test]
+    fn the_maker_is_asked_once_then_the_lead_then_the_tree_is_carded() {
+        let t0 = Utc::now();
+        let at = |min| t0 + Duration::minutes(min);
+        let trees = [tree("/w/a", Some("m"), Some("l"))];
+        let (steps, l) = plan(&trees, Ledger::default(), None, t0);
+        assert_eq!(steps, [ask("m", "/w/a", false)]);
+        let (steps, l) = plan(&trees, l, None, at(29));
+        assert!(steps.is_empty(), "not asked twice: {steps:?}");
+        let (steps, l) = plan(&trees, l, None, at(30));
+        assert_eq!(steps, [ask("l", "/w/a", true)]);
+        let (steps, l) = plan(&trees, l, None, at(60));
+        assert_eq!(steps, [raise(&["/w/a"])]);
+        let (steps, l) = plan(&trees, l, Some(&card("c1", &["/w/a"], None)), at(300));
+        assert!(steps.is_empty(), "the card stands: {steps:?}");
+        // Claimed or removed: forgotten, and its card goes.
+        let (steps, l) = plan(&[], l, Some(&card("c1", &["/w/a"], None)), at(301));
+        assert_eq!(steps, [Step::Withdraw("c1".into())]);
+        assert!(l.trees.is_empty());
+    }
+
+    #[test]
+    fn a_maker_who_is_gone_is_skipped_and_nobody_at_all_means_the_card() {
+        let now = Utc::now();
+        let trees = [
+            tree("/w/gone", None, Some("l")),
+            tree("/w/nobody", None, None),
+            tree("/w/self", Some("l"), Some("l")),
+        ];
+        let (steps, l) = plan(&trees, Ledger::default(), None, now);
+        assert_eq!(
+            steps,
+            [
+                ask("l", "/w/gone", true),
+                ask("l", "/w/self", false),
+                raise(&["/w/nobody"])
+            ]
+        );
+        // A lead who is the maker is not asked twice.
+        let (steps, l) = plan(&trees, l, None, now + Duration::minutes(30));
+        assert!(steps.is_empty(), "within the hour: {steps:?}");
+        assert_eq!(l.trees["/w/self"], Stage::Card { asked: true });
+    }
+
+    #[test]
+    fn a_new_tree_joins_the_one_card() {
+        let t0 = Utc::now();
+        let a = [tree("/w/a", None, None)];
+        let (_, l) = plan(&a, Ledger::default(), None, t0);
+        let both = [tree("/w/a", None, None), tree("/w/b", None, None)];
+        let open = card("c1", &["/w/a"], None);
+        let (steps, l) = plan(&both, l, Some(&open), t0 + Duration::minutes(5));
+        assert!(steps.is_empty(), "{steps:?}");
+        let (steps, l) = plan(&both, l, Some(&open), t0 + CARD_EVERY);
+        assert_eq!(
+            steps,
+            [Step::Withdraw("c1".into()), raise(&["/w/a", "/w/b"])]
+        );
+        let pending = Card {
+            pending: true,
+            open: false,
+            ..card("c2", &["/w/a"], None)
+        };
+        let (steps, _) = plan(&both, l, Some(&pending), t0 + Duration::days(1));
+        assert!(steps.is_empty(), "not under the operator's hand: {steps:?}");
+    }
+
+    #[test]
+    fn keep_is_not_asked_again_and_give_up_waits_a_day() {
+        let t0 = Utc::now();
+        let trees = [
+            tree("/w/a", None, None),
+            tree("/w/b", None, None),
+            tree("/w/c", None, None),
+        ];
+        let (_, l) = plan(&trees, Ledger::default(), None, t0);
+        let answered = card("c1", &["/w/a", "/w/b", "/w/c"], Some("Keep 1; give up 2"));
+        let (steps, l) = plan(&trees, l, Some(&answered), t0 + Duration::minutes(1));
+        assert_eq!(steps, [raise(&["/w/c"])], "the rest, at once");
+        assert_eq!(l.trees["/w/a"], Stage::Kept);
+        let (steps, l) = plan(&trees, l, Some(&answered), t0 + Duration::days(2));
+        assert_eq!(
+            steps,
+            [raise(&["/w/b", "/w/c"])],
+            "given up and still there"
+        );
+        assert_eq!(l.trees["/w/a"], Stage::Kept);
+    }
+
+    #[test]
+    fn a_kept_tree_that_left_the_list_is_still_kept_when_it_returns() {
+        let now = Utc::now();
+        let trees = [tree("/w/a", None, None)];
+        let mut kept = Ledger::default();
+        kept.trees.insert("/w/a".into(), Stage::Kept);
+        let (_, away) = plan(&[], kept, None, now);
+        let (steps, _) = plan(&trees, away, None, now);
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+
+    #[test]
+    fn a_kept_tree_is_forgotten_only_once_it_leaves_the_disk() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".git"), "gitdir: x").unwrap();
+        let here = d.path().to_str().unwrap().to_string();
+        let mut l = Ledger::default();
+        l.trees.insert(here.clone(), Stage::Kept);
+        l.trees.insert("/w/gone".into(), Stage::Kept);
+        l.trees
+            .insert("/w/carded".into(), Stage::Card { asked: true });
+        forget_gone(&mut l);
+        let left: Vec<&str> = l.trees.keys().map(String::as_str).collect();
+        let mut want = ["/w/carded", here.as_str()];
+        want.sort();
+        assert_eq!(left, want);
+    }
+
+    #[test]
+    fn the_message_names_the_host_the_tree_is_on() {
+        for lead in [false, true] {
+            let text = ask_text("/w/a", "box", lead);
+            assert!(text.contains("/w/a on host box "), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_tree_carded_with_nobody_to_ask_is_asked_about_once_somebody_is() {
+        let now = Utc::now();
+        let (_, l) = plan(&[tree("/w/a", None, None)], Ledger::default(), None, now);
+        let found = [tree("/w/a", None, Some("l"))];
+        let (steps, _) = plan(&found, l, Some(&card("c1", &["/w/a"], None)), now);
+        assert_eq!(steps, [ask("l", "/w/a", true), Step::Withdraw("c1".into())]);
+        // A card entry written before this field is one nobody was asked about.
+        let old: Stage = serde_json::from_str(r#"{"stage":"card"}"#).unwrap();
+        assert_eq!(old, Stage::Card { asked: false });
+    }
+
+    #[test]
+    fn an_answer_on_the_card_wins_over_an_asking_begun_since() {
+        let now = Utc::now();
+        let nobody = [tree("/w/a", None, None), tree("/w/b", None, None)];
+        let (_, l) = plan(&nobody, Ledger::default(), None, now);
+        let found = [tree("/w/a", None, Some("l")), tree("/w/b", Some("m"), None)];
+        let open = card("c1", &["/w/a", "/w/b"], None);
+        // Within the hour the card is still open, or its answer is held.
+        let pending = Card {
+            pending: true,
+            open: false,
+            ..open.clone()
+        };
+        let (steps, l) = plan(&found, l, Some(&pending), now);
+        assert_eq!(steps, [ask("l", "/w/a", true), ask("m", "/w/b", false)]);
+        let answered = card("c1", &["/w/a", "/w/b"], Some("keep 1; give up 2"));
+        let (_, l) = plan(&found, l, Some(&answered), now);
+        assert_eq!(l.trees["/w/a"], Stage::Kept);
+        assert_eq!(l.trees["/w/b"], Stage::GivenUp { at: now });
+    }
+
+    #[test]
+    fn the_makers_own_lead_comes_before_the_domain_lead_unless_it_is_the_root() {
+        const MAKER: &str = "agent:h/s/dv-1";
+        const OWN: &str = "agent:h/s/own";
+        const DOMAIN: &str = "agent:h/s/domain";
+        const ROOT: &str = "agent:h/s/root";
+        let role = |agent: &str, level, lead: Option<&str>, domain: Option<&str>| {
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(Into::into),
+                domain: domain.map(Into::into),
+            })
+        };
+        let lead_of_maker = |own: &str| {
+            let mut log: Vec<Known> = [MAKER, OWN, DOMAIN, ROOT]
+                .map(|agent| {
+                    Known::AgentUp(AgentUp {
+                        agent: agent.into(),
+                        host: "h".into(),
+                        kind: None,
+                        state: AgentState::Working,
+                        pane: None,
+                    })
+                })
+                .into();
+            log.extend([
+                role(ROOT, Level::RootCoordinator, None, None),
+                role(DOMAIN, Level::DomainLead, None, Some("o/r")),
+                role(MAKER, Level::Implementer, Some(own), None),
+            ]);
+            let mut s = State::default();
+            for (i, body) in log.into_iter().enumerate() {
+                s.apply(&event(&format!("e{i}"), 0, ActorKind::Host, body, None));
+            }
+            assert_eq!(s.coordinator(), Some(ROOT));
+            who(&s, "/w/dv-1", "/src/r", Utc::now()).1
+        };
+        assert_eq!(lead_of_maker(OWN).as_deref(), Some(OWN));
+        assert_eq!(lead_of_maker(ROOT).as_deref(), Some(DOMAIN));
+    }
+
+    #[test]
+    fn a_tree_in_use_is_on_no_card() {
+        let now = Utc::now();
+        let mut used = tree("/w/a", None, None);
+        used.busy = true;
+        let (steps, l) = plan(std::slice::from_ref(&used), Ledger::default(), None, now);
+        assert!(steps.is_empty(), "{steps:?}");
+        // Quiet again: carded. In use again: the open card goes at once.
+        let quiet = [tree("/w/a", None, None)];
+        let (steps, l) = plan(&quiet, l, None, now);
+        assert_eq!(steps, [raise(&["/w/a"])]);
+        let open = card("c1", &["/w/a"], None);
+        let (steps, _) = plan(std::slice::from_ref(&used), l, Some(&open), now);
+        assert_eq!(steps, [Step::Withdraw("c1".into())]);
+    }
+
+    #[test]
+    fn a_shell_alone_does_not_make_a_quiet_tree_busy() {
+        let now = Utc::now();
+        let body = serde_json::json!({
+            "host": "h", "path": "/w/a", "repo": "/src/r", "head": "a", "unpushed": 0,
+            "dirty": 0, "files": [], "last_commit": "2026-01-01T00:00:00Z",
+        });
+        let mut s = State::default();
+        let state = Known::WorktreeState(serde_json::from_value(body).unwrap());
+        s.apply(&event("t", 0, ActorKind::Host, state, None));
+        let w = s.worktrees.values().next().unwrap().clone();
+        let later = w.since + QUIET_FOR;
+        assert!(busy(&s, &w, w.since), "changed just now");
+        assert!(!busy(&s, &w, later));
+        let procs = |names: &[&str]| crate::state::Procs {
+            procs: crate::event::WorktreeProcs {
+                host: "h".into(),
+                path: "/w/a".into(),
+                procs: 1,
+                rss_kb: 1,
+                cpu_pct: 0,
+                names: names.iter().map(|n| n.to_string()).collect(),
+                pids: vec![],
+                orphaned: false,
+                read_at: None,
+            },
+            ts: now,
+        };
+        let key = crate::state::worktree_key("h", "/w/a");
+        s.worktree_procs.insert(key.clone(), procs(&["-zsh", "sh"]));
+        assert!(!busy(&s, &w, later), "shells only");
+        s.worktree_procs.insert(key, procs(&["sh", "sleep"]));
+        assert!(busy(&s, &w, later));
+    }
+
+    #[test]
+    fn a_give_up_is_the_asked_ones_the_roots_or_the_operators() {
+        let now = Utc::now();
+        let lead = Stage::Lead {
+            to: "l".into(),
+            at: now,
+        };
+        let ok = |stage: &Stage, caller| gives_up(Some(stage), caller, Some("root")).is_ok();
+        assert!(ok(&lead, Some("l")));
+        assert!(ok(&lead, Some("root")));
+        assert!(!ok(&lead, Some("other")));
+        assert!(!ok(&lead, None));
+        let card = Stage::Card { asked: true };
+        assert!(ok(&card, Some("root")));
+        assert!(!ok(&card, Some("l")));
+        assert!(ok(&Stage::GivenUp { at: now }, None));
+        assert!(!ok(&Stage::Kept, Some("root")));
+        assert!(gives_up(None, Some("root"), Some("root")).is_err());
+        assert!(
+            gives_up(Some(&card), None, None).is_err(),
+            "nobody is no root"
+        );
+    }
+
+    #[test]
+    fn a_give_up_takes_no_unsaved_or_unpushed_work() {
+        let d = tempfile::tempdir().unwrap();
+        let tree = d.path().join("t");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&tree)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        std::fs::create_dir(&tree).unwrap();
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "a"]);
+        assert!(clean_and_pushed(&tree).is_err(), "no remote has it");
+        git(&["update-ref", "refs/remotes/origin/a", "HEAD"]);
+        assert_eq!(clean_and_pushed(&tree), Ok(()));
+        std::fs::write(tree.join("x"), "x").unwrap();
+        assert!(clean_and_pushed(&tree).is_err(), "an untracked file");
+    }
+
+    /// A clean, pushed, detached tree nobody owns, and the state host `h` scanned it into.
+    fn nobodys_tree() -> (tempfile::TempDir, PathBuf, String, State) {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        let co = root.join("co");
+        let tree = root.join("t").display().to_string();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&co)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        std::fs::create_dir(&co).unwrap();
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "a"]);
+        git(&["update-ref", "refs/remotes/origin/a", "HEAD"]);
+        git(&["worktree", "add", "-q", "--detach", &tree]);
+        let body = serde_json::json!({
+            "host": "h", "path": tree, "repo": co, "head": "a", "unpushed": 0, "dirty": 0,
+            "files": [], "last_commit": "2026-01-01T00:00:00Z",
+        });
+        let body = Known::WorktreeState(serde_json::from_value(body).unwrap());
+        let mut s = State::default();
+        s.apply(&event("t", 0, ActorKind::Host, body, None));
+        (d, root, tree, s)
+    }
+
+    #[test]
+    fn a_give_up_needs_the_record_and_a_tree_that_still_has_no_owner() {
+        let (_d, root, tree, s) = nobodys_tree();
+        let may = || may_give_up(&s, "h", &root, &tree, None);
+        let why = may().unwrap_err();
+        assert!(why.contains("ownerless.json"), "{why}");
+        let mut ledger = Ledger::default();
+        ledger
+            .trees
+            .insert(tree.clone(), Stage::GivenUp { at: Utc::now() });
+        let text = serde_json::to_string(&ledger).unwrap();
+        std::fs::write(root.join("ownerless.json"), text).unwrap();
+        assert_eq!(may(), Ok(()));
+        let gitdir = crate::scan::worktree_gitdir(&tree).unwrap();
+        std::fs::write(gitdir.join(crate::scan::SPAWN_MARK), "agent:h/s/dv-1").unwrap();
+        let why = may().unwrap_err();
+        assert!(why.contains("has an owner now"), "{why}");
+    }
+
+    /// #1830: a request from another host is carried out on the same record, for the asker the
+    /// event names, and not once it is old.
+    #[tokio::test]
+    async fn a_give_up_asked_through_the_hub_is_checked_against_the_asker() {
+        let (_d, root, tree, s) = nobodys_tree();
+        let mut ledger = Ledger::default();
+        let asked = Stage::Lead {
+            to: "agent:other/s/lead".into(),
+            at: Utc::now(),
+        };
+        ledger.trees.insert(tree.clone(), asked);
+        let text = serde_json::to_string(&ledger).unwrap();
+        std::fs::write(root.join("ownerless.json"), text).unwrap();
+        let now = Utc::now();
+        let ask = |by: &str, since| Giveup {
+            request: crate::event::GiveupRequested {
+                host: "h".into(),
+                path: tree.clone(),
+            },
+            by: by.into(),
+            by_kind: ActorKind::Agent,
+            since,
+            result: None,
+        };
+        for (g, why) in [
+            (ask("agent:other/s/dv-1", now), "only the one asked"),
+            (
+                ask("agent:other/s/lead", now - GIVEUP_WAIT * 2),
+                "too long ago",
+            ),
+        ] {
+            let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
+            assert!(!ok && text.contains(why), "{text}");
+            assert!(Path::new(&tree).exists());
+        }
+        let g = ask("agent:other/s/lead", now);
+        let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
+        assert!(ok, "{text}");
+        assert!(!Path::new(&tree).exists(), "{text}");
+        let (ok, text) = answer_giveup(&s, &g, &root, None, None, now).await;
+        assert!(ok && text.ends_with("is gone"), "{text}");
+    }
+
+    /// #1830, #2348: a give-up of a tree a killed gate left takes it, and says the last commit.
+    /// Work beside the deletions, or a process inside, keeps every file.
+    #[tokio::test]
+    async fn a_give_up_takes_a_killed_gates_tree_and_no_work_with_it() {
+        use crate::sweep::deletions::tests::{ago, git_at, kill_gate, put};
+        let (_d, root, tree, s) = nobodys_tree();
+        let at = Path::new(&tree);
+        let old = ago(7200);
+        std::fs::write(
+            at.join(".gitignore"),
+            "node_modules/\ntarget/\n.expo/\ngen/\n",
+        )
+        .unwrap();
+        put(at, "src/a");
+        put(at, "app/b");
+        git_at(at, old, &["add", "-A"]);
+        git_at(at, old, &["commit", "-q", "-m", "work"]);
+        git_at(at, old, &["update-ref", "refs/remotes/origin/a", "HEAD"]);
+        kill_gate(at);
+        let mut ledger = Ledger::default();
+        let given = Stage::GivenUp { at: Utc::now() };
+        ledger.trees.insert(tree.clone(), given);
+        let text = serde_json::to_string(&ledger).unwrap();
+        std::fs::write(root.join("ownerless.json"), text).unwrap();
+        let go = || give_up(&s, "h", &root, None, None, &tree, None);
+
+        // Locked by somebody: refused before anything is written.
+        let co = root.join("co");
+        git_at(&co, old, &["worktree", "lock", &tree]);
+        let (ok, text) = go().await;
+        assert!(!ok, "{text}");
+        assert!(at.join("node_modules/m/i.js").exists() && !at.join("src/a").exists());
+        git_at(&co, old, &["worktree", "unlock", &tree]);
+
+        put(at, "notes.md");
+        let (ok, text) = go().await;
+        assert!(!ok, "{text}");
+        assert!(at.join("node_modules/m/i.js").exists() && !at.join("src/a").exists());
+        std::fs::remove_file(at.join("notes.md")).unwrap();
+
+        let mut inside = tokio::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(at.join("node_modules"))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (ok, text) = go().await;
+        assert!(!ok, "{text}");
+        assert!(at.join("node_modules/m/i.js").exists());
+        inside.kill().await.unwrap();
+
+        let (ok, text) = go().await;
+        assert!(ok, "{text}");
+        assert!(!at.exists(), "{text}");
+        assert!(
+            text.contains("last commit ") && text.contains(&tree),
+            "{text}"
+        );
+    }
+
+    /// Two herdr sessions of one machine are two host agents under one host name: both take a
+    /// request up, the one that refuses holds its answer back, and drops it once the other's is
+    /// in. A request of another host is taken by neither.
+    #[test]
+    fn a_give_up_is_taken_up_once_by_each_host_agent_of_its_host_until_answered() {
+        let now = Utc::now();
+        let mut s = State::default();
+        for (id, host) in [("here", "h"), ("there", "other")] {
+            let request = crate::event::GiveupRequested {
+                host: host.into(),
+                path: "/w/a".into(),
+            };
+            let g = Giveup {
+                request,
+                by: "agent:x/s/lead".into(),
+                by_kind: ActorKind::Agent,
+                since: now,
+                result: None,
+            };
+            s.giveups.insert(id.into(), g);
+        }
+        let due = |s: &State, taken: &mut Taken, at| -> Vec<(String, Option<String>)> {
+            let all = due_giveups(s, "h", taken, at);
+            all.into_iter().map(|(id, _, held)| (id, held)).collect()
+        };
+        let (mut a, mut b) = (Taken::new(), Taken::new());
+        for taken in [&mut a, &mut b] {
+            assert_eq!(due(&s, taken, now), [("here".to_string(), None)]);
+        }
+        b.insert("here".into(), Some((now, "not my pane".into())));
+        assert_eq!(due(&s, &mut b, now), []);
+        let later = now + HOLD_REFUSAL;
+        let held = Some("not my pane".to_string());
+        assert_eq!(due(&s, &mut b, later), [("here".to_string(), held)]);
+        s.giveups.get_mut("here").unwrap().result = Some(GiveupResult {
+            ok: true,
+            text: "retired".into(),
+        });
+        assert_eq!(due(&s, &mut b, later), []);
+        assert!(b.is_empty(), "an answered request is forgotten");
+
+        // A held refusal of a tree that is gone by then says so.
+        assert_eq!(after_hold("/", "why".into()), (false, "why".into()));
+        assert!(after_hold("/no/such/tree", "why".into()).0);
+    }
+
+    /// #1830: the operator's answer on the card lets the tree go before the host's pass has
+    /// written it down; a `keep` holds it.
+    #[test]
+    fn a_give_up_counts_a_card_answer_the_pass_has_not_applied() {
+        let (_d, root, tree, mut s) = nobodys_tree();
+        let mut ledger = Ledger::default();
+        ledger
+            .trees
+            .insert(tree.clone(), Stage::Card { asked: true });
+        let text = serde_json::to_string(&ledger).unwrap();
+        std::fs::write(root.join("ownerless.json"), text).unwrap();
+        let question = format!("Keep or give up:\n1. {tree} | 1 MB");
+        let answered = |s: &mut State, at: i64, answer: &str| {
+            let raised = Known::AskRaised(
+                serde_json::from_value(serde_json::json!({
+                    "question": question, "cause": cause("h"),
+                }))
+                .unwrap(),
+            );
+            let mut ask = event("card", at, ActorKind::Host, raised, None);
+            ask.id = format!("card-{at}");
+            s.apply(&ask);
+            let body = serde_json::json!({ "answer": answer, "msg": "m" });
+            let body = Known::AskAnswered(serde_json::from_value(body).unwrap());
+            let re = format!("card-{at}");
+            s.apply(&event("said", at + 1, ActorKind::Human, body, Some(&re)));
+        };
+        let may = |s: &State| may_give_up(s, "h", &root, &tree, None);
+        let why = may(&s).unwrap_err();
+        assert!(
+            why.contains("card with no answer") && why.contains("--as is not read"),
+            "{why}"
+        );
+        answered(&mut s, 1, "give up all");
+        assert_eq!(may(&s), Ok(()));
+        answered(&mut s, 10, "keep 1");
+        assert!(may(&s).unwrap_err().contains("kept it"));
+    }
+
+    #[test]
+    fn answers_name_trees_by_their_number() {
+        let l: Vec<String> = ["/w/a", "/w/b"].map(String::from).into();
+        let all = |keep| vec![("/w/a".to_string(), keep), ("/w/b".to_string(), keep)];
+        assert_eq!(verdicts("keep all", &l), all(true));
+        assert_eq!(verdicts("give up 1, 2", &l), all(false));
+        assert!(verdicts("keep 3; keep 0; look later", &l).is_empty());
+        let one = |a: bool, b: bool| vec![("/w/a".to_string(), a), ("/w/b".to_string(), b)];
+        assert_eq!(verdicts("keep 1, give up 2", &l), one(true, false));
+        assert_eq!(verdicts("Keep 1 and give up 2.", &l), one(true, false));
+        assert_eq!(verdicts("give up 1, keep 2", &l), one(false, true));
+        for nothing in [
+            "keep all except 2",
+            "do not keep 1",
+            "keep 1, not give up 2",
+            "give up",
+            "keep 1; give up 1",
+        ] {
+            assert!(verdicts(nothing, &l).is_empty(), "{nothing}");
+        }
+        assert_eq!(
+            verdicts("keep all; give up 2", &l),
+            [("/w/a".to_string(), true)],
+            "2 is said both ways"
+        );
+    }
+
+    fn event(id: &str, mins: i64, kind: ActorKind, body: Known, re: Option<&str>) -> Event {
+        let actor = Actor {
+            kind,
+            id: "host:h".into(),
+        };
+        let mut e = Envelope::new(actor, "p", body);
+        if let Some(re) = re {
+            e = e.re(re);
+        }
+        e.id = id.into();
+        e.ts = DateTime::from_timestamp(1_000_000 + mins * 60, 0).unwrap();
+        e.into_event()
+    }
+
+    #[test]
+    fn the_card_read_back_is_this_hosts_latest_with_the_trees_it_was_written_with() {
+        let paths: Vec<String> = ["/w/a b", "/w/c"].map(String::from).into();
+        let text = question(&State::default(), "h", &paths, &[(1, true), (1, false)]);
+        assert_eq!(listed(&text), paths, "{text}");
+
+        let mut s = State::default();
+        let raised = |id: &str, mins, host: &str| {
+            let body = Known::AskRaised(AskRaised {
+                question: text.clone(),
+                cause: Some(cause(host)),
+                options: options(2),
+                recommendation: None,
+                context: None,
+                note_options: vec![],
+                not_urgent: false,
+                lead: None,
+                reference: None,
+                rule: None,
+                why: None,
+                addressee: None,
+                passes: vec![],
+            });
+            event(id, mins, ActorKind::Host, body, None)
+        };
+        assert_eq!(card_of(&s, "h"), None);
+        s.apply(&raised("c1", 0, "h"));
+        s.apply(&raised("c2", 1, "h"));
+        s.apply(&raised("x1", 2, "other"));
+        let got = card_of(&s, "h").unwrap();
+        assert_eq!(
+            (got.id.as_str(), got.open, got.pending),
+            ("c2", true, false)
+        );
+        assert_eq!(got.answer, None);
+
+        let held = Known::AnswerHeld(AnswerHeld {
+            answer: "keep all".into(),
+            approve: false,
+            replaces: None,
+            press: "p".into(),
+            until: Utc::now(),
+            avoidable: None,
+        });
+        s.apply(&event("h1", 3, ActorKind::Human, held, Some("c2")));
+        let got = card_of(&s, "h").unwrap();
+        assert_eq!((got.open, got.pending), (false, true));
+
+        let answered = Known::AskAnswered(AskAnswered {
+            answer: "keep all".into(),
+            approve: false,
+            approves: None,
+            msg: "m".into(),
+            avoidable: None,
+        });
+        s.apply(&event("a1", 4, ActorKind::Human, answered, Some("c2")));
+        let got = card_of(&s, "h").unwrap();
+        assert_eq!((got.open, got.pending), (false, false));
+        assert_eq!(got.answer.as_deref(), Some("keep all"));
+    }
+
+    #[test]
+    fn a_maker_is_asked_only_while_up_and_the_lead_either_way() {
+        const MAKER: &str = "agent:h/s/dv-1";
+        const LEAD: &str = "agent:h/s/lead";
+        let up = |agent: &str| {
+            Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Working,
+                pane: None,
+            })
+        };
+        let role = Known::AgentRole(AgentRole {
+            agent: MAKER.into(),
+            level: Some(Level::Implementer),
+            lead: Some(LEAD.into()),
+            domain: None,
+        });
+        let mut s = State::default();
+        for (i, body) in [up(MAKER), up(LEAD), role].into_iter().enumerate() {
+            s.apply(&event(&format!("e{i}"), 0, ActorKind::Host, body, None));
+        }
+        let lead = Some(LEAD.to_string());
+        let ask = |s: &State, dir: &str| who(s, &format!("/w/{dir}"), "/src/r", Utc::now());
+        assert_eq!(ask(&s, "shots-dv-1"), (Some(MAKER.into()), lead.clone()));
+        assert_eq!(ask(&s, "unnamed"), (None, None));
+        let down = Known::AgentDown(AgentDown {
+            agent: MAKER.into(),
+            reason: None,
+            session: None,
+        });
+        s.apply(&event("d", 1, ActorKind::Host, down, None));
+        assert_eq!(ask(&s, "shots-dv-1"), (None, lead.clone()));
+        // Its name now.
+        s.renamed.insert(MAKER.into(), LEAD.into());
+        assert_eq!(ask(&s, "shots-dv-1").0, lead);
+    }
+
+    #[test]
+    fn a_gone_maker_is_followed_by_the_repositorys_domain_lead() {
+        const OLD: &str = "agent:h/s/o-r-lead";
+        const OTHER: &str = "agent:h/s/o-r";
+        const NEW: &str = "agent:h/s/r";
+        let role = |agent: &str, level| {
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: None,
+                domain: Some("o/r".into()),
+            })
+        };
+        let up = |agent: &str| {
+            Known::AgentUp(AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Working,
+                pane: None,
+            })
+        };
+        let mut s = State::default();
+        let down = Known::AgentDown(AgentDown {
+            agent: OLD.into(),
+            reason: None,
+            session: None,
+        });
+        let log = [
+            up(OTHER),
+            up(OLD),
+            down,
+            up(NEW),
+            role(NEW, Level::DomainLead),
+        ];
+        for (i, body) in log.into_iter().enumerate() {
+            s.apply(&event(&format!("e{i}"), 0, ActorKind::Host, body, None));
+        }
+        // `o-r-lead` is that agent's own name, though `o-r` claims it too.
+        assert_eq!(maker_of(&s, "/w/o-r-lead").as_deref(), Some(OLD));
+        assert_eq!(
+            who(&s, "/w/o-r-lead", "/src/r", Utc::now()),
+            (None, Some(NEW.into()))
+        );
+        assert_eq!(
+            who(&s, "/w/unnamed", "/src/r", Utc::now()),
+            (None, Some(NEW.into()))
+        );
+        assert_eq!(who(&s, "/w/unnamed", "/src/else", Utc::now()), (None, None));
+    }
+
+    #[test]
+    fn a_new_tree_waits_for_its_mark_and_a_known_one_does_not() {
+        let d = tempfile::tempdir().unwrap();
+        let gitdir = d.path().join("gitdir");
+        std::fs::create_dir_all(&gitdir).unwrap();
+        std::fs::write(
+            d.path().join(".git"),
+            format!("gitdir: {}", gitdir.display()),
+        )
+        .unwrap();
+        let tree = d.path().to_str().unwrap();
+        let made = crate::sweep::made_at(tree).unwrap();
+        assert!(!settled(tree, false, made + SETTLE - Wait::from_secs(1)));
+        assert!(settled(tree, false, made + SETTLE));
+        assert!(settled(tree, true, made));
+    }
+
+    /// #1970: of a checkout's ownerless trees, the gate's own two are asked about by nobody. A
+    /// tree that only has such a name, or that begins with one, is asked about as any other. A
+    /// real checkout as the scan reads it, under a link, as macOS spells its temp folder.
+    #[tokio::test]
+    async fn the_merge_gates_own_trees_are_not_asked_about() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("real"), d.path().join("link")).unwrap();
+        let root = d.path().join("real").canonicalize().unwrap();
+        let repo = root.join("co");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let ran = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "git {args:?}: {ran:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        for name in [
+            "merge-gate.result",
+            "merge-gate.replay",
+            "merge-gate.result-mine",
+            "else/merge-gate.result",
+            "mine",
+        ] {
+            let path = root.join(name).display().to_string();
+            git(&["worktree", "add", "-q", "--detach", &path]);
+        }
+        let mut s = State::default();
+        let seen = crate::scan::worktrees("h", repo.to_str().unwrap(), None).await;
+        let seen = seen.map(|s| s.states);
+        for (i, w) in seen.unwrap().into_iter().enumerate() {
+            let body = Known::WorktreeState(w);
+            s.apply(&event(&format!("t{i}"), 0, ActorKind::Host, body, None));
+        }
+        let mut asked: Vec<&str> = asked_about(&s, "h")
+            .iter()
+            .filter_map(|w| w.state.path.strip_prefix(root.to_str()?))
+            .collect();
+        asked.sort_unstable();
+        assert_eq!(
+            asked,
+            [
+                "/else/merge-gate.result",
+                "/merge-gate.result-mine",
+                "/mine"
+            ]
+        );
+        // A checkout connected by another spelling is the same checkout.
+        assert!(crate::merge::is_gate_tree(
+            d.path().join("link/co").to_str().unwrap(),
+            root.join("merge-gate.replay").to_str().unwrap(),
+        ));
+        // The script makes the trees the pass leaves alone.
+        let script = include_str!("../scripts/merge-gate.sh");
+        for path in ["/merge-gate.result\"", "/merge-gate.replay\""] {
+            assert!(script.contains(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_move_the_table_does_not_list_is_refused() {
+        let now = Utc::now();
+        let lead = Stage::Lead {
+            to: "l".into(),
+            at: now,
+        };
+        assert!(may(None, &lead));
+        assert!(!may(Some(&Stage::Card { asked: true }), &lead));
+        assert!(may(Some(&Stage::Card { asked: false }), &lead));
+        assert!(!may(Some(&Stage::Kept), &Stage::Card { asked: true }));
+        assert!(!may(None, &Stage::Kept));
+    }
+}

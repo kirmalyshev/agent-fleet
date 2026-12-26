@@ -120,11 +120,19 @@ pub fn replay(db: &Path, since_ms: u64, against: &Path) -> Result<usize> {
     Store::open_readonly(db)?
         .snapshot_into(&copy)
         .context("copy the log")?;
-    let mine = fold(&copy, since_ms)?;
-    let out = Command::new(against)
-        .args(["api", "fold", "--since-ms", &since_ms.to_string()])
-        .arg(&copy)
-        .output()
+    // The two folds take as long as each other and share nothing: they run side by side.
+    let (mine, out) = std::thread::scope(|s| {
+        let theirs = s.spawn(|| {
+            Command::new(against)
+                .args(["api", "fold", "--since-ms", &since_ms.to_string()])
+                .arg(&copy)
+                .output()
+        });
+        (fold(&copy, since_ms), theirs.join())
+    });
+    let mine = mine?;
+    let out = out
+        .map_err(|_| anyhow::anyhow!("the thread running {} panicked", against.display()))?
         .with_context(|| format!("run {}", against.display()))?;
     ensure!(
         out.status.success(),
