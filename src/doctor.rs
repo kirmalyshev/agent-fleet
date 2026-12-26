@@ -169,7 +169,7 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
 pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
     match crate::seat::read(data_dir) {
         crate::seat::Read::Unreadable(why) => vec![finding(
-            "seat",
+            "coordinator-seat",
             "coordinator",
             format!(
                 "{why}. The fleet starts and ends nothing for the coordinator while this file \
@@ -782,9 +782,12 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
             let b = crate::tmpdir::size(&ae.path());
             if b > 0 {
                 let up = if s.agents.contains_key(&id) {
-                    ""
+                    String::new()
+                } else if let Some(until) = s.agents.lost_until(&id, chrono::Utc::now()) {
+                    // Nobody is asked to delete it (#2215).
+                    format!("; kept until {} for its return", until.format("%F %R UTC"))
                 } else {
-                    "; no agent up"
+                    "; no agent up".into()
                 };
                 let detail = format!("{} in {}{up}", mb(b / 1024), ae.path().display());
                 out.push(finding("tmp", &id, detail));
@@ -2810,6 +2813,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if let Some(why) = &h.mux_down {
             out.push(finding("host", name, why.clone()));
         }
+        if let Some(why) = &h.away {
+            out.push(finding("away", name, why.clone()));
+        }
     }
     // Hosts that reported lately and missed an update they could take. That they run different
     // builds says nothing by itself: a macOS host follows only published ones (#1751), and
@@ -3970,6 +3976,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -4030,6 +4037,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4110,6 +4118,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
@@ -4175,6 +4184,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -4257,6 +4267,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
@@ -4320,6 +4331,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4938,6 +4950,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: since.map(|m| now - Duration::minutes(m)),
@@ -5018,6 +5031,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
@@ -5104,6 +5118,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
@@ -6798,6 +6813,7 @@ mod tests {
                 }),
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,

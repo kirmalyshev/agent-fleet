@@ -1296,6 +1296,13 @@ queued spawn waits (`spawn --queued` exits 69), and a fresh reviewer goes elsewh
 is otherwise up: its agents, tasks, leads and locks are judged as before. `ps` and `state` show
 the sentence, and `doctor` lists it as a `host` finding; nothing is told and no card is raised.
 
+A host whose coordinator sits in a T3 Code chat (#2227) adds `{kind: "away", subject:
+"coordinator"}` to a report while it has not read the chat for ten minutes. Its text says which of
+two: no answer (open T3 Code), or an answer that refuses, or no token to ask with (renew it). The hub folds it into
+the host's `away`; a report without it clears it. `ps` shows the sentence in the host's row,
+`doctor` and the board as an `away` finding. It changes nothing else: cards reach the board and
+no spawn is refused.
+
 - `agent.list` gives `agent.up` for every agent, or `agent.seen` for one this host process
   still holds in that pane and the hub's own state has up there with the same program (its
   session). Without the hub's word it is `agent.up`, so an agent the hub lost comes back. A host
@@ -2547,6 +2554,12 @@ also drops the session's live context size (the last request's input,
 `total_input_tokens` is the session's cumulative input, so neither is read, #458) into `claude-context/<agent>.json` in the instance's data
 dir, keyed by the pane's agent id so a rotation under the same name replaces its own snapshot.
 The snapshot keeps `used_percentage` too, when the program says it.
+
+Beside it, `claude-context/<agent>.session` holds `session_id`, the pid of the nearest agent
+program above the hook, and when it was written (#2215): written with no tokens too, so a
+`/clear` moves it before the first answer, and again after a minute. Where herdr names no
+session, the start record takes this one, and only if that pid is the pane's program, the file
+was written after that program started and within 10 min. It is removed with the start record.
 
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it
