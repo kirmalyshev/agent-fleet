@@ -592,6 +592,7 @@ mod tests {
             "lead.stopped",
             "task.created",
             "task.renamed",
+            "task.assessed",
             "task.assigned",
             "task.unassigned",
             "task.state",

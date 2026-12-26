@@ -30,6 +30,8 @@ export function App({onAppearance}: {onAppearance: (mode: 'light' | 'dark') => v
 
   useEffect(() => {
     const onHashChange = () => {
+      // A one-time sign-in link opened over the board: only a load of the page takes its code.
+      if (new URLSearchParams(location.hash.slice(1)).has('code')) return location.reload();
       const next = takeAddress();
       setAddress(next);
       if (next.token) {
