@@ -166,7 +166,7 @@ installers goes there.
 | `src/host/presence.rs` | The host's presence: each herdr pane's agent coming up (`agent_up`, a birth or a resume), listed, back at its shell (and its lead told), adopted, renamed (`RENAME_RETRY`) and going down, with its hand-over; the sessions each agent ran (`sessions.json`); and the inventory, the pane watch, `observe` and the presence loop that feed them. |
 | `src/host/quota.rs` | The host's quota: each program's usage read on the quota tick (`QUOTA_EVERY`) from where its own file says (`Account::quota`: the newest file it writes, renewed by a run of it (devin), or a probe run off the loop (agy), keeping a killed probe's partial output); the balance of each key; each profile's Claude account, `claude_account_sources`; each published when it changed (`Quotas`); and the coordinator's rotation on the same tick (`rotate_once`: the nudge, a dead child's finish, a failure the record never heard). |
 | `src/host/ran.rs` | The multiplexer server each agent was last seen running under (`ran-under.json`): a pane back at its shell under another server is a lost agent (#2215). |
-| `src/host/comeback.rs` | #2215: who was up under the multiplexer's server, on disk; what is logged when another one answers. Starts nothing. |
+| `src/host/comeback.rs` | #2215: who was up under the multiplexer's server and what each held (`mux-up.json`); the list of those to come back when another one answers (`return.json`) and what is logged of it. Starts nothing. |
 | `src/host/starts.rs` | The host's side of the start record: kept right on each scan, and made for an agent already up that is proved the fleet's. |
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
 | `src/host/restart/right.rs` | #2215: putting a bare program right after a loss: the proof, the wait for rest, the shell set up again, the starts. |
@@ -184,6 +184,7 @@ installers goes there.
 | `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |
 | `src/restart.rs` | A restart's parts with no I/O: its phases and transition table, the arguments a session is resumed with. |
 | `src/comeback.rs` | #2215: who comes back after the multiplexer's server ended, how and in what order: one table over what is known of each agent; no I/O. |
+| `src/returns.rs` | #2215: where each agent stands on its way back: one state per agent, the one table of moves, the list made anew after another crash; no I/O. |
 | `src/right.rs` | #2215: where one bare program's recovery is (its stages and table) and the arguments it is started with again; no I/O. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
 | `src/daemon_log.rs` | The hub's and the host's own log file: fd 1 and 2 on it, the thread that shows new lines on the old output, the one that keeps it at its limit, and the hand-back before an exec. |
@@ -196,7 +197,7 @@ installers goes there.
 | `src/cmdline.rs` | Command lines: a word quoted for a shell, a line cut for a notice, the end of an output (`tail`), a word found in a text, the path of this program to start it again, the commit it was built from. |
 | `src/lock.rs` | File locks between programs of this machine: taken at once, within a time limit, or waited for. |
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
-| `src/forge/onedev.rs` | A OneDev server over its REST API: reads only, the token from its file, to that server alone. Its tests answer as a real server did. |
+| `src/forge/onedev.rs` | A OneDev server over its REST API: the reads, and in `onedev/writes.rs` a pull request and a comment; the token from its file, to that server alone. Its tests answer as a real server did. |
 | `src/forge/open.rs` | Pull requests and their checks, as every forge's answer is read into. |
 | `src/forge/reads.rs` | What a merge asks a forge before it writes (`Via`: the program and its time limit); GitHub's answers are in `src/forge/github/reads.rs`, its `gh` with exit codes and a 404 in `src/forge/github/answer.rs`. |
 | `src/forge/writes.rs` | What a merge writes to a forge, each read back when it failed; GitHub's side is `src/forge/github/writes.rs`. |

@@ -10,7 +10,10 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-use super::made::{Made, MadePane, Proven, Role, Stands, close, read, reusable, stands};
+use super::made::{
+    Made, MadePane, Proven, Role, Stands, close, ended_since, note_host_ended, read, reusable,
+    stands, tmux_server,
+};
 use super::run::{self, Agreed, Journal, Step};
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
@@ -20,7 +23,7 @@ use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::cmdline::sh_quote;
 use crate::fleet_config::FleetConfig;
-use crate::fleet_config::{self, MuxKind};
+use crate::fleet_config::{self, MuxKind, host_runs};
 use crate::mux::{self, Mux, herdr_call};
 use crate::platform::UserServices;
 use crate::program::Program;
@@ -49,6 +52,21 @@ const ROLE_WAIT: Duration = Duration::from_secs(90);
 /// Longer for a person who may first have to answer the program's own question.
 const ROLE_WAIT_PERSON: Duration = Duration::from_secs(300);
 const PROGRAM_WAIT: Duration = Duration::from_secs(20);
+/// [`ROLE_WAIT`], or the shorter wait a test sets.
+fn role_wait() -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_ROLE_WAIT_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    set.map_or(ROLE_WAIT, Duration::from_secs)
+}
+
+/// One `host.health` interval and a little: a host that runs has reported within it.
+fn report_gap() -> Duration {
+    let every = crate::stats::health_every();
+    every + every / 4
+}
+/// How long the host gets to start the coordinator; `spawn` itself waits for as long as its
+/// request lives, a quarter of an hour.
+const SPAWN_WAIT: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_millis(500);
 
 fn say(line: Line) {
@@ -326,6 +344,7 @@ impl Panes {
             program: None,
             ..made
         });
+        self.note_server().await;
         self.made.save(&self.data_dir)?;
         for line in lines {
             herdr_call(
@@ -363,6 +382,39 @@ impl Panes {
         made.program = found;
         self.made.put(made);
         self.made.save(&self.data_dir)
+    }
+
+    /// Records which tmux server the panes are in: `--remove` lets only that one end.
+    async fn note_server(&mut self) {
+        if self.socket.is_none() {
+            self.made.tmux = tmux_server(&self.mux).await;
+        }
+    }
+
+    /// Records the pane the host opened for the coordinator `id`, which runs `name`. Without it
+    /// `--remove` would not know the coordinator for its own.
+    async fn note_opened(&mut self, ctx: &Ctx, id: &str, name: &str, wait: Duration) -> Result<()> {
+        let found = until(wait, async || {
+            let pane = state(ctx).await?.agents.get(id)?.pane.clone()?;
+            let now = read(&self.mux, &pane).await.ok()??;
+            let program = child_named(&now, name)?;
+            Some(MadePane {
+                role: Role::Coordinator,
+                pane,
+                workspace: now.window.clone().unwrap_or_default(),
+                shell: now.shell,
+                program: Some(program),
+            })
+        })
+        .await;
+        match found {
+            Some(made) => {
+                self.made.put(made);
+                self.note_server().await;
+                self.made.save(&self.data_dir)
+            }
+            None => Ok(()),
+        }
     }
 
     fn running(&self, role: Role) -> bool {
@@ -426,6 +478,17 @@ fn command_line(ctx: &Ctx, args: &[&str]) -> Result<String> {
 
 /// `agent-fleet <args>` run here, for a step that has its own command.
 fn run_own(ctx: &Ctx, cwd: &Path, socket: Option<&Path>, args: &[&str]) -> Result<()> {
+    run_own_within(Duration::MAX, ctx, cwd, socket, args)
+}
+
+/// [`run_own`], ended when it has given no answer within `limit`.
+fn run_own_within(
+    limit: Duration,
+    ctx: &Ctx,
+    cwd: &Path,
+    socket: Option<&Path>,
+    args: &[&str],
+) -> Result<()> {
     let mut c = Command::new(own_program()?);
     if ctx.cli.instance != DEFAULT_INSTANCE {
         c.args(["--instance", &ctx.cli.instance]);
@@ -434,7 +497,23 @@ fn run_own(ctx: &Ctx, cwd: &Path, socket: Option<&Path>, args: &[&str]) -> Resul
     if let Some(s) = socket {
         c.env("HERDR_SOCKET_PATH", s);
     }
-    let out = c.output().context("run agent-fleet")?;
+    let mut child = c
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("run agent-fleet")?;
+    let start = std::time::Instant::now();
+    // What these print of a failure is far under a pipe's size, so none waits for a reader.
+    while child.try_wait().context("wait for agent-fleet")?.is_none() {
+        if start.elapsed() >= limit {
+            // The child started above; its end is waited for below.
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("it gave no answer in {} s", limit.as_secs());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let out = child.wait_with_output().context("read agent-fleet")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -892,16 +971,114 @@ fn recent(ts: DateTime<Utc>) -> bool {
     Utc::now() - ts < crate::state::HOST_DOWN_AFTER
 }
 
+/// The request for the agent `id` that no host has answered yet, while it can still be.
+async fn pending_spawn(ctx: &Ctx, id: &str) -> Option<String> {
+    let state = state(ctx).await?;
+    let open = state.spawns.iter().find(|(_, s)| {
+        s.request.agent == id
+            && s.result().is_none()
+            && Utc::now() - s.since < crate::state::REQUEST_MAX_AGE
+    });
+    open.map(|(request, _)| request.clone())
+}
+
+/// Writes down the coordinator that is up when this fleet's own `/me` asked for it: it may have
+/// come out of the queue, or of an earlier run's request, after the step that asked gave up.
+/// Without the record `--remove` would not know it for its own.
+async fn record_coordinator(ctx: &Ctx, panes: &mut Panes, program: &str, id: &str) -> Result<()> {
+    // On herdr `setup` opens the pane itself, and records it then.
+    if panes.socket.is_some() {
+        return Ok(());
+    }
+    let Some(state) = state(ctx).await else {
+        return Ok(());
+    };
+    let me = format!("agent:{}/{}/me", ctx.host_name(), panes.session);
+    let asked = state
+        .spawns
+        .values()
+        .filter(|s| s.request.agent == id && s.result().is_none_or(|r| r.ok))
+        .max_by_key(|s| s.since)
+        .is_some_and(|s| s.by == me);
+    let pane = state.agents.get(id).and_then(|a| a.pane.as_deref());
+    let known = panes.made.pane(Role::Coordinator).is_some_and(|made| {
+        Some(made.pane.as_str()) == pane && made.program.is_some_and(Proven::alive)
+    });
+    if !asked || known {
+        return Ok(());
+    }
+    let exe = Program::of(program).map_or(program, |p| p.process);
+    panes.note_opened(ctx, id, exe, PROGRAM_WAIT).await
+}
+
+/// Why the coordinator of `slug` waits in this host's spawn queue, when it does.
+async fn queued_coordinator(ctx: &Ctx, slug: &str) -> Option<String> {
+    let host = ctx.host_name();
+    let state = state(ctx).await?;
+    let mine = state.queued.values().find(|q| {
+        q.phase.open()
+            && q.request.host == host
+            && q.request.target == slug
+            && q.request.args.iter().any(|a| a == "root-coordinator")
+    });
+    mine.map(|q| q.request.reason.clone())
+}
+
+/// Waits for the answer to `request`, as long as for one asked now.
+async fn answered(ctx: &Ctx, request: &str) -> Result<()> {
+    let result = until(SPAWN_WAIT, async || {
+        let state = state(ctx).await?;
+        state.spawns.get(request).and_then(|s| s.result().cloned())
+    })
+    .await;
+    match result {
+        Some(r) if r.ok => Ok(()),
+        Some(r) => bail!("spawn failed: {}", r.error.unwrap_or_default()),
+        None => bail!("it gave no answer in {} s", SPAWN_WAIT.as_secs()),
+    }
+}
+
+/// The report of this computer's host that may be of one that runs now.
+async fn last_report(ctx: &Ctx) -> Option<DateTime<Utc>> {
+    let ts = reported(ctx).await;
+    ts.filter(|ts| recent(*ts) && !ended_since(&ctx.paths.dir, *ts))
+}
+
+/// Whether no host runs here: none holds its lock, and none has reported for longer than one
+/// report interval.
+async fn host_gone(ctx: &Ctx) -> Result<bool> {
+    let gap = chrono::Duration::from_std(report_gap())?;
+    let lately = last_report(ctx)
+        .await
+        .is_some_and(|ts| Utc::now() - ts < gap);
+    Ok(!host_runs(&ctx.paths.dir)? && !lately)
+}
+
 /// Whether a host was started here.
 async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
     let name = ctx.host_name();
-    let was = panes.made.pane(Role::Host).and_then(|p| p.program);
-    let dead = was.is_some_and(|p| !p.alive());
-    if !dead && reported(ctx).await.is_some_and(recent) {
-        say(good(format!("this machine's host ({name}) reports")));
+    let reports = || say(good(format!("this machine's host ({name}) reports")));
+    let runs = host_runs(&ctx.paths.dir)?;
+    let last = last_report(ctx).await;
+    if runs && last.is_some() {
+        reports();
         return Ok(false);
     }
-    if panes.services.is_none()
+    // Not known: a host may run that holds no lock. Its next report says.
+    if !runs && let Some(seen) = last {
+        say(note(format!(
+            "the hub heard this computer's host a moment ago, and whether it still runs is not \
+             known: waiting up to {} s for its next report before starting one",
+            report_gap().as_secs()
+        )));
+        let next = async || reported(ctx).await.filter(|ts| *ts > seen);
+        if until(report_gap(), next).await.is_some() {
+            reports();
+            return Ok(false);
+        }
+    }
+    if !runs
+        && panes.services.is_none()
         && let Some(start) = service("host", &ctx.cli.instance)
     {
         return Err(Halt::failed(
@@ -910,7 +1087,8 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
         ));
     }
     let since = Utc::now() - chrono::Duration::seconds(1);
-    if panes.services.is_some() || !panes.running(Role::Host) {
+    let start = !runs && (panes.services.is_some() || !panes.running(Role::Host));
+    if start {
         let socket = panes.socket.as_ref();
         let socket = socket.map(|s| s.to_string_lossy().into_owned());
         let session = panes.session.clone();
@@ -932,18 +1110,22 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
     })
     .await;
     match up {
-        Some(_) => say(good(format!("started the host of this machine ({name})"))),
+        Some(_) if start => say(good(format!("started the host of this machine ({name})"))),
+        Some(_) => reports(),
         None => {
             return Err(Halt::failed(
                 "the host has not reported",
-                match panes.services {
-                    Some(_) => "`systemctl --user status 'agent-fleet-*'` says why",
-                    None => "read the pane `fleet host`: it says why",
+                if panes.services.is_some() || service("host", &ctx.cli.instance).is_some() {
+                    "`systemctl --user status 'agent-fleet-*'` says why"
+                } else if panes.running(Role::Host) {
+                    "read the pane `fleet host`: it says why"
+                } else {
+                    "a host runs on this computer and does not report: look where it was started"
                 },
             ));
         }
     }
-    Ok(true)
+    Ok(start)
 }
 
 /// Connected before the host starts, so that its first report has it.
@@ -1004,7 +1186,7 @@ async fn coordinator(
     }
     if let Some(id) = up().await {
         say(good(format!("the coordinator is up ({id})")));
-        return Ok(());
+        return record_coordinator(ctx, panes, program, &id).await;
     }
     let repos = fleet_config::registered(dir)?;
     let (slug, checkout) = repos.iter().next().context("no repository is connected")?;
@@ -1042,6 +1224,13 @@ async fn coordinator(
             .chain(&named)
             .map(|(k, v)| format!("export {}", sh_quote(&format!("{k}={v}"))))
             .collect();
+        // A coordinator that was ended leaves its window behind.
+        if let Some(old) = panes.made.pane(Role::Coordinator).cloned()
+            && socket.is_none()
+            && stands(&old, read(&panes.mux, &old.pane).await?.as_ref()) == Stands::Idle
+        {
+            close(&panes.mux, &old, || ()).await?;
+        }
         match how {
             Some(Coordinator::PromptFile) if socket.is_some() => {
                 let pane = panes.start(Role::Coordinator, &folder, &env).await?;
@@ -1085,50 +1274,124 @@ async fn coordinator(
                     },
                 );
                 let me = format!("agent:{}/{session}/me", ctx.host_name());
-                let spawned = run_own(
-                    ctx,
-                    checkout,
-                    socket,
-                    &[
-                        "spawn",
-                        slug,
-                        "--title",
-                        "coordinator",
-                        "--name",
-                        "coordinator",
-                        "--level",
-                        "root-coordinator",
-                        "--profile",
-                        &profile,
-                        "--as",
-                        &me,
-                    ],
-                );
+                let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
+                // Only one that was not there before this start is this start's.
+                let was = state(ctx).await.is_none_or(|s| s.agents.contains_key(&id));
+                say(note(format!(
+                    "waiting for this computer's host to start the coordinator, up to {} minutes",
+                    SPAWN_WAIT.as_secs() / 60
+                )));
+                // An earlier run's request that no host has answered is still carried out: a
+                // second one beside it would be refused for the name.
+                // One that waits in the queue for the spawn limits is not asked for again either.
+                let spawned = match pending_spawn(ctx, &id).await {
+                    Some(request) => answered(ctx, &request).await,
+                    None if queued_coordinator(ctx, slug).await.is_some() => Ok(()),
+                    None => run_own_within(
+                        SPAWN_WAIT,
+                        ctx,
+                        checkout,
+                        socket,
+                        &[
+                            "spawn",
+                            slug,
+                            "--title",
+                            "coordinator",
+                            "--name",
+                            "coordinator",
+                            "--level",
+                            "root-coordinator",
+                            "--profile",
+                            &profile,
+                            "--as",
+                            &me,
+                        ],
+                    ),
+                };
+                let queued = queued_coordinator(ctx, slug).await;
+                if let Some(reason) = &queued {
+                    say(note(format!(
+                        "the coordinator is not started yet: {reason}. It waits in the queue"
+                    )));
+                }
+                if !was && queued.is_none() {
+                    let exe = Program::of(program).map_or(program, |p| p.process);
+                    // A start that failed may have left no agent to wait for.
+                    let wait = if spawned.is_ok() {
+                        PROGRAM_WAIT
+                    } else {
+                        Duration::ZERO
+                    };
+                    panes.note_opened(ctx, &id, exe, wait).await?;
+                }
                 if let Err(e) = spawned {
                     failed = Some(format!("{e:#}"));
                 }
             }
         }
     }
+    let id = format!("agent:{}/{session}/coordinator", ctx.host_name());
+    let left = pending_spawn(ctx, &id).await.map(|_| {
+        "The request for it stays with the hub for up to 15 minutes, and the host may still \
+         start the coordinator: look with `agent-fleet setup --check` in a few minutes before \
+         you run `agent-fleet setup` again, which waits for that request and asks no second"
+    });
+    let no_host = || {
+        Halt::failed(
+            "no host runs on this computer, so the coordinator is not coming up",
+            left.unwrap_or("run `agent-fleet setup` again"),
+        )
+    };
+    if up().await.is_none() && host_gone(ctx).await? {
+        return Err(no_host());
+    }
+    let queued = queued_coordinator(ctx, slug).await.is_some();
     let wait = match failed.as_deref() {
         Some(e) if session::name_taken(e) => Duration::ZERO,
-        _ if person => ROLE_WAIT_PERSON,
-        _ => ROLE_WAIT,
+        // No pane asks anybody anything while the spawn waits in the queue.
+        _ if person && !queued => ROLE_WAIT_PERSON,
+        _ => role_wait(),
     };
+    if queued && up().await.is_none() {
+        say(note(format!(
+            "waiting up to {} s in case it can start",
+            wait.as_secs()
+        )));
+    } else if !wait.is_zero() && up().await.is_none() {
+        say(note(format!(
+            "waiting up to {} s for the coordinator to take its role (`{open}`, {place} \
+             `coordinator` shows it)",
+            wait.as_secs()
+        )));
+    }
     match until(wait, up).await {
-        Some(id) => say(good(format!("the coordinator is up ({id})"))),
+        Some(id) => {
+            say(good(format!("the coordinator is up ({id})")));
+            record_coordinator(ctx, panes, program, &id).await?;
+        }
         None => {
             let look = format!(
                 "look at its pane (`{open}`, {place} `coordinator`). A sign-in or a question \
                  about the folder is yours to answer"
             );
+            if let Some(reason) = queued_coordinator(ctx, slug).await {
+                return Err(Halt::failed(
+                    format!("the coordinator is not started yet: {reason}"),
+                    "the host starts it by itself when that is over (it retries for up to 2 h): \
+                     look with `agent-fleet setup --check`",
+                ));
+            }
+            // The host may have ended while this waited.
+            if host_gone(ctx).await? {
+                return Err(no_host());
+            }
             // What the start answered says more than whether its pane still runs.
             if let Some(e) = failed {
                 let next = match session::name_taken(&e) {
                     true => "end that agent, or move this fleet to another session: run \
                              `agent-fleet setup --remove`, then `agent-fleet setup --session <name>`"
                         .to_string(),
-                    false => look,
+                    false => left.map_or(look, str::to_string),
                 };
                 let why = session::why(&e, &panes.session);
                 return Err(Halt::failed(
@@ -1398,8 +1661,9 @@ fn after_restart(at_boot: Option<bool>, kind: MuxKind) -> &'static str {
     }
 }
 
-/// Ends the process while the hub names agents; the coordinator `setup` started is `ours`.
-async fn refuse_with_agents(ctx: &Ctx, ours: bool) -> Result<()> {
+/// Ends the process while the hub names agents. `ours`: the pane of the coordinator that `setup`
+/// started, which does not count. `attach`: the command that opens the multiplexer.
+async fn refuse_with_agents(ctx: &Ctx, ours: Option<&str>, attach: &str) -> Result<()> {
     let known = state(ctx).await;
     if known.is_none() {
         println!(
@@ -1409,24 +1673,55 @@ async fn refuse_with_agents(ctx: &Ctx, ours: bool) -> Result<()> {
     }
     if let Some(s) = known {
         let fleets = other_fleets(ctx).await?;
+        let host = ctx.host_name();
         let others: Vec<&str> = s
             .agents
-            .keys()
-            .map(String::as_str)
-            .filter(|id| !(ours && agent_id::short(id) == "coordinator"))
+            .iter()
+            .filter(|(_, a)| !(a.host == host && ours.is_some() && a.pane.as_deref() == ours))
+            .map(|(id, _)| id.as_str())
             .filter(|id| !session::another_fleets(id, &s, &fleets))
             .collect();
         if !others.is_empty() {
             println!("The fleet runs agents, so nothing was taken away:");
-            for id in others {
+            for id in &others {
                 println!("  {id}");
             }
-            println!(
-                "{}",
-                named("Retire them (`agent-fleet retire <name>`) and run this again.")
-            );
+            // `retire` refuses the coordinator, so it is never named for it.
+            let coordinator = s.coordinator().filter(|c| others.contains(c));
+            if others.len() > usize::from(coordinator.is_some()) {
+                let but = coordinator.map_or("them", |_| "the others");
+                println!(
+                    "{}",
+                    named(&format!(
+                        "Retire {but} (`agent-fleet retire <name>`) and run this again."
+                    ))
+                );
+            }
+            if coordinator.is_some() {
+                println!(
+                    "{}",
+                    named(&format!(
+                        "`setup` has no record that it started this coordinator, so end it \
+                         yourself: run `{attach}`, go to the coordinator and end its program \
+                         (`/exit` in Claude Code). When `agent-fleet ps` no longer names it, run \
+                         this again."
+                    ))
+                );
+            }
             std::process::exit(1);
         }
+    }
+    Ok(())
+}
+
+/// Removes the services, and notes the host ended when its unit's stop ended it: not one that was
+/// gone before, as the note would cover a host that somebody else started and that holds no lock.
+fn remove_services(ctx: &Ctx) -> Result<()> {
+    let had = !run::services(&ctx.paths.dir)?.units.is_empty();
+    let ran = had && host_runs(&ctx.paths.dir)?;
+    units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
+    if ran && !host_runs(&ctx.paths.dir)? {
+        note_host_ended(&ctx.paths.dir)?;
     }
     Ok(())
 }
@@ -1441,6 +1736,9 @@ fn take_skill_away(ctx: &Ctx) -> Result<()> {
 /// `agent-fleet setup --remove`.
 pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     let mut made = Made::load(&ctx.paths.dir)?;
+    // Only a host that ran as this began may be noted as one that this run ended.
+    let host = made.pane(Role::Host).and_then(|p| p.program);
+    let host_ran = host.is_some_and(Proven::alive);
     let stays = || {
         println!(
             "\nKept: the settings in {}, the log and token in {}, and every worktree.",
@@ -1453,8 +1751,16 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         if run::services(&ctx.paths.dir)?.units.is_empty() {
             println!("setup made no pane or server here: nothing to take away.");
         } else {
-            refuse_with_agents(&ctx, false).await?;
-            units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
+            let kind = match made.mux {
+                Some(kind) => kind,
+                None => multiplexer_of(dir)?,
+            };
+            let attach = match kind {
+                MuxKind::Tmux => format!("tmux -L agent-fleet-{} attach", ctx.cli.instance),
+                _ => "herdr".to_string(),
+            };
+            refuse_with_agents(&ctx, None, &attach).await?;
+            remove_services(&ctx)?;
         }
         stays();
         return Ok(());
@@ -1487,11 +1793,15 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         })
     };
     let ours = match made.pane(Role::Coordinator) {
-        Some(pane) => at(pane).await? == Stands::Running,
-        None => false,
+        Some(pane) if at(pane).await? == Stands::Running => Some(pane.pane.clone()),
+        _ => None,
     };
-    refuse_with_agents(&ctx, ours).await?;
-    if ours {
+    let attach = match &mux {
+        Some(mux) => to_open(mux, &session).0,
+        None => herdr_command(&session),
+    };
+    refuse_with_agents(&ctx, ours.as_deref(), &attach).await?;
+    if ours.is_some() {
         if !remote_board::person_reads() {
             println!(
                 "The coordinator that setup started still runs. Closing it takes a yes typed in \
@@ -1505,6 +1815,18 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             std::process::exit(1);
         }
     }
+    // A record of an older `setup` names no tmux server: it is the one a proven pane is in.
+    if let Some(mux) = mux.as_ref().filter(|_| kind == MuxKind::Tmux)
+        && made.tmux.is_none()
+    {
+        for pane in &made.panes {
+            if matches!(at(pane).await?, Stands::Running | Stands::Idle) {
+                made.tmux = tmux_server(mux).await;
+                made.save(&ctx.paths.dir)?;
+                break;
+            }
+        }
+    }
     // The coordinator first and the hub last: each can still report its end.
     let mut panes = made.panes.clone();
     panes.sort_by_key(|p| match p.role {
@@ -1513,13 +1835,20 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
         Role::Hub => 2,
     });
     let mut kept = Vec::new();
+    // Whether the multiplexer asked is the one the record is of.
+    let mut closed = false;
     for pane in &panes {
         let name = pane.role.name();
         // Read again right before it is closed: the question waits as long as the person does.
         match at(pane).await? {
             Stands::Running | Stands::Idle => {
                 if let Some(mux) = &mux {
-                    if let Err(e) = close(mux, pane).await {
+                    let slow = || {
+                        say(note(format!(
+                            "the {name} takes a while to end: waiting up to a minute"
+                        )));
+                    };
+                    if let Err(e) = close(mux, pane, slow).await {
                         // Agents' worktrees stand grouped under the coordinator's workspace.
                         if !format!("{e:#}").contains("confirmation_required") {
                             return Err(e);
@@ -1533,6 +1862,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                         println!("{}", named(&text));
                         std::process::exit(1);
                     }
+                    closed = true;
                     say(good(format!("closed the {name}'s pane")));
                 }
             }
@@ -1545,6 +1875,11 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                 )));
                 kept.push(pane.role);
             }
+        }
+        // Ended here: a host of 0.1.3 and older leaves no other proof. One that was gone before
+        // gets no note, or it would cover a host started by hand.
+        if pane.role == Role::Host && host_ran && pane.program.is_some_and(|p| !p.alive()) {
+            note_host_ended(&ctx.paths.dir)?;
         }
     }
     made.panes.retain(|p| kept.contains(&p.role));
@@ -1572,8 +1907,42 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     } else {
         made.server = None;
     }
+    // What is left of the fleet's own on tmux: a window it opened that the record does not have,
+    // as that of a coordinator an older `setup` started.
+    if let Some(mux) = mux.as_ref().filter(|_| kind == MuxKind::Tmux && closed)
+        && let Ok(left) = herdr_call(mux, "server.fleet_windows", json!({})).await
+    {
+        for w in left["windows"].as_array().into_iter().flatten() {
+            let (Some(window), Some(socket)) = (w["window"].as_str(), w["socket"].as_str()) else {
+                continue;
+            };
+            say(note(format!(
+                "left a window that the fleet opened: `tmux -S {} kill-window -t {window}` \
+                 closes it",
+                sh_quote(socket)
+            )));
+        }
+    }
+    // The fleet keeps its tmux server open when empty, so that a live host never sees pane ids
+    // start again. With the host and the hub proved ended, the server that had setup's panes may
+    // end with its last window, at once if it has none. Never on a services' machine: there the
+    // unit's stop ends the server.
+    let ended = !panes
+        .iter()
+        .filter(|p| p.role != Role::Coordinator)
+        .any(|p| kept.contains(&p.role) || p.program.is_some_and(Proven::alive));
+    if let Some(mux) = mux.as_ref().filter(|_| kind == MuxKind::Tmux && ended)
+        && made.tmux.is_some()
+        && run::services(&ctx.paths.dir)?.units.is_empty()
+        && tmux_server(mux).await == made.tmux
+    {
+        herdr_call(mux, "server.end_when_empty", json!({})).await?;
+    }
+    if kept.is_empty() {
+        made.tmux = None;
+    }
     made.save(&ctx.paths.dir)?;
-    units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
+    remove_services(&ctx)?;
     board::forget(&ctx.paths.dir);
     take_skill_away(&ctx)?;
     stays();
