@@ -229,7 +229,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
     }
     if let Cmd::HandIn { repo, .. } = &cli.cmd
         && matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
-        && let Some(name) = cli::chat::instance_for(repo)?
+        && let Some(name) = cli::chat::instance_for(repo, cli.hub.is_some()).await?
     {
         cli.instance = name;
     }
