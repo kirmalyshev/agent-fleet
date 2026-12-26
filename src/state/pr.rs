@@ -1454,6 +1454,24 @@ pub(crate) fn sha_of(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `<owner>/<repo>#pr<n>` is how a pull request of a forge that numbers apart will be written
+    /// (#2141). A program that does not know the form must read it as no reference.
+    #[test]
+    fn the_pr_form_of_a_forge_that_numbers_apart_is_no_reference_yet() {
+        for word in [
+            "team/app#pr2",
+            "`team/app#pr2`",
+            "(team/app#pr2).",
+            "#pr2",
+            "app#PR2",
+        ] {
+            assert_eq!(pr_of(word, &format!("READY {word} done")), None, "{word}");
+        }
+        for key in ["team/app#2", "#2"] {
+            assert!(!names_pr("review team/app#pr2", key), "{key}");
+        }
+    }
     use crate::event::*;
     use crate::state::tests::{
         agent_ev, ev, from, prior_spawn_req_ev, ready_by, role, role_led, spawn_req_ev,

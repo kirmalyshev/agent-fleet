@@ -673,6 +673,12 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_ready_of_the_pr_form_is_refused_as_naming_no_pull_request() {
+        let why = ready_unmatched("team/app#pr2", Some("team/app"));
+        assert!(why.contains("<owner/repo>#<pr>"), "{why}");
+    }
+
     /// #1268: a READY whose reference lacks the owner started no review and nobody was told. Its
     /// refusal gives the right form, filled in only as far as the reference and the sender's own
     /// repository prove it.
