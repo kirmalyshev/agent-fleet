@@ -472,15 +472,20 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
     if TellKind::parse(kind).is_report() {
         ack_shown(ctx, &ctx.me().await?).await?;
     }
+    // `-`: from the standard input, for words that must not pass through a shell (#2192).
+    let text = crate::cli::chat::words_or_stdin(text.join(" "))?;
     if agent == event::BOARD_ACTOR {
-        return answer_board(ctx, kind, reference, &text.join(" ")).await;
+        return answer_board(ctx, kind, reference, &text).await;
     }
     let (state, replica) = ctx.snapshot_state().await?;
     if let Some(note) = &replica {
         eprintln!("agent-fleet: {note}");
     }
     let mut to = tell_to(&state, agent)?;
-    let mut said = text.join(" ");
+    if let Some(why) = crate::cli::chat::refuses_call_off(&state, kind, reference) {
+        bail!("{why}");
+    }
+    let mut said = text;
     let mut rerouted = false;
     {
         // An agent under a domain lead reports to it, not to the root (#803).

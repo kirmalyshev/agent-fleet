@@ -824,7 +824,7 @@ A task found done already or needless is answered, not started: the root coordin
 
 `given` also leaves out what the operator cleared, and a task whose `outcome` has been `done` for 10 minutes, or `answered` for a day (the work's `finished_at`, set by the fold and cleared when the work goes on). An answered line's `since` is the answer's time.
 
-**A task from a chat** (#2192). `agent-fleet hand-in` writes, as `agent:<host>/chat/<id>` (the last 12 letters and digits of the thread's id), a `msg.sent` to `coordinator`, kind `TASK`, `ref` `chat:<id>`; the text holds the repository, the person's words as said and, apart from them, what the chat's agent added. The fold follows it as a board task and keeps the chat on `given_work.chat`. It carries no `press:` and counts as nobody's approval. Its report is the board answer with these differences: at most 2000 characters, taken once, also with agents linked and after their work ended. Nothing is mailed to the chat, which is never up: `agent-fleet follow` reads the state for the open questions of the linked agents and for the report, and the log for a report whose task is no longer kept. They are not in the board's `given.sent`. Chat tasks are kept up to 64 of their own, beside the board's 64, past the end of their tell until the report. `hand-in` first reads `/schema` and refuses a hub that does not know `given_work.chat`; a hub from before takes such a `TASK` as a plain tell and refuses the report. No new event type or field.
+**A task from a chat** (#2192). `agent-fleet hand-in` writes, as `agent:<host>/chat/<id>` (the last 12 letters and digits of the thread's id), a `msg.sent` to `coordinator`, kind `TASK`, `ref` `chat:<id>`; the text holds the repository, the person's words as said and, apart from them, what the chat's agent added. The fold follows it as a board task and keeps the chat on `given_work.chat`. It carries no `press:` and counts as nobody's approval. Its report is the board answer with these differences: at most 2000 characters, taken once, also with agents linked and after their work ended. Nothing is mailed to the chat, which is never up: `agent-fleet follow` reads the state for the open questions of the linked agents and for the report, and the log for a report whose task is no longer kept. They are not in the board's `given.sent`. `follow` tells only what waits on the operator: an ask of a linked agent or task, or a card that passes one on; it waits on `/events/stream` and reads the state after an event that can be news. Words may come from the standard input (`hand-in -`, `tell … -`, `ask withdraw --answer -`). A chat calls a task off with a `CHANGES` tell to `coordinator` naming it; the CLI refuses that for a reported task, with the report. `hand-in` takes no thread id where a pane mark is set (#2227). Chat tasks are kept up to 64 of their own, beside the board's 64, past the end of their tell until the report. `hand-in` first reads `/schema` and refuses a hub that does not know `given_work.chat`; a hub from before takes such a `TASK` as a plain tell and refuses the report. No new event type or field.
 
 **The work of a board task.** The `TASK`'s event id names it, and so does the `press:` ref it
 carries (#1971). A `msg.sent` of kind `GO` whose
@@ -1089,7 +1089,7 @@ digest folds (`digested` reads), so every member can end read without the digest
 Such a digest stands for nothing — it is spent — and never rings, first time or again, nor
 dead-letters (#456).
 
-A scheduler-run `agent-fleet coordinator tick` wakes the coordinator through an ordinary tell:
+`agent-fleet coordinator tick`, run by the host or a scheduler, wakes the coordinator through an ordinary tell:
 the host actor writes `msg.sent` to `coordinator` with kind `TICK` and ref `coordinator.tick`
 when its machine-local snapshot differs from the previous run. The snapshot file is an execution
 detail, not protocol state; the tell is the whole wake. The file is replaced only when that tell
@@ -3396,7 +3396,12 @@ with it, where a lone `kill` of the child used to orphan them. The `retire` hook
 the caller's process group instead: a signal sent to the caller's group (a Ctrl-C on
 `agent-fleet retire`) reaches it too, so an interrupted retire leaves no hook still holding
 the lock fd — and its timeout can only kill the hook itself. `[merge]` for `agent-fleet merge` (see Merging),
-`[vars]` for extra tokens, `[profiles]` —
+`[vars]` for extra tokens (and, in the machine's file alone, `host_tick = "off"`: the host does
+not run `coordinator tick` itself, which it else does every 5 minutes on the coordinator's machine,
+or with none up the hub's; with more than 8 repositories the interval grows with their number. A
+machine with no snapshot takes what it sees as its baseline, but for PRs that fail or conflict. A
+change line of a `TICK` that another machine told within two intervals is taken into the snapshot
+and not told again), `[profiles]` —
 a `kind` (the `agent.start` program), `args`, `unset_env`, `env` and `env_file`, a `prefix` for agent
 names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional profile-level
 `host` pin, an optional `review` profile (see Reviewer at READY) with its `review_ready`

@@ -370,7 +370,7 @@ impl Host {
         pane: &str,
         mcp: &[String],
     ) -> Result<Plan, Stop> {
-        if !matches!(self.cfg.mux, crate::mux::Mux::Herdr(_)) {
+        if !self.cfg.mux.is_herdr() {
             return refuse("only herdr says how a program was started");
         }
         let got = self.restart_agent(pane).await?;
@@ -785,6 +785,10 @@ mod tests {
 
     /// herdr with one pane `w:1`: a program that `/exit` ends and `agent.start` starts.
     struct Fake {
+        /// A seat file is there when the host starts: the coordinator sits in a chat.
+        seated: bool,
+        /// The arguments of the program in a pane other than `w:1`.
+        other_args: Vec<String>,
         running: bool,
         kind: String,
         status: String,
@@ -865,6 +869,7 @@ mod tests {
                 "pane.process_info" => {
                     let mut argv = vec!["claude".to_string()];
                     match self.starts.last() {
+                        _ if p["pane_id"] != "w:1" => argv.extend(self.other_args.clone()),
                         Some(s) => argv.extend(args_of(s)),
                         None => argv.extend(self.args.iter().cloned()),
                     }
@@ -1000,6 +1005,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("herdr.sock");
         let mut fake = Fake {
+            seated: false,
+            other_args: Vec::new(),
             running: true,
             kind: "claude".into(),
             status: "idle".into(),
@@ -1032,13 +1039,19 @@ mod tests {
             subs: Vec::new(),
         };
         change(&mut fake);
+        if fake.seated {
+            let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+                "program": "claude", "url": "http://127.0.0.1:1", "token_file": "/none",
+                "thread": "mcp:chat"});
+            std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        }
         let info = fake.agent();
         let fake = Arc::new(Mutex::new(fake));
         tokio::spawn(serve(fake.clone(), UnixListener::bind(&sock).unwrap()));
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            mux: crate::mux::Mux::herdr(sock),
+            mux: crate::mux::Mux::herdr(sock).with_seat(dir.path(), "s", "i"),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -1170,6 +1183,47 @@ mod tests {
         let mut answered = Envelope::new(by(), "p", Known::SpawnResult(answer));
         answered.re = Some(id);
         f.append(answered.into_event());
+    }
+
+    /// #2227: a coordinator's chat has no arguments to read. It ends no pass for the agents
+    /// after it, and the record of the coordinator before the move stays as it was.
+    #[tokio::test]
+    async fn a_coordinators_chat_is_passed_over_by_the_start_records() {
+        const B: &str = "agent:h/s/b";
+        const OLD: &str = "agent:h/s/coordinator";
+        let settings = crate::tmpdir::dir(B).unwrap().join("fleet-settings.json");
+        let other = vec!["--settings".to_string(), settings.to_string_lossy().into()];
+        let f = fx(|f| {
+            f.seated = true;
+            f.args = settings_args();
+            f.other_args = other;
+        })
+        .await;
+        let row = |name: &str, pane: &str| {
+            json!({ "name": name, "pane_id": pane, "agent": "claude",
+                "agent_status": "idle", "agent_session": { "value": "s1" } })
+        };
+        f.host
+            .agent_up("t3seat", &row("coordinator", "t3seat"))
+            .await;
+        f.host.agent_up("w:2", &row("b", "w:2")).await;
+        let data = &f.host.cfg.data_dir;
+        let found = |agent: &str| match crate::starts::read(data, agent) {
+            crate::starts::Read::Found(r) => *r,
+            other => panic!("{agent}: {other:?}"),
+        };
+        f.host.keep_starts(&mut Default::default()).await;
+        let mut old = found(AGENT);
+        assert_eq!(found(B).agent, B);
+        old.agent = OLD.into();
+        old.fleet_session = Some("before".into());
+        crate::starts::save(data, &old);
+        let record = data.join("starts").join("s").join("coordinator.json");
+        let before = std::fs::read(&record).unwrap();
+
+        f.host.keep_starts(&mut Default::default()).await;
+        f.host.record_restart(OLD, "t3seat").await;
+        assert_eq!(std::fs::read(&record).unwrap(), before, "byte for byte");
     }
 
     async fn kept_record(f: &Fx) -> crate::starts::Read {

@@ -78,6 +78,7 @@ mod run_mode;
 mod scan;
 mod scorecard;
 mod scratch_host;
+mod seat;
 mod setup;
 mod shipped;
 mod shown;
@@ -671,7 +672,8 @@ async fn main() -> Result<()> {
                         }
                         _ => None,
                     },
-                )?,
+                )?
+                .with_seat(&ctx.paths.dir, &session, &ctx.cli.instance),
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos
@@ -702,7 +704,10 @@ async fn main() -> Result<()> {
                         "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
                     )
                 });
-            host_loops::run(cfg, ctx.client()?).await?;
+            // Without `--as`: the tick writes as the host.
+            let mut tick = ctx.cli.passed_on();
+            tick.extend(["coordinator".into(), "tick".into()]);
+            host_loops::run(cfg, ctx.client()?, ctx.paths.hub_db(), tick).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
@@ -1208,6 +1213,7 @@ async fn main() -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
+            f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(

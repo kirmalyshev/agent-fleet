@@ -62,6 +62,32 @@ pub(crate) struct Cli {
     pub(crate) cmd: Cmd,
 }
 
+impl Cli {
+    /// The global flags as given, for a command this one starts, but for `--as`: each caller
+    /// says whose that command is. A new global flag is added here.
+    pub(crate) fn passed_on(&self) -> Vec<String> {
+        let mut v = vec![
+            "--instance".into(),
+            self.instance.clone(),
+            "--project".into(),
+            self.project.clone(),
+        ];
+        for (flag, val) in [
+            ("--hub", self.hub.clone()),
+            (
+                "--token-file",
+                self.token_file.as_ref().map(|p| p.display().to_string()),
+            ),
+            ("--host-name", self.host_name.clone()),
+        ] {
+            if let Some(val) = val {
+                v.extend([flag.to_string(), val]);
+            }
+        }
+        v
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Cmd {
     /// Run the hub: the log, the fold and the sequencer, over HTTP + SSE.
@@ -421,6 +447,7 @@ pub(crate) enum Cmd {
         /// What the chat's agent adds (files, guesses, a summary), kept apart from the words.
         #[arg(long)]
         note: Option<String>,
+        /// `-` reads them from the standard input.
         #[arg(required = true)]
         words: Vec<String>,
     },
@@ -1227,7 +1254,7 @@ pub(crate) enum AskCmd {
         #[arg(long)]
         reason: String,
         /// What the operator answered in chat, when that is why. It is kept in the record and
-        /// decides nothing by itself.
+        /// decides nothing by itself. `-` reads it from the standard input.
         #[arg(long)]
         answer: Option<String>,
     },
