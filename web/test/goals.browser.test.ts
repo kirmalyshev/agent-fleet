@@ -147,12 +147,12 @@ test('the Goals file is asked for when a goal can be shown, and a failure says s
   board = BOARD;
   await open('#tab=inbox&token=good', COMPUTER, async tab => {
     await tab.getByText('Live', {exact: false}).first().waitFor();
-    assert.equal(await tab.evaluate(() => performance.getEntriesByName(new URL('/board/late.js', location.href).href).length), 0);
+    assert.equal(await tab.evaluate(() => performance.getEntriesByName(new URL('/board/app/test/tabs.js', location.href).href).length), 0);
   });
   board = withGoals();
   let isDown = true;
   await open('#tab=inbox&token=good', COMPUTER, async tab => {
-    await tab.route('**/board/late.js', route => (isDown ? route.fulfill({status: 500}) : route.fallback()));
+    await tab.route('**/board/app/*/tabs.js', route => (isDown ? route.fulfill({status: 500}) : route.fallback()));
     await tab.getByRole('link', {name: /^Goals\b/}).click();
     await tab.getByText('Goals did not load. Trying again.').waitFor();
     isDown = false;

@@ -35,6 +35,7 @@ use crate::state::{AskState, BOARD_TASK, State};
 use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
+mod app;
 mod chats;
 mod files;
 mod fonts;
@@ -2546,9 +2547,8 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
     // pane's WebSocket carries no `Authorization` header, so it checks its token itself.
     Router::new()
         .route("/", get(board_page))
-        .route("/board/term.js", get(board_term))
-        .route("/board/late.js", get(board_late))
         .route("/board/font/{file}", get(fonts::board_font))
+        .route("/board/app/{build}/{name}", get(app::app_file))
         .route(
             "/board/pane",
             get(panes::open_pane).layer(Extension(tokens.clone())),
@@ -2617,14 +2617,15 @@ impl Page {
     }
 }
 
-/// Which page this binary serves (#1963): the built page's own hash, so an update that leaves
-/// the page as it is names the same one. It is written into the page and sent with `/board`.
+/// The built page with its files' path written in.
+static BUILT: LazyLock<String> = LazyLock::new(|| BOARD.replace("__BOARD_APP__", &app::BUILD));
+/// Which page this binary serves (#1963): the hash of the page with that path, so an update that
+/// leaves page and files as they are names the same one. It is written into the page and sent with
+/// `/board`.
 static PAGE_NAME: LazyLock<String> =
-    LazyLock::new(|| format!("{:016x}", fnv1a(FNV_START, BOARD.as_bytes())));
+    LazyLock::new(|| format!("{:016x}", fnv1a(FNV_START, BUILT.as_bytes())));
 static PAGE: LazyLock<Page> =
-    LazyLock::new(|| Page::new(BOARD.replacen("__BOARD_PAGE__", &PAGE_NAME, 1).leak()));
-static TERM: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD_TERM));
-static LATE: LazyLock<Page> = LazyLock::new(|| Page::new(BOARD_LATE));
+    LazyLock::new(|| Page::new(BUILT.replacen("__BOARD_PAGE__", &PAGE_NAME, 1).leak()));
 
 /// The board. A query is ignored, so `/?next` and `/?old`, its addresses while it moved to this
 /// design, still open it (#1253).
@@ -2637,21 +2638,8 @@ async fn board_page(headers: HeaderMap) -> Response {
     response
 }
 
-/// The terminal's code, which the page fetches when a pane is first shown (#1767). Its first
-/// line names the build, so a page of another one loads again. Open like the page: it holds no
-/// data.
-async fn board_term(headers: HeaderMap) -> Response {
-    TERM.send(&headers, "text/javascript; charset=utf-8")
-}
-
-/// The tabs that are not in the page (#2166), which it asks for when one is wanted. Its first line
-/// names the build, like the terminal's. Open like the page: no data.
-async fn board_late(headers: HeaderMap) -> Response {
-    LATE.send(&headers, "text/javascript; charset=utf-8")
-}
-
-/// The board page loads nothing from elsewhere, runs only its own inline script, and is never
-/// framed by another page. A file of its own, with
+/// The board page loads nothing from elsewhere, runs only its own files and the one inline script
+/// named by its hash (the build writes the file), and is never framed by another page. A file of its own, with
 /// no newline at its end (a header value with one is refused): the web tests read it too.
 const BOARD_CSP: &str = include_str!("board-csp.txt");
 
@@ -3667,8 +3655,6 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
 
 /// Built from `web/` and committed, so `cargo build` needs no Node; CI fails while it is stale.
 const BOARD: &str = include_str!("board-next.html");
-const BOARD_TERM: &str = include_str!("board-term.js");
-const BOARD_LATE: &str = include_str!("board-late.js");
 
 #[cfg(test)]
 mod tests {
@@ -5538,73 +5524,27 @@ mod tests {
         assert_ne!(tags[0], tags[1], "one strong tag per encoding");
     }
 
-    /// #1767: the terminal's code is the build the page asks for, and no part of the page.
+    /// #2090: the page's files are under the build's hash, kept by the browser; another is not.
     #[tokio::test]
-    async fn the_terminal_code_is_a_file_of_its_own_and_the_one_the_page_knows() {
+    async fn the_pages_files_are_served_under_the_builds_hash_and_no_other() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/board/term.js", listener.local_addr().unwrap());
+        let base = format!("http://{}", listener.local_addr().unwrap());
         let app = router(hub(), "tok".into());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::new();
-        let get = || http.get(&url).header(header::ACCEPT_ENCODING, "identity");
-        let first = get().send().await.unwrap();
-        assert_eq!(first.status(), 200);
+        let page = http.get(format!("{base}/")).send().await.unwrap();
+        let page = page.text().await.unwrap();
+        let at = page.find("/board/app/").unwrap();
+        let entry = &page[at..at + page[at..].find('"').unwrap()];
+        assert!(!page.contains("__BOARD_APP__"));
+        let got = http.get(format!("{base}{entry}")).send().await.unwrap();
+        assert_eq!(got.status(), 200);
         assert_eq!(
-            first.headers()[header::CONTENT_TYPE],
-            "text/javascript; charset=utf-8"
+            got.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
         );
-        let etag = first.headers()[header::ETAG].clone();
-        let code = first.text().await.unwrap();
-        let mark = code.lines().next().unwrap();
-        assert!(mark.starts_with("/* agent-fleet terminal "), "{mark}");
-        assert!(
-            super::BOARD.contains(mark),
-            "the page was built with other code"
-        );
-        assert!(code.contains("xterm-helper-textarea"));
-        assert!(!super::BOARD.contains("xterm-helper-textarea"));
-        let again = get()
-            .header(header::IF_NONE_MATCH, etag)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(again.status(), 304);
-    }
-
-    /// #2166: the Goals tab is a second file, the build the page asks for,
-    /// with its own limit on the wire and nothing of React in it: the page has the one React.
-    #[tokio::test]
-    async fn the_late_file_is_a_file_of_its_own_and_the_one_the_page_knows() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/board/late.js", listener.local_addr().unwrap());
-        let app = router(hub(), "tok".into());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let http = reqwest::Client::new();
-        let get = || http.get(&url).header(header::ACCEPT_ENCODING, "gzip");
-        let first = get().send().await.unwrap();
-        assert_eq!(first.status(), 200);
-        assert_eq!(
-            first.headers()[header::CONTENT_TYPE],
-            "text/javascript; charset=utf-8"
-        );
-        let etag = first.headers()[header::ETAG].clone();
-        let body = first.bytes().await.unwrap();
-        assert!(body.len() < 40_000, "{} bytes on the wire", body.len());
-        let code = super::BOARD_LATE;
-        let mark = code.lines().next().unwrap();
-        assert!(mark.starts_with("/* agent-fleet late "), "{mark}");
-        assert!(
-            super::BOARD.contains(mark),
-            "the page was built with another late part"
-        );
-        assert!(!code.contains("react.transitional.element"));
-        assert!(super::BOARD.contains("react.transitional.element"));
-        let again = get()
-            .header(header::IF_NONE_MATCH, etag)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(again.status(), 304);
+        let other = format!("{base}/board/app/0000000000000000/main.js");
+        assert_eq!(http.get(other).send().await.unwrap().status(), 404);
     }
 
     /// #1963: the page says which it is, and every `/board` answer which the hub serves.

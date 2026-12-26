@@ -1,4 +1,5 @@
 // The built page in a real browser, under the hub's own Content-Security-Policy.
+import {appFile, boardPage} from './appFiles.ts';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createServer} from 'node:http';
@@ -11,7 +12,7 @@ import {fontAt} from './fontFiles.ts';
 import {widen} from './harness.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
-const page = read('../../src/board-next.html');
+const page = boardPage();
 const csp = read('../../src/board-csp.txt');
 const LABELS = ['Inbox', 'Kanban', 'Tree', 'Agents', 'Worktrees', 'Tasks', 'Resources', 'Findings', 'Flow', 'Doorbells', 'Hosts'];
 
@@ -34,6 +35,7 @@ let held: Promise<void> | null = null;
 let onBoardAsked = () => {};
 const server = createServer((request, reply) => {
   const {pathname: path, searchParams} = new URL(request.url!, 'http://hub');
+  if (appFile(path) !== undefined) return reply.writeHead(200, {'content-type': 'text/javascript'}).end(appFile(path));
   if (path === '/') {
     pages.push(request.headers['if-none-match']);
     // What the hub sends, which `the_board_page_is_compressed_and_downloaded_once` holds there.
