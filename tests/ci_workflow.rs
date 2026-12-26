@@ -457,7 +457,12 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
     let leaves = "mkdir \"$TMPDIR/left-by-a-test\"";
     for (bins, others) in [(leaves, fine), (fine, leaves)] {
         let (ok, said) = run(bins, others);
-        assert!(!ok && said.contains("left-by-a-test"), "{said}");
+        assert!(!ok && said.contains("::error::the tests left"), "{said}");
+        assert!(said.contains("left-by-a-test"), "{said}");
+        // Named, and not red: a red `main` holds every merge.
+        let (ok, said) = run_on("push", bins, others);
+        assert!(ok && said.contains("::warning::the tests left"), "{said}");
+        assert!(said.contains("left-by-a-test"), "{said}");
     }
 }
 
