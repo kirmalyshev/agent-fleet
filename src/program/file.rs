@@ -72,6 +72,7 @@ const CAREFUL: Program = Program {
     process: "",
     offered: Offer::No,
     queues_input: false,
+    takes_in: false,
     token_log: TokenLog::No,
     compaction: Compaction::Before,
     cache_dir: None,
@@ -410,6 +411,7 @@ mod tests {
             process,
             offered,
             queues_input,
+            takes_in,
             compaction,
             cache_dir,
             ends_turn_with,
@@ -425,7 +427,7 @@ mod tests {
             token_log: _,
         } = parse(kind, text, true).unwrap();
         assert_eq!((k, process), ("omp", "omp"));
-        assert!(offered == Offer::Alone && !queues_input);
+        assert!(offered == Offer::Alone && !queues_input && !takes_in);
         assert!(turn_prompt.is_none());
         assert_eq!(newline, Some("\n"));
         assert!(compaction == Compaction::Before);

@@ -121,6 +121,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub doctor: DoctorConfig,
+    /// `[priority]`: whether agents' work runs below the person's programs (`lower_priority`).
+    /// Only the machine's fleet.toml sets it; a checkout's is accepted and never read.
+    #[serde(default)]
+    #[allow(dead_code)]
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub priority: Option<toml::Value>,
     /// `[heavy]`: in the machine's fleet.toml, the heavy-job queue (`fleet_config::heavy_config`);
     /// in either file, heavy `commands` (`fleet_config::heavy_commands`, `repo_heavy_commands`).
     /// Both read the file themselves, so nothing reads this field.
@@ -1666,6 +1672,23 @@ default_expect = 30
         .unwrap();
         assert_eq!(c.doctor.heavy_rss_gb, Some(2.0));
         assert_eq!(c.doctor.heavy_cpu_pct, Some(300));
+    }
+
+    #[test]
+    fn agents_work_is_lowered_unless_the_machines_file_says_not() {
+        let machine = tempfile::tempdir().unwrap();
+        assert!(lower_priority(machine.path()), "no file");
+        for (src, lower) in [
+            ("", true),
+            ("[priority]\n", true),
+            ("[priority]\nlower = false\n", false),
+            ("[priority]\nlower = \"no\"\n", true),
+        ] {
+            let src = format!("{CFG}\n{src}");
+            std::fs::write(machine.path().join("fleet.toml"), &src).unwrap();
+            assert_eq!(lower_priority(machine.path()), lower, "{src}");
+            cfg(&src).unwrap();
+        }
     }
 
     #[test]

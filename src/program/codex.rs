@@ -21,6 +21,7 @@ pub(super) const CODEX: Program = Program {
     process: "codex",
     offered: Offer::Rules,
     queues_input: false,
+    takes_in: false,
     token_log: TokenLog::Rollouts(rollouts),
     compaction: Compaction::Before,
     cache_dir: Some("codex"),
