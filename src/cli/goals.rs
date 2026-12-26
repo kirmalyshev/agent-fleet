@@ -114,10 +114,23 @@ pub(crate) async fn goals(ctx: &Ctx) -> Result<()> {
 }
 
 /// The event if the fold takes it, else why not.
-/// Giving it again changes nothing. Where it asks to be closed the fold refuses it, and the
-/// dry run says so.
-fn holds_already(g: &Goal, lead: &str) -> bool {
-    g.answers().lead() == Some(lead) && matches!(g.phase(), GoalPhase::Proposed | GoalPhase::Open)
+/// What `goal give` to the holder says: it changes nothing.
+fn has_already(g: &Goal, lead: &str, goal: &str) -> String {
+    let asks = match g.phase() {
+        GoalPhase::Closing(_) => {
+            " and asks to close it; tell it what is missing, or the person presses Not yet"
+        }
+        _ => "",
+    };
+    format!("{lead} has {goal} already{asks}")
+}
+
+/// The proposal to close that `goal return` answers.
+fn returns(state: &State, goal: &str) -> Result<String> {
+    match open_goal(state, goal)?.phase() {
+        GoalPhase::Closing(c) => Ok(c.id.clone()),
+        _ => bail!("{goal} does not ask to be closed"),
+    }
 }
 
 fn taken(state: &State, e: &Envelope<Known>, goal: &str) -> Result<()> {
@@ -206,8 +219,9 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
                 goal: goal.clone(),
                 lead: ctx.resolve_agent(agent).await?,
             };
-            if holds_already(open_goal(&state, &goal)?, &given.lead) {
-                println!("{} has {goal} already", given.lead);
+            let held = open_goal(&state, &goal)?;
+            if held.answers().lead() == Some(given.lead.as_str()) {
+                println!("{}", has_already(held, &given.lead, &goal));
                 return Ok(());
             }
             (goal, Known::GoalGiven(given))
@@ -269,6 +283,14 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             };
             (goal, Known::GoalCloseProposed(closing))
         }
+        GoalCmd::Return { goal, why } => {
+            let goal = goal_id(goal);
+            let back = GoalReturned {
+                goal: goal.clone(),
+                words: why.clone(),
+            };
+            (goal, Known::GoalReturned(back))
+        }
         GoalCmd::Wait { goal, what, on, pr } => {
             let goal = goal_id(goal);
             let wait = GoalWaitAdded {
@@ -293,6 +315,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     match cmd {
         GoalCmd::Add { re, .. } => e.re = re.clone(),
         GoalCmd::Waited { wait } => e.re = Some(wait.clone()),
+        GoalCmd::Return { .. } => e.re = Some(returns(&state, &goal)?),
         _ => {}
     }
     if let Some(other) = or
@@ -391,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn the_holder_is_given_the_goal_again_only_while_it_asks_to_be_closed() {
+    fn the_lead_that_asked_to_close_takes_it_back() {
         let mut s = State::default();
         let lead = "agent:h/s/lead";
         let role = Known::AgentRole(AgentRole {
@@ -407,7 +430,6 @@ mod tests {
             lead: lead.into(),
         });
         says(&mut s, lead, given, None);
-        assert!(holds_already(&s.goals["goal:a"], lead));
         let confirmed = Known::GoalConfirmed(GoalConfirmed {
             goal: "goal:a".into(),
             version: 1,
@@ -420,7 +442,23 @@ mod tests {
             left: None,
         });
         says(&mut s, lead, closing, None);
-        assert!(!holds_already(&s.goals["goal:a"], lead));
+        let held = has_already(&s.goals["goal:a"], lead, "goal:a");
+        assert!(held.contains("asks to close it"), "{held}");
+
+        let back = Known::GoalReturned(GoalReturned {
+            goal: "goal:a".into(),
+            words: Some("tests are missing".into()),
+        });
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: lead.into(),
+        };
+        let mut e = Envelope::new(actor, "p", back);
+        e.re = Some(returns(&s, "goal:a").unwrap());
+        taken(&s, &e, "goal:a").unwrap();
+        s.apply(&e.into_event());
+        assert_eq!(*s.goals["goal:a"].phase(), GoalPhase::Open);
+        assert!(returns(&s, "goal:a").is_err());
     }
 
     #[test]

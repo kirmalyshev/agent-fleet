@@ -75,6 +75,8 @@ A goal is what should be true in the end, in the person's words, not a task list
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
 - The lead confirms the words it works to and writes `goal said <name> "..."` when the goal's
   state changes, not at each turn. Say so when you give it a goal.
+- A goal asks to be closed and is not done: tell its lead `not done yet: ...`, and it takes the
+  proposal back (`goal return <name> "why"`). Whether it is reached is the person's to say.
 
 ## Routing and spawning
 

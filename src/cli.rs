@@ -1160,6 +1160,8 @@ pub(crate) enum GoalCmd {
         #[arg(long)]
         left: Option<String>,
     },
+    /// Take back your proposal to close: the goal is open again.
+    Return { goal: String, why: Option<String> },
     /// Say the goal waits for something no agent is on: its lead.
     Wait {
         goal: String,
