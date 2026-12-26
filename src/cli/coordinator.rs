@@ -650,8 +650,12 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         eprintln!("agent-fleet: {note}");
     }
     let path = tick::snapshot_path(&dir);
-    let before = match tick::read_snapshot(&path) {
-        Ok(snap) => snap.unwrap_or_default(),
+    let mut first = false;
+    let mut before = match tick::read_snapshot(&path) {
+        Ok(snap) => {
+            first = snap.is_none();
+            snap.unwrap_or_default()
+        }
         Err(e) => {
             // The snapshot is a cache. A corrupt one must not silence every later wake.
             eprintln!(
@@ -681,14 +685,20 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     let mut rings = Vec::new();
     // #2012: the times of the open PRs' checks, and the heads they were read of.
     let mut timed = Vec::new();
+    let mut unread = false;
+    // #2233: for a first baseline, every PR on no live branch, sure or not.
+    let mut unheld = tick::Snapshot::default();
     if cfg.prs {
-        let gh = crate::gh::bin();
-        let slugs: Vec<String> = crate::fleet_config::registered(&dir)?
-            .keys()
-            .cloned()
+        let gh = crate::forge::github::bin();
+        // CI is also read of what this machine's host serves by its `--repo` flag (#2012): the
+        // coordinator hears of its red main and slow checks. Its PRs are nothing to wake for.
+        let mine = crate::fleet_config::registered(&dir)?;
+        let slugs: Vec<String> = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir)?
+            .into_keys()
             .collect();
         let watch = crate::fleet_config::watch_prs(&dir);
-        let listed = tick::list_watched(&gh, &state, slugs, &watch).await;
+        let mut listed = tick::list_watched(&gh, &state, slugs, &watch).await;
+        let others = listed.split_off(|slug| !mine.contains_key(slug));
         let results = &listed.results;
         // An agent whose branch is unknown might own a PR of its repository.
         let (live, unknown) = orphanpr::live_and_unknown(&state, |_| true);
@@ -700,6 +710,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                         crate::fleet_config::slug_of(std::path::Path::new(checkout))
                     });
                     snap.add_listed(slug, prs, &before, &live, unsure);
+                    unheld.add_listed(slug, prs, &tick::Snapshot::default(), &live, false);
                 }
                 Err(e) => {
                     // A network or gh blip is not fleet state. Keep the previous entries
@@ -707,12 +718,22 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                     // gh or an expired login cannot freeze every PR silently forever.
                     eprintln!("agent-fleet: tick: PRs for {slug} unknown: {e:#}");
                     snap.prs_unavailable(slug, &before);
+                    unread = true;
                 }
             }
         }
         observed = listed.observations(&state);
+        // Of the others only the PRs that ended: a time is read of one merged between two ticks,
+        // and the `pr.state` a time was written on does not stay open.
+        observed.1.extend(others.observations(&state).1);
+        for (slug, result) in &others.results {
+            if let Err(e) = result {
+                eprintln!("agent-fleet: tick: CI of {slug} unknown: {e:#}");
+            }
+        }
         let greens: Vec<_> = results
             .iter()
+            .chain(&others.results)
             .filter_map(|(repo, prs)| Some((repo, prs.as_ref().ok()?)))
             .flat_map(|(repo, prs)| prs.iter().map(move |pr| ci_time::Green { repo, pr }))
             .collect();
@@ -726,7 +747,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         // #1433: a red default branch, asked for all repositories at once.
         let jobs_file = dir.join("ci-jobs.json");
         let jobs = red_main::Cache::load(&jobs_file);
-        let reds = futures_util::future::join_all(results.iter().map(|(slug, _)| {
+        let ci_of = results.iter().chain(&others.results);
+        let reds = futures_util::future::join_all(ci_of.map(|(slug, _)| {
             let (gh, dir, jobs) = (&gh, &dir, &jobs);
             async move {
                 let read = async {
@@ -747,6 +769,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                         eprintln!("agent-fleet: tick: CI of {slug} {branch}: {note}");
                     }
                     rings.extend(red_main::rings(&state, slug, &branch, &ci.red, &spooled));
+                    let night = red_main::night::rings;
+                    rings.extend(night(&state, slug, &branch, &ci.nights, &spooled));
                     let dropped = &ci.dropped;
                     rings.extend(red_main::dropped_rings(
                         &state, slug, &branch, dropped, &spooled,
@@ -792,6 +816,15 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             }
         }
     }
+    // #2233: a machine with no snapshot takes what is there as its baseline. Written now:
+    // a quiet run writes none, and every later run would start over. Not while a repository
+    // cannot be read: all its PRs would be news once it can.
+    if first && !*dry_run && !*baseline {
+        before = tick::scheduled::first_baseline(&mut snap, unheld);
+        if !unread {
+            tick::write_snapshot(&path, &before)?;
+        }
+    }
     // #456: only what outlived its dwell may wake — a divergence that settles inside it is
     // noise the coordinator never hears. The damped copy is what the diff, the wake and the
     // post-wake snapshot write see; `snap` stays the raw observation, which is what `--baseline`
@@ -826,7 +859,29 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     let stale = crate::shipped::untold(&dir);
     let said: Vec<String> = stale.iter().map(|s| s.line(&ctx.cli.instance)).collect();
     let woke = async {
-        let changes = reported.diff(&before);
+        let mut changes = reported.diff(&before);
+        let by = Actor {
+            kind: ActorKind::Host,
+            id: format!("host:{}", ctx.host_name()),
+        };
+        // #2233: a cron job on another machine reads the same fleet: what its tick told lately
+        // is taken into this machine's baseline, not told again.
+        if !*dry_run && !*baseline {
+            let repos = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir)?.len();
+            let window = 2 * tick::scheduled::every(repos);
+            let told;
+            (changes, told) = tick::scheduled::told_elsewhere(
+                &state,
+                changes,
+                &by.id,
+                chrono::Utc::now(),
+                window,
+            );
+            if !told.is_empty() {
+                tick::write_snapshot(&path, &tick::scheduled::absorbed(&before, &told))?;
+                // A wake writes the whole reported copy, which holds these too.
+            }
+        }
         if *dry_run {
             for line in &said {
                 println!("{line}");
@@ -866,10 +921,6 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                 closes: Vec::new(),
                 group: None,
             });
-            let by = Actor {
-                kind: ActorKind::Host,
-                id: format!("host:{}", ctx.host_name()),
-            };
             ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
             if let Err(e) = crate::shipped::mark_told(&dir, &stale) {
                 eprintln!("agent-fleet: tick: what was told is not kept: {e}");
@@ -899,7 +950,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     let mut observed = observed;
     let ended = tick::ended_observations(&gh, &ended).await;
     let greens: Vec<_> = ended

@@ -177,8 +177,8 @@ test('the light theme colours the terminal for a light screen, and the dark one 
     if (await page.getByRole('button', {name: 'Switch to light mode'}).count()) await page.getByRole('button', {name: 'Switch to light mode'}).click();
     await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-pane]')!.parentElement!).backgroundColor === 'rgb(253, 252, 255)');
     await page.getByRole('button', {name: 'Switch to dark mode'}).click();
-    await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-pane]')!.parentElement!).backgroundColor === 'rgb(22, 22, 26)');
-    assert.equal(await back(), 'rgb(22, 22, 26)');
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-pane]')!.parentElement!).backgroundColor === 'rgb(17, 15, 24)');
+    assert.equal(await back(), 'rgb(17, 15, 24)');
   }));
 
 /** One more write at the pane's own size. */
@@ -211,6 +211,28 @@ test('an emoji takes the two cells the program counts for it', () =>
     pane.send(writes('\x1b[1;1H\x1b[2K🚀\x1b[1;3Hz✅\x1b[1;6Hz'));
     await page.waitForFunction(() => document.querySelector('[data-pane] .xterm-rows > div')!.textContent!.includes('z'));
     assert.equal((await rows(page).first().textContent())!.trimEnd(), '🚀z✅z');
+  }));
+
+test('a phone picks Read or Screen with a finger, and a press on Read reads again', () =>
+  hub.open('#tab=kanban&token=good', PHONE, async page => {
+    const pane = await live(page);
+    await shows(page, count => count === 30);
+    pane.send(JSON.stringify({type: 'composes'}));
+    const read = page.getByRole('radio', {name: 'Read'});
+    await read.waitFor();
+    const asks = () => pane.said.filter(input => (input as {type: string}).type === 'history').length;
+    await page.getByText('history line 200').first().waitFor();
+    const before = asks();
+    await read.tap();
+    // A reading is asked for no more than every 2 s.
+    for (const until = Date.now() + 5000; asks() === before && Date.now() < until; ) await page.waitForTimeout(50);
+    assert.ok(asks() > before, `${asks()} asks after ${before}`);
+    await page.getByText('history line 200').first().waitFor();
+    const style = (at: Locator) => at.evaluate(node => [getComputedStyle(node).fontSize, node.getBoundingClientRect().height] as const);
+    const [size, height] = await style(read);
+    const [button] = await style(page.getByRole('button', {name: 'Fit to this screen'}));
+    assert.equal(size, button);
+    assert.ok(height >= 44, `${height} px`);
   }));
 
 test('a phone opens Panes on the list, and a row opens that agent without the bar', () =>

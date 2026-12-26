@@ -1,4 +1,5 @@
 import type {Tab} from './address.ts';
+import type {GoalsBoard} from './goals.ts';
 import type {Item} from './inbox.ts';
 import {kanbanCards, type Fleet} from './kanban.ts';
 
@@ -26,8 +27,12 @@ export type Board = {
   };
   findings: Finding[];
   inbox?: Item[];
+  /** The goals (#2130); a hub that knows none sends none, and there is no Goals tab. */
+  goals?: GoalsBoard;
   /** The task field: who would get a task now, and the newest ones sent from the board (#1496). */
   given?: {coordinator: string | null; sent: Given[]; repos?: Served[]};
+  /** `[hub] pane_message_field`: a computer has a message field under a pane's terminal (#2093). */
+  pane_message_field?: boolean;
   images?: Record<string, string[]>;
   worktree_of?: Record<string, string>;
   /** The coordinator or domain lead each other agent stands under (#1718). */
@@ -66,9 +71,10 @@ export function taskState({phase, state}: Task): string | undefined {
 }
 
 /** The number beside each tab. A tab without one has nothing to count. */
-export function tabCounts({state: s, findings, inbox, under = {}}: Board): Partial<Record<Tab, number>> {
+export function tabCounts({state: s, findings, inbox, under = {}, goals}: Board): Partial<Record<Tab, number>> {
   const count = <T>(of: Record<string, T>, keep: (item: T) => unknown) => Object.values(of).filter(keep).length;
   return {
+    ...(goals && {goals: goals.counts.goals}),
     inbox: (inbox ?? []).filter(item => !item.answer).length,
     kanban: kanbanCards(s as unknown as Fleet, Date.now()).filter(card => card.col !== 'done' && card.col !== 'owner').length,
     tree: new Set(Object.values(s.worktrees).map(w => `${w.state.host}:${w.state.repo}`)).size,

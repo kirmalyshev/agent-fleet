@@ -99,17 +99,28 @@ fn a_release_is_started_by_hand_and_on_main_only() {
     assert_eq!(check("refs/heads/release-candidate/x", "identical").0, 1);
 }
 
-/// `scripts/release-start.sh` with a `gh` that has `old` as a candidate branch with `going` runs
-/// under way. Returns the exit code and the calls that change something.
-fn start(old: &str, going: &str, dispatch: &str) -> (i32, String) {
+/// `scripts/release-start.sh` with a `gh` that has `old` as a candidate branch of `age`, with
+/// `going` runs under way. `dispatch`: `url` prints the run's address and lists no run, `listed`
+/// prints none and lists it, `lost` neither, `no` fails. Returns the exit code and the calls that
+/// change something.
+fn start(old: &str, going: &str, age: &str, dispatch: &str) -> (i32, String) {
     let dir = tempfile::tempdir().unwrap();
     let calls = dir.path().join("calls");
     let gh = r#"gh() {
       case "$*" in
         *matching-refs*) [ -z "$OLD" ] || echo "refs/heads/$OLD" ;;
+        "api repos/o/r/activity"*) echo "$AGE" ;;
         "run list"*'!= "completed"'*) echo "$GOING" ;;
         "run list"*) [ -f "$CALLS.run" ] && echo 1 || echo 0 ;;
-        "workflow run"*) echo "$*" >>"$CALLS"; [ "$DISPATCH" = ok ] && : >"$CALLS.run" ;;
+        "run view 9 "*) : ;;
+        "workflow run"*)
+          echo "$*" >>"$CALLS"
+          case $DISPATCH in
+            url) echo https://github.com/o/r/actions/runs/9 ;;
+            listed) : >"$CALLS.run" ;;
+            lost) ;;
+            *) return 1 ;;
+          esac ;;
         *) echo "$*" >>"$CALLS" ;;
       esac
     }"#;
@@ -118,6 +129,7 @@ fn start(old: &str, going: &str, dispatch: &str) -> (i32, String) {
         .env("CALLS", &calls)
         .env("OLD", old)
         .env("GOING", going)
+        .env("AGE", age)
         .env("DISPATCH", dispatch)
         .env("GH_REPO", "o/r")
         .env("COMMIT", "abc")
@@ -138,19 +150,49 @@ fn a_start_makes_the_branch_and_two_builds_never_meet() {
     let make = "api repos/o/r/git/refs -f ref=refs/heads/release-candidate/0.1.2 -f sha=abc\n\
                 workflow run release-build.yml --ref release-candidate/0.1.2 -f notes_run=7\n";
     let delete = "api -X DELETE repos/o/r/git/refs/heads/release-candidate/0.1.2\n";
-    assert_eq!(start("", "0", "ok"), (0, make.into()));
-    // A build under way: nothing changes.
-    assert_eq!(
-        start("release-candidate/0.1.2", "1", "ok"),
-        (1, String::new())
-    );
+    let old = "release-candidate/0.1.2";
+    // The run's number is printed, and the list of runs never has it.
+    assert_eq!(start("", "0", "", "url"), (0, make.into()));
+    assert_eq!(start("", "0", "", "listed"), (0, make.into()));
+    // No number and no run listed: the branch stays, for a build was started.
+    assert_eq!(start("", "0", "", "lost"), (1, make.into()));
+    // Not dispatched: the branch does not stay.
+    assert_eq!(start("", "0", "", "no"), (1, format!("{make}{delete}")));
+    // A build under way, a young branch with none listed, one of unknown age: nothing changes.
+    for (going, age) in [("1", "old"), ("0", "young"), ("0", "unknown")] {
+        assert_eq!(start(old, going, age, "url"), (1, String::new()), "{age}");
+    }
     // A branch an ended build could not delete goes first.
     assert_eq!(
-        start("release-candidate/0.1.2", "0", "ok"),
+        start(old, "0", "old", "url"),
         (0, format!("{delete}{make}"))
     );
-    // Not dispatched: the branch does not stay.
-    assert_eq!(start("", "0", "no"), (1, format!("{make}{delete}")));
+}
+
+/// `scripts/ci-downloads.sh` where the first `fail` fetches fail. Returns the exit code and how
+/// often it fetched.
+fn downloads(fail: u32) -> (i32, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = dir.path().join("calls");
+    let stand_ins = r#"rustup() { :; }
+    cargo() { echo . >>"$CALLS"; [ "$(wc -l <"$CALLS")" -gt "$FAIL" ]; }"#;
+    let script = read("scripts/ci-downloads.sh");
+    let out = Command::new("sh")
+        .args(["-c", &format!("{stand_ins}\n{script}"), "sh", "a-target"])
+        .env("CALLS", &calls)
+        .env("FAIL", fail.to_string())
+        .env("WAIT", "0")
+        .output()
+        .unwrap();
+    let fetched = std::fs::read_to_string(calls).unwrap().lines().count();
+    (out.status.code().unwrap(), fetched)
+}
+
+#[test]
+fn a_release_builds_downloads_are_tried_three_times() {
+    assert_eq!(downloads(0), (0, 1));
+    assert_eq!(downloads(2), (0, 3));
+    assert_eq!(downloads(3), (1, 3));
 }
 
 #[test]

@@ -567,13 +567,13 @@ pub(crate) fn lead_author(open: &OpenPr, agent: &str) -> bool {
 
 /// The newest READY, with its sha, that an author told as a lead or the root: such a READY
 /// binds no implementer and opens no review attempt, so a named reviewer's post rests on it
-/// (#1451). `None` with an implementer bound.
-fn lead_ready(open: &OpenPr) -> Option<(&str, DateTime<Utc>)> {
+/// (#1451). `None` with an implementer bound. The last of the three is who told it.
+pub(crate) fn lead_ready(open: &OpenPr) -> Option<(&str, DateTime<Utc>, &str)> {
     open.ready_evidence
         .iter()
         .filter(|r| lead_author(open, &r.worker))
-        .filter_map(|r| r.sha.as_deref().map(|sha| (sha, r.at)))
-        .max_by_key(|(_, at)| *at)
+        .filter_map(|r| r.sha.as_deref().map(|sha| (sha, r.at, r.worker.as_str())))
+        .max_by_key(|(_, at, _)| *at)
 }
 
 /// Why a lead that is the author of `key` gives no verdict on it.
@@ -615,7 +615,7 @@ pub(crate) fn naming_hint(
     }
     let newest = open.and_then(|o| {
         let ready = o.ready.as_ref().map(|r| r.sha.as_str());
-        ready.or_else(|| lead_ready(o).map(|(sha, _)| sha))
+        ready.or_else(|| lead_ready(o).map(|(sha, ..)| sha))
     });
     match newest {
         Some(ready) if same_sha(ready, sha) => String::new(),
@@ -675,12 +675,12 @@ fn settle_named(open: &mut OpenPr) {
             _,
         ) => (sha.clone(), *since),
         // A lead's PR has no attempt: its READY is what the named reviewer answers.
-        (ReviewState::Reviewed { sha: at, by, .. }, Some((sha, since)))
+        (ReviewState::Reviewed { sha: at, by, .. }, Some((sha, since, _)))
             if !(same_sha(at, sha) && *by == named.reviewer) =>
         {
             (sha.to_string(), since)
         }
-        (ReviewState::NotRequired, Some((sha, since))) => (sha.to_string(), since),
+        (ReviewState::NotRequired, Some((sha, since, _))) => (sha.to_string(), since),
         (ReviewState::Reviewed { sha, by, at, .. }, None)
             if *by != named.reviewer && named.at > *at =>
         {
@@ -750,13 +750,18 @@ impl OpenPr {
     /// written since that READY at what was the live head, which no READY names yet. One from
     /// before the READY of another sha is answered by that READY; one at an old sha says nothing.
     pub fn changes_stand(&self) -> bool {
-        match (&self.verdict, &self.ready) {
+        self.changes_stand_at(self.ready.as_ref().map(|r| (r.sha.as_str(), r.at)))
+    }
+
+    /// `changes_stand` against a READY of this sha and time.
+    pub(crate) fn changes_stand_at(&self, ready: Option<(&str, DateTime<Utc>)>) -> bool {
+        match (&self.verdict, ready) {
             (
                 VerdictState::Changes {
                     sha, at, at_head, ..
                 },
-                Some(ready),
-            ) => same_sha(sha, &ready.sha) || (*at > ready.at && *at_head == Some(true)),
+                Some((ready, since)),
+            ) => same_sha(sha, ready) || (*at > since && *at_head == Some(true)),
             (VerdictState::Changes { .. }, None) => true,
             _ => false,
         }

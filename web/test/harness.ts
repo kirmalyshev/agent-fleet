@@ -4,23 +4,31 @@ import {readFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {after, before} from 'node:test';
-import {chromium, type Browser, type BrowserContextOptions, type Page} from 'playwright';
+import type {Browser, BrowserContextOptions, Page} from 'playwright';
+import {engine, isWebKit} from './engine.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
 /** `answers` gives the body for a path such as `/board`; `undefined` is a 404. */
-export function fakeHub(answers: (path: string) => unknown) {
+export function fakeHub(answers: (path: string, query?: URLSearchParams) => unknown) {
   const page = read('../../src/board-next.html');
   const csp = read('../../src/board-csp.txt');
   const asked: string[] = [];
   const server = createServer((request, reply) => {
-    const {pathname} = new URL(request.url!, 'http://hub');
+    const {pathname, searchParams} = new URL(request.url!, 'http://hub');
     if (pathname === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
     asked.push(pathname);
+    // Only a script stands in for one: a test may answer every `/board…` path with its board.
+    const script = (path: string) => {
+      const other = answers(path);
+      return typeof other === 'string' ? other : undefined;
+    };
+    if (pathname === '/board/late.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(script(pathname) ?? read('../../src/board-late.js'));
     // The terminal's code, unless a test gives another.
     if (pathname === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-term.js'));
-    // A tab asks for it beside `/board`; a test that does not care gets an empty list.
-    const body = answers(pathname) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : undefined);
+    // A tab asks for it beside `/board`; a test that does not care gets an empty list. The sign-in
+    // page asks for the fleet's name.
+    const body = answers(pathname, searchParams) ?? (pathname === '/kept' ? [] : pathname === '/board/panes' ? {panes: []} : pathname === '/ui/fleet' ? {} : undefined);
     if (body === undefined) return reply.writeHead(404).end();
     return reply.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify(body));
   });
@@ -29,7 +37,7 @@ export function fakeHub(answers: (path: string) => unknown) {
   before(async () => {
     await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
-    browser = await chromium.launch();
+    browser = await engine.launch();
   });
   after(async () => {
     await browser.close();
@@ -44,7 +52,11 @@ export function fakeHub(answers: (path: string) => unknown) {
       const tab = await context.newPage();
       // Time runs as it does, and a test moves it on to what it would wait for.
       await tab.clock.install();
-      tab.on('pageerror', error => problems.push(error.message));
+      tab.on('pageerror', error => {
+        // How WebKit reports a request that a reload cut off.
+        if (isWebKit && /due to access control checks\.$/.test(error.message)) return;
+        problems.push(error.message);
+      });
       tab.on('console', said => {
         if (said.type() === 'error' || /Content Security Policy/.test(said.text())) problems.push(said.text());
       });

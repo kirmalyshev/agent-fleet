@@ -184,5 +184,7 @@ export function forget() {
   set({filter: '', cards: {}, open: {}});
 }
 
+/** Every card as it is now, for what is no component. */
+export const cards = () => kept.cards;
 export const useKept = () => useSyncExternalStore(subscribe, () => kept);
 export const useAnswers = () => useSyncExternalStore(answers.subscribe, answers.get);

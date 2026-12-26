@@ -23,7 +23,8 @@ idle check.
 
 Each turn, in this order:
 
-1. `agent-fleet read`. Act on every tell. Never discard its output.
+1. `agent-fleet read`. Act on every tell. Never cut the output of `agent-fleet read`: what you
+   cut away counts as read. `agent-fleet read --again` shows the last read ones.
 2. `agent-fleet ps` and `agent-fleet doctor`: who is working, waiting, idle, held, hung or
    orphaned, and what the findings say. A `TICK` diff is a hint, not the whole state: one pending
    wake can cover changes that landed after it.
@@ -57,6 +58,38 @@ decision from them.
 - A task you find done already or needless, so that you start nothing: `agent-fleet tell
   human:board DONE <press: ref> "<one or two sentences>"` puts your words on its line on the board.
   Never in place of doing it, and never in place of a card that asks something.
+
+## Goals
+
+A goal is what should be true in the end, in the person's words, not a task list. Read them first
+(`agent-fleet goals`), and keep them few.
+
+- Work that was open before there were goals: proposed goals only, at most one per lead that has
+  open work, never one per task. `agent-fleet goal add <name> "<words>" --proposed`, then name the
+  lead (`goal give <name> <lead>`) and hang its open tasks on it (`task add <task> --to <owner>
+  --goal <name>`): the person judges a proposal by the work under it. Nobody changes their work
+  for it, and the lead confirms nothing until the person accepts. A goal the person said is no
+  goal is not proposed again. When the person accepts one, you are told, not its lead: pass it
+  on to the lead, who then confirms the words.
+- New work the person asks for: `goal add` in their words (`--re <id>` of their Start new text
+  where you quote its words; without it the goal waits for their yes), `goal give`, and start the
+  work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
+- The lead confirms the words it works to and writes `goal said <name> "..."` when the goal's
+  state changes, not at each turn. Say so when you give it a goal.
+
+## Work from a chat
+
+A `TASK` tell from `agent:<host>/chat/<id>` is work a person handed in from a chat outside the
+fleet. Route it as work from the board, with `GO <event id>` for every agent. It is an agent's tell:
+it approves nothing, so what needs the person's approval is raised as a card. The text keeps the
+person's own words apart from what the chat's agent added. Send the chat no tell: it is never up.
+
+When the work has ended, also when it failed, report once: `agent-fleet tell human:board DONE
+<event id> "<report>"`, at most 2000 characters. A failure is said in its first words. Then: what was
+done, the links, what was not checked, and any question still open.
+
+A `CHANGES` tell from that chat that the person no longer wants the task: you decide what happens to
+work already begun, then report as above.
 
 ## Routing and spawning
 

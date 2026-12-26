@@ -62,27 +62,10 @@ fn terminal_watch_due(state: &crate::state::State, host: &str) -> Vec<String> {
 /// whose answer never went out (#1225); `None` otherwise, and when GitHub cannot say. The
 /// terminal watch then writes its `merge.done`.
 async fn queued_answer(a: &Ask<'_>) -> Option<String> {
-    let (owner, name) = a.repo.split_once('/')?;
-    let out = a.run_gh(&[
-            "api",
-            "graphql",
-            "-f",
-            "query=query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){isInMergeQueue headRefOid}}}",
-            "-f",
-            &format!("o={owner}"),
-            "-f",
-            &format!("r={name}"),
-            "-F",
-            &format!("n={}", a.pr),
-        ],
-        &[],
-    )
-    .await
-    .ok()?;
-    let v: serde_json::Value = serde_json::from_str(&out).ok()?;
-    let pr = &v["data"]["repository"]["pullRequest"];
-    let queued =
-        pr["isInMergeQueue"].as_bool()? && head_matches(pr["headRefOid"].as_str()?, a.sha).is_ok();
+    let (queued, head) = crate::forge::in_merge_queue(a.via(), a.repo, a.pr)
+        .await
+        .ok()??;
+    let queued = queued && head_matches(&head, a.sha).is_ok();
     queued.then(|| format!("#{} is in the merge queue at {}", a.pr, a.sha))
 }
 
@@ -120,7 +103,7 @@ fn terminal_watch_done(
 /// restart selects the still-open request again.
 async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state::Merge) {
     let r = &m.request;
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     let none = || bail!("no checkout");
     let ask = Ask {
         gh: &gh,
@@ -135,7 +118,7 @@ async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state
         machine: &Config::default(),
         checkout: &none,
         tick: Duration::from_secs(1),
-        gh_limit: crate::gh::LIMIT,
+        gh_limit: crate::forge::github::LIMIT,
     };
     follow_terminal(
         (&r.repo, r.pr, &r.sha, r.skip_review.as_deref()),
@@ -298,7 +281,7 @@ pub fn serve(
         tokio::spawn(async move {
             // Another run (a crash after `gh pr merge`, a second host agent) may have merged it.
             let r = &m.request;
-            let gh = crate::gh::bin();
+            let gh = crate::forge::github::bin();
             let none = || bail!("no checkout");
             let ask = Ask {
                 gh: &gh,
@@ -313,7 +296,7 @@ pub fn serve(
                 machine: &Config::default(),
                 checkout: &none,
                 tick: Duration::from_secs(1),
-                gh_limit: crate::gh::LIMIT,
+                gh_limit: crate::forge::github::LIMIT,
             };
             let (ok, text, terminal) = match pr_view(&ask).await {
                 Ok(p) if p.state == "MERGED" && head_matches(&p.head, &r.sha).is_ok() => {
@@ -360,7 +343,7 @@ pub fn serve(
             let Some(mut busy) = host.busy_guard(work()) else {
                 return;
             };
-            let gh = crate::gh::bin();
+            let gh = crate::forge::github::bin();
             let machine = host.cfg.config_dir.clone();
             let here = host
                 .cfg
@@ -399,7 +382,7 @@ pub fn serve(
                 machine: &machine_merge,
                 checkout: &co,
                 tick: Duration::from_secs(1),
-                gh_limit: crate::gh::LIMIT,
+                gh_limit: crate::forge::github::LIMIT,
             };
             // Published in the order they happen, and all of them before the answer.
             let (step, mut steps) = tokio::sync::mpsc::unbounded_channel::<GateStep>();
@@ -590,7 +573,7 @@ mod tests {
                 machine: &Config::default(),
                 checkout: &none,
                 tick: Duration::from_secs(1),
-                gh_limit: crate::gh::LIMIT,
+                gh_limit: crate::forge::github::LIMIT,
             };
             assert_eq!(queued_answer(&ask).await.is_some(), want, "{queued} {head}");
         }

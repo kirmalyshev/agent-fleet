@@ -11,7 +11,7 @@ use super::screen::{
     plain, retry_in,
 };
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
-use super::{Commands, Compaction, Offer, OneShot, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const DEVIN: Program = Program {
@@ -19,10 +19,12 @@ pub(super) const DEVIN: Program = Program {
     process: "devin",
     offered: Offer::Rules,
     queues_input: false,
+    token_log: TokenLog::No,
     compaction: Compaction::After,
     cache_dir: Some("devin"),
     ends_turn_with: Some(StuckCause::RateLimit),
     turn_prompt: None,
+    newline: None,
     screen: ProgramScreen {
         blocking: None,
         state: StateReader::Notice(read),
@@ -39,7 +41,9 @@ pub(super) const DEVIN: Program = Program {
         log_flag: None,
         resume: None,
         resume_word: "--resume",
+        command_env: None,
         coordinator: Coordinator::No,
+        strongest: &[],
         t3code: None,
     },
     account: Account {

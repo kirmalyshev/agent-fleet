@@ -10,6 +10,9 @@
 #   blocking  component/dialog-provider.tsx (title), ui/dialog-select.tsx ("Search")
 # No pane of it was seen: a user's own theme or key bindings show other words.
 
+# Shift+Enter types Ctrl+J: its `input.newline` binding has it (opencode.ai/docs/keybinds).
+newline = "\n"
+
 # A phrase set matches when one of the last lines holds every phrase of it, case ignored.
 [screen.state]
 working = [["esc interrupt"], ["esc again to interrupt"]]

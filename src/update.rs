@@ -4034,6 +4034,7 @@ chmod +x "$root/bin/agent-fleet"
                     disk: None,
                     repos: Vec::new(),
                     mux_down: None,
+                    away: None,
                     claude_untrusted: None,
                     commit: commit.map(String::from),
                     behind_since: None,

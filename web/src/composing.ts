@@ -2,6 +2,13 @@
 
 type Press = {key: string; shiftKey: boolean; altKey: boolean; isComposing: boolean; keyCode: number};
 
+/**
+ * Whether a computer's page has the message field under a terminal: with the fleet's setting. A
+ * touch screen has it either way, as typing into a terminal there is hard. By the main pointer:
+ * `any-pointer` would take a laptop with a touch screen too.
+ */
+export const hasMessageField = (isSetOn: boolean) => isSetOn || matchMedia('(pointer: coarse)').matches;
+
 /** Enter sends on a computer; on a phone it is a new line, and the button sends. */
 export function sends({key, shiftKey, altKey, isComposing, keyCode}: Press, isPhone: boolean) {
   // 229: a key an input method has taken, as some browsers say the Enter that ends composing.
