@@ -128,6 +128,25 @@ async fn send_within(
     Ok((res["result"].take(), Sub::Herdr { lines, _wr: wr }))
 }
 
+/// The process serving `sock`, by its pid and, where the system tells it, its start.
+pub(super) async fn server(sock: &Path) -> Result<String> {
+    // The peer of a connected socket is whoever listens on it: nothing is asked.
+    let stream = UnixStream::connect(sock).await?;
+    let pid = stream.peer_cred()?.pid().context("herdr: no peer pid")?;
+    let started = crate::platform::started_exact(pid.try_into()?)
+        .context("herdr: no start time of the server process")?;
+    Ok(format!("{pid} {started}"))
+}
+
+/// `pane.get`: herdr's own word on whether it has `pane`.
+pub(super) async fn lists(mux: &Mux, pane: &str) -> Result<bool> {
+    match herdr_call(mux, "pane.get", json!({ "pane_id": pane })).await {
+        Ok(_) => Ok(true),
+        Err(e) if mux_gone(&e, &["pane_not_found"]) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// The agent an `agent.get` reply describes, or `None` when its pane holds none: herdr 0.9.5
 /// omits the inner `agent` key for a named pane back at its shell (#402), and may send `null`.
 pub(crate) fn running_agent(got: &Value) -> Option<&Value> {
@@ -153,6 +172,7 @@ pub async fn herdr_call(mux: &Mux, method: &str, params: Value) -> Result<Value>
         Mux::Orca(o) => o.call(method, params).await,
         Mux::Tmux(t) => t.call(method, params).await,
         Mux::T3Code(t) => t.call(method, params).await,
+        Mux::Joined(j) => j.call(method, params).await,
     }
 }
 
@@ -168,6 +188,7 @@ pub(crate) async fn herdr_subscribe(mux: &Mux, subscriptions: Value) -> Result<S
         Mux::Orca(o) => Ok(Sub::Polled(o.subscribe(&subscriptions).await?)),
         Mux::Tmux(t) => Ok(Sub::Polled(t.subscribe(&subscriptions).await?)),
         Mux::T3Code(t) => Ok(Sub::Polled(t.subscribe(&subscriptions).await?)),
+        Mux::Joined(j) => j.subscribe(&subscriptions).await,
     }
 }
 

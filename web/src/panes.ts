@@ -109,7 +109,7 @@ export const paneUrl = (page: {protocol: string; host: string}, agent: string) =
 /** One socket's state. */
 export type Link = {state: 'connecting'} | {state: 'live'} | {state: 'gone'; why: string} | {state: 'lost'};
 
-export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string; n?: number; blocked?: boolean} | {type: 'answers'} | {type: 'composes'} | {type: 'probed'; n: number} | {type: 'typed'; n: number} | {type: 'gone'; why: string} | {type: 'fit'; on: boolean} | {type: 'reads'};
+export type Heard = {type: 'frame'; bytes: Uint8Array; cols: number; rows: number} | {type: 'history'; text: string} | {type: 'refused'; why: string; n?: number; blocked?: boolean} | {type: 'answers'} | {type: 'composes'} | {type: 'probed'; n: number} | {type: 'typed'; n: number} | {type: 'gone'; why: string} | {type: 'fit'; on: boolean} | {type: 'reads'} | {type: 'newline'; text: string};
 
 /** One message from the hub: a terminal frame, or the hub's word. */
 export function heard(text: string): Heard | null {
@@ -117,6 +117,7 @@ export function heard(text: string): Heard | null {
   if (m.type === 'terminal.frame') return {type: 'frame', bytes: Uint8Array.from(atob(m.bytes), c => c.charCodeAt(0)), cols: m.width, rows: m.height};
   if (m.type === 'reads' || m.type === 'answers' || m.type === 'composes') return {type: m.type};
   if (m.type === 'probed' || m.type === 'typed') return {type: m.type, n: m.n};
+  if (m.type === 'newline') return {type: m.type, text: m.text};
   if (m.type === 'fit') return {type: 'fit', on: m.on};
   if (m.type === 'history') return {type: 'history', text: m.text ?? ''};
   if (m.type === 'refused') return {type: m.type, why: m.reason, ...(m.n !== undefined && {n: m.n}), ...(m.blocked && {blocked: true})};

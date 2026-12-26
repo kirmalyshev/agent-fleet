@@ -56,6 +56,11 @@ test('the title is the second column, and each header sorts, again the other way
       await header(tab, name).getByRole('button', {name, exact: true}).waitFor();
       await addressed(tab, `#tasks/sort=-${key}`);
     };
+    // The title's words and its arrow are one press, with one Tab stop (#2090).
+    await header(tab, 'Title').getByText('Title', {exact: true}).click();
+    await addressed(tab, '#tasks/sort=title');
+    assert.equal(await header(tab, 'Title').locator('button, a, [tabindex]').count(), 1);
+    await tab.getByRole('button', {name: 'Clear'}).click();
     await press('Title', 'alpha beta gamma', 'gamma beta alpha', 'title');
     await press('Task', 'alpha beta gamma', 'gamma beta alpha', 'id');
     await press('State', 'gamma beta alpha', 'alpha beta gamma', 'state');
@@ -124,9 +129,10 @@ test('a link opens filtered and ordered, and a text filter typed elsewhere joins
 });
 
 test('nothing matching says so and can be cleared; a phone sorts by the title under Task, without scrolling sideways', async () => {
-  await open('#tab=tasks&token=good', {viewport: {width: 390, height: 844}}, async tab => {
+  await open('#tab=tasks&token=good', {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true}, async tab => {
     await tab.getByRole('table').waitFor();
-    await header(tab, 'Task').getByRole('button').click();
+    assert.ok((await header(tab, 'Task').boundingBox())!.height >= 44);
+    await header(tab, 'Task').getByText('Task', {exact: true}).tap();
     await addressed(tab, '#tasks/sort=title');
     assert.ok(await tab.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await tab.getByRole('textbox', {name: 'Filter'}).fill('no such task');

@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use serde_json::Value;
 
 use super::{
     Ask, BATCH_LOCK, Config, HubNow, UpdateFirst, admit, checks, git, merged_line, pr_view,
@@ -76,6 +75,20 @@ const ALONE: [&str; 4] = [
     "scripts/lint-agents.sh",
     ".agent-fleet/rebuild.sh",
 ];
+
+/// The reducer's inputs, as `scripts/merge-gate.sh` names them for its replay.
+const REDUCER: [&str; 4] = [
+    "src/state.rs",
+    "src/state/",
+    "src/event.rs",
+    "src/idle_state.rs",
+];
+
+fn in_reducer(file: &str) -> bool {
+    REDUCER
+        .iter()
+        .any(|p| file == *p || (p.ends_with('/') && file.starts_with(p)))
+}
 
 /// The trees of the stack on each side of one PR.
 pub(crate) struct Covered {
@@ -175,12 +188,8 @@ impl Setup<'_> {
             machine: self.machine,
             checkout: self.checkout,
             tick: self.tick,
-            gh_limit: crate::gh::LIMIT,
+            gh_limit: crate::forge::LIMIT,
         }
-    }
-
-    async fn gh(&self, args: &[&str]) -> Result<String> {
-        super::gh(self.gh, args, &[]).await
     }
 }
 
@@ -193,18 +202,27 @@ pub(crate) struct Candidate {
     pub base: String,
     ready: DateTime<Utc>,
     fixes_main: bool,
+    /// A red of the base concerns it (`red_main::holding`).
+    held: bool,
     alone: bool,
+    /// Its place in `--only`; 0 without one.
+    at: usize,
+    /// The files it changes.
+    files: Vec<String>,
+    /// It changes the reducer, under a gate that replays the log for one.
+    reducer: bool,
 }
 
 /// The batch this run would take, in merge order, at most `max`; `say` names each PR left out
-/// and why.
+/// and why. `only`, when it names any: these PRs alone, merged in this order.
 pub(crate) async fn gather(
     s: &Setup<'_>,
     state: &State,
+    only: &[u64],
     max: usize,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<Vec<Candidate>> {
-    let mut ready = Vec::new();
+    let mut approved = BTreeMap::new();
     for (key, life) in &state.prs {
         let PrLifecycle::Open(open) = life else {
             continue;
@@ -218,8 +236,30 @@ pub(crate) async fn gather(
         let (true, Ok(n)) = (repo.eq_ignore_ascii_case(s.repo), n.parse::<u64>()) else {
             continue;
         };
-        match candidate(s, state, n, *at, say).await {
-            Ok(c) => ready.push(c),
+        approved.insert(n, *at);
+    }
+    let asked: Vec<u64> = match only {
+        [] => approved.keys().copied().collect(),
+        _ => only.to_vec(),
+    };
+    // Read side by side, as GitHub is slow to answer; taken in the order asked.
+    let answers = futures_util::future::join_all(asked.iter().map(|&n| {
+        let at = approved.get(&n).copied();
+        async move {
+            match at {
+                Some(at) => candidate(s, state, n, at, say).await,
+                None => Err(anyhow!("the hub holds no READY verdict for it")),
+            }
+        }
+    }))
+    .await;
+    let mut ready = Vec::new();
+    for (place, (n, answer)) in asked.iter().zip(answers).enumerate() {
+        match answer {
+            Ok(mut c) => {
+                c.at = if only.is_empty() { 0 } else { place };
+                ready.push(c);
+            }
             Err(e) => say(format!("#{n} left out: {e:#}")),
         }
     }
@@ -235,59 +275,104 @@ pub(crate) async fn gather(
     let reds = ci.red;
     if !reds.is_empty() {
         for c in &mut ready {
-            let args = [
-                "pr",
-                "view",
-                &c.pr.to_string(),
-                "-R",
-                s.repo,
-                "--json",
-                "body",
-            ];
-            let body: Value = serde_json::from_str(&s.gh(&args).await?)?;
-            c.fixes_main =
-                crate::red_main::fix_named(body["body"].as_str().unwrap_or_default(), &reds);
+            let body = crate::forge::pr_body_in_json(super::forge_of(s.gh), s.repo, c.pr).await?;
+            c.fixes_main = crate::red_main::fix_named(&body, &reds);
+            let (holds, _) = crate::red_main::holding(s.gh, s.repo, &base, &c.sha, &reds).await;
+            c.held = !holds.is_empty();
         }
     }
-    Ok(order(ready, !reds.is_empty(), max, say))
+    let built = match ready.len() {
+        0 | 1 => Vec::new(),
+        _ => built_files(s, &base).await?,
+    };
+    Ok(order(ready, max, &built, say))
 }
 
-/// The order and the cut: `Fixes-main` first, then the oldest READY; while main is red its fix
-/// only; a PR that goes alone is a batch of its own when it is first, else waits.
+/// What the base's rebuild script builds; none when it has no such script.
+async fn built_files(s: &Setup<'_>, base: &str) -> Result<Vec<String>> {
+    match crate::forge::file(super::forge_of(s.gh), s.repo, rebuild::SCRIPT, base).await {
+        Ok(Some(script)) => rebuild::listed(&script, &(s.checkout)()?).await,
+        Ok(None) => Ok(Vec::new()),
+        Err(e) => Err(e.context(format!("read {base}'s {}", rebuild::SCRIPT))),
+    }
+}
+
+/// The order and the cut: `Fixes-main` first, then as `--only` named them, then the oldest
+/// READY; while main is red one fix of it and the PRs no red concerns; a PR that goes alone is a batch of its own when it is
+/// first, else waits. The one that changes a built file goes last. At most one changes a built file: two built files that merge without a
+/// conflict may match no source, and the batch builds only on one. At most one changes the
+/// reducer, so a replay difference has one owner.
 fn order(
     mut ready: Vec<Candidate>,
-    red: bool,
     max: usize,
+    built: &[String],
     say: &(dyn Fn(String) + Sync),
 ) -> Vec<Candidate> {
-    ready.sort_by_key(|c| (!c.fixes_main, c.ready, c.pr));
+    ready.sort_by_key(|c| (!c.fixes_main, c.at, c.ready, c.pr));
+    // While main is red: one fix of it, and what no red of it concerns.
+    let mut fix = None;
+    let before = ready.len();
+    ready.retain(|c| {
+        if c.fixes_main && fix.is_none() {
+            fix = Some(c.pr);
+        } else if c.held {
+            say(format!(
+                "#{} left out: main is red and it is not its fix",
+                c.pr
+            ));
+            return false;
+        }
+        true
+    });
     let Some(first) = ready.first().cloned() else {
+        if before > 0 {
+            say("main is red and no approved PR gets past it".into());
+        }
         return ready;
     };
-    if red {
-        ready.retain(|c| c.fixes_main);
-        if ready.is_empty() {
-            say("main is red and no approved PR names itself its fix".into());
-        }
-        ready.truncate(1);
-        return ready;
-    }
     if first.alone {
         say(format!("#{}: goes alone", first.pr));
+        for c in ready.iter().skip(1) {
+            say(format!("#{} left out: #{} goes alone", c.pr, first.pr));
+        }
         return vec![first];
     }
+    let (mut building, mut reducing) = (None, None);
     ready.retain(|c| {
+        let file = c.files.iter().find(|f| built.contains(f));
         let why = if c.alone {
             "goes alone: the next run takes it".to_string()
         } else if c.base != first.base {
             format!("its base is {}, not {}", c.base, first.base)
+        } else if let (Some(f), Some(m)) = (file, building) {
+            format!("changes the built file {f}, and so does #{m}: one such PR a batch")
+        } else if let (true, Some(m)) = (c.reducer, reducing) {
+            format!("changes the reducer, and so does #{m}: one such PR a batch")
         } else {
+            building = building.or(file.map(|_| c.pr));
+            reducing = reducing.or(c.reducer.then_some(c.pr));
             return true;
         };
         say(format!("#{} left out: {why}", c.pr));
         false
     });
+    for c in ready.iter().skip(max) {
+        say(format!("#{} left out: over --max {max}", c.pr));
+    }
     ready.truncate(max);
+    // Rebuilt, it waits for the checks of its new head, and nothing should wait behind it. Under
+    // `--only` too.
+    let building = ready
+        .iter()
+        .position(|c| c.files.iter().any(|f| built.contains(f)));
+    if let Some(i) = building.filter(|i| i + 1 < ready.len()) {
+        let c = ready.remove(i);
+        say(format!(
+            "#{} goes last: its built files may need a rebuild, and then nothing waits for it",
+            c.pr
+        ));
+        ready.push(c);
+    }
     ready
 }
 
@@ -323,18 +408,7 @@ async fn candidate(
     if admitted.cfg.merge.up_to_date {
         bail!("[merge] up_to_date allows no stack");
     }
-    let pr = n.to_string();
-    let args = [
-        "pr",
-        "checks",
-        &pr,
-        "-R",
-        s.repo,
-        "--required",
-        "--json",
-        "name,bucket,link",
-    ];
-    let out = match super::gh(s.gh, &args, &[1, 8]).await {
+    let out = match crate::forge::required_checks(super::forge_of(s.gh), s.repo, n).await {
         Ok(out) => out,
         Err(e) if format!("{e:#}").contains("checks reported") => "[]".into(),
         Err(e) => return Err(e),
@@ -346,20 +420,12 @@ async fn candidate(
         Err(failed) if failed.is_empty() => {}
         Err(failed) => bail!("required check failed: {}", failed.join(", ")),
     }
-    let files = format!("repos/{}/pulls/{n}/files", s.repo);
-    let out = s
-        .gh(&[
-            "api",
-            "--paginate",
-            &files,
-            "--jq",
-            ".[] | .filename, (.previous_filename // empty)",
-        ])
-        .await?;
-    let alone = out.lines().any(|f| ALONE.iter().any(|a| f.starts_with(a)));
-    let args = ["pr", "view", &pr, "-R", s.repo, "--json", "isDraft"];
-    let draft: Value = serde_json::from_str(&s.gh(&args).await?)?;
-    if draft["isDraft"].as_bool() == Some(true) {
+    let files = crate::forge::changed_paths(super::forge_of(s.gh), s.repo, n).await?;
+    let alone = files.iter().any(|f| ALONE.iter().any(|a| f.starts_with(a)));
+    let replays = admitted.cfg.merge.gate.as_deref();
+    let reducer = replays.is_some_and(|g| g.ends_with("merge-gate.sh"))
+        && files.iter().any(|f| in_reducer(f));
+    if crate::forge::is_draft(super::forge_of(s.gh), s.repo, n).await? {
         bail!("it is a draft");
     }
     Ok(Candidate {
@@ -368,7 +434,11 @@ async fn candidate(
         base: view.base,
         ready,
         fixes_main: false,
+        held: false,
         alone,
+        at: 0,
+        files,
+        reducer,
     })
 }
 
@@ -800,6 +870,7 @@ mod tests {
     use super::*;
     use crate::batch::BatchPhase;
     use crate::event::{Actor, ActorKind, AgentRole, Level, ReviewVerdict, ReviewerNamed, Verdict};
+    use serde_json::Value;
 
     const ME: &str = "agent:h/s/lead";
     const ROOT: &str = "agent:h/s/root";
@@ -927,6 +998,8 @@ mod tests {
                     &["push", "-q", "origin", &format!("HEAD:refs/pull/{n}/head")],
                 );
                 std::fs::write(d.join(format!("head{n}")), &head).unwrap();
+                let changed = sh(&work, &["diff", "--name-only", "main", "HEAD"]);
+                std::fs::write(d.join(format!("files{n}")), changed).unwrap();
                 sh(
                     &work,
                     &["push", "-q", "origin", &format!("HEAD:refs/heads/pr{n}")],
@@ -951,6 +1024,7 @@ mod tests {
             let gh = d.join("gh");
             let script = r#"#!/bin/sh
 d=@D@
+echo "$*" >> $d/calls
 g="git -C $d/origin.git -c user.name=t -c user.email=t@example.com"
 case "$*" in
   "pr view "*" --json headRefName,isCrossRepository")
@@ -964,7 +1038,10 @@ case "$*" in
   "pr checks "*) echo '[{"name":"build","bucket":"pass"}]' ;;
   "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/fleet.toml"*)
     echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+  "api --paginate repos/o/r/pulls/"*previous_filename*) n=${3#repos/o/r/pulls/}; cat $d/files${n%/files} 2>/dev/null; true ;;
   "api --paginate repos/o/r/pulls/"*) cat $d/files 2>/dev/null; true ;;
+  "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/rebuild.sh"*)
+    $g show main:.agent-fleet/rebuild.sh 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; } ;;
   "api repos/o/r/branches/main") echo '{"protection":{"required_status_checks":{"enforcement_level":"everyone","contexts":["build"]}}}' ;;
   "api repos/o/r/rules/branches/main") echo '[]' ;;
   "run list -R o/r --limit 50 --event push "*) echo '[]' ;;
@@ -1017,7 +1094,7 @@ esac
             let said = std::sync::Mutex::new(Vec::new());
             let say = |l| said.lock().unwrap().push(l);
             let state = self.hub.state().await.unwrap();
-            let members = gather(&setup, &state, 4, &say).await.unwrap();
+            let members = gather(&setup, &state, &[], 4, &say).await.unwrap();
             let ran = run(&setup, &self.hub, &members, &say).await;
             (ran, said.into_inner().unwrap())
         }
@@ -1044,18 +1121,28 @@ esac
         let written = &f.hub.0.lock().unwrap().1;
         let done = written.iter().filter(|k| matches!(k, Known::MergeDone(_)));
         assert_eq!(done.count(), 3);
+        // Main's CI: once to gather, then only right before each merge.
+        let calls = std::fs::read_to_string(f.dir.path().join("calls")).unwrap();
+        assert_eq!(calls.matches("--event push ").count(), 4, "{calls}");
     }
 
-    /// Two PRs that change what a built file is made of always conflict in it (#1459): the
-    /// stack builds it, and the second is pushed rebuilt once the first is in.
+    /// Two built files that merge clean may match no source (#1459), so a batch takes one PR
+    /// that changes them; its conflict with a base that moved is still built.
     #[tokio::test]
-    async fn a_batch_rebuilds_the_built_files_and_merges_both() {
+    async fn a_batch_takes_one_pr_that_changes_a_built_file_and_builds_it() {
         let f = Fleet::with(&[(1, "a"), (2, "b")], true);
+        std::fs::write(f.work.join("src/c"), "c\n").unwrap();
+        std::fs::write(f.work.join("built"), "c\nz\n").unwrap();
+        sh(&f.work, &["add", "-A"]);
+        sh(&f.work, &["commit", "-qm", "c"]);
+        sh(&f.work, &["push", "-q", "origin", "main"]);
         let (ran, said) = f.run().await;
         let ran = ran.unwrap_or_else(|e| panic!("{e:#}: {said:?}"));
-        assert_eq!((ran.checks, ran.merged), (1, vec![1, 2]), "{said:?}");
+        assert_eq!(ran.merged, vec![1], "{said:?}");
+        let why = "#2 left out: changes the built file built, and so does #1: one such PR a batch";
+        assert!(said.iter().any(|l| l == why), "{said:?}");
         let origin = f.dir.path().join("origin.git");
-        assert_eq!(sh(&origin, &["show", "main:built"]), "a\nb\nz");
+        assert_eq!(sh(&origin, &["show", "main:built"]), "a\nc\nz");
     }
 
     #[tokio::test]
@@ -1094,13 +1181,8 @@ esac
 
     #[tokio::test]
     async fn a_hub_that_restarts_is_waited_for_and_only_so_long() {
-        // A port nothing listens on: the error a restarting hub gives.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let url = format!("http://127.0.0.1:{port}/");
+        // A port nothing is given, so nothing listens on it: the error a restarting hub gives.
+        let url = "http://127.0.0.1:1/".to_string();
         let tries = std::sync::atomic::AtomicU32::new(0);
         let read = |up_at: u32| {
             let (url, tries) = (url.clone(), &tries);
@@ -1191,7 +1273,11 @@ esac
             base: "main".into(),
             ready: Utc::now() - chrono::Duration::minutes(ago),
             fixes_main,
+            held: false,
             alone,
+            at: 0,
+            files: Vec::new(),
+            reducer: false,
         };
         let prs = |v: Vec<Candidate>| v.iter().map(|c| c.pr).collect::<Vec<_>>();
         let quiet = |_| {};
@@ -1202,14 +1288,67 @@ esac
                 c(3, 5, false, true),
             ]
         };
-        assert_eq!(prs(order(all(), false, 4, &quiet)), [2, 1]);
-        assert_eq!(prs(order(all(), false, 1, &quiet)), [2]);
+        assert_eq!(prs(order(all(), 4, &[], &quiet)), [2, 1]);
+        assert_eq!(prs(order(all(), 1, &[], &quiet)), [2]);
         let mut first_alone = all();
         first_alone[2].ready = Utc::now() - chrono::Duration::hours(1);
-        assert_eq!(prs(order(first_alone, false, 4, &quiet)), [3]);
-        assert!(order(all(), true, 4, &quiet).is_empty());
-        let mut fix = all();
-        fix[0].fixes_main = true;
-        assert_eq!(prs(order(fix, true, 4, &quiet)), [1]);
+        assert_eq!(prs(order(first_alone, 4, &[], &quiet)), [3]);
+        // A red main: what it concerns stays out, but for one fix.
+        let mut held = all();
+        held.iter_mut().for_each(|c| c.held = true);
+        assert!(order(held.clone(), 4, &[], &quiet).is_empty());
+        held[0].fixes_main = true;
+        assert_eq!(prs(order(held.clone(), 4, &[], &quiet)), [1]);
+        held[1].held = false;
+        assert_eq!(prs(order(held, 4, &[], &quiet)), [1, 2]);
+    }
+
+    #[test]
+    fn only_names_the_order_and_one_pr_each_changes_a_built_file_or_the_reducer() {
+        let c = |pr, at, file: &str| Candidate {
+            pr,
+            sha: String::new(),
+            base: "main".into(),
+            ready: Utc::now(),
+            fixes_main: false,
+            held: false,
+            alone: false,
+            at,
+            files: vec![file.to_string()],
+            reducer: in_reducer(file),
+        };
+        let all = vec![
+            c(1, 3, "web/x"),
+            c(2, 0, "page.html"),
+            c(3, 1, "src/state/a.rs"),
+            c(4, 2, "page.html"),
+            c(5, 4, "src/event.rs"),
+            c(6, 5, "src/stateful.rs"),
+        ];
+        let said = std::sync::Mutex::new(Vec::new());
+        let say = |l| said.lock().unwrap().push(l);
+        let built = ["page.html".to_string()];
+        let taken = order(all, 3, &built, &say);
+        assert_eq!(taken.iter().map(|c| c.pr).collect::<Vec<_>>(), [3, 1, 2]);
+        assert_eq!(
+            said.into_inner().unwrap(),
+            [
+                "#4 left out: changes the built file page.html, and so does #2: one such PR a batch",
+                "#5 left out: changes the reducer, and so does #3: one such PR a batch",
+                "#6 left out: over --max 3",
+                "#2 goes last: its built files may need a rebuild, and then nothing waits for it",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_reducer_paths_are_the_merge_gates() {
+        let names: Vec<String> = REDUCER
+            .iter()
+            .map(|p| p.trim_start_matches("src/").replace('.', "\\."))
+            .collect();
+        let line = format!("reducer='^src/({})'", names.join("|"));
+        let gate = include_str!("../../scripts/merge-gate.sh");
+        assert!(gate.lines().any(|l| l == line), "{line}");
     }
 }

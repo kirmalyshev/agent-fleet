@@ -296,7 +296,12 @@ what follows is observed on 0.1.17.
 
 - **Status map.** `idle` is `idle`; `preparing`, `queued`, `starting`, `running` are `working`;
   `waiting`, `waitingForInput` true or a pending request are `blocked`; a finished run
-  (`completed`, `interrupted`, `failed`, `cancelled`, `rolled_back`) is `done`.
+  (`completed`, `interrupted`, `cancelled`, `rolled_back`) is `done`; a `failed` one is `idle`
+  (#2157).
+- **A failed run** (observed on 0.1.17 with Claude signed out). The send is accepted as `starting`
+  and the run is `failed` about a second later, after an assistant message `Not logged in · Please
+  run /login`. The reason is an item of `type: "error"` with the run's `runId`, listed only by
+  `t3_thread_read` with `view: "activity"`; `t3 thread show` prints it as `error`.
 - **Reader.** `t3_thread_list` is asked for the fleet's project only (`projectId`), so the
   operator's other threads are not read every two seconds. An answer with no `threads` array or
   a cursor that is not a number is an error, never a shorter list. A ledger thread the list
@@ -307,6 +312,16 @@ what follows is observed on 0.1.17.
 - **A lost launch.** The launch arguments are stored in the ledger before the call. T3 answers a
   repeated launch of one `clientRequestId` with the same thread (observed on 0.1.17), so closing
   a `reserved` entry sends them once more and archives the thread it gets back.
+
+## A T3 Code started from a terminal pane (0.1.17, tried)
+
+T3 Code hands the environment it was started with to its chats. With its desktop app started
+from a tmux pane, a chat's shell had `TMUX` and `TMUX_PANE` beside its own `T3CODE_THREAD_ID`;
+from a herdr pane, `HERDR_ENV`, `HERDR_SOCKET_PATH`, `HERDR_PANE_ID` and the rest, so
+`agent-fleet` there would read and write as that pane's agent. With the `t3` command line server
+in a tmux pane, its `claude` had the same marks. A shell whose thread id one of the fleet's two
+files of chats names and that has a pane's mark is therefore nobody (`mux/taken.rs`), and such a
+chat is not taken in. A chat the fleet has in neither file still acts as that pane's agent.
 
 ## Still open
 

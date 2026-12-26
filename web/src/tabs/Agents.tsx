@@ -1,4 +1,4 @@
-import {useMemo, useState} from 'react';
+import {createContext, useContext, useMemo, useState} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
@@ -15,14 +15,29 @@ import {teams, type TeamRow} from '../team.ts';
 import {useGrowing} from '../useGrowing.ts';
 import {TaskList} from './marks.tsx';
 import type {TabProps} from './tab.ts';
+import {count as tokenCount, partialWords, priceNote, type OnBoard} from '../tokens.ts';
 
 type Row = TeamRow & Record<string, unknown>;
+
+/** What each lead's team used; a cell is drawn by the table, which passes it no more than its row. */
+const Used = createContext<OnBoard | undefined>(undefined);
+
+const TeamTokens = ({id}: {id: string}) => {
+  const tokens = useContext(Used);
+  const sum = tokens?.teams[id];
+  if (!sum) return null;
+  const out = `${tokenCount(sum.output)} out${sum.partial?.length ? ' *' : ''}`;
+  // With a price the line has no room for the input: the row stays three lines.
+  const words = sum.price ? `${tokens.team_days} days: ${out} · ${sum.price}` : `team, ${tokens.team_days} days: ${out} · ${tokenCount(sum.input)} in`;
+  return <Text type="supporting" color="secondary">{words}</Text>;
+};
 
 /** A lead's team in one line, and what is wrong in it in another. */
 const Team = ({a}: {a: Row}) =>
   a.team ? (
     <VStack gap={0}>
       <Text type="supporting" color="secondary">{a.team.words}</Text>
+      <TeamTokens id={a.id} />
       {a.team.wrong && <Text type="supporting" maxLines={2} style={{color: 'var(--color-text-orange)'}}>{a.team.wrong}</Text>}
     </VStack>
   ) : null;
@@ -145,6 +160,9 @@ export function Agents({title, board, filter, onFilter}: TabProps) {
   const count = (...states: string[]) => agents.filter(a => states.includes(a.state ?? '')).length;
   const summary = `${agents.length} up: ${count('working')} working, ${count('idle', 'done')} idle, ${count('blocked')} blocked.`;
   const outside = outsideRows(board, filter) as Outside[];
+  // Under the rows of the teams shown that have one.
+  const why = partialWords(drawn.filter(r => (r as Row).team).map(r => board.tokens?.teams[(r as Row).id]));
+  const hasPrice = drawn.some(r => (r as Row).team && board.tokens?.teams[(r as Row).id]?.price);
   return (
     <Page title={title} summary={summary} filter={filter} onFilter={onFilter}>
       {!agents.length ? (
@@ -152,8 +170,12 @@ export function Agents({title, board, filter, onFilter}: TabProps) {
       ) : !rows.length ? (
         !outside.length && <EmptyState headingLevel={2} title="Nothing matches the filter" description="Clear the filter to see everything." />
       ) : (
-        <Table density="compact" hasHover idKey="id" data={drawn} plugins={{tree}} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
+        <Used value={board.tokens}>
+          <Table density="compact" hasHover idKey="id" data={drawn} plugins={{tree}} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
+        </Used>
       )}
+      {why && <Text type="supporting" color="secondary">{why}</Text>}
+      {hasPrice && board.tokens?.priced && <Text type="supporting" color="secondary">{priceNote(board.tokens.priced)}</Text>}
       {!!outside.length && (
         <VStack gap={2}>
           <Heading level={2}>Running outside the fleet</Heading>

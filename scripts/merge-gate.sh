@@ -252,5 +252,10 @@ if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
         step "replay: every difference is named as expected"
     fi
 fi
+# Said last, so nobody takes a pass for a replayed one (#2006).
+if [ -z "${AGENT_FLEET_REPLAY_DB:-}" ] &&
+    git diff --name-only "$base_tip" HEAD | grep -Eq "$reducer"; then
+    echo "MERGE GATE: REPLAY SKIPPED: this changes the reducer or the event types and AGENT_FLEET_REPLAY_DB is not set, so nothing checked how the event log folds" >&2
+fi
 [ -z "$stack" ] || step "passed tree $(git rev-parse 'HEAD^{tree}')"
 step "passed at $(git rev-parse --short HEAD)"

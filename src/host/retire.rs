@@ -270,8 +270,13 @@ pub(super) fn ground_trees(
 /// than the repository's main checkout. Git canonicalizes the paths it prints while a configured
 /// repo path may pass through a symlink, so both sides are canonicalized before the comparison.
 pub(super) fn worktree_ground(w: &WorktreeState) -> (String, bool) {
-    let path = crate::scan::real(&w.path);
-    let linked = path != crate::scan::real(&w.repo);
+    tree_ground(&w.path, &w.repo)
+}
+
+/// `worktree_ground` of the tree at `path` of `repo`.
+pub(super) fn tree_ground(path: &str, repo: &str) -> (String, bool) {
+    let path = crate::scan::real(path);
+    let linked = path != crate::scan::real(repo);
     (path, linked)
 }
 
@@ -496,6 +501,29 @@ struct DeadScan<'a> {
     windows: HashMap<String, String>,
     procs: scan::Procs,
     prs: HashMap<String, Result<Vec<crate::worktree::Pr>, String>>,
+}
+
+/// The PRs of `slug` that may prove `tree`'s commits. The list is the name's, asked once a pass;
+/// whether it says anything of a tree is that tree's own answer (`forge::for_proof`), never cached.
+async fn proving_prs<'a>(
+    cache: &'a mut HashMap<String, Result<Vec<crate::worktree::Pr>, String>>,
+    slug: &str,
+    tree: &Path,
+    ask: impl FnOnce(&str) -> anyhow::Result<Vec<crate::worktree::Pr>> + Send + 'static,
+) -> Result<&'a [crate::worktree::Pr], &'a String> {
+    if crate::forge::for_proof(slug, tree) != crate::forge::Forge::GitHub {
+        return Ok(&[]);
+    }
+    if !cache.contains_key(slug) {
+        // `gh` blocks for up to a minute: off the executor (#925).
+        let s = slug.to_string();
+        let got = tokio::task::spawn_blocking(move || ask(&s))
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+            .map_err(|e| format!("{e:#}"));
+        cache.insert(slug.to_string(), got);
+    }
+    cache[slug].as_deref()
 }
 
 /// How one tree is claimed for a guarded retire (`retire_dead`'s own trees, `reap_extras`'s
@@ -1055,16 +1083,7 @@ impl Host {
                 .await;
                 return;
             };
-            if !cx.prs.contains_key(&slug) {
-                // `gh` blocks for up to a minute: off the executor (#925).
-                let s = slug.clone();
-                let got = tokio::task::spawn_blocking(move || crate::worktree::prs(&s))
-                    .await
-                    .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
-                    .map_err(|e| format!("{e:#}"));
-                cx.prs.insert(slug.clone(), got);
-            }
-            match &cx.prs[&slug] {
+            match proving_prs(&mut cx.prs, &slug, tree, crate::worktree::prs).await {
                 Ok(l) => list = l,
                 Err(e) => {
                     self.keep_retired_tree(
@@ -1542,7 +1561,17 @@ impl Host {
             })
             .collect();
         let mut seen = HashSet::new();
-        for (tree, repo) in made {
+        // Under the floor a lost agent's trees go last, after every other candidate.
+        let mut made = made.to_vec();
+        made.sort_by_key(|(tree, _)| {
+            owned
+                .get(&scan::real(&tree.to_string_lossy()))
+                .is_some_and(|os| {
+                    os.1.iter()
+                        .any(|o| state.agents.lost_until(o, now).is_some())
+                })
+        });
+        for (tree, repo) in &made {
             let t = scan::real(&tree.to_string_lossy());
             if !seen.insert(t.clone()) || !tree.exists() {
                 continue;
@@ -1721,6 +1750,15 @@ impl Host {
             // it stops and is reported with its work written out — while an owned one still
             // stashes and goes. An owner the log forgot entirely is nobody's too.
             let ownerless = os.is_empty() || os.iter().all(|o| !state.knows_agent(o, now));
+            // A lost agent's tree waits the day out (#2215), but under the floor, where it goes
+            // only clean and pushed: nothing of it is stashed.
+            let wait = crate::tree::dead_after(&state, &os, now);
+            let lost = wait > crate::tree::DEAD_AFTER;
+            let after = if lost {
+                after.max(wait.to_std().unwrap_or(after))
+            } else {
+                after
+            };
             let claim = Candidacy {
                 os,
                 marked,
@@ -1733,7 +1771,7 @@ impl Host {
                 born,
                 siblings: !ownerless,
                 stash_kept: ownerless,
-                decide: (!ownerless).then_some(crate::retire::Decide::Stash),
+                decide: (!ownerless && !lost).then_some(crate::retire::Decide::Stash),
                 floor,
             };
             // Its lines are its owner's lead's (#456): the first owner a spawn record names.
@@ -1848,7 +1886,7 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::tests::{host_on_fake, logged, put, put_at, repo_tree, role_of};
+    use crate::host::tests::{fake_host_fs, host_on_fake, logged, put, put_at, repo_tree, role_of};
 
     /// A spawn of an agent that never came up, claiming `/w/a`, then `after` events of the host.
     fn stale_state(after: Vec<Known>) -> (State, DateTime<Utc>) {
@@ -3760,6 +3798,36 @@ mod tests {
         );
     }
 
+    /// #2141: the cached list is the name's; a tree whose origin is elsewhere gets none of it,
+    /// whichever tree of that name was asked about first.
+    #[tokio::test]
+    async fn a_cached_pr_list_proves_only_a_tree_whose_own_origin_is_github() {
+        let dir = tempfile::tempdir().unwrap();
+        let (there, here) = (dir.path().join("there"), dir.path().join("here"));
+        for (tree, url) in [
+            (&there, "https://github.com/o/r"),
+            (&here, "/srv/git/o/r.git"),
+        ] {
+            std::fs::create_dir(tree).unwrap();
+            crate::forge::tests::checkout(tree, url);
+        }
+        let ask = |_: &str| {
+            Ok(vec![crate::worktree::Pr {
+                branch: "feat".into(),
+                state: "MERGED".into(),
+                tip: "a".repeat(40),
+                number: 7,
+            }])
+        };
+        for order in [[&there, &here], [&here, &there]] {
+            let mut cache = Default::default();
+            for tree in order {
+                let got = super::proving_prs(&mut cache, "o/r", tree, ask).await;
+                assert_eq!(got.unwrap().len(), usize::from(tree == &there), "{tree:?}");
+            }
+        }
+    }
+
     /// #903: a dead tree no spawn record owns still retires on the fleet's own records — the
     /// scan's `worktree.state` heads at a sha a fleet PR ended on. Dirty work in one stops
     /// and is reported with its work written out; a pane still up in it keeps it silently.
@@ -4221,6 +4289,179 @@ mod tests {
             !wt.exists() || unproven,
             "the dwell over, the tree goes: {by_lead:?}"
         );
+    }
+
+    /// #2215: a disk that is full, one that has room, and one that has room again once the
+    /// tree named in `FULL_WHILE` is gone.
+    fn full_fs(p: &Path) -> Option<(u64, u64, u64)> {
+        let (dev, _, _) = crate::sweep::real_fs(p)?;
+        Some((dev, 0, u64::MAX / 2))
+    }
+    static FULL_WHILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    fn full_while_fs(p: &Path) -> Option<(u64, u64, u64)> {
+        let (dev, _, total) = crate::sweep::real_fs(p)?;
+        match FULL_WHILE.get().is_some_and(|t| t.exists()) {
+            true => full_fs(p),
+            false => Some((dev, total, total)),
+        }
+    }
+
+    /// An agent's clean, pushed tree, spawned 30 h ago, and the agent down `down_h` hours ago
+    /// with `reason`. `(co, wt)`.
+    fn down_agents_tree(
+        host: &Host,
+        root: &Path,
+        name: &str,
+        reason: &str,
+        down_h: i64,
+    ) -> (PathBuf, PathBuf) {
+        let (co, wt) = repo_tree(root, name);
+        let agent = format!("agent:h/s/{name}");
+        // As the host marks a tree it made: a closed agent's spawn record is not kept.
+        let gitdir = scan::worktree_gitdir(&wt.to_string_lossy()).unwrap();
+        std::fs::write(gitdir.join(scan::SPAWN_MARK), &agent).unwrap();
+        let by = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let put = |mut e: Envelope<Known>, hours| {
+            e.ts = chrono::Utc::now() - chrono::Duration::hours(hours);
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&e.into_event())
+                .unwrap();
+        };
+        let tree = wt.to_string_lossy().into_owned();
+        let req: SpawnRequested = serde_json::from_value(json!({
+            "name": name, "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "feat", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let ask = Envelope::new(by(), "p", Known::SpawnRequested(Box::new(req)));
+        let answer = Envelope::new(
+            by(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                branch: None,
+                agent: agent.clone(),
+                ok: true,
+                pane: None,
+                worktree: Some(tree),
+                error: None,
+            }),
+        )
+        .re(&ask.id);
+        put(ask, 30);
+        put(answer, 30);
+        let up = AgentUp {
+            agent: agent.clone(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Idle,
+            pane: Some(format!("w:{name}")),
+        };
+        put(Envelope::new(by(), "p", Known::AgentUp(up)), 30);
+        let down = AgentDown {
+            agent,
+            reason: Some(reason.into()),
+            session: None,
+        };
+        put(Envelope::new(by(), "p", Known::AgentDown(down)), down_h);
+        (co, wt)
+    }
+
+    /// One dead-tree pass over `made`; what it said of each tree it kept.
+    async fn dead_pass(host: &Host, made: &[(PathBuf, PathBuf)], floor: bool) -> Vec<String> {
+        let made: Vec<(PathBuf, String)> = made
+            .iter()
+            .map(|(co, wt)| (wt.clone(), co.to_string_lossy().into_owned()))
+            .collect();
+        let mut by_lead = BTreeMap::new();
+        let after = Duration::from_secs(3600);
+        host.retire_dead(&mut by_lead, &made, after, floor, |_: &str| vec![])
+            .await;
+        by_lead
+            .values()
+            .flat_map(|r| r.kept.iter().map(|(_, _, why)| why.to_string()))
+            .collect()
+    }
+
+    /// Whether `tree` went, or this machine hid a process from the proof (#1121).
+    fn went(tree: &Path, kept: &[String]) -> bool {
+        let unproven = |w: &String| w.contains("unreadable") || w.starts_with(PROBE_FAILED);
+        !tree.exists() || kept.iter().any(unproven)
+    }
+
+    fn patches(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .flat_map(|p| match p.is_dir() && !p.is_symlink() {
+                true => patches(&p),
+                false if p.extension().is_some_and(|x| x == "patch") => vec![p],
+                false => vec![],
+            })
+            .collect()
+    }
+
+    async fn dead_host(dir: &Path, fs: crate::sweep::FsReader) -> Arc<Host> {
+        fake_host_fs(dir, "working", "claude", ("> ", true), None, fs)
+            .await
+            .0
+    }
+
+    #[tokio::test]
+    async fn a_lost_agents_clean_tree_waits_a_day_and_then_goes() {
+        for (down_h, goes) in [(2, false), (25, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let host = dead_host(dir.path(), crate::sweep::roomy_fs).await;
+            let t = down_agents_tree(&host, &root, "gone", "gone from herdr", down_h);
+            let kept = dead_pass(&host, std::slice::from_ref(&t), false).await;
+            match goes {
+                true => assert!(went(&t.1, &kept), "{down_h} h: {kept:?}"),
+                false => assert!(t.1.exists(), "{down_h} h: {kept:?}"),
+            }
+        }
+    }
+
+    /// Under the floor nothing of a lost agent is stashed: a dirty tree stays as it is. The
+    /// closed one is the control, whose work is written out.
+    #[tokio::test]
+    async fn under_the_floor_a_lost_agents_dirty_tree_stays_and_is_not_stashed() {
+        for (reason, lost) in [("gone from herdr", true), ("pane closed", false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let host = dead_host(dir.path(), full_fs).await;
+            let t = down_agents_tree(&host, &root, "dirty", reason, 2);
+            std::fs::write(t.1.join("new.txt"), "uncommitted\n").unwrap();
+            let kept = dead_pass(&host, std::slice::from_ref(&t), true).await;
+            if lost {
+                assert!(t.1.join("new.txt").exists(), "{kept:?}");
+                assert_eq!(patches(&root), Vec::<PathBuf>::new(), "{kept:?}");
+            } else {
+                assert!(went(&t.1, &kept), "{kept:?}");
+                assert!(!t.1.exists() == !patches(&root).is_empty(), "{kept:?}");
+            }
+        }
+    }
+
+    /// The lost agent's tree goes last: once the others made room, it stays.
+    #[tokio::test]
+    async fn under_the_floor_a_lost_agents_tree_goes_after_all_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host = dead_host(dir.path(), full_while_fs).await;
+        // Listed first, and by name first: only the order of the pass puts it last.
+        let lost = down_agents_tree(&host, &root, "aaa", "gone from herdr", 2);
+        let closed = down_agents_tree(&host, &root, "zzz", "pane closed", 2);
+        FULL_WHILE.set(closed.1.clone()).unwrap();
+        let kept = dead_pass(&host, &[lost.clone(), closed.clone()], true).await;
+        assert!(went(&closed.1, &kept), "{kept:?}");
+        assert!(lost.1.exists(), "{kept:?}");
     }
 
     /// Under the floor the decision card needs a real size even for a keep time alone

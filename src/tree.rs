@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// How long a tree must be dead before a retire may start on it. Matches `presence::DOWN_FOR`.
 pub const DEAD_AFTER: Duration = Duration::hours(1);
 
+/// How long an agent that is down is remembered, and what a lost one needs for its return kept.
+pub(crate) const AWAY_KEPT: Duration = Duration::hours(24);
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tree {
     /// Nothing the fleet owns answers for it: never killed, and retired only through
@@ -233,6 +236,14 @@ pub fn tree_of(s: &State, owners: &[String], now: DateTime<Utc>) -> Tree {
         }
     }
     since.map_or(Tree::Foreign, |since| Tree::Dead { since })
+}
+
+/// How long `owners` must have been dead before a pass that deletes by itself takes what is
+/// theirs: `DEAD_AFTER`, and `AWAY_KEPT` while one of them is lost (#2215: gone with its
+/// multiplexer, it may return). Only the wait is longer: the tree is `Dead` since the down.
+pub fn dead_after(s: &State, owners: &[String], now: DateTime<Utc>) -> Duration {
+    let lost = owners.iter().any(|o| s.agents.lost_until(o, now).is_some());
+    if lost { AWAY_KEPT } else { DEAD_AFTER }
 }
 
 /// Whether a retire may start on `tree` at `now` once it has been dead `after`: the table asked.

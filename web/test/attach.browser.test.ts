@@ -181,3 +181,34 @@ test('a draft and its file are kept over a reload, and an upload cut off by one 
     assert.equal(await page.locator('[data-attached]').count(), 1);
     assert.equal(await field(page).inputValue(), 'draft');
   }));
+
+// #2090: to a finger the x has 44 px, and they are not the picture's middle.
+test('on a phone, a tap in the middle of a picture opens it and a tap on its x removes it', () =>
+  open(async page => {
+    const png = (name: string) => ({name, mimeType: 'image/png', buffer: Buffer.from(PNG, 'base64')});
+    await page.getByRole('button', {name: 'Start new'}).click();
+    const chooser = page.waitForEvent('filechooser');
+    await page.getByRole('dialog').getByRole('button', {name: 'Add files'}).click();
+    await page.getByRole('menuitem', {name: 'Add photos & files'}).click();
+    await (await chooser).setFiles([png('one.png'), png('two.png')]);
+    await done(page, 1);
+    const tiles = page.locator('[data-attached]');
+    for (const i of [0, 1]) {
+      const tile = (await tiles.nth(i).boundingBox())!;
+      await page.touchscreen.tap(tile.x + tile.width / 2, tile.y + tile.height / 2);
+      // The window, and the picture large over it.
+      await page.locator('dialog[open]').nth(1).waitFor();
+      await page.keyboard.press('Escape');
+      await page.locator('dialog[open]').nth(1).waitFor({state: 'detached'});
+      assert.equal(await tiles.count(), 2);
+    }
+    const boxes = await Promise.all([0, 1].map(async i => (await page.getByRole('button', {name: /^Remove/}).nth(i).boundingBox())!));
+    assert.ok(boxes.every(box => box.width >= 44 && box.height >= 44), JSON.stringify(boxes));
+    // Neither x takes any of the other picture.
+    assert.ok(boxes[0].x + boxes[0].width <= (await tiles.nth(1).boundingBox())!.x, JSON.stringify(boxes));
+    await page.getByRole('button', {name: 'Remove one.png'}).tap();
+    await page.getByRole('button', {name: 'Remove one.png'}).waitFor({state: 'detached'});
+    assert.equal(await tiles.count(), 1);
+    await page.getByRole('button', {name: 'Remove two.png'}).waitFor();
+  }, PHONE));
+

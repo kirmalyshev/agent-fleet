@@ -22,6 +22,7 @@ export function didOfDays(days = 90): Did {
     today: TODAY,
     since: {merges: back(days - 1), reviews: back(days - 1), asked_operator: back(days - 1), asked_leads: back(days - 1), waiting: back(days - 1)},
     prs,
+    answers: {open: 2, days: all.map(ago => ({day: back(ago), answered: ago < 7 ? 3 : 2, back: ago % 2}))},
     questions: all.filter(ago => ago % 3 === 0).flatMap(ago => [
       ...LEADS.map((lead, i) => ({day: back(ago), lead, n: [7, 4, 2, 1][i]})),
       {day: back(ago), lead: null, n: 2},

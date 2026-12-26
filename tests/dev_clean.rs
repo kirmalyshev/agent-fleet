@@ -163,7 +163,10 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
         pr("served", "MERGED", &served, 6),
     ];
     let gh = format!(
-        "#!/bin/sh\ncase \"$*\" in\n*owner/a*) echo '[{}]' ;;\n*owner/b*) echo '[{}]' ;;\n\
+        "#!/bin/sh\ncase \"$*\" in\n\
+         *owner/a*isCrossRepository*) echo '[{{\"number\":2,\"headRefName\":\"open\",\"isCrossRepository\":false}}]' ;;\n\
+         *isCrossRepository*) echo '[]' ;;\n\
+         *owner/a*) echo '[{}]' ;;\n*owner/b*) echo '[{}]' ;;\n\
          *) echo '[]' ;;\nesac\n",
         a_prs.join(","),
         pr("closed", "CLOSED", &closed, 9)
@@ -182,6 +185,12 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
         ),
     )
     .unwrap();
+    // Merged PRs count only of a repository whose origin is on GitHub (#2141). Every push is
+    // done; ssh is `false` below, so the fetch `dev` runs stays off the network.
+    for (dir, name) in [(&a, "a"), (&b, "b")] {
+        let url = format!("git@github.com:owner/{name}.git");
+        git(dir, &["remote", "set-url", "origin", &url]);
+    }
     // No hub answers on port 1: the command reads the (empty) local replica instead.
     let home = t.join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -196,6 +205,7 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
             .env("AGENT_FLEET_DEV_SHARED", t.join("claims"))
             .env("AGENT_FLEET_CONFIG_DIR", &config)
             .env("AGENT_FLEET_GH", &gh_path)
+            .env("GIT_SSH_COMMAND", "false")
             .env_remove("AGENT_FLEET_INSTANCE")
             .output()
             .unwrap();

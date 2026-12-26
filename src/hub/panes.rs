@@ -29,6 +29,7 @@ use crate::event::AgentState;
 use crate::event::Level;
 use crate::mux::view::{Fit, Output, View, orca_panes, sessions};
 use crate::mux::{ORCA_BIN, Panes};
+use crate::program::Program;
 use crate::state::State;
 
 /// The WebSocket subprotocol of a pane. The token is offered beside it as `token.<hex>`: a
@@ -103,6 +104,9 @@ pub struct Seat {
     pub state: AgentState,
     #[serde(skip)]
     pub pane: Option<String>,
+    /// What Shift+Enter types for the program in it (`Program::newline`).
+    #[serde(skip)]
+    pub newline: Option<&'static str>,
     /// The paired phone that opened it; `None` on the board's own port.
     #[serde(skip)]
     pub peer: Option<Peer>,
@@ -124,6 +128,11 @@ pub fn seats(state: &State) -> Vec<Seat> {
                 life: a.life.clone(),
                 state: a.state,
                 pane: a.pane.clone(),
+                newline: a
+                    .kind
+                    .as_deref()
+                    .and_then(Program::of)
+                    .and_then(|p| p.newline),
                 peer: None,
             })
         })
@@ -456,6 +465,10 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     // may offer its composer.
     for said in ["answers", "composes"] {
         let said = json!({ "type": said }).to_string();
+        let _ = out.send(Message::Text(said.into())).await;
+    }
+    if let Some(text) = seat.newline {
+        let said = json!({ "type": "newline", "text": text }).to_string();
         let _ = out.send(Message::Text(said.into())).await;
     }
     let heard = Arc::new(Mutex::new(Instant::now()));
