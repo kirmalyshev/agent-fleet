@@ -458,6 +458,11 @@ A connected repository can hand the fleet its own scripts by their place, with n
 | `.agent-fleet/clean.sh` | no `[sweep] clean` is committed | in the main checkout, once a day and when the disk is short |
 | `.agent-fleet/left.sh` | no `[sweep] left` is committed | in the main checkout, after the daily `clean` |
 
+Before these, the host fast-forwards a connected checkout that is only behind its default
+branch, so a script merged since runs. It does so only on the default branch, with nothing
+uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect stopped, and no
+process working in it. Else it leaves the checkout and tells the repository's lead once a head.
+
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
 It also takes the checkout you stand in, so a repository a host serves through `--repo` alone is

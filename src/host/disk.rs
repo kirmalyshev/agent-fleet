@@ -550,6 +550,19 @@ impl Sweeps {
     }
 }
 
+/// Why the checkout at `root` is not to be touched: a process of `procs` works in it. Unread
+/// cwds (`None`) prove nothing runs there, so they hold it too.
+fn busy_in(procs: Option<&scan::Procs>, root: &str) -> Option<String> {
+    let Some(procs) = procs else {
+        return Some("what runs in it cannot be read".to_string());
+    };
+    procs.0.iter().find_map(|(&pid, p)| {
+        let cwd = scan::real(p.cwd.as_deref()?);
+        (pid != std::process::id() && scan::inside(&cwd, root))
+            .then(|| format!("process {pid} ({}) works in it", p.name))
+    })
+}
+
 impl Host {
     async fn tell(&self, to: String, kind: &str, text: String) -> bool {
         self.tell_ref(to, kind, "disk-sweep", text).await
@@ -1508,6 +1521,48 @@ impl Host {
         ))
     }
 
+    /// `git::catch_up` for one connected checkout (#2011). A pull is logged; a checkout held
+    /// behind is told to the repository's lead once a head.
+    async fn catch_up(&self, repo: &str, dir: &Path) {
+        let root = scan::real(&dir.to_string_lossy());
+        let procs = scan::table_wait().await;
+        let busy = || busy_in(procs.as_ref(), &root);
+        let (head, why) = match crate::git::catch_up(dir, busy).await {
+            crate::git::CaughtUp::Not => return,
+            crate::git::CaughtUp::Moved { from, to } => {
+                eprintln!("agent-fleet host: {repo}: fast-forwarded {root} from {from} to {to}");
+                return;
+            }
+            crate::git::CaughtUp::Held { head, why } => (head, why),
+        };
+        let file = self.cfg.data_dir.join("checkouts-held.json");
+        let mut told: std::collections::BTreeMap<String, String> = std::fs::read(&file)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        if told.get(&root) == Some(&head) {
+            return;
+        }
+        let lead = self.view().ok().and_then(|v| {
+            v.state
+                .repo_lead(crate::state::task_project(repo), Utc::now())
+        });
+        let text = format!(
+            "{repo}: the checkout {root} on host {} is behind its default branch and was not \
+             pulled: {why}. Until it is, scripts merged since run nowhere there.",
+            self.cfg.host
+        );
+        let to = lead.unwrap_or_else(|| crate::event::COORDINATOR.into());
+        if self.tell(to, "INFO", text).await {
+            told.insert(root, head);
+            if let Ok(json) = serde_json::to_vec(&told)
+                && let Err(e) = std::fs::write(&file, json)
+            {
+                eprintln!("agent-fleet host: {}: {e}", file.display());
+            }
+        }
+    }
+
     /// The connected repos' own `[sweep] clean` commands (#430), on their own task so a long
     /// one never holds the sweep job. Returns the full report for `sweep-last.json` and the
     /// failure keys whose tells went out; empty when nothing ran.
@@ -1529,6 +1584,8 @@ impl Host {
             if !seen.insert(scan::real(&dir.to_string_lossy())) {
                 continue;
             }
+            // Before its scripts: a checkout not pulled since one was merged runs none.
+            self.catch_up(repo, dir).await;
             let clean = match crate::sweep::repo_clean(dir).await {
                 Ok(Some(argv)) => {
                     crate::sweep::run_repo_clean(repo, dir, &argv, pass, &mut rep).await
@@ -1672,6 +1729,118 @@ impl Host {
 mod tests {
     use super::*;
     use crate::host::tests::{fake_host_cfg, host_on_fake, repo_tree};
+
+    /// An origin whose second commit brings `clean.sh`, and its clone from before that.
+    fn behind_checkout(root: &Path) -> (PathBuf, PathBuf) {
+        let (origin, co) = (root.join("origin"), root.join("co"));
+        std::fs::create_dir_all(origin.join(".agent-fleet")).unwrap();
+        git_in(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join(".agent-fleet/a"), "a").unwrap();
+        push_one(&origin);
+        git_in(root, &["clone", "-q", "origin", "co"]);
+        crate::write_script(&origin.join(".agent-fleet/clean.sh"), "#!/bin/sh\n");
+        push_one(&origin);
+        (origin, co)
+    }
+
+    fn git_in(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{args:?}");
+    }
+
+    fn push_one(origin: &Path) {
+        git_in(origin, &["add", "-A"]);
+        git_in(origin, &["commit", "-qm", "c"]);
+    }
+
+    /// #2011: the pull comes before the script, which then runs.
+    #[tokio::test]
+    async fn a_checkout_behind_is_pulled_and_its_clean_script_runs() {
+        use crate::cleanup_watch::Clean;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
+        let (_origin, co) = behind_checkout(&root);
+        let done = host
+            .run_repo_cleans(
+                vec![("o/r".to_string(), co.clone())],
+                "daily",
+                HashSet::new(),
+                BTreeSet::from(["o/r".to_string()]),
+                BTreeSet::new(),
+            )
+            .await;
+        assert_eq!(done.seen[0].clean, Clean::Ok, "{:?}", done.report);
+        assert!(co.join(".agent-fleet/clean.sh").exists());
+    }
+
+    /// #2011: a process working in the checkout holds it, and the coordinator is told, with no
+    /// lead, once per head.
+    #[tokio::test]
+    async fn a_held_checkout_is_told_once_a_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (host, _fake, _) = fake_host_cfg(&root, "idle", "claude", ("", false), None).await;
+        let (origin, co) = behind_checkout(&root);
+        let mut inside = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(&co)
+            .spawn()
+            .unwrap();
+        let told = || -> Vec<(String, String)> {
+            let all = host.replica.lock().unwrap().all().unwrap();
+            all.iter()
+                .filter_map(|e| match &e.body {
+                    crate::event::Body::Known(Known::MsgSent(m)) => {
+                        Some((m.to.clone(), m.text.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        host.catch_up("o/r", &co).await;
+        host.catch_up("o/r", &co).await;
+        let first = told();
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(first[0].0, crate::event::COORDINATOR);
+        assert!(first[0].1.contains("works in it"), "{}", first[0].1);
+        assert!(!co.join(".agent-fleet/clean.sh").exists(), "not pulled");
+        // With a lead of the repository up, a new head is told to it.
+        const LEAD: &str = "agent:h/s/r-lead";
+        let up = Known::AgentUp(crate::event::AgentUp {
+            agent: LEAD.into(),
+            host: "h".into(),
+            kind: None,
+            state: crate::event::AgentState::Working,
+            pane: None,
+        });
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: LEAD.into(),
+            level: Some(crate::event::Level::DomainLead),
+            lead: None,
+            domain: Some("o/r".into()),
+        });
+        for body in [up, role] {
+            let event = host.presence(body).into_event();
+            host.replica.lock().unwrap().append(&event).unwrap();
+        }
+        std::fs::write(origin.join("new"), "n").unwrap();
+        push_one(&origin);
+        host.catch_up("o/r", &co).await;
+        let second = told();
+        assert_eq!(second.len(), 2, "{second:?}");
+        assert!(second.iter().any(|(to, _)| to == LEAD), "{second:?}");
+        inside.kill().unwrap();
+        inside.wait().unwrap();
+        let unread = busy_in(None, "/w").unwrap();
+        assert!(unread.contains("cannot be read"), "{unread}");
+    }
 
     #[test]
     fn a_told_key_is_remembered_across_a_host_restart() {
