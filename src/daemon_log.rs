@@ -20,7 +20,7 @@ const COPIED: &str = "AGENT_FLEET_LOG_COPIED";
 const STAMP: &str = "%Y-%m-%dT%H:%M:%SZ ";
 const STAMP_LEN: usize = 21;
 /// An endless line runs a part over its limit by what is written in this time.
-const SIZE_LOOK: Duration = Duration::from_millis(20);
+const SIZE_LOOK: Duration = Duration::from_millis(100);
 const GAP_LOOK: Duration = Duration::from_secs(1);
 const COPY_LOOK: Duration = Duration::from_millis(100);
 /// How long the daemon's end waits for the old output to have the last lines.
@@ -72,8 +72,10 @@ struct Log {
 
 #[derive(Default)]
 struct Parts {
-    /// The number of the part at `path`; the one at `old` is one less.
+    /// The number of the part the daemon writes, the one at `path`.
     now: u64,
+    /// The number of the part at `old`, when one of ours is there.
+    old: Option<u64>,
     /// The size of each closed part, for what the old output missed.
     sizes: BTreeMap<u64, u64>,
 }
@@ -149,8 +151,29 @@ impl Log {
         }
     }
 
+    /// The daemon writes `new` from here on: the part it wrote is closed.
+    fn close(parts: &mut Parts, file: &mut File, since: &mut SystemTime, new: File) {
+        let closed = file.metadata().map_or(0, |m| m.len());
+        let n = parts.now;
+        parts.sizes.insert(n, closed);
+        parts.now = n + 1;
+        *file = new;
+        *since = SystemTime::now();
+    }
+
+    /// Whether the name is still the file's: not removed, and not another's.
+    fn named(&self, file: &File) -> bool {
+        let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+        match (std::fs::symlink_metadata(&self.path), file.metadata()) {
+            (Ok(there), Ok(ours)) => id(there) == id(ours),
+            (Err(e), _) => e.kind() != io::ErrorKind::NotFound,
+            _ => true,
+        }
+    }
+
     /// Renames a full or old part away, opens the new one, then moves `fds`: a line written in
-    /// between lands in the old part. Without a new file the old one stays in use.
+    /// between lands in the old part. Without a new file the old one stays in use. A file that
+    /// lost its name, to a person or a second daemon, is left and the name opened anew.
     fn rotate(&self, file: &mut File, since: &mut SystemTime, fds: &[RawFd]) {
         let age = |t: SystemTime| t.elapsed().unwrap_or_default();
         if std::fs::metadata(&self.old)
@@ -158,6 +181,21 @@ impl Log {
             .is_ok_and(|t| age(t) > self.keep)
         {
             let _ = std::fs::remove_file(&self.old);
+        }
+        let open = || {
+            let new = open_part(&self.path)?;
+            point(fds, new.as_raw_fd())?;
+            Ok::<_, io::Error>(new)
+        };
+        if !self.named(file) {
+            if let Some(dir) = self.path.parent() {
+                let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
+            }
+            let mut parts = locked(&self.parts);
+            if let Ok(new) = open() {
+                Self::close(&mut parts, file, since, new);
+            }
+            return;
         }
         let Ok(len) = file.metadata().map(|m| m.len()) else {
             return;
@@ -170,18 +208,10 @@ impl Log {
         if std::fs::rename(&self.path, &self.old).is_err() {
             return;
         }
-        let new = open_part(&self.path).and_then(|new| {
-            point(fds, new.as_raw_fd())?;
-            Ok(new)
-        });
-        match new {
+        match open() {
             Ok(new) => {
-                let closed = file.metadata().map_or(len, |m| m.len());
-                let n = parts.now;
-                parts.sizes.insert(n, closed);
-                parts.now = n + 1;
-                *file = new;
-                *since = SystemTime::now();
+                parts.old = Some(parts.now);
+                Self::close(&mut parts, file, since, new);
             }
             Err(_) => {
                 let _ = std::fs::rename(&self.old, &self.path);
@@ -201,7 +231,7 @@ impl Log {
     fn caught_up(&self) -> bool {
         let parts = locked(&self.parts);
         let (part, _, offset) = *locked(&self.copied);
-        part == parts.now && std::fs::metadata(&self.path).is_ok_and(|m| offset >= m.len())
+        part == parts.now && std::fs::metadata(&self.path).is_ok_and(|m| offset == m.len())
     }
 }
 
@@ -294,6 +324,12 @@ impl Copy {
         let mut buf = [0u8; 8192];
         // Read before the file is looked at: a part closed before this read is read to its end.
         let closed = locked(&self.log.parts).now > self.part;
+        // Emptied under us, as by `: > hub.log`: from its start.
+        if self.file.metadata().is_ok_and(|m| m.len() < self.offset) {
+            self.offset = 0;
+            self.strip = Strip::default();
+            self.note();
+        }
         let n = self.file.read_at(&mut buf, self.offset).unwrap_or(0);
         if n > 0 {
             let mut shown = Vec::with_capacity(n);
@@ -315,26 +351,19 @@ impl Copy {
     fn advance(&mut self, out: &mut impl Write) -> bool {
         let (next, missed) = {
             let mut parts = locked(&self.log.parts);
-            let now = parts.now;
-            // Parts older than the old one are gone.
-            let oldest = (self.part + 1).max(now.saturating_sub(1));
-            let mut missed: u64 = parts.sizes.range(self.part + 1..oldest).map(|p| p.1).sum();
-            parts.sizes = parts.sizes.split_off(&oldest);
-            let old = (oldest < now).then(|| File::open(&self.log.old));
-            let next = match old {
-                Some(Ok(f)) => Some((f, oldest)),
-                // Removed for its age.
-                Some(Err(_)) => {
-                    missed += parts.sizes.get(&oldest).copied().unwrap_or(0);
-                    File::open(&self.log.path).ok().map(|f| (f, now))
-                }
-                None => File::open(&self.log.path).ok().map(|f| (f, now)),
+            let (from, now) = (self.part + 1, parts.now);
+            // The old part when it is one not read yet, else the one being written.
+            let old = parts.old.filter(|o| (from..now).contains(o));
+            let old = old.and_then(|o| Some((File::open(&self.log.old).ok()?, o)));
+            let next = old.or_else(|| Some((File::open(&self.log.path).ok()?, now)));
+            let Some((file, part)) = next else {
+                return false;
             };
-            (next, missed)
+            let missed: u64 = parts.sizes.range(from..part).map(|p| p.1).sum();
+            parts.sizes = parts.sizes.split_off(&part);
+            ((file, part), missed)
         };
-        let Some((file, part)) = next else {
-            return false;
-        };
+        let (file, part) = next;
         (self.file, self.part, self.offset) = (file, part, 0);
         self.note();
         if missed > 0 {
@@ -392,11 +421,32 @@ fn resume(log: &Arc<Log>, file: &File, said: Option<&str>) -> io::Result<Copy> {
             // It was still in the old part.
             let mut parts = locked(&log.parts);
             parts.now = parts.now.max(1);
+            parts.old = Some(parts.now - 1);
             (copy.file, copy.part, copy.offset) = (old, parts.now - 1, offset);
         }
     }
+    if copy.offset > copy.file.metadata()?.len() {
+        copy.offset = 0;
+    }
     copy.note();
     Ok(copy)
+}
+
+/// Points `fds` at `file` and runs `then`; when either fails, `back` is on them again, so no
+/// daemon writes to a file that nothing limits.
+fn switch(
+    fds: [RawFd; 2],
+    back: [RawFd; 2],
+    file: RawFd,
+    then: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let done = point(&fds, file).and_then(|()| then());
+    if done.is_err() {
+        for (fd, was) in fds.into_iter().zip(back) {
+            let _ = point(&[fd], was);
+        }
+    }
+    done
 }
 
 /// Turns the file on for this daemon: `<dir>/log/<what>.log`, at most `max` bytes a part, one
@@ -417,11 +467,15 @@ pub(crate) fn start(what: &str, dir: &Path, max: u64, keep: Duration) -> io::Res
         .name("log-copy".into())
         .spawn(move || copy.copy_for_ever(shown))?;
     ON.store(true, Ordering::Relaxed);
-    point(&[1, 2], file.as_raw_fd())?;
-    let rotating = log.clone();
-    std::thread::Builder::new()
-        .name("log-rotate".into())
-        .spawn(move || rotating.rotate_for_ever(file, &[1, 2]))?;
+    let (rotating, fd) = (log.clone(), file.as_raw_fd());
+    let back = [out[0].as_raw_fd(), out[1].as_raw_fd()];
+    switch([1, 2], back, fd, move || {
+        std::thread::Builder::new()
+            .name("log-rotate".into())
+            .spawn(move || rotating.rotate_for_ever(file, &[1, 2]))
+            .map(drop)
+    })
+    .inspect_err(|_| ON.store(false, Ordering::Relaxed))?;
     let out = out.map(std::os::fd::IntoRawFd::into_raw_fd);
     let _ = ACTIVE.set(Active { log, out });
     Ok(())
@@ -463,7 +517,8 @@ pub(crate) fn failed(e: &anyhow::Error) {
 /// Makes `c`, which this process is about to exec, start on the outputs the daemon started on,
 /// and copy on from where this one stands. Only for an exec of this process: the move of fd 1
 /// and 2 happens here, so a program that follows without the file, an older one included, writes
-/// where it did.
+/// where it did. `Command::exec` runs it in this same process: after an exec that failed, the
+/// next line goes to the old output and not to the file.
 pub(crate) fn hand_back(c: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
     let Some(a) = ACTIVE.get() else { return };
@@ -591,6 +646,67 @@ mod tests {
             String::from_utf8(file).unwrap(),
             "agent-fleet: 3 lines were lost while the log file could not be written\n"
         );
+    }
+
+    #[test]
+    fn a_file_that_lost_its_name_is_left_and_the_name_opened_anew() {
+        let d = tempfile::tempdir().unwrap();
+        let (log, mut file, mut fd, mut copy) = log(d.path(), 1 << 20);
+        let mut since = SystemTime::now();
+        writeln!(fd, "before").unwrap();
+        // `rm x.log`.
+        std::fs::remove_file(&log.path).unwrap();
+        log.rotate(&mut file, &mut since, &[fd.as_raw_fd()]);
+        writeln!(fd, "after").unwrap();
+        assert_eq!(drain(&mut copy), "before\nafter\n");
+        assert!(!log.old.exists());
+        // A second daemon renamed it away and began its own: that one's parts stay as they are.
+        std::fs::rename(&log.path, &log.old).unwrap();
+        std::fs::write(&log.path, "theirs\n").unwrap();
+        log.rotate(&mut file, &mut since, &[fd.as_raw_fd()]);
+        writeln!(fd, "ours").unwrap();
+        assert_eq!(std::fs::read_to_string(&log.old).unwrap(), "after\n");
+        assert_eq!(
+            std::fs::read_to_string(&log.path).unwrap(),
+            "theirs\nours\n"
+        );
+        assert_eq!(drain(&mut copy), "theirs\nours\n");
+    }
+
+    #[test]
+    fn an_emptied_file_is_copied_from_its_start() {
+        let d = tempfile::tempdir().unwrap();
+        let (log, file, mut fd, mut copy) = log(d.path(), 1 << 20);
+        writeln!(fd, "a long line before").unwrap();
+        assert_eq!(drain(&mut copy), "a long line before\n");
+        file.set_len(0).unwrap();
+        assert!(!log.caught_up());
+        writeln!(fd, "short").unwrap();
+        assert_eq!(drain(&mut copy), "short\n");
+        assert!(log.caught_up());
+        // And by the image after an exec.
+        let ino = file.metadata().unwrap().ino();
+        let said = format!("{}:{ino}:500", std::process::id());
+        let mut copy = resume(&log, &file, Some(&said)).unwrap();
+        assert_eq!(drain(&mut copy), "short\n");
+    }
+
+    #[test]
+    fn a_switch_that_fails_leaves_the_outputs_as_they_were() {
+        let d = tempfile::tempdir().unwrap();
+        let open = |name: &str| open_part(&d.path().join(name)).unwrap();
+        let (mut one, mut two, new) = (open("one"), open("two"), open("new"));
+        let kept = [one.try_clone().unwrap(), two.try_clone().unwrap()];
+        let back = [kept[0].as_raw_fd(), kept[1].as_raw_fd()];
+        let fds = [one.as_raw_fd(), two.as_raw_fd()];
+        let no_thread = || Err(io::Error::other("no thread"));
+        assert!(switch(fds, back, new.as_raw_fd(), no_thread).is_err());
+        // The second move fails after the first was made.
+        assert!(switch([fds[0], -1], back, new.as_raw_fd(), || Ok(())).is_err());
+        write!(one, "1").unwrap();
+        write!(two, "2").unwrap();
+        let read = |name: &str| std::fs::read_to_string(d.path().join(name)).unwrap();
+        assert_eq!([read("one"), read("two"), read("new")], ["1", "2", ""]);
     }
 
     #[test]

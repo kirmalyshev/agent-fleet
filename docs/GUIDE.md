@@ -921,8 +921,10 @@ table it does not know.
 - While the disk is full the lines reach neither the file nor the terminal. The terminal says so,
   and the file says how many lines were lost once it takes them again. A panic's lines and a
   child's are not counted.
-- A line written without pause can take a part past `max_mb` before it is renamed: 114 MB was
-  measured with one writer at full speed.
+- The size is looked at every 100 ms, so a writer without pause can take a part past `max_mb`
+  before it is renamed: 583 MB was measured with one writing about 2.5 GB a second.
+- A removed or emptied log file is noticed: the daemon opens it anew, or reads it from the
+  start.
 
 ## Your windows come first
 
