@@ -1775,6 +1775,10 @@ on them, and one with full access asks you nothing first. After you answer `Take
 A chat taken in keeps its own settings. In a chat of yours that was not started from a terminal
 pane, the fleet's guard against a raw `kill` holds only if the chat's project has that hook.
 
+The card on a phone:
+
+<img src="images/take-card.png" alt="The card that asks to take two T3 Code chats into the fleet: each with its title, folder and access, then what changes, and the answers Take them in and Leave them" width="390">
+
 ### Run on tmux
 
 To run a machine's agents in tmux, set `mux = "tmux"` at the top of the machine's `fleet.toml`
