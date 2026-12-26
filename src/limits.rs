@@ -18,6 +18,8 @@ use crate::platform::{GroupLimits, groups};
 
 mod outside;
 pub(crate) use outside::{DEV_SERVICE, leave, start_outside};
+mod word;
+pub(crate) use word::word;
 
 const GB: u64 = 1 << 30;
 const MB: u64 = 1 << 20;
@@ -41,6 +43,8 @@ const COMMAND_LIMITS: &str = "command-limits.sh";
 const IN_USE: &str = "limits-in-use";
 /// Before the name of a slice: how many moves into it failed in a row, when, and why.
 const FAILED: &str = "nolimit-";
+/// Before the name of a slice: what its agent was last told of commands ended for memory.
+const ENDED: &str = "ended-";
 /// What a gate the kernel ended for memory says: not a red one, and it may run again.
 pub(crate) const UNFINISHED: &str = "did not finish: memory limit";
 /// The slice of the merge gate, set by the host and read by whoever runs a gate.
@@ -473,29 +477,29 @@ fn say_once(say: &mut Vec<(String, String)>, line: &str) {
     say.push((line.to_string(), line.to_string()));
 }
 
-/// What the lines said of moves that failed, and the notes of gone agents removed.
+/// What the lines said of moves that failed, and what is kept of gone agents removed.
 fn failures(host: &Host, agents: &[Agent], say: &mut Vec<(String, String)>) {
     let live: BTreeMap<String, &str> = agents
         .iter()
-        .map(|a| {
-            (
-                format!("{FAILED}{}", agent_slice(host.scratch, &a.id)),
-                a.id.as_str(),
-            )
-        })
+        .map(|a| (agent_slice(host.scratch, &a.id), a.id.as_str()))
         .collect();
     let Ok(dir) = std::fs::read_dir(host.data_dir) else {
         return;
     };
     for entry in dir.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with(FAILED) {
-            continue;
-        }
-        let Some(agent) = live.get(&name) else {
+        let (failed, slice) = match (name.strip_prefix(FAILED), name.strip_prefix(ENDED)) {
+            (Some(slice), _) => (true, slice),
+            (None, Some(slice)) => (false, slice),
+            (None, None) => continue,
+        };
+        let Some(agent) = live.get(slice) else {
             let _ = std::fs::remove_file(entry.path());
             continue;
         };
+        if !failed {
+            continue;
+        }
         let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
         let mut lines = text.lines();
         let count = lines.next().and_then(|l| l.split(' ').next());

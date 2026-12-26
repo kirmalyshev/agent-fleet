@@ -13,7 +13,7 @@ use super::screen::{
     Blocking, Lines, ProgramScreen, Screen, StateReader, USUAL, draft, prompt_glyph_shows,
 };
 use super::start::{At, BeforeBrief, Coordinator, Old, Setup, Start, kept};
-use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
+use super::{Commands, Compaction, Offer, OneShot, PersonalSkills, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const CODEX: Program = Program {
@@ -21,6 +21,7 @@ pub(super) const CODEX: Program = Program {
     process: "codex",
     offered: Offer::Rules,
     queues_input: false,
+    takes_in: false,
     token_log: TokenLog::Rollouts(rollouts),
     compaction: Compaction::Before,
     cache_dir: Some("codex"),
@@ -48,6 +49,10 @@ pub(super) const CODEX: Program = Program {
         strongest: &[],
         t3code: Some("codex"),
     },
+    skills: Some(PersonalSkills {
+        var: None,
+        dot: ".agents",
+    }),
     account: Account {
         quota: Quota::File(QuotaFile {
             dir: sessions,
