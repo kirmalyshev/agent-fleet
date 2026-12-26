@@ -811,6 +811,7 @@ from the log, so host agents and CLIs upgrade independently of the hub.
 | `GET` | `/stats?since=<s>` | the hub's vitals and numbers read off the last `s` seconds of the log (see Metrics) |
 | `POST` | `/ui/code` | `{code}`: a new one-time sign-in code (see The board); shared token only |
 | `POST` | `/ui/sign-in` | `{code}`: `200 {token}` with `Cache-Control: no-store`, the shared token for the code. No `Authorization` header. `403` without an `Origin` naming the request's own `Host` (the code stays good), `410` for a code used, ended or unknown |
+| `GET` | `/ui/fleet` | `{name}`: the fleet's instance name, for the sign-in page. No `Authorization` header. `404` unless the connection and `Host` are both loopback and no `Forwarded` or `X-Forwarded-For` header is there |
 | `POST` | `/phones/pair` | `{link, minutes}`: a new pairing code (see Phones); shared token only. `409` when the hub listens for no phones, or while pairing is paused |
 | `GET` | `/phones/devices` | `{devices: [{name, paired_at, last_seen}]}`; shared token only; `409` as above |
 | `POST` | `/phones/remove` | `{name}`: `{removed}`, false when no phone has the name; shared token only; `409` as above |
@@ -1642,6 +1643,9 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   `resource.released`; a host starting to watch a lock first releases it in full, so nothing it
   missed while down survives. The host only reads: the scripts keep doing the locking.
 
+  `agent-fleet run --heavy --list` prints what runs, who waits and what holds the next one. The
+  ticket of a waiter that was stopped is set aside (`heavy.left/`) until 5 minutes after its last look (each look stamps the ticket): it admits nothing
+  and blocks nobody, and the same command from the same tree takes its place back.
   `agent-fleet run --heavy` queues on one machine-wide lock of this shape: `<data root>/heavy`,
   next to `instances/`, shared by every fleet instance on the machine, which its host reports as
   `heavy` whenever the machine's root fleet.toml — the default instance's config dir — sets
@@ -4559,7 +4563,18 @@ says to update the hub. Only a `404` does that. Any other failure to get a code 
 with a nonzero exit, opens no browser and prints no token: a hub that does not answer (run
 `agent-fleet setup`, with `--instance` for a named fleet), a refused token (the token file is not
 this hub's) and a scoped one (only the operator's token opens the board signed in). `--url` prints the address without the token; anyone else opening it
-pastes the token once. The page refreshes every 3 s with a conditional
+pastes the token once.
+
+Without a sign-in the page shows the command to run on the fleet's computer (`agent-fleet ui`, or
+asking an agent for the board), with the token field below it. The command names the fleet
+(`--instance`) only when the browser's address is loopback and `GET /ui/fleet` answers, which
+needs a loopback connection too: a proxy on the hub's machine connects from loopback, and there
+the page is open to others. A proxy that rewrites `Host` to loopback and adds no forwarding header
+passes the hub's check; the page's own check of its address still keeps the name off the screen,
+but not from a request made by hand. While a code is swapped the page says `Connecting…`. A code
+that did not sign in is named on that page: a `410` as used or too old (with a link to the way to
+a new token), a `403` as a proxy that changes the address, and anything else, no answer within 30 s
+included, as a hub that did not answer. The page refreshes every 3 s with a conditional
 request: the hub answers `304` without rebuilding the JSON when neither the log nor an open
 ask's picture listing changed, and compresses a changed answer for a client that accepts gzip.
 `/board` is a projection for the page, not another `/state`: it carries the views' current

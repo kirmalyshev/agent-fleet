@@ -348,9 +348,12 @@ fn ui_over_ssh_runs_browser_or_prints_the_tunnel() {
     // Any other failure to get a code ends `ui`: what is wrong, the next step, and no token.
     let refused = hub_answering("401 Unauthorized", r#"{"error":"no"}"#);
     let scoped = hub_answering("403 Forbidden", r#"{"error":"no"}"#);
-    // Bound and dropped: nothing listens there.
-    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let gone = format!("http://{}", gone.local_addr().unwrap());
+    // Bound and closed: nothing listens there. A listener that stays open takes the connection and
+    // never answers, and `ui` waits its 30 s for each such call.
+    let gone = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
     for (hub, instance, want) in [
         (&gone, None, "does not answer: run `agent-fleet setup`"),
         (

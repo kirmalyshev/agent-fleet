@@ -4,11 +4,12 @@
 //! wrong codes: 128 random bits are not guessed, and a limit would shut out a good link.
 
 use std::collections::VecDeque;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
 use axum::Json;
-use axum::extract::Extension;
+use axum::extract::{ConnectInfo, Extension, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -16,7 +17,7 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 
 use super::phones::{CODE_LIFE, CodeHash, Moment, hash, hex, new_code};
-use super::{Scope, Tokens, error, operator_only, panes, reject};
+use super::{Scope, Shared, Tokens, error, operator_only, panes, reject};
 
 /// Codes open at once; one more ends the oldest.
 const OPEN_MAX: usize = 3;
@@ -90,6 +91,40 @@ pub(super) async fn sign_in(
     (no_store, Json(json!({ "token": tokens.shared() }))).into_response()
 }
 
+/// Whether a `Host` header names this computer.
+fn is_loopback(host: &str) -> bool {
+    // `name:port`, `[v6]:port`, or either without the port.
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(v6),
+        None => host.split(':').next().unwrap_or(host),
+    };
+    name == "localhost" || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `GET /ui/fleet`, without a token: the fleet's name, for the command the sign-in page shows.
+/// Only for a connection from this computer that asks a loopback address: a proxy on this
+/// machine connects from loopback too, and there the page is open to others.
+pub(super) async fn fleet(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(hub): State<Shared>,
+    headers: HeaderMap,
+) -> Response {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    let here = peer.ip().to_canonical().is_loopback()
+        && host.is_some_and(is_loopback)
+        && !headers.contains_key("forwarded")
+        && !headers.contains_key("x-forwarded-for");
+    let name = hub
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .instance
+        .clone();
+    match name {
+        Some(name) if here => Json(json!({ "name": name })).into_response(),
+        _ => error(StatusCode::NOT_FOUND, "no name to show here"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -117,6 +152,38 @@ mod tests {
         assert!(!links.take(&late, now.after(CODE_LIFE)));
         let in_time = links.offer(now).unwrap();
         assert!(links.take(&in_time, now.after(CODE_LIFE - Duration::from_secs(1))));
+    }
+
+    #[tokio::test]
+    async fn the_fleets_name_is_told_only_on_this_computer_at_a_loopback_address() {
+        let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
+        hub.instance = Some("blue".into());
+        let hub: Shared = Arc::new(Mutex::new(hub));
+        let ask = async |peer: &str, host: &str, extra: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, host.parse().unwrap());
+            if let Some(name) = extra {
+                let name: header::HeaderName = name.parse().unwrap();
+                headers.insert(name, "1.2.3.4".parse().unwrap());
+            }
+            let peer = ConnectInfo(peer.parse().unwrap());
+            fleet(peer, State(hub.clone()), headers).await.status()
+        };
+        for host in [
+            "127.0.0.1:4100",
+            "localhost:4100",
+            "[::1]:4100",
+            "localhost",
+        ] {
+            assert_eq!(ask("127.0.0.1:5", host, None).await, 200, "{host}");
+        }
+        assert_eq!(ask("[::ffff:127.0.0.1]:5", "localhost", None).await, 200);
+        assert_eq!(ask("192.0.2.1:5", "localhost", None).await, 404);
+        assert_eq!(ask("127.0.0.1:5", "board.example.org", None).await, 404);
+        assert_eq!(ask("127.0.0.1:5", "localhost.example.org", None).await, 404);
+        for name in ["forwarded", "x-forwarded-for"] {
+            assert_eq!(ask("127.0.0.1:5", "localhost", Some(name)).await, 404);
+        }
     }
 
     #[test]
