@@ -25,6 +25,7 @@ answer gets the careful answer, the one an unknown program gets:
 |---|---|---|
 | `process` | its process's name and its executable on `PATH`, at most 15 characters | the kind |
 | `coordinator.args` | the arguments that start it as the coordinator, with `{prompt}` and `{opening}` in them | it is no coordinator |
+| `newline` | what Shift+Enter in the board's terminal types, such as `"\n"` for Ctrl+J: its input box takes that for a new line | the terminal's Enter, which sends |
 | `offered = "alone"` | `init` writes it a profile. Shipped files only | `init` does not look for it |
 | `screen.state` | the phrases of its screen, in `working` and `idle` (both needed), `asking` and `limited` | the screen tells nothing, and tmux does not start it |
 | `screen.blocking` | a screen that holds it before its brief: a `cause` and the `lines` that all show | no such screen is known |
