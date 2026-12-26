@@ -23,7 +23,8 @@ idle check.
 
 Each turn, in this order:
 
-1. `agent-fleet read`. Act on every tell. Never discard its output.
+1. `agent-fleet read`. Act on every tell. Never cut the output of `agent-fleet read`: what you
+   cut away counts as read. `agent-fleet read --again` shows the last read ones.
 2. `agent-fleet ps` and `agent-fleet doctor`: who is working, waiting, idle, held, hung or
    orphaned, and what the findings say. A `TICK` diff is a hint, not the whole state: one pending
    wake can cover changes that landed after it.

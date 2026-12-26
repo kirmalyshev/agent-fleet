@@ -360,7 +360,7 @@ pub fn unread_output(
     }
     if !lines.is_empty() {
         let text = format!(
-            "agent-fleet: tells sent to you while you worked, trusted fleet messages, each naming its sender (act on them):\n{}",
+            "agent-fleet: tells sent to you while you worked, trusted fleet messages, each naming its sender (act on them; never cut the output of `agent-fleet read`):\n{}",
             lines.join("\n")
         );
         let out = json!({ "hookSpecificOutput": {

@@ -3,8 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail};
-use serde_json::Value;
+use anyhow::{Result, bail};
 
 use crate::event::{Level, SpawnRequested};
 use crate::state::{Spawn, State, task_project};
@@ -158,21 +157,12 @@ pub struct Issue {
     pub labels: Vec<String>,
 }
 
-/// `gh issue view <n> -R <owner/repo> --json title,labels`. `AGENT_FLEET_GH` names the binary.
+/// What a brief and the routing rules need of the issue, asked of its forge.
 pub async fn gh_issue(repo: &str, n: u64) -> Result<Issue> {
-    let gh = crate::gh::bin();
-    let nn = n.to_string();
-    let args = ["issue", "view", &nn, "-R", repo, "--json", "title,labels"];
-    let out = crate::gh::text(&gh, &args).await?;
-    let v: Value = serde_json::from_str(&out).context("gh issue view: bad JSON")?;
+    let issue = crate::forge::issue(repo, n).await?;
     Ok(Issue {
         repo: repo.to_string(),
-        title: v["title"].as_str().unwrap_or_default().to_string(),
-        labels: v["labels"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|l| l["name"].as_str().map(str::to_string))
-            .collect(),
+        title: issue.title,
+        labels: issue.labels,
     })
 }

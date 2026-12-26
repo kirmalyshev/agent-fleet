@@ -1730,7 +1730,7 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
     if cfgs.is_empty() {
         return Ok(());
     }
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     orphan_apply(host, &gh, cfgs).await
 }
 

@@ -6,8 +6,8 @@ import {Text} from '@astryxdesign/core/Text';
 import {Token} from '@astryxdesign/core/Token';
 import type {Fact} from '../rest.ts';
 
-/** 44 px to tap, the words at the start, under their label. */
-const TARGET = {display: 'inline-flex', alignItems: 'center', minHeight: 44, minWidth: 44} as const;
+/** 44 px to tap, over the label and the gap: the number stands on the line of the other values. */
+const TARGET = {display: 'inline-block', minWidth: 44, paddingBlock: 'calc((44px - 1lh) / 2)', marginBlock: 'calc((1lh - 44px) / 2)'} as const;
 
 export function Facts({facts}: {facts: Fact[]}) {
   const {isMobile} = useAppShellMobile();

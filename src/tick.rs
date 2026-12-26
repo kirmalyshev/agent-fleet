@@ -572,7 +572,7 @@ const ALL_PRS_LIMIT: usize = 1000;
 /// would make the cheap script the hang it exists to prevent.
 async fn gh_pr<T: serde::de::DeserializeOwned>(gh: &str, args: &[&str]) -> Result<T> {
     let args: Vec<&str> = ["pr"].iter().chain(args).copied().collect();
-    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args)?);
+    let cmd = tokio::process::Command::from(crate::forge::github::command(gh, &args)?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
     if !out.status.success() {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
@@ -1108,7 +1108,7 @@ pub enum NotAPr {
 pub async fn not_a_pr(gh: &str, slug: &str, n: u64) -> Option<NotAPr> {
     let n = n.to_string();
     let args = ["pr", "view", &n, "-R", slug, "--json", "state"];
-    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args).ok()?);
+    let cmd = tokio::process::Command::from(crate::forge::github::command(gh, &args).ok()?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15))
         .await
         .ok()
@@ -1134,7 +1134,7 @@ pub async fn ended_pr(gh: &str, slug: &str, pr: u64) -> Result<Option<Ended>> {
     let n = pr.to_string();
     let fields = "state,headRefOid,baseRefName,statusCheckRollup";
     let args = ["pr", "view", &n, "-R", slug, "--json", fields];
-    let cmd = tokio::process::Command::from(crate::gh::command(gh, &args)?);
+    let cmd = tokio::process::Command::from(crate::forge::github::command(gh, &args)?);
     let out = crate::kill::limited(cmd, std::time::Duration::from_secs(15)).await?;
     let v: serde_json::Value = if out.status.success() {
         serde_json::from_slice(&out.stdout)?
@@ -1222,7 +1222,7 @@ pub async fn pr_end_loop(host: std::sync::Arc<crate::host::Host>) {
     loop {
         tokio::time::sleep(wait).await;
         let Ok(view) = host.view() else { continue };
-        let gh = crate::gh::bin();
+        let gh = crate::forge::github::bin();
         let Ok(ended) = pr_end_pass(&gh, &host.cfg, &view.state).await else {
             continue;
         };

@@ -17,6 +17,7 @@ type Props = {
   send: (input: Input) => boolean;
 };
 
+// Our own input: it keeps what it holds itself, and the library's text field is controlled.
 export function PaneField({ref, send}: Props) {
   return (
     <input
