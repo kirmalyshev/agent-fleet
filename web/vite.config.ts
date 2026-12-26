@@ -28,8 +28,8 @@ async function terminal() {
 }
 
 const LATE = 'src/late.ts';
-/** The page's own modules, as the late file asks for them: `page:3` is `agentFleetPage.m3`. */
-const FROM_PAGE = 'page:';
+/** The page's own modules, as the late file has them: `page:3` reads `agentFleetPage.m3`. */
+const FROM_PAGE = '\0page:';
 /** The module that puts on `agentFleetPage` what the late file takes from the page. */
 const GIVEN = 'virtual:page-gives';
 /** Small, and whole in the page anyway: these may be asked for as a whole. */
@@ -70,8 +70,11 @@ async function latePart() {
       if (!found || !page.has(found.id)) return null;
       if (!asked.includes(found.id)) asked.push(found.id);
       imports.set(`${importer}\n${source}`, asked.indexOf(found.id));
-      return {id: `${FROM_PAGE}${asked.indexOf(found.id)}`, external: true};
+      return `${FROM_PAGE}${asked.indexOf(found.id)}`;
     },
+    // CommonJS, so the bundler needs no list of its names. Not `external`: it named some of those
+    // and bound none.
+    load: id => (id.startsWith(FROM_PAGE) ? `module.exports = globalThis.agentFleetPage.m${id.slice(FROM_PAGE.length)};` : null),
   };
   // The bundler does not say which names a module imports, so they are read off each module. A module
   // is read before its imports are resolved: the two are put together after the build.
@@ -102,7 +105,6 @@ async function latePart() {
       assetsInlineLimit: () => true,
       license: {fileName: LICENSES},
       lib: {entry: LATE, formats: ['iife'], name: 'agentFleetLate', fileName: 'late'},
-      rolldownOptions: {output: {globals: (id: string) => `agentFleetPage.m${id.slice(FROM_PAGE.length)}`}},
     },
   });
   const files = [built].flat().flatMap(one => ('output' in one ? one.output : []));
@@ -112,9 +114,9 @@ async function latePart() {
   const bound = new Map<number, Set<string>>();
   for (const [key, index] of imports) for (const name of written.get(key) ?? []) (bound.get(index) ?? bound.set(index, new Set()).get(index)!).add(name);
   const whole: string[] = [];
-  const gives = code.imports.map(external => {
-    const index = Number(external.slice(FROM_PAGE.length));
-    if (!external.startsWith(FROM_PAGE) || !asked[index]) throw new Error(`the late part imports ${external}, which nothing gives it`);
+  if (code.imports.length) throw new Error(`the late part imports ${code.imports.join(', ')}, which nothing gives it`);
+  const gives = code.moduleIds.filter(id => id.startsWith(FROM_PAGE)).map(id => {
+    const index = Number(id.slice(FROM_PAGE.length));
     // None found: a CommonJS module asks for it, which takes all of it.
     const names = [...(bound.get(index) ?? [])];
     const isWhole = names.includes('*') || !names.length;
