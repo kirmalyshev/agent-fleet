@@ -1297,6 +1297,14 @@ mod tests {
         std::fs::write(root.join("ownerless.json"), text).unwrap();
         let go = || give_up(&s, "h", &root, None, None, &tree, None);
 
+        // Locked by somebody: refused before anything is written.
+        let co = root.join("co");
+        git_at(&co, old, &["worktree", "lock", &tree]);
+        let (ok, text) = go().await;
+        assert!(!ok, "{text}");
+        assert!(at.join("node_modules/m/i.js").exists() && !at.join("src/a").exists());
+        git_at(&co, old, &["worktree", "unlock", &tree]);
+
         put(at, "notes.md");
         let (ok, text) = go().await;
         assert!(!ok, "{text}");

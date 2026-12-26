@@ -347,16 +347,7 @@ pub(crate) mod tests {
         let mut built = proof.built.clone();
         built.sort();
         // `gen/` is build output by the `.gitignore` HEAD holds, not by its name.
-        assert_eq!(
-            built,
-            [
-                "app/.expo/",
-                "app/build/",
-                "gen/",
-                "node_modules/",
-                "target/"
-            ]
-        );
+        assert_eq!(built, ["app/.expo/", "gen/", "node_modules/", "target/"]);
         assert!(
             tree.join("node_modules/m/i.js").exists(),
             "a proof writes nothing"
@@ -365,6 +356,30 @@ pub(crate) mod tests {
         clear(&tree, &proof).unwrap();
         assert_eq!(status(&tree), "");
         assert!(tree.join("src/a").exists());
+    }
+
+    /// A name is no proof: a new module or folder called like build output is work unless the
+    /// rules of HEAD ignore it, in a tree with nothing else to say too.
+    #[test]
+    fn an_untracked_directory_that_head_does_not_ignore_is_work_whatever_its_name() {
+        for file in ["src/build/mod.rs", "app/build/o", "src/.venv/notes.md"] {
+            let (_d, _co, tree) = tree_at("t", ago(7200));
+            put(&tree, file);
+            let got = prove(&tree, SystemTime::now());
+            assert!(got.is_err(), "{file}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_tree_somebody_locked_is_not_cleared() {
+        let (_d, co, tree) = tree_at("t", ago(7200));
+        kill_gate(&tree);
+        let proof = prove(&tree, SystemTime::now()).unwrap();
+        let path = tree.display().to_string();
+        git_at(&co, ago(0), &["worktree", "lock", &path]);
+        assert!(clear(&tree, &proof).is_err());
+        assert!(tree.join("node_modules/m/i.js").exists());
+        assert!(!tree.join("src/a").exists());
     }
 
     #[test]
