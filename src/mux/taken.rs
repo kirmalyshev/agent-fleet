@@ -6,10 +6,11 @@
 //! the list of what the fleet started, and a program from before this file would archive on
 //! close whatever it found there. It does not know this file, so to it the chat is a stranger's.
 //!
-//! This build only reads the file, at each listing; `found --take` and `--release` (#2193)
-//! write it.
+//! `found --take` and `--release` write it, in one step each; the port reads it at each
+//! listing.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -39,6 +40,17 @@ pub(crate) struct Chat {
     /// A file holding its MCP bearer token.
     pub token_file: PathBuf,
     pub thread: String,
+    /// What the adoption records (`agent.adopted`), which the host writes once it lists the
+    /// chat. A chat with none of these is listed and nothing is recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<String>,
+    /// The chat's folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -72,6 +84,62 @@ pub(crate) fn read(data_dir: &Path) -> Read {
             Err(e) => said(&e),
         },
     }
+}
+
+/// Changes the chats of the file in one step: a new file, then the rename, under a lock, so a
+/// reader never sees half of one and two writers lose nothing. A file that cannot be read is
+/// left as it is.
+pub(crate) fn change(
+    data_dir: &Path,
+    edit: impl FnOnce(&mut Vec<Chat>) -> Result<()>,
+) -> Result<()> {
+    let _held = crate::lock::lock_blocking(&data_dir.join("taken-chats.lock"))?;
+    let mut chats = match read(data_dir) {
+        Read::Chats(chats) => chats,
+        Read::Missing => Vec::new(),
+        Read::Unreadable(why) => bail!("{why}: nothing is written"),
+    };
+    edit(&mut chats)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(data_dir)?;
+    let file = File {
+        version: VERSION,
+        chats,
+    };
+    tmp.write_all(&serde_json::to_vec_pretty(&file)?)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path(data_dir))?;
+    std::fs::File::open(data_dir)?.sync_all()?;
+    Ok(())
+}
+
+/// What a terminal program gives what runs in its panes.
+const PANE_MARKS: [&str; 3] = ["TMUX_PANE", "HERDR_PANE_ID", "ORCA_PANE_KEY"];
+
+/// The processes of this machine that are taken chats' own, so they are not also shown as
+/// running outside the fleet. A thread id in an environment is inherited, so it proves a
+/// process only when it is in no pane, runs the chat's program and is the only one that does:
+/// else every such process stays shown.
+pub(crate) fn own<'a>(
+    chats: &[Chat],
+    processes: impl Iterator<Item = (u32, &'a str)>,
+    env: impl Fn(u32, &str) -> Option<String>,
+) -> HashSet<u32> {
+    let of_a_thread: Vec<(u32, &str, String)> = processes
+        .filter(|(pid, _)| PANE_MARKS.iter().all(|m| env(*pid, m).is_none()))
+        .filter_map(|(pid, program)| Some((pid, program, env(pid, "T3CODE_THREAD_ID")?)))
+        .collect();
+    chats
+        .iter()
+        .filter_map(|c| {
+            let mut own = of_a_thread
+                .iter()
+                .filter(|(_, program, thread)| *thread == c.thread && *program == c.program);
+            match (own.next(), own.next()) {
+                (Some((pid, ..)), None) => Some(*pid),
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 /// The taken chats of one host.
@@ -146,6 +214,27 @@ impl Taken {
         within_limit(t3.thread_status(&chat.thread)).await
     }
 
+    /// The chat in `pane`, as the file last read says it.
+    pub(super) fn chat(&self, pane: &str) -> Option<Chat> {
+        let name = pane.strip_prefix(PANE)?;
+        let chats = self.last.lock().unwrap();
+        chats.iter().find(|c| c.name == name).cloned()
+    }
+
+    /// The chats of this session, read now.
+    pub(super) fn listed(&self) -> Vec<Chat> {
+        self.chats().0
+    }
+
+    /// Whether `pane` was a taken chat's that the file, read now, no longer names.
+    pub(super) fn released(&self, pane: &str) -> bool {
+        let Some(name) = pane.strip_prefix(PANE) else {
+            return false;
+        };
+        let (chats, readable) = self.chats();
+        readable && chats.iter().all(|c| c.name != name)
+    }
+
     /// One pane for each chat that is not over. It never fails: a server that does not answer
     /// leaves the pane with its state unknown. The chats are asked at once, so hung servers hold
     /// the list up no longer than one.
@@ -165,7 +254,7 @@ impl Taken {
             };
             let pane = Pane {
                 name: Some(chat.name.clone()),
-                cwd: String::new(),
+                cwd: chat.cwd.unwrap_or_default(),
                 kind: Some(chat.program),
                 status,
                 server: 0,
@@ -320,5 +409,49 @@ mod tests {
             .filter(|t| !matches!(*t, "t3_thread_list" | "t3_thread_read"))
             .collect();
         assert!(changed.is_empty(), "{changed:?}");
+    }
+
+    #[test]
+    fn a_process_is_a_taken_chats_only_alone_in_no_pane_and_of_its_program() {
+        let chat = |thread: &str| Chat {
+            name: thread.into(),
+            session: "s".into(),
+            program: "claude".into(),
+            url: String::new(),
+            token_file: PathBuf::new(),
+            thread: thread.into(),
+            repo: None,
+            profile: None,
+            lead: None,
+            cwd: None,
+        };
+        let env = |pid: u32, key: &str| match (pid, key) {
+            (1, "T3CODE_THREAD_ID") => Some("a".to_string()),
+            (2 | 3, "T3CODE_THREAD_ID") => Some("b".to_string()),
+            (4 | 5, "T3CODE_THREAD_ID") => Some("c".to_string()),
+            (5, "TMUX_PANE") => Some("%1".to_string()),
+            _ => None,
+        };
+        let procs = [
+            (1, "claude"),
+            (2, "claude"),
+            (3, "claude"),
+            (4, "codex"),
+            (5, "claude"),
+        ];
+        let got = own(&[chat("a"), chat("b"), chat("c")], procs.into_iter(), env);
+        // Two of one thread stay shown, and so do another program and one in a pane.
+        assert_eq!(got, HashSet::from([1]));
+    }
+
+    /// A change is one step, keeps what is there and never touches a file it cannot read.
+    #[test]
+    fn a_change_of_the_file_keeps_it_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        change(dir.path(), |_| Ok(())).unwrap();
+        assert_eq!(read(dir.path()), Read::Chats(Vec::new()));
+        std::fs::write(path(dir.path()), "{").unwrap();
+        assert!(change(dir.path(), |_| Ok(())).is_err());
+        assert_eq!(std::fs::read_to_string(path(dir.path())).unwrap(), "{");
     }
 }

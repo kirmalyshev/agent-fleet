@@ -1981,9 +1981,17 @@ impl Host {
             .filter(|&(&pid, _)| crate::scan::daemonish(pid))
             .map(|(&pid, _)| pid)
             .collect();
+        // A taken chat's own program (#2193) is in the fleet already.
+        let chats = self.cfg.mux.taken_chats();
+        let taken = crate::mux::taken::own(
+            &chats,
+            procs.0.iter().map(|(&pid, p)| (pid, p.name.as_str())),
+            scan::env_value,
+        );
         let mut seen = HashSet::new();
         for (&pid, p) in &procs.0 {
-            if !crate::kill::agents().contains(&p.name.as_str())
+            if taken.contains(&pid)
+                || !crate::kill::agents().contains(&p.name.as_str())
                 || own.contains(&pid)
                 || procs.under(pid, "herdr")
                 || self.cfg.mux.holds(procs, pid)

@@ -1,6 +1,7 @@
 //! `agent-fleet found` (#2193): the agents that run here or on the fleet's hosts and that the
 //! fleet does not know. It only reads, and it never prints a text from a chat or a screen.
 
+pub(crate) mod take;
 mod windows;
 
 use std::collections::BTreeMap;
@@ -232,6 +233,17 @@ fn own_of<'a>(
         .collect()
 }
 
+/// A taken chat is in the fleet: it is not found again, and its program is its own.
+fn leave_out_taken(c: &mut Chats, data_dir: &Path) {
+    let crate::mux::taken::Read::Chats(taken) = crate::mux::taken::read(data_dir) else {
+        return;
+    };
+    for t in taken {
+        c.listed.retain(|l| l.id != t.thread);
+        c.own.push((t.thread, t.program));
+    }
+}
+
 /// Each source on its own: one that fails is named and the others still answer. `env` reads a
 /// variable of a process of this machine.
 fn gather(
@@ -422,7 +434,11 @@ async fn chats(ctx: &Ctx) -> Option<Result<Chats>> {
 pub(crate) async fn run(ctx: &Ctx, json: bool) -> Result<()> {
     let state = async { ctx.client()?.state().await }.await;
     let here = ctx.host_name();
-    let mut report = gather(state, chats(ctx).await, &here, scan::env_value);
+    let mut listed = chats(ctx).await;
+    if let Some(Ok(c)) = &mut listed {
+        leave_out_taken(c, &ctx.paths.dir);
+    }
+    let mut report = gather(state, listed, &here, scan::env_value);
     put_in_windows(&mut report, &here, &ctx.cli.instance).await;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);

@@ -194,6 +194,19 @@ impl Joined {
         }
     }
 
+    /// The taken chat in `pane`.
+    pub(super) fn taken_chat(&self, pane: &str) -> Option<taken::Chat> {
+        self.taken.chat(pane)
+    }
+
+    pub(super) fn taken_chats(&self) -> Vec<taken::Chat> {
+        self.taken.listed()
+    }
+
+    pub(super) fn released(&self, pane: &str) -> bool {
+        self.taken.released(pane)
+    }
+
     /// `Mux::question`. A chat is never said to be clear unless its own side was asked, and
     /// this build asks neither; every other pane is the agents' side's.
     pub(super) async fn question(&self, pane: &str) -> Question {

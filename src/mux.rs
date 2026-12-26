@@ -20,7 +20,7 @@ mod herdr;
 mod joined;
 mod orca;
 mod t3code;
-mod taken;
+pub(crate) mod taken;
 mod tmux;
 pub(crate) mod view;
 
@@ -191,6 +191,30 @@ impl Mux {
     /// a readiness probe). T3 Code's is a thread: such a line would reach the agent as a prompt.
     pub fn has_shell(&self) -> bool {
         !matches!(self.agents(), Mux::T3Code(_))
+    }
+
+    /// The taken chat (#2193) in `pane`.
+    pub(crate) fn taken_chat(&self, pane: &str) -> Option<taken::Chat> {
+        match self {
+            Mux::Joined(j) => j.taken_chat(pane),
+            _ => None,
+        }
+    }
+
+    /// The taken chats of this host.
+    pub(crate) fn taken_chats(&self) -> Vec<taken::Chat> {
+        match self {
+            Mux::Joined(j) => j.taken_chats(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether the chat in `pane` was given back.
+    pub(crate) fn released(&self, pane: &str) -> bool {
+        match self {
+            Mux::Joined(j) => j.released(pane),
+            _ => false,
+        }
     }
 
     /// Whether a send into `pane` could answer a question it has open. A terminal's dialog is

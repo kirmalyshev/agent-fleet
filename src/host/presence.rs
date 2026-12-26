@@ -848,6 +848,11 @@ impl Host {
     /// Forgets `pane`. `agent.down` is published only if that agent is not alive in another pane
     /// (a moved pane, or herdr restored with the agent elsewhere).
     pub(crate) async fn agent_down(self: &Arc<Self>, pane: &str, reason: &str) {
+        let reason = if self.cfg.mux.released(pane) {
+            "released"
+        } else {
+            reason
+        };
         self.agent_down_of(pane, None, reason).await;
     }
 
@@ -985,6 +990,33 @@ impl Host {
 
     /// `inventory`; `keep` leaves the epoch of an agent still up under its session, so the
     /// watcher it already has stays current (the slow re-read, #725).
+    /// A chat taken in (#2193) is up once it is listed; only then does the hub take its
+    /// adoption. Written in the same pass, and again at each pass until it is in the log.
+    async fn adopt_taken(&self, pane: &str) {
+        let Some(chat) = self.cfg.mux.taken_chat(pane) else {
+            return;
+        };
+        let (Some(repo), Some(profile)) = (chat.repo, chat.profile) else {
+            return;
+        };
+        let agent = self.agent_id(&chat.name);
+        let due = self
+            .view()
+            .is_ok_and(|v| v.state.agents.contains_key(&agent) && !v.state.adopted(&agent));
+        if due {
+            let adopted = crate::event::AgentAdopted {
+                agent,
+                repo,
+                profile,
+                worktree: None,
+                branch: None,
+                lead: chat.lead,
+            };
+            self.publish(self.presence(Known::AgentAdopted(adopted)))
+                .await;
+        }
+    }
+
     async fn inventory_keeping(self: &Arc<Self>, keep: bool) -> Result<Vec<(String, u64)>> {
         // One sequence for every row of this list. A detection applied after it has a newer one,
         // so this older answer cannot take it down (#535).
@@ -1056,6 +1088,7 @@ impl Host {
             let epoch = self
                 .agent_listed_ordered(&pane, a, hub.as_ref(), asked, report, &mut write, keep)
                 .await;
+            self.adopt_taken(&pane).await;
             watch.push((pane, epoch));
         }
         let live: HashSet<String> = write.agents().into_iter().map(|(_, l)| l.agent).collect();
@@ -1579,6 +1612,61 @@ mod tests {
                 .iter()
                 .all(|(tool, _)| tool == "t3_thread_read")
         );
+    }
+
+    /// #2193: a taken chat is up and adopted in one pass, and goes down as released once the
+    /// file names it no more.
+    #[tokio::test]
+    async fn a_taken_chat_is_adopted_in_the_pass_that_lists_it_and_released_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, _) = crate::mux::serve(|_, _| {
+            Some(json!({"thread": {"status": "completed", "archived": false}}))
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let chat = json!({"name": "mine", "session": "s", "program": "claude", "url": url,
+            "token_file": dir.path().join("tok"), "thread": "mcp:mine", "repo": "o/r",
+            "profile": "implementer", "lead": "agent:h/s/a", "cwd": "/w"});
+        let file = dir.path().join("taken-chats.json");
+        std::fs::write(&file, json!({"version": 1, "chats": [chat]}).to_string()).unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let mut row = agent_info("a", "idle", "1");
+        row["pane_id"] = json!("w:1");
+        *fake.list.lock().unwrap() = vec![row];
+        let by = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/a".into(),
+        };
+        let role = Known::AgentRole(crate::event::AgentRole {
+            agent: "agent:h/s/a".into(),
+            level: Some(crate::event::Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        put(&host, by, role);
+
+        host.inventory().await.unwrap();
+        let s = host.view().unwrap().state.clone();
+        assert!(
+            s.adopted("agent:h/s/mine"),
+            "{:?}",
+            s.spawn_of("agent:h/s/mine")
+        );
+        let sp = s.spawn_of("agent:h/s/mine").unwrap();
+        assert!(sp.request.in_place && sp.request.worktree.is_none());
+
+        std::fs::write(&file, json!({"version": 1, "chats": []}).to_string()).unwrap();
+        host.inventory().await.unwrap();
+        assert!(
+            !host
+                .view()
+                .unwrap()
+                .state
+                .agents
+                .contains_key("agent:h/s/mine")
+        );
+        let log = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        assert!(log.contains("\"released\""), "{log}");
     }
 
     /// #2225, #2227: of the chat, only T3 Code's own word proves a close, and another server
