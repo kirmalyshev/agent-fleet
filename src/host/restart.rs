@@ -1207,6 +1207,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_record_of_an_unknown_source_is_completed_once_the_spawn_is_known() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join(".agent-fleet")).unwrap();
+        std::fs::write(repo.path().join(".agent-fleet/b.md"), "go").unwrap();
+        std::fs::write(
+            repo.path().join(".agent-fleet/fleet.toml"),
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\nargs = [\"--model\", \"sonnet\"]\n\
+             [[rules]]\nprofile = \"p\"\n",
+        )
+        .unwrap();
+        let checkouts = [("o/r".to_string(), repo.path().to_path_buf())].into();
+        let f = fx_in(|_| {}, checkouts).await;
+        let data = f.host.cfg.data_dir.clone();
+        let unknown = crate::starts::Record {
+            agent: AGENT.into(),
+            kind: "claude".into(),
+            lost: vec!["--model".into(), "--odd".into()],
+            origin: crate::starts::Origin::Fleet,
+            ..Default::default()
+        };
+        crate::starts::save(&data, &unknown);
+        let source = || match crate::starts::read(&data, AGENT) {
+            crate::starts::Read::Found(r) => *r,
+            other => panic!("{other:?}"),
+        };
+        f.host.keep_starts(&mut Default::default()).await;
+        assert_eq!(
+            source().source,
+            crate::starts::Source::Unknown,
+            "no spawn yet"
+        );
+
+        spawned_into(&f, "w:1");
+        f.host.keep_starts(&mut Default::default()).await;
+        let r = source();
+        assert_eq!(
+            r.source,
+            crate::starts::Source::Profile {
+                profile: "p".into(),
+                repo: "o/r".into()
+            }
+        );
+        assert_eq!(r.model.as_deref(), Some("sonnet"));
+        assert_eq!(r.lost, ["--odd"]);
+        assert!(r.env.contains_key("AGENT_FLEET_PROJECT"), "{:?}", r.env);
+    }
+
+    #[tokio::test]
     async fn a_healthy_agent_or_one_a_person_started_brings_no_message() {
         // With the fleet's settings it gets its record; with no spawn it is a person's.
         for spawned in [true, false] {

@@ -61,7 +61,10 @@ impl Host {
                 continue;
             }
             let done = match crate::starts::read(data, &agent) {
-                Read::Found(r) => self.follow_session(&r, &pane, looked).await,
+                Read::Found(mut r) => {
+                    self.complete_source(&view.state, &mut r, &pane);
+                    self.follow_session(&r, &pane, looked).await
+                }
                 // Left as it is: a newer version may have written it.
                 Read::Unreadable(why) => {
                     if looked.said.insert(agent.clone()) {
@@ -77,6 +80,51 @@ impl Host {
             }
         }
         self.tell_unrecorded(&view.state, looked).await;
+    }
+
+    /// A record made while the spawn record was lost says no source. Once that record is known
+    /// again, of the same pane or folder, the profile, repository, model and project go in.
+    fn complete_source(&self, state: &State, r: &mut Record, pane: &str) {
+        if r.source != Source::Unknown {
+            return;
+        }
+        let spawn = state
+            .scratch_names(&r.agent)
+            .find_map(|a| crate::state::find_spawn(state, a))
+            .filter(|s| !s.adopted && s.request.host == self.cfg.host)
+            .filter(|s| {
+                s.result().filter(|x| x.ok).is_some_and(|x| {
+                    x.pane.as_deref() == Some(pane) || x.worktree.as_deref() == Some(&r.folder)
+                })
+            });
+        let Some(spawn) = spawn else { return };
+        let Some(prof) = self.profile_of(&spawn.request) else {
+            return;
+        };
+        r.source = Source::Profile {
+            profile: spawn.request.profile.clone(),
+            repo: spawn.request.repo.clone(),
+        };
+        r.model = r
+            .model
+            .take()
+            .or_else(|| crate::starts::model_of(&prof.args));
+        // A flag of the profile's is read again from it: not lost.
+        r.lost.retain(|flag| !prof.args.contains(flag));
+        if !prof.env.contains_key("AGENT_FLEET_PROJECT") {
+            let project = crate::state::task_project(&spawn.request.repo);
+            r.env
+                .entry("AGENT_FLEET_PROJECT".into())
+                .or_insert_with(|| project.into());
+        }
+        crate::starts::update(&self.cfg.data_dir, r);
+    }
+
+    /// The profile a spawn of this host asked for, as it reads now.
+    fn profile_of(&self, request: &crate::event::SpawnRequested) -> Option<crate::spawn::Profile> {
+        let checkout = self.cfg.checkouts_now().ok()?.remove(&request.repo)?;
+        let config = self.cfg.config_dir.as_deref();
+        Some(host_profile(&checkout, config, request).ok()?.1)
     }
 
     /// Marks an agent the fleet spawned that runs without its settings.
@@ -368,11 +416,7 @@ impl Host {
                     .is_some_and(|r| r.ok && r.pane.as_deref() == Some(pane))
             });
 
-        let profile = spawn.and_then(|s| {
-            let checkout = self.cfg.checkouts_now().ok()?.remove(&s.request.repo)?;
-            let config = self.cfg.config_dir.as_deref();
-            Some(host_profile(&checkout, config, &s.request).ok()?.1)
-        });
+        let profile = spawn.and_then(|s| self.profile_of(&s.request));
         let source = match spawn {
             Some(s) => Source::Profile {
                 profile: s.request.profile.clone(),
