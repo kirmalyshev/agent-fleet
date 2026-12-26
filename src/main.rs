@@ -1852,6 +1852,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 unseat(pid);
                 bail!("the detached job's start time could not be read; it was stopped");
             };
+            limits::note_job(&ctx.paths.dir, pid, started, &actor.id);
             let body = Known::ProcessDetached(ProcessDetached {
                 host: ctx.host_name(),
                 pid,
