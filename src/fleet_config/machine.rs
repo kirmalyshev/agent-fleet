@@ -82,6 +82,34 @@ pub(crate) fn doctor_config(dir: &Path) -> Result<DoctorConfig> {
     Ok(c)
 }
 
+/// `[log]` in the machine's fleet.toml: the hub's and the host's own log file (#2272).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LogConfig {
+    /// Write `log/<hub|host>.log` in the data dir. Off by default.
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub file: bool,
+    /// A part is renamed once it is this large; one old part is kept.
+    pub max_mb: u64,
+    /// Neither part is kept longer than this.
+    pub keep_days: u64,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        LogConfig {
+            file: false,
+            max_mb: 10,
+            keep_days: 7,
+        }
+    }
+}
+
+/// The machine's `[log]`, or its defaults when there is no fleet.toml.
+pub(crate) fn log_config(dir: &Path) -> Result<LogConfig> {
+    Ok(machine(dir)?.map(|m| m.log).unwrap_or_default())
+}
+
 /// The machine's `[hub]`, or its defaults when there is no fleet.toml.
 pub fn hub_config(dir: &Path) -> Result<HubConfig> {
     Ok(machine(dir)?.map(|m| m.hub).unwrap_or_default())
@@ -429,6 +457,8 @@ struct Machine {
     repos: BTreeMap<String, PathBuf>,
     #[serde(default)]
     hub: HubConfig,
+    #[serde(default)]
+    log: LogConfig,
     #[serde(default)]
     tells: TellsConfig,
     #[serde(default)]

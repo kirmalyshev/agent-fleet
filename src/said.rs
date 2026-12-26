@@ -9,9 +9,11 @@ macro_rules! eprintln {
     };
     ($($arg:tt)+) => {{
         // `write_fmt` holds the lock for the whole line, and the arguments are read before it.
-        let _ = std::io::Write::write_fmt(
+        if let Err(e) = std::io::Write::write_fmt(
             &mut std::io::stderr(),
-            format_args!("{}\n", format_args!($($arg)+)),
-        );
+            format_args!("{}{}\n", crate::daemon_log::Stamp, format_args!($($arg)+)),
+        ) {
+            crate::daemon_log::lost(&e);
+        }
     }};
 }

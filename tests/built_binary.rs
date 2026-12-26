@@ -2862,3 +2862,124 @@ fn a_hub_whose_stderr_cannot_be_written_serves_all_the_same() {
         assert!(ended.is_none(), "{what}: the hub ended: {ended:?}");
     }
 }
+
+/// A hub of `exe` in `home` with `[log] file = true`, its old output `stderr`.
+fn logging_hub(exe: &Path, home: &Path, stderr: std::process::Stdio) -> std::process::Child {
+    std::fs::write(home.join("fleet.toml"), "[log]\nfile = true\n").unwrap();
+    let sock = HubSocket::new();
+    let addr = sock.addr.clone();
+    let mut hub = Command::new(exe);
+    hub.args(["--token-file", home.join("token").to_str().unwrap()])
+        .args(["hub", "--listen", &addr, "--db"])
+        .arg(home.join("hub.db"))
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("AGENT_FLEET_HOME", home.join("fleet"))
+        .env("AGENT_FLEET_CONFIG_DIR", home)
+        .env_remove("AGENT_FLEET_INSTANCE")
+        .env_remove("HERDR_ENV")
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr);
+    sock.spawn(&mut hub)
+}
+
+/// Waits until `path` holds `what` `times` over, and gives its text.
+fn said(path: &Path, what: &str, times: usize) -> String {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        if text.matches(what).count() >= times {
+            return text;
+        }
+        assert!(
+            std::time::Instant::now() < until,
+            "{what:?} {times} times in {text:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// #2272: the lines are in the file with their time, and on the old output without it. What was
+/// written is there after a SIGKILL.
+#[test]
+fn a_hubs_lines_reach_its_file_and_its_old_output_and_outlive_a_kill() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let old = h.join("old-output");
+    let stderr = std::fs::File::create(&old).unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    let mut hub = logging_hub(exe, h, stderr.into());
+    let shown = said(&old, "agent-fleet hub: ", 1);
+    let _ = hub.kill();
+    let _ = hub.wait();
+    let file = std::fs::read_to_string(h.join("fleet/log/hub.log")).unwrap();
+    let first = file.lines().next().unwrap();
+    assert!(first[..21].ends_with("Z "), "{first}");
+    assert_eq!(shown.lines().next().unwrap(), &first[21..]);
+}
+
+/// #2272: an old output that takes nothing costs the file and the hub nothing.
+#[test]
+fn a_hub_with_a_dead_old_output_writes_its_file_and_serves() {
+    let (read, write) = std::io::pipe().unwrap();
+    drop(read);
+    let mut outputs = vec![("a gone pane", std::process::Stdio::from(write))];
+    // /dev/full is Linux's: a full disk under the old output.
+    if let Ok(full) = std::fs::File::options().write(true).open("/dev/full") {
+        outputs.push(("a full disk", full.into()));
+    }
+    for (what, stderr) in outputs {
+        let home = tempfile::tempdir().unwrap();
+        let exe = Path::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        let mut hub = logging_hub(exe, home.path(), stderr);
+        said(
+            &home.path().join("fleet/log/hub.log"),
+            "agent-fleet hub: ",
+            1,
+        );
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let ended = hub.try_wait().unwrap();
+        let _ = hub.kill();
+        let _ = hub.wait();
+        assert!(ended.is_none(), "{what}: the hub ended: {ended:?}");
+    }
+}
+
+/// #2272: a hub that execs its new binary goes on in the same file and on the same old output,
+/// no line twice.
+#[test]
+fn a_hubs_exec_goes_on_in_its_file_and_on_its_old_output() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let exe = h.join("agent-fleet");
+    let built = env!("CARGO_BIN_EXE_agent-fleet");
+    let copy = |to: &Path| {
+        let st = Command::new("cp").arg(built).arg(to).status().unwrap();
+        assert!(st.success());
+    };
+    copy(&exe);
+    let old = h.join("old-output");
+    let stderr = std::fs::File::create(&old).unwrap();
+    let mut hub = logging_hub(&exe, h, stderr.into());
+    let log = h.join("fleet/log/hub.log");
+    let listening = "listening on";
+    said(&old, listening, 1);
+    let new = h.join("agent-fleet.new");
+    copy(&new);
+    std::fs::rename(&new, &exe).unwrap();
+    let shown = said(&old, listening, 2);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let ended = hub.try_wait().unwrap();
+    let _ = hub.kill();
+    let _ = hub.wait();
+    assert!(ended.is_none(), "{ended:?}");
+    let file = std::fs::read_to_string(&log).unwrap();
+    for (name, text) in [("the old output", &shown), ("the file", &file)] {
+        let replaced = text.matches("binary replaced").count();
+        assert_eq!(replaced, 1, "{name}: {text}");
+    }
+    // Every line of the file, once each, in order: none lost over the exec and none twice.
+    let shown = std::fs::read_to_string(&old).unwrap();
+    let lines: Vec<&str> = file.lines().map(|l| &l[21..]).collect();
+    assert_eq!(shown.lines().collect::<Vec<_>>(), lines);
+}
