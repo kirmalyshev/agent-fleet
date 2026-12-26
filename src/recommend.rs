@@ -410,11 +410,17 @@ mod tests {
 
         // Claimed again, then finished: retired as before.
         s.apply(&assign(4));
-        assert_eq!(kept(&s), [Keep::OpenTasks(1)]);
+        assert_eq!(kept(&s), [Keep::OpenTasks(1), Keep::UnansweredTell]);
         let done = json!({ "state": "completed" });
         let mut finished = ev(5, ID, Some(TASK), "task.state", done);
         finished.re = s.tasks[TASK].attempt().map(Into::into);
         s.apply(&finished);
+        // A turn after the assignment, which counted as waiting work until then.
+        for (min, state) in [(6, "working"), (7, "idle")] {
+            let session = s.agents[ID].session.clone();
+            let data = json!({ "agent": ID, "session": session, "state": state });
+            s.apply(&ev(min, "host:h", None, "agent.state", data));
+        }
         assert_eq!(kept(&s), []);
 
         // Let go while up: no reason to keep it.

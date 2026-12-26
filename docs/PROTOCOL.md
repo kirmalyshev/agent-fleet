@@ -1915,7 +1915,14 @@ lookup runs again right before the retire closes a pane. A person's `retire` and
 `review.recorded` rule do not ask it.
 Only the rule's own asks count, so a
 `retire` asked and refused by hand in the same stretch does not stop it, while any ask still open
-does (#913) — the same locked retire, which stops on uncommitted work and rings the lead, and once it
+does (#913) — the same locked retire, which stops on uncommitted work and rings the lead. A retire
+a rule asked also stops, before any pane closes, on a HEAD with commits on no remote that no merged
+PR holds, a local branch or not (#2215; a reviewer's HEAD its remote advertises counts as on it);
+a push or the merge ends that, and a `retire` by name is judged as before. In a repository that names
+no remote nothing can be pushed: there the rule takes only a HEAD that the branch of the main checkout
+holds, by ancestry or by content (a squash), and a commit on a local branch alone is refused; a
+merge into that branch ends it. A squash made by hand on a remote
+with no forge holds no sha the retire knows, so it is refused: push, or `retire` by name. Once it
 removed the agent the lead hears `INFO` what it did. An `idle.auto_retire` ask an older binary
 already wrote is still served, on the bound it was judged by. A `DONE` alone does not finish it: agents send `DONE` for one step
 of a job, so its lead is rung `IDLE` and retires it by hand (#352). A tell from any agent or person (a broadcast: only from its lead) after that `MERGED` or the tasks ending (new work; the reducer's
