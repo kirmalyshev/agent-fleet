@@ -15,7 +15,7 @@ use crate::state::{Agent, State, Usage};
 const DOWN_FOR: chrono::Duration = crate::tree::DEAD_AFTER;
 
 /// How long an away agent is remembered.
-pub(crate) const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
+pub(crate) use crate::tree::AWAY_KEPT;
 
 /// How long the record of a lost agent is kept (#2215): `AWAY_KEPT` for its return, then as
 /// long again, in which the rules may take what it left (the disk floor its scratch folder,

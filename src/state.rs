@@ -4205,7 +4205,7 @@ mod tests {
         };
         let host = |body: Known| ev(ActorKind::Host, body).into_event();
         let asked = spawn_req_ev(A, None);
-        let lost = vec![
+        let lost = [
             at(0, asked.clone()),
             at(
                 0,
