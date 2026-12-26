@@ -12,7 +12,7 @@ pub(crate) const DEV_SERVICE: &str = "AGENT_FLEET_DEV_SERVICE";
 
 /// Whether a long-lived process with its data in `dir` is to leave the scope it is in.
 fn leaves(in_command: bool, dev_service: bool, dir: Option<&Path>) -> bool {
-    let scratch = dev_service || dir.is_some_and(|d| crate::scratch_host::disposable(d).is_some());
+    let scratch = dev_service || dir.is_some_and(crate::scratch_host::disposable_of_its_own);
     in_command && !scratch
 }
 
@@ -78,5 +78,7 @@ mod tests {
         assert!(!leaves(false, false, Some(real)));
         assert!(!leaves(true, true, Some(real)));
         assert!(!leaves(true, false, Some(scratch.path())));
+        // `TMUX_TMPDIR=/tmp` is tmux's own default, the live server's.
+        assert!(leaves(true, false, Some(Path::new("/tmp"))));
     }
 }
