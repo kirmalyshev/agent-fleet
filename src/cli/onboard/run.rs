@@ -212,6 +212,9 @@ pub(crate) struct Record {
     pub yes: Vec<Yes>,
     #[serde(default)]
     pub settings: Vec<Wrote>,
+    /// The skill files `setup` wrote into the person's own folders (#2192).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<Wrote>,
     #[serde(default)]
     pub services: Services,
     /// What a later binary added: kept through a save.
@@ -286,6 +289,38 @@ fn sum(file: &Path) -> Option<String> {
     Some(sum.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Writes down each yes that is not there yet, with when and which version.
+pub(super) fn note_yes(data_dir: &Path, words: &[&str]) -> Result<()> {
+    Record::change(data_dir, |r| {
+        for &what in words {
+            if !r.yes.iter().any(|y| y.what == what) {
+                r.yes.push(Yes {
+                    what: what.into(),
+                    at: Utc::now(),
+                    version: env!("AGENT_FLEET_VERSION").into(),
+                });
+            }
+        }
+    })
+}
+
+pub(super) fn skill_files(data_dir: &Path) -> Result<Vec<Wrote>> {
+    Ok(Record::load(data_dir)?.skills)
+}
+
+pub(super) fn note_skill(data_dir: &Path, file: &Path) -> Result<()> {
+    let blake2s = sum(file).with_context(|| format!("read {}", file.display()))?;
+    Record::change(data_dir, |r| {
+        r.skills.retain(|w| w.file != file);
+        let file = file.to_path_buf();
+        r.skills.push(Wrote { file, blake2s });
+    })
+}
+
+pub(super) fn drop_skill(data_dir: &Path, file: &Path) -> Result<()> {
+    Record::change(data_dir, |r| r.skills.retain(|w| w.file != file))
+}
+
 /// This process's run, as it writes it down.
 pub(crate) struct Journal {
     data_dir: PathBuf,
@@ -356,17 +391,8 @@ impl Journal {
         if yes.is_empty() {
             return Ok(());
         }
-        Record::change(&self.data_dir, |r| {
-            for what in yes.iter().map(|y| y.word()) {
-                if !r.yes.iter().any(|y| y.what == what) {
-                    r.yes.push(Yes {
-                        what: what.into(),
-                        at: Utc::now(),
-                        version: env!("AGENT_FLEET_VERSION").into(),
-                    });
-                }
-            }
-        })
+        let words: Vec<&str> = yes.iter().map(|y| y.word()).collect();
+        note_yes(&self.data_dir, &words)
     }
 
     /// The listed settings files that are still as `setup` left them.

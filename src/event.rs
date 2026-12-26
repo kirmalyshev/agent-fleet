@@ -2982,6 +2982,64 @@ pub struct ModelTokens {
     pub cache_read: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<u64>,
+    /// What a price needs beyond the four counts. Absent: whoever counted these did not say, so
+    /// their price is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<TokenBilling>,
+}
+
+/// How a provider bills the counts beside it. The counts less the parts in `off_list` are at
+/// list price; `cache_write_long` and `above` speak of those alone, so nothing is taken off
+/// twice.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokenBilling {
+    /// The part of the list-price `cache_write` kept for the longer of the provider's two
+    /// lifetimes; absent when the program does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long: Option<u64>,
+    /// For each prompt size the provider prices apart, the part of the list-price counts from
+    /// requests above it. A size with zero counts says that no request was above it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub above: Vec<TokensAbove>,
+    /// The part of the counts not at list price, one per reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off_list: Vec<TokensOffList>,
+}
+
+/// The counts of the requests whose prompt (all input, cached or not) was above `prompt_over`
+/// tokens: part of the counts beside it, not more.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokensAbove {
+    pub prompt_over: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
+}
+
+/// The counts of the answers not at list price for one reason: part of the counts beside it,
+/// not more. An answer with two reasons is in one part only, the first of `batch`, `fast`,
+/// `region`. A reader prices none of them, whether it knows the word or not.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokensOffList {
+    pub why: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
 }
 
 /// Why a token count is partial.

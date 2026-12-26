@@ -491,6 +491,7 @@ mod tests {
                 cache_write: Some(2),
                 cache_read: Some(3),
                 output: Some(output),
+                billing: None,
             }],
             gaps: Default::default(),
         }
