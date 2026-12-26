@@ -26,6 +26,8 @@ pub(super) struct Rollout {
     model: Option<String>,
     effort: Option<String>,
     total: Counts,
+    /// The service tier its thread says; a rollout that says none is billed as the default.
+    tier: Option<String>,
 }
 
 /// The totals of a record. Input holds what was read from the cache and written to it.
@@ -101,6 +103,7 @@ impl Ledger {
                 forked: r.get(1)?,
                 model: r.get(2)?,
                 effort: r.get(3)?,
+                tier: None,
                 total: Counts {
                     input: r.get(4)?,
                     cached: r.get(5)?,
@@ -110,10 +113,18 @@ impl Ledger {
             })
         };
         let found = self.db.query_row(q, [path.to_string_lossy()], row);
-        Ok(found.optional()?.unwrap_or_default())
+        let mut rollout = found.optional()?.unwrap_or_default();
+        let q = "SELECT tier FROM rollout_tiers WHERE path = ?1";
+        let tier = self.db.query_row(q, [path.to_string_lossy()], |r| r.get(0));
+        rollout.tier = tier.optional()?;
+        Ok(rollout)
     }
 
     pub(super) fn save_rollout(&self, path: &Path, r: &Rollout) -> Result<()> {
+        if let Some(tier) = &r.tier {
+            let q = "INSERT OR REPLACE INTO rollout_tiers VALUES (?1, ?2)";
+            self.db.execute(q, params![path.to_string_lossy(), tier])?;
+        }
         self.db.execute(
             "INSERT OR REPLACE INTO rollouts VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
@@ -140,7 +151,13 @@ impl Ledger {
         oldest: DateTime<Utc>,
     ) -> Result<()> {
         let has = |word: &[u8]| line.windows(word.len()).any(|w| w == word);
-        if !(has(b"\"token_count\"") || has(b"\"turn_context\"") || has(b"\"session_meta\"")) {
+        let words: [&[u8]; 4] = [
+            b"\"token_count\"",
+            b"\"turn_context\"",
+            b"\"session_meta\"",
+            b"\"thread_settings\"",
+        ];
+        if !words.into_iter().any(has) {
             return Ok(());
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else {
@@ -161,6 +178,9 @@ impl Ledger {
             Some("turn_context") => {
                 r.model = label(&payload["model"]);
                 r.effort = label(&payload["effort"]);
+            }
+            Some("event_msg") if payload["thread_settings"].is_object() => {
+                r.tier = label(&payload["thread_settings"]["service_tier"]);
             }
             Some("event_msg") if payload["type"] == "token_count" => {
                 let info = &payload["info"];
@@ -193,8 +213,9 @@ impl Ledger {
                 );
                 self.db.execute(
                     "INSERT OR IGNORE INTO answers
-                     (id, session, at, model, effort, input, cache_write, cache_read, output)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     (id, session, at, model, effort, input, cache_write, cache_read, output,
+                      off, prompt, billed)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
                     params![
                         id,
                         session,
@@ -205,6 +226,9 @@ impl Ledger {
                         new.written,
                         new.cached,
                         new.output,
+                        r.tier.as_deref().and_then(super::billing::codex_off_list),
+                        // The size of the request itself, where the record says it.
+                        Counts::of(&info["last_token_usage"]).map_or(new.input, |c| c.input),
                     ],
                 )?;
             }
