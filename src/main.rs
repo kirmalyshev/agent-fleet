@@ -200,14 +200,17 @@ fn main() -> Result<()> {
     unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    // The coordinator in its chat has no pane to name its session: the seat does, for every
+    // An agent in a chat has no pane to name its session: the chat's file does, for every
     // command that asks the environment.
     if let Ok(paths) = Paths::resolve(&cli.instance)
-        && let Some(place) = seat::coordinator_chat(&paths.dir, seat::var)
+        && let Some(here) = mux::taken::chat_here(&paths.dir, seat::var)
     {
         // SAFETY: as above.
-        unsafe { std::env::set_var("HERDR_SESSION", &place.session) };
-        seat::note_chat(place);
+        unsafe { std::env::set_var("HERDR_SESSION", &here.session) };
+        // The hooks are the coordinator's: a taken chat's project has none of the fleet's.
+        if let Some(place) = seat::coordinator_chat(&paths.dir, seat::var) {
+            seat::note_chat(place);
+        }
     }
     run(matches, cli)
 }

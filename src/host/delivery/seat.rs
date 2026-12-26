@@ -1,10 +1,11 @@
-//! The tells of the coordinator in its chat (#2227): one line for all that wait, sent only while
-//! the chat is proved idle, and `delivered` only once the chat's own messages show it. While it
-//! works, its hooks read them (`hook unread`).
+//! The tells of an agent in a chat, the seated coordinator (#2227) or a taken chat (#2193):
+//! one line for all that wait, sent only while the chat is proved idle, and `delivered` only
+//! once the chat's own messages show it. While the coordinator works, its hooks read them
+//! (`hook unread`); a taken chat has no hook, so they wait for it to rest.
 
 use super::*;
 
-/// One tell that waits for the chat.
+/// One tell that waits for a chat.
 pub(super) struct Due {
     pub id: String,
     pub msg: Msg,
@@ -44,8 +45,15 @@ fn line(due: &[Due], program: &str) -> String {
 }
 
 impl Host {
-    pub(super) async fn ring_chat(&self, rings: &mut HashMap<String, Ring>, mut due: Vec<Due>) {
-        let pane = crate::mux::SEAT_PANE;
+    pub(super) async fn ring_chat(
+        &self,
+        pane: &str,
+        rings: &mut HashMap<String, Ring>,
+        mut due: Vec<Due>,
+        state: &State,
+    ) {
+        // Of the coordinator's chat `Mux::coordinator_away` says when it holds tells for long.
+        let seat = pane == crate::mux::SEAT_PANE;
         let why = match self.cfg.mux.question(pane).await {
             Question::Clear => None,
             Question::Open => Some("its chat has an open question"),
@@ -53,7 +61,8 @@ impl Host {
         };
         // Its messages, read before anything is sent.
         let messages = match why {
-            None => crate::stuck::screen_of(self, pane).await,
+            None if seat => crate::stuck::screen_of(self, pane).await,
+            None => self.cfg.mux.chat_messages(pane).await,
             Some(_) => None,
         };
         let Some(messages) = messages else {
@@ -62,10 +71,19 @@ impl Host {
                 if let Some(ring) = rings.get_mut(&d.id) {
                     ring.apply(&d.id, Move::Block);
                     ring.skip(&d.id, &d.key.to, why);
+                    if !seat {
+                        self.held_alert(ring, state, &d.key.to, &d.msg, why).await;
+                    }
                 }
             }
             return;
         };
+        // The chat is clear: a later hold is told of from its own start.
+        for d in &due {
+            if let Some(ring) = rings.get_mut(&d.id) {
+                (ring.held, ring.alerted) = (None, false);
+            }
+        }
         // A line whose send gave no clear answer, or that was rung before this host started,
         // may be there: then it is acknowledged, never sent twice.
         let mut left = Vec::new();
@@ -115,7 +133,7 @@ impl Host {
                     }
                 }
             }
-            let what = "The line could not be sent into the coordinator's chat.";
+            let what = "The line could not be sent into the agent's chat.";
             self.failed(Counted::Ring, crate::host::short(&to), what);
             eprintln!("agent-fleet host: {} to {to}: {err:#}", first.id);
             return;
@@ -299,6 +317,55 @@ mod tests {
         host.wake.notify_one();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!((sent(dir.path()).len(), delivered(&host)), (0, 0));
+        looping.abort();
+    }
+
+    /// A taken chat (#2193) is written to the same way, and held while it has a question.
+    #[tokio::test]
+    async fn a_tell_reaches_a_taken_chat_only_while_it_is_proved_idle() {
+        const MINE: &str = "agent:h/s/mine";
+        let dir = tempfile::tempdir().unwrap();
+        let (listed, _) = idle();
+        let open = (
+            listed,
+            json!({"status": "completed", "pendingRequestCount": 1}),
+        );
+        let (host, says) = seated(dir.path(), open, "").await;
+        // The seat's chat becomes a taken one.
+        let seat = std::fs::read_to_string(crate::seat::path(dir.path())).unwrap();
+        let mut chat: Value = serde_json::from_str(&seat).unwrap();
+        chat["name"] = "mine".into();
+        std::fs::remove_file(crate::seat::path(dir.path())).unwrap();
+        std::fs::write(
+            crate::mux::taken::path(dir.path()),
+            json!({"version": 1, "chats": [chat]}).to_string(),
+        )
+        .unwrap();
+        host.inventory().await.unwrap();
+        let mut e = tell("GO");
+        let Known::MsgSent(m) = &mut e.body else {
+            unreachable!()
+        };
+        m.to = MINE.into();
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&e.into_event())
+            .unwrap();
+        let looping = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((sent(dir.path()).len(), delivered(&host)), (0, 0));
+        *says.lock().unwrap() = idle();
+        host.inventory().await.unwrap();
+        host.wake.notify_one();
+        assert!(until(|| delivered(&host) == 1).await, "{:?}", types(&host));
+        let lines = sent(dir.path());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("agent-fleet --instance i read"),
+            "{lines:?}"
+        );
         looping.abort();
     }
 

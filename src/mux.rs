@@ -97,11 +97,25 @@ impl Mux {
         }
     }
 
-    /// Whether `pane` is a terminal with processes to ask after; the coordinator's chat is
-    /// none, and asking it would read as a listing that failed.
-    pub(crate) fn has_processes(&self, pane: &str) -> bool {
+    /// Whether `pane` is a chat beside the terminal program's panes: the seated coordinator's
+    /// or a taken one. A tell reaches it as a line, sent only while it is proved idle.
+    pub(crate) fn is_chat(&self, pane: &str) -> bool {
         let chat = pane == joined::SEAT_PANE || pane.starts_with(taken::PANE);
-        !(matches!(self, Mux::Joined(_)) && chat)
+        matches!(self, Mux::Joined(_)) && chat
+    }
+
+    /// Whether `pane` is a terminal with processes to ask after; a chat is none, and asking
+    /// it would read as a listing that failed.
+    pub(crate) fn has_processes(&self, pane: &str) -> bool {
+        !self.is_chat(pane)
+    }
+
+    /// The messages of the taken chat in `pane`, to see whether a line sent there arrived.
+    pub(crate) async fn chat_messages(&self, pane: &str) -> Option<String> {
+        match self {
+            Mux::Joined(j) => j.chat_messages(pane).await,
+            _ => None,
+        }
     }
 
     pub(crate) fn is_herdr(&self) -> bool {

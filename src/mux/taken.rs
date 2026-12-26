@@ -148,6 +148,39 @@ pub(crate) fn own<'a>(
         .collect()
 }
 
+/// An agent whose shell is a chat's: the seated coordinator or a taken chat.
+pub(crate) struct Here {
+    pub session: String,
+    pub name: String,
+}
+
+/// Who `var`, the environment of a shell, says it is: the chat the seat file seats, else a
+/// taken chat by its thread id, while the file has it. A terminal's pane is neither. It says
+/// who someone is as strongly as a pane's id does, not more.
+pub(crate) fn chat_here(data_dir: &Path, var: impl Fn(&str) -> Option<String>) -> Option<Here> {
+    if let Some(place) = crate::seat::coordinator_chat(data_dir, &var) {
+        return Some(Here {
+            session: place.session,
+            name: crate::seat::COORDINATOR.into(),
+        });
+    }
+    if PANE_MARKS
+        .iter()
+        .any(|k| var(k).is_some_and(|v| !v.is_empty()))
+    {
+        return None;
+    }
+    let id = var("T3CODE_THREAD_ID").filter(|v| !v.is_empty())?;
+    let Read::Chats(chats) = read(data_dir) else {
+        return None;
+    };
+    let chat = chats.into_iter().find(|c| c.thread == id)?;
+    Some(Here {
+        session: chat.session,
+        name: chat.name,
+    })
+}
+
 /// The taken chats of one host.
 #[derive(Debug)]
 pub(super) struct Taken {
@@ -225,6 +258,15 @@ impl Taken {
         let name = pane.strip_prefix(PANE)?;
         let chats = self.last.lock().unwrap();
         chats.iter().find(|c| c.name == name).cloned()
+    }
+
+    /// The chat in `pane` with its server, as the file says now; none while it is unreadable.
+    pub(super) fn at(&self, pane: &str) -> Option<(Chat, Arc<T3Code>)> {
+        let name = pane.strip_prefix(PANE)?;
+        let (chats, readable) = self.chats();
+        let chat = chats.into_iter().find(|c| c.name == name)?;
+        let server = self.server(&chat).ok()?;
+        readable.then_some((chat, server))
     }
 
     /// The chats of this session, read now.
@@ -473,6 +515,28 @@ mod tests {
         };
         own(&[chat], [(1, "bash"), (2, "claude")].into_iter(), env);
         assert!(asked.borrow().iter().all(|pid| *pid == 2));
+    }
+
+    #[test]
+    fn a_taken_chats_shell_is_its_agent_while_the_file_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
+            "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
+        std::fs::write(path(dir.path()), chat.to_string()).unwrap();
+        let here = |env: &[(&str, &str)]| {
+            let var = |k: &str| {
+                env.iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            };
+            chat_here(dir.path(), var).map(|h| format!("{}/{}", h.session, h.name))
+        };
+        let mine = ("T3CODE_THREAD_ID", "c");
+        assert_eq!(here(&[mine]).as_deref(), Some("s/w"));
+        assert_eq!(here(&[("T3CODE_THREAD_ID", "other")]), None);
+        assert_eq!(here(&[mine, ("TMUX_PANE", "%1")]), None);
+        std::fs::remove_file(path(dir.path())).unwrap();
+        assert_eq!(here(&[mine]), None);
     }
 
     /// A change is one step, keeps what is there and never touches a file it cannot read.

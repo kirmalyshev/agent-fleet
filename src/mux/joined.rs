@@ -93,7 +93,7 @@ pub(super) async fn send_line(
     .await
     .map_err(|_| anyhow::anyhow!("`t3 thread send` gave no answer"))??;
     eprintln!(
-        "agent-fleet host: seat: `t3 thread send` ended {} ms after the look",
+        "agent-fleet host: chat: `t3 thread send` ended {} ms after the look",
         looked.elapsed().as_millis()
     );
     if !out.status.success() {
@@ -244,7 +244,7 @@ impl Joined {
             return self.seat.call(method, &p).await;
         }
         if let Some(pane) = target.filter(|t| t.starts_with(taken::PANE)) {
-            return self.taken_call(method, pane).await;
+            return self.taken_call(method, pane, &p).await;
         }
         let mut answer = Box::pin(super::herdr_call(&self.agents, method, p)).await?;
         if method == "agent.list"
@@ -277,19 +277,47 @@ impl Joined {
         Ok(answer)
     }
 
-    /// Of a taken chat there is its state and nothing else: its text is never read.
-    async fn taken_call(&self, method: &str, pane: &str) -> Result<Value> {
+    /// A taken chat has its state and takes a line. No caller reads it: a person's words are
+    /// read only to see that a line arrived (`chat_messages`, `send_into`).
+    async fn taken_call(&self, method: &str, pane: &str, p: &Value) -> Result<Value> {
         match method {
+            "agent.prompt" => {
+                self.send_taken(pane, p["text"].as_str().unwrap_or_default())
+                    .await
+            }
             "agent.get" => match self.taken.panes().await.get(pane) {
                 Some(p) => Ok(json!({ "agent": info(pane, p, self.taken.thread(pane)) })),
                 None => Err(NotTaken(format!("pane_not_found: {pane}")).into()),
             },
             "pane.process_info" => bail!("unknown_method: a T3 Code chat has no process"),
             _ => Err(NotTaken(format!(
-                "unknown_method: {method} on a chat taken in from T3 Code, which is only listed"
+                "unknown_method: {method} on a chat taken in from T3 Code, which is only written to"
             ))
             .into()),
         }
+    }
+
+    async fn send_taken(&self, pane: &str, text: &str) -> Result<Value> {
+        let not_taken = |why: &str| anyhow::Error::from(NotTaken(why.to_string()));
+        let Some(t3) = self.seat.t3_program() else {
+            return Err(not_taken("no `t3` program found"));
+        };
+        let Some((chat, server)) = self.taken.at(pane) else {
+            return Err(not_taken("the chat is not in the fleet"));
+        };
+        // A chat given back under the send gets nothing.
+        let still = || {
+            self.taken
+                .at(pane)
+                .is_some_and(|(c, _)| c.thread == chat.thread)
+        };
+        send_into(&t3, &server, &chat.thread, text, still).await
+    }
+
+    /// The messages of a taken chat, to see whether a line of the fleet's is among them.
+    pub(super) async fn chat_messages(&self, pane: &str) -> Option<String> {
+        let (chat, server) = self.taken.at(pane)?;
+        within_limit(server.transcript(&chat.thread)).await.ok()
     }
 
     /// The taken chat in `pane`.
@@ -305,15 +333,17 @@ impl Joined {
         self.taken.released(pane)
     }
 
-    /// `Mux::question`. A chat is never said to be clear unless its own side was asked, and
-    /// this build asks neither; every other pane is the agents' side's.
+    /// `Mux::question`. A chat is never said to be clear unless its own side was asked; every
+    /// other pane is the agents' side's.
     pub(super) async fn question(&self, pane: &str) -> Question {
-        // The seat's chat is asked; a taken one is only read here.
         if pane == SEAT_PANE {
             return self.seat.question().await;
         }
         if pane.starts_with(taken::PANE) {
-            return Question::Unread;
+            return match self.taken.at(pane) {
+                Some((chat, server)) => look(&server, &chat.thread).await,
+                None => Question::Unread,
+            };
         }
         Box::pin(self.agents.question(pane)).await
     }
@@ -522,9 +552,7 @@ impl SeatSide {
         let Ok(t3) = self.server(&place) else {
             return Question::Unread;
         };
-        tokio::time::timeout(LOOK_LIMIT, t3.idle_proved(&thread))
-            .await
-            .unwrap_or(Question::Unread)
+        look(&t3, &thread).await
     }
 
     fn t3_program(&self) -> Option<PathBuf> {
@@ -548,20 +576,12 @@ impl SeatSide {
             return Err(not_taken("no chat is seated"));
         };
         let server = self.server(&place)?;
-        let before = times_shown(&within_limit(server.transcript(&thread)).await?, text);
-        // The look comes last: only the send follows it.
-        if self.question().await != Question::Clear {
-            return Err(not_taken("the chat is not proved idle"));
-        }
-        let looked = Instant::now();
         // Read again, right before the send: after a move back nothing goes into the old chat.
-        if self
-            .seated()
-            .is_none_or(|(a, _, t)| a != attempt || t != thread)
-        {
-            return Err(not_taken("the seat changed"));
-        }
-        send_line(&t3, &server, &thread, text, before, looked).await
+        let still = || {
+            self.seated()
+                .is_some_and(|(a, _, t)| a == attempt && t == thread)
+        };
+        send_into(&t3, &server, &thread, text, still).await
     }
 
     async fn call(&self, method: &str, p: &Value) -> Result<Value> {
@@ -600,6 +620,35 @@ fn info(id: &str, pane: &Pane, thread: Option<String>) -> Value {
         "agent_session": { "value": thread, "agent": pane.kind },
         "cwd": pane.cwd,
     })
+}
+
+/// Whether a text sent now would start the chat's next turn (`T3Code::idle_proved`).
+async fn look(server: &T3Code, thread: &str) -> Question {
+    tokio::time::timeout(LOOK_LIMIT, server.idle_proved(thread))
+        .await
+        .unwrap_or(Question::Unread)
+}
+
+/// The one way a line goes into a chat: its messages are counted, the look comes last, and
+/// `still` says right before the send that this is the chat to write to. `NotTaken` says
+/// nothing was sent; any other error leaves it unknown.
+async fn send_into(
+    t3: &std::path::Path,
+    server: &T3Code,
+    thread: &str,
+    text: &str,
+    still: impl Fn() -> bool,
+) -> Result<Value> {
+    let not_taken = |why: &str| anyhow::Error::from(NotTaken(why.to_string()));
+    let before = times_shown(&within_limit(server.transcript(thread)).await?, text);
+    if look(server, thread).await != Question::Clear {
+        return Err(not_taken("the chat is not proved idle"));
+    }
+    let looked = Instant::now();
+    if !still() {
+        return Err(not_taken("the chat to write to changed"));
+    }
+    send_line(t3, server, thread, text, before, looked).await
 }
 
 /// The most the look before a send may take: it is two calls, and nothing is listed with it.
