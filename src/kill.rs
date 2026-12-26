@@ -133,6 +133,64 @@ pub fn scratch_ground(base: &Path, agent: &str) -> Option<String> {
     (crate::scan::real(dir) == dir).then(|| dir.to_string())
 }
 
+/// `scratch_ground` with the spelling its agent was given, which differs where the cache folder
+/// lies behind a symlink (#2456). Both are taken from the root before the folder is deleted.
+pub struct ScratchDir {
+    /// As the agent's `TMPDIR` names it.
+    given: String,
+    pub real: String,
+}
+
+impl ScratchDir {
+    pub fn of(base: &Path, agent: &str) -> Option<Self> {
+        let real = scratch_ground(base, agent)?;
+        let given = crate::tmpdir::dir_in(base, agent)?.to_str()?.to_string();
+        Some(Self { given, real })
+    }
+
+    /// Where `path` lies in the folder, as its resolved name: `path` is the folder or under it,
+    /// by whole parts, in one of the two spellings. What is still on disk can only refuse: a
+    /// link that leads out by now, or nowhere, proves nothing.
+    pub fn place(&self, path: &str) -> Option<String> {
+        let at = Path::new(path);
+        let rest = self.rest(at)?;
+        // The deepest part that is there, a link included, says where the path leads.
+        let there = at.ancestors().find(|a| a.symlink_metadata().is_ok())?;
+        let led = std::fs::canonicalize(there).ok()?;
+        let led = Path::new(&crate::scan::real(&led.to_string_lossy()))
+            .join(at.strip_prefix(there).ok()?);
+        if !led.starts_with(&self.real) {
+            return None;
+        }
+        // Never `join("")`: it ends in a slash, which `scan::inside` would not match.
+        let mut out = PathBuf::from(&self.real);
+        if !rest.as_os_str().is_empty() {
+            out.push(rest);
+        }
+        Some(out.to_string_lossy().into_owned())
+    }
+
+    /// What follows the folder in `path`, in either spelling, with no `..` in it.
+    fn rest<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let rest = path
+            .strip_prefix(&self.given)
+            .or_else(|_| path.strip_prefix(&self.real))
+            .ok()?;
+        rest.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+            .then_some(rest)
+    }
+
+    /// `scan::real` for `test_daemon_by`: a path in neither spelling as ever, one in them only
+    /// as `place` proves it, else empty, which lies in no folder.
+    pub fn resolve(&self, path: &str) -> String {
+        match self.rest(Path::new(path)) {
+            Some(_) => self.place(path).unwrap_or_default(),
+            None => crate::scan::real(path),
+        }
+    }
+}
+
 /// `temp_roots` for a given `$TMPDIR` and scratch root.
 fn temp_roots_in(tmp: &Path, scratch: Option<&Path>) -> Vec<String> {
     let real = |p: &Path| crate::scan::real(&p.to_string_lossy());
@@ -186,6 +244,21 @@ pub fn test_daemon(
     grounds: &[String],
     own: &[String],
 ) -> bool {
+    let real = crate::scan::real;
+    test_daemon_by(name, args, registered, env, grounds, own, &real)
+}
+
+/// `test_daemon` with the caller's `real`, which every path of the daemon and every registered
+/// one goes through before it is compared (`ScratchDir::resolve`).
+pub fn test_daemon_by(
+    name: &str,
+    args: Option<&str>,
+    registered: &[(String, String)],
+    env: &dyn Fn(&str) -> Option<String>,
+    grounds: &[String],
+    own: &[String],
+    real: &dyn Fn(&str) -> String,
+) -> bool {
     if name != "agent-fleet" {
         return false;
     }
@@ -201,9 +274,11 @@ pub fn test_daemon(
     if fleet_subcommand(args) == Some("hub")
         && let Some(db) = flag_value(args, "--db").filter(|d| Path::new(d).is_absolute())
     {
-        let db = crate::scan::real(db);
+        let db = real(db);
         if own.iter().any(|g| crate::scan::inside(&db, g))
-            && !registered.iter().any(|(_, d)| crate::scan::inside(&db, d))
+            && !registered
+                .iter()
+                .any(|(_, d)| crate::scan::inside(&db, d) || crate::scan::inside(&db, &real(d)))
         {
             return true;
         }
@@ -218,10 +293,7 @@ pub fn test_daemon(
     let Some((base, dir)) = data_dir_of(env, &instance) else {
         return false;
     };
-    let (base, dir) = (
-        crate::scan::real(&base.to_string_lossy()),
-        crate::scan::real(&dir.to_string_lossy()),
-    );
+    let (base, dir) = (real(&base.to_string_lossy()), real(&dir.to_string_lossy()));
     // Absence from the list is never evidence of a test: the data dir must sit somewhere
     // provably disposable.
     let under = |gs: &[String]| gs.iter().any(|g| crate::scan::inside(&dir, g));
@@ -230,7 +302,10 @@ pub fn test_daemon(
         return false;
     }
     let by_name = |n: &str| n == instance && !(in_own && n == crate::client::DEFAULT_INSTANCE);
-    if registered.iter().any(|(n, d)| by_name(n) || d == &dir) {
+    if registered
+        .iter()
+        .any(|(n, d)| by_name(n) || d == &dir || real(d) == dir)
+    {
         return false;
     }
     // The daemon's own data root may be a deployment the caller's list never saw: every
@@ -1176,6 +1251,58 @@ mod tests {
 
     /// #1440: the caller's own fleet scratch is its ground for a process no mark names; a
     /// link in its place, another agent's, a shared temp root and an unread cwd are not.
+    /// #2456: a path counts by whole parts in one of the two spellings, a link turned since
+    /// proves nothing, and a registered instance's data dir is no test's in either.
+    #[test]
+    fn a_scratch_is_matched_by_whole_parts_in_both_spellings() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        std::fs::create_dir(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let dir = ScratchDir::of(&root.join("link"), "agent:h/s/me").unwrap();
+        let path = |p: &str| root.join(p).to_str().unwrap().to_string();
+        assert_eq!(dir.real, path("real/s/me"));
+        // The folder is not there: as after its deletion.
+        for (spelled, is) in [
+            ("link/s/me", Some("real/s/me")),
+            ("link/s/me/data", Some("real/s/me/data")),
+            ("real/s/me/data", Some("real/s/me/data")),
+            ("link/s/me-too", None),
+            ("real/s/me-too", None),
+            ("link/s", None),
+            ("gone/s/me", None),
+            ("link/s/me/../me", None),
+        ] {
+            assert_eq!(dir.place(&path(spelled)), is.map(path), "{spelled}");
+        }
+        let own = [dir.real.clone()];
+        let resolve = |p: &str| dir.resolve(p);
+        let test = |home: &str, registered: &[(String, String)]| {
+            let env = |k: &str| (k == "AGENT_FLEET_HOME").then(|| path(home));
+            let args = Some("agent-fleet hub");
+            test_daemon_by("agent-fleet", args, registered, &env, &[], &own, &resolve)
+        };
+        assert!(test("link/s/me/data", &[]));
+        // A person's own, and a neighbour whose name begins the same.
+        assert!(!test("person/data", &[]));
+        assert!(!test("link/s/me-too/data", &[]));
+        for spelled in ["link/s/me/data", "real/s/me/data"] {
+            let registered = [("kept".to_string(), path(spelled))];
+            for home in ["link/s/me/data", "real/s/me/data"] {
+                assert!(!test(home, &registered), "{home} registered as {spelled}");
+            }
+        }
+        // The link is turned to another folder in between.
+        std::fs::remove_file(root.join("link")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::os::unix::fs::symlink(root.join("other"), root.join("link")).unwrap();
+        assert_eq!(dir.place(&path("link/s/me/data")), None);
+        assert!(!test("link/s/me/data", &[]));
+        // Or leads nowhere.
+        std::fs::remove_dir_all(root.join("other")).unwrap();
+        assert!(!test("link/s/me/data", &[]));
+    }
+
     #[test]
     fn a_process_in_the_callers_own_scratch_is_its_own() {
         let t = tempfile::tempdir().unwrap();
