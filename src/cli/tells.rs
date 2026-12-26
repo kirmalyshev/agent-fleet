@@ -641,7 +641,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
                 let event = if ask {
                     let (lead, reference, _) = state.ask_names(&me.id, &task, None, None);
                     Known::AskRaised(AskRaised {
-                        addressee: state.addressee_of(&me.id).map(|_| to.clone()),
+                        addressee: Some(to.clone()),
                         passes: vec![],
                         note_options: vec![],
                         not_urgent: false,
@@ -680,11 +680,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
             }
         };
         if let Some(id) = raised.filter(|_| ask) {
-            let note = match state.addressee_of(&me.id) {
-                Some(_) => state::how_to_answer(&id),
-                None => state::ask_note(&id),
-            };
-            text = format!("{text} {note}");
+            text = format!("{text} {}", state::how_to_answer(&id));
         }
     }
     let text = if rerouted {
@@ -1077,5 +1073,180 @@ mod tests {
             send(&s, "DONE", true).unwrap(),
             "shipped [forced past 1 unread tell: ASK o/r#1 from lead]"
         );
+    }
+
+    /// #2352: a lead's `tell ASK` to another lead or to the coordinator names its addressee and
+    /// raises no operator card; `agent-fleet ask` to the operator still reaches the board.
+    #[tokio::test]
+    async fn a_leads_ask_tell_names_its_addressee_while_ask_reaches_the_board() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&data.join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+
+        let (root, lead_a, lead_b) = ("agent:h/s/root", "agent:h/s/lead-a", "agent:h/s/lead-b");
+        let seed = Client::new(&base, "tok".into(), data.join("spool.jsonl"));
+        let by = |id: &str, body: Known| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: id.into(),
+                },
+                "r",
+                body,
+            )
+            .task("task:r/7")
+        };
+        let host_up = |agent: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                Known::AgentUp(AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+        };
+        let role = |agent: &str, level, lead: Option<&str>| {
+            Known::AgentRole(AgentRole {
+                agent: agent.into(),
+                level: Some(level),
+                lead: lead.map(str::to_string),
+                domain: None,
+            })
+        };
+        for e in [
+            host_up(root),
+            host_up(lead_a),
+            host_up(lead_b),
+            by(root, role(root, Level::RootCoordinator, None)),
+            by(root, role(lead_a, Level::DomainLead, Some(root))),
+            by(root, role(lead_b, Level::DomainLead, Some(root))),
+            by(
+                root,
+                Known::TaskCreated(TaskCreated {
+                    title: "t".into(),
+                    url: Some("https://github.com/o/r/issues/7".into()),
+                }),
+            ),
+            by(
+                root,
+                Known::TaskAssigned(TaskAssigned {
+                    agent: lead_a.into(),
+                    lead: Some(root.into()),
+                    expect: None,
+                }),
+            ),
+        ] {
+            seed.write_exclusive(&e).await.unwrap();
+        }
+
+        let ctx_of = |extra: &[&str]| {
+            let mut args = vec![
+                "agent-fleet",
+                "--hub",
+                &base,
+                "--token-file",
+                token.to_str().unwrap(),
+                "--as",
+                lead_a,
+                "--project",
+                "r",
+            ];
+            args.extend(extra);
+            Ctx {
+                cli: Cli::try_parse_from(args).unwrap(),
+                paths: Paths { dir: data.clone() },
+            }
+        };
+
+        // Lead -> another lead: addressed to that lead, no operator card.
+        tell(&ctx_of(&["tell", lead_b, "ASK", "task:r/7", "yours?"]))
+            .await
+            .unwrap();
+        let state = State::fold(&seed.all_events().await.unwrap());
+        assert!(
+            state.inbox().is_empty(),
+            "a lead's ASK to another lead raises no operator card"
+        );
+
+        // Lead -> coordinator: addressed to the coordinator, no operator card while root is up.
+        tell(&ctx_of(&[
+            "tell",
+            COORDINATOR,
+            "ASK",
+            "task:r/7",
+            "ship now?",
+        ]))
+        .await
+        .unwrap();
+        let events = seed.all_events().await.unwrap();
+        let state = State::fold(&events);
+        assert!(
+            state.inbox().is_empty(),
+            "a lead's ASK to the coordinator raises no operator card while root is up"
+        );
+
+        // Lead -> operator via `agent-fleet ask`: reaches the board.
+        crate::cli::tasks::ask(
+            &ctx_of(&[
+                "ask",
+                "task:r/7",
+                "approve spend?",
+                "--rule",
+                "money",
+                "--why",
+                "It costs money.",
+            ]),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let events = seed.all_events().await.unwrap();
+        let state = State::fold(&events);
+        let addressed: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::AskRaised(d)) => Some(d.addressee.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(addressed, [Some(lead_b), Some(COORDINATOR), None]);
+        let inbox = state.inbox();
+        assert_eq!(
+            inbox.len(),
+            1,
+            "only the ask to the operator reaches the board"
+        );
+        assert_eq!(inbox[0].ask.question, "approve spend?");
+        let sent_asks: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "ASK" => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent_asks.len(), 2);
+        assert!(
+            sent_asks
+                .iter()
+                .all(|m| m.text.contains("agent-fleet ask answer")),
+            "lead ASK tells carry the answer/pass note: {sent_asks:?}"
+        );
+        server.abort();
     }
 }

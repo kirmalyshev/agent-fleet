@@ -1919,12 +1919,13 @@ only when `/exit` is sent, so such an agent is said to be restarted and would th
 Set a level with `agent-fleet role` or `spawn --level`. A lead gets the messages about the
 agents under it, and a message nobody reads goes up the chain to the root coordinator.
 
-An implementer's question goes to its lead: `agent-fleet ask` and an `ASK` tell from an
-implementer raise a question for the lead, not a card. The lead answers it (`agent-fleet ask answer
-<id> "<text>"`) or passes it on to the operator in its own name (`--passes <id>` on its card), and
-the operator's answer reaches both. With the lead gone it waits on the coordinator, and with no
-coordinator either, on the operator. One left unanswered rings the lead again, then the coordinator
-(`host --waiting-min`). A `BLOCKED` tell raises a blocker its recipient owns, as before.
+An implementer's question goes to its lead: `agent-fleet ask` from an implementer, and any `ASK`
+tell to a lead or the coordinator, raise a question for its addressee, not a card. The addressee
+answers it (`agent-fleet ask answer <id> "<text>"`) or passes it on to the operator in its own name
+(`--passes <id>` on its card), and the operator's answer reaches both. With the lead gone it waits
+on the coordinator, and with no coordinator either, on the operator. One left unanswered rings the
+addressee again, then the coordinator (`host --waiting-min`). A `BLOCKED` tell raises a blocker its
+recipient owns, as before.
 
 `agent-fleet ask log [--since 7d] [--json]` is the record of every question in the log: who asked,
 the rule, the advice, the answer, the operator's tick and the time to answer, sums per rule and

@@ -394,12 +394,6 @@ pub enum TellRaise {
     },
 }
 
-/// What an `ASK` tell carries of the ask it raised (#456): whoever answers it closes the card,
-/// so the root gets no `DECISION` for an ask answered by tell.
-pub fn ask_note(id: &str) -> String {
-    format!("[ask {id}: answer, then `agent-fleet ask withdraw {id} --reason answered`]")
-}
-
 /// What a tell that brings a question to a lead says of it (#1750).
 pub fn how_to_answer(id: &str) -> String {
     format!(
@@ -3263,7 +3257,7 @@ mod tests {
             raise,
             "another blocker"
         );
-        assert!(ask_note(&blocker).contains(&format!("agent-fleet ask withdraw {blocker}")));
+        assert!(how_to_answer(&blocker).contains(&format!("agent-fleet ask answer {blocker}")));
     }
 
     #[test]
