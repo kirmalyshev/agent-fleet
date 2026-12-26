@@ -2982,6 +2982,46 @@ pub struct ModelTokens {
     pub cache_read: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<u64>,
+    /// What a price needs beyond the four counts. Absent: whoever counted these did not say, so
+    /// their price is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<TokenBilling>,
+}
+
+/// How a provider bills the counts beside it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokenBilling {
+    /// The part of `cache_write` kept for the longer of the provider's two lifetimes; absent
+    /// when the program does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long: Option<u64>,
+    /// For each prompt size the provider prices apart, the part of the counts from requests
+    /// above it. A size with zero counts says that no request was above it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub above: Vec<TokensAbove>,
+    /// Why some of these answers are not at list price: `fast`, `region`, `batch`. A word a
+    /// reader does not know says the same: not at list price.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off_list: Vec<String>,
+}
+
+/// The counts of the requests whose prompt (all input, cached or not) was above `prompt_over`
+/// tokens: part of the counts beside it, not more.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TokensAbove {
+    pub prompt_over: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<u64>,
 }
 
 /// Why a token count is partial.
