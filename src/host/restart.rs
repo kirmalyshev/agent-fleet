@@ -350,7 +350,7 @@ impl Host {
 
     /// The `kind` processes in the pane's foreground with the arguments each was given, the
     /// group's leader first.
-    async fn restart_procs(
+    pub(super) async fn restart_procs(
         &self,
         pane: &str,
         kind: &str,
@@ -514,7 +514,9 @@ impl Host {
         self.restart_move(id, Move::Start);
         self.restart_start(agent, pane, &plan).await?;
         self.restart_move(id, Move::Started);
-        self.restart_prove(agent, pane, &plan).await
+        self.restart_prove(agent, pane, &plan).await?;
+        self.record_restart(agent, pane).await;
+        Ok(())
     }
 
     /// Records the way back, then sends `/exit`. The caller holds the typing lock.
@@ -1090,6 +1092,107 @@ mod tests {
             let down = |k: &Known| matches!(k, Known::AgentDown(_));
             self.events().iter().filter(|k| down(k)).count()
         }
+    }
+
+    fn settings_args() -> Vec<String> {
+        let file = crate::tmpdir::dir(AGENT)
+            .unwrap()
+            .join("fleet-settings.json");
+        let file = file.to_string_lossy();
+        ["--model", "opus", "--settings", &file, "--resume", "old"]
+            .map(String::from)
+            .into()
+    }
+
+    /// The log says this host spawned `a` into `pane`.
+    fn spawned_into(f: &Fx, pane: &str) {
+        let by = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let request: SpawnRequested = serde_json::from_value(json!({
+            "name": "a", "agent": AGENT, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let asked = Envelope::new(by(), "p", Known::SpawnRequested(Box::new(request)));
+        let id = asked.id.clone();
+        f.append(asked.into_event());
+        let answer = crate::event::SpawnResult {
+            agent: AGENT.into(),
+            ok: true,
+            pane: Some(pane.into()),
+            worktree: None,
+            error: None,
+            branch: None,
+        };
+        let mut answered = Envelope::new(by(), "p", Known::SpawnResult(answer));
+        answered.re = Some(id);
+        f.append(answered.into_event());
+    }
+
+    async fn kept_record(f: &Fx) -> crate::starts::Read {
+        f.host.keep_starts(&mut HashSet::new()).await;
+        crate::starts::read(&f.host.cfg.data_dir, AGENT)
+    }
+
+    #[tokio::test]
+    async fn an_agent_already_up_with_the_fleets_settings_is_recorded_from_its_arguments() {
+        let f = fx(|f| f.args = settings_args()).await;
+        let crate::starts::Read::Found(r) = kept_record(&f).await else {
+            panic!("no record");
+        };
+        assert_eq!(r.args, Some(settings_args()[2..4].to_vec()));
+        assert_eq!(r.model.as_deref(), Some("opus"));
+        assert_eq!(r.origin, crate::starts::Origin::Fleet);
+        assert!(r.lost.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bare_agent_is_recorded_only_with_this_hosts_spawn_and_its_session() {
+        use crate::starts::Read;
+        // Nobody's spawn: a person's own session.
+        let f = fx(|_| {}).await;
+        assert_eq!(kept_record(&f).await, Read::Missing);
+        // Spawned into another pane.
+        spawned_into(&f, "w:9");
+        assert_eq!(kept_record(&f).await, Read::Missing);
+
+        let f = fx(|_| {}).await;
+        spawned_into(&f, "w:1");
+        f.fake.lock().unwrap().session = Some("somebody-elses".into());
+        assert_eq!(kept_record(&f).await, Read::Missing);
+        f.fake.lock().unwrap().session = Some("s1".into());
+        let Read::Found(r) = kept_record(&f).await else {
+            panic!("no record");
+        };
+        assert_eq!(r.args, None, "what a start adds is made afresh");
+        assert_eq!(
+            r.source,
+            crate::starts::Source::Profile {
+                profile: "p".into(),
+                repo: "o/r".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_is_a_start_and_is_recorded() {
+        let f = fx(|f| f.args = settings_args()).await;
+        let data = f.host.cfg.data_dir.clone();
+        let old = crate::starts::Record {
+            agent: AGENT.into(),
+            kind: "claude".into(),
+            origin: crate::starts::Origin::Fleet,
+            ..Default::default()
+        };
+        crate::starts::save(&data, &old);
+        let done = f.restart().await;
+        assert_eq!(done.outcome, RestartOutcome::Restarted, "{}", done.text);
+        let crate::starts::Read::Found(r) = crate::starts::read(&data, AGENT) else {
+            panic!("no record");
+        };
+        assert!(r.at.is_some());
     }
 
     #[tokio::test]

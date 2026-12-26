@@ -36,6 +36,7 @@ mod presence;
 mod quota;
 mod restart;
 mod retire;
+mod starts;
 mod succession;
 mod tokens;
 
@@ -1382,10 +1383,12 @@ impl Host {
         let mut qt = tokio::time::interval_at(start, QUOTA_EVERY);
         let mut vt = tokio::time::interval_at(start, VANISHED_EVERY);
         let mut vanished = HashSet::new();
+        let mut unreadable = HashSet::new();
         loop {
             tokio::select! {
                 _ = vt.tick() => self.watch_trees(&mut vanished).await,
                 _ = tick.tick() => {
+                    self.keep_starts(&mut unreadable).await;
                     for line in crate::shown::drain_log(&self.cfg.data_dir) {
                         eprintln!("agent-fleet host: {line}");
                     }

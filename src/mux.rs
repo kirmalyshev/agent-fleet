@@ -131,6 +131,16 @@ impl Mux {
 
     /// For the host's start line: `herdr=<socket>`, as it always read, `orca=<cli>`, or
     /// `tmux=<server>/<session>`.
+    /// Which multiplexer it is, as `[mux]` spells it.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Mux::Herdr(_) => "herdr",
+            Mux::Orca(_) => "orca",
+            Mux::Tmux(_) => "tmux",
+            Mux::T3Code(_) => "t3code",
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self {
             Mux::Herdr(s) => format!("herdr={}", s.display()),
