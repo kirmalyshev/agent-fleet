@@ -1804,8 +1804,11 @@ fn which(
     let known = state
         .filter(|s| s.agents.get(id).and_then(|a| a.pane.as_deref()) == Some(pane.pane.as_str()));
     let name = known.map_or("unknown", |_| id);
+    // Any program can name a window, and the hub holds an actor id to its prefix only: neither
+    // may draw over the question.
+    let shown = |s: &str| crate::ui::visible(s).replace('\n', "⟨U+000A⟩");
     let sits = match label {
-        Some(label) => format!("{place} `{label}`"),
+        Some(label) => format!("{place} `{}`", shown(&label)),
         None => format!("a {place} of unknown name"),
     };
     let since = pane.program.map_or_else(
@@ -1823,7 +1826,7 @@ fn which(
             "started from this computer, by setup or by hand: which of the two is not recorded"
                 .into()
         }
-        Some((_, spawn)) => format!("{} asked for it", spawn.by),
+        Some((_, spawn)) => format!("{} asked for it", shown(&spawn.by)),
         None => "who asked for it: unknown".into(),
     };
     format!("The coordinator: {name}\n  in {sits} (`{attach}`)\n  running since {since}\n  {asked}")
@@ -2071,6 +2074,61 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window's name and an asker's id come from other programs: neither may draw over the
+    /// question that follows.
+    #[test]
+    fn which_coordinator_shows_what_would_draw_on_the_terminal() {
+        use crate::event::{Actor, ActorKind, Envelope, Known};
+        let id = "agent:h/s/coordinator";
+        let by = "agent:h/s/x\u{1b}[2J";
+        let mut state = State::default();
+        for (kind, data) in [
+            (
+                "agent.up",
+                json!({"agent": id, "host": "h", "state": "idle", "pane": "%1"}),
+            ),
+            (
+                "spawn.requested",
+                json!({"name": "coordinator", "agent": id, "host": "h", "session": "s",
+                    "repo": "o/r", "branch": "b", "profile": "p", "brief": "x", "why": "w"}),
+            ),
+        ] {
+            let body: Known = serde_json::from_value(json!({"type": kind, "data": data})).unwrap();
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: by.into(),
+            };
+            state.apply(&Envelope::new(actor, "p", body).into_event());
+        }
+        let pane = MadePane {
+            role: Role::Coordinator,
+            pane: "%1".into(),
+            workspace: "@1".into(),
+            shell: None,
+            program: None,
+            typed: false,
+        };
+        let label = Some("co\u{1b}[1A\nClose nothing".to_string());
+        let said = which(
+            Some(&state),
+            &Made::default(),
+            &pane,
+            id,
+            "window",
+            label,
+            "tmux",
+        );
+        assert!(!said.contains('\u{1b}'), "{said:?}");
+        assert!(
+            said.contains("window `co⟨U+001B⟩[1A⟨U+000A⟩Close nothing`"),
+            "{said}"
+        );
+        assert!(
+            said.contains("agent:h/s/x⟨U+001B⟩[2J asked for it"),
+            "{said}"
+        );
+    }
 
     #[test]
     fn a_coordinator_another_asked_for_is_waited_for_and_never_taken_for_ours() {
