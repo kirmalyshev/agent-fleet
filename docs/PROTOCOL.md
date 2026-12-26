@@ -1149,7 +1149,7 @@ and neither is a change to wake on (#2097).
 
 Which forge a repository is on is `forge` of the machine's fleet.toml (#2141),
 `[forge."owner/repo"]` with `kind = "none"` (no forge, only git) or `"github"`; any other kind reads
-as not GitHub. A `onedev` entry also has `url` and `token_file`, which `doctor` and `dev prs` read, and nothing writes with. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
+as not GitHub. A `onedev` entry also has `url` and `token_file`, which `doctor` and `dev prs` read with. `pr open` and `pr comment` write with them, under the token's one account: `open` takes the branch and commit of the worktree it runs in, refuses unless the server's branch is at that commit, and gives back the branch's open pull request instead of making a second; `comment` puts the agent's name under the text. A write is never sent twice: where its answer is lost (no answer, or a 5xx) the server is asked whether it arrived. Both refuse a GitHub repository and name the `gh` command. They write no event. `gh` is asked nothing about a repository that is not on GitHub. With no entry, what
 proves work safe before a delete asks only when the tree's own `origin` is a github.com address,
 and every other call follows the checkout's `origin`, or asks as before where the machine has no
 checkout. No event and no `State` field carries it. Rollout: an older binary refuses a fleet.toml
