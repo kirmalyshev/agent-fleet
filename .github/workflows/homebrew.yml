@@ -91,3 +91,13 @@ jobs:
         brew install kirmalyshev/tap/agent-fleet
         brew test kirmalyshev/tap/agent-fleet
         agent-fleet --version | tee /dev/stderr | grep -qF "agent-fleet $GITHUB_REF_NAME "
+    # The release is out by now: a red here holds nothing up, it says the upgrade is broken.
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      if: runner.os == 'macOS'
+      timeout-minutes: 3
+      with:
+        persist-credentials: false
+    - name: brew upgrade from the release before, with hub and host running
+      if: runner.os == 'macOS'
+      timeout-minutes: 12
+      run: scripts/homebrew-upgrade-proof.sh "$GITHUB_REF_NAME"
