@@ -630,8 +630,8 @@ pub fn watch_prs(dir: &Path) -> Result<WatchPrs> {
     }
 }
 
-/// The `kind` of each `[forge."owner/repo"]` of the machine's file. Its other keys are read by no
-/// version yet (`url`, of a server still to come).
+/// The `kind` of each `[forge."owner/repo"]` of the machine's file. A key of one kind alone is read
+/// by [`onedev_entries`], so that a wrong one does not take the other entries with it.
 pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
     #[derive(Deserialize)]
     struct Entry {
@@ -644,6 +644,28 @@ pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
         .try_into()
         .with_context(|| file(dir).display().to_string())?;
     Ok(entries.into_iter().map(|(n, e)| (n, e.kind)).collect())
+}
+
+/// Where a server's entry of `[forge]` says it is, each key as written.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForgeServer {
+    pub kind: String,
+    pub url: Option<String>,
+    pub token_file: Option<String>,
+}
+
+/// The `[forge."owner/repo"]` entries of kind `onedev`.
+pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
+    let Some(v) = machine(dir)?.and_then(|m| m.forge) else {
+        return Ok(Default::default());
+    };
+    let entries: BTreeMap<String, ForgeServer> = v
+        .try_into()
+        .with_context(|| file(dir).display().to_string())?;
+    Ok(entries
+        .into_iter()
+        .filter(|(_, e)| e.kind == "onedev")
+        .collect())
 }
 
 /// The machine's `[idle.repos]`, none when there is no fleet.toml or no table. All of `[idle]`
