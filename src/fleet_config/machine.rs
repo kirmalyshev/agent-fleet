@@ -812,6 +812,16 @@ pub(crate) fn served(
     Ok(all)
 }
 
+/// The repositories `coordinator tick` reads CI of: `served`, or `[repos]` alone when the note
+/// of the host's flags cannot be read, which is said. A damaged note must not stop the tick, the
+/// fleet's alarm path (#2012).
+pub(crate) fn ci_repos(data_dir: &Path, config_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    served(data_dir, Some(config_dir)).or_else(|e| {
+        eprintln!("agent-fleet: tick: the host's repositories unknown: {e:#}");
+        registered(config_dir)
+    })
+}
+
 /// The multiplexer this machine's host runs its agents in: its fleet.toml's `mux`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
