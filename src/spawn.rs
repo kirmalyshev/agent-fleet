@@ -1165,12 +1165,15 @@ async fn run_spawn(
             continue;
         }
         let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
-        // #799: a start whose typed command got a stray `~` is cleared and made once more.
+        // #799: a start whose typed command got a stray `~` is cleared and made once more. Only
+        // where the processes show the shell alone: what is typed into a program that runs
+        // reaches it as messages. Where that cannot be told there is no retry.
         if shell
             && !matches!(sent, Ok(Brief::Taken { .. }))
             && tries == 0
             && !declared_role(host, &r.agent, started).await
             && mangled_start(&prof.kind, &screen_tail(&host.cfg.mux, pane).await)
+            && shell_alone(&host.cfg.mux, pane).await == Some(true)
         {
             tries += 1;
             pane_interrupt(&host.cfg.mux, pane, &r.name)
@@ -5080,7 +5083,9 @@ profile = "devin"
                     vec![
                         json!({"result": {}}),
                         json!({"result": {}}),
-                        // Every try of the tmpdir line; the pane takes what comes after.
+                        // The tmpdir line, then each proof of its retry's ctrl-c; the pane takes
+                        // what comes after.
+                        err("agent_pane_busy"),
                         err("agent_pane_busy"),
                         err("agent_pane_busy"),
                         err("agent_pane_busy"),
@@ -5394,7 +5399,11 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "agent.start",
@@ -5593,7 +5602,11 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "agent.start",
@@ -5676,14 +5689,20 @@ profile = "devin"
                 "pane.send_keys",
                 "pane.send_input",
                 "pane.wait_for_output",
-                "pane.send_keys",
-                "pane.send_input",
-                "pane.wait_for_output",
-                "pane.send_input",
-                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "agent.start",
@@ -5817,6 +5836,53 @@ profile = "devin"
         assert!(done.ok, "{:?}", done.error);
     }
 
+    /// The screen shows the stray `~` of #799; the processes decide whether to type at all.
+    #[tokio::test]
+    async fn a_stray_tilde_is_retried_only_where_the_shell_is_known_to_be_alone() {
+        let front = |pid: u32| {
+            json!({ "result": { "process_info": {
+                "shell_pid": 1, "foreground_process_group_id": pid } } })
+        };
+        let screen = json!({ "result": { "type": "pane_read", "read": {
+            "text": format!("claude --flag~\n{READY_BOX}") } } });
+        // A program in front, processes that cannot be told, and a shell alone by then.
+        for (looks, starts) in [
+            (vec![front(7)], 1),
+            (vec![json!({ "result": {} })], 1),
+            (vec![front(7), front(1)], 2),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let wt = co.join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let (host, stub) = run(
+                dir.path(),
+                &[
+                    ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                    ("pane.process_info", looks),
+                    ("pane.read", vec![screen.clone()]),
+                    ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                    ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                ],
+            )
+            .await;
+            execute(
+                &host,
+                "req1",
+                &spawn_of(req(None)),
+                &State::default(),
+                busy(&host),
+            )
+            .await;
+            let calls = stub.calls();
+            let first = calls.iter().position(|m| m == "agent.start").unwrap();
+            let typed = calls[first..].iter().filter(|m| *m == "pane.send_input");
+            let got = calls.iter().filter(|m| *m == "agent.start").count();
+            assert_eq!(got, starts, "{calls:?}");
+            assert_eq!(typed.count(), starts - 1, "{calls:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_stalled_prompt_gets_one_enter_and_no_resend() {
         let dir = tempfile::tempdir().unwrap();
@@ -5850,7 +5916,11 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "agent.start",
@@ -10579,7 +10649,11 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "agent.start",

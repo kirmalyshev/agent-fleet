@@ -82,6 +82,8 @@ pub(crate) async fn pane_ctrl_c_retried(sock: &Mux, pane: &str) -> Result<()> {
 /// nothing behind; the ctrl-c clears what stood half typed on the line, such as a terminal's
 /// late reply. A missing proof is typed again with no further ctrl-c, which would open the same
 /// gap. Each call has markers of its own: an earlier call's sum may still be on the screen.
+/// Call it only where the shell is known to be in front: a program there would get the proof
+/// lines as messages.
 pub(crate) async fn pane_interrupt(sock: &Mux, pane: &str, agent: &str) -> Result<()> {
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let use_ = format!("interrupt {}", CALLS.fetch_add(1, Ordering::Relaxed));

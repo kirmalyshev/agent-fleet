@@ -14,8 +14,8 @@ use crate::host::Host;
 use crate::mux::{FirstRun, Mux, herdr_call};
 pub(super) use crate::pane_shell::{
     CONFIRM_TRIES, INPUT_RETRY_WAIT, INPUT_SETTLE, arithmetic_confirmation, not_started,
-    pane_ctrl_c_retried, pane_input, pane_interrupt, pane_wait_marker, permanent_pane_error,
-    program_missing, screen_tail, screen_text,
+    pane_input, pane_interrupt, pane_wait_marker, permanent_pane_error, program_missing,
+    screen_tail, screen_text, shell_alone,
 };
 use crate::program::start::{BeforeBrief, before_brief};
 
@@ -178,9 +178,8 @@ fn confirmed_line(
 /// Wait until the pane's shell has executed one complete disposable probe, then let it consume
 /// whatever startup input was already queued and ctrl-c the resulting partial line. No ctrl-c is
 /// sent before that first success: a shell still running its startup files may be slow, and
-/// interrupting startup can remove the very PATH/environment setup the agent needs. The ctrl-c's
-/// result is checked, and the next real line is submitted immediately after it — a sleep here
-/// would only widen the race for a late terminal reply to land between cleanup and use.
+/// interrupting startup can remove the very PATH/environment setup the agent needs. The ctrl-c
+/// is proved taken (`pane_interrupt`) before anything else is typed.
 pub(super) async fn pane_ready(sock: &Mux, pane: &str, agent: &str) -> Result<()> {
     let deadline = tokio::time::Instant::now() + READY_WAIT;
     let mut err = anyhow!("pane readiness probe never ran");
@@ -203,7 +202,7 @@ pub(super) async fn pane_ready(sock: &Mux, pane: &str, agent: &str) -> Result<()
         match pane_wait_marker(sock, pane, &marker).await {
             Ok(()) => {
                 tokio::time::sleep(INPUT_SETTLE).await;
-                pane_ctrl_c_retried(sock, pane)
+                pane_interrupt(sock, pane, agent)
                     .await
                     .context("ctrl-c after the readiness probe")?;
                 return Ok(());
@@ -234,7 +233,7 @@ pub(super) async fn pane_run_confirmed(
     let mut err = anyhow!("confirmed shell setup never ran");
     for attempt in 0..CONFIRM_TRIES {
         if attempt > 0 {
-            pane_ctrl_c_retried(sock, pane)
+            pane_interrupt(sock, pane, agent)
                 .await
                 .context("ctrl-c before shell setup retry")?;
         }
