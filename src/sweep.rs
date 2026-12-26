@@ -335,7 +335,9 @@ pub fn retired(s: &State, agent: &str) -> bool {
 
 fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     // Any request still open under the id, not only the latest, may bring it back (#534).
-    if crate::cache::in_use(s, agent) {
+    // Nor one that went with its multiplexer, for the day it may return (#2215): its scratch
+    // folder, with the settings its start line names, and its trees stay.
+    if crate::cache::in_use(s, agent) || s.agents.lost_until(agent, now).is_some() {
         return false;
     }
     match s.life(agent, now) {
@@ -6503,6 +6505,44 @@ mod tests {
             Some(at),
         );
         sp
+    }
+
+    /// #2215: what a lost agent needs for its return is nobody's to sweep for a day.
+    #[test]
+    fn a_lost_agent_is_not_gone_for_good_for_a_day() {
+        let a = "agent:h/s/a";
+        let down = chrono::Utc::now();
+        let after = |hours| down + chrono::Duration::hours(hours);
+        let mut s = State::default();
+        s.spawns
+            .insert("p".into(), crate::cache::tests::spawn(a, "h", true));
+        s.spawns.get_mut("p").unwrap().since = down - chrono::Duration::minutes(1);
+        let owners = [a.to_string()];
+        s.agents.insert_away(a.into(), down);
+        assert!(retired_at(&s, a, after(2)), "closed: as before");
+        assert_eq!(
+            crate::tree::dead_after(&s, &owners, after(2)),
+            crate::tree::DEAD_AFTER
+        );
+        s.agents.insert_lost(a.into(), down);
+        assert!(!retired_at(&s, a, after(2)));
+        assert!(!retired_at(&s, a, after(23)));
+        assert_eq!(
+            crate::tree::dead_after(&s, &owners, after(23)),
+            crate::presence::AWAY_KEPT
+        );
+        assert!(retired_at(&s, a, after(25)), "then today's rules");
+        assert!(retired_at(&s, a, after(47)));
+        // A new spawn under the free name: the folder is the newcomer's, not to be swept.
+        let mut again = s.clone();
+        let mut sp = crate::cache::tests::spawn(a, "h", true);
+        sp.set_result_for_test(None);
+        again.spawns.insert("new".into(), sp);
+        assert!(!retired_at(&again, a, after(30)));
+        assert_eq!(
+            crate::tree::dead_after(&s, &owners, after(25)),
+            crate::tree::DEAD_AFTER
+        );
     }
 
     #[test]

@@ -2534,6 +2534,12 @@ also drops the session's live context size (the last request's input,
 dir, keyed by the pane's agent id so a rotation under the same name replaces its own snapshot.
 The snapshot keeps `used_percentage` too, when the program says it.
 
+Beside it, `claude-context/<agent>.session` holds `session_id`, the pid of the nearest agent
+program above the hook, and when it was written (#2215): written with no tokens too, so a
+`/clear` moves it before the first answer, and again after a minute. Where herdr names no
+session, the start record takes this one, and only if that pid is the pane's program, the file
+was written after that program started and within 10 min. It is removed with the start record.
+
 At `used_percentage` 75 or more `hook unread` adds one advice to a `claude` that is no lead and
 no coordinator, once per session (`claude-context-advised.json`): commit, push, write down where it
 stands, then go on (#1883). It reads the snapshot of the session whose transcript the hook names,
