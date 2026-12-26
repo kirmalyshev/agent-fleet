@@ -52,8 +52,18 @@ const ROLE_WAIT: Duration = Duration::from_secs(90);
 /// Longer for a person who may first have to answer the program's own question.
 const ROLE_WAIT_PERSON: Duration = Duration::from_secs(300);
 const PROGRAM_WAIT: Duration = Duration::from_secs(20);
+/// [`ROLE_WAIT`], or the shorter wait a test sets.
+fn role_wait() -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_ROLE_WAIT_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    set.map_or(ROLE_WAIT, Duration::from_secs)
+}
+
 /// One `host.health` interval and a little: a host that runs has reported within it.
-const REPORT_GAP: Duration = Duration::from_secs(crate::stats::HEALTH_EVERY_S as u64 + 15);
+fn report_gap() -> Duration {
+    let every = crate::stats::health_every();
+    every + every / 4
+}
 /// How long the host gets to start the coordinator; `spawn` itself waits for as long as its
 /// request lives, a quarter of an hour.
 const SPAWN_WAIT: Duration = Duration::from_secs(180);
@@ -966,6 +976,35 @@ async fn pending_spawn(ctx: &Ctx, id: &str) -> Option<String> {
     open.map(|(request, _)| request.clone())
 }
 
+/// Writes down the coordinator that is up when this fleet's own `/me` asked for it: it may have
+/// come out of the queue, or of an earlier run's request, after the step that asked gave up.
+/// Without the record `--remove` would not know it for its own.
+async fn record_coordinator(ctx: &Ctx, panes: &mut Panes, program: &str, id: &str) -> Result<()> {
+    // On herdr `setup` opens the pane itself, and records it then.
+    if panes.socket.is_some() {
+        return Ok(());
+    }
+    let Some(state) = state(ctx).await else {
+        return Ok(());
+    };
+    let me = format!("agent:{}/{}/me", ctx.host_name(), panes.session);
+    let asked = state
+        .spawns
+        .values()
+        .filter(|s| s.request.agent == id && s.result().is_none_or(|r| r.ok))
+        .max_by_key(|s| s.since)
+        .is_some_and(|s| s.by == me);
+    let pane = state.agents.get(id).and_then(|a| a.pane.as_deref());
+    let known = panes.made.pane(Role::Coordinator).is_some_and(|made| {
+        Some(made.pane.as_str()) == pane && made.program.is_some_and(Proven::alive)
+    });
+    if !asked || known {
+        return Ok(());
+    }
+    let exe = Program::of(program).map_or(program, |p| p.process);
+    panes.note_opened(ctx, id, exe, PROGRAM_WAIT).await
+}
+
 /// Why the coordinator of `slug` waits in this host's spawn queue, when it does.
 async fn queued_coordinator(ctx: &Ctx, slug: &str) -> Option<String> {
     let host = ctx.host_name();
@@ -1002,7 +1041,7 @@ async fn last_report(ctx: &Ctx) -> Option<DateTime<Utc>> {
 /// Whether no host runs here: none holds its lock, and none has reported for longer than one
 /// report interval.
 async fn host_gone(ctx: &Ctx) -> Result<bool> {
-    let gap = chrono::Duration::from_std(REPORT_GAP)?;
+    let gap = chrono::Duration::from_std(report_gap())?;
     let lately = last_report(ctx)
         .await
         .is_some_and(|ts| Utc::now() - ts < gap);
@@ -1024,10 +1063,10 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
         say(note(format!(
             "the hub heard this computer's host a moment ago, and whether it still runs is not \
              known: waiting up to {} s for its next report before starting one",
-            REPORT_GAP.as_secs()
+            report_gap().as_secs()
         )));
         let next = async || reported(ctx).await.filter(|ts| *ts > seen);
-        if until(REPORT_GAP, next).await.is_some() {
+        if until(report_gap(), next).await.is_some() {
             reports();
             return Ok(false);
         }
@@ -1141,7 +1180,7 @@ async fn coordinator(
     }
     if let Some(id) = up().await {
         say(good(format!("the coordinator is up ({id})")));
-        return Ok(());
+        return record_coordinator(ctx, panes, program, &id).await;
     }
     let repos = fleet_config::registered(dir)?;
     let (slug, checkout) = repos.iter().next().context("no repository is connected")?;
@@ -1305,7 +1344,7 @@ async fn coordinator(
         Some(e) if session::name_taken(e) => Duration::ZERO,
         // No pane asks anybody anything while the spawn waits in the queue.
         _ if person && !queued => ROLE_WAIT_PERSON,
-        _ => ROLE_WAIT,
+        _ => role_wait(),
     };
     if queued && up().await.is_none() {
         say(note(format!(
@@ -1320,7 +1359,10 @@ async fn coordinator(
         )));
     }
     match until(wait, up).await {
-        Some(id) => say(good(format!("the coordinator is up ({id})"))),
+        Some(id) => {
+            say(good(format!("the coordinator is up ({id})")));
+            record_coordinator(ctx, panes, program, &id).await?;
+        }
         None => {
             let look = format!(
                 "look at its pane (`{open}`, {place} `coordinator`). A sign-in or a question \

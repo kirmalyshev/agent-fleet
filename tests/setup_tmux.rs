@@ -32,6 +32,8 @@ struct Home {
     watch: Watch,
     dir: tempfile::TempDir,
     port: u16,
+    /// What a test sets for every program it starts, as a shorter wait.
+    env: Vec<(&'static str, &'static str)>,
 }
 
 impl Home {
@@ -61,6 +63,7 @@ impl Home {
             // and for every character past ASCII unless it is told otherwise (#1901).
             .env("LANG", "")
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .envs(self.env.iter().copied())
             .current_dir(self.at("repo"));
         if program == "tmux" {
             c.args(["-L", "agent-fleet-default"]);
@@ -89,6 +92,18 @@ impl Home {
             out.status.success(),
             String::from_utf8_lossy(&said).into_owned(),
         )
+    }
+
+    /// The machine's spawn limit, from the roomy one a test starts with to `to` and back.
+    fn limit_load(&self, to: &str) {
+        let file = self.at("cfg/fleet.toml");
+        let machine = std::fs::read_to_string(&file).unwrap();
+        let line = |l: &str| match l.starts_with("max_load_per_core") {
+            true => format!("max_load_per_core = {to}"),
+            false => l.to_string(),
+        };
+        let lines: Vec<String> = machine.lines().map(line).collect();
+        std::fs::write(&file, lines.join("\n") + "\n").unwrap();
     }
 
     fn setup(&self, more: &[&str]) -> Output {
@@ -135,7 +150,13 @@ fn tmux_machine() -> Option<Home> {
         .port();
     let watch = Watch::new();
     watch.folder(dir.path());
-    let home = Home { watch, dir, port };
+    let env = Vec::new();
+    let home = Home {
+        watch,
+        dir,
+        port,
+        env,
+    };
     for sub in ["bin", "sh", "h", "t", "cfg", "repo"] {
         std::fs::create_dir(home.at(sub)).unwrap();
     }
@@ -369,7 +390,10 @@ fn setup_at_once_after_remove_starts_a_host_again() {
 /// A host that `setup` has no record of, as one started by hand, is seen: none beside it.
 #[test]
 fn a_host_that_setup_did_not_start_is_not_doubled() {
-    let Some(home) = tmux_machine() else { return };
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    home.env.push(("AGENT_FLEET_TEST_HEALTH_S", "4"));
     let out = home.setup(&[]);
     assert!(out.status.success(), "{out:?}");
     let file = home.at("data/setup.json");
@@ -463,6 +487,8 @@ fn setup_waits_for_a_coordinator_already_asked_for_and_asks_no_second() {
         .filter(|s| s["request"]["agent"] == id.as_str())
         .count();
     assert_eq!(asked, 2, "the first start's and the pending one");
+    let said = home.remove_in_a_terminal();
+    assert!(said.contains("closed the coordinator's pane"), "{said}");
 }
 
 #[test]
@@ -539,15 +565,11 @@ fn a_coordinator_with_no_record_is_left_and_the_way_round_is_said() {
 /// names no window to look at, and a second run asks for no second one.
 #[test]
 fn a_coordinator_queued_for_the_hosts_limit_is_said_with_its_reason() {
-    let Some(home) = tmux_machine() else { return };
-    let file = home.at("cfg/fleet.toml");
-    let machine = std::fs::read_to_string(&file).unwrap();
-    let low = machine.replace(
-        "max_load_per_core = 100000.0",
-        "max_load_per_core = 0.000001",
-    );
-    assert_ne!(low, machine, "the fixture's limit");
-    std::fs::write(&file, low).unwrap();
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    home.env.push(("AGENT_FLEET_TEST_ROLE_WAIT_S", "5"));
+    home.limit_load("0.000001");
     for _ in 0..2 {
         let out = home.setup(&[]);
         let said = String::from_utf8_lossy(&out.stdout);
@@ -562,4 +584,54 @@ fn a_coordinator_queued_for_the_hosts_limit_is_said_with_its_reason() {
         serde_json::from_str(&home.agent_fleet(&["state", "--json"]).1).unwrap();
     assert_eq!(state["queued"].as_object().unwrap().len(), 1, "{state}");
     assert!(state["spawns"].as_object().unwrap().is_empty(), "{state}");
+}
+
+/// #2379 on a busy computer: a coordinator that comes out of the queue while `setup` waits is
+/// written down all the same.
+#[test]
+fn remove_takes_a_coordinator_that_came_out_of_the_queue() {
+    let Some(mut home) = tmux_machine() else {
+        return;
+    };
+    home.env.push(("AGENT_FLEET_TEST_QUEUE_S", "3"));
+    home.limit_load("0.000001");
+    let out = std::thread::scope(|scope| {
+        let setup = scope.spawn(|| home.setup(&[]));
+        let queued = (0..60).any(|_| {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let state = home.agent_fleet(&["state", "--json"]).1;
+            serde_json::from_str::<serde_json::Value>(&state)
+                .is_ok_and(|s| s["queued"].as_object().is_some_and(|q| !q.is_empty()))
+        });
+        home.limit_load("100000.0");
+        let out = setup.join().unwrap();
+        assert!(queued, "never queued");
+        out
+    });
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("the coordinator is up"),
+        "{said}"
+    );
+    let said = home.remove_in_a_terminal();
+    assert!(said.contains("closed the coordinator's pane"), "{said}");
+}
+
+/// The record is made also by a later run that finds the coordinator up.
+#[test]
+fn a_later_setup_writes_down_the_coordinator_it_finds_up() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let file = home.at("data/setup.json");
+    let mut made: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let panes = made["panes"].as_array_mut().unwrap();
+    panes.retain(|p| p["role"] != "coordinator");
+    std::fs::write(&file, made.to_string()).unwrap();
+
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let said = home.remove_in_a_terminal();
+    assert!(said.contains("closed the coordinator's pane"), "{said}");
 }

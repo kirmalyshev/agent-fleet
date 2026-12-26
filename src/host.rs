@@ -1297,7 +1297,7 @@ impl Host {
         // `first_health` reported at start; the full report once the inventory has had a
         // moment, then every minute.
         let start = tokio::time::Instant::now() + Duration::from_secs(5);
-        let every = Duration::from_secs(crate::stats::HEALTH_EVERY_S as u64);
+        let every = crate::stats::health_every();
         let mut tick = tokio::time::interval_at(start, every);
         let worktree_volume = self.worktree_volume();
         let mut disk: Option<(u64, u64, DateTime<Utc>)> = None;
