@@ -561,15 +561,11 @@ pub async fn unread_hook(
     paths: &Paths,
     hub: Option<&str>,
     token_file: Option<&Path>,
-    here: Here<'_>,
+    project: &str,
+    host: &str,
     input: &str,
     var: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let Here {
-        project,
-        host,
-        config_dir,
-    } = here;
     // Outside Claude Code (a devin wired the same settings) there is no claude to read for.
     if var("CLAUDECODE").is_none_or(|v| v.is_empty()) {
         return None;
@@ -577,6 +573,18 @@ pub async fn unread_hook(
     let input: Value = serde_json::from_str(input).unwrap_or_default();
     if input.get("agent_id").is_some() {
         return None;
+    }
+    // A tmux or Orca pane is told who it is. No tells come by this hook there: only the word of
+    // a command ended for memory.
+    if let Some(agent) = var("AGENT_FLEET_AGENT").filter(|a| !a.is_empty()) {
+        let word = crate::limits::word(&paths.dir, &agent)?;
+        let out = with_context(None, &word.text);
+        word.told();
+        let event = input["hook_event_name"].as_str().unwrap_or_default();
+        return Some(match event {
+            FAILURE_EVENT => named(&out, FAILURE_EVENT),
+            _ => out,
+        });
     }
     let stamp = unread_stamp(paths, &var("HERDR_PANE_ID")?);
     // After a failed tool call Claude Code runs this hook as `PostToolUseFailure`, and takes
@@ -592,7 +600,7 @@ pub async fn unread_hook(
         return None;
     }
     // Read on this machine: a hub that does not answer keeps it from nobody.
-    let ended = crate::limits::word(config_dir, &paths.dir, &agent);
+    let ended = crate::limits::word(&paths.dir, &agent);
     let me = Actor {
         kind: ActorKind::Agent,
         id: agent,
@@ -632,14 +640,6 @@ fn named(out: &str, event: &str) -> String {
     let mut v: Value = serde_json::from_str(out).unwrap_or_default();
     v["hookSpecificOutput"]["hookEventName"] = event.into();
     v.to_string()
-}
-
-/// What `hook unread` is told of where it runs.
-pub struct Here<'a> {
-    pub project: &'a str,
-    pub host: &'a str,
-    /// The machine's fleet.toml, for the numbers of its limits.
-    pub config_dir: Option<&'a Path>,
 }
 
 /// The statusline's own signal: `context_window.used_percentage` at CONTEXT_FULL_PCT or more,
@@ -1322,14 +1322,6 @@ mod tests {
         task.abort();
     }
 
-    fn here() -> Here<'static> {
-        Here {
-            project: "p",
-            host: "h",
-            config_dir: None,
-        }
-    }
-
     #[tokio::test]
     async fn a_hook_outside_claude_code_never_asks_herdr() {
         // A devin wires `hook unread` too (#583): it must cost no herdr call per tool (#593).
@@ -1352,7 +1344,7 @@ mod tests {
         };
         let asked = || tokio::time::timeout(Duration::from_millis(200), herdr.accept());
         assert!(
-            unread_hook(&paths, None, None, here(), "{}", env(false))
+            unread_hook(&paths, None, None, "p", "h", "{}", env(false))
                 .await
                 .is_none()
         );
@@ -1360,14 +1352,14 @@ mod tests {
         // A Claude Code subagent (its input has `agent_id`) never takes the pane agent's tells.
         let sub = r#"{"hook_event_name":"PostToolUse","agent_id":"sub1"}"#;
         assert!(
-            unread_hook(&paths, None, None, here(), sub, env(true))
+            unread_hook(&paths, None, None, "p", "h", sub, env(true))
                 .await
                 .is_none()
         );
         assert!(asked().await.is_err(), "a subagent's tool call asked herdr");
         // Under Claude Code it does ask: the seam reaches herdr.
         let (_, got) = tokio::join!(
-            unread_hook(&paths, None, None, here(), "{}", env(true)),
+            unread_hook(&paths, None, None, "p", "h", "{}", env(true)),
             asked()
         );
         assert!(got.is_ok(), "a claude's tool call never asked herdr");

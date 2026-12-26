@@ -1,10 +1,12 @@
 //! What an agent is told when the kernel ended a command of its own for memory (#2216): the
 //! command itself shows only "Killed" and 137. Read from the agent's slice by the hook that runs
-//! after a tool call: two files, no call of the service manager, nothing where there is no slice.
+//! after a tool call: a few files, no call of the service manager, nothing where there is no slice.
+//! The numbers are the ones in force, not the settings: what the kernel and the line hold.
 
 use std::path::{Path, PathBuf};
 
-use super::{ENDED, GB, Limits, agent_slice, groups};
+use super::{COMMAND_LIMITS, ENDED, GB, agent_slice, groups};
+use crate::platform::SliceMemory;
 
 /// The word for an agent, and what to remember once it is handed over.
 pub(crate) struct Word {
@@ -21,32 +23,34 @@ impl Word {
 }
 
 /// The word for `agent`, when its slice counts a command ended since the last look.
-pub(crate) fn word(config_dir: Option<&Path>, data_dir: &Path, agent: &str) -> Option<Word> {
+pub(crate) fn word(data_dir: &Path, agent: &str) -> Option<Word> {
     // A scratch host's agents are in a group of its own.
-    let (slice, (events, local)) = [false, true].into_iter().find_map(|scratch| {
+    let (slice, memory) = [false, true].into_iter().find_map(|scratch| {
         let slice = agent_slice(scratch, agent);
-        let events = groups::events(&slice)?;
-        Some((slice, events))
+        let memory = groups::slice_memory(&slice)?;
+        Some((slice, memory))
     })?;
-    let limits = super::read(config_dir, crate::platform::memory().total).ok();
-    look(limits.as_ref(), data_dir, &slice, &events, &local)
+    let line = std::fs::read_to_string(data_dir.join(COMMAND_LIMITS)).unwrap_or_default();
+    look(data_dir, &slice, &memory, command_cap(&line))
 }
 
-/// `events` and `local`: the slice's `memory.events` and `memory.events.local`.
-fn look(
-    limits: Option<&Limits>,
-    data_dir: &Path,
-    slice: &str,
-    events: &str,
-    local: &str,
-) -> Option<Word> {
+/// What the line gives each command, when there is one.
+fn command_cap(line: &str) -> Option<u64> {
+    let after = line.split_once("MemoryMax t ")?.1;
+    after.split_whitespace().next()?.parse().ok()
+}
+
+fn look(data_dir: &Path, slice: &str, memory: &SliceMemory, command: Option<u64>) -> Option<Word> {
     let count = |text: &str, key: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')?.parse::<u64>().ok())
             .unwrap_or(0)
     };
     // Every command ended whole, and how often the agent's own limit was what ran out.
-    let now = (count(events, "oom_group_kill"), count(local, "oom"));
+    let now = (
+        count(&memory.events, "oom_group_kill"),
+        count(&memory.local, "oom"),
+    );
     let mark = data_dir.join(format!("{ENDED}{slice}"));
     let had = std::fs::read_to_string(&mark).unwrap_or_default();
     let mut had = had.split_whitespace().map(|n| n.parse().unwrap_or(0));
@@ -63,20 +67,21 @@ fn look(
                     (exit 137), a background one too. Run it smaller or in parts: a retry as it \
                     is ends the same way."
         .to_string();
-    if let Some(l) = limits {
-        let (command, agent, all) = (gb(l.command.memory), gb(l.agent.memory), gb(l.all.memory));
-        text += &match agents_own {
-            0 => format!(
-                " One command may use at most {command} GB, and all agents together {all} GB."
-            ),
-            n if n == ended => {
-                format!(" All your commands together may use at most {agent} GB.")
-            }
-            _ => {
-                format!(" One command may use at most {command} GB, all yours together {agent} GB.")
-            }
-        };
-    }
+    // `memory.max` says `max` where there is no limit.
+    let cap = |text: &str| text.trim().parse::<u64>().ok().map(gb);
+    let (command, agent, all) = (command.map(gb), cap(&memory.max), cap(&memory.all_max));
+    text += &match (agents_own, command, agent, all) {
+        (0, Some(command), _, Some(all)) => {
+            format!(" One command may use at most {command} GB, and all agents together {all} GB.")
+        }
+        (n, _, Some(agent), _) if n == ended => {
+            format!(" All your commands together may use at most {agent} GB.")
+        }
+        (n, Some(command), Some(agent), _) if n > 0 => {
+            format!(" One command may use at most {command} GB, all yours together {agent} GB.")
+        }
+        _ => String::new(),
+    };
     Some(Word {
         text,
         mark,
@@ -95,11 +100,23 @@ fn gb(bytes: u64) -> String {
 mod tests {
     use super::*;
 
+    fn memory(kills: u64, agents_own: u64) -> SliceMemory {
+        SliceMemory {
+            events: format!("low 0\noom 9\noom_kill 40\noom_group_kill {kills}\n"),
+            local: format!("low 0\noom {agents_own}\noom_kill 0\noom_group_kill 0\n"),
+            max: format!("{}\n", 24 * GB),
+            all_max: format!("{}\n", 53 * GB),
+        }
+    }
+
     fn said(dir: &Path, kills: u64, agents_own: u64) -> Option<String> {
-        let limits = super::super::of("[limits]\non = true\n", 64 * GB).unwrap();
-        let events = format!("low 0\noom 9\noom_kill 40\noom_group_kill {kills}\n");
-        let local = format!("low 0\noom {agents_own}\noom_kill 0\noom_group_kill 0\n");
-        let word = look(Some(&limits), dir, "af-s:a.slice", &events, &local)?;
+        let line = format!("MemoryMax t {} MemorySwapMax t 0", 16 * GB);
+        let word = look(
+            dir,
+            "af-s:a.slice",
+            &memory(kills, agents_own),
+            command_cap(&line),
+        )?;
         let text = word.text.clone();
         word.told();
         Some(text)
@@ -111,15 +128,13 @@ mod tests {
         let d = dir.path();
         assert_eq!(said(d, 0, 0), None);
         let command = said(d, 1, 0).unwrap();
-        assert!(
-            command.contains("exit 137") && command.contains("One command may use at most 16 GB")
-        );
+        assert!(command.contains("exit 137"), "{command}");
+        let either = "One command may use at most 16 GB, and all agents together 53 GB.";
+        assert!(command.ends_with(either), "{command}");
         assert_eq!(said(d, 1, 0), None);
         let agents = said(d, 2, 1).unwrap();
-        assert!(
-            agents.ends_with("All your commands together may use at most 24 GB."),
-            "{agents}"
-        );
+        let own = "All your commands together may use at most 24 GB.";
+        assert!(agents.ends_with(own), "{agents}");
         let both = said(d, 4, 2).unwrap();
         assert!(
             both.ends_with("at most 16 GB, all yours together 24 GB."),
@@ -132,15 +147,7 @@ mod tests {
     #[test]
     fn a_word_that_was_not_handed_over_is_said_again() {
         let dir = tempfile::tempdir().unwrap();
-        let look = || {
-            look(
-                None,
-                dir.path(),
-                "af-s:a.slice",
-                "oom_group_kill 1\n",
-                "oom 0\n",
-            )
-        };
+        let look = || look(dir.path(), "af-s:a.slice", &memory(1, 0), None);
         assert!(look().is_some() && look().is_some());
         look().unwrap().told();
         assert!(look().is_none());

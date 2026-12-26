@@ -2551,8 +2551,9 @@ tool-call hook that adds context for the agent, so their tells keep arriving by 
 On an agent with limits (#2216) the same hook reads the `memory.events` and `memory.events.local`
 of the agent's slice, with no call of the service manager: when `oom_group_kill` rose since the
 look before (kept as `ended-<slice>` in the data dir, removed with the agent), it adds that a
-command was ended for memory and which limit can hold it. It needs no hub, and marks the count
-as told only once the text is in its answer: two copies of the hook may both say it.
+command was ended for memory and which limit can hold it, with the numbers in force. It needs no hub, and marks the count
+as told only once the text is in its answer: two copies of the hook may both say it. In a tmux
+or Orca pane (`AGENT_FLEET_AGENT`) this is all the hook does.
 
 ```json
 { "hooks": { "PostToolUse": [ { "hooks": [ { "type": "command",

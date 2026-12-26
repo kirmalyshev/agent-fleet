@@ -271,7 +271,7 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
 pub(crate) mod groups {
     use anyhow::{Result, bail};
 
-    use crate::platform::GroupLimits;
+    use crate::platform::{GroupLimits, SliceMemory};
 
     const NONE: &str = "macOS has no limits for groups of processes";
 
@@ -280,7 +280,7 @@ pub(crate) mod groups {
         ("", "")
     }
 
-    pub(crate) fn events(_slice: &str) -> Option<(String, String)> {
+    pub(crate) fn slice_memory(_slice: &str) -> Option<SliceMemory> {
         None
     }
 
