@@ -55,30 +55,28 @@ case "$1 $2" in "auth status") exit 0 ;; esac
 echo '[]'
 GH
 root sh -c 'cat >/home/u/.local/bin/claude; chmod +x /home/u/.local/bin/claude' <<'CLAUDE'
-#!/bin/sh
+#!/bin/bash
+# On tmux the brief is typed. The coordinator takes its role at its first one and starts an agent.
 case "$*" in
   "auth status") echo '{"loggedIn": true}'; exit 0 ;;
   --version) echo "1.0.0 (stand-in)"; exit 0 ;;
 esac
-case "$*" in *"agent-fleet role me root-coordinator"*)
-  (for i in $(/usr/bin/seq 1 30); do
-      /usr/local/bin/agent-fleet role me root-coordinator && break; /usr/bin/sleep 2
-    done
-    [ -e "$HOME/spawned" ] || {
-      : >"$HOME/spawned"
-      f="$HOME/.config/agent-fleet/fleet.toml"
-      { echo 'max_load_per_core = 1000'; /usr/bin/cat "$f"; } >"$f.new" && /usr/bin/mv "$f.new" "$f"
-      /usr/local/bin/agent-fleet spawn o/r --title "First agent"
-    }
-  ) >>"$HOME/coordinator.log" 2>&1 & ;;
-esac
-box() { printf '%s\n──────────────────────────────\n❯ \n──────────────────────────────\n' "$1"; }
-/usr/bin/stty -echo -icanon
-box ''
-/usr/bin/head -c 1 >/dev/null
-box '✻ Working…'
-/usr/bin/cat >/dev/null
-/usr/bin/sleep 3600
+first() {
+  /usr/local/bin/agent-fleet role me root-coordinator
+  [ -e "$HOME/spawned" ] && return
+  : >"$HOME/spawned"
+  f="$HOME/.config/agent-fleet/fleet.toml"
+  { echo 'max_load_per_core = 1000'; /usr/bin/cat "$f"; } >"$f.new" && /usr/bin/mv "$f.new" "$f"
+  /usr/local/bin/agent-fleet spawn o/r --title "First agent"
+}
+box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
+box
+while IFS= read -r line; do
+  while IFS= read -r -t 0.2 more; do line=$more; done
+  /usr/bin/clear; printf '%s\n' "$line" '✻ Working… (esc to interrupt)'; box
+  case " $* " in *" --name coordinator "*) first >>"$HOME/coordinator.log" 2>&1 & ;; esac
+  /usr/bin/sleep 2; /usr/bin/clear; printf '%s\n' "$line"; box
+done
 CLAUDE
 
 # A repository whose origin reads as GitHub's and is a bare one here.
