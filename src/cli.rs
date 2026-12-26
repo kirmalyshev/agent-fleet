@@ -726,6 +726,11 @@ pub(crate) enum Cmd {
         /// is not read, so over ssh only what the operator gave up goes.
         #[arg(long, requires = "worktree", conflicts_with = "decide")]
         give_up: bool,
+        /// With --give-up: the tree is on this other host. Asks that host through the hub, waits
+        /// for its answer and prints it; the path is that machine's. It judges the asker by the
+        /// same record, and --as counts here.
+        #[arg(long, requires = "give_up", value_name = "HOST")]
+        host: Option<String>,
         /// What to do with real uncommitted changes: delete, keep, or stash.
         #[arg(long)]
         decide: Option<retire::Decide>,

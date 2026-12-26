@@ -143,6 +143,74 @@ pub(crate) async fn keep(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// How long the answer is waited for: the request's own age limit, and the time the host holds
+/// a refusal back.
+const GIVEUP_ANSWER: std::time::Duration = std::time::Duration::from_secs(14 * 60);
+
+/// `retire --worktree <path> --give-up --host <other>`: `giveup.requested`, and its result.
+async fn give_up_there(ctx: &Ctx, on: &str, wt: &str) -> Result<()> {
+    if !std::path::Path::new(wt).is_absolute() {
+        bail!("{wt}: give the full path of the tree on {on}");
+    }
+    // As `sweep`: a shell outside a pane asks as this machine's host.
+    let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"));
+    let by = match ctx.me().await {
+        Ok(a) => a,
+        Err(e) if in_pane => return Err(e),
+        Err(_) => Actor {
+            kind: ActorKind::Host,
+            id: format!("host:{}", ctx.host_name()),
+        },
+    };
+    let body = Known::GiveupRequested(crate::event::GiveupRequested {
+        host: on.into(),
+        path: wt.into(),
+    });
+    let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
+    eprintln!("asked {on}; waiting for its answer");
+    let client = ctx.client()?;
+    let poll = std::time::Duration::from_secs(2);
+    let Some(got) = wait_giveup(|| client.state(), &id, poll, GIVEUP_ANSWER).await? else {
+        bail!("{on} has not answered: is its host agent up? Request {id}");
+    };
+    if got.ok {
+        println!("{}", got.text);
+        return Ok(());
+    }
+    eprintln!("{}", got.text);
+    std::process::exit(1);
+}
+
+/// The answer to the `giveup.requested` `id`, or None after `max`.
+async fn wait_giveup<F, Fut>(
+    state: F,
+    id: &str,
+    poll: std::time::Duration,
+    max: std::time::Duration,
+) -> Result<Option<crate::event::GiveupResult>>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<crate::state::State>>,
+{
+    let started = std::time::Instant::now();
+    loop {
+        // A hub hiccup is retried until the deadline: the request is already written.
+        match state().await {
+            Ok(s) => {
+                if let Some(r) = s.giveups.get(id).and_then(|g| g.result.clone()) {
+                    return Ok(Some(r));
+                }
+                if started.elapsed() >= max {
+                    return Ok(None);
+                }
+            }
+            Err(e) if started.elapsed() >= max => return Err(e),
+            Err(_) => {}
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
 pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
     let Cmd::Retire {
         agent,
@@ -152,6 +220,7 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         pane_only,
         result,
         give_up,
+        host: on,
     } = &ctx.cli.cmd
     else {
         unreachable!()
@@ -160,6 +229,9 @@ pub(crate) async fn retire(ctx: &Ctx) -> Result<()> {
         return retire_result(ctx, id).await;
     }
     if let Some(wt) = worktree {
+        if let Some(on) = on.as_ref().filter(|h| **h != ctx.host_name()) {
+            return give_up_there(ctx, on, wt).await;
+        }
         let state = ctx.state().await?;
         if *give_up {
             let host = ctx.host_name();
@@ -414,4 +486,58 @@ pub(crate) async fn restart(ctx: &Ctx) -> Result<()> {
         bail!("{why}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Actor, Envelope, GiveupRequested, GiveupResult};
+
+    #[tokio::test]
+    async fn a_give_up_asked_of_another_host_waits_for_its_own_answer() {
+        let mut s = crate::state::State::default();
+        let asker = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:a/s/lead".into(),
+        };
+        let asked = Known::GiveupRequested(GiveupRequested {
+            host: "h".into(),
+            path: "/w/a".into(),
+        });
+        let asked = Envelope::new(asker, "p", asked).into_event();
+        let id = asked.id.clone();
+        s.apply(&asked);
+        let none = std::time::Duration::ZERO;
+        let answer = |s: crate::state::State| {
+            let id = id.clone();
+            async move {
+                let state = || std::future::ready(Ok(s.clone()));
+                wait_giveup(state, &id, none, none).await.unwrap()
+            }
+        };
+        assert_eq!(answer(s.clone()).await, None);
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let result = GiveupResult {
+            ok: true,
+            text: "retired".into(),
+        };
+        let mut e = Envelope::new(host, "p", Known::GiveupResult(result.clone())).into_event();
+        e.re = Some(id.clone());
+        s.apply(&e);
+        assert_eq!(answer(s.clone()).await, Some(result.clone()));
+        let reads = std::cell::Cell::new(0);
+        let state = || {
+            reads.set(reads.get() + 1);
+            std::future::ready(match reads.get() {
+                1 => Err(anyhow::anyhow!("no hub")),
+                _ => Ok(s.clone()),
+            })
+        };
+        let long = std::time::Duration::from_secs(60);
+        let got = wait_giveup(state, &id, none, long).await.unwrap();
+        assert_eq!(got, Some(result));
+    }
 }

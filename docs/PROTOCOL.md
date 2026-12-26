@@ -1805,7 +1805,8 @@ directory. The likely maker is the agent whose own name the directory has, else 
 whose name claims it, under its name now. The lead asked is the maker's own, else an up domain
 lead of the repository, else whoever the maker's tells escalate to. A tree carded because nobody
 was there to ask is asked about once somebody is. A tree in use goes on no card: one with something other than a shell
-running in it, or whose `worktree.state` changed in the last hour. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up`,
+running in it, or whose `worktree.state` changed in the last hour. A give-up is carried out with `agent-fleet retire --worktree <path> --give-up` (from another
+machine with `--host <host>`, which writes `giveup.requested` and waits for the answer),
 on the tree's host: `ownerless.json` stands in for the proof that the fleet made the tree. It
 takes the operator's answer, the one asked about the tree, or the root coordinator; the tree must
 still have no owner, have nothing to lose, and run nothing but idle shells untouched for a day, or never typed into since they started.
