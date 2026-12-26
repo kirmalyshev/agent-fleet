@@ -713,6 +713,18 @@ pub async fn list_watched(
 }
 
 impl Listed {
+    /// Takes out the repositories `other` names.
+    pub fn split_off(&mut self, other: impl Fn(&str) -> bool) -> Listed {
+        let (theirs, mine) = std::mem::take(&mut self.results)
+            .into_iter()
+            .partition(|(slug, _)| other(slug));
+        self.results = mine;
+        Listed {
+            results: theirs,
+            unwatched: self.unwatched.clone(),
+        }
+    }
+
     /// `pr_observations`, without an end lookup for a PR that only is not watched: it has not
     /// left the open list.
     pub fn observations(&self, s: &crate::state::State) -> Observed {
@@ -1898,6 +1910,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("abc".into()),
                 behind_since: None,
