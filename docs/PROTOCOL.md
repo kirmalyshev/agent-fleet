@@ -1223,7 +1223,8 @@ outlives its last session and its pane ids keep counting up. A restarted server 
 an old server as closed, before any pane of the new one is detected. On both, a
 terminal or pane gone from the poll is `pane.closed`, and an agent status subscription on it
 ends, as herdr drops a closed pane's: never an agent leaving the pane, which would skip the
-close (the agent's scratch dir goes with a close, #726, #730). A method with no Orca or tmux
+close (the agent's scratch dir goes with a close, #726, #730). A close event alone takes
+nothing: see "A close is proved by its server" below. A method with no Orca or tmux
 equivalent fails as `unknown_method`. On T3 Code (`src/mux/t3code.rs`, [docs/mux-t3code.md](mux-t3code.md))
 the host answers through T3 Code's MCP endpoint: a pane is a T3 thread (its id the host's ledger key,
 which is the launch's `clientRequestId`), its name the `fleet:<name>` title, its `agent_status` the
@@ -1258,6 +1259,14 @@ the sentence, and `doctor` lists it as a `host` finding; nothing is told and no 
   no longer has are marked `agent.down`.
 - `events.subscribe` to `pane.agent_detected` drives `agent.up`, always a birth; `pane.closed`, `pane.exited`
   and `workspace.closed` drive `agent.down`.
+- A close is proved by its server (#2215). The host notes which server listed the agent of each
+  pane: herdr's process at its socket, tmux's server pid and start time, Orca's runtime id, the
+  T3 Code MCP session. A close cleans up (the scratch dir, `retire`) only when that same server
+  still answers and no longer lists the pane. A server that ended, or came back and handed its
+  pane ids out again, one that names no id, and a host that never heard one list the pane prove
+  nothing: the `agent.down` says `gone from herdr` and nothing is removed for it then. Such an
+  agent's scratch dir and tree go later, by the rules for any agent that stays down: the disk
+  sweep, after an hour (`tree::DEAD_AFTER`), or a `retire` by name.
 - The host keeps one state per pane — an agent running, left (the program exited, the shell is
   alive), at its shell after a herdr restart, or nothing. One ordered writer applies every herdr
   report whole before the next begins; every report carries a sequence, so an older inventory,

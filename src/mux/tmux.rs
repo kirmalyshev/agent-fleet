@@ -404,6 +404,19 @@ impl Tmux {
         Ok(rows)
     }
 
+    /// The server's pid and start time: it answers with no session left too.
+    pub(super) async fn server(&self) -> Result<String> {
+        let out = self
+            .run(&["display-message", "-p", "#{pid} #{start_time}"])
+            .await?;
+        Ok(out.trim().to_string())
+    }
+
+    /// Whether the session has `pane`.
+    pub(super) async fn lists(&self, pane: &str) -> Result<bool> {
+        Ok(self.rows().await?.iter().any(|r| r.id == pane))
+    }
+
     async fn screen(&self, pane: &str) -> Result<String> {
         self.run(&["capture-pane", "-p", "-t", pane]).await
     }

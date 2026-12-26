@@ -164,6 +164,21 @@ impl Orca {
     /// `orca <args> --json`'s `result`. A refusal (`ok: false`) or a CLI that never ran is
     /// `NotTaken`: Orca did not act on it.
     async fn run(&self, args: &[&str]) -> Result<Value> {
+        Ok(self.envelope(args).await?["result"].take())
+    }
+
+    /// The id of the Orca runtime that answers, from the envelope of its `status`.
+    pub(super) async fn server(&self) -> Result<String> {
+        let v = self.envelope(&["status"]).await?;
+        v["_meta"]["runtimeId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .context("orca status: no runtime id")
+    }
+
+    /// `run`, with the whole answer.
+    async fn envelope(&self, args: &[&str]) -> Result<Value> {
         let what = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
         let out = tokio::time::timeout(
             CALL_TIMEOUT,
@@ -208,7 +223,7 @@ impl Orca {
                 anyhow::anyhow!(why)
             });
         }
-        Ok(v["result"].clone())
+        Ok(v)
     }
 
     /// Orca's terminals and their agents. A name this host gave wins over the title, which a
