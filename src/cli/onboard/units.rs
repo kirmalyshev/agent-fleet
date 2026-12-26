@@ -163,11 +163,89 @@ pub(super) fn failed(instance: &str) -> Vec<Line> {
         .collect()
 }
 
-/// Whether the tmux server `label` holds a pane.
-fn holds_panes(label: &str) -> bool {
-    let mut c = Command::new("tmux");
-    c.args(["-u", "-L", label, "list-panes", "-a"]);
-    kill::limited_sync(c, LIMIT).is_ok_and(|o| o.status.success() && !o.stdout.is_empty())
+/// Whether tmux's service holds a window, which would end with it.
+#[derive(Debug, PartialEq)]
+enum Windows {
+    Some,
+    None,
+    /// Why it cannot be told. The service stays.
+    NotKnown(String),
+}
+
+/// The words of a unit's line, as [`word`] wrote them.
+fn words(line: &str, exec: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = line.chars();
+    while chars.by_ref().any(|c| c == '"') {
+        let mut word = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => word.extend(chars.next()),
+                c => word.push(c),
+            }
+        }
+        let word = word.replace("%%", "%");
+        out.push(if exec { word.replace("$$", "$") } else { word });
+    }
+    out
+}
+
+/// Asks the server the unit runs, with the program and the `TMUX_TMPDIR` written in it: this
+/// shell's may be others, and would find no server. `active`: what `systemctl` says of the unit.
+fn windows(active: &str, unit: &str) -> Windows {
+    match active {
+        "inactive" | "failed" => return Windows::None,
+        "active" => {}
+        other => return Windows::NotKnown(format!("systemd says it is {other:?}")),
+    }
+    let lines = |key: &'static str| unit.lines().filter_map(move |l| l.strip_prefix(key));
+    let exec = lines("ExecStart=")
+        .flat_map(|l| words(l, true))
+        .collect::<Vec<_>>();
+    let [program, flag, label, ..] = &exec[..] else {
+        return Windows::NotKnown("its unit names no tmux server".into());
+    };
+    let mut c = Command::new(program);
+    c.env_remove("TMUX").env_remove("TMUX_TMPDIR");
+    let env = lines("Environment=").flat_map(|l| words(l, false));
+    if let Some(dir) = env
+        .filter_map(|v| v.strip_prefix("TMUX_TMPDIR=").map(str::to_string))
+        .last()
+    {
+        c.env("TMUX_TMPDIR", dir);
+    }
+    c.args(["-u", flag, label, "list-panes", "-a"]);
+    match kill::limited_sync(c, LIMIT) {
+        Ok(o) if o.status.success() && o.stdout.is_empty() => Windows::None,
+        Ok(o) if o.status.success() => Windows::Some,
+        Ok(o) => Windows::NotKnown(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        Err(e) => Windows::NotKnown(format!("{e:#}")),
+    }
+}
+
+/// What `systemctl` says of `name`: `active`, `inactive`, `failed`, …; empty when it says nothing.
+fn active(name: &str) -> String {
+    let mut c = Command::new("systemctl");
+    c.args(["--user", "is-active", name]);
+    kill::limited_sync(c, LIMIT)
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Why tmux's service `name` stays, if it does.
+fn kept(name: &str, file: &Path) -> Option<String> {
+    let unit = std::fs::read_to_string(file).unwrap_or_default();
+    match windows(&active(name), &unit) {
+        Windows::None => None,
+        Windows::Some => Some(
+            "tmux still has windows, which would end with it; close them and run this again".into(),
+        ),
+        Windows::NotKnown(why) => Some(format!(
+            "whether tmux has windows is not known ({why}); when none are left, run `systemctl \
+             --user disable --now {name}`"
+        )),
+    }
 }
 
 /// Takes away the services on record that are still as `setup` wrote them; says what stays.
@@ -187,11 +265,8 @@ pub(super) fn remove(data_dir: &Path, instance: &str, say: impl Fn(Line)) -> Res
                 "left {}: it was changed since setup wrote it",
                 wrote.file.display()
             )));
-        } else if role == "tmux" && holds_panes(&format!("agent-fleet-{instance}")) {
-            say(note(format!(
-                "left the service {name}: tmux still has windows, which would end with it; close \
-                 them and run this again"
-            )));
+        } else if let Some(why) = (role == "tmux").then(|| kept(&name, &wrote.file)).flatten() {
+            say(note(format!("left the service {name}: {why}")));
         } else {
             systemctl(&["disable", "--now", &name])?;
             std::fs::remove_file(&wrote.file)
@@ -405,6 +480,44 @@ mod tests {
         assert_eq!(set("/srv/tmux"), Ok(Some("/srv/tmux".into())));
         assert_eq!(set("/tmp/x"), Err("/tmp/x".into()));
         assert_eq!(set("/run/user/1000"), Err("/run/user/1000".into()));
+    }
+
+    #[test]
+    fn a_tmux_that_does_not_answer_is_not_one_without_windows() {
+        let d = tempfile::tempdir().unwrap();
+        let tmux = d.path().join("tmux");
+        // Answers only for the folder in its unit, as a server does.
+        std::fs::write(
+            &tmux,
+            "#!/bin/sh\n[ \"$TMUX_TMPDIR\" = /srv/%$ ] || { echo no server >&2; exit 1; }\n\
+             echo %1\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let unit = |env: &str| {
+            let u = Unit {
+                role: "tmux",
+                command: vec![tmux.to_str().unwrap().into(), "-L".into(), "s".into()],
+                env: vec![("TMUX_TMPDIR".into(), env.into())],
+            };
+            text("default", &u).unwrap()
+        };
+        assert_eq!(windows("active", &unit("/srv/%$")), Windows::Some);
+        let other = windows("active", &unit("/srv/other"));
+        assert_eq!(other, Windows::NotKnown("no server".into()));
+        for unsaid in ["", "activating"] {
+            assert!(matches!(
+                windows(unsaid, &unit("/srv/%$")),
+                Windows::NotKnown(_)
+            ));
+        }
+        assert_eq!(windows("inactive", &unit("/srv/other")), Windows::None);
+        std::fs::remove_file(&tmux).unwrap();
+        assert!(matches!(
+            windows("active", &unit("/srv/%$")),
+            Windows::NotKnown(_)
+        ));
     }
 
     #[test]

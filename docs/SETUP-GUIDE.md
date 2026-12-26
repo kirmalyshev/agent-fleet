@@ -105,8 +105,9 @@ Other flags:
 
 Only for a new fleet on Linux, and only if the person wants it. Tell them what becomes a service (a
 program that starts by itself, also after a restart): the hub, the host and, with tmux, tmux itself.
-With it, all of their services start with the computer too. After their yes, add `--service --agreed services` to the setup command of step 2. With herdr the
-agents do not come back whole yet: one that herdr brings back runs without the fleet's settings.
+With it, all of their services start with the computer too. After their yes, add `--service --agreed
+services` to the setup command of step 2. With herdr the agents do not come back whole yet: one that
+herdr brings back runs without the fleet's settings.
 
 A fleet that already runs cannot be moved to services yet: setup says so and changes nothing.
 

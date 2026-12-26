@@ -180,6 +180,21 @@ for agent in $(user "agent-fleet ps" | grep -o 's-first-agent' | head -1); do
 done
 user 'tmux -L agent-fleet-default kill-window -a -t fleet 2>/dev/null; tmux -L agent-fleet-default kill-window -t fleet 2>/dev/null' || true
 sleep 70
+
+echo "== --remove with the hub down and a window of the person's"
+user 'tmux -L agent-fleet-default new-window -d -t fleet -n mine 2>/dev/null ||
+  tmux -L agent-fleet-default new-session -d -s fleet -n mine'
+user 'systemctl --user stop agent-fleet-hub'
+# Another folder than the unit's: the server is asked where the unit has it.
+user 'mkdir -p other && TMUX_TMPDIR=$HOME/other agent-fleet setup --remove </dev/null' >"$out" ||
+  { cat "$out"; fail "--remove failed"; }
+cat "$out"
+grep -q "left the service agent-fleet-tmux.service" "$out" || fail "--remove did not say it left tmux"
+user 'systemctl --user is-active -q agent-fleet-tmux' || fail "tmux's service ended"
+user 'tmux -L agent-fleet-default list-windows -a -F "#{window_name}"' | grep -qx mine ||
+  fail "the window is gone"
+user 'tmux -L agent-fleet-default kill-window -a -t fleet 2>/dev/null; tmux -L agent-fleet-default kill-window -t fleet' || true
+
 user 'agent-fleet setup --remove </dev/null' >"$out" || { cat "$out"; fail "--remove failed"; }
 cat "$out"
 for unit in $units; do
