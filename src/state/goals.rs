@@ -1086,10 +1086,21 @@ impl State {
         if let Some((id, _)) = own {
             return Some((id, true));
         }
-        let tasks = self.given_work.get(given)?.agents.values();
-        tasks
-            .flat_map(|linked| &linked.tasks)
-            .find_map(|t| self.goal_of(self.tasks.get(t)?))
+        let linked = self.given_work.get(given)?.agents.values();
+        let tasks = || {
+            let ids = linked.clone().flat_map(|l| &l.tasks);
+            ids.filter_map(|t| self.tasks.get(t))
+        };
+        // Where the text has open tasks, only they say it: a finished one stays behind as
+        // history, under a goal the text may have left.
+        let open = tasks().any(|t| !t.state().is_terminal());
+        let kept = |goal: &&str| {
+            (self.goals.get(*goal)).is_some_and(|g| !matches!(g.phase, GoalPhase::Dropped { .. }))
+        };
+        tasks()
+            .filter(|t| !open || !t.state().is_terminal())
+            .filter_map(|t| self.goal_of(t))
+            .find(kept)
             .map(|goal| (goal, false))
     }
 

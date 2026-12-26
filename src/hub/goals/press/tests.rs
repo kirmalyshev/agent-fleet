@@ -574,5 +574,12 @@ fn a_text_with_a_finished_task_still_moves() {
         assert_eq!(under(&h, "task:p/2").as_deref(), Some("goal:b"));
         assert_eq!(under(&h, "task:p/1").as_deref(), Some("goal:a"));
         assert!(h.state.goals["goal:a"].phase().ended());
+        // The finished task stays behind: the sent text is under where its open one is.
+        assert_eq!(h.state.goal_of_given("given"), Some(("goal:b", false)));
+        press(&mut h, "p2", now(), moved(json!("none"))).unwrap();
+        assert_eq!(under(&h, "task:p/2"), None);
+        assert_eq!(h.state.goal_of_given("given"), None);
+        press(&mut h, "p3", now(), moved(json!({"goal": "goal:b"}))).unwrap();
+        assert_eq!(h.state.goal_of_given("given"), Some(("goal:b", false)));
     }
 }
