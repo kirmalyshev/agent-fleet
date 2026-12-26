@@ -977,6 +977,7 @@ async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
                 .lines()
                 .filter(|l| l.starts_with("removed") || l.starts_with("freed"))
             {
+                let l = crate::cmdline::without_userinfo(l);
                 eprintln!("agent-fleet host: sweep: {l}");
             }
             if !o.status.success() {
@@ -984,7 +985,7 @@ async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
                     "agent-fleet host: sweep {:?} exited {}: {}",
                     cfg.run,
                     o.status,
-                    String::from_utf8_lossy(&o.stderr).trim()
+                    crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
                 );
             }
         }
@@ -1284,7 +1285,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     {
         let flag = seen.checking.clone();
         let (h, s2, co) = (host.clone(), s.clone(), checkouts.clone());
-        let gh = crate::forge::github::bin();
+        let gh = crate::forge::program();
         tokio::spawn(async move {
             close_ended(&h, &s2, &co, &gh, now).await;
             flag.store(false, Ordering::SeqCst);
@@ -1323,7 +1324,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             let seats = free.min(1);
             match crate::cmdline::this_exe() {
                 Ok(exe) => {
-                    let gh = crate::forge::github::bin();
+                    let gh = crate::forge::program();
                     queue(s, q, seats, &dir, seen, &Bins { exe, gh }, now).await;
                 }
                 Err(e) => eprintln!("agent-fleet host: queue: no own binary to spawn with: {e}"),
@@ -2219,6 +2220,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: vec!["o/p".into()],
+                numbers_apart: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,
@@ -2303,6 +2305,7 @@ mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

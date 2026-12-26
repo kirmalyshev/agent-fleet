@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::agent_id::short;
 use crate::event::{Level, TokenGap};
+use crate::prices::{Cost, Table};
 use crate::state::{State, TokenCount};
 
 /// The task rows printed; `--json` has them all.
@@ -22,6 +23,9 @@ pub struct Sum {
     pub output: u64,
     /// Why the sum is partial; empty when it is whole.
     pub partial: BTreeSet<&'static str>,
+    /// The list price of these counts; absent where no price was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<Cost>,
 }
 
 const NO_COUNTS: &str = "a program that tells no counts did some of the work";
@@ -30,6 +34,13 @@ const ABSENT: &str = "a program does not tell one of the four counts";
 
 impl Sum {
     fn add(&mut self, c: &TokenCount) {
+        self.count(c, None)
+    }
+
+    fn count(&mut self, c: &TokenCount, prices: Option<&Table>) {
+        if let Some(table) = prices {
+            self.cost.get_or_insert_default().add(c, table);
+        }
         for (to, n) in [
             (&mut self.input, c.input),
             (&mut self.cache_write, c.cache_write),
@@ -52,6 +63,21 @@ impl Sum {
                 TokenGap::Unread => UNREAD,
             });
         }
+    }
+
+    fn merge(&mut self, other: &Sum) {
+        if let Some(cost) = &other.cost {
+            self.cost.get_or_insert_default().merge(cost);
+        }
+        for (to, n) in [
+            (&mut self.input, other.input),
+            (&mut self.cache_write, other.cache_write),
+            (&mut self.cache_read, other.cache_read),
+            (&mut self.output, other.output),
+        ] {
+            *to = to.saturating_add(n);
+        }
+        self.partial.extend(&other.partial);
     }
 
     pub fn all_input(&self) -> u64 {
@@ -101,14 +127,258 @@ pub struct Report {
     /// Largest team output first. A lead's row holds the rows of the leads under it.
     pub leads: Vec<LeadRow>,
     pub days: Vec<DayRow>,
+    /// The day the price table was read; absent while nothing counted can be priced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priced_on: Option<String>,
 }
 
-/// The counts of the `days` days that end at `today`.
-pub fn report(state: &State, today: NaiveDate, days: u64) -> Report {
-    let start = today
+/// The days a task's number on the board counts, and a lead's (`view`).
+const BOARD_TASK_DAYS: u64 = crate::state::TOKEN_DAYS as u64;
+pub const BOARD_TEAM_DAYS: u64 = 7;
+/// The rows of the Stats card's two lists.
+const CARD_TASKS: usize = 5;
+const CARD_LEADS: usize = 10;
+/// The colours the card has; the models past them are one, `other`.
+const CARD_MODELS: usize = 7;
+
+/// A sum as the board draws it. A count is absent where it is unknown: a partial sum of nothing.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Shown {
+    pub output: Option<u64>,
+    /// All input: new, written to the cache and read from it.
+    pub input: Option<u64>,
+    /// Why the true numbers are higher; empty when these are whole.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub partial: BTreeSet<&'static str>,
+}
+
+impl Shown {
+    fn of(s: &Sum) -> Self {
+        let known = |n: u64| (n > 0 || s.partial.is_empty()).then_some(n);
+        Self {
+            output: known(s.output),
+            input: known(s.all_input()),
+            partial: s.partial.clone(),
+        }
+    }
+}
+
+impl Sum {
+    /// Nothing spent and nothing missed.
+    fn is_nothing(&self) -> bool {
+        self.output == 0 && self.all_input() == 0 && self.partial.is_empty()
+    }
+}
+
+/// The numbers `/board` carries: of each task it sends, and of each lead with its team.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OnBoard {
+    pub tasks: BTreeMap<String, Shown>,
+    /// Over the last `team_days` days.
+    pub teams: BTreeMap<String, Shown>,
+    pub team_days: u64,
+}
+
+/// `None` when nothing is counted: the board is then as it was.
+pub fn on_board<T>(state: &State, today: NaiveDate, sent: &BTreeMap<String, T>) -> Option<OnBoard> {
+    if state.tokens.days.is_empty() {
+        return None;
+    }
+    // Built with every `/board`: only the tasks sent are summed, with no chain and no lead.
+    let mut tasks: BTreeMap<&str, Sum> = BTreeMap::new();
+    for entries in state.tokens.days.range(since(today, BOARD_TASK_DAYS)..) {
+        for e in entries.1 {
+            if let Some(t) = e.task.as_deref().filter(|t| sent.contains_key(*t)) {
+                let sum = tasks.entry(t).or_default();
+                sum.gaps(&e.gaps);
+                e.models.iter().for_each(|c| sum.add(c));
+            }
+        }
+    }
+    let mut agents: BTreeMap<&str, Sum> = BTreeMap::new();
+    for entries in state.tokens.days.range(since(today, BOARD_TEAM_DAYS)..) {
+        for e in entries.1 {
+            let sum = agents.entry(&e.agent).or_default();
+            sum.gaps(&e.gaps);
+            e.models.iter().for_each(|c| sum.add(c));
+        }
+    }
+    let tasks = tasks.into_iter().filter(|(_, s)| !s.is_nothing());
+    let teams = leads(state, &agents).into_iter();
+    let teams = teams.filter(|l| !l.sum.is_nothing());
+    Some(OnBoard {
+        tasks: tasks
+            .map(|(id, s)| (id.to_string(), Shown::of(&s)))
+            .collect(),
+        teams: teams.map(|l| (l.lead, Shown::of(&l.sum))).collect(),
+        team_days: BOARD_TEAM_DAYS,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardRow {
+    pub id: String,
+    pub name: String,
+    #[serde(flatten)]
+    pub sum: Shown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardModel {
+    pub model: String,
+    pub output: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardDay {
+    pub day: NaiveDate,
+    /// Output by model, in the order of `Card::models`.
+    pub output: Vec<u64>,
+}
+
+/// `GET /tokens`: the Stats card.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Card {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub total: Shown,
+    /// Largest output first.
+    pub models: Vec<CardModel>,
+    pub days: Vec<CardDay>,
+    pub leads: Vec<CardRow>,
+    pub tasks: Vec<CardRow>,
+}
+
+/// `None` when nothing is counted in these days.
+pub fn card(state: &State, today: NaiveDate, days: u64) -> Option<Card> {
+    let r = report(state, today, days, None);
+    let (from, to) = (r.from?, r.to?);
+    let mut models: BTreeMap<&str, u64> = BTreeMap::new();
+    for d in &r.days {
+        let n = models.entry(&d.model).or_default();
+        *n = n.saturating_add(d.sum.output);
+    }
+    let mut models: Vec<CardModel> = models
+        .into_iter()
+        .map(|(model, output)| CardModel {
+            model: model.to_string(),
+            output,
+        })
+        .collect();
+    models.sort_by_key(|m| std::cmp::Reverse(m.output));
+    let mut by_day: BTreeMap<NaiveDate, Vec<u64>> = BTreeMap::new();
+    for d in &r.days {
+        let row = by_day.entry(d.day).or_insert_with(|| vec![0; models.len()]);
+        if let Some(i) = models.iter().position(|m| m.model == d.model) {
+            row[i] = d.sum.output;
+        }
+    }
+    if models.len() > CARD_MODELS {
+        let rest = models.split_off(CARD_MODELS - 1);
+        models.push(CardModel {
+            model: "other".into(),
+            output: rest.iter().map(|m| m.output).fold(0, u64::saturating_add),
+        });
+        for row in by_day.values_mut() {
+            let rest = row.split_off(CARD_MODELS - 1);
+            row.push(rest.into_iter().fold(0, u64::saturating_add));
+        }
+    }
+    let leads = r.leads.iter().filter(|l| !l.sum.is_nothing());
+    let tasks = r.tasks.iter().filter(|t| !t.sum.is_nothing());
+    Some(Card {
+        from,
+        to,
+        total: Shown::of(&r.total),
+        days: by_day
+            .into_iter()
+            .map(|(day, output)| CardDay { day, output })
+            .collect(),
+        leads: leads
+            .take(CARD_LEADS)
+            .map(|l| CardRow {
+                id: l.lead.clone(),
+                name: short(&l.lead).to_string(),
+                sum: Shown::of(&l.sum),
+            })
+            .collect(),
+        tasks: tasks
+            .take(CARD_TASKS)
+            .map(|t| {
+                let code = t.task.strip_prefix("task:").unwrap_or(&t.task);
+                CardRow {
+                    id: t.task.clone(),
+                    name: format!("{code} {}", t.title).trim_end().to_string(),
+                    sum: Shown::of(&t.sum),
+                }
+            })
+            .collect(),
+        models,
+    })
+}
+
+/// The first day of the `days` that end at `today`.
+fn since(today: NaiveDate, days: u64) -> NaiveDate {
+    today
         .checked_sub_days(Days::new(days.saturating_sub(1)))
-        .unwrap_or(NaiveDate::MIN);
+        .unwrap_or(NaiveDate::MIN)
+}
+
+/// Each lead with its team, of what each agent spent; largest team output first. One walk up
+/// each agent's chain: the cost grows with the agents and their depth, not with the leads.
+fn leads(state: &State, agents: &BTreeMap<&str, Sum>) -> Vec<LeadRow> {
+    // A lead is one of a lead level, or one that an agent that spent stands under.
+    let chains: Vec<(&str, &Sum, Vec<&str>)> = agents
+        .iter()
+        .map(|(&a, s)| (a, s, state.chain(a)))
+        .collect();
+    let row = |lead: &str| LeadRow {
+        lead: lead.to_string(),
+        agents: 0,
+        own_output: agents.get(lead).map_or(0, |s| s.output),
+        sum: Sum::default(),
+    };
+    let mut rows: BTreeMap<&str, LeadRow> = BTreeMap::new();
+    for &lead in chains.iter().flat_map(|(_, _, chain)| chain) {
+        rows.entry(lead).or_insert_with(|| row(lead));
+    }
+    for &a in agents.keys() {
+        let role = state.roles.get(a);
+        if role.is_some_and(|r| r.level != Level::Implementer) {
+            rows.entry(a).or_insert_with(|| row(a));
+        }
+    }
+    for (a, s, chain) in &chains {
+        for &lead in chain {
+            if let Some(row) = rows.get_mut(lead) {
+                row.agents += usize::from(lead != *a);
+                row.sum.merge(s);
+            }
+        }
+        // A lead's own spending is in its row once.
+        if !chain.contains(a)
+            && let Some(row) = rows.get_mut(a)
+        {
+            row.sum.merge(s);
+        }
+    }
+    let mut rows: Vec<LeadRow> = rows.into_values().collect();
+    rows.sort_by_key(|l| std::cmp::Reverse(l.sum.output));
+    rows
+}
+
+/// The counts of the `days` days that end at `today`, with their price when `prices` is given
+/// and a writer has said of any of them what a price needs: before that there is none to show.
+pub fn report(state: &State, today: NaiveDate, days: u64, prices: Option<&Table>) -> Report {
+    let start = since(today, days);
     let mut r = Report::default();
+    let can_price = state.tokens.days.range(start..).any(|(_, entries)| {
+        entries
+            .iter()
+            .any(|e| e.models.iter().any(|c| c.billing.is_some()))
+    });
+    let prices = prices.filter(|_| can_price);
+    r.priced_on = prices.map(|p| p.read.clone());
     let mut tasks: BTreeMap<&str, Sum> = BTreeMap::new();
     let mut agents: BTreeMap<&str, Sum> = BTreeMap::new();
     let mut models: BTreeMap<(NaiveDate, &str), Sum> = BTreeMap::new();
@@ -123,12 +393,12 @@ pub fn report(state: &State, today: NaiveDate, days: u64) -> Report {
             let agent = agents.entry(&e.agent).or_default();
             for s in [task, agent, &mut r.total] {
                 s.gaps(&e.gaps);
-                e.models.iter().for_each(|c| s.add(c));
+                e.models.iter().for_each(|c| s.count(c, prices));
             }
             for c in &e.models {
                 let s = models.entry((day, &c.model)).or_default();
                 s.gaps(&e.gaps);
-                s.add(c);
+                s.count(c, prices);
             }
         }
     }
@@ -143,39 +413,7 @@ pub fn report(state: &State, today: NaiveDate, days: u64) -> Report {
         .collect();
     r.tasks.sort_by_key(|t| std::cmp::Reverse(t.sum.output));
 
-    // A lead is one of a lead level, or one that an agent that spent stands under.
-    let chains: BTreeMap<&str, Vec<&str>> = agents.keys().map(|&a| (a, state.chain(a))).collect();
-    let mut leads: BTreeSet<&str> = chains.values().flatten().copied().collect();
-    leads.extend(agents.keys().filter(|a| {
-        state
-            .roles
-            .get(**a)
-            .is_some_and(|r| r.level != Level::Implementer)
-    }));
-    r.leads = leads
-        .into_iter()
-        .map(|lead| {
-            let mut row = LeadRow {
-                lead: lead.to_string(),
-                agents: 0,
-                own_output: agents.get(lead).map_or(0, |s| s.output),
-                sum: Sum::default(),
-            };
-            for (&a, s) in &agents {
-                let under = chains[a].contains(&lead);
-                if under || a == lead {
-                    row.agents += usize::from(under && a != lead);
-                    row.sum.input = row.sum.input.saturating_add(s.input);
-                    row.sum.cache_write = row.sum.cache_write.saturating_add(s.cache_write);
-                    row.sum.cache_read = row.sum.cache_read.saturating_add(s.cache_read);
-                    row.sum.output = row.sum.output.saturating_add(s.output);
-                    row.sum.partial.extend(&s.partial);
-                }
-            }
-            row
-        })
-        .collect();
-    r.leads.sort_by_key(|l| std::cmp::Reverse(l.sum.output));
+    r.leads = leads(state, &agents);
 
     r.days = models
         .into_iter()
@@ -207,7 +445,10 @@ pub fn render(r: &Report, parts: bool) -> String {
     } else {
         ["output", "all input"].as_slice()
     };
-    let head: String = head.iter().map(|h| format!("{h:>12}")).collect();
+    let mut head: String = head.iter().map(|h| format!("{h:>12}")).collect();
+    if r.priced_on.is_some() {
+        head += &format!("{:>20}", "list price");
+    }
     let nums = |s: &Sum| -> String {
         let n = if parts {
             vec![s.output, s.input, s.cache_write, s.cache_read]
@@ -216,7 +457,14 @@ pub fn render(r: &Report, parts: bool) -> String {
         };
         let mark = if s.partial.is_empty() { "" } else { " *" };
         let n: String = n.iter().map(|&n| format!("{:>12}", count(n))).collect();
-        format!("{n}{mark}")
+        let price = match (&r.priced_on, &s.cost) {
+            (Some(_), Some(c)) => format!("{:>20}", c.words(!s.partial.is_empty())),
+            // No counts at all: nothing was spent only where nothing is missing.
+            (Some(_), None) if s.partial.is_empty() => format!("{:>20}", "$0.00"),
+            (Some(_), None) => format!("{:>20}", Cost::default().words(true)),
+            (None, _) => String::new(),
+        };
+        format!("{n}{price}{mark}")
     };
     let mut out = format!("tokens, {from} to {to} (UTC)\n\n");
     out += &format!("{:<34}{head}\n", "all");
@@ -252,6 +500,28 @@ pub fn render(r: &Report, parts: bool) -> String {
         out += &format!("{name:<34}{}\n", nums(&d.sum));
     }
 
+    if let (Some(on), Some(cost)) = (&r.priced_on, &r.total.cost) {
+        out += &format!(
+            "\nlist price as read on {on}, not a bill: a subscription does not pay by token.\n"
+        );
+        if !cost.short.is_empty() {
+            out += "not in the price:\n";
+            for why in &cost.short {
+                out += &format!("  {why}\n");
+            }
+        }
+        for model in &cost.unknown_models {
+            out += &format!("  no price for {model}\n");
+        }
+        if cost.off_list > 0 {
+            let why: Vec<&str> = cost.off_list_why.iter().map(String::as_str).collect();
+            out += &format!(
+                "{} tokens not at list price: {}\n",
+                count(cost.off_list),
+                why.join(", ")
+            );
+        }
+    }
     if !r.total.partial.is_empty() {
         out += "\n* partial, the true number is higher:\n";
         for why in &r.total.partial {
@@ -278,6 +548,7 @@ mod tests {
                 cache_write: Some(2),
                 cache_read: Some(3),
                 output: Some(output),
+                billing: None,
             }],
             gaps: Default::default(),
         }
@@ -316,7 +587,7 @@ mod tests {
             ],
         );
 
-        let all = report(&s, day(9), 30);
+        let all = report(&s, day(9), 30, None);
         assert_eq!((all.total.output, all.total.all_input()), (115, 24));
         assert_eq!(all.no_task.output, 5);
         assert_eq!(all.tasks[0].task, "task:p/1");
@@ -342,7 +613,7 @@ mod tests {
         assert_eq!(all.days.len(), 2);
 
         // The window drops the first day.
-        assert_eq!(report(&s, day(9), 7).total.output, 15);
+        assert_eq!(report(&s, day(9), 7, None).total.output, 15);
         let text = render(&all, false);
         assert!(
             text.contains("* partial") && text.contains(NO_COUNTS),
@@ -351,5 +622,65 @@ mod tests {
         assert!(render(&all, true).contains("cache read"));
         assert_eq!(count(999_949), "999.9k");
         assert_eq!(count(999_950), "1.0M");
+    }
+
+    /// Before any writer says what a price needs, `stats` has no price at all.
+    #[test]
+    fn a_price_is_shown_only_once_a_count_can_have_one() {
+        let day = NaiveDate::from_ymd_opt(2026, 3, 9).unwrap();
+        let table = Table::load(None).unwrap();
+        let mut s = State::default();
+        let mut old = entry("agent:h/s/w", Some("task:p/1"), 1_000_000);
+        old.models[0].model = "claude-opus-5-6".into();
+        s.tokens.days.insert(day, vec![old.clone()]);
+        let r = report(&s, day, 7, Some(&table));
+        assert_eq!((&r.priced_on, &r.total.cost), (&None, &None));
+        assert!(!render(&r, false).contains("price"));
+
+        let mut new = entry("agent:h/s/w", Some("task:p/2"), 1_000_000);
+        new.models[0].model = "claude-opus-5-6".into();
+        new.models[0].billing = Some(crate::state::Billing {
+            cache_write_long: Some(0),
+            ..Default::default()
+        });
+        // Work only of a program that tells no counts: a gap, and no model.
+        let mut blind = entry("agent:h/s/w", Some("task:p/3"), 0);
+        blind.models.clear();
+        blind.gaps.insert(TokenGap::Program);
+        s.tokens.days.insert(day, vec![old, new, blind]);
+        let text = render(&report(&s, day, 7, Some(&table)), false);
+        let line = |name: &str| text.lines().find(|l| l.starts_with(name)).unwrap();
+        assert!(line("p/1").contains("price unknown"), "{text}");
+        assert!(line("p/3").contains("price unknown"), "{text}");
+        assert!(line("p/2").contains("$20.00"), "{text}");
+        assert!(line("  total").contains("at least $20.00"), "{text}");
+        assert!(text.contains(&table.read), "{text}");
+        assert!(text.contains("counted before prices were"), "{text}");
+    }
+
+    #[test]
+    fn what_the_board_draws_says_unknown_and_not_zero() {
+        let day = NaiveDate::from_ymd_opt(2026, 3, 9).unwrap();
+        let mut s = State::default();
+        let mut blind = entry("agent:h/s/w", Some("task:p/2"), 0);
+        blind.models.clear();
+        blind.gaps.insert(TokenGap::Program);
+        let rows = vec![entry("agent:h/s/w", Some("task:p/1"), 100), blind];
+        s.tokens.days.insert(day, rows);
+
+        let sent: BTreeMap<String, ()> = [("task:p/2".to_string(), ())].into();
+        let board = on_board(&s, day, &sent).unwrap();
+        assert_eq!(board.tasks.len(), 1, "only the tasks sent");
+        let blind = &board.tasks["task:p/2"];
+        assert_eq!((blind.output, blind.input), (None, None));
+        assert_eq!(blind.partial, BTreeSet::from([NO_COUNTS]));
+
+        let card = card(&s, day, 7).unwrap();
+        assert_eq!((card.total.output, card.total.input), (Some(100), Some(6)));
+        assert_eq!(card.models[0].output, 100);
+        assert_eq!(card.days[0].output, [100]);
+        assert_eq!(card.tasks[0].name, "p/1");
+        assert!(super::card(&State::default(), day, 7).is_none());
+        assert!(on_board(&State::default(), day, &sent).is_none());
     }
 }

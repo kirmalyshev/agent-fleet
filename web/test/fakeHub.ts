@@ -6,6 +6,7 @@ import type {AddressInfo} from 'node:net';
 import type {Board} from '../src/board.ts';
 import type {Item} from '../src/inbox.ts';
 import {BOARD} from './fixture.ts';
+import {fontAt} from './fontFiles.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
@@ -87,6 +88,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
   const posts: Record<string, unknown>[] = [];
   const delivered: {ask: string; answer: string}[] = [];
   const tasks: {press: string; text: string}[] = [];
+  const retaken: string[] = [];
+  let refusesRetake = false;
   const given: NonNullable<Board['given']> = {coordinator: 'agent:studio/acme/coordinator', sent: []};
   const timers = new Set<NodeJS.Timeout>();
   const csp = read('../../src/board-csp.txt');
@@ -115,6 +118,9 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       const page = read('../../src/board-next.html');
       return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(loads ? page.replace('__BOARD_PAGE__', loads) : page);
     }
+    if (path === '/board/late.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(read('../../src/board-late.js'));
+    const font = fontAt(path);
+    if (font) return reply.writeHead(200, {'content-type': 'font/woff2'}).end(font);
     if (path === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(read('../../src/board-term.js'));
     if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
     if (path.startsWith('/asks/')) return reply.writeHead(200, {'content-type': 'image/svg+xml'}).end(PICTURE);
@@ -149,6 +155,15 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       // Taken, and the reply lost on the way back.
       if (isReplyLost) return request.socket.destroy();
       return json(200, {id: given.sent[0].id, duplicate: false});
+    }
+    if (path === '/board/retake') {
+      if (refusesRetake) return json(409, {error: 'neither the asker, its lead nor a coordinator is up to ask again'});
+      const answer = given.chats?.answered.find(a => a.ask === body.ask);
+      if (!answer) return json(400, {error: `${body.ask} has no answer from a chat`});
+      retaken.push(answer.ask);
+      given.chats!.answered = [];
+      version += 1;
+      return json(200, {});
     }
     if (path === '/board/dismiss') {
       if (!given.sent.some(g => g.id === body.id)) return json(400, {error: `no sent task ${body.id}`});
@@ -188,6 +203,10 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       deliver(id, find(id).pending!.held);
     },
     tasks,
+    retaken,
+    refuseRetake() {
+      refusesRetake = true;
+    },
     /** The hub serves page `name` from now on; `copy` is what a load then gets, if not that. */
     page(name: string | null, copy = name) {
       serves = name;

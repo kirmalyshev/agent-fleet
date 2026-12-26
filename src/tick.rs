@@ -1087,7 +1087,7 @@ pub async fn pr_end_loop(host: std::sync::Arc<crate::host::Host>) {
     loop {
         tokio::time::sleep(wait).await;
         let Ok(view) = host.view() else { continue };
-        let gh = crate::forge::github::bin();
+        let gh = crate::forge::program();
         let Ok(ended) = pr_end_pass(&gh, &host.cfg, &view.state).await else {
             continue;
         };
@@ -1110,6 +1110,7 @@ pub async fn run_probe(command: &str) -> Result<Option<String>> {
     if !out.status.success() {
         let stderr = one_line(&String::from_utf8_lossy(&out.stderr));
         if !stderr.is_empty() {
+            let stderr = crate::cmdline::without_userinfo(&stderr);
             eprintln!("agent-fleet: tick: probe failed: {stderr}");
         }
         return Ok(None);
@@ -1952,6 +1953,7 @@ mod tests {
             config_dir: Some(dir.path().to_path_buf()),
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act: false,

@@ -17,7 +17,7 @@ use super::screen::{
     prompt_glyph_shows,
 };
 use super::start::{BeforeBrief, Coordinator, Setup, Start};
-use super::{Commands, Compaction, Offer, OneShot, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 
 /// The programs shipped as files: `(kind, text)`.
 const SHIPPED: [(&str, &str); 2] = [
@@ -72,6 +72,8 @@ const CAREFUL: Program = Program {
     process: "",
     offered: Offer::No,
     queues_input: false,
+    takes_in: false,
+    token_log: TokenLog::No,
     compaction: Compaction::Before,
     cache_dir: None,
     ends_turn_with: None,
@@ -98,6 +100,7 @@ const CAREFUL: Program = Program {
         strongest: &[],
         t3code: None,
     },
+    skills: None,
     account: Account {
         quota: Quota::Unread,
         gate: Gate::Spent,
@@ -408,6 +411,7 @@ mod tests {
             process,
             offered,
             queues_input,
+            takes_in,
             compaction,
             cache_dir,
             ends_turn_with,
@@ -419,14 +423,16 @@ mod tests {
             version_of,
             commands,
             sign_in,
+            skills,
+            token_log: _,
         } = parse(kind, text, true).unwrap();
         assert_eq!((k, process), ("omp", "omp"));
-        assert!(offered == Offer::Alone && !queues_input);
+        assert!(offered == Offer::Alone && !queues_input && !takes_in);
         assert!(turn_prompt.is_none());
         assert_eq!(newline, Some("\n"));
         assert!(compaction == Compaction::Before);
         assert!(cache_dir.is_none() && ends_turn_with.is_none() && sign_in.is_none());
-        assert!(version_of.is_none());
+        assert!(version_of.is_none() && skills.is_none());
 
         let ProgramScreen {
             blocking,

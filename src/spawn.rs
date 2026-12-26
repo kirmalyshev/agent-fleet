@@ -20,7 +20,9 @@ use crate::client::Refused;
 use crate::event::*;
 use crate::host::{Busy, Host};
 use crate::mux::herdr_call;
+use crate::service_unit::Away;
 use crate::state::{SPAWN_EXPIRED, Spawn, State};
+use std::sync::atomic::Ordering;
 
 mod grok;
 mod pane;
@@ -71,37 +73,7 @@ pub fn landed_tree<'a>(s: &'a State, agent: &str) -> Option<(&'a str, &'a str)> 
 /// How long `spawn` follows the hub for its `spawn.result`.
 pub(crate) const WAIT: Duration = Duration::from_secs(600);
 
-/// The line that keeps a Rust worktree's `target/` bounded on macOS, where cargo's dev and
-/// test profiles default to `split-debuginfo=unpacked`: each incremental build leaves its
-/// codegen units' `.o` files in `target/debug/deps` and never removes the old ones (#303:
-/// 20 GB in one worktree, ~90% stale objects). `packed` stops the growth. `None` off macOS,
-/// without a `Cargo.toml`, or when any config cargo reads sets `split-debuginfo` itself (the
-/// env var would override it): the worktree's `Cargo.toml`, each `.cargo/config{,.toml}` from
-/// the worktree up to `/`, and `cargo_home`'s. A value already in the environment is kept.
-pub fn cargo_debuginfo_line(
-    wt: &std::path::Path,
-    unpacked: bool,
-    cargo_home: Option<&std::path::Path>,
-) -> Option<String> {
-    let sets = |p: &std::path::Path| {
-        std::fs::read_to_string(p).is_ok_and(|c| c.contains("split-debuginfo"))
-    };
-    let configs = wt
-        .ancestors()
-        .map(|d| d.join(".cargo"))
-        .chain(cargo_home.map(std::path::Path::to_path_buf))
-        .flat_map(|d| [d.join("config.toml"), d.join("config")]);
-    let set_by_config = sets(&wt.join("Cargo.toml")) || configs.into_iter().any(|p| sets(&p));
-    (unpacked && wt.join("Cargo.toml").is_file() && !set_by_config).then(|| {
-        ["DEV", "TEST"]
-            .iter()
-            .map(|p| {
-                let v = format!("CARGO_PROFILE_{p}_SPLIT_DEBUGINFO");
-                format!("{v}=\"${{{v}:-packed}}\"")
-            })
-            .fold("export".to_string(), |l, a| format!("{l} {a}"))
-    })
-}
+pub(crate) use crate::pane_setup::cargo_debuginfo_line;
 
 /// Follows the hub until the request's `spawn.result` arrives (10 min); fails on !ok.
 pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()> {
@@ -373,7 +345,10 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
     if !script.is_file() {
         bail!("ready script {ready:?} is not in {}", checkout.display());
     }
-    let mut cmd = tokio::process::Command::new(&script);
+    // A ready script builds: below the person's own programs, as a heavy job (#2367).
+    let lower = crate::fleet_config::lowers();
+    let mut cmd =
+        tokio::process::Command::from(crate::platform::class_command(script.as_os_str(), lower));
     cmd.args(args).arg(worktree).current_dir(worktree);
     let out = crate::kill::limited(cmd, Duration::from_secs(15 * 60))
         .await
@@ -680,8 +655,9 @@ async fn run_spawn(
             // A stale base still exists when fetch has no network; create fails clearly without it.
             if let Err(e) = git(&checkout, &["fetch", "origin"]).await {
                 eprintln!(
-                    "agent-fleet host: spawn {}: git fetch origin: {e:#}",
-                    r.name
+                    "agent-fleet host: spawn {}: git fetch origin: {}",
+                    r.name,
+                    crate::cmdline::without_userinfo(&format!("{e:#}"))
                 );
             }
             let has = |rf: String| {
@@ -907,31 +883,20 @@ async fn run_spawn(
         )
         .await?;
     }
-    if shell && !prof.unset_env.is_empty() {
-        let scrub = format!("unset {}", prof.unset_env.join(" "));
-        // Repeat each guard: the startup reply itself contains a command separator, so the
-        // confirmation must depend on the scrubbed state rather than merely on `&&` reaching
-        // printf. If a scrubbed variable is still set, its expansion inserts division by zero into the
-        // arithmetic and no confirmation can print. Duplication keeps one corrupted guard copy
-        // from silently becoming a check of some other, unset variable.
-        let arithmetic_guard = prof
-            .unset_env
-            .iter()
-            .flat_map(|var| {
-                let g = format!(" ${{{var}+/0}}");
-                [g.clone(), g]
-            })
-            .collect::<String>();
-        pane_run_confirmed(
+    // Best effort: a pane that refuses it costs the person's windows their lead, not the spawn.
+    if shell
+        && host.cfg.lower
+        && let Err(e) = lower(
             &host.cfg.mux,
             made.pane.as_deref().unwrap_or_default(),
             &r.name,
-            "env scrub",
-            &scrub,
-            &arithmetic_guard,
         )
         .await
-        .context("env scrub")?;
+    {
+        eprintln!(
+            "agent-fleet host: spawn {}: not at a lower class: {e:#}",
+            r.name
+        );
     }
     let identity = pane_identity(&host.cfg.mux, &r.agent);
     prof.env.extend(identity.clone());
@@ -941,51 +906,26 @@ async fn run_spawn(
     prof.env
         .entry("AGENT_FLEET_PROJECT".to_string())
         .or_insert_with(|| task_project(&r.repo).to_string());
-    if shell && !prof.env.is_empty() {
+    if shell {
+        // A test's spawn never reads the operator's own files.
         let home = if cfg!(test) {
             crate::tmpdir::base()
         } else {
             crate::tmpdir::home()
         };
-        let needs_home = prof.env.values().any(|v| v == "~" || v.starts_with("~/"));
-        if needs_home && home.is_none() {
-            bail!(
-                "profile {:?} env uses ~ but the host has no home directory",
-                r.profile
-            );
-        }
-        let home = home.unwrap_or_else(|| PathBuf::from("/"));
-        // Repeat each guard, as the scrub does: one corrupted copy still leaves the other.
-        let setup = env_export_line(&prof.env, &home);
-        let arithmetic_guard = env_arithmetic_guard(&prof.env, &home);
-        pane_run_confirmed(
+        profile_env(
             &host.cfg.mux,
             made.pane.as_deref().unwrap_or_default(),
             &r.name,
-            "env export",
-            &setup,
-            &arithmetic_guard,
+            ProfileEnv {
+                name: &r.profile,
+                unset_env: &prof.unset_env,
+                env: &prof.env,
+                env_file: &prof.env_file,
+            },
+            home,
         )
-        .await
-        .context("env export")?;
-    }
-    if !prof.env_file.is_empty() {
-        let home = if cfg!(test) {
-            crate::tmpdir::base()
-        } else {
-            crate::tmpdir::home()
-        };
-        let home = home.context("env_file: no home directory")?;
-        pane_run_confirmed(
-            &host.cfg.mux,
-            made.pane.as_deref().unwrap_or_default(),
-            &r.name,
-            "key file export",
-            &env_file_line(&prof.env_file, &home),
-            &env_file_guard(&prof.env_file, &home),
-        )
-        .await
-        .context("key file export")?;
+        .await?;
     }
     // Scratch outside any checkout, so nothing that walks the repo meets it; the pane close
     // (`Host::agent_down`) or a failed spawn removes it.
@@ -1972,6 +1912,24 @@ async fn start_and_run(
         Err(e) => {
             eprintln!("agent-fleet host: spawn {id}: no view of the log: {e:#}");
             seen.remove(id);
+            return;
+        }
+    }
+    // With tmux's server a unit of its own (#1901), nothing starts until that one has it. While
+    // it is on its way the request stays as it is, with no start written and nothing tried, until
+    // the server answers or the request is too old; a unit that is down is said.
+    match host.cfg.mux.server_away().await {
+        None => host.awaits_server.store(false, Ordering::Relaxed),
+        Some((name, Away::OnItsWay)) => {
+            if !host.awaits_server.swap(true, Ordering::Relaxed) {
+                eprintln!("agent-fleet host: spawn {id}: waits for {name} to have its server");
+            }
+            seen.remove(id);
+            return;
+        }
+        Some((name, Away::Down)) => {
+            let why = crate::service_unit::words(&name, Away::Down);
+            reject(host, id, sp, &why, state).await;
             return;
         }
     }
@@ -3455,6 +3413,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act,
@@ -5453,6 +5412,42 @@ profile = "devin"
         assert_eq!(r.branch, None, "the requested branch is not named");
     }
 
+    /// #2367: the pane's shell is lowered before any setup line, over which a new shell's
+    /// startup files would otherwise go.
+    #[tokio::test]
+    async fn a_spawn_lowers_the_panes_shell_before_its_setup() {
+        let Some(line) = crate::platform::FACTS.lower_shell else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (mut host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        Arc::get_mut(&mut host).unwrap().cfg.lower = true;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        let calls = stub.calls.lock().unwrap().clone();
+        let sent: Vec<&str> = calls
+            .iter()
+            .filter_map(|(_, p)| p["text"].as_str())
+            .collect();
+        let at = |what: &str| sent.iter().position(|t| t.contains(what));
+        let lowered = at(line).expect("the lowering line");
+        assert!(lowered < at("export ").expect("the setup"), "{sent:?}");
+    }
+
     #[tokio::test]
     async fn a_new_worktree_answer_uses_the_canonical_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -5577,7 +5572,7 @@ profile = "devin"
         );
         assert!(stub.calls().is_empty());
 
-        crate::setup::add(&machine, "o/r", &co).unwrap();
+        crate::setup::add(&machine, "o/r", &co, false).unwrap();
         execute(
             &host,
             "req2",
@@ -10026,6 +10021,52 @@ profile = "devin"
                 _ => None,
             })
             .collect()
+    }
+
+    /// A host whose tmux server has a unit that says `says`, and no server.
+    fn host_without_server(dir: &std::path::Path, says: Away) -> Arc<Host> {
+        let file = dir.join("unit");
+        std::fs::write(&file, crate::service_unit::MARK).unwrap();
+        let instance = format!("t{}-{says:?}", std::process::id());
+        let tmux = crate::mux::Tmux::new(&instance, "s").unwrap();
+        let mut cfg = host_cfg(dir, dir.join("no"), true);
+        // As a host builds it: the agents' port inside the joined one.
+        let port = crate::mux::Mux::Tmux(Arc::new(tmux.under_unit(&file, says)));
+        cfg.mux = port.with_seat(dir, "s", "i");
+        host_of(dir, cfg)
+    }
+
+    /// #1901: while tmux's unit is on its way the request stays as it was, with nothing
+    /// started and nothing tried; with the unit down it is answered, in words.
+    #[tokio::test]
+    async fn a_spawn_waits_for_the_units_server_and_is_refused_when_it_is_down() {
+        for says in [Away::OnItsWay, Away::Down] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = host_without_server(dir.path(), says);
+            let id = asked(&host, &req(None));
+            let mut seen = HashSet::from([id.clone()]);
+            start_and_run(
+                &host,
+                &id,
+                &spawn_of(req(None)),
+                &State::default(),
+                RUN,
+                &mut seen,
+            )
+            .await;
+            assert!(started_recorded(&host).is_empty(), "{says:?}");
+            match says {
+                Away::OnItsWay => {
+                    assert!(result(&host).is_none());
+                    assert!(!seen.contains(&id), "the next pass takes it again");
+                }
+                Away::Down => {
+                    let error = result(&host).unwrap().error.unwrap();
+                    assert!(error.contains("is not running"), "{error}");
+                    assert!(error.contains("systemctl --user start"), "{error}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

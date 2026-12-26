@@ -7,5 +7,6 @@ export {Unicode11Addon} from '@xterm/addon-unicode11';
 export {Terminal} from '@xterm/xterm';
 
 const style = document.createElement('style');
-style.textContent = styles;
+// What a program printed, not the sign the font would draw for two of its letters (`!=`, `=>`).
+style.textContent = `${styles}\n.xterm-rows { font-variant-ligatures: none; }`;
 document.head.append(style);

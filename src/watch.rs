@@ -1351,7 +1351,8 @@ async fn run(cmd: &str, args: &[&str]) -> Option<String> {
         Some(0) => {}
         Some(1) if err.trim().is_empty() => {}
         _ => {
-            eprintln!("agent-fleet host: watch: {cmd} {args:?}: {}", err.trim());
+            let err = crate::cmdline::without_userinfo(err.trim());
+            eprintln!("agent-fleet host: watch: {cmd} {args:?}: {err}");
             return None;
         }
     }
@@ -1740,7 +1741,7 @@ async fn orphan_prs(host: &Arc<Host>) -> anyhow::Result<()> {
     if cfgs.is_empty() {
         return Ok(());
     }
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     orphan_apply(host, &gh, cfgs).await
 }
 
@@ -5825,6 +5826,7 @@ esac
                 config_dir: None,
                 locks: Vec::new(),
                 heavy_root: None,
+                lower: false,
                 stall_min: 15,
                 waiting_min: 10,
                 stuck_act: false,

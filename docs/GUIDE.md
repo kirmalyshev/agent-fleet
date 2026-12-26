@@ -209,13 +209,15 @@ computer. Nothing is installed there, and no port is opened on the server.
 Over ssh (`SSH_CONNECTION` is set; inside tmux, the session's current value) `agent-fleet ui` still
 runs `$BROWSER` when it is set: Cursor and VS Code set it to a helper that opens the page on your
 computer and forwards the port. That helper takes an address with a one-time sign-in code on its
-command line, which other users of the server can see while it runs: whoever uses it first is
-signed in for good, and you are not.
+command line, which other users of the server can see while it runs. Where the hub runs on that
+server and it is Linux, the code is good only for you: their try is refused. On a shared Mac, or
+with the hub elsewhere, the short moment stays: whoever uses it first is signed in for good, and
+you are not.
 
 The same holds at your own computer's screen. Who is concerned is another user of the same
-computer, not people on the network: they can read the code in
-the opener's arguments and use it before your browser does. That is one race within minutes,
-where before the token could be read at any time: better, not closed. Without `$BROWSER`, or when it fails, `ui` opens no
+computer, not people on the network. With the hub on this computer and Linux (not WSL), the code is
+good only for you. On a Mac shared with others, or with the hub elsewhere, the short moment stays.
+Without `$BROWSER`, or when it fails, `ui` opens no
 browser and prints a line such as this and the board's address. It does the same on a Linux server
 with no screen (`DISPLAY`, `WAYLAND_DISPLAY` and `BROWSER` unset) and no `SSH_CONNECTION`, as under
 herdr run as a service, and leaves the address to you:
@@ -329,26 +331,54 @@ checkout's file, and `spawn` says so.
 
 ### A repository with no forge
 
-A repository that is only a git remote, with no pull requests and no issues, is said so in the
-machine's `fleet.toml`, under a two-part name you choose, on every machine that serves it:
+A repository that is only a git remote, with no pull requests and no issues, is connected with
+`--no-forge`, under a two-part name you choose, on every machine that serves it:
+
+```sh
+agent-fleet repo add team/app <checkout> --no-forge    # or: agent-fleet setup --no-forge
+```
+
+That writes into the machine's `fleet.toml`:
 
 ```toml
 [forge."team/app"]
 kind = "none"          # "github" is what an address of github.com says by itself
 ```
 
-Then `agent-fleet repo add team/app <checkout>` takes a checkout with any `origin`. Start work
-with `spawn team/app --title "..."`. A worker pushes its branch and reports `tell DONE` with the
-branch and the head's sha; its lead reviews that sha and merges exactly it with git. `tell READY`,
-`verdict`, `reviewer`, `review-posted`, `merge` and `spawn team/app#1` refuse. `gh` is never
-asked about it, so nothing is proven merged by a pull request: a worktree goes once its commits
-are on a remote, and one with commits on no remote is kept until they are pushed.
+Without the flag an `origin` that is not on github.com is refused; `setup` asks a person instead.
+No other forge is known yet. `repo rm` removes the entry with the repository; to change what a
+connected one is, edit the entry. Start work with `spawn team/app --title "..."`. A worker pushes
+its branch and reports `tell DONE` with the branch and the head's sha; its lead reviews that sha
+and merges exactly it with git. `tell READY`, `verdict`, `reviewer`, `review-posted`, `merge` and
+`spawn team/app#1` refuse. `gh` is never asked about it, so nothing is proven merged by a pull
+request: a worktree goes once its commits are on a remote, and one with commits on no remote is
+kept until they are pushed.
 
 With no entry, `gh` is asked about a repository only when its checkout's `origin` is a github.com
 address; what proves work safe to delete reads the `origin` of the tree itself. A machine with no
 checkout of it asks GitHub for everything that deletes nothing, so give that machine the entry
-too. A build from before this setting refuses a fleet.toml with this table: add it only once the
-hub and every host run one that knows it, and remove it before you roll a machine back.
+too. A build from before this setting refuses a fleet.toml with this table: use `--no-forge` only once
+the hub and every host run one that knows it, and remove the table before you roll a machine back.
+
+### A repository on OneDev
+
+Not ready to work with: the fleet can only look (`doctor`, and `dev prs`, which lists the open pull
+requests with their conflicts and builds, each parameter set of a job on its own). In the machine's `fleet.toml`:
+
+```toml
+[forge."team/app"]
+kind = "onedev"
+url = "https://git.example.org/team/app"   # the server and the project's path
+token_file = "~/.config/agent-fleet/onedev-token"
+```
+
+`token_file` holds one access token of the account the fleet acts as, and nothing else; keep it
+`chmod 600`. The token is sent to that server only, never over `http://` to another machine.
+`agent-fleet doctor` says whether the server answers, the token signs in and the project is there.
+`agent-fleet dev prs` lists your pull requests there, and `dev agents` shows them beside your agents,
+once the checkout is in `[repos]` under the same name (`"team/app" = "/path/to/checkout"`). Both only read. No pull request is opened, reviewed or merged there yet. And when it
+is: OneDev does not tell which checks are required, has no merge queue, and a branch that requires
+a review is merged by a person.
 
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:
@@ -569,11 +599,24 @@ the path, its owner uid when proven and the repo retire hook that can make it re
 cache's), and the word `unshared` after a size says it was counted that way. A tree that is still
 there after its removal is named, with nothing counted for it.
 
+A retired agent's tree takes its `HEAD` reflog with it. Commits only that reflog (or
+`refs/worktree`) holds are first written to `bundles/<date>-<agent>.bundle` in the host's data
+dir: `git fetch <file> 'refs/kept/*:refs/restored/*'` in the repository brings them back. The
+bundle leaves out what the remote's default branch has, so it opens where that history is. Where
+it cannot be written or checked, the tree stays. Uncommitted work, submodules and repositories
+inside the tree keep it as before. Nothing removes a bundle; `doctor` says their number and size.
+
 A worktree with no owner (no agent in it, no spawn record, no mark) is not left for you to find.
 The host asks the agent its name points to to claim it (`agent-fleet worktree claim <path>`),
 then that agent's lead to look inside, and lists what neither answered for on one card: keep or
 give up each. `agent-fleet doctor` names them all as `ownerless`. The warm trees of
 `scripts/merge-gate.sh` beside a checkout are asked about by nobody.
+
+A tree a killed gate left, with tracked files deleted and its build output showing as untracked,
+can be given up like a clean one ([what that takes](PROTOCOL.md)). A gate script's temporary
+checkout `merge-gate.XXXXXX` that nothing used for an hour is removed by the next
+`agent-fleet merge` of that repository; `git worktree lock` keeps one,
+`AGENT_FLEET_KEEP_GATE_TREES=1` in the merging host's environment keeps all.
 
 An agent that ran `git worktree add` itself does not strand those trees: a linked worktree of
 a connected repo is attributed to an agent when a pane process ran in it or its directory or
@@ -611,8 +654,34 @@ its team, and per day and model. It takes the last 14 days, or `--since`; the st
 newest 90 days that hold something. Output and all input stand apart and are never added;
 `--parts` shows input as new input, cache write and cache read, and `--json` gives everything, all
 tasks included. A lead's row holds the rows of the leads under it. A reviewer's task has its own
-row. A `*` marks a partial total, and the lines under the tables say why. Claude Code is the one
-program counted so far.
+row. A `*` marks a partial total, and the lines under the tables say why. Claude Code and Codex are the
+programs counted so far.
+
+Beside the counts stands an estimate in dollars at list price, once a host says what a price needs;
+until then there is no price column. It is not a bill: a subscription does not pay by token. The
+rates, with the page and the day each was read, are in
+[`src/prices.toml`](../src/prices.toml); nothing is fetched. `at least $X` says that some tokens
+have no price (a model with no row, counted before prices were, not at list price), and the lines
+under the tables say which; `price unknown` stands where none has one. A machine replaces a row in
+its own fleet.toml, in USD per million tokens:
+
+```toml
+[prices."claude-opus-5-6"]
+input = 4.0
+cache_write = 5.0        # the shorter cache lifetime
+cache_write_long = 8.0
+cache_read = 0.2
+output = 20.0
+```
+
+A binary from before this table refuses a fleet.toml that has it: remove it before you roll a
+machine back.
+
+The board shows the same counts, once there are any: on each task, its output and all input over
+the 90 days kept; under a lead's row on the Agents tab, the lead and its team over the last 7
+days; and on the Stats tab the card **Tokens**, over the period picked there (all time is the 90
+days kept). A paired phone and an older hub have no card. `unknown` stands where nothing could be
+counted, never 0.
 
 ### What the cleanups freed
 
@@ -748,7 +817,20 @@ become the attempts new writers name.
 A refusal for a missing `re` says the writer predates task attempts; a spooled `task done` from
 such a writer lands in `spool.rejected.jsonl` and is lost, so update every writer before the hub.
 
-**Linux, systemd `--user`.** `Restart=on-failure` restarts on any non-zero exit, 75 included.
+**A new fleet on Linux** can have these made for it: `agent-fleet setup --service` asks for your yes
+(without a terminal: `--agreed services`), writes units for the hub, the host and, with tmux, its
+server, with the `PATH` of your login shell, and turns lingering on, so that all your services start
+with the computer. A unit that stops after five faults in five minutes stays down, and `setup
+--check` names it. `setup --remove` takes away the units it wrote and you did not change. herdr's
+server is not a service yet, and an agent that herdr brings back after a restart runs without the
+fleet's settings. A fleet that already runs is not moved. Where `systemd-oomd` runs, it can still
+end a whole service at once. All of them, and so every agent, end when your user's service manager
+(`user@<uid>.service`) ends, and systemd does not start that one again by itself: a new sign-in, a
+restart of the computer or `sudo systemctl start user@<uid>.service` does. With tmux only its unit
+starts the server: the host waits for it, a spawn asked meanwhile waits too and is refused, with the
+command, while the unit is down.
+
+**By hand, systemd `--user`.** `Restart=on-failure` restarts on any non-zero exit, 75 included.
 Put both files in `~/.config/systemd/user/`. `%h` is your home directory; take the socket and
 session from `herdr session list`.
 
@@ -859,6 +941,74 @@ The hub warns at start when it cannot run `gh`.
 while :; do agent-fleet host --herdr-socket <socket> --session <name>; [ $? = 75 ] || break; done
 ```
 
+### The hub's and the host's own log file
+
+Off by default. With this in the machine's `fleet.toml`, each daemon writes what it prints to
+`log/hub.log` or `log/host.log` in its data directory (readable by you alone), and still shows it
+where it did before, without the time the file puts in front of a line:
+
+```toml
+[log]
+file = true
+max_mb = 10    # a part is renamed to `.1` at this size; one old part is kept
+keep_days = 7  # a part is renamed at this age, and `.1` removed this long after its last line
+```
+
+Restart the daemon after a change. Add `[log]` only after every machine runs a binary that knows
+it, and remove it before you roll a machine back: an older binary refuses a `fleet.toml` with a
+table it does not know.
+
+- A terminal that stops reading holds up only the copy to it. It catches up from the file, and
+  says how much it missed when the file has moved on twice.
+- While the disk is full the lines reach neither the file nor the terminal. The terminal says so,
+  and the file says how many lines were lost once it takes them again. A panic's lines and a
+  child's are not counted.
+- The size is looked at every 100 ms, so a writer without pause can take a part past `max_mb`
+  before it is renamed: 583 MB was measured with one writing about 2.5 GB a second.
+- A removed or emptied log file is noticed: the daemon opens it anew, or reads it from the
+  start.
+- So a line can stay up to twice `keep_days`.
+- While the file is on, what a daemon prints to stdout comes out on its old stderr, not on its
+  old stdout.
+
+## Your windows come first
+
+Agents' builds and tests run below your own programs, so that a busy fleet does not freeze the
+machine you sit at. It covers the agent programs the host starts (and so everything they run),
+`agent-fleet run --heavy`, the merge gate and a new tree's `ready` script. Your terminal, the multiplexer, the hub and the host
+stay as they are. Nothing is limited or stopped: a job that has the machine to itself is hardly
+slower.
+
+- macOS: the QoS clamp `utility` (`taskpolicy -c utility`). The host replaces the pane's shell by
+  itself under it before the setup lines, so the shell reads its startup files twice. A shell
+  that may not run under it stays as it is.
+- Linux: niceness 10, and the last best-effort disk priority (`ionice -c 2 -n 7`).
+
+The host asks a pane's shell which class it is in. One that does not say it is lowered is named in
+the host's log, and its agent starts all the same.
+
+**On Linux this orders only what shares a control group.** The kernel divides the CPU between
+groups first, whatever their niceness: of two busy loops held on one CPU for 10 s, in one group
+the one 10 steps lower got 1 s and the other 9; in two groups each got 5 s. Agent programs are in
+the group their multiplexer server was started in (with `[limits]` on, their commands move to
+`af.slice`). Where your own programs are in another group, as a second login session or a user
+service is, the lower niceness does not put them ahead.
+
+A hub, host or multiplexer server that an agent's command starts is in the lower class for good,
+since a program cannot raise its own priority back. Start such a server from your own shell, or as
+a service.
+
+It is on by default. To switch it off, put this in the machine's `fleet.toml` and restart the
+host (remove it before a rollback: an older binary refuses the file):
+
+```toml
+[priority]
+lower = false
+```
+
+It does not cover an agent that was already running, until it is spawned or restarted; a session
+the fleet did not start; T3 Code, whose panes have no shell; or a container an agent starts.
+
 ## When memory runs out
 
 On Linux, a spawned agent is the first the kernel ends when the machine runs out of memory, so
@@ -868,7 +1018,7 @@ inherits it. A Claude Code agent's commands get 800 (through `CLAUDE_ENV_FILE`, 
 that yourself), so its program outlives a command of its own that runs away. It needs no root and
 no service manager.
 
-This limits nothing: it only says who goes first. It does not cover:
+This limits nothing: it only says who goes first; the limits below do. It does not cover:
 
 - an agent that was already running, until it is spawned again;
 - a session the fleet did not spawn: one you started yourself, or the coordinator;
@@ -877,6 +1027,54 @@ This limits nothing: it only says who goes first. It does not cover:
   number;
 - containers an agent starts, which the container daemon runs;
 - macOS, which has no such number.
+
+### Limits
+
+Switched off by default. The machine's `fleet.toml` switches them on and sets them:
+
+```toml
+[limits]
+on = ["s-12", "gate"]          # agents by name or profile, and the merge gate; true: all
+command_memory_gb = 16         # not set: 16, at most 60% of the machine's memory
+command_tasks = 6000           # processes and threads
+agent_memory_gb = 24           # not set: 24, at most 75%
+agent_swap_gb = 2
+agent_tasks = 8192
+all_agents_memory_percent = 85
+```
+
+With the switch on for an agent, the file Claude Code sources before each command moves the
+command's shell into a scope of its own, inside a slice of that agent, inside one slice of all
+agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A
+command past its tasks starts no new ones. The agent's program is not moved: it lives on, and so
+does it when the service manager restarts, which ends the commands then running. A change takes
+effect within about two seconds, for agents that already run too; no agent is restarted. The merge
+gate, named `gate`, gets the limits of one agent; a gate the kernel ended for memory answers
+`did not finish: memory limit`, which is not a failed gate, and the merge may be run again.
+
+Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
+the command runs, with no limit; after two failures in a row an agent's commands do not try for a
+minute, and the host logs why. With no user service manager (a container), with the older layout
+of control groups (v1 or hybrid), and on macOS, there is no limit, and `setup` and `doctor` say
+so. A manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the
+kernel itself to end it whole (`memory.oom.group`).
+
+A command ended for memory shows only `Killed` and exit 137, so `hook unread` tells the agent at
+its next tool call: a limit ended it, run it smaller or in parts. It names the agent's own limit
+when the kernel says that one ran out. A background command gets no hook of its own when it ends:
+its word comes with the next tool call. The tasks limit ends no command: a fork in it fails.
+
+What is not covered:
+
+- commands of programs other than Claude Code, and the agent's program itself;
+- a server an agent starts by hand (a plain `tmux`, `herdr server`, a web server of its own): it
+  is in that command's scope, under its cap, and ends with it. The fleet's own are moved out: a
+  hub, a host, and a herdr or tmux server `agent-fleet` starts. A scratch hub or host
+  (`agent-fleet dev up`, a data dir in `/tmp`) stays inside;
+- containers an agent starts, which the container daemon runs;
+- what a command leaves running (`setsid`, `&`) stays in its scope and ends when the service
+  manager restarts;
+- CPU: a command that only spins is not limited.
 
 ## Cursor agents
 
@@ -951,6 +1149,7 @@ file) or to `~/.claude/settings.json`:
       "command": "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash" } ] } ],
     "PostToolUse":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook mail || true" } ] },
                           { "hooks": [ { "type": "command", "command": "agent-fleet hook unread || true" } ] } ],
+    "PostToolUseFailure": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook unread || true" } ] } ],
     "Stop":             [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "StopFailure":      [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
     "Notification":     [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ],
@@ -1443,6 +1642,10 @@ key refuses a `[hub]` that has it, so remove the line before you roll a machine 
 off, a message left unsent in it is offered once above its terminal, to paste or to drop.
 Shift+Enter in the terminal makes a new line in a program whose input box takes one (`newline` in
 [EXTENDING](EXTENDING.md#an-agent-program)).
+Enter pressed in the terminal while a file uploads waits for the file's path, with what is typed
+after it behind it. Escape, Ctrl+C or removing the file takes that Enter back (such an Escape or
+Ctrl+C does that alone: the program does not get it), and an upload that
+fails sends none.
 
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
 asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
@@ -1688,6 +1891,21 @@ run its agents on T3 Code is asked for its chats too when its `fleet.toml` has t
 without one the answer says that T3 Code was not asked. A program on this machine that sits in a tmux
 pane or an Orca terminal says which one and its title: the tmux server by its socket, the pane by its
 number, an Orca terminal by its `paneKey`. No text of a window is read.
+
+A T3 Code chat of Claude that `found` lists can become an agent of the fleet, on your yes and on
+nothing else. `agent-fleet found --propose <task> --chat '<id> <started> <name> <owner/repo>
+<profile> <lead>'`, once for each chat, raises a card that says what changes: the fleet writes a
+short line into the chat when a message waits, the chat reads other agents' messages and may act
+on them, and one with full access asks you nothing first. After you answer `Take them in`,
+`agent-fleet found --take <id>` with the same parts and `--card <ask>` takes each one in (see
+`found --help`). `agent-fleet found --release <name>`, on the chat's machine, gives it back.
+
+A chat taken in keeps its own settings. In a chat of yours that was not started from a terminal
+pane, the fleet's guard against a raw `kill` holds only if the chat's project has that hook.
+
+The card on a phone:
+
+<img src="images/take-card.png" alt="The card that asks to take two T3 Code chats into the fleet: each with its title, folder and access, then what changes, and the answers Take them in and Leave them" width="390">
 
 ### Run on tmux
 
@@ -2004,6 +2222,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |
 | `tui` | The fleet on one screen, live: agents, hosts, worktrees, tasks, findings, resources, asks; `:` runs any command from it. `--all`: every instance on this machine |
 | `task` | Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases, `rename` changes the slug or title |
+| `goal` | Goals: what should be true in the end. A name is `x` or `goal:x` (a-z, 0-9, -) |
+| `goals` | The goals that are not closed: words, version, lead, state, what they wait for |
 | `dep` | Dependencies between tasks: <task> is blocked by <on> |
 | `block` | Raise a blocker on a task. Prints the blocker id |
 | `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. A refusal kills nothing and is logged |

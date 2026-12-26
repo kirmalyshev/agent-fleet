@@ -7,7 +7,9 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+
+use common::Watch;
 
 /// Shows a prompt box, and what is typed as work taken. Its shell is named `claude`: a host
 /// knows an agent by its process's name.
@@ -25,14 +27,10 @@ done
 "#;
 
 struct Home {
+    /// Before `dir`: it ends the server and removes the folder.
+    watch: Watch,
     dir: tempfile::TempDir,
     port: u16,
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = self.command("tmux").args(["kill-server"]).output();
-    }
 }
 
 impl Home {
@@ -48,7 +46,10 @@ impl Home {
         let bin = self.at("bin");
         let mut c = Command::new(program);
         c.env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin{tmux}", bin.display()))
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin:/usr/sbin{tmux}", bin.display()),
+            )
             .env("HOME", self.at("h"))
             .env("AGENT_FLEET_CONFIG_DIR", self.at("cfg"))
             .env("AGENT_FLEET_HOME", self.at("data"))
@@ -67,7 +68,8 @@ impl Home {
     }
 
     fn setup(&self, more: &[&str]) -> Output {
-        self.command(env!("CARGO_BIN_EXE_agent-fleet"))
+        let setup = self
+            .command(env!("CARGO_BIN_EXE_agent-fleet"))
             .args([
                 "setup",
                 "--program",
@@ -76,8 +78,12 @@ impl Home {
                 &self.port.to_string(),
             ])
             .args(more)
-            .output()
-            .unwrap()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        self.watch.process(setup.id());
+        setup.wait_with_output().unwrap()
     }
 }
 
@@ -90,19 +96,29 @@ fn git(dir: &Path, args: &[&str]) {
 /// no tmux here.
 fn tmux_machine() -> Option<Home> {
     if Command::new("tmux").arg("-V").output().is_err() {
-        eprintln!("skipped: no tmux");
+        assert!(
+            std::env::var_os("AGENT_FLEET_REQUIRE_TMUX").is_none(),
+            "tmux is missing under AGENT_FLEET_REQUIRE_TMUX"
+        );
+        eprintln!("tmux unavailable: skipped");
         return None;
     }
     // A short folder: tmux's socket path has a limit.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .unwrap()
         .port();
-    let home = Home { dir, port };
+    let watch = Watch::new();
+    watch.folder(dir.path());
+    let home = Home { watch, dir, port };
     for sub in ["bin", "sh", "h", "t", "cfg", "repo"] {
         std::fs::create_dir(home.at(sub)).unwrap();
     }
+    // SAFETY: getuid only reads.
+    let uid = unsafe { libc::getuid() };
+    home.watch
+        .tmux(&home.at(&format!("t/tmux-{uid}/agent-fleet-default")));
     let shell = home.at("sh/claude");
     std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
     let claude = CLAUDE.replacen("SHELL", &shell.to_string_lossy(), 1);

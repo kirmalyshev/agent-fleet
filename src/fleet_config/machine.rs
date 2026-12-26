@@ -82,6 +82,34 @@ pub(crate) fn doctor_config(dir: &Path) -> Result<DoctorConfig> {
     Ok(c)
 }
 
+/// `[log]` in the machine's fleet.toml: the hub's and the host's own log file (#2272).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LogConfig {
+    /// Write `log/<hub|host>.log` in the data dir. Off by default.
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub file: bool,
+    /// A part is renamed once it is this large; one old part is kept.
+    pub max_mb: u64,
+    /// Neither part is kept longer than this.
+    pub keep_days: u64,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        LogConfig {
+            file: false,
+            max_mb: 10,
+            keep_days: 7,
+        }
+    }
+}
+
+/// The machine's `[log]`, or its defaults when there is no fleet.toml.
+pub(crate) fn log_config(dir: &Path) -> Result<LogConfig> {
+    Ok(machine(dir)?.map(|m| m.log).unwrap_or_default())
+}
+
 /// The machine's `[hub]`, or its defaults when there is no fleet.toml.
 pub fn hub_config(dir: &Path) -> Result<HubConfig> {
     Ok(machine(dir)?.map(|m| m.hub).unwrap_or_default())
@@ -430,10 +458,15 @@ impl TickConfig {
 
 #[derive(Deserialize)]
 struct Machine {
+    /// Raw for the same reason as `watch_prs` (`prices_override`).
+    #[serde(default)]
+    prices: Option<toml::Value>,
     #[serde(default)]
     repos: BTreeMap<String, PathBuf>,
     #[serde(default)]
     hub: HubConfig,
+    #[serde(default)]
+    log: LogConfig,
     #[serde(default)]
     tells: TellsConfig,
     #[serde(default)]
@@ -446,6 +479,9 @@ struct Machine {
     sweep: SweepConfig,
     #[serde(default)]
     heavy: Option<HeavyConfig>,
+    /// Raw for the same reason as `watch_prs` (`lower_priority`).
+    #[serde(default)]
+    priority: Option<toml::Value>,
     #[serde(default)]
     locks: Vec<LockEntry>,
     #[serde(default)]
@@ -635,8 +671,13 @@ pub fn watch_prs(dir: &Path) -> Result<WatchPrs> {
     }
 }
 
-/// The `kind` of each `[forge."owner/repo"]` of the machine's file. Its other keys are read by no
-/// version yet (`url`, of a server still to come).
+/// The machine's `[prices]`: its own rows of the price table (`prices::Table::load`).
+pub fn prices_override(dir: &Path) -> Result<Option<toml::Value>> {
+    Ok(machine(dir)?.and_then(|m| m.prices))
+}
+
+/// The `kind` of each `[forge."owner/repo"]` of the machine's file. A key of one kind alone is read
+/// by [`onedev_entries`], so that a wrong one does not take the other entries with it.
 pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
     #[derive(Deserialize)]
     struct Entry {
@@ -649,6 +690,28 @@ pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
         .try_into()
         .with_context(|| file(dir).display().to_string())?;
     Ok(entries.into_iter().map(|(n, e)| (n, e.kind)).collect())
+}
+
+/// Where a server's entry of `[forge]` says it is, each key as written.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForgeServer {
+    pub kind: String,
+    pub url: Option<String>,
+    pub token_file: Option<String>,
+}
+
+/// The `[forge."owner/repo"]` entries of kind `onedev`.
+pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
+    let Some(v) = machine(dir)?.and_then(|m| m.forge) else {
+        return Ok(Default::default());
+    };
+    let entries: BTreeMap<String, ForgeServer> = v
+        .try_into()
+        .with_context(|| file(dir).display().to_string())?;
+    Ok(entries
+        .into_iter()
+        .filter(|(_, e)| e.kind == "onedev")
+        .collect())
 }
 
 /// The machine's `[idle.repos]`, none when there is no fleet.toml or no table. All of `[idle]`
@@ -692,6 +755,25 @@ pub fn sweep_config(dir: &Path) -> Result<SweepConfig> {
     Ok(c)
 }
 
+/// Whether agents' programs and heavy jobs run below the person's own programs (#2367): yes,
+/// unless the machine's fleet.toml says `[priority] lower = false`. A file that cannot be read,
+/// and any other value, leave it on.
+pub fn lower_priority(dir: &Path) -> bool {
+    let off = machine(dir)
+        .ok()
+        .flatten()
+        .and_then(|m| m.priority)
+        .and_then(|p| p.get("lower")?.as_bool())
+        == Some(false);
+    !off
+}
+
+/// [`lower_priority`] of this machine: one switch for every instance on it, as `[heavy]`.
+pub fn lowers() -> bool {
+    crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)
+        .is_none_or(|d| lower_priority(&d))
+}
+
 /// `[heavy]`. In the machine's fleet.toml (`fleet_config::heavy_config`) the section is the queue's
 /// switch — absent, `run --heavy` runs at once and nothing queues. In a repository's it lists the
 /// commands of that repository that are heavy.
@@ -703,9 +785,9 @@ pub struct HeavyConfig {
     /// machine that wants jobs to overlap names a positive ceiling.
     #[serde(default = "default_heavy_load_per_core")]
     pub max_load_per_core: f64,
-    /// Commands a repository counts as heavy, which `hook bash` refuses outside the queue
-    /// (`kill::queue` holds the pattern syntax; read by `repo_heavy_commands`). A binary from
-    /// before this key refuses the whole file.
+    /// Commands counted as heavy, which `hook bash` refuses outside the queue: the machine's
+    /// (`heavy_commands`) and the repository's (`repo_heavy_commands`), both (`kill::queue` holds
+    /// the pattern syntax). A binary from before this key refuses the whole file.
     #[serde(default)]
     pub commands: Vec<String>,
 }
@@ -742,6 +824,12 @@ pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
             })
         })
         .transpose()
+}
+
+/// The machine's `[heavy] commands`: none without the section or with a file that does not load.
+pub fn heavy_commands(dir: &Path) -> Vec<String> {
+    let heavy = machine(dir).ok().flatten().and_then(|m| m.heavy);
+    heavy.map(|h| h.commands).unwrap_or_default()
 }
 
 /// `[heavy] commands` of the repository `cwd` is in: the nearest `.agent-fleet/fleet.toml` at or

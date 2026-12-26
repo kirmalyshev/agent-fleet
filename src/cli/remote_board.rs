@@ -150,7 +150,7 @@ pub(crate) async fn link(ctx: &Ctx, hub: &str) -> Result<()> {
              a person's own chat may have it in its transcript: ask them"
         );
     }
-    let code = sign_in_code(hub, &read_token(ctx)?, &ctx.cli.instance)
+    let code = sign_in_code(hub, &read_token(ctx)?, &ctx.cli.instance, false)
         .await?
         .context("this hub is older than sign-in links: update it")?;
     println!(
@@ -163,6 +163,14 @@ pub(crate) async fn link(ctx: &Ctx, hub: &str) -> Result<()> {
 /// Whether this command runs for an agent of the fleet that is not the coordinator. With no
 /// `--as` or `AGENT_FLEET_AGENT` and outside herdr, it is no agent the fleet knows.
 async fn fleet_agent_here(ctx: &Ctx) -> Result<bool> {
+    // #2193: a taken chat is the fleet's, and a chat with a pane's mark is nobody, not a person.
+    let dir = &ctx.paths.dir;
+    if crate::seat::marked()
+        || matches!(crate::mux::taken::chat_here(dir, crate::seat::var),
+            crate::mux::taken::Shell::Chat(c) if c.name != crate::seat::COORDINATOR)
+    {
+        return Ok(true);
+    }
     // T3 Code gives an agent no identity in its environment, only its thread.
     if let Some(thread) = crate::seat::var("T3CODE_THREAD_ID") {
         let ledger = T3Ledger::load(&ctx.paths.dir.join("t3code-ledger.json"))?;
@@ -305,7 +313,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hub = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        assert_eq!(sign_in_code(&hub, "t", "default").await.unwrap(), None);
+        assert_eq!(
+            sign_in_code(&hub, "t", "default", false).await.unwrap(),
+            None
+        );
     }
 
     #[test]
