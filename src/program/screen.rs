@@ -423,7 +423,35 @@ pub(crate) fn dialog_open(screen: &str) -> bool {
             let n = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
             n > 0 && rest[n..].starts_with(['.', ')'])
         });
-    footer || cursor
+    footer || cursor || question_footer(screen)
+}
+
+/// How the footer under a question of Claude Code begins, as drawn at any width: a narrow pane
+/// drops the arrows (#2459). On `Submit` or `Next` of a question with several choices the cursor
+/// stands on no number, so the footer is all that shows it.
+const QUESTION_FOOTERS: [&str; 5] = [
+    "↑/↓ to navigate · ",
+    "enter to select · ",
+    "enter to submit · ",
+    "enter to confirm · ",
+    "space to toggle · ",
+];
+
+/// Whether `screen` ends in a whole such footer, folded over up to 4 lines. Only the end: an
+/// answer that quotes one has the input box below it.
+fn question_footer(screen: &str) -> bool {
+    let last: Vec<&str> = screen
+        .lines()
+        .rev()
+        .map(|l| l.trim_matches([' ', '│', '┃']))
+        .filter(|l| !l.is_empty())
+        .take(4)
+        .collect();
+    (1..=last.len()).any(|n| {
+        let foot: Vec<&str> = last[..n].iter().rev().copied().collect();
+        let foot = foot.join(" ");
+        foot.ends_with(" · esc to cancel") && QUESTION_FOOTERS.iter().any(|f| foot.starts_with(f))
+    })
 }
 
 /// A rate-limit line without a number waits this long before the `continue`.
@@ -648,6 +676,35 @@ mod tests {
             Some(false)
         );
         assert_eq!(typed("codex", "› fix it\n\n  x"), Some(true));
+    }
+
+    /// Screens of Claude Code 2.1.358 (#2459): a question with several choices, the cursor on
+    /// each line, at 120, 60, 40 and 28 columns; one of two questions; and a single choice.
+    const QUESTIONS: &str = include_str!("screens_questions.txt");
+
+    #[test]
+    fn dialog_open_sees_a_question_wherever_its_cursor_stands() {
+        for screen in QUESTIONS.split("\n=====\n") {
+            assert!(dialog_open(screen), "{screen}");
+            // tmux pads a screen with empty lines.
+            assert!(dialog_open(&format!("{screen}\n\n\n")), "{screen}");
+        }
+    }
+
+    #[test]
+    fn dialog_open_does_not_take_a_quoted_footer() {
+        let below = "\n\n────────────\n❯ \n────────────\n  ⏸ manual mode on · ? for shortcuts";
+        for said in [
+            "⏺ The footer is:\n  ↑/↓ to navigate · enter to confirm · esc to cancel",
+            "⏺ ↑/↓ to navigate · space to toggle · esc to cancel",
+            "⏺ Narrow, it reads:\n  enter to confirm · esc\n  to cancel",
+            "↑/↓ moves, and the box is empty",
+        ] {
+            assert!(!dialog_open(&format!("{said}{below}")), "{said}");
+        }
+        // At the very end, but not a whole footer.
+        assert!(!dialog_open("⏺ Press esc to cancel"));
+        assert!(!dialog_open("↑/↓ to navigate · and more"));
     }
 
     #[test]
