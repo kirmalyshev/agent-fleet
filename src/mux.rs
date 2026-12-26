@@ -47,7 +47,7 @@ pub(crate) enum Question {
 
 /// Which run of a multiplexer's server answers: equal before and after means it did not end and
 /// come back in between. Compared, never read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ServerId(String);
 
 #[cfg(test)]

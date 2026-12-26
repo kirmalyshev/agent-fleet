@@ -1488,7 +1488,9 @@ fn parse_level(s: &str) -> Result<Level, String> {
 /// `owner/repo#n`, as an ask's card links it.
 fn parse_reference(s: &str) -> Result<String, String> {
     match crate::state::pr_of(s, "") {
-        Some((slug, n)) if format!("{slug}#{n}") == s => Ok(s.to_string()),
+        Some((slug, n)) if [format!("{slug}#{n}"), format!("{slug}#pr{n}")].contains(&s.into()) => {
+            Ok(s.to_string())
+        }
         _ => Err(format!("not <owner/repo>#<number>: {s}")),
     }
 }

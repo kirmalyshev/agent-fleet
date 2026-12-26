@@ -10,7 +10,7 @@ import {Text} from '@astryxdesign/core/Text';
 import {useToast} from '@astryxdesign/core/Toast';
 import {Plus, X} from 'lucide-react';
 import type {Board} from './board.ts';
-import {GiveTask} from './GiveTask.tsx';
+import {GiveTask, SENT} from './GiveTask.tsx';
 import {Caps} from './KeyHint.tsx';
 import {keyFor} from './keys.ts';
 import {openStartNew, setOpener} from './opener.ts';
@@ -49,7 +49,7 @@ export function TitleStart() {
 }
 
 /** The window, mounted once: it stays when the button under it goes. */
-export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board['given']>; skew: number; isPromptPage: boolean}) {
+export function StartNew({given, isPromptPage}: {given: NonNullable<Board['given']>; isPromptPage: boolean}) {
   const {isMobile} = useAppShellMobile();
   const [isOpen, setOpen] = useState(false);
   const toast = useToast();
@@ -71,7 +71,7 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
   useEffect(() => {
     if (isOpen || isSaid.current) return;
     isSaid.current = true;
-    const say = () => void toast({body: 'Sent to the coordinator. The Inbox follows it.'});
+    const say = () => void toast({body: SENT});
     // Not dropped when this goes with its tab: the task was sent all the same.
     if (isMobile) setTimeout(say, TOAST_AFTER_MS);
     else say();
@@ -92,7 +92,6 @@ export function StartNew({given, skew, isPromptPage}: {given: NonNullable<Board[
       <VStack gap={0} style={isMobile ? {minHeight: 0} : undefined}>
         <GiveTask
           given={given}
-          skew={skew}
           isPrompt
           isDialog
           onSent={onSent}

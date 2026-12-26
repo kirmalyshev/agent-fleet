@@ -6,8 +6,10 @@
 #[allow(dead_code)]
 mod common;
 
+use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 
 /// Shows a prompt box, and what is typed as work taken. Its shell is named `claude`: a host
 /// knows an agent by its process's name.
@@ -25,20 +27,32 @@ while IFS= read -r line; do
 done
 "#;
 
+/// Ends what a test started once this program is gone, however it ended: also by `SIGKILL`,
+/// where no `drop` runs (#1901). It reads a pipe that only this program holds, so the pipe ends
+/// when the program does. Each line is the `setup` running now, `0` for none.
+const WATCH: &str = r#"
+running=0
+while read -r line; do running=$line; done
+if [ "$running" != 0 ]; then kill -KILL "$running"; sleep 1; fi
+# By the socket's whole path: with `-L`, tmux goes to `/tmp` when the folder is gone, and would
+# end the server of a person's own fleet.
+tmux -S "$1/t/tmux-$(id -u)/agent-fleet-default" kill-server
+tmux -S "$1/t/tmux-$(id -u)/person" kill-server
+cd / && rm -rf -- "$1"
+"#;
+
 struct Home {
     dir: tempfile::TempDir,
     port: u16,
+    watch: Option<Child>,
 }
 
 impl Drop for Home {
+    /// The same end a stopped run gets: the pipe closes, and the watcher cleans up.
     fn drop(&mut self) {
-        // By the sockets' whole paths: with `-L`, tmux goes to `/tmp` when the folder is gone.
-        for server in ["agent-fleet-default", "person"] {
-            let _ = Command::new("sh")
-                .args(["-c", r#"tmux -S "$1/tmux-$(id -u)/$2" kill-server"#, "end"])
-                .arg(self.at("t"))
-                .arg(server)
-                .output();
+        if let Some(mut watch) = self.watch.take() {
+            drop(watch.stdin.take());
+            let _ = watch.wait();
         }
     }
 }
@@ -100,8 +114,27 @@ impl Home {
         )
     }
 
+    /// A group of its own: what stops the test's whole group leaves the watcher to work.
+    fn watch(&self) -> Child {
+        self.command("sh")
+            .args(["-c", WATCH, "watch"])
+            .arg(self.dir.path())
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn running(&self, pid: u32) {
+        let mut pipe = self.watch.as_ref().and_then(|w| w.stdin.as_ref()).unwrap();
+        writeln!(pipe, "{pid}").unwrap();
+    }
+
     fn setup(&self, more: &[&str]) -> Output {
-        self.command(env!("CARGO_BIN_EXE_agent-fleet"))
+        let setup = self
+            .command(env!("CARGO_BIN_EXE_agent-fleet"))
             .args([
                 "setup",
                 "--program",
@@ -110,8 +143,14 @@ impl Home {
                 &self.port.to_string(),
             ])
             .args(more)
-            .output()
-            .unwrap()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        self.running(setup.id());
+        let out = setup.wait_with_output().unwrap();
+        self.running(0);
+        out
     }
 }
 
@@ -137,10 +176,15 @@ fn tmux_machine() -> Option<Home> {
         .and_then(|l| l.local_addr())
         .unwrap()
         .port();
-    let home = Home { dir, port };
+    let mut home = Home {
+        dir,
+        port,
+        watch: None,
+    };
     for sub in ["bin", "sh", "h", "t", "cfg", "repo"] {
         std::fs::create_dir(home.at(sub)).unwrap();
     }
+    home.watch = Some(home.watch());
     let shell = home.at("sh/claude");
     std::os::unix::fs::symlink("/bin/bash", &shell).unwrap();
     let claude = CLAUDE.replacen("SHELL", &shell.to_string_lossy(), 1);

@@ -7,6 +7,7 @@ import {after, before, test} from 'node:test';
 import {chromium, type Browser, type BrowserContextOptions, type Page} from 'playwright';
 import {polled, soon} from './clock.ts';
 import {BOARD, EVERY_TASK, LONG, REDS, TABLES} from './fixture.ts';
+import {fontAt} from './fontFiles.ts';
 import {widen} from './harness.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
@@ -56,6 +57,8 @@ const server = createServer((request, reply) => {
       reply.writeHead(200, {'content-type': 'application/json'}).end('{"token":"good"}');
     });
   }
+  const font = fontAt(path);
+  if (font) return reply.writeHead(200, {'content-type': 'font/woff2'}).end(font);
   if (path === '/ui/fleet') return reply.writeHead(200, {'content-type': 'application/json'}).end('{"name":"blue"}');
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();

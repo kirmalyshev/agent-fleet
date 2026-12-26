@@ -2,10 +2,26 @@
 # commit, then `agent-fleet setup`, until every First step of the board is ticked
 # (scripts/setup-brew.sh). Its own workflow, so that no publish waits for Homebrew, and no
 # push to main runs it.
+# By hand it can instead set up the program Homebrew really gives, on a Mac (#2234).
 name: setup on a clean machine
 
 on:
   workflow_dispatch:
+    inputs:
+      program:
+        description: what the Mac sets up
+        type: choice
+        options:
+        - this commit's build
+        - the released program
+        default: this commit's build
+      mac:
+        description: the Mac for the released program, whichever is free sooner
+        type: choice
+        options:
+        - macos-15
+        - macos-26
+        default: macos-15
   pull_request:
     paths:
     - .github/workflows/setup-clean.yml
@@ -68,7 +84,7 @@ jobs:
   # By hand only: GitHub often has no Apple Silicon runner to give (twice in a row for #1953),
   # and a check that waits for one fails with no step run.
   apple-silicon:
-    if: github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch' && inputs.program != 'the released program'
     runs-on: macos-26
     timeout-minutes: 40
     steps:
@@ -83,3 +99,18 @@ jobs:
     - name: brew install and setup
       timeout-minutes: 12
       run: scripts/setup-brew.sh target/debug/agent-fleet
+
+  # What a person gets: `brew install` from the tap, then setup with the test script of that
+  # release. By hand only, and only when chosen.
+  released-program:
+    if: github.event_name == 'workflow_dispatch' && inputs.program == 'the released program'
+    runs-on: ${{ inputs.mac }}
+    timeout-minutes: 40
+    steps:
+    - uses: actions/checkout@v4
+      timeout-minutes: 3
+      with:
+        sparse-checkout: scripts
+    - name: brew install and setup, as released
+      timeout-minutes: 30
+      run: scripts/setup-released.sh

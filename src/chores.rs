@@ -977,6 +977,7 @@ async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
                 .lines()
                 .filter(|l| l.starts_with("removed") || l.starts_with("freed"))
             {
+                let l = crate::cmdline::without_userinfo(l);
                 eprintln!("agent-fleet host: sweep: {l}");
             }
             if !o.status.success() {
@@ -984,7 +985,7 @@ async fn sweep(cfg: SweepCfg, checkout: PathBuf) {
                     "agent-fleet host: sweep {:?} exited {}: {}",
                     cfg.run,
                     o.status,
-                    String::from_utf8_lossy(&o.stderr).trim()
+                    crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
                 );
             }
         }
@@ -2219,6 +2220,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: vec!["o/p".into()],
+                numbers_apart: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,
