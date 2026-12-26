@@ -3151,11 +3151,7 @@ impl State {
                 self.ci_observed(d, ts);
                 let key = Self::verdict_key(&d.repo, d.pr);
                 // A late older observation, or a move GitHub never makes, is refused.
-                if self
-                    .pr_states
-                    .get(&key)
-                    .is_none_or(|o| o.at <= ts && o.state.state.may_become(d.state))
-                {
+                if self.takes_pr_state(d, ts) {
                     self.pr_states.insert(
                         key,
                         PrObserved {

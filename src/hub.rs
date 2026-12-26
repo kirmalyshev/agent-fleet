@@ -757,6 +757,35 @@ impl Hub {
                 });
             }
         }
+        // A PR that ends takes the goals' waits on it along, in the same transaction.
+        if let Known::PrState(d) = &e.body
+            && !self
+                .store
+                .contains(&e.id)
+                .map_err(|e| Reject::Internal(format!("{e:#}")))?
+        {
+            let ended = self.state.waits_ended_by(d, e.ts);
+            if !ended.is_empty() {
+                let at = e.ts;
+                let mut events = vec![e.into_event()];
+                for (wait, project) in ended {
+                    let hub = event::Actor {
+                        kind: ActorKind::Hub,
+                        id: "hub".into(),
+                    };
+                    let body = Known::GoalWaitEnded(event::GoalWaitEnded {});
+                    let mut end = event::Envelope::new(hub, project, body).re(wait);
+                    end.ts = at;
+                    events.push(end.into_event());
+                }
+                let id = events[0].id.clone();
+                self.append_all(events)?;
+                return Ok(Accepted {
+                    id,
+                    duplicate: false,
+                });
+            }
+        }
         self.append(e.into_event())
     }
 
@@ -3985,6 +4014,70 @@ mod tests {
         fn submit(&mut self, raw: &Value) -> Result<Accepted, Reject> {
             self.submit_as(raw, &Scope::Shared(Arc::default()))
         }
+    }
+
+    #[test]
+    fn a_pull_request_that_ends_takes_the_goals_waits_on_it_along() {
+        let mut h = hub();
+        let root = "agent:h/s/root";
+        let post = |h: &mut Hub, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: root.into(),
+            };
+            let e = serde_json::to_value(Envelope::new(actor, "p", body)).unwrap();
+            h.submit(&e).map(|_| ())
+        };
+        let role = Known::AgentRole(event::AgentRole {
+            agent: root.into(),
+            level: Some(event::Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        post(&mut h, role).unwrap();
+        let made = Known::GoalCreated(event::GoalCreated {
+            goal: "goal:a".into(),
+            project: "p".into(),
+            text: "A".into(),
+            known: None,
+            proposed: false,
+        });
+        post(&mut h, made).unwrap();
+        let wait = |pr: &str| {
+            Known::GoalWaitAdded(event::GoalWaitAdded {
+                goal: "goal:a".into(),
+                what: "w".into(),
+                on: "operator".into(),
+                pr: Some(pr.into()),
+                since: None,
+            })
+        };
+        let pr = |n: u64, state: event::PrPhase| {
+            Known::PrState(event::PrState {
+                repo: "o/r".into(),
+                pr: n,
+                state,
+                head: None,
+                checks: None,
+                review: None,
+                mergeable: None,
+                ci: None,
+            })
+        };
+        assert!(post(&mut h, wait("#1")).is_err());
+        for p in ["O/R#1", "o/r#2", "o/r#3"] {
+            post(&mut h, wait(p)).unwrap();
+        }
+        let open = |h: &Hub| h.state.goals["goal:a"].waits.len();
+        post(&mut h, pr(1, event::PrPhase::Merged)).unwrap();
+        assert_eq!(open(&h), 2);
+        post(&mut h, pr(2, event::PrPhase::Closed)).unwrap();
+        assert_eq!(open(&h), 1);
+        let events = h.events;
+        post(&mut h, pr(2, event::PrPhase::Closed)).unwrap();
+        assert_eq!(h.events, events + 1, "no second goal.wait_ended");
+        assert_eq!(open(&h), 1);
+        assert!(post(&mut h, wait("o/r#1")).is_err());
     }
 
     #[test]

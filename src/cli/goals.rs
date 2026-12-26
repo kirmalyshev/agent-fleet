@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::state::{Goal, GoalPhase};
+use crate::state::{Asked, Goal, GoalPhase};
 use crate::*;
 
 /// `x` or `goal:x`.
@@ -26,7 +26,11 @@ fn stands(g: &Goal) -> String {
         GoalPhase::Dropped { .. } => "dropped",
     };
     let lead = g.answers().lead().unwrap_or("none");
-    format!("version {}, {phase}, lead {lead}", g.words.version)
+    let asked = match g.asked() {
+        Asked::None => "",
+        _ => ", a change waits for the person",
+    };
+    format!("version {}, {phase}, lead {lead}{asked}", g.words.version)
 }
 
 /// Refuses a goal no task can hang on, before anything else is written.
@@ -113,7 +117,6 @@ pub(crate) async fn goals(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// The event if the fold takes it, else why not.
 /// What `goal give` to the holder says: it changes nothing.
 fn has_already(g: &Goal, lead: &str, goal: &str) -> String {
     let asks = match g.phase() {
@@ -133,6 +136,7 @@ fn returns(state: &State, goal: &str) -> Result<String> {
     }
 }
 
+/// The event if the fold takes it, else why not.
 fn taken(state: &State, e: &Envelope<Known>, goal: &str) -> Result<()> {
     let mut after = state.clone();
     after.apply(&e.clone().into_event());
