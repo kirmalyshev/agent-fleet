@@ -2552,6 +2552,37 @@ the `|| true` keeps an old binary from blocking the program it hooks.
   "UserPromptSubmit": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook signal || true" } ] } ] } }
 ```
 
+**Moving the coordinator (#2227).** `agent-fleet coordinator move --to t3code` is a person's
+command at a terminal: it checks, asks for a `yes` that names full access, and writes the seat
+`agreed`. It is refused unless the hub (the `x-agent-fleet-build` header of `/state`) and every
+live host run the command's build, the agents are in herdr, no rotation or crash return is under
+way, and the T3 Code app runs, started outside a terminal pane: the process that listens on its
+port is read (`/proc` on Linux, `sysctl` and `lsof` on a Mac; an empty answer is one that cannot be read), at
+the yes and again by the host
+before the old coordinator is ended. The chat's claim counts only from a shell with no pane mark,
+without `--as`, after a hook of the chat's folder ran in it. The running host does the rest and
+is the only writer of the seat from then on:
+
+| Seat | The host does | Next |
+| --- | --- | --- |
+| `agreed` | checks T3 Code answers, waits for rest, `/exit`; then watches the old one's pane until it has held nobody for 30 s | `old_ended`; `home` if T3 Code does not answer or it never rests, or, once asked, its exit dialog stays open or it rests 10 min more (a failed `/exit` call is watched like a sent one) |
+| `old_ended` | pane closed; writes the chat's folder, a one-time word, `t3 thread start` | `starting`; `returning` |
+| `starting` | waits for `coordinator claim <word>` from the chat, and lists the chat itself | `seated`; `returning` after 10 min |
+| `returning` | once none is listed for 30 s, starts the coordinator in herdr, as a person does; after a start that did not end, names the agent in its pane or closes the pane; three starts a move | the file is removed |
+
+`/exit` is typed only to the agent `coordinator` in the noted pane, at rest with an empty prompt
+line. The host notes the multiplexer's server beside each pane: a pane is closed or an agent
+named only while that server answers, or the pane still carries the name; else it is left open and
+the log says so.
+
+`coordinator move --to herdr` is the way back and asks no build; it refuses while the chat is at
+work or in a question (a T3 Code that does not answer refuses nothing). `coordinator rotate` is
+refused while the seat is anything but `home`, and a chat that gives up waiting to be seated (90 s)
+takes its claim back. The host's T3 Code token reads only, and its session is revoked when the file
+is removed. `coordinator-move.log` in the
+data dir says what the host did; a state that stands for 45 min is a `coordinator-move` finding
+of `doctor`. Before a rollback to an older agent-fleet, move back first.
+
 **Tells into the coordinator's chat (#2227).** While the seat file says `seated`, the host makes
 `coordinator-chat/.claude/settings.json` in its data dir (the T3 Code project of the chat): the
 coordinator's hooks, calling the program by the path that outlives an update, the instance's

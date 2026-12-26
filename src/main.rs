@@ -92,6 +92,7 @@ mod scan_held;
 mod scorecard;
 mod scratch_host;
 mod seat;
+mod seat_move;
 mod service_unit;
 mod setup;
 mod shipped;
@@ -290,6 +291,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         // the bash guard and the wrapped status line run even when the instance directory
         // cannot be made.
         let paths = Paths::from_env(&cli.instance).ok();
+        if let Some(paths) = &paths {
+            seat::hooked(&paths.dir, seat::var);
+        }
         match cmd {
             HookCmd::Bash { grok } => {
                 let mut input = String::new();
@@ -592,6 +596,19 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             cmd: Some(CoordinatorCmd::Tick { .. }),
             ..
         } => return cli::coordinator::tick(&ctx).await,
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Move { to }),
+            ..
+        } => {
+            return match to.as_str() {
+                "t3code" => cli::coordinator_move::into_chat(&ctx).await,
+                _ => cli::coordinator_move::back(&ctx).await,
+            };
+        }
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Claim { word }),
+            ..
+        } => return cli::coordinator_move::claim(&ctx, word).await,
         Cmd::Hub { listen, db, check } => {
             if *check {
                 let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
@@ -797,6 +814,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     hub: ctx.cli.hub.as_deref(),
                     token_file: ctx.cli.token_file.as_deref(),
                 };
+                chat_folder::remember(&fleet);
+                cmdline::note_running_build(&cfg.data_dir);
                 chat_folder::write_if_seated(&cfg.data_dir, &exe, &fleet)
             }) {
                 eprintln!("agent-fleet host: the coordinator's chat folder: {e:#}");

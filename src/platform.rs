@@ -186,6 +186,8 @@ pub(crate) use os::terminal_of;
 
 /// `pid`'s environment, NUL-separated.
 pub(crate) use os::environ;
+/// Who listens on a TCP port of this machine.
+pub(crate) use os::listener;
 
 /// `pid`'s program file and whether the kernel says it is deleted; `None` when it cannot be
 /// read, and on macOS, which reports neither.
@@ -562,5 +564,56 @@ mod terminal_tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(got, None);
+    }
+}
+
+/// What the move of the coordinator (#2227) asks the real system.
+#[cfg(test)]
+mod listen_tests {
+    use std::net::TcpListener;
+
+    #[test]
+    fn the_listener_of_a_port_is_found_and_a_free_port_has_none() {
+        let held = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert_eq!(super::listener(port), Some(std::process::id()));
+        drop(held);
+        assert_eq!(super::listener(port), None);
+    }
+
+    /// Not a test: the child the next one reads. The test binary, since macOS shows nobody the
+    /// environment of the system's own programs.
+    #[test]
+    #[ignore = "started by the_environment_of_a_child_shows_its_pane_mark"]
+    fn a_child_that_waits() {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_environment_of_a_child_shows_its_pane_mark() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::listen_tests::a_child_that_waits",
+                "--ignored",
+            ])
+            .env("TMUX_PANE", "%9")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        // `spawn` can return before the new program's environment is in place.
+        let marked = || {
+            super::environ(child.id())
+                .is_some_and(|env| env.split(|b| *b == 0).any(|e| e == b"TMUX_PANE=%9"))
+        };
+        let began = std::time::Instant::now();
+        let mut seen = marked();
+        while !seen && began.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            seen = marked();
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(seen, "its environment shows the mark");
     }
 }

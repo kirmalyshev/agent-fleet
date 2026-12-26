@@ -1457,6 +1457,22 @@ rotate waits up to two minutes for herdr to see the agent there, and if it does 
 to look at the pane and gives no start command.
 Other levels are `domain-lead`, `implementation-lead` and `implementer`, each with a `--lead`.
 
+### The coordinator in a T3 Code chat
+
+You can talk with the coordinator as a chat in the T3 Code desktop app while the other agents stay
+in herdr. In a terminal, on the coordinator's computer, with the app open:
+
+```bash
+agent-fleet coordinator move --to t3code   # asks for a yes: the chat runs with full access
+agent-fleet coordinator move --to herdr    # the way back
+```
+
+Then pin the chat in T3 Code. The way back waits for the chat to be at rest; after it, archive the
+chat, which still believes it is the coordinator. While the app is closed nobody hands
+out work, and nothing starts the app after the computer restarts. The move needs the hub and every
+host on the same build. **Before you go back to an older agent-fleet, move the coordinator back
+first:** an older version does not see the chat and may start a second coordinator.
+
 ## Watch and steer the fleet: `agent-fleet tui`
 
 `agent-fleet tui` shows the whole fleet on one screen and refreshes every 2 s. The top lines

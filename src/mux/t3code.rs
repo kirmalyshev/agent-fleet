@@ -791,6 +791,33 @@ impl T3Code {
         }
     }
 
+    /// Whether the server says `thread` is at work or waits for the person. False also when it
+    /// does not answer: nothing is known then.
+    pub(super) async fn at_work(&self, thread: &str) -> bool {
+        let all = json!({"allProjects": true, "includeSubagents": false});
+        let Ok(listed) = self.pages("t3_thread_list", all, "threads").await else {
+            return false;
+        };
+        let Some(listed) = listed.iter().find(|t| t["threadId"] == json!(thread)) else {
+            return false;
+        };
+        let busy = |t: &Value| {
+            let status = t["status"].as_str().unwrap_or_default();
+            let asks = t["waitingForInput"] == json!(true);
+            matches!(status_of(status, asks), "working" | "blocked")
+        };
+        if busy(listed) {
+            return true;
+        }
+        let Ok(read) = self
+            .tool("t3_thread_read", json!({"threadId": thread, "limit": 1}))
+            .await
+        else {
+            return false;
+        };
+        busy(&read["thread"]) || read["thread"]["pendingRequestCount"].as_u64() > Some(0)
+    }
+
     /// Why the latest run of `thread` failed: the text of its `error` item, which only the
     /// `activity` view of a thread holds.
     async fn failure_reason(&self, thread: &str) -> Result<String> {

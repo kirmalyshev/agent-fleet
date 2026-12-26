@@ -3416,8 +3416,10 @@ async fn get_events(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> R
 /// Gzipped for a client that asks (#1664), at the fastest level: it is another body each time.
 async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response {
     let state = hub.lock().unwrap().state.clone();
+    // For a caller that must run the same build as the hub (#2227).
+    let build = [("x-agent-fleet-build", crate::cmdline::build())];
     if !accepts_gzip(&headers) {
-        return Json(state).into_response();
+        return (build, Json(state)).into_response();
     }
     let body = serde_json::to_vec(&state).map_err(|e| Reject::Internal(e.to_string()));
     match body.and_then(|b| gzip_body(&b, flate2::Compression::fast())) {
@@ -3426,7 +3428,7 @@ async fn get_state(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Respons
                 (header::CONTENT_TYPE, "application/json"),
                 (header::CONTENT_ENCODING, "gzip"),
             ];
-            (kind, body).into_response()
+            (build, kind, body).into_response()
         }
         Err(r) => reject(r),
     }

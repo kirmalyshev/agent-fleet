@@ -190,3 +190,7 @@ pub(crate) mod groups {
 pub fn open_to_owner(_: BorrowedFd<'_>, _: &CStr, _: u32) -> std::io::Result<()> {
     Err(std::io::ErrorKind::PermissionDenied.into())
 }
+
+pub fn listener(_: u16) -> Option<u32> {
+    None
+}

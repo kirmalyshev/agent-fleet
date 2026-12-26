@@ -1143,6 +1143,13 @@ impl Client {
         }
     }
 
+    /// The hub's build; `None` from a hub that does not say it.
+    pub(crate) async fn hub_build(&self) -> Result<Option<String>> {
+        let res = self.get("/state").await?;
+        let build = res.headers().get("x-agent-fleet-build");
+        Ok(build.and_then(|b| b.to_str().ok()).map(String::from))
+    }
+
     pub async fn state(&self) -> Result<State> {
         self.state_within(Duration::from_secs(10)).await
     }

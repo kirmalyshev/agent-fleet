@@ -1150,6 +1150,11 @@ async fn leave(
     }
 }
 
+/// Whether the exit dialog is what `pane` shows: its session is still there.
+pub(crate) async fn exit_dialog_open(sock: &Mux, pane: &str) -> bool {
+    matches!(screen(sock, pane).await, Ok(t) if exit_dialog(&t))
+}
+
 /// A rotation that failed after the old session left: `pane` is at its shell with no
 /// coordinator, and nobody holds the role to read a tell about it.
 #[derive(Debug)]
@@ -1185,6 +1190,29 @@ pub fn failure_recipients(s: &State, at_shell: bool) -> Vec<String> {
         out.push(COORDINATOR.into());
     }
     out
+}
+
+/// Ends the session at rest in `pane` for good, as the first half of a swap: `/exit`, its
+/// dialog answered, and nothing left to wait for past the exit wait.
+pub(crate) async fn ask_exit(sock: &Mux, pane: &str) -> Result<()> {
+    herdr_call(
+        sock,
+        "agent.prompt",
+        json!({ "target": pane, "text": "/exit" }),
+    )
+    .await
+    .context("ask it to /exit")?;
+    Ok(())
+}
+
+/// Waits for the session in `pane`, asked to `/exit`, to leave, and answers its exit dialog.
+pub(crate) async fn await_exit(sock: &Mux, pane: &str) -> Result<()> {
+    let w = Waits {
+        exit: Duration::from_secs(5 * 60),
+        gone: Duration::ZERO,
+        ..WAITS
+    };
+    leave(sock, pane, &w, None, None).await
 }
 
 async fn swap(

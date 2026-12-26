@@ -304,6 +304,16 @@ impl Host {
     /// Starts a run for `agent`, unless it was given up. Says why its lead is to hear of it.
     fn right_due(self: &Arc<Self>, agent: &str, pane: &str) -> Option<String> {
         let id = ulid::Ulid::new().to_string();
+        // A coordinator's move and its return after a crash each begin only while the other
+        // does not (#2227): one lock, held over the check and the first write.
+        let coordinator = agent.ends_with(&format!("/{}", crate::seat::COORDINATOR));
+        let _seat = coordinator
+            .then(|| crate::seat::lock(&self.cfg.data_dir))
+            .transpose()
+            .ok()?;
+        if coordinator && may_start_coordinator(&self.cfg.data_dir) != MayStart::Yes {
+            return None;
+        }
         let since = {
             let mut r = self.restarts.lock().unwrap();
             self.right_moved(&mut r, agent, &Step::Seen(Utc::now()));

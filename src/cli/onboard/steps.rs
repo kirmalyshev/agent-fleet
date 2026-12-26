@@ -772,6 +772,12 @@ fn strongest_profile(fleet: &FleetConfig, program: &str, wanted: Option<&str>) -
         .map(|(name, _)| name.clone())
 }
 
+/// The model of the strongest profile of `program`, when it names one.
+pub(crate) fn strongest_model(fleet: &FleetConfig, program: &str) -> Option<String> {
+    let profile = strongest_profile(fleet, program, None)?;
+    model_of(&fleet.profiles.get(&profile)?.args).map(String::from)
+}
+
 /// The model a profile's `args` name, in either spelling.
 fn model_of(args: &[String]) -> Option<&str> {
     let mut args = args.iter();

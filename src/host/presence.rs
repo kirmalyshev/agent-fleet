@@ -1290,7 +1290,17 @@ impl Host {
         let mut sub = herdr_subscribe(&self.cfg.mux, sub).await?;
         // Catch up on whatever changed before the subscription existed.
         let server = self.cfg.mux.server().await.ok();
-        let info = herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await?;
+        let info = match herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane })).await {
+            // The seat's chat left the port: no event says so as a closed pane's does, and the
+            // coordinator may live on in another pane under the same id (#2227).
+            Err(e)
+                if pane == crate::mux::SEAT_PANE
+                    && crate::mux::mux_gone(&e, &["pane_not_found"]) =>
+            {
+                return Ok(());
+            }
+            got => got?,
+        };
         self.answered(&self.subject_of(pane), WATCH_LOST);
         // Only a blank is filled: a later server's agent in a reused pane id is the inventory's
         // or a detection's to record, with the pane's record.
