@@ -113,7 +113,10 @@ With it, all of their services start with the computer too. After their yes, add
 services` to the setup command of step 2. With herdr the agents do not come back whole yet: one that
 herdr brings back runs without the fleet's settings.
 
-A fleet that already runs cannot be moved to services yet: setup says so and changes nothing.
+A fleet that `setup` started in panes can be moved: the same command names what it will stop, close
+and turn on, and asks for that yes. No agent is ended or started again. If it says that a service
+cannot read a repository, tell them, and only on their word add `--agreed unreadable` too.
+`agent-fleet setup --no-service` moves the hub and the host back into panes.
 
 ## A second fleet, or a fleet with a name
 

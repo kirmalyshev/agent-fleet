@@ -823,7 +823,10 @@ server, with the `PATH` of your login shell, and turns lingering on, so that all
 with the computer. A unit that stops after five faults in five minutes stays down, and `setup
 --check` names it. `setup --remove` takes away the units it wrote and you did not change. herdr's
 server is not a service yet, and an agent that herdr brings back after a restart runs without the
-fleet's settings. A fleet that already runs is not moved. Where `systemd-oomd` runs, it can still
+fleet's settings. On a fleet that `setup` started
+in panes, `setup --service` moves the hub and the host into services and `setup --no-service` moves
+them back; no agent is ended or started again, and what they say is then in `journalctl --user -u
+<unit>`. Where `systemd-oomd` runs, it can still
 end a whole service at once. All of them, and so every agent, end when your user's service manager
 (`user@<uid>.service`) ends, and systemd does not start that one again by itself: a new sign-in, a
 restart of the computer or `sudo systemctl start user@<uid>.service` does. With tmux only its unit

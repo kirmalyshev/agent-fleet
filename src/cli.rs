@@ -294,6 +294,9 @@ pub(crate) enum Cmd {
         /// that already runs is not moved yet.
         #[arg(long, conflicts_with_all = ["check", "remove"])]
         service: bool,
+        /// Move the hub and the host of a fleet with services back into panes. No agent is ended.
+        #[arg(long, conflicts_with_all = ["check", "remove", "service", "guide", "chat_skill"])]
+        no_service: bool,
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository

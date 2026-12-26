@@ -535,6 +535,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         port,
         agreed,
         service,
+        no_service,
     } = &cli.cmd
     {
         let answers = cli::onboard::Answers {
@@ -546,6 +547,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             port: *port,
             agreed: agreed.clone(),
             service: *service,
+            no_service: *no_service,
         };
         let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;

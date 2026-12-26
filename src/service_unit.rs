@@ -204,7 +204,8 @@ mod tests {
         ] {
             assert!(!code.contains(&format!("\"{verb}\"")), "{verb}");
         }
-        assert_eq!(code.matches("\"disable\"").count(), 1);
+        // `--remove`, and the way back into panes.
+        assert_eq!(code.matches("\"disable\"").count(), 2);
         // The one stop there is of a slice with nothing in it.
         let slices = include_str!("platform/linux.rs");
         for verb in ["restart", "try-restart", "reload-or-restart", "kill"] {

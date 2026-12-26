@@ -10,8 +10,6 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
-// Until the move is wired, on this branch: its decisions are asked by tests only.
-#[cfg_attr(not(test), expect(dead_code))]
 mod migrate;
 
 use super::made::{
@@ -47,6 +45,8 @@ pub(crate) struct Answers {
     pub port: Option<u16>,
     pub agreed: Vec<Agreed>,
     pub service: bool,
+    /// Move the hub and the host back into panes.
+    pub no_service: bool,
 }
 
 const HUB_PORT: u16 = 7710;
@@ -148,7 +148,13 @@ struct Panes {
 }
 
 /// Makes and starts the service that runs `agent-fleet <args>` of this fleet.
-fn own_service(ctx: &Ctx, path: &str, role: &str, args: &[&str]) -> Result<()> {
+fn own_service(ctx: &Ctx, path: &str, role: &'static str, args: &[&str]) -> Result<()> {
+    let unit = own_unit(ctx, path, role, args)?;
+    units::start(&ctx.paths.dir, &ctx.cli.instance, &unit)
+}
+
+/// The unit of `agent-fleet <args>`.
+fn own_unit(ctx: &Ctx, path: &str, role: &'static str, args: &[&str]) -> Result<Unit<'static>> {
     let exe = crate::cmdline::this_exe()?;
     let mut command = vec![exe.to_string_lossy().into_owned()];
     if ctx.cli.instance != DEFAULT_INSTANCE {
@@ -160,8 +166,31 @@ fn own_service(ctx: &Ctx, path: &str, role: &str, args: &[&str]) -> Result<()> {
     if role == "host" {
         env.extend(finds_env());
     }
-    let unit = Unit { role, command, env };
-    units::start(&ctx.paths.dir, &ctx.cli.instance, &unit)
+    Ok(Unit { role, command, env })
+}
+
+/// The unit of the fleet's tmux server.
+fn tmux_unit(ctx: &Ctx, path: &str, session: &str) -> Result<Unit<'static>> {
+    let mux = mux::for_host(MuxKind::Tmux, None, &ctx.cli.instance, session, None)?;
+    let Mux::Tmux(tmux) = &mux else {
+        bail!("no tmux server's name");
+    };
+    let command = vec![
+        units::program(path, "tmux")?,
+        "-L".into(),
+        tmux.server_name().into(),
+        // The fleet's server, without the person's tmux settings.
+        "-f".into(),
+        "/dev/null".into(),
+        "-D".into(),
+    ];
+    let mut env = vec![("PATH".to_string(), path.to_string())];
+    env.extend(finds_env());
+    Ok(Unit {
+        role: "tmux",
+        command,
+        env,
+    })
 }
 
 /// What the tmux and host units need to find what `setup` sees: tmux's server, by its
@@ -221,21 +250,8 @@ fn lasting(kind: MuxKind) -> Result<()> {
     Ok(())
 }
 
-/// Whether this run makes services: asked for, or made before. Everything that would stop it is
-/// found here, before anything is changed.
-fn wants_services(
-    ctx: &Ctx,
-    answers: &mut Answers,
-    kind: MuxKind,
-    before: &Made,
-    running: bool,
-    person: bool,
-) -> Result<bool> {
-    let made = !run::services(&ctx.paths.dir)?.units.is_empty();
-    if !made && !answers.service {
-        return Ok(false);
-    }
-    let without = "run `agent-fleet setup` without --service";
+/// Whether services can be made here at all; `false` where no service manager answers.
+fn services_possible(without: &str) -> Result<bool> {
     match units::here() {
         UserServices::Here => {}
         UserServices::NotYet => {
@@ -264,6 +280,27 @@ fn wants_services(
             ));
             return Ok(false);
         }
+    }
+    Ok(true)
+}
+
+/// Whether this run makes services: asked for, or made before. Everything that would stop it is
+/// found here, before anything is changed.
+fn wants_services(
+    ctx: &Ctx,
+    answers: &mut Answers,
+    kind: MuxKind,
+    before: &Made,
+    running: bool,
+    person: bool,
+) -> Result<bool> {
+    let made = !run::services(&ctx.paths.dir)?.units.is_empty();
+    if !made && !answers.service {
+        return Ok(false);
+    }
+    let without = "run `agent-fleet setup` without --service";
+    if !services_possible(without)? {
+        return Ok(false);
     }
     lasting(kind)?;
     if made {
@@ -1502,6 +1539,9 @@ async fn steps(
         ));
     }
     let running = !matches!(hub_says(ctx).await, HubSays::Down);
+    if migrate::wanted(run::stands(&ctx.paths.dir)?, &answers, &before, running) {
+        return migrate::run(ctx, dir, kind, &answers, person).await;
+    }
     let services = wants_services(ctx, &mut answers, kind, &before, running, person)?;
     let choice = choose(dir, &answers, &agents, person)?;
     // The session of this machine's coordinator, when the hub answers and knows one.
@@ -1542,26 +1582,7 @@ async fn steps(
         false => None,
     };
     if let (Some(path), MuxKind::Tmux) = (&path, kind) {
-        let mux = mux::for_host(kind, None, &ctx.cli.instance, &session, None)?;
-        let Mux::Tmux(tmux) = &mux else {
-            bail!("no tmux server's name");
-        };
-        let command = vec![
-            units::program(path, "tmux")?,
-            "-L".into(),
-            tmux.server_name().into(),
-            // The fleet's server, without the person's tmux settings.
-            "-f".into(),
-            "/dev/null".into(),
-            "-D".into(),
-        ];
-        let mut env = vec![("PATH".to_string(), path.clone())];
-        env.extend(finds_env());
-        let unit = Unit {
-            role: "tmux",
-            command,
-            env,
-        };
+        let unit = tmux_unit(ctx, path, &session)?;
         units::start(&ctx.paths.dir, &ctx.cli.instance, &unit)?;
         say(good("tmux's server is a service"));
     }

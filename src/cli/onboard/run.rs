@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::lock;
 
-use super::shift::{self, At, Shift};
+use super::shift::{self, At, Consent, Shift};
 
 /// What a person can say yes to (`setup --agreed`). The program knows it only from whoever passes
 /// the flag: it cannot prove that a person said it.
@@ -22,6 +22,8 @@ pub(crate) enum Agreed {
     WorkWithoutAsking,
     /// The hub, the host and tmux's server are services that start with the computer.
     Services,
+    /// The move into services goes on although a service cannot read a repository.
+    Unreadable,
 }
 
 impl Agreed {
@@ -29,6 +31,7 @@ impl Agreed {
         match self {
             Agreed::WorkWithoutAsking => "work-without-asking",
             Agreed::Services => "services",
+            Agreed::Unreadable => "unreadable",
         }
     }
 }
@@ -222,6 +225,9 @@ pub(crate) struct Record {
     /// Where the move between panes and services stands; [`shift::unrecorded`] without it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shift: Option<Shift>,
+    /// The person's yes to the move on its way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<Consent>,
     /// What a later binary added: kept through a save.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
@@ -319,6 +325,10 @@ pub(super) fn enter(data_dir: &Path, attempt: u32, at: At) -> Result<()> {
         let now = r.shift_now();
         let next = shift::next(now, shift::Event::Enter { attempt, at });
         r.shift = next.or(r.shift);
+        // A yes is for one move: at rest the next one is asked anew.
+        if next.is_some() && matches!(at, At::Panes | At::Services) {
+            r.consent = None;
+        }
         next.map(drop).with_context(|| {
             format!(
                 "the move stands at {:?} and takes no step to {at:?}",
@@ -330,7 +340,18 @@ pub(super) fn enter(data_dir: &Path, attempt: u32, at: At) -> Result<()> {
 
 /// Ends a removal: nothing of a move is left on record.
 pub(super) fn forget_shift(data_dir: &Path) -> Result<()> {
-    Record::change(data_dir, |r| r.shift = None)
+    Record::change(data_dir, |r| {
+        r.shift = None;
+        r.consent = None;
+    })
+}
+
+pub(super) fn consent(data_dir: &Path) -> Result<Option<Consent>> {
+    Ok(Record::load(data_dir)?.consent)
+}
+
+pub(super) fn say_yes(data_dir: &Path, consent: Consent) -> Result<()> {
+    Record::change(data_dir, |r| r.consent = Some(consent))
 }
 
 pub(super) fn services(data_dir: &Path) -> Result<Services> {
@@ -515,6 +536,21 @@ mod tests {
             std::fs::write(file(dir.path()), record.to_string()).unwrap();
             assert_eq!(stands(dir.path()).unwrap(), at);
         }
+    }
+
+    #[test]
+    fn a_yes_is_forgotten_once_the_move_is_at_rest() {
+        let d = tempfile::tempdir().unwrap();
+        let attempt = take_over(d.path()).unwrap();
+        say_yes(d.path(), Consent::default()).unwrap();
+        enter(d.path(), attempt, At::Written).unwrap();
+        assert!(consent(d.path()).unwrap().is_some());
+        let back = At::GoingBack {
+            why: shift::Back::Failed,
+        };
+        enter(d.path(), attempt, back).unwrap();
+        enter(d.path(), attempt, At::Panes).unwrap();
+        assert!(consent(d.path()).unwrap().is_none());
     }
 
     #[test]

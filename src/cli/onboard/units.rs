@@ -40,7 +40,7 @@ pub(super) struct Unit<'a> {
 
 /// The unit file. A fault starts it again after a pause, five times in five minutes and no more.
 /// `OOMPolicy=continue`: one process ended for memory ends no other of the unit.
-fn text(instance: &str, u: &Unit) -> Result<String> {
+pub(super) fn text(instance: &str, u: &Unit) -> Result<String> {
     let words = |args: &[String]| -> Result<String> {
         let words: Result<Vec<String>> = args.iter().map(|a| word(a, true)).collect();
         Ok(words?.join(" "))
@@ -297,16 +297,82 @@ pub(super) fn linger(data_dir: &Path, say: impl Fn(Line)) -> Result<bool> {
     if on {
         return Ok(true);
     }
+    // On record before it is done, so that the way back knows whose it is.
+    run::change_services(data_dir, |s| s.linger = true)?;
     if loginctl(&["enable-linger", &user]).is_some_and(|o| o.status.success()) {
-        run::change_services(data_dir, |s| s.linger = true)?;
         say(good("your services start with the computer"));
         return Ok(true);
     }
+    run::change_services(data_dir, |s| s.linger = false)?;
     say(note(format!(
         "the services start only when you sign in: run `sudo loginctl enable-linger {user}` to \
          have them start with the computer"
     )));
     Ok(false)
+}
+
+/// Turns lingering off again, when the record says this setup turned it on.
+pub(super) fn unlinger(data_dir: &Path, say: impl Fn(Line)) -> Result<()> {
+    if !run::services(data_dir)?.linger {
+        return Ok(());
+    }
+    let user = user();
+    if loginctl(&["disable-linger", &user]).is_some_and(|o| o.status.success()) {
+        run::change_services(data_dir, |s| s.linger = false)?;
+    } else {
+        say(note(format!(
+            "lingering stays on: `sudo loginctl disable-linger {user}` turns it off"
+        )));
+    }
+    Ok(())
+}
+
+/// The process systemd runs for `name` now.
+pub(super) fn main_pid(name: &str) -> Option<u32> {
+    let mut c = Command::new("systemctl");
+    c.args(["--user", "show", "-p", "MainPID", "--value", name]);
+    let out = kill::limited_sync(c, LIMIT).ok()?;
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    (pid != 0).then_some(pid)
+}
+
+/// What the service manager gives every service, beside what its unit names.
+pub(super) fn manager_env() -> Vec<(String, String)> {
+    let mut c = Command::new("systemctl");
+    c.args(["--user", "show-environment"]);
+    let out = kill::limited_sync(c, LIMIT).map(|o| o.stdout);
+    String::from_utf8_lossy(&out.unwrap_or_default())
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Takes `role`'s unit away on the way back into panes. The hub's and the host's services end
+/// with it; tmux's server is left running, and only its unit goes.
+pub(super) fn retire(data_dir: &Path, instance: &str, role: &str) -> Result<()> {
+    let name = service_unit::name(instance, role);
+    let recorded = run::services(data_dir)?.units;
+    let named = |w: &&Wrote| w.file.file_name().is_some_and(|f| f == name.as_str());
+    let Some(wrote) = recorded.iter().find(named) else {
+        return Ok(());
+    };
+    let file = wrote.file.clone();
+    if file.exists() {
+        if !wrote.unchanged() {
+            bail!(
+                "{} was changed since setup wrote it: it is left as it is",
+                file.display()
+            );
+        }
+        // `--now` ends what the unit runs: the hub and the host, never tmux's server.
+        let now = (role != "tmux").then_some("--now");
+        let args: Vec<&str> = ["disable"].into_iter().chain(now).chain([&*name]).collect();
+        systemctl(&args)?;
+        std::fs::remove_file(&file).with_context(|| format!("delete {}", file.display()))?;
+        systemctl(&["daemon-reload"])?;
+    }
+    run::change_services(data_dir, |s| s.units.retain(|w| w.file != file))
 }
 
 /// The folders of `path` that are there and are not temporary, each once.
