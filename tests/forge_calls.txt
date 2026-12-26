@@ -4,4 +4,3 @@ orphanpr 2
 red_main 8
 red_main/night 1
 release 2
-sweep 1
