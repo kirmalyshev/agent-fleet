@@ -1168,7 +1168,7 @@ pub fn real_pr_head<'a>(
     tree: &'a Path,
     sha: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     Box::pin(async move { pr_head_with(&gh, tree, sha).await })
 }
 

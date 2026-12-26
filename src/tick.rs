@@ -1087,7 +1087,7 @@ pub async fn pr_end_loop(host: std::sync::Arc<crate::host::Host>) {
     loop {
         tokio::time::sleep(wait).await;
         let Ok(view) = host.view() else { continue };
-        let gh = crate::forge::github::bin();
+        let gh = crate::forge::program();
         let Ok(ended) = pr_end_pass(&gh, &host.cfg, &view.state).await else {
             continue;
         };
