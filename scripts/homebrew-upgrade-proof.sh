@@ -42,12 +42,16 @@ old='' before=''
 for commit in $(git -C "$tap" log --format=%H -- Formula/agent-fleet.rb); do
   v=$(git -C "$tap" show "$commit:Formula/agent-fleet.rb" |
     sed -n 's|.*/releases/download/v\{0,1\}\([^/]*\)/.*|\1|p' | sed -n 1p)
+  [ -n "$v" ] || fail "no version in the tap's formula at $commit"
   if [ "$v" != "$new" ]; then
     old=$v before=$commit
     break
   fi
 done
-[ -n "$old" ] || fail "the tap has no release before $new"
+if [ -z "$old" ]; then
+  echo "::notice::the tap has no release before $new: there is no upgrade to check"
+  exit 0
+fi
 
 at="installing $old from the tap's history"
 brew uninstall agent-fleet >/dev/null 2>&1 || true
@@ -120,4 +124,5 @@ lost=$(comm -23 "$dir/accepted" "$dir/kept")
 [ -z "$lost" ] || fail "accepted and gone: $lost"
 accepted=$(wc -l <"$dir/accepted")
 [ "$accepted" -gt "$upgraded" ] || fail "no write was accepted after the upgrade"
+grep -B3 '^failed ' "$dir/writer.log" || true # what a person saw of each
 echo "$old to $new with hub and host running: $accepted writes accepted, all there; $(grep -c '^failed ' "$dir/writer.log" || true) failed during the upgrade"
