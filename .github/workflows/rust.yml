@@ -776,5 +776,3 @@ jobs:
           while read -r id; do
             gh api -X DELETE "$caches/$id" || echo "::warning::cache $id was not deleted"
           done || echo "::warning::the superseded caches were not listed"
-
-  # AGENTS.md rules a script can see in the PR diff (#1053); the diff needs the base's history.
