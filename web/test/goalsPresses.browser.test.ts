@@ -262,3 +262,16 @@ test('the lead’s words about a close show when no task is left', () => {
   });
 });
 
+
+test('a goal whose lead is gone promises the lead nothing, and says the coordinator was told', () => {
+  page = {...page, lead: {...page.lead!, gone: true}};
+  return at(goal, COMPUTER, async (tab, _sent, answer) => {
+    await tab.getByRole('button', {name: 'Change', exact: true}).click();
+    await tab.getByRole('menuitem', {name: 'Reword'}).click();
+    await tab.getByLabel('What should be true in the end').fill('My own words.');
+    assert.equal(await tab.getByText('the lead is told', {exact: false}).count(), 0);
+    answer(200, {now: new Date().toISOString(), said: 'coordinator'});
+    await tab.getByRole('button', {name: 'Save'}).click();
+    await tab.getByText('The coordinator was told').first().waitFor();
+  });
+});

@@ -11,6 +11,7 @@ import {HStack, Layout, LayoutContent, LayoutFooter, LayoutHeader, VStack} from 
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextArea} from '@astryxdesign/core/TextArea';
+import {useToast} from '@astryxdesign/core/Toast';
 import {pressId} from '../answers.ts';
 import {ExtLink} from '../ExtLink.tsx';
 import {MAX_CHARS, type Compare, type GoalPage, type GoalPress, type Run} from '../goals.ts';
@@ -19,6 +20,7 @@ import {ago, dayTime, plural, short} from '../goalsView.ts';
 import {Dim, Shape, TALL, Words} from './goalParts.tsx';
 
 export function usePress(token: string) {
+  const toast = useToast();
   const [state, setState] = useState<Pressing>({at: 'idle'});
   // Read by a second click before the page is drawn again.
   const held = useRef(state);
@@ -26,14 +28,17 @@ export function usePress(token: string) {
     held.current = next;
     setState(next);
   };
-  const send = async (body: PressBody, onDone?: (said?: 'coordinator') => void) => {
+  const send = async (body: PressBody, onDone?: () => void) => {
     const sending = pressed(held.current, body, pressId);
     if (!sending) return;
     put(sending);
     const after = answered(held.current, sending.press, await postPress(token, {...body, press: sending.press} as GoalPress));
     if (after === held.current) return;
     put(after);
-    if (after.at === 'done') onDone?.(after.said);
+    if (after.at !== 'done') return;
+    // Said here, as the window that asked is gone with the press.
+    if (after.said === 'coordinator') toast({body: 'The coordinator was told'});
+    onDone?.();
   };
   return {
     state,
@@ -85,6 +90,9 @@ const Foot = ({onClose, label, press, isOff, onPress}: {onClose: () => void; lab
 
 const Note = ({children}: {children: string}) => <Text type="supporting" color="secondary" display="block" wordBreak="break-word">{children}</Text>;
 
+/** Whether a lead is there to be told: not on a goal with none, or with one that is gone. */
+const hasLead = (goal: GoalPage) => !!goal.lead && !goal.lead.gone;
+
 type WindowProps = {goal: GoalPage; token: string; onClose: () => void};
 
 /** It stands on the words it was opened with: what somebody else writes meanwhile is shown here,
@@ -109,7 +117,7 @@ export function Reword({goal, token, onClose}: WindowProps) {
       <TextArea label="What should be true in the end" value={text} onChange={setText} rows={3} maxLength={MAX_CHARS.text} />
       <TextArea label="How we will know it" value={known} onChange={setKnown} rows={3} maxLength={MAX_CHARS.known} />
       <TextArea label="Why (you can leave it empty)" value={why} onChange={setWhy} rows={1} maxLength={MAX_CHARS.why} />
-      <Note>{`This makes version ${on + 1}${isProposed ? ' and accepts the goal' : ''}. It counts at once, and ${isProposed ? 'the work goes by these words' : 'the lead is told'}. The old words stay in the history.`}</Note>
+      <Note>{`This makes version ${on + 1}${isProposed ? ' and accepts the goal' : ''}. It counts at once${isProposed ? ', and the work goes by these words' : hasLead(goal) ? ', and the lead is told' : ''}. The old words stay in the history.`}</Note>
     </Window>
   );
 }
@@ -210,9 +218,9 @@ export function ChangeAsked({goal, change, token, now}: {goal: GoalPage; change:
         <Failed press={press} />
         {isNo ? (
           <VStack gap={2}>
-            <TextArea label="Why not?" value={words} onChange={setWords} rows={2} maxLength={MAX_CHARS.words} placeholder="The lead gets your words, and the goal stays as it is." />
+            <TextArea label="Why not?" value={words} onChange={setWords} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays as it is.' : 'The goal stays as it is.'} />
             <HStack gap={2} wrap="wrap">
-              <Button label="Send to the lead" variant="primary" isDisabled={press.isOff || !words.trim()} isLoading={press.isSending} onClick={() => void press.send({do: 'change-no', ...answer, words: words.trim()})} />
+              <Button label={hasLead(goal) ? 'Send to the lead' : 'Send'} variant="primary" isDisabled={press.isOff || !words.trim()} isLoading={press.isSending} onClick={() => void press.send({do: 'change-no', ...answer, words: words.trim()})} />
               <Button label="Keep it without a reason" variant="secondary" isDisabled={press.isOff} onClick={() => void press.send({do: 'change-no', ...answer})} />
               <Button label="Back" variant="ghost" onClick={() => setNo(false)} />
             </HStack>
@@ -266,9 +274,9 @@ export function CloseAsked({goal, closing, token, now}: {goal: GoalPage; closing
         <Failed press={press} />
         {isNo ? (
           <VStack gap={2}>
-            <TextArea label="What is missing?" value={words} onChange={setWords} rows={2} maxLength={MAX_CHARS.words} placeholder="The lead gets your words, and the goal stays open." />
+            <TextArea label="What is missing?" value={words} onChange={setWords} rows={2} maxLength={MAX_CHARS.words} placeholder={hasLead(goal) ? 'The lead gets your words, and the goal stays open.' : 'The goal stays open.'} />
             <HStack gap={2} wrap="wrap">
-              <Button label="Send to the lead" variant="primary" isDisabled={press.isOff || !words.trim()} isLoading={press.isSending} onClick={() => void press.send({do: 'not-yet', goal: goal.id, proposal: closing.proposal, words: words.trim()})} />
+              <Button label={hasLead(goal) ? 'Send to the lead' : 'Send'} variant="primary" isDisabled={press.isOff || !words.trim()} isLoading={press.isSending} onClick={() => void press.send({do: 'not-yet', goal: goal.id, proposal: closing.proposal, words: words.trim()})} />
               <Button label="Back" variant="ghost" onClick={() => setNo(false)} />
             </HStack>
           </VStack>
