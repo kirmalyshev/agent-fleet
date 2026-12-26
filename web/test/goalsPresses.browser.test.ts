@@ -449,6 +449,22 @@ for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as con
     }, /409/));
 }
 
+for (const [name, size] of [['a computer', COMPUTER], ['a phone', PHONE]] as const) {
+  test(`proposed goals are one line of the Inbox that leads to Goals, on ${name}`, () =>
+    at('inbox', size, async tab => {
+      // Nothing else in it: the line alone keeps the prompt away, as a new goal does.
+      board = {...board, inbox: []};
+      board.goals!.counts.proposed = 3;
+      await tab.getByRole('link', {name: '3 proposed goals wait for your yes'}).waitFor();
+      await tab.getByRole('button', {name: /Start new/}).waitFor();
+      assert.equal(await tab.getByText('Nothing is waiting for you', {exact: false}).count(), 0);
+      await fits(tab);
+      board.goals!.counts.proposed = 1;
+      await tab.getByRole('link', {name: '1 proposed goal waits for your yes'}).click();
+      await tab.getByRole('heading', {name: 'Goals'}).first().waitFor();
+    }));
+}
+
 test('the Inbox counts no question where only a goal waits', () =>
   at('inbox', COMPUTER, async tab => {
     board = {...board, inbox: []};

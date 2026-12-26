@@ -302,6 +302,10 @@ pub(crate) struct Host {
     ran: Mutex<ran::Ran>,
     /// Held over each read and write of `mux-up.json` (`comeback.rs`).
     comeback_file: Mutex<()>,
+    /// The ids of the blockers the log resolved: the list of those to come back drops them.
+    resolved: Mutex<HashSet<String>>,
+    /// When this host started: a start of a return begun before is looked at anew.
+    up_since: chrono::DateTime<chrono::Utc>,
     /// Test: how often the panes are re-read, when not `presence`'s own interval.
     #[cfg(test)]
     pub(crate) slow_reread: Mutex<Option<Duration>>,
@@ -729,6 +733,8 @@ impl Host {
             pane_servers: Mutex::default(),
             ran,
             comeback_file: Mutex::default(),
+            resolved: Mutex::default(),
+            up_since: chrono::Utc::now(),
             #[cfg(test)]
             slow_reread: Mutex::default(),
             folded: Default::default(),
@@ -954,6 +960,9 @@ impl Host {
             let n = next.get_or_insert_with(|| (**cur).clone());
             for e in page {
                 n.state.apply(&e);
+                if let (Body::Known(Known::BlockerResolved(_)), Some(re)) = (&e.body, &e.re) {
+                    self.resolved.lock().unwrap().insert(re.clone());
+                }
                 self.folded
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if dedupe_worthy(&e) {
@@ -1300,7 +1309,7 @@ impl Host {
         // `first_health` reported at start; the full report once the inventory has had a
         // moment, then every minute.
         let start = tokio::time::Instant::now() + Duration::from_secs(5);
-        let every = Duration::from_secs(crate::stats::HEALTH_EVERY_S as u64);
+        let every = crate::stats::health_every();
         let mut tick = tokio::time::interval_at(start, every);
         let worktree_volume = self.worktree_volume();
         let mut disk: Option<(u64, u64, DateTime<Utc>)> = None;
@@ -2053,6 +2062,8 @@ impl Host {
         // Every linked worktree of a scanned repo, for the name-claiming attribution (#442).
         let mut named: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut unanswered: HashSet<String> = HashSet::new();
+        // What holds the scan time still: (repository, tree).
+        let mut held = Vec::new();
         let herdr = herdr_ground(&self.cfg.mux);
         for repo in repos {
             let found = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await;
@@ -2072,6 +2083,7 @@ impl Host {
             let Some(found) = found else {
                 // A repo that did not answer cannot prove its other trees gone: `gone` below
                 // must not count them (a transient git error is not `rm -rf`).
+                held.push((repo.clone(), None));
                 unanswered.insert(repo);
                 continue;
             };
@@ -2096,12 +2108,18 @@ impl Host {
                 all.push((path, linked));
             }
             // A silent tree nothing recorded is in no fold: this scan must not prove it gone.
-            let unrecorded = |(path, _): &(String, Option<String>)| {
-                !known.contains_key(&crate::state::worktree_key(&self.cfg.host, path))
-            };
-            if found.silent.iter().any(unrecorded) {
-                unanswered.insert(repo);
+            for (path, _) in &found.silent {
+                let key = crate::state::worktree_key(&self.cfg.host, path);
+                if !known.contains_key(&key) {
+                    held.push((repo.clone(), Some(path.clone())));
+                    unanswered.insert(repo.clone());
+                }
             }
+        }
+        let scanned_at = state.hosts.get(&self.cfg.host).and_then(|h| h.scanned_at);
+        let dir = &self.cfg.data_dir;
+        if let Err(e) = crate::scan_held::write(dir, held, scanned_at, Utc::now()) {
+            eprintln!("agent-fleet host: {}: {e}", crate::scan_held::FILE);
         }
         (repo_list, all, named, unanswered, herdr)
     }
@@ -5565,6 +5583,10 @@ pub(crate) mod tests {
             assert!(all.contains(&(tree.clone(), true)), "{all:?}");
             assert_eq!(named[&tree].as_deref(), Some("wip"));
             assert_eq!(unanswered.contains(&repo), !recorded, "{recorded}");
+            // Named in the file while it holds, and the file goes with the record.
+            let file = dir.path().join(crate::scan_held::FILE);
+            let named_there = std::fs::read_to_string(file).unwrap_or_default();
+            assert_eq!(named_there.contains(&tree), !recorded, "{named_there}");
         }
         // No commit yet is an answer: listed, and the scan time moves.
         let empty = at.join("empty").display().to_string();

@@ -909,6 +909,7 @@ impl Host {
             return;
         }
         let booked = if unsure { "gone from herdr" } else { reason };
+        self.comeback_down(&l.agent);
         // Every attempt made on it is an older one now.
         self.ended(&l.agent);
         if booked != "gone from herdr" {
@@ -1156,7 +1157,7 @@ impl Host {
             .collect();
 
         if let Some(s) = &server {
-            self.comeback_look(&known, s);
+            self.comeback_look(s);
         }
 
         // The whole reconciliation is one ordered report: absence, detections, downs and shell

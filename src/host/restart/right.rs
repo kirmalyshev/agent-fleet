@@ -254,11 +254,6 @@ impl Host {
         Look::Ready(Box::new(start))
     }
 
-    fn profile_now(&self, profile: &str, repo: &str) -> Result<Profile> {
-        let checkouts = self.cfg.checkouts_now()?;
-        profile_in(self.cfg.config_dir.as_deref(), &checkouts, profile, repo)
-    }
-
     /// One look of the scan at the program of an agent with a record. `Some(Some(why))`: bare
     /// and not started; `Some(None)`: nothing to put right; `None`: not known, or in work.
     pub(in crate::host) async fn right_look(

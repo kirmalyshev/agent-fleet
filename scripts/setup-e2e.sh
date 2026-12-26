@@ -370,4 +370,9 @@ said "stopped the herdr server"
 [ ! -e "$data/setup.json" ]
 # The last `--remove` also takes the skill away, unchanged as it is.
 [ ! -e "$skill" ]
+# Set up again at once: the host that --remove ended reported a moment ago.
+run agent-fleet setup </dev/null | tee "$t/out"
+said "started the host"
+said "the coordinator is up"
+run agent-fleet setup --remove </dev/null >/dev/null 2>&1 || :
 echo "setup-e2e: ok"

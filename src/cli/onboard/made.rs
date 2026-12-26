@@ -75,6 +75,9 @@ pub(crate) struct Made {
     /// The session the panes are in.
     #[serde(default)]
     pub session: String,
+    /// The tmux server the panes are in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmux: Option<Proven>,
     /// The multiplexer they are in: fleet.toml may say another by the time they are taken away.
     #[serde(default)]
     pub mux: Option<MuxKind>,
@@ -137,6 +140,8 @@ pub(crate) enum Stands {
 #[derive(Debug, Default)]
 pub(crate) struct Now {
     pub shell: Option<Proven>,
+    /// The window the pane is in; only tmux says.
+    pub window: Option<String>,
     pub under: Vec<Proven>,
     /// The shell waits at its prompt: no command has the pane, whatever its startup file left
     /// running behind it.
@@ -156,6 +161,10 @@ pub(crate) fn stands(made: &MadePane, now: Option<&Now>) -> Stands {
     let Some(now) = now else {
         return Stands::Gone;
     };
+    // A pane a person moved into a window of their own is theirs.
+    if now.window.as_ref().is_some_and(|w| *w != made.workspace) {
+        return Stands::Changed;
+    }
     if made.program.is_some_and(|p| now.under.contains(&p)) {
         Stands::Running
     } else if made.shell.is_some() && made.shell == now.shell && now.under.is_empty() {
@@ -196,21 +205,67 @@ pub(crate) async fn read(mux: &Mux, pane: &str) -> Result<Option<Now>> {
     };
     Ok(Some(Now {
         shell: Proven::of(shell),
+        window: got["process_info"]["window_id"]
+            .as_str()
+            .map(str::to_string),
         under,
         at_prompt,
     }))
 }
 
-/// Closes `made`'s pane, and waits for what ran in it to end.
-pub(crate) async fn close(mux: &Mux, made: &MadePane) -> Result<()> {
+/// The tmux server `mux` reaches now.
+pub(crate) async fn tmux_server(mux: &Mux) -> Option<Proven> {
+    let got = herdr_call(mux, "server.pid", json!({})).await.ok()?;
+    Proven::of(u32::try_from(got["pid"].as_u64()?).ok()?)
+}
+
+/// When `setup --remove` last proved this computer's host ended: a report no newer than that
+/// is of a host that is gone.
+const HOST_ENDED: &str = "host-ended";
+
+pub(crate) fn note_host_ended(data_dir: &Path) -> Result<()> {
+    crate::files::write_private(data_dir, HOST_ENDED, Utc::now().to_rfc3339().as_bytes())?;
+    Ok(())
+}
+
+/// Whether a report of `ts` is of a host that `setup --remove` has ended since.
+pub(crate) fn ended_since(data_dir: &Path, ts: DateTime<Utc>) -> bool {
+    let noted = std::fs::read_to_string(data_dir.join(HOST_ENDED)).ok();
+    noted
+        .and_then(|t| DateTime::parse_from_rfc3339(t.trim()).ok())
+        .is_some_and(|ended| ts <= ended)
+}
+
+/// Closes `made`'s pane, and waits for what ran in it to end; `slow` is told when that takes
+/// long, so that a person does not watch a silent terminal.
+pub(crate) async fn close(mux: &Mux, made: &MadePane, slow: impl FnOnce()) -> Result<()> {
     herdr_call(mux, "pane.close", json!({ "pane_id": made.pane })).await?;
-    for _ in 0..50 {
-        if !made.program.is_some_and(Proven::alive) {
-            return Ok(());
+    if !ends(made.program, SLOW).await {
+        slow();
+        if !ends(made.program, END_WAIT - SLOW).await {
+            anyhow::bail!("the {} still runs after its pane closed", made.role.name())
+        }
+    }
+    Ok(())
+}
+
+/// After this a wait is said.
+const SLOW: Duration = Duration::from_secs(5);
+
+/// How long a program gets to end after its pane closed: a hub or a host of a busy machine
+/// takes some seconds.
+const END_WAIT: Duration = Duration::from_secs(60);
+
+/// Whether `program` ends within `limit`.
+async fn ends(program: Option<Proven>, limit: Duration) -> bool {
+    let end = tokio::time::Instant::now() + limit;
+    while program.is_some_and(Proven::alive) {
+        if tokio::time::Instant::now() >= end {
+            return false;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    anyhow::bail!("the {} still runs after its pane closed", made.role.name())
+    true
 }
 
 #[cfg(test)]
@@ -222,6 +277,21 @@ mod tests {
             pid,
             started: DateTime::from_timestamp(at, 0).unwrap(),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_program_that_takes_seconds_to_end_is_waited_for() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("7")
+            .spawn()
+            .unwrap();
+        let program = Proven::of(child.id());
+        assert!(program.is_some());
+        let reaped = std::thread::spawn(move || child.wait());
+        assert!(!ends(program, Duration::from_millis(200)).await);
+        assert!(ends(program, END_WAIT).await);
+        reaped.join().unwrap().unwrap();
     }
 
     fn made() -> MadePane {
@@ -237,6 +307,7 @@ mod tests {
     #[test]
     fn a_pane_is_proven_by_pid_and_start_time() {
         let now = |shell, under: &[Proven]| Now {
+            window: None,
             shell: Some(shell),
             under: under.to_vec(),
             at_prompt: under.is_empty(),
@@ -250,12 +321,19 @@ mod tests {
         assert_eq!(at(now(p(10, 1), &[p(12, 3)])), Stands::Changed);
         // Another shell under the same pane id: a multiplexer that started again.
         assert_eq!(at(now(p(10, 7), &[])), Stands::Changed);
+        // What setup started, moved into another window: a person's now.
+        let moved = Now {
+            window: Some("@9".into()),
+            ..now(p(10, 1), &[p(11, 2)])
+        };
+        assert_eq!(at(moved), Stands::Changed);
         assert_eq!(stands(&made(), None), Stands::Gone);
     }
 
     #[test]
     fn a_restored_pane_is_typed_into_again_but_never_closed() {
         let restored = Now {
+            window: None,
             shell: Some(p(20, 9)),
             under: Vec::new(),
             at_prompt: true,
