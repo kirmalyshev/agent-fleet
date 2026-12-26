@@ -31,6 +31,9 @@ use crate::state::{Goal, GoalPhase};
 /// How many presses are remembered, so a retried one is taken once.
 const PRESSES_KEPT: usize = 512;
 
+/// How far back a refused press is looked for: a retry comes minutes after, not weeks.
+const EVENTS_SEARCHED: u32 = 20_000;
+
 #[derive(Debug, Deserialize)]
 pub(in crate::hub) struct GoalPress {
     press: String,
@@ -191,11 +194,11 @@ impl Hub {
         }
         let answer = match self.press_once(&p, now) {
             Ok(answer) => answer,
-            // Refused, but written before a restart: its tell is in the log. The log is only
-            // searched then, so a press that is taken pays nothing for it.
+            // Refused, but written before a restart: its tell is in the log. The log's end is
+            // only searched then, so a press that is taken pays nothing for it.
             Err(refused) => {
                 let reference = format!("{PRESS_REF}{}", p.press);
-                return match self.store.mentions(&reference) {
+                return match self.store.mentions_newest(&reference, EVENTS_SEARCHED) {
                     Ok(true) => Ok(json!({ "now": now, "duplicate": true })),
                     _ => Err(refused),
                 };
@@ -466,13 +469,19 @@ impl Hub {
                     .goal_tell(&goal, &held.press, "\"Not a goal\": dropped it", now)
                     .and_then(|(tell, _)| self.write_goal(&goal, vec![e], tell, "not taken"));
                 if let Err(e) = written {
+                    // A failed write is tried again at the next poll. A refusal would be the
+                    // same every time: dropped, so that it does not hold the goal for ever.
+                    let again = matches!(e.why, Reject::Internal(_));
                     eprintln!(
-                        "agent-fleet hub: \"Not a goal\" of {goal} (press {}) was not written: {:?}",
-                        held.press, e.why
+                        "agent-fleet hub: \"Not a goal\" of {goal} (press {}) was not written{}: {:?}",
+                        held.press,
+                        if again { "" } else { " and is dropped" },
+                        e.why
                     );
-                    // Tried again at the next poll.
-                    all = false;
-                    continue;
+                    if again {
+                        all = false;
+                        continue;
+                    }
                 }
             }
             self.goal_presses.held.remove(&goal);
