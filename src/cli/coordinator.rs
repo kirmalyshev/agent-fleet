@@ -128,7 +128,7 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 let how = crate::program::Program::of(program).map(|p| p.start.coordinator);
                 let args = match how {
                     Some(crate::program::start::Coordinator::PromptFile) => {
-                        // Past `claude`, or herdr's `agent start … --`.
+                        // Past the program's name, or herdr's `agent start … --`.
                         let skip = match pane {
                             Some(_) => argv.iter().position(|a| a == "--").map_or(1, |i| i + 1),
                             None => 1,
@@ -1124,7 +1124,11 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     .iter()
                     .position(|a| a == "--")
                     .map_or(0, |i| i + 1);
-                starts::coordinator(&ctx.paths.dir, &me.id, "claude", &start_args[skip..], &at);
+                // The program is the one that was started: `--kind` of that command.
+                let mut words = start_args.iter().skip_while(|a| *a != "--kind");
+                if let Some(kind) = words.nth(1) {
+                    starts::coordinator(&ctx.paths.dir, &me.id, kind, &start_args[skip..], &at);
+                }
                 if let Some(said) = elsewhere {
                     eprintln!("agent-fleet: rotate: {said}");
                     let body = Known::MsgSent(MsgSent {
