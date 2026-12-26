@@ -2,11 +2,12 @@
 //! scan, the session proved the fleet's is followed, and an agent that is up with none gets
 //! one if it runs with the fleet's settings.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::*;
 use crate::fleet_config::host_profile;
 use crate::mux::NotTaken;
+use crate::presence::Life;
 use crate::starts::{Origin, Own, Read, Record, Source};
 
 /// The program in a pane, with the session herdr reports for it.
@@ -29,7 +30,14 @@ pub(super) struct Looked {
     /// Agent → the session whose program was read and loads no settings file of the fleet: it
     /// is not read again.
     others: HashMap<String, Option<String>>,
+    /// The agents seen running without the fleet's settings and with no good record.
+    bare: HashSet<String>,
+    /// The agents whose lead was told: also here, for when [`TOLD`] cannot be written.
+    told: BTreeSet<String>,
 }
+
+/// The agents whose lead was told they cannot be put right, kept over a restart of the host.
+const TOLD: &str = "starts-told.json";
 
 impl Host {
     /// Moves and drops records, then looks at each agent up here: its proved session, or a
@@ -37,25 +45,37 @@ impl Host {
     pub(super) async fn keep_starts(&self, looked: &mut Looked) {
         let Ok(view) = self.view() else { return };
         let data = &self.cfg.data_dir;
-        crate::starts::reconcile(data, &view.state, &self.cfg.host);
+        // What was read of a program says nothing of the one started since.
+        for agent in std::mem::take(&mut *self.programs_started.lock().unwrap()) {
+            looked.others.remove(&agent);
+            looked.bare.remove(&agent);
+        }
+        let checkouts = self.cfg.checkouts_now().unwrap_or_default();
+        crate::starts::reconcile(data, &view.state, &self.cfg.host, &checkouts);
         let panes: Vec<(String, String)> = self
             .panes
             .read()
             .agents()
             .map(|(p, l)| (p.clone(), l.agent.clone()))
+            // A coordinator's chat (#2227) has no arguments to read, and the record kept
+            // under its name is the one of the coordinator before the move: left as it is.
+            .filter(|(p, _)| self.cfg.mux.has_processes(p))
             .collect();
         for (pane, agent) in panes {
             if !view.state.agents.contains_key(&agent) {
                 continue;
             }
             let done = match crate::starts::read(data, &agent) {
-                Read::Found(r) => self.follow_session(&r, &pane, looked).await,
+                Read::Found(mut r) => {
+                    self.complete_source(&view.state, &mut r, &pane);
+                    self.follow_session(&r, &pane, looked).await
+                }
                 // Left as it is: a newer version may have written it.
                 Read::Unreadable(why) => {
                     if looked.said.insert(agent.clone()) {
                         eprintln!("agent-fleet host: the start record of {agent}: {why}");
                     }
-                    Ok(())
+                    self.see_bare(&view.state, &agent, &pane, looked).await
                 }
                 Read::Missing => self.record_up(&view.state, &agent, &pane, looked).await,
             };
@@ -64,6 +84,179 @@ impl Host {
                 break;
             }
         }
+        self.tell_unrecorded(&view.state, looked).await;
+    }
+
+    /// A record made while the spawn record was lost says no source. Once that record is known
+    /// again, of the same pane or folder, the profile, repository, model and project go in.
+    fn complete_source(&self, state: &State, r: &mut Record, pane: &str) {
+        if r.source != Source::Unknown {
+            return;
+        }
+        let spawn = state
+            .scratch_names(&r.agent)
+            .find_map(|a| crate::state::find_spawn(state, a))
+            .filter(|s| !s.adopted && s.request.host == self.cfg.host)
+            .filter(|s| {
+                s.result().filter(|x| x.ok).is_some_and(|x| {
+                    x.pane.as_deref() == Some(pane) || x.worktree.as_deref() == Some(&r.folder)
+                })
+            });
+        let Some(spawn) = spawn else { return };
+        let Some(prof) = self.profile_of(&spawn.request) else {
+            return;
+        };
+        r.source = Source::Profile {
+            profile: spawn.request.profile.clone(),
+            repo: spawn.request.repo.clone(),
+        };
+        r.model = r
+            .model
+            .take()
+            .or_else(|| crate::starts::model_of(&prof.args));
+        // A flag of the profile's is read again from it: not lost.
+        r.lost.retain(|flag| !prof.args.contains(flag));
+        if !prof.env.contains_key("AGENT_FLEET_PROJECT") {
+            let project = crate::state::task_project(&spawn.request.repo);
+            r.env
+                .entry("AGENT_FLEET_PROJECT".into())
+                .or_insert_with(|| project.into());
+        }
+        crate::starts::update(&self.cfg.data_dir, r);
+    }
+
+    /// The profile a spawn of this host asked for, as it reads now.
+    fn profile_of(
+        &self,
+        request: &crate::event::SpawnRequested,
+    ) -> Option<crate::fleet_config::Profile> {
+        let checkout = self.cfg.checkouts_now().ok()?.remove(&request.repo)?;
+        let config = self.cfg.config_dir.as_deref();
+        Some(host_profile(&checkout, config, request).ok()?.1)
+    }
+
+    /// Marks an agent the fleet spawned that runs without its settings.
+    async fn see_bare(
+        &self,
+        state: &State,
+        agent: &str,
+        pane: &str,
+        looked: &mut Looked,
+    ) -> Result<(), Silent> {
+        if looked.others.contains_key(agent)
+            && looked.others.get(agent) == Some(&self.pane_session(pane).await?)
+        {
+            return Ok(());
+        }
+        let Some(run) = self.in_pane(pane).await? else {
+            return Ok(());
+        };
+        looked.others.insert(agent.into(), run.session.clone());
+        if self.runs_bare(state, agent, &run) {
+            looked.bare.insert(agent.into());
+        } else {
+            looked.bare.remove(agent);
+        }
+        Ok(())
+    }
+
+    /// Whether `run` is a program the fleet gives a settings file, running without one, in an
+    /// agent this host spawned.
+    fn runs_bare(&self, state: &State, agent: &str, run: &InPane) -> bool {
+        crate::program::start::claude_setup(&run.kind)
+            && crate::starts::spawned_here(state, agent, &self.cfg.host)
+            && !self.own(state, agent).settings_in(&run.args)
+    }
+
+    /// The folders whose files the fleet hands `agent`.
+    fn own(&self, state: &State, agent: &str) -> Own {
+        let mut dirs: Vec<PathBuf> = state
+            .scratch_names(agent)
+            .filter_map(crate::tmpdir::dir)
+            .collect();
+        dirs.extend(self.cfg.config_dir.as_ref().map(|d| d.join("lean")));
+        Own {
+            dirs,
+            data: self.cfg.data_dir.clone(),
+        }
+    }
+
+    /// One message to the lead for each agent that cannot be put right for want of a good
+    /// record: it runs bare, or it is down with an open task. A healthy one is `doctor`'s line.
+    async fn tell_unrecorded(&self, state: &State, looked: &mut Looked) {
+        let data = &self.cfg.data_dir;
+        let path = data.join(TOLD);
+        let mut told: BTreeSet<String> = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let before = told.clone();
+        told.extend(looked.told.iter().cloned());
+        let bare = looked
+            .bare
+            .iter()
+            .filter(|a| state.agents.contains_key(a))
+            .map(|a| (a.as_str(), "runs without the fleet's settings"));
+        let down = state
+            .tasks
+            .values()
+            .filter_map(|t| t.owner())
+            .filter(|a| {
+                matches!(
+                    state.life(a, Utc::now()),
+                    Life::Down { .. } | Life::Gone { .. }
+                ) && !state.successors.contains_key(*a)
+                    && crate::starts::spawned_here(state, a, &self.cfg.host)
+            })
+            .map(|a| (a, "is down with an open task"));
+        let wanted: BTreeMap<&str, &str> = bare.chain(down).collect();
+        // A later loss is told again only after a good record, or once it is neither wanted
+        // here nor remembered: an agent that never came up is wanted and not remembered.
+        told.retain(|a| {
+            crate::starts::wanting(data, a).is_some()
+                && (wanted.contains_key(a.as_str()) || state.agents.remembers(a))
+        });
+        for (agent, how) in wanted {
+            let Some(why) = crate::starts::wanting(data, agent) else {
+                continue;
+            };
+            if told.contains(agent) {
+                continue;
+            }
+            let leads = self.at_shell_leads(agent);
+            let text = format!(
+                "{agent} {how}, and there is no good record of how it was started ({why}): the \
+                 host cannot put it right or bring it back. Start it again or hand its task on."
+            );
+            let mut all = !leads.is_empty();
+            for to in leads {
+                let m = Known::MsgSent(MsgSent {
+                    to,
+                    kind: "BLOCKED".into(),
+                    reference: short(agent).into(),
+                    text: text.clone(),
+                    closes: Vec::new(),
+                    group: None,
+                });
+                all &= self.publish(self.presence(m)).await;
+            }
+            if all {
+                told.insert(agent.into());
+            }
+        }
+        looked.told.clone_from(&told);
+        if told != before
+            && let Err(e) = serde_json::to_vec(&told)
+                .map_err(std::io::Error::from)
+                .and_then(|b| crate::files::write_private(data, TOLD, &b))
+        {
+            eprintln!("agent-fleet host: {}: {e}", data.join(TOLD).display());
+        }
+    }
+
+    /// A program was started for `agent`: what was read of its pane before is forgotten.
+    pub(crate) fn program_started(&self, agent: &str) {
+        self.programs_started.lock().unwrap().insert(agent.into());
     }
 
     /// The record of an agent that is up with none.
@@ -83,9 +276,13 @@ impl Host {
             return Ok(());
         };
         let session = run.session.clone();
+        let bare = self.runs_bare(state, agent, &run);
         match self.running_record(state, agent, pane, run) {
             Some(r) => crate::starts::save(&self.cfg.data_dir, &r),
             None => {
+                if bare {
+                    looked.bare.insert(agent.into());
+                }
                 looked.others.insert(agent.into(), session);
                 if looked.said.insert(agent.into()) {
                     eprintln!(
@@ -100,6 +297,9 @@ impl Host {
 
     /// A restart is a start: its time is the record's from now on. With no good record one is made as for any agent found running.
     pub(super) async fn record_restart(&self, agent: &str, pane: &str) {
+        if !self.cfg.mux.has_processes(pane) {
+            return;
+        }
         let data = &self.cfg.data_dir;
         let record = match crate::starts::read(data, agent) {
             Read::Found(mut r) => {
@@ -135,7 +335,7 @@ impl Host {
     /// two looks around the arguments: they would not be one program's.
     async fn in_pane(&self, pane: &str) -> Result<Option<InPane>, Silent> {
         // Only herdr says how a program was started.
-        if !matches!(self.cfg.mux, crate::mux::Mux::Herdr(_)) {
+        if !self.cfg.mux.is_herdr() || !self.cfg.mux.has_processes(pane) {
             return Ok(None);
         }
         let Some(got) = self.ask("agent.get", json!({ "target": pane })).await? else {
@@ -210,17 +410,10 @@ impl Host {
         pane: &str,
         run: InPane,
     ) -> Option<Record> {
-        let data = &self.cfg.data_dir;
         let names: Vec<&str> = state.scratch_names(agent).collect();
         let scratch_dirs: Vec<PathBuf> =
             names.iter().filter_map(|a| crate::tmpdir::dir(a)).collect();
-        let mut dirs = scratch_dirs.clone();
-        dirs.extend(self.cfg.config_dir.as_ref().map(|d| d.join("lean")));
-        let own = Own {
-            dirs,
-            data: data.clone(),
-        };
-
+        let own = self.own(state, agent);
         if !own.settings_in(&run.args) {
             return None;
         }
@@ -233,11 +426,7 @@ impl Host {
                     .is_some_and(|r| r.ok && r.pane.as_deref() == Some(pane))
             });
 
-        let profile = spawn.and_then(|s| {
-            let checkout = self.cfg.checkouts_now().ok()?.remove(&s.request.repo)?;
-            let config = self.cfg.config_dir.as_deref();
-            Some(host_profile(&checkout, config, &s.request).ok()?.1)
-        });
+        let profile = spawn.and_then(|s| self.profile_of(&s.request));
         let source = match spawn {
             Some(s) => Source::Profile {
                 profile: s.request.profile.clone(),

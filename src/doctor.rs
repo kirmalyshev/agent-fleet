@@ -141,8 +141,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -163,6 +163,21 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .into_iter()
         .map(|(program, line)| finding("missing", program, line))
         .collect()
+}
+
+/// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for it.
+pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
+    match crate::seat::read(data_dir) {
+        crate::seat::Read::Unreadable(why) => vec![finding(
+            "seat",
+            "coordinator",
+            format!(
+                "{why}. The fleet starts and ends nothing for the coordinator while this file \
+                 cannot be read; an older agent-fleet cannot read a newer file"
+            ),
+        )],
+        _ => Vec::new(),
+    }
 }
 
 /// #1469: this machine's `brief.md` or `coordinator.md` is behind the shipped text.
