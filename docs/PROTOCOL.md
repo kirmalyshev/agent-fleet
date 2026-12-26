@@ -187,7 +187,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.confirmed` | goal, version — the goal's lead works to it |  | agent |
 |  | `goal.moved` | goal, project |  | agent, human |
 |  | `goal.said` | goal, text — the lead's own sentences on where it stands |  | agent |
-|  | `goal.wait_added` | goal, what, on (`operator`, or a name in words), pr? (`owner/repo#n`), since? — something the goal waits for with no agent on it; its event id names the wait |  | agent, human |
+|  | `goal.wait_added` | goal, what, on (`operator`, or a name in words), pr? (`owner/repo#n`), since? — something the goal waits for with no agent on it; its event id names the wait. The hub refuses a goal's 21st open wait, a `pr` that is not `owner/repo#n` and one it knows as merged or closed (409) |  | agent, human |
 |  | `goal.wait_ended` | (no fields) — the wait is over; the hub writes it for a merged or closed PR | re = the `goal.wait_added` | agent, human, hub |
 |  | `goal.close_proposed` | goal, version, reached[], left? — the goal's lead, once it has confirmed that version |  | agent |
 |  | `goal.returned` | goal, words? — "not yet", by the person or the proposal's writer | re = the `goal.close_proposed` | agent, human |
@@ -1141,8 +1141,9 @@ as not GitHub. `gh` is asked nothing about a repository that is not on GitHub. W
 proves work safe before a delete asks only when the tree's own `origin` is a github.com address,
 and every other call follows the checkout's `origin`, or asks as before where the machine has no
 checkout. No event and no `State` field carries it. Rollout: an older binary refuses a fleet.toml
-with this key, so add it only once the hub and every host run one that knows it, and remove it
-before rolling a machine back; no command writes it yet.
+with this key, so it may appear only once the hub and every host run one that knows it, and is
+removed before rolling a machine back. `repo add --no-forge` and `setup --no-forge` write a `none`
+entry, `repo rm` removes the repository's entry, and nothing writes one for a github.com origin.
 
 Which open PRs are watched is `[watch_prs]` of the machine's fleet.toml (#1360), `"owner/repo" =
 "ours"` (the default, also for a repository it does not name) or `"all"`, slugs compared without
@@ -3651,7 +3652,8 @@ Config errors name the file that was read.
 git toplevel of `<dir>` (default: the current directory); it refuses a directory outside a git
 checkout and a checkout whose `origin` is not a GitHub remote of `<owner/repo>` (compared
 case-insensitively), because the host would create that other repository's worktrees and
-branches. It edits that one line and keeps every comment; adding the same checkout again changes
+branches. With `--no-forge`, or where `[forge]` already says the repository is not on GitHub, any
+`origin` is taken. It edits that one line and keeps every comment; adding the same checkout again changes
 nothing. `repo rm <owner/repo>` removes the line, and — the record now out of that machine's
 sight — ends the repository's open tasks `canceled` (unless another live host still serves it;
 and only what the caller's identity may end: run it as the coordinator for all of them).

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::state::{Goal, GoalPhase};
+use crate::state::{Asked, Goal, GoalPhase};
 use crate::*;
 
 /// `x` or `goal:x`.
@@ -26,7 +26,11 @@ fn stands(g: &Goal) -> String {
         GoalPhase::Dropped { .. } => "dropped",
     };
     let lead = g.answers().lead().unwrap_or("none");
-    format!("version {}, {phase}, lead {lead}", g.words.version)
+    let asked = match g.asked() {
+        Asked::None => "",
+        _ => ", a change waits for the person",
+    };
+    format!("version {}, {phase}, lead {lead}{asked}", g.words.version)
 }
 
 /// Refuses a goal no task can hang on, before anything else is written.
@@ -79,7 +83,8 @@ pub(crate) fn brief_head(state: &State, goal: &str, lead: bool) -> Result<String
     } else if lead {
         head += &format!(
             "Confirm the words you work to (`agent-fleet goal confirm {goal} {v}`) and write \
-             `agent-fleet goal said {goal} \"...\"` when its state changes, not at each turn.\n"
+             `agent-fleet goal said {goal} \"...\"` when its state changes, not at each turn. When it is \
+             reached, ask with `agent-fleet goal close`; what waits on someone is `goal wait`.\n"
         );
     }
     Ok(head + "\n")
@@ -95,8 +100,8 @@ fn listed(state: &State, mine: Option<&str>) -> String {
         if let Some(known) = &g.words.known {
             out += &format!("  known when: {known}\n");
         }
-        for w in g.waits.values() {
-            out += &format!("  waits on {}: {}\n", w.on, w.what);
+        for (wait, w) in &g.waits {
+            out += &format!("  waits on {}: {} ({wait})\n", w.on, w.what);
         }
     }
     out
@@ -110,6 +115,25 @@ pub(crate) async fn goals(ctx: &Ctx) -> Result<()> {
     let state = ctx.state().await?;
     print!("{}", listed(&state, me.as_ref().map(|a| a.id.as_str())));
     Ok(())
+}
+
+/// What `goal give` to the holder says: it changes nothing.
+fn has_already(g: &Goal, lead: &str, goal: &str) -> String {
+    let asks = match g.phase() {
+        GoalPhase::Closing(_) => {
+            " and asks to close it; tell it what is missing, or the person presses Not yet"
+        }
+        _ => "",
+    };
+    format!("{lead} has {goal} already{asks}")
+}
+
+/// The proposal to close that `goal return` answers.
+fn returns(state: &State, goal: &str) -> Result<String> {
+    match open_goal(state, goal)?.phase() {
+        GoalPhase::Closing(c) => Ok(c.id.clone()),
+        _ => bail!("{goal} does not ask to be closed"),
+    }
 }
 
 /// The event if the fold takes it, else why not.
@@ -170,6 +194,8 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let state = client.state().await.map_err(|err| {
         anyhow::anyhow!("hub unreachable ({err}); a goal is refused, not spooled")
     })?;
+    // Where two events say it, the first the fold takes is written.
+    let mut or = None;
     let (goal, body) = match cmd {
         GoalCmd::Add {
             name,
@@ -197,8 +223,9 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
                 goal: goal.clone(),
                 lead: ctx.resolve_agent(agent).await?,
             };
-            if open_goal(&state, &goal)?.answers().lead() == Some(given.lead.as_str()) {
-                println!("{} has {goal} already", given.lead);
+            let held = open_goal(&state, &goal)?;
+            if held.answers().lead() == Some(given.lead.as_str()) {
+                println!("{}", has_already(held, &given.lead, &goal));
                 return Ok(());
             }
             (goal, Known::GoalGiven(given))
@@ -219,11 +246,86 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
             };
             (goal, Known::GoalSaid(said))
         }
+        GoalCmd::Change {
+            goal,
+            version,
+            text,
+            known,
+            why,
+        } => {
+            let goal = goal_id(goal);
+            or = Some(Known::GoalChangeProposed(GoalChangeProposed {
+                goal: goal.clone(),
+                on: *version,
+                text: text.clone(),
+                known: known.clone(),
+                again: None,
+                why: why.clone(),
+            }));
+            let changed = GoalChanged {
+                goal: goal.clone(),
+                on: *version,
+                text: text.clone(),
+                known: known.clone(),
+                again: None,
+                why: Some(why.clone()),
+            };
+            (goal, Known::GoalChanged(changed))
+        }
+        GoalCmd::Close {
+            goal,
+            version,
+            reached,
+            left,
+        } => {
+            let goal = goal_id(goal);
+            let closing = GoalCloseProposed {
+                goal: goal.clone(),
+                version: *version,
+                reached: reached.clone(),
+                left: left.clone(),
+            };
+            (goal, Known::GoalCloseProposed(closing))
+        }
+        GoalCmd::Return { goal, why } => {
+            let goal = goal_id(goal);
+            let back = GoalReturned {
+                goal: goal.clone(),
+                words: why.clone(),
+            };
+            (goal, Known::GoalReturned(back))
+        }
+        GoalCmd::Wait { goal, what, on, pr } => {
+            let goal = goal_id(goal);
+            let wait = GoalWaitAdded {
+                goal: goal.clone(),
+                what: what.clone(),
+                on: on.clone(),
+                pr: pr.clone(),
+                since: None,
+            };
+            (goal, Known::GoalWaitAdded(wait))
+        }
+        GoalCmd::Waited { wait } => {
+            let goal = (state.goals.iter())
+                .find(|(_, g)| g.waits.contains_key(wait))
+                .map(|(id, _)| id.clone())
+                .with_context(|| format!("no open wait {wait} (`agent-fleet goals` lists them)"))?;
+            (goal, Known::GoalWaitEnded(GoalWaitEnded {}))
+        }
     };
     let project = (state.goals.get(&goal)).map_or(ctx.cli.project.clone(), |g| g.project.clone());
     let mut e = Envelope::new(me, project, body);
-    if let GoalCmd::Add { re, .. } = cmd {
-        e.re = re.clone();
+    match cmd {
+        GoalCmd::Add { re, .. } => e.re = re.clone(),
+        GoalCmd::Waited { wait } => e.re = Some(wait.clone()),
+        GoalCmd::Return { .. } => e.re = Some(returns(&state, &goal)?),
+        _ => {}
+    }
+    if let Some(other) = or
+        && taken(&state, &e, &goal).is_err()
+    {
+        e.body = other;
     }
     taken(&state, &e, &goal)?;
     let ty = e.body.type_name();
@@ -313,6 +415,92 @@ mod tests {
                 .unwrap()
                 .contains("goal confirm goal:b 1")
         );
+    }
+
+    #[test]
+    fn the_lead_that_asked_to_close_takes_it_back() {
+        let mut s = State::default();
+        let lead = "agent:h/s/lead";
+        let role = Known::AgentRole(AgentRole {
+            agent: lead.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        says(&mut s, lead, role, None);
+        goal(&mut s, lead, "goal:a");
+        let given = Known::GoalGiven(GoalGiven {
+            goal: "goal:a".into(),
+            lead: lead.into(),
+        });
+        says(&mut s, lead, given, None);
+        let confirmed = Known::GoalConfirmed(GoalConfirmed {
+            goal: "goal:a".into(),
+            version: 1,
+        });
+        says(&mut s, lead, confirmed, None);
+        let closing = Known::GoalCloseProposed(GoalCloseProposed {
+            goal: "goal:a".into(),
+            version: 1,
+            reached: vec!["done".into()],
+            left: None,
+        });
+        says(&mut s, lead, closing, None);
+        let held = has_already(&s.goals["goal:a"], lead, "goal:a");
+        assert!(held.contains("asks to close it"), "{held}");
+
+        let back = Known::GoalReturned(GoalReturned {
+            goal: "goal:a".into(),
+            words: Some("tests are missing".into()),
+        });
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: lead.into(),
+        };
+        let mut e = Envelope::new(actor, "p", back);
+        e.re = Some(returns(&s, "goal:a").unwrap());
+        taken(&s, &e, "goal:a").unwrap();
+        s.apply(&e.into_event());
+        assert_eq!(*s.goals["goal:a"].phase(), GoalPhase::Open);
+        assert!(returns(&s, "goal:a").is_err());
+    }
+
+    #[test]
+    fn a_lead_changes_its_own_words_and_asks_for_the_persons() {
+        let mut s = State::default();
+        let lead = "agent:h/s/lead";
+        let role = Known::AgentRole(AgentRole {
+            agent: lead.into(),
+            level: Some(Level::DomainLead),
+            lead: None,
+            domain: None,
+        });
+        says(&mut s, lead, role, None);
+        goal(&mut s, lead, "goal:a");
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: lead.into(),
+        };
+        let changed = Known::GoalChanged(GoalChanged {
+            goal: "goal:a".into(),
+            on: 1,
+            text: Some("u".into()),
+            known: None,
+            again: None,
+            why: None,
+        });
+        assert!(taken(&s, &Envelope::new(actor, "p", changed), "goal:a").is_ok());
+        for n in 0..21 {
+            let wait = Known::GoalWaitAdded(GoalWaitAdded {
+                goal: "goal:a".into(),
+                what: "w".into(),
+                on: "operator".into(),
+                pr: None,
+                since: None,
+            });
+            assert_eq!(s.refuses_goal(&wait).is_some(), n == 20);
+            says(&mut s, lead, wait, None);
+        }
     }
 
     #[test]
