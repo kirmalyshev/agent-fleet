@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# `brew upgrade` from the release before to <version>, with a hub and a host running (#1834):
-# both go on to the new version by themselves, no event is refused and no accepted write is lost.
+# `brew upgrade` from the release before to <version>, with a fleet that `setup` started (#1834):
+# hub and host go on to the new version by themselves, the coordinator stays up, no event is
+# refused and no accepted write is lost. A stand-in is the agent program, another `gh`.
 # For a throwaway machine: it installs and upgrades with Homebrew.
 set -euo pipefail
 new=${1:?usage: homebrew-upgrade-proof.sh <version>}
@@ -8,24 +9,59 @@ new=${1:?usage: homebrew-upgrade-proof.sh <version>}
 
 export HOMEBREW_NO_AUTO_UPDATE=1 # or brew takes the tap back to its head before installing
 unset HOMEBREW_NO_INSTALL_CLEANUP # as a user has it: a runner sets it, and the old one stays
-dir=$HOME/upgrade-proof
-export AGENT_FLEET_HOME=$dir/fleet AGENT_FLEET_CONFIG_DIR=$dir/fleet
-export AGENT_FLEET_HUB=http://127.0.0.1:7719 AGENT_FLEET_HOST=proofhost
-mkdir -p "$dir"
-hub='' host='' writer='' at='the start'
+# Short: a herdr socket's path has a limit.
+dir=$(mktemp -d /tmp/up.XXXXXX)
+dir=$(cd "$dir" && pwd -P) # a Mac's /tmp is a link
+mkdir -p "$dir/bin" "$dir/home"
+writer='' at='the start'
+
+cat >"$dir/bin/gh" <<'GH'
+#!/bin/sh
+case "$1 $2" in "auth status") exit 0 ;; esac
+echo '[]'
+GH
+# Takes the coordinator's role on its first message, then stays at its prompt.
+cat >"$dir/bin/claude" <<'CLAUDE'
+#!/bin/sh
+case "$*" in
+  "auth status") echo '{"loggedIn": true}'; exit 0 ;;
+  --version) echo "1.0.0 (stand-in)"; exit 0 ;;
+esac
+case "$*" in *"agent-fleet role me root-coordinator"*)
+  (for i in $(seq 1 30); do agent-fleet role me root-coordinator && break; sleep 2; done) >>"$HOME/coordinator.log" 2>&1 & ;;
+esac
+box() { printf '%s\n──────────────────────────────\n❯ \n──────────────────────────────\n' "$1"; }
+stty -echo -icanon
+box ''
+head -c 1 >/dev/null
+box '✻ Working…'
+# Not `exec`: the multiplexer knows the agent by this process's name.
+cat >/dev/null
+sleep 3600
+CLAUDE
+chmod +x "$dir/bin/gh" "$dir/bin/claude"
+
+# The fleet's own HOME: nothing of the caller's.
+run() {
+  env -i HOME="$dir/home" PATH="$dir/bin:$(dirname "$brew"):/usr/bin:/bin:/usr/sbin:/sbin" \
+    SHELL=/bin/sh TERM=xterm AGENT_FLEET_HOST=proofhost "$@"
+}
+panes() {
+  for p in $(run herdr pane list 2>/dev/null | grep -o '"pane_id":"[^"]*"' | cut -d'"' -f4); do
+    echo "--- pane $p"
+    run herdr pane read "$p" 2>/dev/null || true
+  done
+}
 
 end() {
   rc=$?
   [ -z "$writer" ] || touch "$dir/stop"
   if [ "$rc" != 0 ]; then
     echo "::error title=The upgrade to $new failed::Release $new is published and stays so; this job only checks the upgrade, after the release. It failed at: $at."
-    for f in hub host writer; do
-      echo "--- $f.log"
-      tail -30 "$dir/$f.log" 2>/dev/null || true
-    done
+    panes | tail -60
+    tail -30 "$dir/writer.log" 2>/dev/null || true
   fi
-  [ -z "$host$hub" ] || kill $host $hub 2>/dev/null || true
-  herdr --session proof server stop >/dev/null 2>&1 || true
+  run herdr server stop >/dev/null 2>&1 || true
 }
 trap end EXIT
 
@@ -34,6 +70,7 @@ fail() {
   exit 1
 }
 
+brew=$(command -v brew)
 at='finding the release before in the tap'
 brew tap kirmalyshev/tap >/dev/null
 tap=$(brew --repository kirmalyshev/tap)
@@ -60,25 +97,22 @@ brew install kirmalyshev/tap/agent-fleet
 git -C "$tap" checkout -q "$head"
 agent-fleet --version | grep -qF "agent-fleet $old " || fail "installed $(agent-fleet --version)"
 
-at="starting a hub and a host of $old"
-agent-fleet init >"$dir/init.log" 2>&1
-herdr --session proof server >"$dir/herdr.log" 2>&1 &
-export HERDR_SOCKET_PATH=$HOME/.config/herdr/sessions/proof/herdr.sock HERDR_SESSION=proof
-for _ in $(seq 30); do [ -S "$HERDR_SOCKET_PATH" ] && break; sleep 1; done
-[ -S "$HERDR_SOCKET_PATH" ] || fail "herdr made no socket"
-agent-fleet hub --listen 127.0.0.1:7719 >"$dir/hub.log" 2>&1 &
-hub=$!
-sleep 3
-agent-fleet host --session proof >"$dir/host.log" 2>&1 &
-host=$!
-sleep 10
+at="setting up a fleet with $old"
+git init -q "$dir/repo"
+git -C "$dir/repo" -c user.name=a -c user.email=a@example.invalid commit -q --allow-empty -m one
+git -C "$dir/repo" remote add origin https://github.com/o/r.git
+run agent-fleet setup --repo o/r --checkout "$dir/repo" --program claude --port 7719
+hub=$(pgrep -f 'agent-fleet hub --listen 127.0.0.1:7719')
+host=$(pgrep -f 'agent-fleet host --session default')
+coordinator_up() { run agent-fleet setup --check 2>/dev/null | grep -q 'the coordinator is up'; }
+coordinator_up || fail "setup left no coordinator"
 
 at="writing while brew upgrades"
 (
   i=0
   while [ ! -e "$dir/stop" ]; do
     i=$((i + 1))
-    if agent-fleet task add "task:o/r/n$i" --as agent:proofhost/proof/writer; then echo "ok $i"; else echo "failed $i"; fi
+    if run agent-fleet task add "task:o/r/n$i" --as agent:proofhost/default/writer; then echo "ok $i"; else echo "failed $i"; fi
     sleep 1
   done
 ) >"$dir/writer.log" 2>&1 &
@@ -93,30 +127,28 @@ agent-fleet --version | grep -qF "agent-fleet $new " || fail "installed $(agent-
 commit=$(agent-fleet --version | awk '{print $3}')
 
 at="hub and host going on to $new"
-# A sealed process shows nobody its file, so each is asked for by what it says: it started the
-# new program under the same pid, and `brew` has removed the old one.
-hub_again() { [ "$(sed -n '/binary replaced; starting the new one/,$p' "$dir/hub.log" | grep -c 'listening on')" -gt 0 ]; }
-host_again() { [ "$(sed -n '/upgraded; restarting/,$p' "$dir/host.log" | grep -c ' session=proof ')" -gt 0 ]; }
-reported() { agent-fleet state --json | jq -r '.hosts.proofhost.commit // empty'; }
+# Each starts the new program under its own pid, by the path that stays across upgrades; `brew` has
+# removed the old one. A sealed process shows nobody its file, so its command line is asked.
+again() { ps -o args= -p "$1" 2>/dev/null | grep -q '/opt/agent-fleet/bin/agent-fleet '; }
+reported() { run agent-fleet state --json | jq -r '.hosts.proofhost.commit // empty'; }
 for _ in $(seq 60); do
-  if hub_again && host_again && [ "$(reported)" = "$commit" ]; then break; fi
+  if again "$hub" && again "$host" && [ "$(reported)" = "$commit" ]; then break; fi
   sleep 3
 done
-kill -0 "$hub" 2>/dev/null || fail "the hub (pid $hub) is gone"
-kill -0 "$host" 2>/dev/null || fail "the host (pid $host) is gone"
-hub_again || fail "the hub did not start the new program"
-host_again || fail "the host did not start the new program"
+again "$hub" || fail "the hub (pid $hub) did not start the new program"
+again "$host" || fail "the host (pid $host) did not start the new program"
 [ "$(reported)" = "$commit" ] || fail "the hub does not have the host's report from $new"
 [ ! -e "$(brew --cellar)/agent-fleet/$old" ] || fail "$old is still installed"
+coordinator_up || fail "the coordinator is not up after the upgrade"
 
 at="nothing refused and nothing lost"
 sleep 5
 touch "$dir/stop"
 wait "$writer"
-if grep -hE 'newer than|the hub (has )?refused' "$dir/hub.log" "$dir/host.log"; then
+if panes | grep -E 'newer than|the hub (has )?refused'; then
   fail "an event was refused or not read"
 fi
-agent-fleet state --json >"$dir/state.json"
+run agent-fleet state --json >"$dir/state.json"
 [ "$(jq '.unknown // 0' "$dir/state.json")" = 0 ] || fail "the hub skips events it cannot read"
 sed -n 's|^ok |task:o/r/n|p' "$dir/writer.log" | sort >"$dir/accepted"
 jq -r '.tasks | keys[]' "$dir/state.json" | sort >"$dir/kept"
