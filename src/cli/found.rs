@@ -12,9 +12,11 @@ use crate::*;
 #[derive(Debug, Serialize)]
 struct Found {
     /// What found it: `t3code` or `process`.
-    place: &'static str,
-    /// The chat's id, or `host:pid`.
+    source: &'static str,
+    /// Where it is, in words only `source` reads: a chat's id, or `host:pid`.
     id: String,
+    /// With `started`, the attempt a process entry is: a pid is used again.
+    process: Option<Process>,
     host: String,
     program: String,
     title: Option<String>,
@@ -31,6 +33,13 @@ struct Found {
     /// The other agents, found or the fleet's, in the same folder.
     shares_folder: Vec<String>,
     reach: Reach,
+}
+
+#[derive(Debug, Serialize)]
+struct Process {
+    pid: u32,
+    /// Absent in a record from before the scan reported it.
+    started: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,8 +73,9 @@ fn clean(s: &str) -> String {
 
 fn chat_entry(c: Chat, host: &str) -> Found {
     Found {
-        place: "t3code",
+        source: "t3code",
         id: c.id,
+        process: None,
         host: host.into(),
         program: c.program,
         title: c.title,
@@ -87,8 +97,12 @@ fn chat_entry(c: Chat, host: &str) -> Found {
 /// The programs the hosts' scan reports: no second finder beside it.
 fn processes(s: &State) -> impl Iterator<Item = Found> {
     s.unmanaged.values().map(|u| Found {
-        place: "process",
+        source: "process",
         id: format!("{}:{}", u.host, u.pid),
+        process: Some(Process {
+            pid: u.pid,
+            started: u.started,
+        }),
         host: u.host.clone(),
         program: u.program.clone(),
         title: None,
@@ -210,12 +224,12 @@ fn render(r: &Report, now: DateTime<Utc>) -> String {
         Some(m) if m < 48 * 60 => format!("{} h", m / 60),
         Some(m) => format!("{} days", m / (24 * 60)),
     };
-    let mut out = format!("{} agents the fleet does not know\n", r.found.len());
+    let mut out = format!("Agents the fleet does not know: {}\n", r.found.len());
     for e in &r.found {
         let unknown = |s: &Option<String>, what: &str| s.clone().unwrap_or_else(|| what.into());
         out += &format!(
             "\n{} {} · {} · {} · {}\n  {}\n  {} · {} · {}\n",
-            e.place,
+            e.source,
             e.id,
             e.program,
             e.status,
