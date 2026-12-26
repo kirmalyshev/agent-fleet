@@ -140,6 +140,11 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub forge: Option<toml::Value>,
+    /// `[limits]` (`limits::read`): what agents may hold on this machine. Read only from the
+    /// machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub limits: Option<toml::Value>,
     /// `[update]` (`fleet_config::update_follows`): what this machine's self-update takes. Read
     /// only from the machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as
     /// `phones` is.

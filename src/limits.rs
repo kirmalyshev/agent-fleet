@@ -1,0 +1,422 @@
+//! A limit on memory and tasks for each command of an agent, for each agent's commands together
+//! and for all of them (#2216), so that one runaway cannot take the fleet
+//! down. Switched off unless the machine's fleet.toml says `[limits] on`.
+//!
+//! The command moves itself: the file a program's shell sources before each command
+//! ([`command_env_file`]) puts that shell in a scope of its own, inside the agent's slice. The
+//! host writes that file, sets the slices' limits and drops the empty ones ([`tick`]). The agent's
+//! program is moved nowhere, so it lives on when a group, or the service manager, ends. Nothing
+//! here ends a process: the kernel does, at a limit.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, ensure};
+use serde::Deserialize;
+
+use crate::platform::{GroupLimits, groups};
+
+const GB: u64 = 1 << 30;
+const MB: u64 = 1 << 20;
+/// Each the smaller of a size and a share of the machine's memory.
+const COMMAND_MEMORY: (u64, u64) = (16 * GB, 60);
+const AGENT_MEMORY: (u64, u64) = (24 * GB, 75);
+const AGENT_SWAP_GB: u64 = 2;
+const COMMAND_TASKS: u64 = 6000;
+/// This repository's web tests alone use 2,288 processes and threads.
+const AGENT_TASKS: u64 = 8192;
+const ALL_MEMORY_PERCENT: u64 = 85;
+
+/// An agent's command goes before the agent's program when memory runs out, so that the program
+/// survives it (`oom_score_adj`).
+const COMMAND_SCORE: u32 = 800;
+/// In the host's data folder: what a program's shell runs before each of its commands.
+const COMMAND_ENV: &str = "command-env.sh";
+/// Beside it: the part of it that limits, there only while a live agent is limited.
+const COMMAND_LIMITS: &str = "command-limits.sh";
+/// Beside them: there while the host has slices of its own to set or drop.
+const IN_USE: &str = "limits-in-use";
+/// Before the name of a slice: how many moves into it failed in a row, when, and why.
+const FAILED: &str = "nolimit-";
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum On {
+    All(bool),
+    /// Agents' names or profiles.
+    Only(Vec<String>),
+}
+
+/// `[limits]` of the machine's fleet.toml. A repository's file sets none of it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Table {
+    on: Option<On>,
+    command_memory_gb: Option<u64>,
+    command_tasks: Option<u64>,
+    agent_memory_gb: Option<u64>,
+    agent_swap_gb: Option<u64>,
+    agent_tasks: Option<u64>,
+    all_agents_memory_percent: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Limits {
+    on: On,
+    command: GroupLimits,
+    agent: GroupLimits,
+    all: GroupLimits,
+}
+
+impl Limits {
+    fn off(&self) -> bool {
+        match &self.on {
+            On::All(all) => !all,
+            On::Only(names) => names.is_empty(),
+        }
+    }
+
+    fn covers(&self, names: &[&str]) -> bool {
+        match &self.on {
+            On::All(all) => *all,
+            On::Only(only) => only.iter().any(|o| names.contains(&o.as_str())),
+        }
+    }
+}
+
+/// The limits of the fleet.toml in `config_dir`, on a machine with `total` bytes of memory; no
+/// file or no table: the defaults, switched off.
+fn read(config_dir: Option<&Path>, total: u64) -> Result<Limits> {
+    let file = config_dir.map(|d| d.join("fleet.toml"));
+    let src = match &file {
+        Some(f) if f.exists() => {
+            std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?
+        }
+        _ => String::new(),
+    };
+    of(&src, total).context("fleet.toml: [limits]")
+}
+
+fn of(src: &str, total: u64) -> Result<Limits> {
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        limits: Table,
+    }
+    let t = toml::from_str::<File>(src)?.limits;
+    let percent = t.all_agents_memory_percent.unwrap_or(ALL_MEMORY_PERCENT);
+    ensure!(
+        (1..=100).contains(&percent),
+        "all_agents_memory_percent is 1 to 100"
+    );
+    // Whole megabytes, which the service manager keeps as they are given.
+    let share = |percent: u64| total / 100 * percent / MB * MB;
+    let memory = |set: Option<u64>, (most, percent): (u64, u64)| match set {
+        Some(gb) => gb * GB,
+        None => most.min(share(percent)),
+    };
+    let swap = Some(t.agent_swap_gb.unwrap_or(AGENT_SWAP_GB) * GB);
+    let command = GroupLimits {
+        memory: memory(t.command_memory_gb, COMMAND_MEMORY),
+        swap,
+        tasks: Some(t.command_tasks.unwrap_or(COMMAND_TASKS)),
+    };
+    let agent = GroupLimits {
+        memory: memory(t.agent_memory_gb, AGENT_MEMORY),
+        swap,
+        tasks: Some(t.agent_tasks.unwrap_or(AGENT_TASKS)),
+    };
+    ensure!(
+        [command, agent]
+            .iter()
+            .all(|l| l.memory > 0 && l.tasks != Some(0)),
+        "a limit of 0 would let nothing start"
+    );
+    Ok(Limits {
+        on: t.on.unwrap_or(On::All(false)),
+        command,
+        agent,
+        all: GroupLimits {
+            memory: share(percent),
+            swap: None,
+            tasks: None,
+        },
+    })
+}
+
+/// The group all agents are in. A scratch host has one of its own, so that a trial never sets a
+/// limit on the live fleet's agents.
+fn top(scratch: bool) -> &'static str {
+    if scratch { "afscratch" } else { "af" }
+}
+
+/// `name` as one part of a slice's name: a `-` there would nest it under another slice.
+fn part(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+/// The slice of `agent` (`agent:<host>/<session>/<name>`).
+fn agent_slice(scratch: bool, agent: &str) -> String {
+    let own = agent.split_once('/').map_or(agent, |(_, rest)| rest);
+    format!("{}-{}.slice", top(scratch), part(own))
+}
+
+/// An agent of this host, as the file for its commands tells it from the others.
+#[derive(Debug, Clone)]
+pub(crate) struct Agent {
+    pub id: String,
+    /// Its herdr pane, which its shell names as `HERDR_PANE_ID`; in another multiplexer the
+    /// shell names the agent itself.
+    pub pane: Option<String>,
+    pub profile: Option<String>,
+}
+
+/// The part of the file sourced before each command that puts the command's shell in a scope of
+/// its own in its agent's slice. `None`: no agent of `agents` is limited. It runs in bash, zsh
+/// and sh, says nothing, and whatever fails in it the command runs, with no limit.
+fn script(l: &Limits, scratch: bool, data_dir: &Path, agents: &[Agent]) -> Option<String> {
+    let quote = |s: &str| crate::cmdline::sh_quote(s);
+    let mut arms = String::new();
+    for a in agents {
+        let name = crate::agent_id::short(&a.id);
+        let names: Vec<&str> = [Some(a.id.as_str()), Some(name), a.profile.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !l.covers(&names) {
+            continue;
+        }
+        let mut pattern = format!("{}\\|*", quote(&a.id));
+        if let Some(pane) = &a.pane {
+            pattern += &format!("|*\\|{}", quote(pane));
+        }
+        let slice = agent_slice(scratch, &a.id);
+        arms += &format!("{pattern}) af_a={} ;;\n", quote(&slice));
+    }
+    if arms.is_empty() {
+        return None;
+    }
+    let data = quote(&data_dir.to_string_lossy());
+    let c = &l.command;
+    let (memory, swap, tasks) = (c.memory, c.swap.unwrap_or(0), c.tasks.unwrap_or(0));
+    Some(format!(
+        r#"{{ af_a=
+case "${{AGENT_FLEET_AGENT:-}}|${{HERDR_PANE_ID:-}}" in
+{arms}esac
+if [ -n "$af_a" ]; then
+    af_m={data}/{FAILED}$af_a
+    af_n=0 af_then=0
+    [ -r "$af_m" ] && read -r af_n af_then <"$af_m"
+    read -r af_t af_x </proc/uptime
+    af_t=${{af_t%.*}}${{af_t#*.}}
+    # After two failures in a row, no try for a minute (the clock is in hundredths).
+    if [ "$af_n" -lt 2 ] || [ $((af_t - af_then)) -ge 6000 ]; then
+        af_s=afc-$$-$af_t.scope
+        if af_e=$(XDG_RUNTIME_DIR="${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}}" timeout 2 busctl --user --timeout=1 call \
+            org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
+            StartTransientUnit 'ssa(sv)a(sa(sv))' "$af_s" fail 8 PIDs au 1 $$ Slice s "$af_a" \
+            Description s "an agent's command" OOMPolicy s kill CollectMode s inactive-or-failed \
+            MemoryMax t {memory} MemorySwapMax t {swap} TasksMax t {tasks} 0 2>&1 >/dev/null); then
+            af_i=0
+            while [ "$af_i" -lt 100 ]; do
+                read -r af_c </proc/$$/cgroup
+                case "$af_c" in *"$af_s") break ;; esac
+                sleep 0.01
+                af_i=$((af_i + 1))
+            done
+            [ -e "$af_m" ] && echo "0 0" >|"$af_m"
+        else
+            printf '%s %s\n%s\n' $((af_n + 1)) "$af_t" "$af_e" >|"$af_m"
+        fi
+    fi
+fi
+unset af_a af_m af_n af_then af_t af_x af_s af_e af_i af_c
+}} >/dev/null 2>&1 || :
+"#
+    ))
+}
+
+/// Write `text` to `file` whole, unless it says that now.
+fn replace(file: &Path, text: &str) -> Result<()> {
+    if std::fs::read_to_string(file).is_ok_and(|now| now == text) {
+        return Ok(());
+    }
+    // A name of its own: two spawns at once would else take each other's file.
+    let tmp = file.with_extension(format!("{}.tmp", ulid::Ulid::new()));
+    std::fs::write(&tmp, text)
+        .and_then(|()| std::fs::rename(&tmp, file))
+        .with_context(|| format!("write {}", file.display()))
+}
+
+/// Write the file of [`COMMAND_ENV`] and say where it is. One for every agent of this host,
+/// replaced whole, so there is nothing to remove later.
+pub(crate) fn command_env_file(data_dir: &Path, score: &str) -> Result<PathBuf> {
+    let file = data_dir.join(COMMAND_ENV);
+    let limits = std::fs::read_to_string(data_dir.join(COMMAND_LIMITS)).unwrap_or_default();
+    let text = format!("{{ echo {COMMAND_SCORE} >| \"{score}\"; }} 2>/dev/null || :\n{limits}");
+    replace(&file, &text)?;
+    Ok(file)
+}
+
+/// Write what the next command of each agent in `agents` is to do.
+fn write_line(data_dir: &Path, score: &str, script: Option<String>) -> Result<()> {
+    let limits = data_dir.join(COMMAND_LIMITS);
+    match script {
+        Some(s) => replace(&limits, &s)?,
+        // Nothing limited and nothing to take back: the file is as it was.
+        None if !limits.exists() => return Ok(()),
+        None => {
+            std::fs::remove_file(&limits).with_context(|| format!("remove {}", limits.display()))?
+        }
+    }
+    command_env_file(data_dir, score).map(drop)
+}
+
+/// The host this is, and what of the machine its limits go by.
+pub(crate) struct Host<'a> {
+    pub config_dir: Option<&'a Path>,
+    pub data_dir: &'a Path,
+    pub session: &'a str,
+    pub scratch: bool,
+}
+
+/// One pass of the host's limits loop: the line for the next command, the slices' limits, the empty slices of
+/// gone agents. `kept` are the agents that are up or being spawned. What it returns is to be said
+/// once each, by its first part. Blocks; nothing in a test, which would set limits on the machine
+/// that runs it.
+pub(crate) fn tick(host: &Host, agents: &[Agent], kept: &[String]) -> Vec<(String, String)> {
+    if cfg!(test) {
+        return Vec::new();
+    }
+    let Some(score) = crate::platform::FACTS.oom_score else {
+        return Vec::new();
+    };
+    let mut say = Vec::new();
+    if let Err(e) = pass(host, score, agents, kept, &mut say) {
+        say.push(("error".into(), format!("limits: {e:#}")));
+    }
+    say
+}
+
+fn pass(
+    host: &Host,
+    score: &str,
+    agents: &[Agent],
+    kept: &[String],
+    say: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let l = read(host.config_dir, crate::platform::memory().total)?;
+    let in_use = host.data_dir.join(IN_USE);
+    let why = if l.off() {
+        Some("switched off ([limits] on in fleet.toml)".to_string())
+    } else {
+        groups::unavailable()
+    };
+    if let Some(why) = &why {
+        say.push((why.clone(), format!("agents have no memory limit: {why}")));
+    }
+    let script = match &why {
+        None => script(&l, host.scratch, host.data_dir, agents),
+        Some(_) => None,
+    };
+    let limited: Vec<String> = agents
+        .iter()
+        .map(|a| agent_slice(host.scratch, &a.id))
+        .filter(|s| {
+            script
+                .as_ref()
+                .is_some_and(|text| text.contains(&format!("af_a={}", crate::cmdline::sh_quote(s))))
+        })
+        .collect();
+    if !limited.is_empty() {
+        replace(&in_use, "")?;
+        groups::limit(&format!("{}.slice", top(host.scratch)), &l.all)?;
+        for slice in &limited {
+            groups::limit(slice, &l.agent)?;
+        }
+    }
+    write_line(host.data_dir, score, script)?;
+    if !in_use.exists() {
+        return Ok(());
+    }
+    failures(host, agents, say);
+    // Slices of this host's session alone: another host of this machine has its own.
+    let own = format!("{}-{}_", top(host.scratch), part(host.session));
+    let kept: BTreeSet<String> = kept.iter().map(|a| agent_slice(host.scratch, a)).collect();
+    let mut left = !limited.is_empty();
+    for slice in groups::list(&own)? {
+        match (!kept.contains(&slice)).then(|| groups::drop_if_empty(&slice)) {
+            Some(Ok(Some(peak))) => say.push((
+                format!("dropped {slice} {peak}"),
+                format!(
+                    "limits: {slice} is empty and dropped; it held at most {} MB",
+                    peak / MB
+                ),
+            )),
+            Some(Err(e)) => return Err(e),
+            Some(Ok(None)) | None => left = true,
+        }
+    }
+    if !left {
+        std::fs::remove_file(&in_use).context("remove the limits' note")?;
+    }
+    Ok(())
+}
+
+/// What the lines said of moves that failed, and the notes of gone agents removed.
+fn failures(host: &Host, agents: &[Agent], say: &mut Vec<(String, String)>) {
+    let live: BTreeMap<String, &str> = agents
+        .iter()
+        .map(|a| {
+            (
+                format!("{FAILED}{}", agent_slice(host.scratch, &a.id)),
+                a.id.as_str(),
+            )
+        })
+        .collect();
+    let Ok(dir) = std::fs::read_dir(host.data_dir) else {
+        return;
+    };
+    for entry in dir.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(FAILED) {
+            continue;
+        }
+        let Some(agent) = live.get(&name) else {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        };
+        let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        let mut lines = text.lines();
+        let count = lines.next().and_then(|l| l.split(' ').next());
+        if count.and_then(|c| c.parse::<u32>().ok()).unwrap_or(0) >= 2 {
+            let why = lines.next().unwrap_or("no reason given");
+            say.push((
+                name.clone(),
+                format!("limits: commands of {agent} run with no limit: {why}"),
+            ));
+        }
+    }
+}
+
+/// The one line `setup` and `doctor` say when a command of an agent here gets no limit.
+pub(crate) fn off_line(config_dir: Option<&Path>) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    let why = match read(config_dir, crate::platform::memory().total) {
+        Err(e) => format!("{e:#}"),
+        Ok(l) => match groups::unavailable() {
+            Some(why) => why,
+            None if l.off() => "switched off ([limits] on in fleet.toml)".to_string(),
+            None => return None,
+        },
+    };
+    Some(format!(
+        "agents here have no memory or process limit: {why}"
+    ))
+}
+
+#[cfg(test)]
+mod tests;

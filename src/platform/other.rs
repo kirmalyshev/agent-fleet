@@ -107,3 +107,27 @@ pub fn in_memory(_: &Path) -> bool {
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
 }
+
+pub(crate) mod groups {
+    use anyhow::{Result, bail};
+
+    use crate::platform::GroupLimits;
+
+    const NONE: &str = "this system has no limits for groups of processes";
+
+    pub(crate) fn unavailable() -> Option<String> {
+        Some(NONE.into())
+    }
+
+    pub(crate) fn limit(_group: &str, _limits: &GroupLimits) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn list(_prefix: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn drop_if_empty(_group: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}

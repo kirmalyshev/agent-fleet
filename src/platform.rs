@@ -85,6 +85,19 @@ pub(crate) struct Memory {
     pub swap_total: u64,
 }
 
+/// What one group of processes may hold (`groups`, #2216). `None`: not limited.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GroupLimits {
+    /// Bytes of memory, past which the kernel ends a process of the group.
+    pub memory: u64,
+    pub swap: Option<u64>,
+    /// Processes and threads, past which none more starts.
+    pub tasks: Option<u64>,
+}
+
+/// Groups of processes the system limits, named as the system names them.
+pub(crate) use os::groups;
+
 /// What is so on a platform, whatever machine it is.
 pub(crate) struct Facts {
     /// `expr` by its full path.

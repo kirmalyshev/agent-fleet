@@ -853,7 +853,7 @@ inherits it. A Claude Code agent's commands get 800 (through `CLAUDE_ENV_FILE`, 
 that yourself), so its program outlives a command of its own that runs away. It needs no root and
 no service manager.
 
-This limits nothing: it only says who goes first. It does not cover:
+This limits nothing: it only says who goes first; the limits below do. It does not cover:
 
 - an agent that was already running, until it is spawned again;
 - a session the fleet did not spawn: one you started yourself, or the coordinator;
@@ -862,6 +862,43 @@ This limits nothing: it only says who goes first. It does not cover:
   number;
 - containers an agent starts, which the container daemon runs;
 - macOS, which has no such number.
+
+### Limits
+
+Switched off by default. The machine's `fleet.toml` switches them on and sets them:
+
+```toml
+[limits]
+on = ["s-12"]                  # agents by name or profile; true: all
+command_memory_gb = 16         # not set: 16, at most 60% of the machine's memory
+command_tasks = 6000           # processes and threads
+agent_memory_gb = 24           # not set: 24, at most 75%
+agent_swap_gb = 2
+agent_tasks = 8192
+all_agents_memory_percent = 85
+```
+
+With the switch on for an agent, the file Claude Code sources before each command moves the
+command's shell into a scope of its own, inside a slice of that agent, inside one slice of all
+agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A
+command past its tasks starts no new ones. The agent's program is not moved: it lives on, and so
+does it when the service manager restarts, which ends the commands then running. A change takes
+effect within about two seconds, for agents that already run too; no agent is restarted.
+
+Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
+the command runs, with no limit; after two failures in a row an agent's commands do not try for a
+minute, and the host logs why. With no user service manager (a container), and on macOS, there is
+no limit, and `setup` and `doctor` say so.
+
+What is not covered:
+
+- commands of programs other than Claude Code, and the agent's program itself;
+- a multiplexer, hub or host that an agent's command starts itself: it is in that command's scope,
+  under its cap, and ends with it (a later change moves these out);
+- containers an agent starts, which the container daemon runs;
+- what a command leaves running (`setsid`, `&`) stays in its scope and ends when the service
+  manager restarts;
+- CPU: a command that only spins is not limited.
 
 ## Cursor agents
 

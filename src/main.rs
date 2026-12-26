@@ -46,6 +46,7 @@ mod lead_advice;
 mod lead_watch;
 mod lean;
 mod leftovers;
+mod limits;
 mod lock;
 mod merge;
 mod mux;
@@ -1136,6 +1137,10 @@ async fn main() -> Result<()> {
                 missing.retain(|(program, _)| *program != "gh");
             }
             let missing = doctor::missing_findings(missing);
+            let config = fleet_config::machine_dir(&ctx.cli.instance);
+            if !*json && let Some(line) = limits::off_line(config.as_deref()) {
+                println!("{line}");
+            }
             let state = match ctx.state().await {
                 Ok(s) => s,
                 Err(e) => {

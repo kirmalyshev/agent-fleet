@@ -23,11 +23,6 @@ use crate::program::start::{BeforeBrief, before_brief};
 /// How early the kernel takes an agent when memory runs out (`oom_score_adj`, 0 to 1000): before
 /// the hub, the host, the multiplexer and the person's own programs, which stay at or near 0.
 const AGENT_SCORE: u32 = 500;
-/// An agent's command goes before the agent's program, so that the program survives it.
-const COMMAND_SCORE: u32 = 800;
-/// In the host's data folder: what a program's shell runs before each of its commands.
-const COMMAND_ENV: &str = "command-env.sh";
-
 /// What a pane's `agent-fleet` needs to know who it is. A herdr pane's CLI asks herdr (its
 /// `HERDR_*` env); an Orca or tmux pane has no such env, so it is told its agent id and the
 /// instance.
@@ -76,7 +71,7 @@ pub(super) async fn goes_first(
         return Ok(());
     };
     let env = match program.and_then(|p| p.start.command_env) {
-        Some(var) => Some((var, command_env_file(data_dir, score)?)),
+        Some(var) => Some((var, crate::limits::command_env_file(data_dir, score)?)),
         None => None,
     };
     let (line, guard) = goes_first_line(score, env.as_ref().map(|(var, f)| (*var, f.as_path())));
@@ -95,19 +90,6 @@ fn goes_first_line(score: &str, env: Option<(&str, &Path)>) -> (String, String) 
     }
     let guard = output_guard(&format!("/bin/cat {score}"), &format!("{AGENT_SCORE}\n"));
     (line, guard)
-}
-
-/// Write the file of [`COMMAND_ENV`] and say where it is. One for every agent of this host,
-/// rewritten in place, so there is nothing to remove later.
-fn command_env_file(data_dir: &Path, score: &str) -> Result<std::path::PathBuf> {
-    let file = data_dir.join(COMMAND_ENV);
-    // A name of its own: two spawns at once would else take each other's file.
-    let tmp = file.with_extension(format!("{}.tmp", ulid::Ulid::new()));
-    let text = format!("{{ echo {COMMAND_SCORE} >| \"{score}\"; }} 2>/dev/null || :\n");
-    std::fs::write(&tmp, text)
-        .and_then(|()| std::fs::rename(&tmp, &file))
-        .with_context(|| format!("write {}", file.display()))?;
-    Ok(file)
 }
 
 /// Arithmetic guard proving the pane's shell would start `file` for `name`: an alias, a function
@@ -578,7 +560,7 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().unwrap();
-        let env = command_env_file(dir.path(), score).unwrap();
+        let env = crate::limits::command_env_file(dir.path(), score).unwrap();
         let (setup, guard) = goes_first_line(score, Some(("COMMANDS", &env)));
         let (marker, line) = confirmed_line("s-7", "order", 0, &setup, &guard);
         let child = format!("/bin/sh -c '/bin/cat {score}'");

@@ -249,3 +249,125 @@ pub fn frees_its_blocks(p: &Path) -> bool {
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
 }
+
+pub(crate) mod groups {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use anyhow::{Context, Result, bail};
+
+    use crate::platform::GroupLimits;
+
+    /// The most one call of `systemctl` may take.
+    const CALL: Duration = Duration::from_secs(10);
+
+    fn systemctl(args: &[&str]) -> Result<String> {
+        let mut child = Command::new("systemctl")
+            .arg("--user")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("run systemctl")?;
+        let deadline = Instant::now() + CALL;
+        while child.try_wait().context("wait for systemctl")?.is_none() {
+            if Instant::now() >= deadline {
+                // The child started above; its end is waited for below.
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("systemctl did not answer in {CALL:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // What these calls print is far under a pipe's size, so none waits for a reader.
+        let out = child.wait_with_output().context("read systemctl")?;
+        if !out.status.success() {
+            bail!("systemctl: {}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Why no group can be limited here.
+    pub(crate) fn unavailable() -> Option<String> {
+        let e = systemctl(&["show", "-p", "Version"]).err()?;
+        Some(format!("no user service manager answers ({e:#})"))
+    }
+
+    fn property(limit: Option<u64>) -> String {
+        limit.map_or("infinity".into(), |n| n.to_string())
+    }
+
+    /// Give `group` these limits, whether or not it holds anything yet; nothing is written when
+    /// it has them.
+    pub(crate) fn limit(group: &str, l: &GroupLimits) -> Result<()> {
+        let want = [
+            format!("MemoryMax={}", l.memory),
+            format!("MemorySwapMax={}", property(l.swap)),
+            format!("TasksMax={}", property(l.tasks)),
+        ];
+        let has = systemctl(&[
+            "show",
+            group,
+            "-p",
+            "MemoryMax",
+            "-p",
+            "MemorySwapMax",
+            "-p",
+            "TasksMax",
+        ])?;
+        if want.iter().all(|w| has.lines().any(|h| h == w)) {
+            return Ok(());
+        }
+        let mut args = vec!["set-property", "--runtime", group];
+        args.extend(want.iter().map(String::as_str));
+        systemctl(&args).map(|_| ())
+    }
+
+    /// Where the kernel keeps `group`; `None`: it holds no group of this name.
+    fn folder(group: &str) -> Result<Option<String>> {
+        let path = systemctl(&["show", group, "-p", "ControlGroup", "--value"])?;
+        let path = path.trim();
+        Ok((!path.is_empty()).then(|| format!("/sys/fs/cgroup{path}")))
+    }
+
+    /// The slices whose name starts with `prefix`.
+    pub(crate) fn list(prefix: &str) -> Result<Vec<String>> {
+        let pattern = format!("{prefix}*.slice");
+        let out = systemctl(&[
+            "list-units",
+            "--all",
+            "--type=slice",
+            "--no-legend",
+            "--plain",
+            &pattern,
+        ])?;
+        Ok(out
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// Stop `group` and forget its limits, only when the kernel says nothing runs in it:
+    /// stopping a slice ends every process in it. `None`: it was kept. Else the most memory it
+    /// ever held, in bytes (`memory.peak`; 0 where the kernel has none).
+    pub(crate) fn drop_if_empty(group: &str) -> Result<Option<u64>> {
+        let mut peak = 0;
+        if let Some(dir) = folder(group)? {
+            let events = format!("{dir}/cgroup.events");
+            let events =
+                std::fs::read_to_string(&events).with_context(|| format!("read {events}"))?;
+            if !events.lines().any(|l| l == "populated 0") {
+                return Ok(None);
+            }
+            peak = std::fs::read_to_string(format!("{dir}/memory.peak"))
+                .ok()
+                .and_then(|p| p.trim().parse().ok())
+                .unwrap_or(0);
+            systemctl(&["stop", group])?;
+        }
+        systemctl(&["revert", group])?;
+        Ok(Some(peak))
+    }
+}
