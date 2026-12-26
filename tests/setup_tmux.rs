@@ -464,6 +464,9 @@ fn a_coordinator_somebody_else_asked_for_is_not_taken() {
         !home.agent_fleet(&["ps"]).1.contains(&id)
     });
     assert!(gone, "{}", home.agent_fleet(&["ps"]).1);
+    // The host is held still: `setup` runs between the other's request and the coordinator's first
+    // report, when it must neither ask for a second one nor take that one for its own.
+    tmux(&["send-keys", "-t", "fleet:host", "C-z"]);
     let other = id.replace("/coordinator", "/somebody");
     let (ok, said) = home.agent_fleet(&[
         "spawn",
@@ -476,18 +479,29 @@ fn a_coordinator_somebody_else_asked_for_is_not_taken() {
         "root-coordinator",
         "--as",
         &other,
+        "--no-wait",
     ]);
     assert!(ok, "{said}");
     let record = || std::fs::read_to_string(home.at("data/setup.json")).unwrap();
     let before = record();
 
-    let out = home.setup(&[]);
+    let out = std::thread::scope(|scope| {
+        let again = scope.spawn(|| home.setup(&[]));
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        tmux(&["send-keys", "-t", "fleet:host", "fg", "Enter"]);
+        again.join().unwrap()
+    });
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && said.contains("the coordinator is up"),
         "{said}"
     );
     assert_eq!(record(), before, "its window was written down");
+    let state: serde_json::Value =
+        serde_json::from_str(&home.agent_fleet(&["state", "--json"]).1).unwrap();
+    let asked = state["spawns"].as_object().unwrap().values();
+    let asked = asked.filter(|s| s["request"]["agent"] == id.as_str());
+    assert_eq!(asked.count(), 2, "setup asked for one beside the other's");
     let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
     assert!(!ok, "{said}");
     assert!(said.contains(&id), "{said}");

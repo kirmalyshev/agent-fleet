@@ -69,9 +69,12 @@ Darwin) config="$t/home/Library/Application Support/agent-fleet" data=$config ;;
 esac
 
 # Nothing of the caller's: not its fleet, not its herdr.
+# A host reports every 4 s, not every minute, and `setup` waits that and a quarter for one it
+# cannot tell is gone (#2477). Each herdr server started here gets it too: the host runs in one of
+# its panes, and is held to it below.
 run() {
   env -i HOME="$t/home" PATH="$t/bin:/usr/bin:/bin" SHELL=/bin/sh TERM=xterm \
-    BROWSER="$t/bin/browser" "$@"
+    AGENT_FLEET_TEST_HEALTH_S=4 BROWSER="$t/bin/browser" "$@"
 }
 end() {
   status=$?
@@ -159,6 +162,32 @@ sys.exit(not (f.get("machine") and f.get("repository") and f.get("coordinator") 
 for _ in $(seq 120); do ticked && break; sleep 1; done
 ticked || { cat "$t/home/coordinator.log" >&2; echo "setup-e2e: the first steps are not ticked" >&2; exit 1; }
 echo "setup-e2e: every first step ticked $(($(date +%s) - start)) s after setup began"
+
+# The host reports as often as `setup` here waits for it: with a longer interval in the host,
+# `setup` would start a second one beside it. It only has to tell 4 s from 60: a slow runner
+# stretches 4.
+reported() {
+  printf 'header = "Authorization: Bearer %s"\n' "$token" |
+    curl -sf -K - "http://127.0.0.1:$port/state" |
+    python3 -c 'import datetime, json, sys
+hosts = json.load(sys.stdin)["hosts"].values()
+print(max(datetime.datetime.fromisoformat(h["ts"].replace("Z", "+00:00")) for h in hosts).timestamp())'
+}
+next_report() {
+  for _ in $(seq 160); do
+    now=$(reported)
+    [ "$now" = "$1" ] || { echo "$now"; return 0; }
+    sleep 0.25
+  done
+  echo "setup-e2e: no host report within 40 s" >&2
+  return 1
+}
+one=$(next_report "$(reported)")
+two=$(next_report "$one")
+python3 -c 'import sys
+gap = float(sys.argv[2]) - float(sys.argv[1])
+print(f"setup-e2e: the host reported twice, {gap:.1f} s apart")
+sys.exit(gap > 30)' "$one" "$two"
 
 panes() { run herdr pane list | grep -o '"pane_id"' | wc -l; }
 before=$(panes)
@@ -261,7 +290,7 @@ said "Nothing to fix."
 # A session where an agent no fleet knows has the name: the start fails, and the reason is in
 # plain words, without herdr's JSON and without a window to look at.
 env -i HOME="$t/home" PATH="$t/bin:/usr/bin:/bin" SHELL=/bin/sh TERM=xterm \
-  herdr --session spare server >/dev/null 2>&1 &
+  AGENT_FLEET_TEST_HEALTH_S=4 herdr --session spare server >/dev/null 2>&1 &
 for _ in $(seq 50); do run herdr --session spare pane list >/dev/null 2>&1 && break; sleep 0.2; done
 by_hand=$(run herdr --session spare workspace create --label hand --no-focus |
   grep -o '"pane_id":"[^"]*"' | head -1 | cut -d'"' -f4)

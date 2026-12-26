@@ -45,6 +45,7 @@ agent-fleet ps                         # every agent: working, idle or blocked, 
 agent-fleet tui                        # one screen: agents, worktrees, tasks, findings, questions
 agent-fleet doctor                     # what needs a look: stuck or hung agents, duplicate work,
                                        # runaway process groups, forgotten worktrees, unpushed commits
+agent-fleet doctor --comeback          # if the multiplexer's server ended now, who would come back
 ```
 
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
@@ -702,6 +703,11 @@ day of the list prices and that it is not a bill; the tokens not at list price a
 and in the task's details. A change of `[prices]` takes a restart of the hub.
 
 ### What the cleanups freed
+
+A closed agent's scratch folder that the host's sweep may remove (`[sweep]
+remove_leftover_scratch`, off by default) stays at any age with a file named `keep`, also empty,
+in its root or in the root of a `scratchpad` in it; one with files of its own goes 30 days after
+its last write.
 
 The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
 for both. `agent-fleet stats --disk` prints

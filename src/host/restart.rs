@@ -14,7 +14,7 @@ use crate::program::start::{BeforeBrief, before_brief, claude_setup};
 use crate::restart::{IDLE_BOUND_MIN, Move, Phase};
 use crate::right::Stage;
 
-mod right;
+pub(in crate::host) mod right;
 
 /// The runs not yet answered, so a host that restarts knows which panes were cut off.
 const FILE: &str = "restarts.json";

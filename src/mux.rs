@@ -88,6 +88,11 @@ impl PartialEq for Mux {
     }
 }
 
+/// Whether `pane` is the id of a chat: a seat or a taken one.
+pub(crate) fn chat_pane(pane: &str) -> bool {
+    pane == joined::SEAT_PANE || pane.starts_with(taken::PANE)
+}
+
 impl Mux {
     /// The multiplexer the agents run in: what every question about their panes is asked of.
     pub(crate) fn agents(&self) -> &Mux {
@@ -100,8 +105,7 @@ impl Mux {
     /// Whether `pane` is a chat beside the terminal program's panes: the seated coordinator's
     /// or a taken one. A tell reaches it as a line, sent only while it is proved idle.
     pub(crate) fn is_chat(&self, pane: &str) -> bool {
-        let chat = pane == joined::SEAT_PANE || pane.starts_with(taken::PANE);
-        matches!(self, Mux::Joined(_)) && chat
+        matches!(self, Mux::Joined(_)) && chat_pane(pane)
     }
 
     /// Whether `pane` is a terminal with processes to ask after; a chat is none, and asking

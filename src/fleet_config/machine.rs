@@ -201,7 +201,8 @@ pub struct SweepConfig {
     #[serde(default)]
     pub docker_prune: bool,
     /// Remove the scratch folders of agents that are not up, which the host otherwise only
-    /// lists (`leftover-scratch.tsv` in its data dir, #2288). Off unless set.
+    /// lists (`leftover-scratch.tsv` in its data dir, #2288). Off unless set. An older binary
+    /// refuses the key: set it once every binary on the machine knows it.
     #[serde(default)]
     pub remove_leftover_scratch: bool,
     /// How often the regular disk sweep runs (#226): `<n>d` or `<n>h`, at least 1h. Every

@@ -30,6 +30,7 @@ use crate::store::{Standing, Store, UnknownCursor};
 
 mod behind_restart;
 mod comeback;
+pub(crate) use comeback::would_come_back_now;
 mod delivery;
 mod disk;
 mod failures;
