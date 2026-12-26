@@ -179,6 +179,7 @@ impl Mux {
             Mux::Orca(_) => "orca",
             Mux::Tmux(_) => "tmux",
             Mux::T3Code(_) => "t3code",
+            Mux::Joined(j) => j.agents.kind(),
         }
     }
 

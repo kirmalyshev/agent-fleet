@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
@@ -22,6 +23,9 @@ use crate::seat::{At, Place, Read};
 /// The chat's pane. No `:`, which would read as a herdr pane of a workspace.
 pub(crate) const SEAT_PANE: &str = "t3seat";
 const COORDINATOR: &str = "coordinator";
+/// The most one question to the chat's server may hold up the list: a server that hangs, unlike
+/// one that is closed, never refuses, and the agents' multiplexer is listed in the same call.
+const LIMIT: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 2_000 });
 
 #[derive(Debug)]
 pub struct Joined {
@@ -178,7 +182,7 @@ impl SeatSide {
             return Panes::new();
         };
         let status = match self.server(&place) {
-            Ok(t3) => t3.thread_status(&thread).await,
+            Ok(t3) => within_limit(t3.thread_status(&thread)).await,
             Err(e) => Err(e),
         };
         self.server_wrong
@@ -222,7 +226,8 @@ impl SeatSide {
                 let Some((place, thread)) = self.chat() else {
                     return Err(NotTaken(format!("pane_not_found: {SEAT_PANE}")).into());
                 };
-                let text = self.server(&place)?.transcript(&thread).await?;
+                let t3 = self.server(&place)?;
+                let text = within_limit(t3.transcript(&thread)).await?;
                 Ok(json!({ "read": { "text": text } }))
             }
             "pane.process_info" => bail!("unknown_method: a T3 Code chat has no process"),
@@ -232,6 +237,12 @@ impl SeatSide {
             .into()),
         }
     }
+}
+
+async fn within_limit<T>(asked: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(LIMIT, asked)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {LIMIT:?}")))
 }
 
 #[cfg(test)]
@@ -245,5 +256,30 @@ mod tests {
         assert!(!say(None));
         assert!(say(Some("a")) && !say(Some("a")) && say(Some("b")));
         assert!(!say(None) && say(Some("b")), "back again is new");
+    }
+
+    /// A server that takes the request and never answers holds up the list only shortly.
+    #[tokio::test]
+    async fn a_hung_t3code_does_not_hold_up_the_list() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        let held = tokio::spawn(async move {
+            let mut taken = Vec::new();
+            while let Ok((stream, _)) = server.accept().await {
+                taken.push(stream);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+            "program": "p", "url": url, "token_file": dir.path().join("tok"),
+            "thread": "mcp:chat"});
+        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        let joined = Joined::new(Mux::herdr("/unused"), dir.path().into(), "s", "i");
+        let asked = std::time::Instant::now();
+        let panes = joined.seat.panes().await;
+        assert_eq!(panes[SEAT_PANE].status, "unknown");
+        assert!(asked.elapsed() < LIMIT * 4, "{:?}", asked.elapsed());
+        held.abort();
     }
 }

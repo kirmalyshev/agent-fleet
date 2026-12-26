@@ -15,6 +15,9 @@
 //! | `starting` | no | `seated` once the chat claims with `word`, else `returning` |
 //! | `seated` | yes | nothing |
 //! | `returning` | no | a coordinator in the multiplexer, then `home` |
+//!
+//! A host builds the port with the chat only when the file is there **at its start**, so the
+//! move must bring a running host to it (a restart, or a port that reads the file again).
 
 use std::path::{Path, PathBuf};
 
@@ -161,7 +164,9 @@ pub(crate) fn read(data_dir: &Path) -> Read {
     }
 }
 
-/// Whether the fleet may start a coordinator by itself (a restart after a crash, #2215).
+/// Whether the fleet may start a coordinator by itself (a restart after a crash, #2215). It takes
+/// no session: a data dir is one fleet's, a fleet has one coordinator, and while that sits in a
+/// chat none is to be started in any session.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MayStart {
     Yes,
