@@ -1257,6 +1257,9 @@ pub(crate) enum GoalCmd {
         /// It holds for the whole project, not one goal: give no goal.
         #[arg(long)]
         whole_project: bool,
+        /// Take a typed --project that no connected repository, task or goal has yet.
+        #[arg(long, requires = "whole_project")]
+        new_project: bool,
         /// The earlier decision that no longer holds.
         #[arg(long, value_name = "DECISION")]
         changes: Option<String>,
@@ -1285,6 +1288,9 @@ pub(crate) enum GoalCmd {
         /// it: without it the goal waits for the person's yes.
         #[arg(long)]
         re: Option<String>,
+        /// Take a typed --project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
     },
     /// Give a goal to a lead.
     Give { goal: String, agent: String },
@@ -1293,6 +1299,9 @@ pub(crate) enum GoalCmd {
         goal: String,
         /// At most 100 characters.
         project: String,
+        /// Take a project that no connected repository, task or goal has yet.
+        #[arg(long)]
+        new_project: bool,
     },
     /// Say you work to this version of the goal's words: its lead.
     Confirm { goal: String, version: u32 },
