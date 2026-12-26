@@ -3102,8 +3102,10 @@ mod lost_server_tests {
             Some((fleet, panes))
         }
 
+        /// For what must come: a long limit costs nothing when all is well, and on a busy
+        /// machine one of these waits has taken over 10 s.
         async fn until(&self, done: impl Fn(&Host) -> bool) {
-            for _ in 0..500 {
+            for _ in 0..3000 {
                 if done(&self.host) {
                     return;
                 }
@@ -3111,7 +3113,7 @@ mod lost_server_tests {
             }
             let v = self.host.view().unwrap();
             panic!(
-                "not reached in 10 s: agents {:?}; panes: {}",
+                "not reached in 60 s: agents {:?}; panes: {}",
                 v.state.agents.iter().map(|(k, _)| k).collect::<Vec<_>>(),
                 self.tmux(&[
                     "list-panes",
@@ -3121,6 +3123,12 @@ mod lost_server_tests {
                 ])
             );
         }
+    }
+
+    /// Returns when whatever took the agents down has finished, its removals included: the
+    /// host holds the panes' one write permit from before it says an agent is down to its end.
+    async fn downs_done(host: &Host) {
+        drop(host.panes.write().await);
     }
 
     fn up(host: &Host, name: &str) -> bool {
@@ -3143,7 +3151,7 @@ mod lost_server_tests {
         let dirs = [scratch("a"), scratch("b")];
         fleet.tmux(&["kill-server"]);
         fleet.until(|h| !up(h, "a") && !up(h, "b")).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        downs_done(&fleet.host).await;
         for d in &dirs {
             assert!(d.exists(), "{} was removed", d.display());
         }
@@ -3178,7 +3186,7 @@ mod lost_server_tests {
         }
         assert_eq!(again, panes[0], "a new server counts from the start again");
         fleet.until(|h| !up(h, "a")).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        downs_done(&fleet.host).await;
         assert!(dir.exists(), "{} was removed", dir.display());
     }
 
