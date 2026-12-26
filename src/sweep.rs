@@ -21,6 +21,7 @@ pub(crate) use keep::{Class, Keep};
 mod copies;
 pub(crate) mod deletions;
 mod keep;
+pub(crate) mod leftover;
 mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;
