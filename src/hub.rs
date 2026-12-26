@@ -2094,9 +2094,10 @@ pub async fn serve(
         shown.join(", ")
     );
     // A supervisor's short PATH has no gh, and every verdict is then refused (#634): say so at start.
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     if !crate::forge::no_connected_repo_on_github()
-        && let Err(e) = crate::gh::command(&gh, &["--version"]).and_then(|mut c| Ok(c.output()?))
+        && let Err(e) =
+            crate::forge::github::command(&gh, &["--version"]).and_then(|mut c| Ok(c.output()?))
     {
         eprintln!(
             "agent-fleet hub: cannot run {gh}: {e}; verdicts will be refused. Set PATH in the hub's service file"
@@ -3053,7 +3054,7 @@ async fn post_event(
     EventJson(raw): EventJson,
 ) -> Response {
     let started = Instant::now();
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     let result = take(&hub, &gh, raw, &scope).await;
     let mut h = hub.lock().unwrap();
     let outcome = match &result {

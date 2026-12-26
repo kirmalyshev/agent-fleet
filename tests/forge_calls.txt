@@ -1,0 +1,25 @@
+# How often each module names `github` outside src/forge/ (#2141). A count only goes down.
+brief 2
+chores 4
+cli/assess 2
+cli/coordinator 2
+cli/leads 2
+cli/merges 4
+cli/tasks 1
+cli/tells 1
+hub 3
+main 2
+merge 5
+merge/serve 6
+merge/stack 1
+orphanpr 2
+prs 3
+red_main 5
+release 2
+review 3
+setup 2
+sweep 2
+tick 4
+tui 1
+watch 1
+worktree 6

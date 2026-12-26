@@ -803,7 +803,7 @@ fn closed_in(json: &[u8]) -> Option<bool> {
 async fn issue_closed(e: &Entry, gh: &str) -> Option<bool> {
     let (repo, n) = e.target.split_once('#')?;
     let args = ["issue", "view", n, "-R", repo, "--json", "state"];
-    let c = tokio::process::Command::from(crate::gh::command(gh, &args).ok()?);
+    let c = tokio::process::Command::from(crate::forge::github::command(gh, &args).ok()?);
     let out = crate::kill::limited(c, Wait::from_secs(20)).await.ok()?;
     out.status.success().then(|| closed_in(&out.stdout))?
 }
@@ -1053,7 +1053,7 @@ pub(crate) async fn record_states(
         let name = format!("name={n}");
         let query = format!("query={}", records_query(chunk));
         let args = ["api", "graphql", "-f", &owner, "-f", &name, "-f", &query];
-        let c = tokio::process::Command::from(crate::gh::command(gh, &args)?);
+        let c = tokio::process::Command::from(crate::forge::github::command(gh, &args)?);
         let got = crate::kill::limited(c, Wait::from_secs(30))
             .await
             .with_context(|| format!("gh api graphql for {repo}"))?;
@@ -1294,7 +1294,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
     {
         let flag = seen.checking.clone();
         let (h, s2, co) = (host.clone(), s.clone(), checkouts.clone());
-        let gh = crate::gh::bin();
+        let gh = crate::forge::github::bin();
         tokio::spawn(async move {
             close_ended(&h, &s2, &co, &gh, now).await;
             flag.store(false, Ordering::SeqCst);
@@ -1333,7 +1333,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             let seats = free.min(1);
             match crate::cmdline::this_exe() {
                 Ok(exe) => {
-                    let gh = crate::gh::bin();
+                    let gh = crate::forge::github::bin();
                     queue(s, q, seats, &dir, seen, &Bins { exe, gh }, now).await;
                 }
                 Err(e) => eprintln!("agent-fleet host: queue: no own binary to spawn with: {e}"),

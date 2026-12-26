@@ -121,7 +121,9 @@ impl Cache {
             Some(v) => v,
             None => {
                 let path = format!("repos/{repo}/actions/runs/{id}/jobs?per_page=100");
-                let out = crate::gh::text(bin, &["api", &path]).await.ok()?;
+                let out = crate::forge::github::text(bin, &["api", &path])
+                    .await
+                    .ok()?;
                 serde_json::from_str(&out).ok()?
             }
         };
@@ -262,7 +264,7 @@ async fn required(
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     let context = |c: &Value| c["context"].as_str().map(String::from);
     let at = format!("repos/{repo}/branches/{branch}");
-    let v = json(crate::gh::text(bin, &["api", &at]).await?)?;
+    let v = json(crate::forge::github::text(bin, &["api", &at]).await?)?;
     let p = &v["protection"]["required_status_checks"];
     let mut any = false;
     let mut names = BTreeSet::new();
@@ -276,7 +278,7 @@ async fn required(
         return Ok((any, names));
     }
     let at = format!("repos/{repo}/rules/branches/{branch}");
-    match crate::gh::text(bin, &["api", &at]).await {
+    match crate::forge::github::text(bin, &["api", &at]).await {
         Ok(out) => {
             let rules = list(&json(out)?);
             let status = rules
@@ -317,7 +319,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         let mut all = vec!["run", "list", "-R", repo, "--limit", &limit];
         all.extend(args);
         all.extend(extra.iter().map(String::as_str));
-        let out = crate::gh::text(bin, &all).await?;
+        let out = crate::forge::github::text(bin, &all).await?;
         serde_json::from_str::<Value>(&out).context("gh run list: bad JSON")
     };
     let push = runs(
@@ -416,7 +418,8 @@ pub async fn read_gated(
     cache: &Cache,
 ) -> Result<Option<(String, Ci)>> {
     let path = format!("repos/{repo}");
-    let branch = crate::gh::text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
+    let branch =
+        crate::forge::github::text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
     let branch = branch.trim().to_string();
     let ci = read(bin, repo, &branch, cache).await?;
     // The config is read only when there is something to say.

@@ -160,10 +160,10 @@ pub struct Issue {
 
 /// `gh issue view <n> -R <owner/repo> --json title,labels`. `AGENT_FLEET_GH` names the binary.
 pub async fn gh_issue(repo: &str, n: u64) -> Result<Issue> {
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     let nn = n.to_string();
     let args = ["issue", "view", &nn, "-R", repo, "--json", "title,labels"];
-    let out = crate::gh::text(&gh, &args).await?;
+    let out = crate::forge::github::text(&gh, &args).await?;
     let v: Value = serde_json::from_str(&out).context("gh issue view: bad JSON")?;
     Ok(Issue {
         repo: repo.to_string(),

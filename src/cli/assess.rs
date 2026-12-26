@@ -29,7 +29,7 @@ pub(crate) async fn run(ctx: &crate::cli::ctx::Ctx, asked: Asked<'_>) -> Result<
             .with_context(|| format!("\"{what}\" is no issue: owner/name#12, or 12 with --repo"))?;
         let number = n.to_string();
         let args = ["issue", "view", &number, "--repo", repo, "--json", "title"];
-        let out = gh::text(&gh::bin(), &args).await?;
+        let out = forge::github::text(&forge::github::bin(), &args).await?;
         let v: serde_json::Value = serde_json::from_str(&out).context("read gh's answer")?;
         let title = v["title"].as_str().context("gh gave no title")?;
         Some((repo.to_string(), Some(n), title.to_string()))

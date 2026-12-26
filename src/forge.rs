@@ -1,6 +1,6 @@
 //! Which forge a repository is on (#2141), and so whether `gh` may be asked about it. The
 //! machine's fleet.toml says it in `[forge."owner/repo"]` (`kind = "none"`: no forge, only git);
-//! with no entry the checkout's `origin` does. Every `gh` command is made by `gh::command`,
+//! with no entry the checkout's `origin` does. Every `gh` command is made by `github::command`,
 //! which asks here.
 //!
 //! Two questions, not one: [`for_proof`] before anything is deleted, [`to_ask`] for every other
@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
+
+pub mod github;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Forge {

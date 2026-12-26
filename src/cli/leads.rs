@@ -40,7 +40,7 @@ pub(crate) async fn run(
         Some((r, n)) => {
             let n = n.to_string();
             let args = ["issue", "view", &n, "--repo", r, "--json", "title,body"];
-            let out = gh::text(&gh::bin(), &args).await?;
+            let out = forge::github::text(&forge::github::bin(), &args).await?;
             let v: serde_json::Value = serde_json::from_str(&out).context("read gh's answer")?;
             format!(
                 "{}\n{}",
