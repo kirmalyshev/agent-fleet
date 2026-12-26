@@ -422,7 +422,7 @@ async fn a_pane_on_another_machine_is_read_and_never_typed_into() {
     let seat = fleet.seat(COORD).unwrap();
     assert_eq!(seat["remote"], true, "{seat}");
     assert!(seat["reason"].as_str().unwrap().contains("far"), "{seat}");
-    assert_eq!(seat["commands"].as_array().unwrap().len(), 2, "{seat}");
+    assert_eq!(seat["commands"].as_array().unwrap().len(), 3, "{seat}");
     let mut off = view(&fleet).await;
     assert_eq!(message(&mut off, "machine").await["typing"], false);
     let end = message(&mut off, "answers").await;

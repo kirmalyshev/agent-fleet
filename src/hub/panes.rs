@@ -132,11 +132,6 @@ fn session_and_name(agent: &str) -> Option<(&str, &str)> {
     Some((parts.next()?, parts.next()?))
 }
 
-/// Why this hub cannot show a seat of its own accord: it sits on another machine.
-fn elsewhere(host: &str) -> String {
-    format!("it runs on host {host}; this view reaches only the hub's machine")
-}
-
 /// Where a seat's terminal is, or why the view has none. `fleet` is the instance whose tmux
 /// server this hub may talk to.
 async fn locate(
@@ -147,7 +142,8 @@ async fn locate(
     orca: &OrcaPanes,
 ) -> Result<View, String> {
     if seat.host != local.host {
-        return Err(elsewhere(&seat.host));
+        let why = elsewhere(&seat.host);
+        return Err(format!("{why}: {}", peek(&seat.agent)));
     }
     let pane = seat.pane.as_deref().ok_or("it has no pane")?;
     let (session, name) = session_and_name(&seat.agent).ok_or("its id names no session")?;
@@ -157,6 +153,18 @@ async fn locate(
         fleet,
     };
     find(&muxes, session, name, pane, sessions, orca).await
+}
+
+/// Why the view has no terminal of an agent of another machine (#2500), and what shows its screen.
+fn elsewhere(host: &str) -> String {
+    format!(
+        "it runs on host {host}, another computer; this command there shows its screen, and only reads"
+    )
+}
+
+/// The command for that machine, quoted: a person pastes it into a shell.
+fn peek(agent: &str) -> String {
+    format!("agent-fleet peek {}", crate::cmdline::sh_quote(agent))
 }
 
 fn seat_of(hub: &Shared, agent: &str) -> (Local, Option<String>, Option<Seat>) {
@@ -189,9 +197,16 @@ pub(super) async fn get_panes(
             v["reason"] = json!(found.err());
         } else {
             v["remote"] = true.into();
-            v["reason"] = json!((!offers).then(|| elsewhere(&s.host)));
+            // Its host offers it: it opens here, and there is nothing to run.
+            v["reason"] = Value::Null;
             if !offers {
-                v["commands"] = remote::commands(&s.host, fleet.as_deref());
+                v["reason"] = json!(format!(
+                    "{}. To read it on this board instead, run the two commands after it",
+                    elsewhere(&s.host)
+                ));
+                let mut commands = vec![json!({ "machine": s.host, "command": peek(&s.agent) })];
+                commands.extend(remote::commands(&s.host, fleet.as_deref()));
+                v["commands"] = commands.into();
             }
         }
         panes.push(v);

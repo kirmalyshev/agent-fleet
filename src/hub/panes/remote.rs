@@ -122,22 +122,22 @@ fn said_of(end: &End, host: &str) -> Option<String> {
 }
 
 /// The commands that turn reading on for `host`, one for each machine.
-pub(super) fn commands(host: &str, instance: Option<&str>) -> Value {
+pub(super) fn commands(host: &str, instance: Option<&str>) -> [Value; 2] {
     let fleet = match instance {
         Some(i) if i != "default" => format!(" --instance {i}"),
         _ => String::new(),
     };
     let file = "panes.token";
-    json!([
-        {
+    [
+        json!({
             "machine": "the hub's machine",
             "command": format!("agent-fleet{fleet} mint-token panes:{host} --out {file}"),
-        },
-        {
+        }),
+        json!({
             "machine": host,
             "command": format!("agent-fleet{fleet} panes on {file}"),
-        },
-    ])
+        }),
+    ]
 }
 
 fn not_connected(host: &str) -> String {
