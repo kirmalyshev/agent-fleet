@@ -600,10 +600,10 @@ fn the_book_has_what_was_written_before_it_was_read_and_after() {
     let state = h.state.clone();
     lead_says(&mut h, created(false));
     let before = lead_says(&mut h, note("before"));
-    assert!(h.book.is_none());
+    assert!(h.book.get().is_none());
     h.take_book(state, Default::default(), None).unwrap();
     let after = lead_says(&mut h, note("after"));
-    let book = h.book.as_ref().unwrap();
+    let book = h.book.get().unwrap();
     assert!(book.holds(&before) && book.holds(&after));
 }
 
@@ -630,16 +630,16 @@ fn a_note_is_struck_taken_back_and_cleared_by_a_press() {
     );
     h.take_book(state, Default::default(), None).unwrap();
     press(&mut h, "p1", now(), strike.clone()).unwrap();
-    assert!(!h.book.as_ref().unwrap().holds(&note));
+    assert!(!h.book.get().unwrap().holds(&note));
     assert!(h.cleared_notes().contains(&note));
     why(press(&mut h, "p2", now(), strike));
-    let entry = h.book.as_ref().unwrap().entries[&note].standing.clone();
+    let entry = h.book.get().unwrap().entries[&note].standing.clone();
     let crate::state::decisions::Standing::Struck { strike, .. } = entry else {
         panic!("{entry:?}");
     };
     let undo = json!({"do": "undo", "strike": strike});
     press(&mut h, "p3", now(), undo.clone()).unwrap();
-    assert!(h.book.as_ref().unwrap().holds(&note));
+    assert!(h.book.get().unwrap().holds(&note));
     why(press(&mut h, "p4", now(), undo));
     let told: Vec<&str> = (h.state.mail.values()).map(|m| m.msg.to.as_str()).collect();
     assert_eq!(told, [LEAD, LEAD]);
@@ -692,7 +692,7 @@ fn an_answer_is_marked_and_the_person_settles_it() {
     );
     mark(&mut h, false).unwrap();
     press(&mut h, "p2", now(), press_it).unwrap();
-    assert!(h.book.as_ref().unwrap().holds(&answer));
+    assert!(h.book.get().unwrap().holds(&answer));
     let Err(Reject::Conflict(refused)) = mark(&mut h, false) else {
         panic!("the person settled it");
     };

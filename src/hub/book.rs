@@ -13,12 +13,84 @@ use crate::store::Store;
 
 const PAGE: usize = 10_000;
 
+/// Where the hub is with its book. Its state is private: [`ReadingBook::step`] is its only
+/// writer (docs/STATE-MACHINES.md).
+#[derive(Default)]
+pub(super) struct ReadingBook(Stage);
+
+#[derive(Default)]
+enum Stage {
+    #[default]
+    Reading,
+    Read(Book),
+    /// Why the log could not be read into a book. A restart reads again.
+    Failed(String),
+}
+
+pub(super) enum Step {
+    Read(Book),
+    Failed(String),
+}
+
+/// The table: reading ends once, read or failed.
+fn next(stage: &Stage, step: Step) -> Option<Stage> {
+    match (stage, step) {
+        (Stage::Reading, Step::Read(book)) => Some(Stage::Read(book)),
+        (Stage::Reading, Step::Failed(why)) => Some(Stage::Failed(why)),
+        _ => None,
+    }
+}
+
+impl ReadingBook {
+    /// A move the table does not list changes nothing.
+    pub(super) fn step(&mut self, step: Step) {
+        if let Some(next) = next(&self.0, step) {
+            self.0 = next;
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<&Book> {
+        match &self.0 {
+            Stage::Read(book) => Some(book),
+            _ => None,
+        }
+    }
+
+    pub(super) fn get_mut(&mut self) -> Option<&mut Book> {
+        match &mut self.0 {
+            Stage::Read(book) => Some(book),
+            _ => None,
+        }
+    }
+
+    /// The book, or what to answer without it.
+    pub(super) fn read(&self) -> Result<&Book, String> {
+        match &self.0 {
+            Stage::Reading => Err("reading the log".into()),
+            Stage::Read(book) => Ok(book),
+            Stage::Failed(why) => Err(format!("the decisions cannot be read: {why}")),
+        }
+    }
+
+    /// As [`ReadingBook::read`], for one who is told to try again while it can help.
+    pub(super) fn read_or_retry(&self) -> Result<&Book, String> {
+        match &self.0 {
+            Stage::Reading => Err("reading the log: try again".into()),
+            _ => self.read(),
+        }
+    }
+}
+
 /// Starts reading the book of the log at `db`.
 pub(super) fn start(hub: &Shared, db: &Path) {
     let (hub, db) = (hub.clone(), db.to_path_buf());
     std::thread::spawn(move || {
         if let Err(e) = read(&hub, &db) {
             eprintln!("agent-fleet hub: the decisions cannot be read: {e:#}");
+            let mut hub = hub
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hub.book.step(Step::Failed(format!("{e:#}")));
         }
     });
 }
@@ -49,10 +121,38 @@ impl Hub {
                 book.apply(&state, e);
             }
         }
-        self.book = Some(book);
+        self.book.step(Step::Read(book));
         // The board was built without it.
         self.board_cache = [None, None];
         self.waiters.changed();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reading_ends_once_and_says_how() {
+        let ended = |step: Step| {
+            let mut book = ReadingBook::default();
+            book.step(step);
+            book
+        };
+        assert_eq!(
+            ReadingBook::default().read().unwrap_err(),
+            "reading the log"
+        );
+        let mut read = ended(Step::Read(Book::default()));
+        read.step(Step::Read(Book::default()));
+        read.step(Step::Failed("late".into()));
+        assert!(read.read().is_ok());
+        let mut failed = ended(Step::Failed("no file".into()));
+        failed.step(Step::Read(Book::default()));
+        failed.step(Step::Failed("another".into()));
+        let said = "the decisions cannot be read: no file";
+        assert_eq!(failed.read().unwrap_err(), said);
+        assert_eq!(failed.read_or_retry().unwrap_err(), said);
     }
 }

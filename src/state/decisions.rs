@@ -224,14 +224,24 @@ impl Book {
 
     /// Whether the person may strike `id` out: a note, or an answer told in chat, that holds.
     pub fn can_strike(&self, id: &str) -> bool {
-        self.entries.get(id).is_some_and(|e| e.kind != Kind::Answer) && self.holds(id)
+        self.can_strike_in(id, |i| self.holds(i))
+    }
+
+    /// [`Book::can_strike`] for one who has worked out what holds.
+    pub fn can_strike_in(&self, id: &str, holds: impl Fn(&str) -> bool) -> bool {
+        self.entries.get(id).is_some_and(|e| e.kind != Kind::Answer) && holds(id)
     }
 
     /// Whether the person may take the strike of `id` back: what it changes still holds.
     pub fn can_undo(&self, id: &str) -> bool {
+        self.can_undo_in(id, |i| self.holds(i))
+    }
+
+    /// [`Book::can_undo`] for one who has worked out what holds.
+    pub fn can_undo_in(&self, id: &str, holds: impl Fn(&str) -> bool) -> bool {
         self.entries.get(id).is_some_and(|e| {
             matches!(e.standing, Standing::Struck { .. })
-                && e.changes.as_ref().is_none_or(|c| self.holds(c))
+                && e.changes.as_ref().is_none_or(|c| holds(c))
         })
     }
 

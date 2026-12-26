@@ -721,9 +721,7 @@ impl Hub {
     }
 
     fn book(&self) -> Result<&Book, Refused> {
-        self.book
-            .as_ref()
-            .ok_or_else(|| conflict("reading the log"))
+        self.book.read().map_err(|why| conflict(&why))
     }
 
     fn press_strike(

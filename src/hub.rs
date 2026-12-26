@@ -101,7 +101,7 @@ pub struct Hub {
     /// The fleet instance this hub serves: its tmux server holds the panes it may show.
     instance: Option<String>,
     /// The decisions of the log (#2191); `None` while they are being read.
-    book: Option<crate::state::decisions::Book>,
+    book: book::ReadingBook,
 }
 
 /// The `/stats` dedup gate: `lock_owned` lets the guard ride inside `spawn_blocking`, so the
@@ -365,7 +365,7 @@ impl Hub {
             phones: None,
             fetchers: Default::default(),
             goal_presses: Default::default(),
-            book: None,
+            book: Default::default(),
             images_version: 0,
             events,
             board_start: ulid::Ulid::new().to_string(),
@@ -924,7 +924,7 @@ impl Hub {
     fn applied(&mut self, e: event::Event) -> Result<Accepted, Reject> {
         let internal = |err: anyhow::Error| Reject::Internal(err.to_string());
         self.state.apply(&e);
-        if let Some(book) = &mut self.book {
+        if let Some(book) = self.book.get_mut() {
             book.apply(&self.state, &e);
         }
         let json = serde_json::to_string(&e).map_err(|err| internal(err.into()))?;
@@ -941,9 +941,7 @@ impl Hub {
         let Known::AnswerMarked(d) = &e.body else {
             return Ok(());
         };
-        let Some(book) = &self.book else {
-            return Err(Reject::Conflict("reading the log: try again".into()));
-        };
+        let book = self.book.read_or_retry().map_err(Reject::Conflict)?;
         let re = e.re.as_deref().unwrap_or_default();
         match book.marked(&self.state, &e.actor, re, d.decision) {
             Ok(_) => Ok(()),
@@ -1017,9 +1015,7 @@ impl Hub {
         let Known::DecisionNoted(d) = &e.body else {
             return Ok(None);
         };
-        let Some(book) = &self.book else {
-            return Err(Reject::Conflict("reading the log: try again".into()));
-        };
+        let book = self.book.read_or_retry().map_err(Reject::Conflict)?;
         let taking = book
             .takes_note(&self.state, &e.actor, &e.project, d)
             .map_err(Reject::Conflict)?;
@@ -3078,7 +3074,7 @@ fn board_json(
     put(&mut body, b",\"under\":", &s.folded_under())?;
     put(&mut body, b",\"inbox\":", &inbox)?;
     put(&mut body, b",\"given\":", &hub.given(now))?;
-    if let Some(mut goals) = goals::board(s, &hub.goal_presses.held, hub.book.as_ref(), now) {
+    if let Some(mut goals) = goals::board(s, &hub.goal_presses.held, hub.book.get(), now) {
         goals.without_noted(&hub.cleared_notes());
         put(&mut body, b",\"goals\":", &goals)?;
     }

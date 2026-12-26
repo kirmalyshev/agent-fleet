@@ -1069,7 +1069,7 @@ pub(super) async fn get_goal(
     let now = Utc::now();
     let page = {
         let hub = hub.lock().unwrap();
-        page(&hub.state, &q.id, hub.book.as_ref(), now)
+        page(&hub.state, &q.id, hub.book.get(), now)
     };
     match page {
         Some(page) => axum::Json(page).into_response(),

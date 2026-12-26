@@ -128,26 +128,36 @@ struct Comment {
     marked_by: String,
 }
 
-/// The book read at one moment: what holds is worked out once.
+/// The book read at one moment: what holds, and what each note corrects, are worked out once.
 struct Read<'a> {
     state: &'a State,
     book: &'a Book,
     holding: BTreeSet<&'a str>,
+    /// The words a note corrects, by that note's id.
+    corrected: BTreeMap<&'a str, &'a str>,
 }
 
 impl<'a> Read<'a> {
     fn new(state: &'a State, book: &'a Book) -> Self {
+        let mut corrected = BTreeMap::new();
+        for e in book.entries.values() {
+            if let Standing::Corrected { by } = &e.standing {
+                corrected.entry(by.as_str()).or_insert(e.words.as_str());
+            }
+        }
         Read {
             state,
             book,
             holding: book.holding(),
+            corrected,
         }
     }
 
-    /// Newest first.
-    fn entries(&self) -> Vec<(&'a str, &'a Entry)> {
+    /// Those `wanted`, newest first.
+    fn entries(&self, wanted: impl Fn(&str, &Entry) -> bool) -> Vec<(&'a str, &'a Entry)> {
         let mut all: Vec<_> = (self.book.entries.iter())
             .map(|(id, e)| (id.as_str(), e))
+            .filter(|(id, e)| wanted(id, e))
             .collect();
         all.sort_by_key(|(_, e)| std::cmp::Reverse((e.at, e.order())));
         all
@@ -170,7 +180,6 @@ impl<'a> Read<'a> {
             (v != g.words.version).then_some(v)
         });
         let changes = e.changes.as_ref().and_then(|c| self.book.entries.get(c));
-        let corrected = |x: &&Entry| matches!(&x.standing, Standing::Corrected { by } if by == id);
         let struck = match &e.standing {
             Standing::Struck { strike, at } => Some(Struck {
                 id: strike.clone(),
@@ -194,10 +203,10 @@ impl<'a> Read<'a> {
                 question: c.question.clone(),
                 words: c.words.clone(),
             }),
-            was: (self.book.entries.values().find(corrected)).map(|x| x.words.clone()),
+            was: self.corrected.get(id).map(|words| words.to_string()),
             struck,
-            can_strike: self.book.can_strike(id),
-            can_undo: self.book.can_undo(id),
+            can_strike: self.book.can_strike_in(id, |i| self.holding.contains(i)),
+            can_undo: self.book.can_undo_in(id, |i| self.holding.contains(i)),
         }
     }
 }
@@ -233,10 +242,12 @@ pub(super) fn made(state: &State, book: &Book) -> BTreeMap<String, usize> {
 /// The newest decisions of the person on one goal, and how many there are.
 pub(super) fn of_goal(state: &State, book: &Book, goal: &str) -> (Vec<Decision>, usize) {
     let read = Read::new(state, book);
-    let all: Vec<_> = (read.entries().into_iter())
-        .filter(|(id, e)| read.holding.contains(id) && e.whose() != Whose::Agent)
-        .filter(|(_, e)| read.goal(e).is_some_and(|(g, _)| g == goal))
-        .collect();
+    let theirs = |id: &str, e: &Entry| {
+        read.holding.contains(id)
+            && e.whose() != Whose::Agent
+            && Book::goal_of(state, e) == Some(goal)
+    };
+    let all = read.entries(theirs);
     let newest = all.iter().take(ON_THE_PAGE);
     (
         newest.map(|(id, e)| read.decision(id, e)).collect(),
@@ -252,8 +263,10 @@ pub(super) fn noted(state: &State, book: &Book) -> Vec<NotedLine> {
         return Vec::new();
     };
     let read = Read::new(state, book);
-    (read.entries().into_iter())
-        .filter(|(id, e)| read.holding.contains(id) && e.whose() == Whose::Chat && e.at >= since)
+    let new = |id: &str, e: &Entry| {
+        read.holding.contains(id) && e.whose() == Whose::Chat && e.at >= since
+    };
+    (read.entries(new).into_iter())
         .map(|(id, e)| NotedLine {
             id: id.into(),
             words: e.words.clone(),
@@ -292,7 +305,7 @@ fn open(state: &State, project: &str) -> Vec<Open> {
 /// person's decisions.
 fn page(state: &State, book: &Book, project: &str, leads: bool) -> Decisions {
     let read = Read::new(state, book);
-    let all = read.entries();
+    let all = read.entries(|_, _| true);
     let chat_since = (all.iter())
         .filter(|(_, e)| e.kind != Kind::Answer)
         .map(|(_, e)| e.at)
@@ -370,8 +383,9 @@ pub(in crate::hub) async fn get_decisions(
         return reject(r);
     }
     let hub = hub.lock().unwrap();
-    let Some(book) = &hub.book else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "reading the log");
+    let book = match hub.book.read() {
+        Ok(book) => book,
+        Err(why) => return error(StatusCode::SERVICE_UNAVAILABLE, &why),
     };
     let leads = q.who.as_deref() == Some("leads");
     axum::Json(page(&hub.state, book, &q.project, leads)).into_response()
