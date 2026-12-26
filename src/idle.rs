@@ -121,8 +121,9 @@ pub(crate) fn job_holds(a: &crate::state::Agent, now: DateTime<Utc>) -> bool {
     a.bg_job && now - a.since < HELD_CAP
 }
 
-/// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, as the
-/// host's retire reads the tree live and refuses on work left behind.
+/// What refuses the `task.ended` retire: `recommend::keeps` without the tree's counts, which
+/// are the tick's and may be old. The host's retire reads the tree live, and refuses a rule's
+/// ask over uncommitted files or commits on no remote (`retire`, `unpushed`).
 pub(crate) fn ended_keeps(
     s: &State,
     id: &str,

@@ -191,7 +191,7 @@ async fn step(fleet: &impl Fleet, mut r: Removal) -> Stepped {
     let removed = tokio::task::spawn_blocking(move || rt.block_on(retire(&repo, &path))).await;
     match removed {
         Ok(Ok(())) => {
-            let gh = crate::gh::bin();
+            let gh = crate::forge::github::bin();
             Stepped::Done(removed_line(fleet, &gh, &r.repo, &r.path, branch.as_deref()).await)
         }
         Ok(Err(e)) => Stepped::Done(e),
@@ -834,7 +834,9 @@ fn start(app: &mut App, fleet: &impl Fleet, args: Vec<String>, then: Option<Vec<
     app.jobs.push(label.clone());
     app.say(format!("running {label}"));
     std::thread::spawn(move || {
-        let out = std::process::Command::new(&argv[0])
+        let mut cmd = std::process::Command::new(&argv[0]);
+        crate::seat::hand_on(&mut cmd);
+        let out = cmd
             .args(&argv[1..])
             .args(&args)
             .stdin(std::process::Stdio::null())

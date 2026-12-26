@@ -1,6 +1,8 @@
 # Oh My Pi. Every question not answered here gets the careful answer, the one an unknown program
 # gets (docs/EXTENDING.md).
 offered = "alone"
+# Shift+Enter types Ctrl+J: its `tui.input.newLine` binding has it.
+newline = "\n"
 
 [coordinator]
 args = ["--append-system-prompt", "{prompt}", "{opening}"]

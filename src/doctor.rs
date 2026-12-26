@@ -141,8 +141,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -163,6 +163,21 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .into_iter()
         .map(|(program, line)| finding("missing", program, line))
         .collect()
+}
+
+/// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for it.
+pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
+    match crate::seat::read(data_dir) {
+        crate::seat::Read::Unreadable(why) => vec![finding(
+            "coordinator-seat",
+            "coordinator",
+            format!(
+                "{why}. The fleet starts and ends nothing for the coordinator while this file \
+                 cannot be read; an older agent-fleet cannot read a newer file"
+            ),
+        )],
+        _ => Vec::new(),
+    }
 }
 
 /// #1469: this machine's `brief.md` or `coordinator.md` is behind the shipped text.
@@ -767,9 +782,12 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
             let b = crate::tmpdir::size(&ae.path());
             if b > 0 {
                 let up = if s.agents.contains_key(&id) {
-                    ""
+                    String::new()
+                } else if let Some(until) = s.agents.lost_until(&id, chrono::Utc::now()) {
+                    // Nobody is asked to delete it (#2215).
+                    format!("; kept until {} for its return", until.format("%F %R UTC"))
                 } else {
-                    "; no agent up"
+                    "; no agent up".into()
                 };
                 let detail = format!("{} in {}{up}", mb(b / 1024), ae.path().display());
                 out.push(finding("tmp", &id, detail));
@@ -1033,9 +1051,19 @@ pub fn tick_findings(
     if s.agents.get(root)?.host != host {
         return None;
     }
+    let id = format!("{host}:coordinator-tick");
+    let by_host = match crate::fleet_config::host_tick(dir) {
+        Ok(by_host) => by_host,
+        // Said also while a cron job still ticks: the host does not.
+        Err(e) => return Some(finding("tick", id, format!("the host runs no tick: {e:#}"))),
+    };
     let path = crate::tick::completed_path(dir);
+    // The host ticks less often over many repositories: two missed ticks are not yet stale.
+    let repos = crate::fleet_config::registered(dir).map_or(0, |r| r.len());
+    let interval = crate::tick::scheduled::every(repos).as_secs();
+    let limit = TICK_STALE.max(Duration::seconds(3 * interval as i64));
     let what = match crate::tick::read_completed(&path) {
-        Ok(Some(at)) if now - at <= TICK_STALE => return None,
+        Ok(Some(at)) if now - at <= limit => return None,
         Ok(Some(at)) => format!(
             "`coordinator tick` last completed {} minutes ago",
             (now - at).num_minutes()
@@ -1056,14 +1084,52 @@ pub fn tick_findings(
         crate::client::DEFAULT_INSTANCE => String::new(),
         name => format!(" --instance {name}"),
     };
+    let fix = if by_host {
+        format!(
+            "The host of this machine runs it: is `agent-fleet host{flag}` up, and what does its \
+             log say?"
+        )
+    } else {
+        let exe = crate::cmdline::this_exe().map_or_else(
+            |_| "agent-fleet".into(),
+            |p| crate::cmdline::sh_quote(&p.to_string_lossy()),
+        );
+        format!(
+            "`[vars] host_tick` is off, so schedule it (docs/GUIDE.md): cron `*/5 * * * * {exe} \
+             coordinator tick{flag}` with a PATH that holds `gh`; on macOS the LaunchAgent there, \
+             not cron"
+        )
+    };
     Some(finding(
         "tick",
-        format!("{host}:coordinator-tick"),
+        id,
         format!(
             "{what}: red or conflicting PRs wake nobody, no `CHECKS` is sent and `pr.state` is \
-             not refreshed. Schedule it (docs/GUIDE.md): cron `*/5 * * * * \
-             /usr/local/bin/agent-fleet coordinator tick{flag}` with a PATH that holds `gh`; on \
-             macOS the LaunchAgent there, not cron"
+             not refreshed. {fix}"
+        ),
+    ))
+}
+
+/// `bundles`: the files a retire wrote for commits only a tree's reflog held (#1891), in `dir`.
+/// Nothing removes them: their number and size are said, so that growth is seen.
+pub fn bundle_findings(host: &str, dir: &std::path::Path) -> Option<Finding> {
+    let sizes: Vec<u64> = (std::fs::read_dir(dir).ok()?.flatten())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "bundle"))
+        .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+        .collect();
+    if sizes.is_empty() {
+        return None;
+    }
+    Some(finding(
+        "bundles",
+        format!("{host}:bundles"),
+        format!(
+            "{} file(s), {} KB, in {}: commits of retired trees that only their reflog held. \
+             Nothing removes them; `git fetch <file> 'refs/kept/*:refs/restored/*'` in the \
+             repository brings one back",
+            sizes.len(),
+            sizes.iter().sum::<u64>().div_ceil(1024),
+            dir.display()
         ),
     ))
 }
@@ -2771,6 +2837,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if let Some(why) = &h.mux_down {
             out.push(finding("host", name, why.clone()));
         }
+        if let Some(why) = &h.away {
+            out.push(finding("away", name, why.clone()));
+        }
     }
     // Hosts that reported lately and missed an update they could take. That they run different
     // builds says nothing by itself: a macOS host follows only published ones (#1751), and
@@ -3931,6 +4000,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -3991,6 +4061,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4071,6 +4142,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
@@ -4136,6 +4208,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -4218,6 +4291,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
@@ -4281,6 +4355,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4899,6 +4974,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: since.map(|m| now - Duration::minutes(m)),
@@ -4979,6 +5055,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
@@ -5065,6 +5142,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
@@ -6759,6 +6837,7 @@ mod tests {
                 }),
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -7253,10 +7332,32 @@ profile = "devin"
         );
         let named = tick_findings(&s, "h", dir.path(), "p", now).unwrap();
         assert!(
-            named.detail.contains("coordinator tick --instance p`"),
+            named.detail.contains("`agent-fleet host --instance p` up"),
             "{}",
             named.detail
         );
+        assert!(!named.detail.contains("cron"), "{}", named.detail);
+
+        // Switched off: a scheduler of one's own, started by the path the program has.
+        let toml = dir.path().join("fleet.toml");
+        std::fs::write(&toml, "[vars]\nhost_tick = \"off\"\n").unwrap();
+        let off = tick_findings(&s, "h", dir.path(), "p", now).unwrap().detail;
+        let exe = crate::cmdline::sh_quote(&crate::cmdline::this_exe().unwrap().to_string_lossy());
+        assert!(
+            off.contains(&format!("{exe} coordinator tick --instance p`")),
+            "{off}"
+        );
+
+        // A word that is neither: said even when a tick just completed.
+        std::fs::write(&toml, "[vars]\nhost_tick = \"no\"\n").unwrap();
+        crate::tick::write_completed(&path, now).unwrap();
+        let bad = find(&s, "h").unwrap();
+        assert!(
+            bad.contains("host_tick") && bad.contains("\"off\""),
+            "{bad}"
+        );
+        std::fs::remove_file(&toml).unwrap();
+        std::fs::remove_file(&path).unwrap();
 
         crate::tick::write_completed(&path, now - TICK_STALE).unwrap();
         assert_eq!(find(&s, "h"), None, "fresh");

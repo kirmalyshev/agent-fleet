@@ -180,7 +180,14 @@ async fn a_route_the_port_does_not_have_is_not_there() {
     let mut phone = join(&hub, &phone_key(), &invite(&hub, "pocket"))
         .await
         .unwrap();
-    for path in ["/state", "/events", "/board"] {
+    for path in [
+        "/state",
+        "/events",
+        "/board",
+        "/ui/code",
+        "/ui/sign-in",
+        "/ui/fleet",
+    ] {
         assert!(phone.get(path).await.starts_with("HTTP/1.1 404"), "{path}");
     }
 }
