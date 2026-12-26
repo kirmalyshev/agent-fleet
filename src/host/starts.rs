@@ -5,6 +5,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::*;
+use crate::context_snapshot::SessionSeen;
 use crate::fleet_config::host_profile;
 use crate::mux::NotTaken;
 use crate::presence::Life;
@@ -16,6 +17,7 @@ pub(super) struct InPane {
     pub(super) cwd: String,
     pub(super) args: Vec<String>,
     pub(super) session: Option<String>,
+    pid: u32,
 }
 
 /// herdr gave no answer: the pass stops, so that a hung herdr holds the scan for one call's
@@ -301,6 +303,9 @@ impl Host {
     /// A program was started for `agent`: what was read of its pane before is forgotten.
     pub(crate) fn program_started(&self, agent: &str) {
         self.programs_started.lock().unwrap().insert(agent.into());
+        // The last program's word: the new one's first status line must be written at once.
+        let file = crate::context_snapshot::session_file(&self.cfg.data_dir, agent);
+        let _ = std::fs::remove_file(file);
     }
 
     /// The record of an agent that is up with none.
@@ -401,11 +406,19 @@ impl Host {
             return Ok(None);
         }
         Ok(Some(InPane {
+            pid: proc["pid"].as_u64().unwrap_or(0).try_into().unwrap_or(0),
             kind,
             cwd: proc["cwd"].as_str().unwrap_or_default().to_string(),
             args,
             session,
         }))
+    }
+
+    /// The session `agent`'s status line last named, when herdr names none: only from the
+    /// program `pid` itself, written since it started, and fresh.
+    fn named_session(&self, agent: &str, pid: u32) -> Option<String> {
+        let seen = crate::context_snapshot::read_session(&self.cfg.data_dir, agent)?;
+        is_of(&seen, pid, crate::platform::started(pid), Utc::now()).then_some(seen.session)
     }
 
     /// Takes a new session id (`/clear`) into `record`, only from a program that runs with the
@@ -420,10 +433,13 @@ impl Host {
             return Ok(());
         };
         let seen = self.pane_session(pane).await?;
-        if seen.is_none()
-            || seen == record.fleet_session
-            || looked.others.get(&record.agent) == Some(&seen)
-        {
+        // Where herdr names none, the status line may have named another.
+        let new = match &seen {
+            Some(_) => seen != record.fleet_session,
+            None => crate::context_snapshot::read_session(&self.cfg.data_dir, &record.agent)
+                .is_some_and(|s| Some(s.session) != record.fleet_session),
+        };
+        if !new || looked.others.get(&record.agent) == Some(&seen) {
             return Ok(());
         }
         let Some(run) = self.in_pane(pane).await? else {
@@ -435,11 +451,15 @@ impl Host {
         }
         // Read again: a start meanwhile wrote a record of its own.
         let data = &self.cfg.data_dir;
-        if run.session.is_some()
+        let session = run
+            .session
+            .clone()
+            .or_else(|| self.named_session(&record.agent, run.pid));
+        if session.is_some()
             && let Read::Found(mut now) = crate::starts::read(data, &record.agent)
             && now.settings_file() == Some(file)
         {
-            now.fleet_session = run.session;
+            now.fleet_session = session;
             crate::starts::update(data, &now);
         }
         Ok(())
@@ -513,15 +533,58 @@ impl Host {
             source,
             env,
             origin: Origin::Fleet,
-            fleet_session: run.session,
+            fleet_session: run.session.or_else(|| self.named_session(agent, run.pid)),
             at: Some(Utc::now()),
             kind: run.kind,
         })
     }
 }
 
+/// Whether `seen` is the word of the program `pid`, started at `started`.
+fn is_of(
+    seen: &SessionSeen,
+    pid: u32,
+    started: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    seen.program == pid
+        && started.is_some_and(|at| seen.read_at >= at)
+        && now - seen.read_at <= crate::state::SNAPSHOT_FRESH
+}
+
 /// The session an `agent.get` answer's agent reports.
 fn session_of(agent: &Value) -> Option<String> {
     let session = agent["agent_session"]["value"].as_str();
     session.filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_named_session_counts_only_from_the_pane_s_own_program_and_fresh() {
+        let now = Utc::now();
+        let min = chrono::Duration::minutes;
+        let seen = |read_at| SessionSeen {
+            session: "s".into(),
+            program: 7,
+            read_at,
+        };
+        assert!(is_of(&seen(now), 7, Some(now - min(1)), now));
+        // A `claude` the agent started itself names its own program.
+        assert!(!is_of(&seen(now), 8, Some(now - min(1)), now));
+        assert!(
+            !is_of(&seen(now - min(2)), 7, Some(now - min(1)), now),
+            "before this start"
+        );
+        assert!(
+            !is_of(&seen(now - min(11)), 7, Some(now - min(20)), now),
+            "stale"
+        );
+        assert!(
+            !is_of(&seen(now), 7, None, now),
+            "no start to set it against"
+        );
+    }
 }
