@@ -886,6 +886,8 @@ impl Client {
     }
 
     fn reject(&self, line: &str, why: &str) -> Result<()> {
+        // The hub's reason may quote the event; the rejected file beside the spool keeps both.
+        let why = crate::cmdline::unlogged(why);
         eprintln!("agent-fleet: moving a spooled event to the rejected file: {why}");
         let mut rej = OpenOptions::new()
             .append(true)

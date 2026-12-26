@@ -1058,7 +1058,13 @@ impl Host {
                     .downcast_ref::<Refused>()
                     .is_some_and(|r| self.versions.host_is_newer(&r.message));
                 if !newer {
-                    eprintln!("agent-fleet host: {ty} NOT written: {text}");
+                    let why = if refused {
+                        "the hub refused it"
+                    } else {
+                        "neither sent nor spooled"
+                    };
+                    let said = crate::cmdline::unlogged(&text);
+                    eprintln!("agent-fleet host: {ty} {} NOT written: {why}; {said}", e.id);
                 }
                 return if refused {
                     PublishOutcome::Refused(text)

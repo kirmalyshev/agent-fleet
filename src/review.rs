@@ -1371,7 +1371,12 @@ async fn held(
     let Some(tell) = foreign_tell(state, repo, pr, sha, &head) else {
         return false;
     };
-    eprintln!("agent-fleet host: review: {}", tell.text);
+    eprintln!(
+        "agent-fleet host: review: {repo}#{pr}: tells {} ({}): {}",
+        tell.to,
+        tell.kind,
+        crate::cmdline::unlogged(&tell.text)
+    );
     if host.publish(host.presence(Known::MsgSent(tell))).await {
         warned.insert(key);
     }
@@ -1575,7 +1580,8 @@ async fn serve_with(
                 let Some(text) = e.first(warned) else {
                     continue;
                 };
-                eprintln!("agent-fleet host: review: {text}");
+                let unlogged = crate::cmdline::unlogged(&text);
+                eprintln!("agent-fleet host: review: a reviewer cannot start: {unlogged}");
                 let said = e.said();
                 if let Some(lead) = e.tell {
                     let reference = e
@@ -1625,7 +1631,8 @@ async fn serve_with(
         {
             continue;
         }
-        eprintln!("agent-fleet host: review: {why}");
+        let why = crate::cmdline::unlogged(&why);
+        eprintln!("agent-fleet host: review: spawn requested for {agent}: {why}");
         // The lead heard that none started: say that one does now (#1316).
         let refused = refusal_key(&w.repo, w.pr, &w.sha);
         if warned.iter().any(|k| k.starts_with(&refused))
