@@ -351,7 +351,7 @@ fn the_rebuild_script_names_every_file_the_web_job_proves() {
         .output()
         .unwrap();
     let listed = String::from_utf8(out.stdout).unwrap();
-    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-next.licenses.md";
+    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-late.js ../src/board-term.js ../src/board-next.licenses.md";
     assert!(
         workflow().contains(proved),
         "the web job changed: check --list"
@@ -658,6 +658,19 @@ fn publish_asks_github_first_and_skips_only_a_refusal_of_a_commit_behind_main() 
 #[test]
 fn the_cleanup_of_builds_never_deletes_a_release() {
     assert!(job(&workflow(), "publish").contains("select(.tagName | startswith(\"build-\"))"));
+}
+
+/// A Mac takes a release only when its commit has a `build-` tag (`update.rs`).
+#[test]
+fn the_cleanup_of_builds_keeps_that_of_every_released_commit() {
+    let text = workflow();
+    let publish = job(&text, "publish");
+    for part in [
+        "| .commit.sha')",
+        "case \"$released\" in *\"${tag#build-}\"*) continue ;; esac",
+    ] {
+        assert!(publish.contains(part), "{part}");
+    }
 }
 
 /// #1563: a closed PR's run is cancelled through its own concurrency group, never a run of main.
@@ -1040,6 +1053,7 @@ fn the_web_shards_skip_only_a_change_of_files_they_are_known_not_to_read() {
         "web/src/a.ts",
         "web/new",
         "src/board-next.html",
+        "src/board-late.js",
         "src/board-term.js",
         "src/board-next.licenses.md",
         "src/board-csp.txt",

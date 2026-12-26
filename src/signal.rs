@@ -102,7 +102,10 @@ pub(crate) async fn who(host: &str) -> Option<(String, String)> {
 /// `who`, with the environment `var` reads.
 async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
     if var("HERDR_ENV").as_deref() != Some("1") {
-        return None;
+        // The coordinator in its chat has no pane (#2227).
+        let chat = crate::seat::noted_chat()?;
+        let id = format!("agent:{host}/{}/{}", chat.session, crate::seat::COORDINATOR);
+        return Some((id, chat.program.clone()));
     }
     let (Some(pane), Some(sock)) = (var("HERDR_PANE_ID"), var("HERDR_SOCKET_PATH")) else {
         return None;
@@ -576,7 +579,10 @@ pub async fn unread_hook(
     }
     // A tmux or Orca pane is told who it is. No tells come by this hook there: only the word of
     // a command ended for memory.
-    if let Some(agent) = var("AGENT_FLEET_AGENT").filter(|a| !a.is_empty()) {
+    let chat = crate::seat::noted_chat();
+    if chat.is_none()
+        && let Some(agent) = var("AGENT_FLEET_AGENT").filter(|a| !a.is_empty())
+    {
         let word = crate::limits::word(&paths.dir, &agent)?;
         let out = with_context(None, &word.text);
         word.told();
@@ -586,7 +592,8 @@ pub async fn unread_hook(
             _ => out,
         });
     }
-    let stamp = unread_stamp(paths, &var("HERDR_PANE_ID")?);
+    let pane = var("HERDR_PANE_ID").or_else(|| chat.map(|_| crate::mux::SEAT_PANE.into()))?;
+    let stamp = unread_stamp(paths, &pane);
     // After a failed tool call Claude Code runs this hook as `PostToolUseFailure`, and takes
     // only an answer that says so. A failure is looked at at once.
     let failed = input["hook_event_name"] == FAILURE_EVENT;

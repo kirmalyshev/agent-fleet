@@ -77,6 +77,8 @@ const FINGER = {
     'segmented-control-item': {base: {fontSize: 'var(--text-label-size)', height: '44px'}},
     // A one-line field is a finger high too; the controls' size tokens do not reach a text area.
     'text-area-control': {base: {minHeight: '44px'}},
+    // A menu's row too (#2166): it is padded, and the size tokens do not reach it.
+    'dropdown-menu-item': {base: {minHeight: '44px'}},
     // A column sorted by its title is pressed there: the header of it is a finger high (#2090).
     'table-header-cell': {base: {':has(button)': {height: '44px'}}},
     // The tick's words are a finger high to press (#1964).

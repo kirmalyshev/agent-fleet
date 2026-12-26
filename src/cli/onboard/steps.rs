@@ -24,12 +24,13 @@ use crate::mux::{self, Mux, herdr_call};
 use crate::program::Program;
 use crate::program::start::Coordinator;
 use crate::state::State;
-use crate::{agent_id, kill, lean, rotate, setup};
+use crate::{agent_id, forge, kill, lean, orphanpr, rotate, setup};
 
 /// What a person gives on the command line in place of an answer.
 pub(crate) struct Answers {
     pub repo: Option<String>,
     pub checkout: Option<PathBuf>,
+    pub no_forge: bool,
     pub program: Option<String>,
     pub session: Option<String>,
     pub port: Option<u16>,
@@ -561,6 +562,7 @@ fn say_model(dir: &Path, on: &str) {
 struct Choice {
     program: &'static str,
     repo: Option<(String, PathBuf)>,
+    no_forge: bool,
 }
 
 fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Result<Choice> {
@@ -595,7 +597,10 @@ fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Resu
         None => std::env::current_dir()?,
     };
     let top = setup::toplevel(&cwd);
-    let here = top.as_deref().and_then(fleet_config::slug_of);
+    // Off GitHub the name is a label: the last two segments of the origin are offered.
+    let here = top.as_deref().and_then(|top| {
+        fleet_config::slug_of(top).or_else(|| orphanpr::slug_of(&forge::origin(top)?))
+    });
     let repo = match &answers.repo {
         Some(r) => Some(r.clone()),
         // One is connected and no other was asked for: nothing to ask.
@@ -625,7 +630,24 @@ fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Resu
         }
         None => None,
     };
-    Ok(Choice { program, repo })
+    let mut no_forge = answers.no_forge;
+    if let Some((slug, checkout)) = &repo
+        && !no_forge
+        && person
+        && setup::unknown_forge(dir, slug, checkout)
+    {
+        let said = ask(
+            "This origin is not on github.com, and the fleet knows no other forge yet. Connect it \
+             with no forge, only git: no pull requests, issues or checks (y/n)",
+            "n",
+        )?;
+        no_forge = said.eq_ignore_ascii_case("y") || said.eq_ignore_ascii_case("yes");
+    }
+    Ok(Choice {
+        program,
+        repo,
+        no_forge,
+    })
 }
 
 async fn hub(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<()> {
@@ -744,7 +766,7 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
 /// Connected before the host starts, so that its first report has it.
 fn connect(dir: &Path, choice: &Choice) -> Result<String> {
     if let Some((slug, checkout)) = &choice.repo {
-        let (top, _) = setup::add(dir, slug, checkout)?;
+        let (top, _) = setup::add(dir, slug, checkout, choice.no_forge)?;
         say(good(format!("connected {slug} ({})", top.display())));
         return Ok(slug.clone());
     }
@@ -1012,7 +1034,7 @@ async fn steps(
         ));
     }
     // Without these nothing can start; the rest is said and left to the person.
-    let (needed, rest): (Vec<_>, Vec<_>) = missing
+    let (needed, mut rest): (Vec<_>, Vec<_>) = missing
         .into_iter()
         .partition(|(p, _)| !matches!(*p, "gh" | "lsof"));
     let mut lacks: Vec<String> = needed.into_iter().map(|(_, line)| line).collect();
@@ -1077,6 +1099,9 @@ async fn steps(
     // Connecting may change a settings file: one still as setup left it is listed anew.
     let ours = journal.unchanged()?;
     let slug = connect(dir, &choice)?;
+    if forge::no_connected_repo_on_github() {
+        rest.retain(|(program, _)| *program != "gh");
+    }
     if kind == MuxKind::Tmux {
         setup::name_session(dir, &panes.session)?;
     }

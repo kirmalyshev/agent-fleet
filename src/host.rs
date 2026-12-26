@@ -958,6 +958,8 @@ impl Host {
             let text = match why {
                 crate::mux::Away::Silent => crate::state::AWAY,
                 crate::mux::Away::Refused => crate::state::AWAY_REFUSED,
+                crate::mux::Away::Question => crate::state::AWAY_QUESTION,
+                crate::mux::Away::NoCommand => crate::state::AWAY_NO_T3,
             };
             recent.push(crate::event::HostError {
                 at: Utc::now(),

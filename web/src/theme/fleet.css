@@ -1029,6 +1029,10 @@
     min-height: 44px;
   }
 
+    .astryx-dropdown-menu-item {
+    min-height: 44px;
+  }
+
     .astryx-table-header-cell:has(button) {
     height: 44px;
   }
@@ -1068,6 +1072,10 @@
   }
 
     .astryx-text-area-control {
+    min-height: 44px;
+  }
+
+    .astryx-dropdown-menu-item {
     min-height: 44px;
   }
 

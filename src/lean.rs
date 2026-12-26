@@ -53,9 +53,11 @@ const BROWSER_MCP: &[&str] = &[
 /// The settings every claude agent needs from the fleet (#1162), as user settings are not read:
 /// its hooks (a repo's own entries may repeat them), the status line that feeds quota and
 /// rotation, no bypass-mode confirmation, and the long Bash timeout.
-fn fleet_hooks(config_root: &Path) -> Value {
-    let cmd = |c: &str| json!([{ "hooks": [{ "type": "command", "command": c }] }]);
-    let guard = |c: &str| format!("command -v agent-fleet >/dev/null 2>&1 || exit 0; {c}");
+/// The hooks every claude of the fleet runs, calling the program as `program` (a shell word):
+/// an agent's, and the coordinator's also in its chat (`crate::chat_folder`).
+pub(crate) fn hooks(program: &str) -> serde_json::Map<String, Value> {
+    let cmd = |c: String| json!([{ "hooks": [{ "type": "command", "command": c }] }]);
+    let guard = |c: &str| format!("command -v {program} >/dev/null 2>&1 || exit 0; {program} {c}");
     let mut hooks = serde_json::Map::new();
     for ev in [
         "UserPromptSubmit",
@@ -64,16 +66,21 @@ fn fleet_hooks(config_root: &Path) -> Value {
         "Notification",
         "PreCompact",
     ] {
-        hooks.insert(ev.into(), cmd("agent-fleet hook signal || true"));
+        hooks.insert(ev.into(), cmd(format!("{program} hook signal || true")));
     }
     // A tool call that failed runs only the second (2.1.358).
     for ev in ["PostToolUse", "PostToolUseFailure"] {
-        hooks.insert(ev.into(), cmd(&guard("agent-fleet hook unread || true")));
+        hooks.insert(ev.into(), cmd(guard("hook unread || true")));
     }
     hooks.insert(
         "PreToolUse".into(),
-        json!([{ "matcher": "Bash|exec", "hooks": [{ "type": "command", "command": guard("agent-fleet hook bash") }] }]),
+        json!([{ "matcher": "Bash|exec", "hooks": [{ "type": "command", "command": guard("hook bash") }] }]),
     );
+    hooks
+}
+
+fn fleet_hooks(config_root: &Path) -> Value {
+    let hooks = hooks("agent-fleet");
     json!({
         "hooks": hooks,
         "statusLine": status_line(&Value::Null),
