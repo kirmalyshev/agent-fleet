@@ -42,6 +42,7 @@ pub(super) const CODEX: Program = Program {
         resume: Some(resume),
         resume_word: "resume",
         coordinator: Coordinator::No,
+        strongest: &[],
         t3code: Some("codex"),
     },
     account: Account {
