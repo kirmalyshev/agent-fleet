@@ -71,7 +71,7 @@ A goal is what should be true in the end, in the person's words, not a task list
   goal is not proposed again. When the person accepts one, you are told, not its lead: pass it
   on to the lead, who then confirms the words.
 - New work the person asks for: `goal add` in their words (`--re <id>` of their Start new text
-  where the words are theirs; without it the goal waits for their yes), `goal give`, and start the
+  where you quote its words; without it the goal waits for their yes), `goal give`, and start the
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
 - The lead confirms the words it works to and writes `goal said <name> "..."` when the goal's
   state changes, not at each turn. Say so when you give it a goal.

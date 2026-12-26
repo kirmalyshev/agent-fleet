@@ -827,13 +827,14 @@ impl Hub {
     /// `goal.created` with `re` makes the words the person's own, so `re` has to be a text they
     /// sent, and its writer the one it went to or the coordinator.
     fn refuses_start_text(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
-        let (Known::GoalCreated(_), Some(re)) = (&e.body, &e.re) else {
+        let (Known::GoalCreated(goal), Some(re)) = (&e.body, &e.re) else {
             return Ok(());
         };
         let persons = |from: &str| from == event::BOARD_ACTOR || from == crate::state::OPERATOR;
         // Only a Start new text: the board sends other tells, which are the hub's words.
         let went_to = match self.state.mail.get(re) {
-            Some(m) => (persons(&m.msg.from) && m.msg.kind == BOARD_TASK).then(|| m.msg.to.clone()),
+            Some(m) => (persons(&m.msg.from) && m.msg.kind == BOARD_TASK)
+                .then(|| (m.msg.to.clone(), m.msg.text.clone())),
             // The fold drops an ended tell after a while: the log still has it.
             None => {
                 let logged = self.store.event(re);
@@ -841,15 +842,31 @@ impl Hub {
                 logged
                     .filter(|t| persons(&t.actor.id))
                     .and_then(|t| match t.body {
-                        event::Body::Known(Known::MsgSent(m)) if m.kind == BOARD_TASK => Some(m.to),
+                        event::Body::Known(Known::MsgSent(m)) if m.kind == BOARD_TASK => {
+                            Some((m.to, m.text))
+                        }
                         _ => None,
                     })
             }
         };
         let writer = e.actor.id.as_str();
         let coordinator = self.state.coordinator() == Some(writer);
+        // Line breaks and runs of spaces are not words.
+        let spaced = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         match went_to {
-            Some(to) if coordinator || self.state.recipient(&to) == Some(writer) => Ok(()),
+            Some((to, said)) if coordinator || self.state.recipient(&to) == Some(writer) => {
+                let said = spaced(&said);
+                let mut words = [Some(&goal.text), goal.known.as_ref()]
+                    .into_iter()
+                    .flatten();
+                if words.all(|w| said.contains(&spaced(w))) {
+                    return Ok(());
+                }
+                Err(Reject::Conflict(format!(
+                    "the goal's words and --known must stand in {re} as the person wrote them: \
+                     quote them, or leave out --re and the goal waits for their yes"
+                )))
+            }
             Some(_) => Err(Reject::Conflict(format!(
                 "{re} was not sent to you: the one it went to or the coordinator writes its goal"
             ))),
@@ -4012,7 +4029,7 @@ mod tests {
             let body = Known::GoalCreated(event::GoalCreated {
                 goal: format!("goal:{name}"),
                 project: "p".into(),
-                text: "A".into(),
+                text: "make it".into(),
                 known: None,
                 proposed: false,
             });
@@ -4021,6 +4038,15 @@ mod tests {
         assert!(h.submit(&goal("a", "01ARZ3NDEKTSV4RRFFQ69G5FAV")).is_err());
         assert!(h.submit(&goal("b", &own.id)).is_err());
         h.submit(&goal("c", &persons.id)).unwrap();
+        let mut broken = goal("lines", &persons.id);
+        broken["data"]["text"] = "make\n  it".into();
+        h.submit(&broken).unwrap();
+        // Only words that stand in their text.
+        for (at, words) in [("text", "make it fast"), ("known", "tests pass")] {
+            let mut other = goal("w", &persons.id);
+            other["data"][at] = words.into();
+            assert!(h.submit(&other).is_err(), "{at}");
+        }
         // Dropped from the state, it is still found in the log.
         h.state.mail.clear();
         h.submit(&goal("d", &persons.id)).unwrap();
@@ -4057,7 +4083,7 @@ mod tests {
         let body = Known::GoalCreated(event::GoalCreated {
             goal: "goal:g".into(),
             project: "p".into(),
-            text: "A".into(),
+            text: "make it".into(),
             known: None,
             proposed: false,
         });
