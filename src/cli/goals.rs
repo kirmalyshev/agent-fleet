@@ -197,6 +197,10 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
                 goal: goal.clone(),
                 lead: ctx.resolve_agent(agent).await?,
             };
+            if open_goal(&state, &goal)?.answers().lead() == Some(given.lead.as_str()) {
+                println!("{} has {goal} already", given.lead);
+                return Ok(());
+            }
             (goal, Known::GoalGiven(given))
         }
         GoalCmd::Confirm { goal, version } => {

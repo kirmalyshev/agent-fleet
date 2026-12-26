@@ -1124,8 +1124,8 @@ pub(crate) enum GoalCmd {
         /// For work that was open already: the person accepts it or not. The coordinator only.
         #[arg(long)]
         proposed: bool,
-        /// The Start new text's event id, where the words are the person's own: without it the
-        /// goal stands as not accepted by them.
+        /// The Start new text's event id, where the goal's words and --known are quoted from
+        /// it: without it the goal waits for the person's yes.
         #[arg(long)]
         re: Option<String>,
     },
