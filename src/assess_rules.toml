@@ -45,6 +45,9 @@ words = ["docs", "doc", "comments", "copy", "wording", "button", "colour", "colo
 name = "fix"
 why = "the title says what goes wrong"
 says = "fix, right about 3 times in 4"  # 35 of 45
+# Its own usual time is closer than the repository's (off by 3.0 against 3.4 over 58 tasks); for
+# text or look it is no closer and for research further, so those say none.
+times = true
 starts = ["fix", "flaky", "hung", "stop", "bug"]
 words = ["fix", "fixes", "fails", "failed", "flaky", "bug", "cannot", "never", "not", "refused", "refuses", "false", "stale", "wrongly", "without", "silently", "still", "lose", "loses", "lost", "dead", "gone", "twice", "broke", "broken", "invisible", "stray"]
 
