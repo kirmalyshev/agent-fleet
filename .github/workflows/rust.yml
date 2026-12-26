@@ -430,8 +430,7 @@ jobs:
       continue-on-error: true
     # It builds the hub too: no `cargo build`, which would compile dependencies the `test` cache
     # does not hold, for a binary without the tests' features.
-    - id: tests
-      name: The tests of tests/ that run here, not in `test`
+    - name: The tests of tests/ that run here, not in `test`
       timeout-minutes: 12
       run: scripts/ci-test.sh elsewhere
     # Also after a failed test, so that each failure is named.

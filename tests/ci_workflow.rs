@@ -514,9 +514,9 @@ fn web_passes_only_when_every_part_succeeded() {
 }
 
 /// #1563: `setup` is proven beside the root install, not after it, and still blocks a merge
-/// through `web`. It borrows that job's cache, so the 10 GB hold no more.
+/// through `web`. It borrows the cache of `test`, so the 10 GB hold no more.
 #[test]
-fn setup_runs_beside_the_host_install_on_its_cache() {
+fn setup_runs_beside_the_host_install_on_the_test_cache() {
     let text = workflow();
     let setup = job(&text, "setup-e2e");
     assert!(setup.contains("scripts/setup-e2e.sh target/debug/agent-fleet\n"));
