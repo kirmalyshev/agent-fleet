@@ -173,8 +173,10 @@ pub fn hosts(s: &State, now: DateTime<Utc>) -> String {
             "{name:<18} {load:>15} {mem:>15} {:>17} {:>8}  {}",
             format!("{:.1}/{:.1} GB", gb(h.disk_free), gb(h.disk_total)),
             ago(now, h.ts),
-            h.mux_down
+            h.away
                 .iter()
+                .filter(|_| crate::doctor::host_live(h.ts, now))
+                .chain(&h.mux_down)
                 .chain(&pressure)
                 .cloned()
                 .collect::<Vec<_>>()
@@ -677,9 +679,10 @@ impl Card {
         })
     }
 
-    /// Who asks and on which task, while the question is open.
-    pub fn open_by(&self) -> Option<(&str, Option<&str>)> {
-        (self.state == "open").then_some((&self.asker, self.task.as_deref()))
+    /// Who asks and on which task, while the question is open and waits on the operator.
+    pub fn waits_on_the_person(&self) -> Option<(&str, Option<&str>)> {
+        (self.state == "open" && self.waits_on == "operator")
+            .then_some((&self.asker, self.task.as_deref()))
     }
 
     pub fn text(&self) -> String {
@@ -1422,6 +1425,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,

@@ -78,6 +78,7 @@ mod run_mode;
 mod scan;
 mod scorecard;
 mod scratch_host;
+mod seat;
 mod setup;
 mod shipped;
 mod shown;
@@ -671,7 +672,8 @@ async fn main() -> Result<()> {
                         }
                         _ => None,
                     },
-                )?,
+                )?
+                .with_seat(&ctx.paths.dir, &session, &ctx.cli.instance),
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos
@@ -1158,6 +1160,18 @@ async fn main() -> Result<()> {
             let mut f = missing;
             f.extend(doctor::findings_with(&state, now, heavy));
             f.extend(doctor::behind_findings(&state, &looked));
+            f.extend(
+                starts::unrecorded(&ctx.paths.dir, &state, &ctx.host_name())
+                    .into_iter()
+                    .map(|(agent, why)| doctor::Finding {
+                        kind: "record",
+                        subject: agent,
+                        detail: format!(
+                            "no good record of how it was started ({why}): it cannot be put \
+                             right or brought back"
+                        ),
+                    }),
+            );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
@@ -1199,6 +1213,7 @@ async fn main() -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
+            f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(
@@ -1450,8 +1465,29 @@ async fn main() -> Result<()> {
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,
-        Cmd::Run { heavy, detach, cmd } => {
+        Cmd::Run {
+            heavy,
+            detach,
+            list,
+            cmd,
+        } => {
             use std::os::unix::process::CommandExt;
+            if *list {
+                let rule = match crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE) {
+                    Some(d) => crate::fleet_config::heavy_config(&d)?,
+                    None => None,
+                };
+                let Some(rule) = rule else {
+                    println!("no [heavy] in the machine's fleet.toml: a heavy job runs at once");
+                    return Ok(());
+                };
+                let root = crate::heavy::data_root(&ctx.paths.dir, &ctx.cli.instance);
+                let now = chrono::Utc::now().timestamp();
+                for line in crate::heavy::list(&root, &rule, &crate::heavy::measure(), now)? {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
             let (prog, args) = cmd
                 .split_first()
                 .context("agent-fleet run -- <command> [args…]")?;

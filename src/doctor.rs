@@ -141,8 +141,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -163,6 +163,21 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .into_iter()
         .map(|(program, line)| finding("missing", program, line))
         .collect()
+}
+
+/// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for it.
+pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
+    match crate::seat::read(data_dir) {
+        crate::seat::Read::Unreadable(why) => vec![finding(
+            "coordinator-seat",
+            "coordinator",
+            format!(
+                "{why}. The fleet starts and ends nothing for the coordinator while this file \
+                 cannot be read; an older agent-fleet cannot read a newer file"
+            ),
+        )],
+        _ => Vec::new(),
+    }
 }
 
 /// #1469: this machine's `brief.md` or `coordinator.md` is behind the shipped text.
@@ -2795,6 +2810,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if let Some(why) = &h.mux_down {
             out.push(finding("host", name, why.clone()));
         }
+        if let Some(why) = &h.away {
+            out.push(finding("away", name, why.clone()));
+        }
     }
     // Hosts that reported lately and missed an update they could take. That they run different
     // builds says nothing by itself: a macOS host follows only published ones (#1751), and
@@ -3955,6 +3973,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -4015,6 +4034,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4095,6 +4115,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
@@ -4160,6 +4181,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -4242,6 +4264,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
@@ -4305,6 +4328,7 @@ mod tests {
             disk: None,
             repos: Vec::new(),
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4923,6 +4947,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: since.map(|m| now - Duration::minutes(m)),
@@ -5003,6 +5028,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
@@ -5089,6 +5115,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
@@ -6783,6 +6810,7 @@ mod tests {
                 }),
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,

@@ -233,6 +233,14 @@ ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:7710:127.0.0.1:7710 you@203.0.11
 - herdr keeps the `SSH_CONNECTION` it was started with. At the server's own screen,
   `env -u SSH_CONNECTION -u TMUX agent-fleet ui` opens the browser there.
 
+### A new token for the hub
+
+Somebody who signed in to your board (they used your one-time link first, say) holds the hub's
+token. With it they can read and type into your agents' panes, so changing it is not enough by
+itself: follow the five steps under [A phone](#a-phone), "If somebody else had the phone", in
+their order. With no phone paired, the phone files in them are not there. Once the hub has started
+with its new token, the old one is refused; open the board again with `agent-fleet ui`.
+
 ### A phone
 
 **A paired phone is as good as a shell on the hub's machine**: it types into your agents' panes.
@@ -664,8 +672,13 @@ names a Homebrew host whose build differs from the others'. After the upgrade a 
 host go on to the new version by themselves, in the same process; a sealed host exits for its
 supervisor instead. Only a higher version (or the same commit) is followed: after a downgrade,
 restart them by hand. In a service file name `$(brew --prefix)/opt/agent-fleet/bin/agent-fleet`,
-never a `Cellar` path. Run one release on every machine: a host older than the hub skips the
-events it cannot read, and a hub older than a host refuses them; the host's log says which.
+never a `Cellar` path. While `brew` swaps its link, for about a second, the `agent-fleet` command
+is not there: one run just then fails, and can be run again.
+
+Run one release on every machine. **Which first:** the hub's machine. A host older than the hub
+skips the events it cannot read, and they stay in the log; a hub older than a host refuses them,
+and they are not in the log. The host's log says which. One `brew upgrade agent-fleet` moves a
+machine's hub and host together.
 
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
@@ -1086,6 +1099,7 @@ never called red) is told to the root and its leads at once, and `agent-fleet me
 whose body has `Fixes-main: <failed sha>` until each failed job has passed there, or a whole run is green.
 Another PR still merges past a red workflow whose `paths` filters, of `push` and of `pull_request`,
 match none of its files: the merge says which.
+A scheduled run that fails there is told to the same agents and holds nothing.
 A host, quota, PR or failed-lookup entry must differ from the reported
 baseline for half an hour before it may wake the coordinator (a probe: one tick), counting from
 the first differing tick and ending only when the value has been back at the baseline for a

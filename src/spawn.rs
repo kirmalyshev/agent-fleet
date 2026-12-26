@@ -1165,6 +1165,7 @@ async fn run_spawn(
     let started = Utc::now();
     let sent = loop {
         agent_start(host, &r.name, &prof, pane).await?;
+        host.program_started(&r.agent);
         // #2237: a command the shell dropped, or a program that ended at once.
         // A role declared since is the agent's own word that it runs: never a second start then.
         if shell
@@ -2795,7 +2796,7 @@ async fn grok_prepare(
     } else {
         std::env::var_os("PATH")
     };
-    if matches!(host.cfg.mux, crate::mux::Mux::Herdr(_)) {
+    if host.cfg.mux.is_herdr() {
         let herdr = crate::setup::on(&path.unwrap_or_default(), "herdr")
             .context("herdr is not on the host's PATH")?;
         grok::integration(&herdr, Path::new(&env["GROK_HOME"])).await?;
@@ -3179,6 +3180,7 @@ pub(crate) mod tests {
             disk: None,
             repos: vec!["o/r".into()],
             mux_down: None,
+            away: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,

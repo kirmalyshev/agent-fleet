@@ -418,8 +418,13 @@ pub(crate) enum Cmd {
         /// heavy job may run in the foreground.
         #[arg(long, required_unless_present = "heavy")]
         detach: bool,
+        /// With `--heavy`: print the queue instead: what runs, who waits and what holds the
+        /// next one.
+        #[arg(long, requires = "heavy", conflicts_with_all = ["detach", "cmd"])]
+        list: bool,
         /// The command to run, after `--`.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        // No `allow_hyphen_values`: an unknown flag here would be queued as a command.
+        #[arg(required_unless_present = "list", trailing_var_arg = true)]
         cmd: Vec<String>,
     },
     /// Hooks for agent harnesses.
@@ -447,6 +452,7 @@ pub(crate) enum Cmd {
         /// What the chat's agent adds (files, guesses, a summary), kept apart from the words.
         #[arg(long)]
         note: Option<String>,
+        /// `-` reads them from the standard input.
         #[arg(required = true)]
         words: Vec<String>,
     },
@@ -1253,7 +1259,7 @@ pub(crate) enum AskCmd {
         #[arg(long)]
         reason: String,
         /// What the operator answered in chat, when that is why. It is kept in the record and
-        /// decides nothing by itself.
+        /// decides nothing by itself. `-` reads it from the standard input.
         #[arg(long)]
         answer: Option<String>,
     },
@@ -1880,5 +1886,28 @@ mod tests {
         assert!(
             Cli::try_parse_from(["agent-fleet", "hook", "signal", "--bogus", "x", "-f"]).is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod run_flags {
+    #[test]
+    fn an_unknown_flag_of_run_is_refused_and_the_commands_own_pass() {
+        let parse = |line: &str| super::Cli::try_parse_from(line.split(' '));
+        for ok in [
+            "agent-fleet run --heavy -- cargo test --release",
+            "agent-fleet run --heavy cargo test --release",
+            "agent-fleet run --heavy --list",
+        ] {
+            assert!(parse(ok).is_ok(), "{ok}");
+        }
+        for refused in [
+            "agent-fleet run --heavy --lsit",
+            "agent-fleet run --heavy --verbose cargo test",
+            "agent-fleet run --heavy --list cargo",
+            "agent-fleet run --detach --list",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
     }
 }
