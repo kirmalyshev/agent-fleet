@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import {createServer} from 'node:http';
 import type {AddressInfo} from 'node:net';
 import {after, before} from 'node:test';
+import {fontAt} from './fontFiles.ts';
 import {chromium, type Browser, type BrowserContextOptions, type Page} from 'playwright';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
@@ -16,6 +17,9 @@ export function fakeHub(answers: (path: string) => unknown) {
   const server = createServer((request, reply) => {
     const {pathname} = new URL(request.url!, 'http://hub');
     if (pathname === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
+    // The fonts, not among the data a test counts.
+    const font = fontAt(pathname);
+    if (font) return reply.writeHead(200, {'content-type': 'font/woff2'}).end(font);
     asked.push(pathname);
     // The terminal's code, unless a test gives another.
     if (pathname === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-term.js'));

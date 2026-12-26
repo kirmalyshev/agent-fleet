@@ -6,6 +6,7 @@ import type {AddressInfo} from 'node:net';
 import type {Board} from '../src/board.ts';
 import type {Item} from '../src/inbox.ts';
 import {BOARD} from './fixture.ts';
+import {fontAt} from './fontFiles.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
@@ -115,6 +116,8 @@ export async function fakeHub(holdMs = 10_000, state: Partial<Board['state']> = 
       const page = read('../../src/board-next.html');
       return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(loads ? page.replace('__BOARD_PAGE__', loads) : page);
     }
+    const font = fontAt(path);
+    if (font) return reply.writeHead(200, {'content-type': 'font/woff2'}).end(font);
     if (path === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(read('../../src/board-term.js'));
     if (request.headers.authorization !== 'Bearer good') return reply.writeHead(401).end();
     if (path.startsWith('/asks/')) return reply.writeHead(200, {'content-type': 'image/svg+xml'}).end(PICTURE);

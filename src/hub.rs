@@ -36,6 +36,7 @@ use crate::stats::{self, Dist};
 use crate::store::{Store, UnknownCursor};
 
 mod files;
+mod fonts;
 mod goals;
 mod link;
 mod panes;
@@ -2309,6 +2310,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
     Router::new()
         .route("/", get(board_page))
         .route("/board/term.js", get(board_term))
+        .route("/board/font/{file}", get(fonts::board_font))
         .route(
             "/board/pane",
             get(panes::open_pane).layer(Extension(tokens.clone())),
@@ -2403,7 +2405,7 @@ async fn board_term(headers: HeaderMap) -> Response {
 }
 
 /// The board page loads nothing from elsewhere, runs only its own inline script, and is never
-/// framed by another page. Its fonts are inlined, hence `font-src data:`. A file of its own, with
+/// framed by another page. A file of its own, with
 /// no newline at its end (a header value with one is refused): the web tests read it too.
 const BOARD_CSP: &str = include_str!("board-csp.txt");
 
@@ -5194,7 +5196,7 @@ mod tests {
         let csp = next.headers()[header::CONTENT_SECURITY_POLICY]
             .to_str()
             .unwrap();
-        assert!(csp.contains("font-src data:"), "{csp}");
+        assert!(csp.contains("font-src 'self';"), "{csp}");
         assert_eq!(next.text().await.unwrap(), super::PAGE.plain);
         let anon = http.get(format!("{base}/board")).send().await.unwrap();
         assert_eq!(anon.status(), 401);

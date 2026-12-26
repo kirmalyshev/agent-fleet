@@ -351,7 +351,7 @@ fn the_rebuild_script_names_every_file_the_web_job_proves() {
         .output()
         .unwrap();
     let listed = String::from_utf8(out.stdout).unwrap();
-    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-next.licenses.md";
+    let proved = "git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-font-figtree.woff2 ../src/board-font-mono.woff2 ../src/board-font-mono-cyrillic.woff2 ../src/board-next.licenses.md";
     assert!(
         workflow().contains(proved),
         "the web job changed: check --list"
@@ -937,6 +937,7 @@ fn the_web_shards_skip_only_a_change_of_files_they_are_known_not_to_read() {
         "web/new",
         "src/board-next.html",
         "src/board-term.js",
+        "src/board-font-mono.woff2",
         "src/board-next.licenses.md",
         "src/board-csp.txt",
         ".github/workflows/rust.yml",

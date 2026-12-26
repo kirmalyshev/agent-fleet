@@ -9,6 +9,24 @@ const LICENSES = 'board-next.licenses.md';
 const FROM_CSS = ['@fontsource-variable/figtree', '@fontsource-variable/jetbrains-mono'];
 
 /**
+ * The fonts, each a file the binary embeds and the hub serves at a path with a hash of its bytes, kept
+ * by the browser for good (#2293). By the package's name of the file: ours, and whether the page asks
+ * for it before its text does.
+ */
+const FONTS: Record<string, {name: string; isEarly: boolean}> = {
+  'figtree-latin-wght-normal.woff2': {name: 'figtree', isEarly: true},
+  'jetbrains-mono-latin-wght-normal.woff2': {name: 'mono', isEarly: true},
+  'jetbrains-mono-cyrillic-wght-normal.woff2': {name: 'mono-cyrillic', isEarly: false},
+};
+
+/** `fnv1a` of `src/hub.rs`, which names the same path from the same bytes. */
+function fnv1a(bytes: Uint8Array) {
+  let hash = 0xcbf29ce484222325n;
+  for (const byte of bytes) hash = BigInt.asUintN(64, (hash ^ BigInt(byte)) * 0x100000001b3n);
+  return hash.toString(16).padStart(16, '0');
+}
+
+/**
  * The terminal's code, a second file the binary embeds: the page loads it when a pane is first shown
  * (#1767). Its first line names its bytes; the page is built knowing that line.
  */
@@ -37,7 +55,7 @@ function used(css: string, script: string) {
   return transform({filename: 'page.css', code: Buffer.from(css), minify: true, unusedSymbols: unused}).code.toString();
 }
 
-/** The page is one file the binary embeds, so its script and styles go into the HTML itself. */
+/** The page is one file the binary embeds, so its script and styles go into the HTML itself; its fonts beside it. */
 function oneFile(name: string, term: Awaited<ReturnType<typeof terminal>>): Plugin {
   return {
     name: 'one-file',
@@ -53,6 +71,22 @@ function oneFile(name: string, term: Awaited<ReturnType<typeof terminal>>): Plug
           if (!tag.test(html)) throw new Error(`the page has no ${tag}`);
           html = html.replace(tag, () => text);
         };
+        // Where the styles name each font as the bundle has it: where the hub serves it.
+        const paths = new Map<string, string>();
+        const preloads: string[] = [];
+        for (const [file, out] of Object.entries(bundle)) {
+          if (!file.endsWith('.woff2') || out.type !== 'asset' || typeof out.source === 'string') continue;
+          const font = FONTS[out.originalFileNames[0]?.split('/').pop() ?? ''];
+          if (!font) throw new Error(`${out.originalFileNames} is a font with no name in FONTS`);
+          const path = `/board/font/${font.name}-${fnv1a(out.source)}.woff2`;
+          paths.set(`/${file}`, path);
+          // `crossorigin`: a font is asked for so, and another kind of request is not taken for it.
+          if (font.isEarly) preloads.push(`<link rel="preload" as="font" type="font/woff2" href="${path}" crossorigin>`);
+          this.emitFile({type: 'asset', fileName: `board-font-${font.name}.woff2`, source: out.source});
+          delete bundle[file];
+        }
+        if (paths.size !== Object.keys(FONTS).length) throw new Error(`the build has ${paths.size} of the fonts`);
+        inline(/<meta name="viewport"[^>]*>/, [...preloads, '<meta name="viewport" content="width=device-width, initial-scale=1" />'].join('\n    '));
         const script = Object.values(bundle).map(out => (out.type === 'chunk' ? out.code : '')).join('\n');
         for (const [file, out] of Object.entries(bundle)) {
           if (out === page) continue;
@@ -66,7 +100,12 @@ function oneFile(name: string, term: Awaited<ReturnType<typeof terminal>>): Plug
             const code = out.code.replaceAll('</script', '<\\/script').replaceAll('<!--', '\\x3C!--');
             inline(/<script type="module"[^>]*src="[^"]*"[^>]*><\/script>/, `<script type="module">${code}</script>`);
           } else if (file.endsWith('.css')) {
-            inline(/<link rel="stylesheet"[^>]*>/, `<style>${used(String(out.source), script)}</style>`);
+            let css = used(String(out.source), script);
+            for (const [from, to] of paths) {
+              if (!css.includes(from)) throw new Error(`no style names ${from}`);
+              css = css.replaceAll(from, to);
+            }
+            inline(/<link rel="stylesheet"[^>]*>/, `<style>${css}</style>`);
           } else {
             throw new Error(`${file} would be a second file`);
           }
@@ -90,7 +129,7 @@ export default defineConfig(async (): Promise<UserConfig> => {
     plugins: [react(), oneFile('board-next.html', term)],
     define: {__TERM_MARK__: JSON.stringify(term.mark)},
     publicDir: false,
-    build: {outDir: '../src', emptyOutDir: false, assetsInlineLimit: () => true, chunkSizeWarningLimit: 4096, rolldownOptions: {output: {codeSplitting: false}}, license: {fileName: LICENSES}},
+    build: {outDir: '../src', emptyOutDir: false, assetsInlineLimit: file => !file.endsWith('.woff2'), chunkSizeWarningLimit: 4096, rolldownOptions: {output: {codeSplitting: false}}, license: {fileName: LICENSES}},
     server: {proxy: Object.fromEntries(['/board', '/stats', '/flow', '/asks'].map(path => [path, {target: hub, ws: true}]))},
   };
 });

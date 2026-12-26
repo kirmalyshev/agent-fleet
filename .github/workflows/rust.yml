@@ -233,6 +233,7 @@ jobs:
           /scripts/web-shard-skip.sh
           /src/board-next.html
           /src/board-term.js
+          /src/board-font-*.woff2
           /src/board-next.licenses.md
           /src/board-csp.txt
     # A change they cannot see leaves the other steps out. A skipped step, not a skipped job:
@@ -272,7 +273,7 @@ jobs:
     - name: The committed page is fresh
       if: steps.change.outputs.skip != 'true' && matrix.shard == 3
       timeout-minutes: 1
-      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-next.licenses.md
+      run: git diff --exit-code --stat -- . ../src/board-next.html ../src/board-term.js ../src/board-font-figtree.woff2 ../src/board-font-mono.woff2 ../src/board-font-mono-cyrillic.woff2 ../src/board-next.licenses.md
     - uses: ./.github/actions/playwright-cache
       if: steps.change.outputs.skip != 'true'
       timeout-minutes: 3
