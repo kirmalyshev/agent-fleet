@@ -8773,6 +8773,19 @@ console.log("ok");
     /// Whether a hub with this `hub_file` and `[phones]` opened the phones' port, which makes
     /// its key before anything else is served.
     async fn phones_opened(own_db: bool, listen_for_phones: bool) -> bool {
+        // A free port is let go here and bound by the hub later: another test can take it in
+        // between (#2333), so a hub that ends early is said and started again on another.
+        for attempt in 1..=5 {
+            match phones_opened_once(own_db, listen_for_phones).await {
+                Ok(opened) => return opened,
+                Err(e) => eprintln!("hub ended early, attempt {attempt}: {e}"),
+            }
+        }
+        panic!("the hub ended early 5 times");
+    }
+
+    /// `Err`: what `serve` returned before it answered.
+    async fn phones_opened_once(own_db: bool, listen_for_phones: bool) -> Result<bool, String> {
         let dir = tempfile::tempdir().unwrap();
         let free = || {
             std::net::TcpListener::bind("127.0.0.1:0")
@@ -8787,12 +8800,15 @@ console.log("ok");
             name: None,
         });
         let (db, hub_file) = (dir.path().join("h.db"), dir.path().join("hub"));
+        // This hub's own, so that no other test's hub on the port is taken for it.
+        let token = dir.path().display().to_string();
+        let tokens = Tokens::new(token.clone());
         let task = tokio::spawn(async move {
             serve(
                 &[board],
                 &db,
                 own_db.then_some(hub_file.as_path()),
-                Tokens::new("t".into()),
+                tokens,
                 Default::default(),
                 "h".into(),
                 "i".into(),
@@ -8800,17 +8816,22 @@ console.log("ok");
             )
             .await
         });
-        let page = format!("http://{board}/");
+        let state = reqwest::Client::new()
+            .get(format!("http://{board}/state"))
+            .bearer_auth(token);
         for _ in 0..500 {
-            if reqwest::get(&page).await.is_ok() {
-                break;
+            if task.is_finished() {
+                return Err(format!("{:?}", task.await));
+            }
+            let ours = state.try_clone().unwrap().send().await;
+            if ours.is_ok_and(|r| r.status().is_success()) {
+                let opened = dir.path().join("phone-key").exists();
+                task.abort();
+                return Ok(opened);
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(reqwest::get(&page).await.is_ok(), "the hub serves");
-        let opened = dir.path().join("phone-key").exists();
-        task.abort();
-        opened
+        panic!("the hub runs and does not answer");
     }
 
     #[tokio::test]
