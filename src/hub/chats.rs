@@ -42,6 +42,8 @@ impl Hub {
             .given_work
             .iter()
             .filter(|(id, w)| w.chat.is_some() && !dismissed.contains(*id))
+            // #2151: a setup test whose report names its card is that card, also once answered.
+            .filter(|(id, w)| self.state.test_card(id, w).is_none())
             .filter_map(|(id, w)| match &w.phase {
                 GivenPhase::Open => Some((false, w.since, id, w)),
                 GivenPhase::Answered { at, .. } => {

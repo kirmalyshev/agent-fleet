@@ -14,6 +14,7 @@ use super::made::{
     Made, MadePane, Proven, Role, Stands, close, ended_since, note_host_ended, read, reusable,
     stands, tmux_server,
 };
+use super::proof;
 use super::run::{self, Agreed, Journal, Step};
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
@@ -42,6 +43,9 @@ pub(crate) struct Answers {
     pub port: Option<u16>,
     pub agreed: Vec<Agreed>,
     pub service: bool,
+    /// Run the last test, with the yes of a run before; `again` also on a fleet that passed.
+    pub test: bool,
+    pub again: bool,
 }
 
 const HUB_PORT: u16 = 7710;
@@ -69,7 +73,7 @@ fn report_gap() -> Duration {
 const SPAWN_WAIT: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_millis(500);
 
-fn say(line: Line) {
+pub(super) fn say(line: Line) {
     print!("{}", line.render(colour()));
     let _ = std::io::stdout().flush();
 }
@@ -88,7 +92,10 @@ fn ask(question: &str, default: &str) -> Result<String> {
     Ok(if said.is_empty() { default } else { said }.to_string())
 }
 
-async fn until<T>(limit: Duration, mut look: impl AsyncFnMut() -> Option<T>) -> Option<T> {
+pub(super) async fn until<T>(
+    limit: Duration,
+    mut look: impl AsyncFnMut() -> Option<T>,
+) -> Option<T> {
     let end = tokio::time::Instant::now() + limit;
     loop {
         if let Some(t) = look().await {
@@ -123,7 +130,7 @@ async fn hub_says(ctx: &Ctx) -> HubSays {
     }
 }
 
-async fn state(ctx: &Ctx) -> Option<State> {
+pub(super) async fn state(ctx: &Ctx) -> Option<State> {
     match hub_says(ctx).await {
         HubSays::State(s) => Some(*s),
         _ => None,
@@ -482,7 +489,7 @@ fn run_own(ctx: &Ctx, cwd: &Path, socket: Option<&Path>, args: &[&str]) -> Resul
 }
 
 /// [`run_own`], ended when it has given no answer within `limit`.
-fn run_own_within(
+pub(super) fn run_own_within(
     limit: Duration,
     ctx: &Ctx,
     cwd: &Path,
@@ -1660,6 +1667,17 @@ async fn steps(
     if at_boot.is_some() && std::env::var_os("SSH_AUTH_SOCK").is_some() {
         println!("The services do not have the keys of your ssh agent after a restart.");
     }
+    // Last: a test that does not pass leaves nothing else unsaid or undone.
+    let repos = fleet_config::registered(dir)?;
+    let checkout = repos
+        .get(&slug)
+        .context("the repository is not connected")?;
+    let wanted = proof::Wanted {
+        agreed: answers.agreed.contains(&Agreed::TestTask),
+        asked: answers.test,
+        again: answers.again,
+    };
+    proof::run(ctx, journal, &slug, checkout, wanted).await?;
     Ok(())
 }
 

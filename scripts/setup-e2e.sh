@@ -2,7 +2,8 @@
 # `agent-fleet setup` on a clean machine (#1899): its own HOME, a real herdr and stand-ins for the
 # agent program and `gh`. One command must end with the hub, the host, a repository and a
 # coordinator up, and the coordinator starts one agent, so every First step of the board is ticked;
-# a second run changes nothing; `--remove` takes it away. Needs git, herdr, lsof, curl, python3.
+# a second run changes nothing; with the yes, the last test (#2151) goes through to one card and leaves
+# the checkout as it was; `--remove` takes it away. Needs git, herdr, lsof, curl, python3.
 # Usage: scripts/setup-e2e.sh <path to agent-fleet>
 set -eu
 [ $# -eq 1 ] || { echo "usage: $0 <agent-fleet>" >&2; exit 2; }
@@ -28,6 +29,39 @@ case "$*" in
   "auth status") echo '{"loggedIn": true}'; exit 0 ;;
   --version) echo "1.0.0 (stand-in)"; exit 0 ;;
 esac
+# The agent of setup's test (#2151): it answers the coordinator in one sentence.
+case "$*" in */reader/fleet-settings.json*)
+  (for i in $(seq 1 60); do
+     agent-fleet tell coordinator DONE o/r "An empty project, made for a test." && break; sleep 2
+   done) >>"$HOME/reader.log" 2>&1 & ;;
+esac
+# The coordinator's part in that test, as setup's note says it: an agent, its answer, one card,
+# and the card's id as the report.
+plays_the_test() {
+  task='' answered=''
+  for i in $(seq 1 180); do
+    sleep 2
+    heard=$(agent-fleet read)
+    printf '%s\n' "$heard"
+    if [ -z "$task" ]; then
+      case $heard in *"setup's own test"*)
+        task=$(printf '%s\n' "$heard" | grep -o '(ack [0-9A-Z]*)' | tail -1 | tr -d '()' | cut -d' ' -f2)
+        echo "Read the project." >"$HOME/reader.md"
+        agent-fleet spawn o/r --title "Read the project" --name reader --brief "$HOME/reader.md"
+        agent-fleet tell reader GO "$task" "read the project" ;;
+      esac
+    fi
+    case $heard in *"made for a test"*) answered=1 ;; esac
+    [ -n "$task" ] && [ -n "$answered" ] || continue
+    card=$(agent-fleet ask setup-test "Your fleet works. Did it get your project right?" \
+      --rule "setup's test" --why "only you know what your project is" \
+      --option "Yes, that is right" --option "Not quite, say what is wrong…" \
+      --context "- This is setup's test. It says: \"An empty project, made for a test.\"" |
+      grep -o '[0-9A-Z]\{26\}' | tail -1)
+    agent-fleet tell human:board DONE "$task" "$card"
+    return
+  done
+}
 # The coordinator takes its role and starts the one agent; that agent only stays at its prompt.
 case "$*" in *"agent-fleet role me root-coordinator"*)
   (for i in $(seq 1 30); do agent-fleet role me root-coordinator && break; sleep 2; done
@@ -40,6 +74,8 @@ case "$*" in *"agent-fleet role me root-coordinator"*)
         { echo 'max_load_per_core = 1000'; cat "$f"; } >"$f.new" && mv "$f.new" "$f"
       done
       agent-fleet spawn o/r --title "First agent"
+      # Only the first coordinator: a later one that still listened would outlive its `--remove`.
+      plays_the_test
     }
   ) >>"$HOME/coordinator.log" 2>&1 & ;;
 esac
@@ -210,6 +246,55 @@ show
 exits 0
 opens 1
 [ "$(panes)" -eq "$before" ]
+
+# The last test (#2151), with the yes: a task, an agent, one card. The person's checkout is as it
+# was, its uncommitted and staged files too, and the agent's worktree and branch are gone.
+echo changed >"$t/repo/uncommitted"
+echo added >"$t/repo/staged"
+run git -C "$t/repo" add staged
+theirs() {
+  run git -C "$t/repo" status --porcelain
+  run git -C "$t/repo" rev-parse HEAD
+  run git -C "$t/repo" branch --show-current
+  run git -C "$t/repo" ls-files -s
+  run git -C "$t/repo" for-each-ref refs/heads
+  cat "$t/repo/uncommitted" "$t/repo/staged"
+}
+theirs >"$t/before"
+tested=$(date +%s)
+# A run that is cut off in the middle of the test, as an AI program may end a long command.
+run sh -c 'cd "$1" && echo $$ >"$2" && exec agent-fleet setup --agreed test-task' sh \
+  "$t/repo" "$t/cut.pid" >"$t/out" 2>&1 </dev/null &
+cut=$!
+for _ in $(seq 600); do grep -q "Now the test" "$t/out" && break; sleep 0.1; done
+said "Now the test"
+kill "$(cat "$t/cut.pid")"
+wait "$cut" || true
+if grep -q '"proof"' "$data/setup-record.json"; then
+  echo "setup-e2e: the cut run ended its test" >&2; exit 1
+fi
+show --test
+exits 0
+echo "setup-e2e: the last test took $(($(date +%s) - tested)) s"
+for line in "The coordinator started an agent for it" "The agent answered" \
+  "The answer is in your Inbox" "the test's agent is retired"; do said "$line"; done
+grep -q '"proven"' "$data/setup-record.json"
+tries=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+  curl -sf -K - "http://127.0.0.1:$port/state" |
+  python3 -c 'import json, sys
+work = json.load(sys.stdin).get("given_work", {})
+print(sum("/chat/setuptest" in (w.get("chat") or "") for w in work.values()))')
+[ "$tries" -eq 1 ] || { echo "setup-e2e: $tries tasks for one test" >&2; exit 1; }
+theirs >"$t/after"
+diff "$t/before" "$t/after" || { echo "setup-e2e: the test changed the checkout" >&2; exit 1; }
+if run git -C "$t/repo" worktree list | grep -q reader; then
+  echo "setup-e2e: the test's worktree stayed" >&2; exit 1
+fi
+show --test
+exits 0
+said "the fleet passed its test on"
+run git -C "$t/repo" reset -q
+rm "$t/repo/uncommitted" "$t/repo/staged"
 
 # The skill for the person's own chats (#2192), on trial: a normal setup says nothing of it, and
 # its own command writes it where Claude Code reads it, and takes away only it.

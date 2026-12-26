@@ -327,6 +327,38 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     let (ok, checked) = home.agent_fleet(&["setup", "--check"]);
     assert!(ok && !checked.contains("its lead"), "{checked}");
 
+    // #2151: with no yes there is no test; with it, a coordinator that does nothing is said.
+    let (ok, said) = home.agent_fleet(&["setup", "--program", "claude", "--test"]);
+    assert!(ok && said.contains("not tested:"), "{said}");
+    let test = [
+        "setup",
+        "--program",
+        "claude",
+        "--test",
+        "--agreed",
+        "test-task",
+    ];
+    let out = home
+        .command(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(test)
+        .env("AGENT_FLEET_TEST_PROOF_WAIT_S", "3")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("Now the test.") && said.contains("the test did not pass: the coordinator"),
+        "{said}"
+    );
+    // The test comes last: what `setup` has to say otherwise was said before it.
+    let before = said.split("Now the test.").next().unwrap_or_default();
+    for line in ["The board", "Workers run without asking", "After a restart"] {
+        assert!(
+            before.contains(line),
+            "no {line:?} before the test in:\n{said}"
+        );
+    }
+
     let said = home.remove_in_a_terminal();
     assert!(!said.contains("left "), "{said}");
     soon("the server's end", || {
