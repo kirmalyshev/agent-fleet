@@ -37,6 +37,27 @@ pub struct Goal {
     /// The open waits, by the id of their `goal.wait_added`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub waits: BTreeMap<String, GoalWait>,
+    /// One for each version of the words, the first first. The words of the old ones stay in the
+    /// log, under the event each names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<Version>,
+    /// The Start new text it was written from (the `re` of its `goal.created`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+}
+
+/// What a version of a goal's words keeps once a newer one stands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Version {
+    /// The event that holds its words: `goal.created`, `goal.changed` or `goal.change_proposed`.
+    pub from: String,
+    pub by: String,
+    pub at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The person said yes to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
 }
 
 /// The current version of a goal's words.
@@ -421,6 +442,17 @@ fn again_stands(again: Option<u32>, text: Option<&str>, current: u32) -> bool {
 }
 
 impl Goal {
+    /// What a give to the holder says: it changes nothing.
+    pub fn has_already(&self, id: &str, lead: &str) -> String {
+        let asks = match self.phase {
+            GoalPhase::Closing(_) => {
+                " and asks to close it; tell it what is missing, or the person presses Not yet"
+            }
+            _ => "",
+        };
+        format!("{lead} has {id} already{asks}")
+    }
+
     // The three below are for the commands and the board (#2130).
     #[allow(dead_code)]
     pub fn phase(&self) -> &GoalPhase {
@@ -437,7 +469,14 @@ impl Goal {
         &self.asked
     }
 
-    fn set_words(&mut self, text: String, known: Option<String>, words: GoalWords) {
+    fn set_words(&mut self, from: &str, text: String, known: Option<String>, words: GoalWords) {
+        self.versions.push(Version {
+            from: from.into(),
+            by: words.by.clone(),
+            at: words.at,
+            why: words.why.clone(),
+            accepted: false,
+        });
         self.words = GoalWords {
             version: self.words.version + 1,
             text,
@@ -486,7 +525,7 @@ impl Goal {
             ..now.clone()
         };
         let own = !self.words.persons && by.lead;
-        self.set_words(text, known, words);
+        self.set_words(&e.id, text, known, words);
         self.phase = phase;
         self.fall();
         let wrote = AnswersEvent::Wrote {
@@ -541,7 +580,10 @@ impl Goal {
             persons: true,
             ..self.words.clone()
         };
-        self.set_words(p.text, p.known, words);
+        self.set_words(&p.id, p.text, p.known, words);
+        if let Some(v) = self.versions.last_mut() {
+            v.accepted = true;
+        }
         self.asked = asked;
         self.phase = phase;
     }
@@ -787,6 +829,14 @@ impl State {
                 asked: Asked::None,
                 said: None,
                 waits: BTreeMap::new(),
+                versions: vec![Version {
+                    from: e.id.clone(),
+                    by: e.actor.id.clone(),
+                    at: e.ts,
+                    why: None,
+                    accepted: false,
+                }],
+                start: e.re.clone(),
             },
         );
     }
@@ -839,6 +889,9 @@ impl State {
                 {
                     g.phase = next;
                     g.words.persons = true;
+                    if let Some(v) = g.versions.last_mut() {
+                        v.accepted = true;
+                    }
                 }
             }
             Known::GoalGiven(d) => {
@@ -1016,6 +1069,22 @@ impl State {
                 ids.map(|(id, _)| (id.clone(), g.project.clone()))
             })
             .collect()
+    }
+
+    /// The goal a Start new text stands under: the one written from it, else that of a task
+    /// given for it. `true`: it was written from it.
+    pub fn goal_of_given(&self, given: &str) -> Option<(&str, bool)> {
+        let own = self.goals.iter().find(|(_, g)| {
+            g.start.as_deref() == Some(given) && !matches!(g.phase, GoalPhase::Dropped { .. })
+        });
+        if let Some((id, _)) = own {
+            return Some((id, true));
+        }
+        let tasks = self.given_work.get(given)?.agents.values();
+        tasks
+            .flat_map(|linked| &linked.tasks)
+            .find_map(|t| self.goal_of(self.tasks.get(t)?))
+            .map(|goal| (goal, false))
     }
 
     fn set_task_goal(&mut self, e: &Event, goal: Option<&str>) {
