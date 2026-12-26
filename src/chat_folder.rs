@@ -11,19 +11,24 @@ use serde_json::{Value, json};
 
 use crate::cmdline::sh_quote;
 
-/// The variables that say which fleet this is, carried into the chat when the host has them.
-const FLEET_ENV: [&str; 3] = [
-    "AGENT_FLEET_HOME",
-    "AGENT_FLEET_CONFIG_DIR",
-    "AGENT_FLEET_HUB",
-];
+/// Which fleet and host this is, as the running host was told: a chat has none of its
+/// environment or flags.
+pub(crate) struct Fleet<'a> {
+    pub instance: &'a str,
+    pub host: &'a str,
+    pub hub: Option<&'a str>,
+    pub token_file: Option<&'a Path>,
+}
+
+/// The variables that say where the fleet's files are, carried over when the host has them.
+const FLEET_ENV: [&str; 2] = ["AGENT_FLEET_HOME", "AGENT_FLEET_CONFIG_DIR"];
 
 pub(crate) fn path(data_dir: &Path) -> PathBuf {
     data_dir.join("coordinator-chat")
 }
 
-/// The settings, for the program at `program` and the fleet `instance`.
-fn settings(program: &Path, instance: &str, var: impl Fn(&str) -> Option<String>) -> Value {
+/// The settings, for the program at `program` in `fleet`.
+fn settings(program: &Path, fleet: &Fleet<'_>, var: impl Fn(&str) -> Option<String>) -> Value {
     let program = sh_quote(&program.to_string_lossy());
     let mut hooks = crate::lean::hooks(&program);
     let answered = json!({ "matcher": "AskUserQuestion", "hooks": [
@@ -32,7 +37,17 @@ fn settings(program: &Path, instance: &str, var: impl Fn(&str) -> Option<String>
         after.push(answered);
     }
     let mut env = serde_json::Map::new();
-    env.insert("AGENT_FLEET_INSTANCE".into(), instance.into());
+    env.insert("AGENT_FLEET_INSTANCE".into(), fleet.instance.into());
+    env.insert("AGENT_FLEET_HOST".into(), fleet.host.into());
+    if let Some(hub) = fleet.hub {
+        env.insert("AGENT_FLEET_HUB".into(), hub.into());
+    }
+    if let Some(file) = fleet.token_file {
+        env.insert(
+            "AGENT_FLEET_TOKEN_FILE".into(),
+            file.to_string_lossy().into(),
+        );
+    }
     env.insert("BASH_DEFAULT_TIMEOUT_MS".into(), "600000".into());
     for key in FLEET_ENV {
         if let Some(v) = var(key) {
@@ -44,10 +59,10 @@ fn settings(program: &Path, instance: &str, var: impl Fn(&str) -> Option<String>
 
 /// Writes the settings when they are missing or other than these: the program's path or the
 /// hooks may have changed with an update. Whether it wrote.
-pub(crate) fn write(data_dir: &Path, program: &Path, instance: &str) -> Result<bool> {
+pub(crate) fn write(data_dir: &Path, program: &Path, fleet: &Fleet<'_>) -> Result<bool> {
     let dir = path(data_dir).join(".claude");
     let file = dir.join("settings.json");
-    let want = settings(program, instance, |k| std::env::var(k).ok()).to_string();
+    let want = settings(program, fleet, |k| std::env::var(k).ok()).to_string();
     if std::fs::read_to_string(&file).is_ok_and(|have| have == want) {
         return Ok(false);
     }
@@ -110,11 +125,19 @@ mod tests {
     fn the_settings_call_the_program_by_its_path_and_are_written_only_when_they_differ() {
         let dir = tempfile::tempdir().unwrap();
         let program = Path::new("/opt/a b/agent-fleet");
-        assert!(write(dir.path(), program, "web").unwrap());
-        assert!(!write(dir.path(), program, "web").unwrap());
+        let fleet = Fleet {
+            instance: "web",
+            host: "box",
+            hub: Some("http://hub:1"),
+            token_file: None,
+        };
+        assert!(write(dir.path(), program, &fleet).unwrap());
+        assert!(!write(dir.path(), program, &fleet).unwrap());
         let file = path(dir.path()).join(".claude/settings.json");
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(v["env"]["AGENT_FLEET_INSTANCE"], "web");
+        assert_eq!(v["env"]["AGENT_FLEET_HOST"], "box");
+        assert_eq!(v["env"]["AGENT_FLEET_HUB"], "http://hub:1");
         let text = v["hooks"].to_string();
         for hook in ["signal", "unread", "bash", "answered"] {
             assert!(
@@ -122,6 +145,6 @@ mod tests {
                 "{hook}: {text}"
             );
         }
-        assert!(write(dir.path(), Path::new("/new/agent-fleet"), "web").unwrap());
+        assert!(write(dir.path(), Path::new("/new/agent-fleet"), &fleet).unwrap());
     }
 }

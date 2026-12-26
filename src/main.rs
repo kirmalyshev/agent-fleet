@@ -734,8 +734,15 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             // The chat's folder, for a seated coordinator (#2227). Written again at each
             // start when the program's path or the hooks changed.
             if matches!(cfg.mux, mux::Mux::Joined(_))
-                && let Err(e) = cmdline::this_exe()
-                    .and_then(|exe| chat_folder::write(&cfg.data_dir, &exe, &ctx.cli.instance))
+                && let Err(e) = cmdline::this_exe().and_then(|exe| {
+                    let fleet = chat_folder::Fleet {
+                        instance: &ctx.cli.instance,
+                        host: &cfg.host,
+                        hub: ctx.cli.hub.as_deref(),
+                        token_file: ctx.cli.token_file.as_deref(),
+                    };
+                    chat_folder::write(&cfg.data_dir, &exe, &fleet)
+                })
             {
                 eprintln!("agent-fleet host: the coordinator's chat folder: {e:#}");
             }
