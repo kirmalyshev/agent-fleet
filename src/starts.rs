@@ -245,7 +245,13 @@ fn recorded(data: &Path, host: &str) -> Vec<String> {
 /// Keeps the records right: a renamed agent's moves, and one that is gone for good leaves none.
 /// Gone for good: a retire removed it, a handoff replaced it, its folder is gone, or (an
 /// unreadable record) the log holds nothing of it. An agent that is only down keeps its record: that is what it is for.
-pub(crate) fn reconcile(data: &Path, state: &State, host: &str) {
+/// `checkouts` are the repositories connected here (see `folder_gone`).
+pub(crate) fn reconcile(
+    data: &Path,
+    state: &State,
+    host: &str,
+    checkouts: &BTreeMap<String, PathBuf>,
+) {
     for agent in recorded(data, host) {
         let spawning = state
             .spawns
@@ -272,8 +278,7 @@ pub(crate) fn reconcile(data: &Path, state: &State, host: &str) {
                             && t.removed()
                             && r.at.is_some_and(|at| at <= t.since)
                     });
-                    let folder_gone = !r.folder.is_empty()
-                        && matches!(Path::new(&r.folder).try_exists(), Ok(false))
+                    let folder_gone = folder_gone(&r, checkouts)
                         && !state.agents.contains_key(&agent)
                         && !state.agents.returning(&agent);
                     retired || folder_gone
@@ -285,6 +290,53 @@ pub(crate) fn reconcile(data: &Path, state: &State, host: &str) {
             remove(data, &agent);
         }
     }
+}
+
+/// The record's folder is proved gone. A disk not mounted yet looks the same, so its parent
+/// must be there, and for a spawn its repository's main checkout too: a mount point can be an
+/// empty folder of its own.
+fn folder_gone(r: &Record, checkouts: &BTreeMap<String, PathBuf>) -> bool {
+    let folder = Path::new(&r.folder);
+    let parent_there = folder
+        .parent()
+        .is_some_and(|p| matches!(p.try_exists(), Ok(true)));
+    let checkout_there = match &r.source {
+        Source::Profile { repo, .. } => checkouts
+            .get(repo)
+            .is_some_and(|c| matches!(c.join(".git").try_exists(), Ok(true))),
+        _ => true,
+    };
+    !r.folder.is_empty()
+        && matches!(folder.try_exists(), Ok(false))
+        && parent_there
+        && checkout_there
+}
+
+/// Whether this host started `agent` itself: a spawn of its own, not an adoption.
+pub(crate) fn spawned_here(state: &State, agent: &str, host: &str) -> bool {
+    state
+        .scratch_names(agent)
+        .find_map(|a| crate::state::find_spawn(state, a))
+        .is_some_and(|s| !s.adopted && s.request.host == host)
+}
+
+/// Why `agent` has no record a start can be made from; `None` when it has one.
+pub(crate) fn wanting(data: &Path, agent: &str) -> Option<String> {
+    match read(data, agent) {
+        Read::Found(_) => None,
+        Read::Missing => Some("there is none".into()),
+        Read::Unreadable(why) => Some(why),
+    }
+}
+
+/// The agents up here that the fleet spawned and that have no good record, with why.
+pub(crate) fn unrecorded(data: &Path, state: &State, host: &str) -> Vec<(String, String)> {
+    state
+        .agents
+        .keys()
+        .filter(|a| spawned_here(state, a, host))
+        .filter_map(|a| Some((a.clone(), wanting(data, a)?)))
+        .collect()
 }
 
 /// The model `args` choose; the last one wins.

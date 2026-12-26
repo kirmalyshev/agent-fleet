@@ -39,7 +39,7 @@ pub(crate) async fn label_move(
     old: &str,
     new: &str,
 ) -> Result<Option<LabelMove>> {
-    let (crate::mux::Mux::Herdr(_), Some((ws, _))) = (mux, pane.split_once(':')) else {
+    let (true, Some((ws, _))) = (mux.is_herdr(), pane.split_once(':')) else {
         return Ok(None);
     };
     let get = json!({ "workspace_id": ws });
@@ -1461,6 +1461,127 @@ mod tests {
         host.agent_down("w:1", "pane closed").await;
         let view = host.view().unwrap();
         assert!(!view.state.agents.contains_key("agent:h/s/a"));
+    }
+
+    /// #2227: the coordinator's chat in T3 Code is listed beside herdr's agents, stays while
+    /// T3 Code does not answer, and goes only when its chat is archived.
+    #[tokio::test]
+    async fn a_seated_chat_is_the_coordinator_beside_herdrs_agents_until_it_is_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = Arc::new(std::sync::Mutex::new("running"));
+        let now = answer.clone();
+        let (url, seen) = crate::mux::serve(move |_, _| match *now.lock().unwrap() {
+            "shut" => None,
+            status => Some(json!({"thread": {"status": status, "archived": status == "archived"}})),
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+            "program": "claude", "url": url, "token_file": dir.path().join("tok"), "thread": "mcp:chat"});
+        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        let mut row = agent_info("a", "idle", "1");
+        row["pane_id"] = json!("w:1");
+        *fake.list.lock().unwrap() = vec![row];
+        let up = || {
+            let agents = host.view().unwrap().state.agents.clone();
+            let mut up: Vec<String> = agents.keys().cloned().collect();
+            up.sort();
+            up
+        };
+        let both = ["agent:h/s/a", "agent:h/s/coordinator"];
+
+        host.inventory().await.unwrap();
+        assert_eq!(up(), both);
+        // The chat is never asked for processes: that would be a failed read on every pass.
+        assert!(!host.cfg.mux.has_processes("t3seat") && host.cfg.mux.has_processes("w:1"));
+        let shells = host.pane_shells().await.unwrap();
+        assert!(shells.iter().all(|(a, _)| a != "agent:h/s/coordinator"));
+
+        *answer.lock().unwrap() = "shut";
+        host.inventory().await.unwrap();
+        assert_eq!(up(), both, "away is not gone");
+        let get = json!({ "target": "t3seat" });
+        let got = herdr_call(&host.cfg.mux, "agent.get", get.clone())
+            .await
+            .unwrap();
+        assert_eq!(got["agent"]["agent_status"], "unknown");
+
+        // An unreadable file changes nothing.
+        let file = std::fs::read(crate::seat::path(dir.path())).unwrap();
+        std::fs::write(crate::seat::path(dir.path()), "{").unwrap();
+        host.inventory().await.unwrap();
+        assert_eq!(up(), both);
+        std::fs::write(crate::seat::path(dir.path()), file).unwrap();
+
+        // The chat is only read.
+        for method in [
+            "agent.prompt",
+            "pane.send_input",
+            "pane.close",
+            "agent.rename",
+        ] {
+            let target = json!({ "target": "t3seat", "pane_id": "t3seat", "text": "x" });
+            let refused = herdr_call(&host.cfg.mux, method, target).await;
+            assert!(refused.is_err(), "{method}");
+        }
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(tool, _)| tool == "t3_thread_read"),
+            "nothing but reads reached T3 Code"
+        );
+
+        *answer.lock().unwrap() = "archived";
+        host.inventory().await.unwrap();
+        assert_eq!(up(), ["agent:h/s/a"]);
+        assert!(herdr_call(&host.cfg.mux, "agent.get", get).await.is_err());
+    }
+
+    /// #2225, #2227: of the chat, only T3 Code's own word proves a close, and another server
+    /// of the agents' multiplexer says nothing about it.
+    #[tokio::test]
+    async fn a_chat_is_listed_until_t3code_says_it_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = Arc::new(std::sync::Mutex::new("idle"));
+        let now = answer.clone();
+        let (url, _) = crate::mux::serve(move |_, _| match *now.lock().unwrap() {
+            "shut" => None,
+            status => Some(json!({"thread": {"status": status, "archived": status == "archived"}})),
+        })
+        .await;
+        std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
+        let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
+            "program": "claude", "url": url, "token_file": dir.path().join("tok"),
+            "thread": "mcp:chat"});
+        std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
+        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
+        fake.list.lock().unwrap().clear();
+        let up = || {
+            let state = host.view().unwrap().state.clone();
+            state.agents.contains_key("agent:h/s/coordinator")
+        };
+        let mux = &host.cfg.mux;
+        host.inventory().await.unwrap();
+        assert!(up());
+
+        // The agents' server is another one than the one noted: the chat goes on.
+        host.pane_servers
+            .lock()
+            .unwrap()
+            .insert("t3seat".into(), crate::mux::ServerId::other());
+        host.inventory().await.unwrap();
+        assert!(up());
+
+        assert!(mux.lists("t3seat").await.unwrap());
+        *answer.lock().unwrap() = "shut";
+        assert!(mux.lists("t3seat").await.is_err(), "silent proves nothing");
+        *answer.lock().unwrap() = "archived";
+        assert!(!mux.lists("t3seat").await.unwrap());
+        // With no chat seated nobody says the last one is over.
+        std::fs::remove_file(crate::seat::path(dir.path())).unwrap();
+        assert!(mux.lists("t3seat").await.is_err());
     }
 
     /// #548: an `agent.up` that could not be written after a session change is written later.
