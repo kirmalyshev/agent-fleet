@@ -319,6 +319,7 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         reference,
         text,
         force,
+        goal,
     } = &ctx.cli.cmd
     else {
         unreachable!()
@@ -329,6 +330,9 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .to_string();
     if TellKind::parse(kind).is_report() {
         ack_shown(ctx, &ctx.me().await?).await?;
+    }
+    if goal.is_some() && TellKind::parse(kind) != TellKind::Go {
+        bail!("--goal goes with GO");
     }
     if agent == event::BOARD_ACTOR {
         return answer_board(ctx, kind, reference, &text.join(" ")).await;
@@ -400,6 +404,22 @@ pub(crate) async fn tell(ctx: &Ctx) -> Result<()> {
         .is_some_and(|a| a.state == AgentState::Working && state::queues_input(a.kind.as_deref()));
     let waiting = state.pending_for(&to).0 + 1;
     let me = ctx.me().await?;
+    // Before the tell: a GO whose goal is refused is not sent.
+    if let Some(g) = goal {
+        let named = ctx.task_id(reference);
+        let task = if state.tasks.contains_key(&named) {
+            named
+        } else {
+            let to = state.recipient(&to).unwrap_or(&to);
+            let mut own = (state.tasks.iter())
+                .filter(|(_, t)| t.owner() == Some(to) && !t.state().is_terminal());
+            match (own.next(), own.next()) {
+                (Some((id, _)), None) => id.clone(),
+                _ => bail!("--goal: {reference} names no task, and {to} has not exactly one"),
+            }
+        };
+        super::goals::hang(ctx, &me, &task, &super::goals::goal_id(g)).await?;
+    }
     // #1586: said once the tell is out. A replica may lag, so nothing is said from one.
     let mut note = None;
     // #1215: a READY opens a PR lifecycle, so it must name a PR (#1268), and not an issue.

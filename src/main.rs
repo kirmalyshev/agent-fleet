@@ -1386,6 +1386,7 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
+        Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
         Cmd::Hook { .. } | Cmd::Worktree { .. } => unreachable!("handled before the context"),

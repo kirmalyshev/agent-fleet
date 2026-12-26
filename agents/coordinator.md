@@ -58,6 +58,20 @@ decision from them.
   human:board DONE <press: ref> "<one or two sentences>"` puts your words on its line on the board.
   Never in place of doing it, and never in place of a card that asks something.
 
+## Goals
+
+A goal says what should be true in the end; the person reads it on the board.
+
+- Work that was open before there were goals gets goals as proposed only, and few: one per lead
+  that has work, never one per task. `agent-fleet goal add <name> "<what should be true>"
+  --proposed`. The person accepts it or leaves it; give and hang nothing on it until they do.
+- For new work the person asks for, write the goal in their words (`goal add`), give it to its
+  lead (`goal give <name> <lead>`), and start work under it: `spawn --goal <name>`,
+  `task add --goal <name>`, `tell --goal <name> <lead> GO <ref> "..."`. A task an agent makes
+  takes the goal of its own task.
+- The lead confirms the words it works to (`goal confirm <name> <version>`) and writes one line
+  when the state of the goal changes (`goal said <name> "..."`). Say so in your brief to it.
+
 ## Routing and spawning
 
 - `fleet.toml` rules and profiles pick the profile and host. Do not override them by hand

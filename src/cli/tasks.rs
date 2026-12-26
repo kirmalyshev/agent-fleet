@@ -552,6 +552,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             lead,
             queued,
             after,
+            goal,
         } => {
             let task = ctx.task_id(task);
             let project = ctx.project_of(&task);
@@ -566,7 +567,16 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     "hub unreachable ({err}); task add is exclusive, so it is refused, not spooled"
                 )
             })?;
-            if !known.tasks.contains_key(&task) {
+            let new = !known.tasks.contains_key(&task);
+            // Asked for: refused before anything is written. Inherited: only for new work.
+            let goal = match goal {
+                Some(g) => Some(cli::goals::goal_id(g)),
+                None => new.then(|| cli::goals::inherited(&known, &me.id)).flatten(),
+            };
+            if let Some(g) = &goal {
+                cli::goals::open_goal(&known, g)?;
+            }
+            if new {
                 let title = title.clone().unwrap_or_else(|| task.clone());
                 let created = Envelope::new(
                     me.clone(),
@@ -591,12 +601,18 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     );
                 }
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+                if let Some(g) = &goal {
+                    cli::goals::hang(ctx, &me, &task, g).await?;
+                }
                 println!("{task} queued, no owner");
                 return Ok(());
             }
             if known.owner_of(&task) == Some(agent.as_str()) {
                 println!("{task} is already assigned to {agent}");
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+                if let Some(g) = &goal {
+                    cli::goals::hang(ctx, &me, &task, g).await?;
+                }
                 return Ok(());
             }
             let assigned = claim_of(&known, me.clone(), &project, &task, &agent, lead.clone());
@@ -604,6 +620,9 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             client.write_exclusive(&assigned).await?;
             println!("task.assigned {id}: {task} → {agent}");
             add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+            if let Some(g) = &goal {
+                cli::goals::hang(ctx, &me, &task, g).await?;
+            }
         }
         TaskCmd::Rm { orphaned: true, .. } => {
             sweep_orphaned_tasks(ctx).await?;

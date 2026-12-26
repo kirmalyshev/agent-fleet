@@ -182,7 +182,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `goal.change_accepted` | goal — the person takes the change: its words are the next version | re = the proposal | human |
 |  | `goal.change_refused` | goal, words? — the person keeps the words, or the proposal's writer takes it back | re = the proposal | agent, human |
 |  | `goal.accepted` | goal, version — the person makes a lead's words, or a proposed goal, theirs |  | human |
-|  | `goal.given` | goal, lead — who answers for it; by the coordinator or the person |  | agent, human |
+|  | `goal.given` | goal, lead — who answers for it; by the coordinator or the person. The hub refuses it (409) for an agent with no lead's role |  | agent, human |
 |  | `goal.confirmed` | goal, version — the goal's lead works to it |  | agent |
 |  | `goal.moved` | goal, project |  | agent, human |
 |  | `goal.said` | goal, text — the lead's own sentences on where it stands |  | agent |

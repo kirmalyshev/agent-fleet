@@ -290,6 +290,7 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         expect,
         set,
         dry_run,
+        goal,
         no_wait,
         mcp,
         no_queue,
@@ -647,6 +648,9 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
         mcp: mcp.clone(),
         why: d.why.clone(),
     };
+    if let Some(g) = goal {
+        super::goals::open_goal(&ctx.state().await?, &super::goals::goal_id(g))?;
+    }
     let request = spawn_request(me.clone(), &ctx.cli.project, req, queued.as_deref());
     let id = ctx.write(request).await?;
     if let Some(note) = &handmade_review {
@@ -716,6 +720,15 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             Some(o) => eprintln!(
                 "warning: {task} is not assigned to {agent_id}: {o} holds it; the host's log says why"
             ),
+        }
+    }
+    if !no_wait {
+        let state = ctx.client()?.state().await?;
+        let explicit = goal.as_deref().map(super::goals::goal_id);
+        if let Some(g) = explicit.or_else(|| super::goals::inherited(&state, &me.id))
+            && let Err(e) = super::goals::hang(ctx, &me, &task, &g).await
+        {
+            eprintln!("warning: {e:#}");
         }
     }
     Ok(())

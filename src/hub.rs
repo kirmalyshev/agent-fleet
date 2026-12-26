@@ -565,6 +565,9 @@ impl Hub {
         if let Some(why) = self.state.refuses_stale_ring(&e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
+        if let Some(why) = self.state.refuses_goal(&e.body) {
+            return Err(Reject::Conflict(why));
+        }
         let raw_event = e.clone().into_event();
         if let Some(why) = self
             .state
