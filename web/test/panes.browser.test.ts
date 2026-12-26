@@ -10,9 +10,7 @@ import {arrived} from './fakeHub.ts';
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
 let board = BOARD;
 let panes = [seat];
-/** What a hub of another build sends as the terminal's code; `undefined`: this one's. */
-let otherTerm: string | undefined;
-const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes} : path === '/board/term.js' ? otherTerm : undefined));
+const hub = fakeHub(path => (path === '/board' ? board : path === '/board/panes' ? {panes} : undefined));
 
 const HISTORY = Array.from({length: 200}, (_, line) => `history line ${line + 1}`).join('\n');
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
@@ -266,7 +264,7 @@ test('a phone opens Panes on the list, and a row opens that agent without the ba
     await page.getByRole('link', {name: /^Agents/}).waitFor();
   }));
 
-const termAsked = () => hub.asked.filter(path => path === '/board/term.js').length;
+const termAsked = () => hub.asked.filter(path => path === '/board/app/test/term.js').length;
 
 test('the terminal’s code is asked for when a pane is first shown, and once', () => {
   hub.asked.length = 0;
@@ -281,33 +279,25 @@ test('the terminal’s code is asked for when a pane is first shown, and once', 
   });
 });
 
-test('a hub with another build loads the page again, once, and then the pane says so', async () => {
-  hub.asked.length = 0;
-  otherTerm = '/* agent-fleet terminal 0000000000000000 */\n';
-  try {
-    await hub.open('#tab=kanban&token=good', DESK, async page => {
-      let loads = 0;
-      page.on('load', () => loads++);
-      await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => socket.send(frame(223, 30)));
-      await page.evaluate(() => void (location.hash = 'panes/coordinator'));
-      await page.getByText('The terminal did not load.').waitFor();
-      // Asks go on, without another load.
-      for (const from = termAsked(); termAsked() < from + 2; ) await page.clock.runFor(2000);
-      assert.equal(loads, 1);
-      // The hub has the page's build again.
-      otherTerm = undefined;
-      for (const end = Date.now() + 10_000; !(await rows(page).count()) && Date.now() < end; ) await page.clock.runFor(2000);
-      await shows(page, count => count === 30);
-    });
-  } finally {
-    otherTerm = undefined;
-  }
-});
+test('a hub with another build has no code for the pane, which says so and offers Reload, with no reload of its own', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await page.route('**/board/app/*/term.js', route => route.fulfill({status: 404}));
+    await live(page);
+    let loads = 0;
+    page.on('load', () => loads++);
+    await page.getByText('The terminal did not load.').waitFor();
+    // Asked again meanwhile, and no reload of its own.
+    await page.clock.runFor(10_000);
+    assert.equal(loads, 0);
+    await page.getByRole('button', {name: 'Reload'}).click();
+    await page.getByText('The terminal did not load.').waitFor();
+    assert.equal(loads, 1);
+  }, /status of 404/));
 
 test('a hub that does not answer for the code is asked again, with no reload', () =>
   hub.open('#tab=kanban&token=good', DESK, async page => {
     let isDown = true;
-    await page.route('**/board/term.js', route => (isDown ? route.fulfill({status: 503}) : route.fallback()));
+    await page.route('**/board/app/*/term.js', route => (isDown ? route.fulfill({status: 503}) : route.fallback()));
     await live(page);
     let loads = 0;
     page.on('load', () => loads++);

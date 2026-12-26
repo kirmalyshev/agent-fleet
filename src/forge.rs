@@ -67,6 +67,21 @@ pub async fn open_prs_listed(repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
     }
 }
 
+/// The server a pull request or a comment of `repo` is written to: a OneDev one. On GitHub the
+/// fleet has no command of its own for it, and `gh` is named instead.
+pub fn writes_to(repo: &str, gh: &str) -> Result<onedev::Server> {
+    if let Some(server) = sources().onedev(repo)? {
+        return Ok(server);
+    }
+    match to_ask(repo) {
+        Forge::GitHub => bail!("{repo} is on GitHub: use `{gh}`"),
+        Forge::None => require_github(repo).map(|()| unreachable!("it has no forge")),
+        Forge::Elsewhere => bail!(
+            "{repo} names no server the fleet writes to: fleet.toml needs [forge.\"{repo}\"] with kind = \"onedev\""
+        ),
+    }
+}
+
 /// The open PR `n` of `repo`.
 pub async fn open_pr(gh: &str, repo: &str, n: u64) -> Result<OpenPr> {
     github::open_pr(gh, repo, n).await
@@ -81,6 +96,28 @@ pub async fn open_heads(gh: &str, repo: &str, limit: usize) -> Result<Vec<Head>>
 /// `AGENT_FLEET_GH`, else `gh`.
 pub fn program() -> String {
     github::bin()
+}
+
+/// What to say of `gh`'s sign-in; `None` when it is signed in.
+pub fn sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
+    github::sign_in(gh, limit)
+}
+
+/// Whether the `gh` program starts at all.
+pub fn runs(gh: &str) -> Result<()> {
+    github::command(gh, &["--version"])?.output()?;
+    Ok(())
+}
+
+/// How many closed PRs of `repo` have the commit `sha` as their head. No answer is an `Err`
+/// that says why, never a count.
+pub async fn closed_prs_headed(
+    gh: &str,
+    repo: &str,
+    sha: &str,
+    limit: std::time::Duration,
+) -> Result<u32, String> {
+    github::closed_prs_headed(gh, repo, sha, limit).await
 }
 
 /// Every PR of `repo` the fleet's account wrote, the last 1000: one that is missing may still
@@ -274,7 +311,7 @@ async fn onedev_looked(
         Ok((branch, warning)) => {
             out.extend(warning.map(|w| (true, repo.clone(), w)));
             let what = format!(
-                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests; the fleet opens, reviews and merges none yet. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
+                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests and `pr open` makes one; the fleet reviews and merges none yet. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
             );
             (false, what)
         }

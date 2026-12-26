@@ -457,15 +457,26 @@ pub(crate) mod groups {
         ("/sys/fs/cgroup", "/proc/$$/cgroup")
     }
 
+    /// The folder of the slice that `slice` is in.
+    fn top_folder(slice: &str) -> Option<String> {
+        // SAFETY: getuid has no precondition and cannot fail.
+        let uid = unsafe { libc::getuid() };
+        Some(format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{}.slice",
+            slice.split_once('-')?.0
+        ))
+    }
+
+    /// The most memory `slice` has held since the kernel made it.
+    pub(crate) fn peak(slice: &str) -> Option<u64> {
+        let file = format!("{}/{slice}/memory.peak", top_folder(slice)?);
+        std::fs::read_to_string(file).ok()?.trim().parse().ok()
+    }
+
     /// The memory files of a slice of this user's manager, read where the manager keeps it
     /// (`a-b.slice` is in `a.slice`): no call of the manager.
     pub(crate) fn slice_memory(slice: &str) -> Option<SliceMemory> {
-        // SAFETY: getuid has no precondition and cannot fail.
-        let uid = unsafe { libc::getuid() };
-        let top = format!(
-            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/{}.slice",
-            slice.split_once('-')?.0
-        );
+        let top = top_folder(slice)?;
         let text = |file: String| std::fs::read_to_string(file).ok();
         Some(SliceMemory {
             events: text(format!("{top}/{slice}/memory.events"))?,

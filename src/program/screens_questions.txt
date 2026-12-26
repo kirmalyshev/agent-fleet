@@ -1,0 +1,185 @@
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Pick
+
+  Which one?
+  ❯ 1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+    3. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · space to toggle · esc to cancel
+=====
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Pick
+
+  Which one?
+    1. [ ] Alpha
+           a
+  ❯ 2. [ ] Beta
+           b
+    3. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · space to toggle · esc to cancel
+=====
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Pick
+
+  Which one?
+    1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+  ❯ 3. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel
+=====
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Pick
+
+  Which one?
+    1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+    3. [ ] Type something else
+  ❯    Submit
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel
+=====
+────────────────────────────────────────────────────────────
+  Ask · Pick
+
+  Which one?
+    1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+    3. [ ] Type something else
+  ❯    Submit
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel
+=====
+────────────────────────────────────────
+  Ask · Pick
+
+  Which one?
+  ❯ 1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+    3. [ ] Type something else
+       Submit
+
+  space to toggle · esc to cancel
+=====
+────────────────────────────────────────
+  Ask · Pick
+
+  Which one?
+    1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+    3. [ ] Type something else
+  ❯    Submit
+
+  enter to confirm · esc to cancel
+=====
+────────────────────────────
+  Ask · Pick
+
+  Which one?
+  ❯ 1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+    3. [ ] Type something
+           else
+       Submit
+
+  space to toggle · esc to
+  cancel
+=====
+────────────────────────────
+  Ask · Pick
+
+  Which one?
+    1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+  ❯ 3. [ ] Type something e…
+       Submit
+
+  enter to confirm · esc
+  to cancel
+=====
+────────────────────────────
+  Ask · Pick
+
+  Which one?
+    1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+    3. [ ] Type something
+           else
+  ❯    Submit
+
+  enter to confirm · esc
+  to cancel
+=====
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Pick   Next   Submit
+
+  Which one?
+  ❯ 1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+    3. [ ] Type something else
+       Next
+
+  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel
+=====
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask  Pick   Next   Submit
+
+  Which one?
+    1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+    3. [ ] Type something else
+  ❯    Next
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel
+=====
+────────────────────────────────────────
+  Ask · Pick
+
+  Which one?
+    1. Alpha
+       a
+    2. Beta
+       b
+  ❯ 3. Type something else
+
+  enter to submit · esc to cancel
+=====
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Pick
+
+  Which one?
+    1. [ ] Alpha
+           a
+    2. [ ] Beta
+           b
+    3. [ ] Type something else
+  ❯    Submit
+
+  ↑/↓ to navigate · enter to confirm · esc to cancel

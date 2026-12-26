@@ -397,6 +397,7 @@ impl Host {
             && let (Some(kind), Some(id)) = (info["agent"].as_str(), session_of(info))
         {
             self.remember_session(agent, kind, id);
+            self.session_seen(agent, pane, id);
         }
     }
 
@@ -474,7 +475,7 @@ impl Host {
     /// Records `agent`'s session on disk when it changed. A session is one agent's: an agent
     /// that ran it before (an `adopt` under another name) no longer does.
     // ponytail: one entry per named agent ever run here, never pruned; prune by age if it grows.
-    fn remember_session(&self, agent: &str, kind: &str, id: &str) {
+    pub(super) fn remember_session(&self, agent: &str, kind: &str, id: &str) {
         let new = Session {
             id: id.into(),
             kind: kind.into(),
@@ -896,6 +897,7 @@ impl Host {
             return;
         }
         let booked = if unsure { "gone from herdr" } else { reason };
+        self.comeback_down(&l.agent);
         // Every attempt made on it is an older one now.
         self.ended(&l.agent);
         if booked != "gone from herdr" {
@@ -1143,7 +1145,7 @@ impl Host {
             .collect();
 
         if let Some(s) = &server {
-            self.comeback_look(&known, s);
+            self.comeback_look(s);
         }
 
         // The whole reconciliation is one ordered report: absence, detections, downs and shell
@@ -2973,6 +2975,29 @@ mod tests {
             *fake.keys.lock().unwrap(),
             [("w:5".into(), json!(["enter"]))]
         );
+    }
+
+    /// #2459: over a question with the cursor on `Submit` the nudge presses nothing, though the
+    /// screen holds what it would press Enter for.
+    #[tokio::test]
+    async fn a_question_on_submit_is_not_nudged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) =
+            herdr_renamed_then_restarted(dir.path(), "00000000-0000-4000-8000-000000000404").await;
+        *fake.echo.lock().unwrap() = false;
+        *fake.screen.lock().unwrap() =
+            "> queued text\nUNSENT\n  ❯    Submit\n\n  ↑/↓ to navigate · enter to confirm · esc to cancel"
+                .into();
+        let state = host.view().unwrap().state.clone();
+        let cfg = crate::fleet_config::NudgeCfg {
+            kinds: vec!["claude".into()],
+            unsent_hints: vec!["UNSENT".into()],
+        };
+        let mut seen = crate::chores::Seen::default();
+        for _ in 0..3 {
+            crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, Utc::now()).await;
+        }
+        assert!(fake.keys.lock().unwrap().is_empty());
     }
 
     /// #760: a pane that closed and opened a new agent in the same pane id is a new agent.

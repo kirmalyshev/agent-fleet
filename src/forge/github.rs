@@ -3,6 +3,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use std::path::Path;
 use std::process::Output;
 use std::time::Duration;
 
@@ -14,6 +15,57 @@ use answer::answer;
 /// The `gh` to run: what `AGENT_FLEET_GH` names, else `gh` from the PATH.
 pub fn bin() -> String {
     std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into())
+}
+
+/// What to say of `gh`'s sign-in; `None` when it is signed in. `gh auth status` fails alike for a
+/// refused token and for no network, so "not signed in" is said only on proof: no account at
+/// all, or GitHub's own refusal. Nothing `gh` printed is repeated: it names accounts.
+pub(super) fn sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
+    let unchecked = "could not check that `gh` is signed in: run `gh auth status`";
+    let Ok(c) = command(&gh.to_string_lossy(), &["auth", "status"]) else {
+        return Some(unchecked.into());
+    };
+    let Ok(out) = crate::kill::limited_sync(c, limit) else {
+        return Some(unchecked.into());
+    };
+    if out.status.success() {
+        return None;
+    }
+    let said = [out.stdout, out.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    // Another account that works leaves open which of them `gh` uses.
+    let refused = said.contains("not logged into any")
+        || (said.contains("Bad credentials") && !said.contains("Logged in to"));
+    Some(if refused {
+        "`gh` is not signed in: run `gh auth login`".into()
+    } else {
+        unchecked.into()
+    })
+}
+
+/// `gh api repos/<repo>/commits/<sha>/pulls`, counting the closed PRs headed at `sha`.
+pub(super) async fn closed_prs_headed(
+    gh: &str,
+    repo: &str,
+    sha: &str,
+    limit: Duration,
+) -> Result<u32, String> {
+    let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
+    let path = format!("repos/{repo}/commits/{sha}/pulls");
+    let args = ["api", &path, "--jq", &jq];
+    let c = tokio::process::Command::from(command(gh, &args).map_err(|e| format!("{e:#}"))?);
+    let out = crate::kill::limited(c, limit)
+        .await
+        .map_err(|e| format!("gh: {e:#}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("gh: {}", err.lines().next().unwrap_or("failed")));
+    }
+    let count = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "gh: no count")?;
+    Ok(count)
 }
 
 /// `bin args`, the only way a `gh` command is made (`tests/forge_gate.rs`): refused when the

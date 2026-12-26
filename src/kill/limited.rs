@@ -207,22 +207,157 @@ pub async fn limited_in_group(
     run(cmd, limit, false).await
 }
 
-/// SIGKILL to every live descendant of `pid`, found by parent links. A caller-group child has no
-/// group of its own to killpg; its grandchildren would be orphaned (#234).
+/// The bounds of the search for a hook's tree (#2433). The time is long beside one read of the
+/// table: on a loaded machine, where hooks time out, a read takes seconds.
+const ROUNDS: usize = 20;
+const SEARCH: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A process's start as a stepped clock leaves it alone: boot and ticks where the system tells
+/// them, else its own record of the time.
+#[derive(Debug, Clone, PartialEq)]
+enum Start {
+    Boot(crate::platform::BootStart),
+    Clock(chrono::DateTime<chrono::Utc>),
+}
+
+impl Start {
+    fn of(pid: u32) -> Option<Self> {
+        let boot = crate::platform::boot_start(pid).map(Self::Boot);
+        boot.or_else(|| crate::platform::started_exact(pid).map(Self::Clock))
+    }
+
+    /// Whether the table's row is of the process that started then.
+    fn is_of(&self, row: &crate::platform::Proc) -> bool {
+        match self {
+            Self::Boot(boot) => row.start.as_ref() == Some(boot),
+            // The table says it to the second.
+            Self::Clock(at) => row.started.is_some_and(|s| s.timestamp() == at.timestamp()),
+        }
+    }
+
+    /// Whether the two are proven to be of different processes.
+    fn differs(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Boot(a), Self::Boot(b)) => a != b,
+            (Self::Clock(a), Self::Clock(b)) => a != b,
+            _ => false,
+        }
+    }
+}
+
+/// SIGNAL to one pid, never a group. The error number when it was not sent.
+fn send(pid: u32, signal: libc::c_int) -> Result<(), i32> {
+    // SAFETY: kill only sends a signal; `pid` is above 0, so it names one process.
+    match unsafe { libc::kill(pid as libc::pid_t, signal) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+    }
+}
+
+/// Processes held stopped, each with its start where it could be read. Every one gets its
+/// SIGKILL when this goes, however that happens, unless its pid is proven another's by then: one
+/// left stopped would be worse than one missed.
+struct Held {
+    all: Vec<(u32, Option<Start>)>,
+    start: fn(u32) -> Option<Start>,
+}
+
+impl Held {
+    fn new() -> Self {
+        Self {
+            all: Vec::new(),
+            start: Start::of,
+        }
+    }
+
+    /// False when it lives and was not stopped.
+    fn stop(&mut self, pid: u32, started: Option<Start>) -> bool {
+        match send(pid, libc::SIGSTOP) {
+            Ok(()) => {
+                self.all.push((pid, started));
+                true
+            }
+            Err(e) => e == libc::ESRCH,
+        }
+    }
+
+    /// Whether `row` of `pid` is one of them: by the table alone, the system is not asked.
+    fn has(&self, pid: u32, row: &crate::platform::Proc) -> bool {
+        let same = |(p, at): &(u32, Option<Start>)| {
+            *p == pid && at.as_ref().is_none_or(|at| at.is_of(row))
+        };
+        self.all.iter().any(same)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // The last found first: no parent ends while a child of its own is still stopped.
+        for (pid, started) in self.all.iter().rev() {
+            let now = (self.start)(*pid);
+            let another = matches!((started, now), (Some(then), Some(now)) if then.differs(&now));
+            if !another {
+                let _ = send(*pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// SIGKILL to `pid`, a child of this process not yet reaped, and to every live descendant of it,
+/// found by parent links: a caller-group child has no group of its own to killpg, and its
+/// grandchildren would be orphaned (#234). Each is stopped as it is found, so it forks no more,
+/// and the table is read again until it shows nothing new. False when some may live, or that
+/// cannot be told: the bound ended the search, one could not be stopped (another user's, as under
+/// `sudo`), or a table or a start could not be read. What was found is killed all the same.
 /// ponytail: a descendant already reparented to init (double fork) is out of reach.
-fn kill_descendants(pid: u32) {
-    let Ok(t) = super::table() else { return };
-    let mut found = vec![pid];
-    let mut i = 0;
-    while i < found.len() {
-        let parent = found[i];
-        found.extend(t.iter().filter(|(_, p)| p.ppid == parent).map(|(&k, _)| k));
-        i += 1;
+fn kill_descendants(
+    pid: u32,
+    bound: std::time::Duration,
+    mut read: impl FnMut() -> crate::scan::Procs,
+) -> bool {
+    let mut held = Held::new();
+    // Ours and unreaped: the number is its own, whether or not its start can be read.
+    let started = Start::of(pid);
+    let known = started.is_some();
+    let mut all = held.stop(pid, started) && known;
+    let since = std::time::Instant::now();
+    for _ in 0..ROUNDS {
+        let table = read().0;
+        // The child is not reaped: a table without it was not read.
+        if !table.contains_key(&pid) {
+            return false;
+        }
+        let mut found = false;
+        // To the end of this table: a child's child stands anywhere in it.
+        loop {
+            let ours = |pid: &u32| table.get(pid).is_some_and(|row| held.has(*pid, row));
+            let new: Vec<_> = table
+                .iter()
+                .filter(|(k, row)| !row.zombie && !ours(k) && ours(&row.ppid))
+                .collect();
+            let mut stopped = false;
+            for (&k, row) in new {
+                // Asked of the system only here, right before the signal.
+                match Start::of(k).filter(|at| at.is_of(row)) {
+                    Some(at) if held.stop(k, Some(at.clone())) => stopped |= held.has(k, row),
+                    // Gone since the read: nothing to stop.
+                    _ if send(k, 0) == Err(libc::ESRCH) => {}
+                    _ => all = false,
+                }
+            }
+            if !stopped {
+                break;
+            }
+            found = true;
+        }
+        if !found {
+            return all;
+        }
+        if since.elapsed() > bound {
+            break;
+        }
     }
-    for d in found.into_iter().skip(1) {
-        // SAFETY: kill only sends a signal.
-        unsafe { libc::kill(d as i32, libc::SIGKILL) };
-    }
+    false
 }
 
 async fn run(
@@ -260,13 +395,12 @@ async fn run(
         }
         Err(_) => {
             group.fire();
-            if let (false, Some(pid)) = (grouped, pid) {
-                kill_descendants(pid);
-            }
-            let killed = if grouped {
-                "its process group"
-            } else {
-                "the child and its descendants"
+            let killed = match (grouped, pid) {
+                (true, _) => "its process group",
+                (false, Some(pid)) if !kill_descendants(pid, SEARCH, crate::scan::Procs::read) => {
+                    "the child and the descendants it could, maybe not all"
+                }
+                (false, _) => "the child and its descendants",
             };
             Err(TimedOut { limit, killed }.into())
         }
@@ -335,6 +469,149 @@ mod tests {
         .await;
         let pid = std::fs::read_to_string(&mark).unwrap();
         crate::wait_gone(pid.trim().parse().unwrap());
+    }
+
+    /// A script's tree, killed however the test ends: the script, and the pids it listed.
+    struct Hook(std::process::Child, std::path::PathBuf);
+
+    impl Hook {
+        fn listed(&self) -> Vec<u32> {
+            let said = std::fs::read_to_string(&self.1).unwrap_or_default();
+            said.lines().filter_map(|l| l.parse().ok()).collect()
+        }
+    }
+
+    impl Drop for Hook {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            for pid in self.listed() {
+                // SAFETY: kill only sends a signal; the pid is a sleep this test's script started.
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// #2433: runs `script`, in which `GO` blocks until told and `MARK` takes the pid it forks
+    /// then; it is told right after the first read of the process table. Whatever it forked is
+    /// gone when `kill_descendants` returns.
+    fn forks_after_the_first_read(script: &str, wait: u64) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (go, mark) = (dir.path().join("go"), dir.path().join("mark"));
+        let made = std::process::Command::new("mkfifo").arg(&go).status();
+        assert!(made.unwrap().success());
+        let path = dir.path().join("hook.sh");
+        let body = script.replace("GO", &go.display().to_string());
+        crate::write_script(&path, &body.replace("MARK", &mark.display().to_string()));
+        let hook = Hook(std::process::Command::new(&path).spawn().unwrap(), mark);
+        // Time for it to start what it starts before it blocks.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut told = false;
+        // No bound by the clock here: a loaded machine reads the table slowly.
+        let bound = std::time::Duration::from_secs(600);
+        let all = kill_descendants(hook.0.id(), bound, || {
+            let table = crate::scan::Procs::read();
+            if !std::mem::replace(&mut told, true) {
+                // A stopped script reads nothing and cannot fork: refused, or taken by no one.
+                let open = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&go);
+                if let Ok(mut pipe) = open {
+                    std::io::Write::write_all(&mut pipe, b"go\n").unwrap();
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+                    while hook.listed().is_empty() && std::time::Instant::now() < until {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+            table
+        });
+        assert!(told && all);
+        for pid in hook.listed() {
+            crate::wait_gone(pid);
+        }
+    }
+
+    fn sleeper() -> Hook {
+        let child = std::process::Command::new("sleep")
+            .arg("300")
+            .spawn()
+            .unwrap();
+        Hook(child, std::path::PathBuf::new())
+    }
+
+    #[test]
+    fn what_was_stopped_is_killed_though_its_start_cannot_be_read_at_the_end() {
+        let sleeper = sleeper();
+        let pid = sleeper.0.id();
+        let mut held = Held::new();
+        assert!(held.stop(pid, Start::of(pid)));
+        held.start = |_| None;
+        drop(held);
+        crate::wait_gone(pid);
+    }
+
+    #[test]
+    fn a_pid_proven_to_be_another_process_gets_no_signal_at_the_end() {
+        let mut sleeper = sleeper();
+        let pid = sleeper.0.id();
+        let mut held = Held::new();
+        held.all
+            .push((pid, Some(Start::Clock(chrono::DateTime::UNIX_EPOCH))));
+        held.start = |_| Some(Start::Clock(chrono::Utc::now()));
+        drop(held);
+        assert!(sleeper.0.try_wait().unwrap().is_none());
+    }
+
+    /// A row that cannot be matched to a live process stands for any that may not be stopped:
+    /// the answer then says that some may live.
+    #[test]
+    fn a_descendant_that_is_not_stopped_is_said() {
+        let (hook, mut other) = (sleeper(), sleeper());
+        let (root, pid) = (hook.0.id(), other.0.id());
+        let all = kill_descendants(root, std::time::Duration::from_secs(600), || {
+            let row = crate::platform::Proc {
+                ppid: root,
+                ..Default::default()
+            };
+            let mut table = crate::scan::Procs::read();
+            table.0.retain(|&k, _| k == root);
+            table.0.insert(pid, row);
+            table
+        });
+        assert!(!all);
+        assert!(
+            other.0.try_wait().unwrap().is_none(),
+            "unproven, so left alone"
+        );
+    }
+
+    #[test]
+    fn a_table_that_could_not_be_read_is_not_taken_for_a_tree_without_children() {
+        let hook = sleeper();
+        let bound = std::time::Duration::from_secs(600);
+        let all = kill_descendants(hook.0.id(), bound, crate::scan::Procs::default);
+        assert!(!all);
+        crate::wait_gone(hook.0.id());
+    }
+
+    #[test]
+    fn what_the_hooks_shell_forks_after_the_read_does_not_outlive_it() {
+        // Its shell is stopped before the read: the wait is for a fork that cannot come.
+        forks_after_the_first_read(
+            "#!/bin/sh\nread x < GO\nsleep 300 & echo $! > MARK\nwait\n",
+            2,
+        );
+    }
+
+    #[test]
+    fn what_a_child_of_the_hook_forks_after_the_read_does_not_outlive_it() {
+        forks_after_the_first_read(
+            "#!/bin/sh\n(read x < GO; sleep 300 & echo $! > MARK; wait) &\nwait\n",
+            10,
+        );
     }
 
     #[tokio::test]
