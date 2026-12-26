@@ -1423,7 +1423,7 @@ mod tests {
     /// #1498: agents are shown the example the refusal shows.
     #[test]
     fn the_help_and_the_shipped_texts_show_the_context_example() {
-        let help = <crate::cli::Cli as clap::CommandFactory>::command()
+        let help = crate::cli::Cli::command()
             .find_subcommand_mut("ask")
             .unwrap()
             .render_long_help()

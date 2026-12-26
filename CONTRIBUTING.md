@@ -132,6 +132,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/shipped.rs`, `docs/shipped/` | Tells when a machine's `brief.md` or `coordinator.md` is behind (#1469). Change either text and a test asks for its line in the history. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |
+| `src/hub/goals.rs` | What the board shows of goals (#2130): `board.goals` and one goal's page, in the types of `web/src/goals.ts`. It orders and words what `src/state/goals/marks.rs` counts. |
 | `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |
 | `src/hub/phones.rs` | The phones' port (#1853): its own listener, the Noise XK handshake, the carried stream and its limits (docs/PROTOCOL.md, Phones). `src/hub/phones/store.rs`: the hub's key, the paired devices and the pairing code with its transition table. `src/hub/phones/routes.rs`: the routes a paired phone has, and the operator's `/phones/*`. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
@@ -298,7 +299,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
   [docs/GUIDE.md](docs/GUIDE.md#commands) from `agent-fleet --help`.
 - **The board in `web/` is built and committed.** `cargo build` embeds `src/board-next.html` and
   needs no Bun or Node. After a change in `web/`, run `bun install && bun run build && bun run test`
-  there (Bun, the version `web/package.json` names; the tests run on Node 22; the browser tests want
+  there (Bun, the version `web/package.json` names, runs the tests too, and `ON_NODE` in `web/test/shards.ts` takes them back to Node; the browser tests want
   `bun run --bun playwright install chromium` once) and commit the built files with it.
   Never merge those by hand: on a conflict take either side and build again (`agent-fleet
   merge` does this itself for an approved PR whose only conflicts are the files
