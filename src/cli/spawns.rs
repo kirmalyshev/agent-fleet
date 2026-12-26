@@ -702,8 +702,10 @@ pub(crate) async fn spawn(ctx: &Ctx) -> Result<()> {
             "warning: {agent_id} is not named the reviewer of {slug}#{pr}, so its verdict will not count: {e:#}; run `agent-fleet reviewer {slug}#{pr} {agent_id}`"
         );
     }
-    // Queued or failed: the goal is not set, and nothing else would say so.
-    if let (Err(_), Some(g)) = (&waited, &work_goal) {
+    // Queued, failed or not waited for: the goal is not set, and nothing else would say so.
+    if (*no_wait || waited.is_err())
+        && let Some(g) = &work_goal
+    {
         eprintln!(
             "agent-fleet: {g} is not set on {task}; once {agent_id} is up: \
              `agent-fleet task add {task} --to {agent_id} --goal {g}`"
