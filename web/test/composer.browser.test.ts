@@ -9,7 +9,9 @@ import {fakeHub} from './harness.ts';
 
 const seat = {agent: 'agent:studio/acme/coordinator', role: 'root-coordinator', domain: null, host: 'studio', life: 'a', state: 'idle', reason: null};
 let panes = [seat];
-const hub = fakeHub(path => (path === '/board' ? BOARD : path === '/board/panes' ? {panes} : undefined));
+/** `[hub] pane_message_field`, off where a test says nothing else of it (#2093). */
+let hasSetting = true;
+const hub = fakeHub(path => (path === '/board' ? {...BOARD, ...(hasSetting && {pane_message_field: true})} : path === '/board/panes' ? {panes} : undefined));
 
 const DESK = {viewport: {width: 1440, height: 900}};
 const PHONE = {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true};
@@ -22,7 +24,7 @@ type Said = {type: string; n?: number; text?: string; files?: string[]; anyway?:
 type Answer = 'typed' | 'refused' | 'blocked' | 'silent';
 
 /** The panes, with each socket played here. `answer` is what the hub does with a composed message. */
-async function open(page: Page, options: {composes?: boolean; isReadOnly?: boolean; history?: () => string} = {}) {
+async function open(page: Page, options: {composes?: boolean; isReadOnly?: boolean; history?: () => string; newline?: string} = {}) {
   const pane = {
     said: [] as Said[],
     answer: 'typed' as Answer,
@@ -52,6 +54,7 @@ async function open(page: Page, options: {composes?: boolean; isReadOnly?: boole
     if (options.isReadOnly) pane.send({type: 'reads'});
     pane.send({type: 'answers'});
     if (options.composes !== false) pane.send({type: 'composes'});
+    if (options.newline) pane.send({type: 'newline', text: options.newline});
     pane.send(frame('live screen'));
   });
   await page.reload();
@@ -456,4 +459,107 @@ test390('a refused history read does not have the next answer taken for the wron
   await page.clock.runFor(2500);
   await page.keyboard.press('Alt+u');
   await reading(page).waitFor();
+});
+
+/** A page with the fleet's setting at its default. */
+const off = (name: string, at: typeof DESK | typeof PHONE, run: (page: Page) => Promise<void>) =>
+  test(name, () => {
+    hasSetting = false;
+    return hub.open('#tab=kanban&token=good', at, run).finally(() => (hasSetting = true));
+  });
+const terminal = (page: Page) => page.locator('[data-pane]').click();
+const listed = async (page: Page) => {
+  await page.keyboard.press('Alt+/');
+  await page.getByRole('dialog', {name: 'Keyboard shortcuts'}).getByText('Focus the terminal').waitFor();
+  return page.getByText('Focus the composer').count();
+};
+
+off('a computer has no message field by default: no shortcut, no line in the list, and the terminal is taller', DESK, async page => {
+  const pane = await open(page);
+  const height = () => page.locator('[data-pane]').evaluate(node => node.parentElement!.clientHeight);
+  assert.equal(await page.locator('[data-composer]').count(), 0);
+  const without = await height();
+  await terminal(page);
+  await page.keyboard.press('Alt+i');
+  await arrived(pane.said, 1);
+  assert.equal(pane.said[0].text, '\x1bi', 'the chord is the program’s');
+  assert.equal(await listed(page), 0);
+  await page.keyboard.press('Escape');
+  hasSetting = true;
+  await open(page);
+  await field(page).waitFor();
+  assert.ok((await height()) < without);
+  await terminal(page);
+  assert.equal(await listed(page), 1);
+});
+
+off('a phone has the message field with the setting off', PHONE, async page => {
+  await open(page);
+  await field(page).waitFor();
+});
+
+off('a wide touch screen without a mouse has the message field with the setting off', {viewport: {width: 1024, height: 768}, hasTouch: true, isMobile: true}, async page => {
+  await open(page);
+  await field(page).waitFor();
+});
+
+test1440('a message left in a field the setting took away is offered once, to paste with no Enter', async page => {
+  await open(page);
+  await field(page).fill('half a\nthought');
+  hasSetting = false;
+  try {
+    const pane = await open(page);
+    const kept = page.locator('[data-kept]');
+    await kept.getByText('Not sent from the message field: “half a').waitFor();
+    await kept.getByRole('button', {name: 'Paste'}).click();
+    await kept.waitFor({state: 'detached'});
+    assert.deepEqual(pane.said.map(({n, ...rest}) => rest), [{type: 'paste', text: 'half a\rthought'}]);
+    await open(page);
+    assert.equal(await page.locator('[data-kept]').count(), 0);
+  } finally {
+    hasSetting = true;
+  }
+});
+
+test1440('a kept message can be thrown away, and nothing of it goes to the pane', async page => {
+  await open(page);
+  await field(page).fill('never mind');
+  hasSetting = false;
+  try {
+    const pane = await open(page);
+    await page.locator('[data-kept]').getByRole('button', {name: 'Discard'}).click();
+    await page.locator('[data-kept]').waitFor({state: 'detached'});
+    assert.deepEqual(pane.said, []);
+  } finally {
+    hasSetting = true;
+  }
+});
+
+test1440('Shift+Enter in the terminal types what the hub says makes a new line, also from what is read back', async page => {
+  const pane = await open(page, {newline: '\x1b\r'});
+  await terminal(page);
+  await page.keyboard.press('Shift+Enter');
+  await page.keyboard.press('Enter');
+  await arrived(pane.said, 2);
+  assert.deepEqual(pane.said.map(m => m.text), ['\x1b\r', '\r']);
+  await page.keyboard.press('Alt+u');
+  await page.getByText('history line 200').waitFor();
+  await page.locator('[data-read] textarea').focus();
+  await page.keyboard.press('Shift+Enter');
+  await arrived(pane.said, 4);
+  assert.equal(pane.said.at(-1)!.text, '\x1b\r');
+});
+
+test1440('Shift+Enter is the terminal’s own Enter where the hub says nothing of a new line', async page => {
+  const pane = await open(page);
+  await terminal(page);
+  await page.keyboard.press('Shift+Enter');
+  await arrived(pane.said, 1);
+  await page.waitForTimeout(200);
+  assert.deepEqual(pane.said.map(m => m.text), ['\r']);
+});
+
+off('a pane that is only read has the button that attaches, with no message field', DESK, async page => {
+  await open(page, {isReadOnly: true});
+  await page.locator('[data-pane-view]').getByRole('button', {name: 'Add files'}).waitFor();
 });

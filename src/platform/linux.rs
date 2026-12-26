@@ -151,14 +151,15 @@ pub fn cwd(pid: u32) -> Option<String> {
     Some(cwd.to_string_lossy().into_owned())
 }
 
-/// When the terminal on the stdin of `pid` was last read from, which is when something was last
-/// typed into it; `None` when it has none or that cannot be told.
-pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
+/// The terminal on the stdin of `pid`, `None` when it has none or that cannot be told.
+pub fn terminal_of(pid: u32) -> Option<std::path::PathBuf> {
     let tty = std::fs::read_link(format!("/proc/{pid}/fd/0")).ok()?;
-    if !tty.starts_with("/dev/pts") {
-        return None;
-    }
-    std::fs::metadata(tty).ok()?.accessed().ok()
+    tty.starts_with("/dev/pts").then_some(tty)
+}
+
+/// When that terminal was last read from, which is when something was last typed into it.
+pub fn terminal_input(pid: u32) -> Option<std::time::SystemTime> {
+    std::fs::metadata(terminal_of(pid)?).ok()?.accessed().ok()
 }
 
 pub fn environ(pid: u32) -> Option<Vec<u8>> {
