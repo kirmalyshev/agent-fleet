@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{Value, json};
@@ -17,9 +17,9 @@ use crate::event::{
     AskRaised, AskWithdrawn, BlockerRaised, Envelope, Known, Level, MsgSent, TaskAssigned,
 };
 use crate::heavy::Measure;
-use crate::host::Host;
 use crate::host::delivery::dead_letter_id;
 use crate::host::restart::right::Outcome;
+use crate::host::{Host, PublishOutcome};
 use crate::mux::herdr_call;
 use crate::platform::Proc;
 use crate::returns::{Entry, STARTING_AT_MOST, State as Return};
@@ -41,6 +41,18 @@ const TELL_AFTER: TimeDelta = TimeDelta::minutes(15);
 pub(super) struct Waiting {
     pub(super) since: DateTime<Utc>,
     pub(super) why: String,
+}
+
+/// Whether `args` holds `mark` as a word of its own, or after `=`: a path that holds a
+/// session's id, as of a task's output, names no session.
+fn names(args: &str, mark: &str) -> bool {
+    let edge = |c: Option<char>| {
+        c.is_none_or(|c| c.is_whitespace() || matches!(c, '=' | '\'' | '"' | ';' | '\0'))
+    };
+    args.match_indices(mark).any(|(i, _)| {
+        let after = args[i + mark.len()..].chars().next();
+        edge(args[..i].chars().next_back()) && edge(after)
+    })
 }
 
 /// Why `record`'s session may run somewhere, by every process there is. A hit only holds: it
@@ -66,7 +78,7 @@ fn outside(
             && !p.zombie
             && p.args
                 .as_deref()
-                .is_some_and(|args| marks.iter().flatten().any(|m| args.contains(m)))
+                .is_some_and(|args| marks.iter().flatten().any(|m| names(args, m)))
     });
     if let Some((pid, _)) = named {
         return Some(format!(
@@ -85,6 +97,15 @@ fn outside(
                 seen.program
             )
         })
+}
+
+/// Frees the step's one place also when the step panics.
+struct Busy<'a>(&'a AtomicBool);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Host {
@@ -195,13 +216,13 @@ impl Host {
         if self.comeback_busy.swap(true, Ordering::SeqCst) {
             return;
         }
+        let _busy = Busy(&self.comeback_busy);
         if self.comeback_switch() {
             self.comeback_give_back().await;
             self.comeback_next(&measure(), now).await;
         } else {
             self.comeback_list(|l| l.waiting = None);
         }
-        self.comeback_busy.store(false, Ordering::SeqCst);
     }
 
     async fn comeback_next(&self, measure: &Measure, now: DateTime<Utc>) {
@@ -302,7 +323,7 @@ impl Host {
             return false;
         }
         let (pane, made) = match way {
-            Way::NewPane => match self.comeback_pane(state, agent, &record).await {
+            Way::NewPane => match self.comeback_pane(agent, &record).await {
                 Ok((pane, workspace)) => (pane, Some(workspace)),
                 Err(why) => {
                     hold(why);
@@ -364,7 +385,6 @@ impl Host {
     /// A pane in the record's folder, its shell ready: the pane and its workspace.
     async fn comeback_pane(
         &self,
-        state: &State,
         agent: &str,
         record: &Record,
     ) -> Result<(String, String), String> {
@@ -373,6 +393,11 @@ impl Host {
             return Err(format!("its folder {folder} is gone"));
         }
         let name = crate::agent_id::short(agent);
+        let open = herdr_call(&self.cfg.mux, "workspace.list", json!({})).await;
+        let open = open.ok().and_then(|l| l["workspaces"].as_array().cloned());
+        let Some(open) = open else {
+            return Err("the multiplexer does not list its workspaces".into());
+        };
         let asked = json!({ "cwd": folder, "label": name, "focus": false });
         let made = herdr_call(&self.cfg.mux, "workspace.create", asked)
             .await
@@ -383,13 +408,10 @@ impl Host {
         ) else {
             return Err("no pane could be made".into());
         };
-        // herdr may answer with a workspace already open on the folder.
-        let taken = state
-            .agents
-            .iter()
-            .any(|(id, a)| id != agent && a.pane.as_deref() == Some(pane));
-        if taken {
-            return Err(format!("the pane in {folder} is another agent's"));
+        // herdr may answer with a workspace already open on the folder: a person may sit in
+        // it, so nothing is typed there and it is not closed.
+        if open.iter().any(|w| w["workspace_id"] == workspace) {
+            return Err(format!("a workspace is already open on {folder}"));
         }
         if let Err(e) = crate::pane_setup::pane_ready(&self.cfg.mux, pane, name).await {
             self.comeback_close(Some(workspace.to_string())).await;
@@ -427,7 +449,9 @@ impl Host {
             let mut all = true;
             let mut holds = e.holds.clone();
             self.unresolved(&mut holds);
-            for task in &holds.tasks {
+            let fresh = |id: &&String| !e.settled.contains(id);
+            let mut events = Vec::new();
+            for task in holds.tasks.iter().filter(fresh) {
                 let left = state.tasks.get(task).filter(|t| {
                     t.owner().is_none()
                         && !t.state().is_terminal()
@@ -441,9 +465,9 @@ impl Host {
                 });
                 let mut event = self.comeback_event(&list, agent, task, body).task(task);
                 event.re = left.attempt().map(str::to_string);
-                all &= self.publish(event).await;
+                events.push((task, event));
             }
-            for (id, b) in &holds.blockers {
+            for (id, b) in holds.blockers.iter().filter(|(id, _)| fresh(id)) {
                 if state.blockers.contains_key(id) {
                     continue;
                 }
@@ -456,7 +480,10 @@ impl Host {
                     started: None,
                 });
                 let event = self.comeback_event(&list, agent, id, body).task(&b.task);
-                all &= self.publish(event).await;
+                events.push((id, event));
+            }
+            for (id, event) in events {
+                all &= self.comeback_give(agent, e.attempt, id, event).await;
             }
             if all && e.typed {
                 all = self.comeback_turn(&list, agent, &holds.tasks).await;
@@ -465,6 +492,26 @@ impl Host {
                 self.comeback_entry(agent, e.attempt, None, |e| e.gave = true);
             }
         }
+    }
+
+    /// Writes one thing given back. A refusal of the hub is final and said once; only what was
+    /// not written is tried again. Whether it is done with.
+    async fn comeback_give(
+        &self,
+        agent: &str,
+        attempt: u32,
+        what: &str,
+        event: Envelope<Known>,
+    ) -> bool {
+        match self.publish_outcome(event).await {
+            PublishOutcome::Written { .. } => {}
+            PublishOutcome::Refused(why) => {
+                eprintln!("agent-fleet host: {agent} does not get {what} back: {why}");
+            }
+            PublishOutcome::Unwritten(_) => return false,
+        }
+        self.comeback_entry(agent, attempt, None, |e| e.settled.push(what.to_string()));
+        true
     }
 
     /// An event of this list, the same however often it is written.
@@ -513,7 +560,7 @@ impl Host {
                 state
                     .tasks
                     .get(*t)
-                    .is_some_and(|x| !x.state().is_terminal())
+                    .is_some_and(|x| !x.state().is_terminal() && x.owner() == Some(agent))
             })
             .filter(|t| !asked(t) && !blocked(t))
             .map(String::as_str)
@@ -534,7 +581,10 @@ impl Host {
             group: None,
         });
         let event = self.comeback_event(list, agent, "turn", body);
-        self.publish(event).await
+        !matches!(
+            self.publish_outcome(event).await,
+            PublishOutcome::Unwritten(_)
+        )
     }
 
     /// The agents the return does not bring back, into what this pass tells the leads; and a
@@ -545,12 +595,20 @@ impl Host {
         cannot: &mut BTreeMap<String, String>,
     ) {
         let on = self.comeback_switch();
-        let Some(list) = load::<List>(&self.cfg.data_dir, LIST) else {
+        let list = load::<List>(&self.cfg.data_dir, LIST);
+        let open = |e: &Entry| !matches!(e.state, Return::Back | Return::Left(_));
+        // The card this host's list may have now: none without the switch or an open entry.
+        let current = list
+            .as_ref()
+            .filter(|l| on && l.agents.values().any(open))
+            .map(|l| format!("comeback:{}@{}", l.at.timestamp(), self.cfg.host));
+        self.comeback_withdraw(state, current.as_deref()).await;
+        let (Some(list), Some(cause)) = (list, current) else {
             return;
         };
         let now = Utc::now();
         let mut held = Vec::new();
-        for (agent, e) in list.agents.iter().filter(|_| on && list.said) {
+        for (agent, e) in list.agents.iter().filter(|_| list.said) {
             let why = match &e.state {
                 Return::GivenUp(why) => why.clone(),
                 Return::Held(why) if now - list.at >= TELL_AFTER => why.clone(),
@@ -566,27 +624,32 @@ impl Host {
                 format!("not brought back after a crash: {why}"),
             );
         }
-        self.comeback_card(state, &list, held).await;
+        if !held.is_empty() && !list.carded {
+            self.comeback_card(state, cause, held).await;
+        }
+    }
+
+    /// Takes back every open card of this host's returns but `current`: the slow pass leaves
+    /// them alone, so nothing else does.
+    async fn comeback_withdraw(&self, state: &State, current: Option<&str>) {
+        let mine = format!("@{}", self.cfg.host);
+        let stale = state.asks.iter().filter(|(_, a)| {
+            a.open().and_then(|a| a.cause.as_deref()).is_some_and(|c| {
+                c.starts_with("comeback:") && c.ends_with(&mine) && Some(c) != current
+            })
+        });
+        for (id, _) in stale {
+            let body = Known::AskWithdrawn(AskWithdrawn {
+                answer: None,
+                reason: "that return after a crash is over".into(),
+            });
+            self.publish(self.presence(body).re(id)).await;
+        }
     }
 
     /// One card for a crash, by the host's own way for what only a person can clear, while some
     /// are not brought back and neither the coordinator nor a lead of theirs is up to hear it.
-    async fn comeback_card(&self, state: &State, list: &List, held: Vec<(String, String)>) {
-        let cause = format!("comeback:{}@{}", list.at.timestamp(), self.cfg.host);
-        let open = state.asks.iter().find(|(_, a)| {
-            a.open()
-                .is_some_and(|a| a.cause.as_deref() == Some(cause.as_str()))
-        });
-        if held.is_empty() {
-            if let Some((id, _)) = open {
-                let body = Known::AskWithdrawn(AskWithdrawn {
-                    answer: None,
-                    reason: "nobody waits to come back any more".into(),
-                });
-                self.publish(self.presence(body).re(id)).await;
-            }
-            return;
-        }
+    async fn comeback_card(&self, state: &State, cause: String, held: Vec<(String, String)>) {
         let root_up = state
             .roles
             .iter()
@@ -596,7 +659,7 @@ impl Host {
                 let leads = self.at_shell_leads(agent);
                 leads.iter().any(|l| state.agents.contains_key(l))
             });
-        if list.carded || heard {
+        if heard {
             return;
         }
         let lines: Vec<String> = held
@@ -624,7 +687,8 @@ impl Host {
             context: Some(lines.join("\n")),
             cause: Some(cause),
         });
-        if self.publish(self.presence(card)).await {
+        let sent = self.publish_outcome(self.presence(card)).await;
+        if !matches!(sent, PublishOutcome::Unwritten(_)) {
             self.comeback_list(|l| l.carded = true);
         }
     }
@@ -661,6 +725,12 @@ mod tests {
         };
         // Resumed by hand or by the multiplexer: it names the session.
         assert!(found("claude --resume sess-old", None).is_some());
+        assert!(found("claude --resume=sess-old", None).is_some());
+        assert!(found("sh -c 'claude --resume sess-old; :'", None).is_some());
+        // A path that holds the id is no name of the session.
+        let path = "zsh -c tail -f /tmp/claude-1/sess-old/tasks/a.output";
+        assert_eq!(found(path, None), None);
+        assert_eq!(found("claude --resume sess-older", None), None);
         // After `/clear` it names the old or no id; started new, none: the settings file.
         assert!(found("claude --settings /s/fleet-settings.json", None).is_some());
         assert_eq!(

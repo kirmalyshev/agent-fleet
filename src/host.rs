@@ -910,13 +910,13 @@ impl Host {
         (agent.host == self.cfg.host).then(|| view.state.session_of(coord))?
     }
 
-    /// The replica as one (events, state) snapshot. The first call folds the whole log; each
-    /// later call reads only the rows that arrived since — the loops never scan the table again.
     /// Whether this host is caught up with the hub and follows its log now.
     pub(crate) fn following_hub(&self) -> bool {
         self.stream.lock().unwrap().is_some()
     }
 
+    /// The replica as one (events, state) snapshot. The first call folds the whole log; each
+    /// later call reads only the rows that arrived since — the loops never scan the table again.
     pub(crate) fn view(&self) -> Result<Arc<View>> {
         let mut cur = self.view.lock().unwrap();
         let refused = {

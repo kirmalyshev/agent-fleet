@@ -863,6 +863,10 @@ mod tests {
         /// Started outside the pane at the first line typed into the shell, naming this.
         survivor: Option<String>,
         survived: Option<std::process::Child>,
+        /// The multiplexer has no pane "w:1" any more.
+        pane_gone: bool,
+        /// The workspaces closed.
+        closed: Vec<String>,
         /// The hub the host writes to; none answers without it.
         hub: Option<String>,
         gets: u32,
@@ -1077,7 +1081,19 @@ mod tests {
                     }
                     json!({})
                 }
-                "pane.send_keys" | "pane.wait_for_output" | "pane.get" => json!({}),
+                "pane.send_keys" | "pane.wait_for_output" => json!({}),
+                "pane.get" if self.pane_gone => return Err("pane_not_found"),
+                "pane.get" => json!({}),
+                // The workspace of the folder is open already, and `create` answers with it.
+                "workspace.list" => json!({ "workspaces": [{ "workspace_id": "w9" }] }),
+                "workspace.create" => json!({
+                    "workspace": { "workspace_id": "w9" }, "root_pane": { "pane_id": "w9:1" },
+                }),
+                "workspace.close" => {
+                    let id = p["workspace_id"].as_str().unwrap_or_default();
+                    self.closed.push(id.to_string());
+                    json!({})
+                }
                 "agent.list" => json!({ "agents": [self.agent()] }),
                 // Refused, not silence: a new call of the host fails its test at once.
                 _ => return Err("unknown_method"),
@@ -1189,6 +1205,8 @@ mod tests {
             survivor: None,
             survived: None,
             hub: None,
+            pane_gone: false,
+            closed: Vec::new(),
             gets: 0,
             stays: false,
             dialog: false,
@@ -1796,10 +1814,12 @@ mod tests {
             "agent": AGENT, "reason": "gone from herdr" } });
         put(down).await;
         put(up).await;
+        let settled = |f: &Fx| on_list(f)["agents"][AGENT]["settled"].clone();
 
         step(&f).await;
         step(&f).await;
         assert_eq!(on_list(&f)["agents"][AGENT]["gave"], true);
+        assert_eq!(settled(&f), json!([task, "gone"]));
         let log = f.host.client.events_after(None).await.unwrap();
         let is =
             |e: &crate::event::Event, kind: &str| serde_json::to_value(e).unwrap()["type"] == kind;
@@ -1810,6 +1830,63 @@ mod tests {
         assert_eq!(again.unwrap().re.as_deref(), Some(first.as_str()));
         // A blocker waits on it, so it stands quietly.
         assert_eq!(count("msg.sent"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_already_open_on_the_folder_is_not_typed_into_or_closed() {
+        let (f, _repo, _) = listed(|f| f.pane_gone = true, json!({})).await;
+        step(&f).await;
+        let e = on_list(&f)["agents"][AGENT].clone();
+        assert_eq!(e["state"]["name"], "held", "{e}");
+        assert!(
+            e["state"]["why"].as_str().unwrap().contains("already open"),
+            "{e}"
+        );
+        let fake = f.fake.lock().unwrap();
+        assert!(fake.lines.is_empty() && fake.closed.is_empty() && fake.starts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_card_stays_while_an_entry_is_open_and_goes_with_its_list() {
+        let given_up = json!({ "state": { "name": "given_up", "why": "w" } });
+        let (f, _repo, _) = listed(|_| {}, given_up).await;
+        let cards = |f: &Fx| {
+            let view = f.host.view().unwrap();
+            let open = view.state.asks.values().filter(|a| a.open().is_some());
+            open.count()
+        };
+        let pass = async |f: &Fx| {
+            let state = f.host.view().unwrap().state.clone();
+            f.host
+                .comeback_unreturned(&state, &mut Default::default())
+                .await;
+        };
+        let write = |f: &Fx, list: &Value| {
+            std::fs::write(f.host.cfg.data_dir.join("return.json"), list.to_string()).unwrap();
+        };
+        pass(&f).await;
+        pass(&f).await;
+        assert_eq!(cards(&f), 1);
+        // Between two holds nobody is named, and it stays.
+        let mut list = on_list(&f);
+        list["agents"][AGENT]["state"] = json!({ "name": "wanted" });
+        write(&f, &list);
+        pass(&f).await;
+        assert_eq!(cards(&f), 1);
+        // Another crash makes another list: the old card goes.
+        list["at"] = json!(chrono::Utc::now() - chrono::Duration::hours(1));
+        list["carded"] = json!(false);
+        write(&f, &list);
+        pass(&f).await;
+        assert_eq!(cards(&f), 0);
+        list["agents"][AGENT]["state"] = json!({ "name": "given_up", "why": "w" });
+        write(&f, &list);
+        pass(&f).await;
+        assert_eq!(cards(&f), 1);
+        list["agents"][AGENT]["state"] = json!({ "name": "back" });
+        write(&f, &list);
+        pass(&f).await;
+        assert_eq!(cards(&f), 0);
     }
 
     #[tokio::test]
