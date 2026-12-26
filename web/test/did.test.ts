@@ -48,3 +48,9 @@ test('past sixty days the columns are weeks, and every merge is in one', () => {
   assert.equal(all.columns.reduce((n, c) => n + c.total, 0), all.merged);
   assert.deepEqual([48, 360].map(minutes), ['48 min', '6 h']);
 });
+
+test("the operator's questions are those answered and taken back, and this week is set against the one before", () => {
+  const all = didOf(didOfDays(90), '7').answers!;
+  assert.deepEqual([all.answered, all.back, all.open, all.week, all.before], [21, 3, 2, 3, 2]);
+  assert.equal(didOf({...did, answers: undefined}, 'all').answers, null);
+});

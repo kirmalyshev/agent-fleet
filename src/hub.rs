@@ -80,6 +80,8 @@ pub struct Hub {
     stats_gate: StatsGate,
     /// The `/flow` answer, folded once at a time and served again for `FLOW_FRESH`.
     flow_gate: StatsGate,
+    /// The records `/assess` serves, read once at a time and kept for `ASSESS_FRESH`.
+    assess_gate: AssessGate,
     /// The freed-space tally and the log position it has read to (#1715): each `/disk` answer
     /// adds only what the log got since.
     freed: Arc<tokio::sync::Mutex<(crate::freed::Tally, i64)>>,
@@ -102,6 +104,8 @@ type StatsGate = Arc<tokio::sync::Mutex<Option<(Instant, i64, Arc<Value>)>>>;
 /// answer is never older than one poll.
 /// How long a `/flow` answer is served again (the log fold behind it is not cheap).
 const FLOW_FRESH: Duration = Duration::from_secs(60);
+const ASSESS_FRESH: Duration = Duration::from_secs(300);
+type AssessGate = Arc<tokio::sync::Mutex<Option<(Instant, Arc<Vec<crate::assess::Record>>)>>>;
 const STATS_FRESH: Duration = Duration::from_secs(25);
 
 /// The longest question `agent-fleet ask` raises (#1415): facts go in `--context`, choices in
@@ -360,6 +364,7 @@ impl Hub {
             db,
             stats_gate: Arc::new(tokio::sync::Mutex::new(None)),
             flow_gate: Arc::new(tokio::sync::Mutex::new(None)),
+            assess_gate: AssessGate::default(),
             freed: Default::default(),
             did: Default::default(),
             stats_folds: 0,
@@ -682,6 +687,16 @@ impl Hub {
                 _ => {}
             }
         }
+        // Another agent's word for the operator's does not close a card that needs a press
+        // (#2173). Without an answer a stale one is still withdrawn.
+        if let (Known::AskWithdrawn(d), Some(ask)) = (&e.body, &e.re)
+            && d.answer.is_some()
+            && self.state.needs_press(&e.actor.id, ask)
+        {
+            return Err(Reject::Forbidden(format!(
+                "{ask} {WAITS_FOR_PRESS}: a chat answer written by another agent does not close a card that has a command to run, comes from a host, or names a rule of merge approval, deploy, money, deleting, sending outside, access or login, personal or customer data, fleet settings or guards, an unknown rule or none"
+            )));
+        }
         // A card answered in chat: each question it passed on hears that answer (#1750), and so
         // does the agent that raised it, when someone else wrote it down (#2173).
         if let (Known::AskWithdrawn(d), Some(card)) = (&e.body, &e.re)
@@ -708,9 +723,11 @@ impl Hub {
                 _ => None,
             };
             if let Some(a) = raised
-                && a.by != by
+                && self.state.current(&a.by) != self.state.current(by)
                 && a.by.starts_with("agent:")
-                && !hear.iter().any(|(_, q, _)| q.by == a.by)
+                && !hear
+                    .iter()
+                    .any(|(_, q, _)| self.state.current(&q.by) == self.state.current(&a.by))
             {
                 hear.push((card, a, "card"));
             }
@@ -1353,8 +1370,7 @@ impl Hub {
         events.into_iter().map(checked).collect()
     }
 
-    /// Appends an answer's events together: the log has the answer and its tell, or neither.
-    /// Appends `events` in one transaction and folds them.
+    /// Appends `events` in one transaction and folds them: the log has all of them or none.
     fn append_all(&mut self, events: Vec<event::Event>) -> Result<Accepted, Reject> {
         self.store
             .bulk(&events)
@@ -1623,6 +1639,9 @@ async fn send_due_forever(hub: Shared) {
         tokio::time::sleep(if all { SEND_POLL } else { SEND_RETRY }).await;
     }
 }
+
+/// What the refusal of a chat answer says (#2173); `ask withdraw` adds the way on to it.
+pub(crate) const WAITS_FOR_PRESS: &str = "waits for a press on the board";
 
 /// What `Hub::hold` did. `hold` is `None` only when the answer in force already says the same.
 #[derive(Debug, PartialEq)]
@@ -2080,7 +2099,9 @@ pub async fn serve(
     );
     // A supervisor's short PATH has no gh, and every verdict is then refused (#634): say so at start.
     let gh = crate::gh::bin();
-    if let Err(e) = std::process::Command::new(&gh).arg("--version").output() {
+    if !crate::forge::no_connected_repo_on_github()
+        && let Err(e) = crate::gh::command(&gh, &["--version"]).and_then(|mut c| Ok(c.output()?))
+    {
         eprintln!(
             "agent-fleet hub: cannot run {gh}: {e}; verdicts will be refused. Set PATH in the hub's service file"
         );
@@ -2252,6 +2273,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/state", get(get_state))
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
+        .route("/assess", get(get_assess))
         .route("/disk", get(get_disk))
         .route("/did", get(get_did))
         .route("/kept", get(get_kept))
@@ -2373,8 +2395,9 @@ async fn board_term(headers: HeaderMap) -> Response {
 }
 
 /// The board page loads nothing from elsewhere, runs only its own inline script, and is never
-/// framed by another page. Its fonts are inlined, hence `font-src data:`.
-const BOARD_CSP: &str = "default-src 'self'; font-src data:; img-src 'self' blob: data:; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// framed by another page. Its fonts are inlined, hence `font-src data:`. A file of its own, with
+/// no newline at its end (a header value with one is refused): the web tests read it too.
+const BOARD_CSP: &str = include_str!("board-csp.txt");
 
 /// One state of the board, built for whoever asks for it.
 struct Built {
@@ -3292,6 +3315,52 @@ async fn get_flow(AxState(hub): AxState<Shared>) -> Response {
     }
 }
 
+#[derive(Deserialize)]
+struct OfRepo {
+    repo: Option<String>,
+}
+
+/// The finished tasks of the whole log, as `assess` reads them; with `repo`, only that
+/// repository's, so that no other's titles leave with them.
+async fn get_assess(AxState(hub): AxState<Shared>, Query(q): Query<OfRepo>) -> Response {
+    let gate = hub.lock().unwrap().assess_gate.clone();
+    let last = gate.lock_owned().await;
+    let kept = last
+        .as_ref()
+        .filter(|(at, _)| at.elapsed() < ASSESS_FRESH)
+        .map(|(_, records)| records.clone());
+    let records = match kept {
+        Some(records) => Ok(records),
+        None => tokio::task::spawn_blocking(move || {
+            let mut last = last;
+            let db = hub.lock().unwrap().db.clone();
+            let read = |s: &Store| s.of_types(&crate::assess::TYPES, 0, "", usize::MAX);
+            let events = match db {
+                Some(db) => read(&Store::open_readonly(&db)?)?,
+                None => read(&hub.lock().unwrap().store)?,
+            };
+            let events: Vec<_> = events.into_iter().map(|(_, e)| e).collect();
+            let records = Arc::new(crate::assess::records(&events));
+            *last = Some((Instant::now(), records.clone()));
+            Ok::<_, anyhow::Error>(records)
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r),
+    };
+    match records {
+        Ok(records) => {
+            let repo = q.repo.map(|r| r.to_lowercase());
+            let of: Vec<_> = records
+                .iter()
+                .filter(|r| repo.as_ref().is_none_or(|x| &r.scope == x))
+                .collect();
+            Json(of).into_response()
+        }
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// The backlog after the cursor, then live events. Subscribing and reading the backlog happen
 /// under the hub lock, so nothing is missed or sent twice between the two.
 async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Response {
@@ -3324,6 +3393,15 @@ const BOARD_TERM: &str = include_str!("board-term.js");
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_pages_policy_file_is_one_line_with_no_newline() {
+        assert!(!super::BOARD_CSP.is_empty());
+        assert!(
+            !super::BOARD_CSP.contains(['\r', '\n']),
+            "src/board-csp.txt is sent as a header value: take the newline out"
+        );
+    }
+
     use crate::follow::{Follow, FollowEvent, Now};
     #[tokio::test]
     async fn a_file_replaced_again_while_it_was_being_checked_is_checked_again_before_the_exec() {
@@ -5124,6 +5202,51 @@ mod tests {
         .into_event()
     }
 
+    /// #2198: `/assess?repo=` sends that repository's titles and no other's.
+    #[tokio::test]
+    async fn assess_gives_one_repository_its_own_tasks_alone() {
+        let store = Store::memory().unwrap();
+        let mut events = vec![];
+        for (task, project) in [("task:p/1", "o/a"), ("task:p/2", "o/b")] {
+            let title = format!("a title of {project}");
+            let created = TaskCreated { title, url: None };
+            let assigned = TaskAssigned {
+                agent: "agent:h/s/a".into(),
+                lead: None,
+                expect: None,
+            };
+            let done = TaskStateChanged {
+                state: TaskState::Completed,
+            };
+            for body in [
+                Known::TaskCreated(created),
+                Known::TaskAssigned(assigned),
+                Known::TaskState(done),
+            ] {
+                let e = Envelope::new(agent("agent:h/s/a"), project, body).task(task);
+                events.push(e.into_event());
+            }
+        }
+        store.bulk(&events).unwrap();
+        let app = router(Hub::new(store).unwrap(), "tok".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let get = |query: &'static str| {
+            let url = format!("{base}/assess{query}");
+            async move {
+                let r = reqwest::Client::new().get(url).bearer_auth("tok").send();
+                r.await.unwrap().text().await.unwrap()
+            }
+        };
+        let one = get("?repo=O/A").await;
+        assert!(
+            one.contains("a title of o/a") && !one.contains("o/b"),
+            "{one}"
+        );
+        assert!(get("").await.contains("a title of o/b"));
+    }
+
     /// #774: `/stats` folds the whole log; on a fleet's log that is seconds, all of it spent
     /// holding the hub lock if the fold reads the live store. A board poll must not wait on it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6065,7 +6188,7 @@ console.log("ok");
                 homebrew: false,
                 ts: now,
                 started: Some(now),
-                programs: None,
+                programs: Vec::new(),
             },
         );
         let role = |level| crate::state::Role {
@@ -6864,7 +6987,10 @@ console.log("ok");
         }
         let raise = |h: &mut Hub, question: &str| {
             let body = Known::AskRaised(
-                serde_json::from_value(serde_json::json!({ "question": question })).unwrap(),
+                serde_json::from_value(
+                    serde_json::json!({ "question": question, "rule": "product choice" }),
+                )
+                .unwrap(),
             );
             let e = Envelope::new(agent(lead), "p", body).task("task:p/1");
             h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
@@ -6898,6 +7024,152 @@ console.log("ok");
         let stale = raise(&mut h, "stale?");
         close(&mut h, root, &stale, None);
         assert!(told(&h, &stale).is_empty());
+    }
+
+    /// #2173: a chat answer the coordinator writes down closes no card that needs a press.
+    #[test]
+    fn a_chat_answer_closes_no_other_agents_card_that_needs_a_press() {
+        let (root, lead) = ("agent:h/s/root", "agent:h/s/lead");
+        let mut h = hub();
+        for (who, level, under) in [
+            (root, Level::RootCoordinator, None),
+            (lead, Level::DomainLead, Some(root)),
+        ] {
+            let role = Known::AgentRole(AgentRole {
+                agent: who.into(),
+                level: Some(level),
+                lead: under.map(Into::into),
+                domain: None,
+            });
+            h.submit(&serde_json::to_value(Envelope::new(agent(who), "p", role)).unwrap())
+                .unwrap();
+        }
+        let raise = |h: &mut Hub, who: &str, card: serde_json::Value| {
+            let body = Known::AskRaised(serde_json::from_value(card).unwrap());
+            let e = Envelope::new(agent(who), "p", body).task("task:p/1");
+            h.submit(&serde_json::to_value(e).unwrap()).unwrap().id
+        };
+        let close = |h: &mut Hub, who: &str, id: &str, answer: Option<&str>| {
+            let body = Known::AskWithdrawn(AskWithdrawn {
+                answer: answer.map(Into::into),
+                reason: "r".into(),
+            });
+            let e = Envelope::new(agent(who), "p", body).re(id);
+            h.submit(&serde_json::to_value(e).unwrap())
+        };
+        let card = |rule: Option<&str>, context: Option<&str>| serde_json::json!({ "question": "q", "rule": rule, "context": context });
+        for waits in [
+            card(Some("merge approval"), None),
+            card(Some("deploy or shared environment"), None),
+            card(Some("money"), None),
+            card(Some("deleting or irreversible"), None),
+            card(Some("sending or publishing outside"), None),
+            card(Some("access or login"), None),
+            card(Some("personal or customer data"), None),
+            card(Some("fleet settings or guards"), None),
+            card(Some("a rule of my own"), None),
+            card(None, None),
+            card(Some("product choice"), Some("facts\n$ h: rm x")),
+        ] {
+            let id = raise(&mut h, lead, waits.clone());
+            let Err(Reject::Forbidden(why)) = close(&mut h, root, &id, Some("yes")) else {
+                panic!("closed: {waits}");
+            };
+            assert!(why.contains("waits for a press on the board"), "{why}");
+            // A stale one is still withdrawn, with no answer.
+            close(&mut h, root, &id, None).unwrap();
+        }
+        // A card under another rule, an agent's own, and a question that waits on an agent.
+        let id = raise(&mut h, lead, card(Some("product choice"), None));
+        close(&mut h, root, &id, Some("yes")).unwrap();
+        let own = raise(&mut h, lead, card(Some("money"), None));
+        close(&mut h, lead, &own, Some("yes")).unwrap();
+        let worker = "agent:h/s/worker";
+        let q = serde_json::json!({ "question": "q", "addressee": root });
+        let id = raise(&mut h, worker, q);
+        let up = Known::AgentUp(event::AgentUp {
+            agent: root.into(),
+            host: "h".into(),
+            kind: None,
+            state: event::AgentState::Idle,
+            pane: None,
+        });
+        assert!(h.state.needs_press(root, &id), "nobody up: the operator's");
+        let host = || event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let up = Envelope::new(host(), "p", up);
+        h.submit(&serde_json::to_value(up).unwrap()).unwrap();
+        close(&mut h, root, &id, Some("yes")).unwrap();
+        // A question passed on is judged by the card that carries it.
+        let q = serde_json::json!({ "question": "q", "addressee": lead });
+        let q = raise(&mut h, worker, q);
+        let carries = serde_json::json!({ "question": "q", "rule": "money", "passes": [&q] });
+        raise(&mut h, lead, carries);
+        assert!(matches!(
+            close(&mut h, root, &q, Some("yes")),
+            Err(Reject::Forbidden(_))
+        ));
+        // A host's card, whatever it names.
+        let e = Envelope::new(
+            host(),
+            "p",
+            Known::AskRaised(serde_json::from_value(card(Some("product choice"), None)).unwrap()),
+        )
+        .task("task:p/1");
+        let id = h.submit(&serde_json::to_value(e).unwrap()).unwrap().id;
+        assert!(matches!(
+            close(&mut h, root, &id, Some("yes")),
+            Err(Reject::Forbidden(_))
+        ));
+    }
+
+    /// #2173: a renamed agent's own card stays its own.
+    #[test]
+    fn a_renamed_agent_still_closes_its_own_card_with_an_answer() {
+        let (old, new) = ("agent:h/s/w1", "agent:h/s/lead2");
+        let mut h = hub();
+        let host = || event::Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let up = Known::AgentUp(event::AgentUp {
+            agent: old.into(),
+            host: "h".into(),
+            kind: None,
+            state: event::AgentState::Idle,
+            pane: Some("p".into()),
+        });
+        h.submit(&serde_json::to_value(Envelope::new(host(), "p", up)).unwrap())
+            .unwrap();
+        let body = Known::AskRaised(
+            serde_json::from_value(serde_json::json!({ "question": "q", "rule": "money" }))
+                .unwrap(),
+        );
+        let card = Envelope::new(agent(old), "p", body).task("task:p/1");
+        let card = h.submit(&serde_json::to_value(card).unwrap()).unwrap().id;
+        let renamed = Known::AgentRenamed(event::AgentRenamed {
+            agent: new.into(),
+            pane: "p".into(),
+            from: Some(old.into()),
+            rule: "rename".into(),
+            prev: None,
+        });
+        h.state.follows_renames("h");
+        let renamed = Envelope::new(agent(old), "p", renamed);
+        h.submit(&serde_json::to_value(renamed).unwrap()).unwrap();
+        assert_eq!(h.state.current(old), new, "renamed");
+        assert!(!h.state.needs_press(new, &card));
+        assert!(!h.state.needs_press(old, &card));
+        assert!(h.state.needs_press("agent:h/s/other", &card));
+        let body = Known::AskWithdrawn(AskWithdrawn {
+            answer: Some("yes".into()),
+            reason: "r".into(),
+        });
+        let e = Envelope::new(agent(new), "p", body).re(&card);
+        h.submit(&serde_json::to_value(e).unwrap()).unwrap();
+        assert!(h.state.mail.values().all(|m| m.msg.reference != card));
     }
 
     /// An `ask.withdrawn` of `ask` written by `actor`.
