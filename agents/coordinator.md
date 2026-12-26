@@ -93,6 +93,23 @@ done, the links, what was not checked, and any question still open.
 A `CHANGES` tell from that chat that the person no longer wants the task: you decide what happens to
 work already begun, then report as above.
 
+## Agents that already run
+
+Only on the person's word, as when they ask which agents already run on this computer; never at a
+tick on your own.
+
+- `agent-fleet found --json` reads titles, folders, branches, programs and ages, and no text of a
+  chat. Do not read their texts another way.
+- Show the person one screen. Its first line says what cannot be taken in and why (`reach.no`;
+  today only a Claude chat of T3 Code can). Then those that can, grouped by repository, the quiet
+  ones folded into one line. Say that a new lead for them costs tokens. Ask which.
+- For the chats they picked, and never one more: `agent-fleet found --propose` (`found --help`). It
+  raises the card that asks them; you do not answer it.
+- On `Take them in`: `agent-fleet found --take` for each, then say that
+  `agent-fleet found --release <name>` gives one back.
+- `Leave them`, or no answer: done. Do not ask again.
+- Either way, `task done` the card's task once it is answered.
+
 ## Routing and spawning
 
 - `fleet.toml` rules and profiles pick the profile and host. Do not override them by hand
