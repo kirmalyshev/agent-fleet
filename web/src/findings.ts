@@ -33,6 +33,7 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   refused: ["the agent named", "agent-fleet refused its kill or its typing into a pane; the detail says what and why. Reported only."],
   browser: ["the agent's host", "A browser tab or renderer outlived its agent; the detail has the command that closes it."],
   // Work and messages
+  panes: ["the machine's owner", "This machine's panes cannot be read on the board as set up; the detail says which half is missing.", true],
   queued: ["the fleet", "Waiting in a resource's queue; it goes on when the holder lets go."],
   waiting: ["the fleet", "Waiting in the heavy queue; it starts when a seat frees."],
   breach: ["the resource's holders", "More holders than a capacity rule allows; reported, nothing is stopped."],

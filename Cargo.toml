@@ -10,6 +10,8 @@ keywords = ["agents", "ai", "coding-agents", "herdr", "event-sourcing"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
+# The host dials the hub for its panes (#2500).
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
@@ -39,6 +41,5 @@ qrcode = { version = "0.15.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # The pane view's WebSocket client (#1397): the one axum's `ws` already builds.
-tokio-tungstenite = "0.29"
 # Paused-clock tests (`start_paused`, `time::advance`): exact on a loaded machine (#1246).
 tokio = { version = "1", features = ["test-util"] }

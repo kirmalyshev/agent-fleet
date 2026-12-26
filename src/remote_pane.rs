@@ -1,0 +1,173 @@
+//! The pane of an agent on another machine than the hub's (#2500): what the hub and that
+//! machine's host share. The host dials, the hub relays, and nothing on this road types.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::OnceCell;
+
+use crate::mux::Panes;
+use crate::mux::view::{View, orca_panes};
+
+/// The longest one message of a view may be: a frame or a whole screen.
+pub(crate) const MAX_MESSAGE: usize = 4 << 20;
+/// The views one host shows at once.
+pub(crate) const MAX_VIEWS: usize = 4;
+/// Beside the hub's token table: the `panes:<host> <token>` lines. No older hub reads it.
+pub(crate) const TOKENS: &str = "pane-tokens";
+/// In the host's config folder. No older host reads either.
+pub(crate) const TOKEN: &str = "pane-token";
+pub(crate) const SETTING: &str = "panes.toml";
+/// In the host's data dir: how its connection to the hub stands, for `doctor`.
+pub(crate) const LINK: &str = "panes-link";
+pub(crate) const CONNECTED: &str = "connected";
+
+/// What the hub asks of a host: never a pane id, never a command.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Open {
+    pub(crate) view: String,
+    pub(crate) agent: String,
+    pub(crate) life: String,
+}
+
+#[derive(Deserialize)]
+struct Setting {
+    remote: Option<String>,
+}
+
+/// Whether the machine's owner lets its panes be read. No file says no.
+pub(crate) fn reading(config_dir: &Path) -> Result<bool> {
+    let file = config_dir.join(SETTING);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+    };
+    let said: Setting = toml::from_str(&text).with_context(|| file.display().to_string())?;
+    match said.remote.as_deref() {
+        None | Some("off") => Ok(false),
+        Some("read") => Ok(true),
+        Some(other) => anyhow::bail!(
+            "{}: remote = {other:?}; this release knows \"off\" and \"read\"",
+            file.display()
+        ),
+    }
+}
+
+pub(crate) fn token(config_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(config_dir.join(TOKEN)).ok()?;
+    Some(text.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// `agent-fleet panes on <token file>`, or `off` without one.
+pub(crate) fn turn(config_dir: &Path, token_file: Option<&Path>) -> Result<()> {
+    let say = match token_file {
+        Some(from) => {
+            let token = std::fs::read_to_string(from)
+                .with_context(|| format!("read {}", from.display()))?;
+            anyhow::ensure!(!token.trim().is_empty(), "{} is empty", from.display());
+            crate::files::write_private(config_dir, TOKEN, token.trim().as_bytes())?;
+            "read"
+        }
+        None => "off",
+    };
+    let text = format!("remote = \"{say}\"\n");
+    crate::files::write_private(config_dir, SETTING, text.as_bytes())?;
+    Ok(())
+}
+
+/// What is missing for this machine's panes to be read on the board; nothing when nobody began.
+pub(crate) fn missing(config_dir: &Path, data_dir: &Path) -> Vec<String> {
+    let reads = reading(config_dir);
+    let has_token = token(config_dir).is_some();
+    let on = "`agent-fleet panes on <token file>`";
+    match reads {
+        Err(e) => vec![format!("{e:#}")],
+        Ok(false) if !has_token || config_dir.join(SETTING).exists() => Vec::new(),
+        Ok(false) => vec![format!(
+            "a pane token is there and reading is not turned on: {on}"
+        )],
+        Ok(true) if !has_token => vec![format!(
+            "reading is on and there is no pane token: on the hub's machine `agent-fleet \
+             mint-token panes:<this host> --out <file>`, then {on} here"
+        )],
+        Ok(true) => match std::fs::read_to_string(data_dir.join(LINK)) {
+            Ok(l) if l.trim() == CONNECTED => Vec::new(),
+            Ok(l) => vec![format!(
+                "reading is on and the hub sees no socket: {}",
+                l.trim()
+            )],
+            Err(_) => vec![
+                "reading is on and this machine's host has not connected: \
+                            restart it on this release"
+                    .into(),
+            ],
+        },
+    }
+}
+
+/// Orca's terminals, read once however many panes are in them, and only when one is.
+pub(crate) type OrcaPanes = OnceCell<Result<Panes, String>>;
+
+/// The programs that show panes here, and the fleet whose tmux server may be shown.
+pub(crate) struct Muxes<'a> {
+    pub(crate) herdr: &'a str,
+    pub(crate) orca: &'a str,
+    pub(crate) fleet: Option<&'a str>,
+}
+
+/// The terminal of the agent `name` in `session`, proved by its pane. A tmux pane id is `%N` and
+/// an Orca terminal handle `term_…`, which no herdr pane id is.
+pub(crate) async fn find(
+    muxes: &Muxes<'_>,
+    session: &str,
+    name: &str,
+    pane: &str,
+    sessions: &Result<BTreeMap<String, PathBuf>, String>,
+    orca: &OrcaPanes,
+) -> Result<View, String> {
+    if pane.starts_with('%') {
+        let fleet = muxes
+            .fleet
+            .ok_or("this hub has no instance, so no tmux server")?;
+        return View::tmux(fleet, session, pane, name).await;
+    }
+    if pane.starts_with("term_") {
+        let panes = orca.get_or_init(|| orca_panes(muxes.orca)).await;
+        let panes = panes.as_ref().map_err(Clone::clone)?;
+        return View::orca(muxes.orca, panes, pane, name);
+    }
+    let sock = sessions.as_ref().map_err(Clone::clone)?.get(session);
+    let sock = sock.ok_or_else(|| format!("no herdr session {session} runs here"))?;
+    Ok(View::herdr(muxes.herdr, sock, session, pane))
+}
+
+/// Read off the tty itself: herdr's layout rectangles include borders and a scrollbar that its
+/// config turns on and off, and its API names no column count.
+pub(crate) fn tty_size(shell_pid: u32) -> Option<(u16, u16)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let out = std::process::Command::new("ps")
+        .args(["-o", "tty=", "-p", &shell_pid.to_string()])
+        .output()
+        .ok()?;
+    let tty = String::from_utf8(out.stdout).ok()?;
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(format!("/dev/{}", tty.trim()))
+        .ok()?;
+    let size = rustix::termios::tcgetwinsize(&tty).ok()?;
+    (size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col, size.ws_row))
+}
+
+/// The view's end. `is_final`: the page does not try again by itself.
+pub(crate) fn gone(why: &str, is_final: bool) -> String {
+    let mut said = json!({ "type": "gone", "reason": why });
+    if is_final {
+        said["final"] = true.into();
+    }
+    said.to_string()
+}

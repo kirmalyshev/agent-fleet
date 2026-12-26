@@ -1,0 +1,572 @@
+//! A view of a pane on another machine (#2500). That machine's host holds one control socket
+//! (`/host/panes`) and dials one more for each view (`/host/pane`); the hub copies between it
+//! and the browser. One message is held at a time, so a slow reader slows its own stream alone.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade, rejection};
+use axum::extract::{Extension, Query, State as AxState};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+use super::{CHECK, STALLED, Seat, replaced};
+use crate::hub::{Shared, Tokens, error};
+use crate::remote_pane::{MAX_MESSAGE, MAX_VIEWS, Open, gone};
+
+/// How long a host has to dial the view's socket.
+const ANSWER: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+const NOT_BUILT: &str = "Typing there is not built yet.";
+
+/// The hosts that are connected, and the views on their way or open.
+#[derive(Default)]
+pub(in crate::hub) struct Remote {
+    hosts: BTreeMap<String, Control>,
+    waiting: BTreeMap<String, Waiting>,
+    views: BTreeMap<String, usize>,
+    last: u64,
+}
+
+struct Control {
+    n: u64,
+    open: mpsc::Sender<Open>,
+}
+
+struct Waiting {
+    host: String,
+    /// The host's socket, and the token it came with.
+    socket: oneshot::Sender<(WebSocket, String)>,
+}
+
+impl Remote {
+    pub(super) fn has(&self, host: &str) -> bool {
+        self.hosts.contains_key(host)
+    }
+}
+
+/// One view's place among its host's, given back however the view ends.
+struct Place {
+    hub: Shared,
+    host: String,
+    view: String,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut hub = self.hub.lock().unwrap_or_else(|e| e.into_inner());
+        hub.remote.waiting.remove(&self.view);
+        if let Some(n) = hub.remote.views.get_mut(&self.host) {
+            *n -= 1;
+        }
+    }
+}
+
+/// Where a view is. A transition has no side effects.
+#[derive(Debug, Clone, PartialEq)]
+enum Stage {
+    Asking,
+    Live,
+    Ended(End),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum End {
+    /// The browser is gone, or its phone was removed.
+    Browser,
+    /// The host did not dial in time, or left while asked.
+    NoAnswer,
+    /// The host's socket or its pings stopped.
+    Lost,
+    /// The browser takes nothing.
+    Stalled,
+    /// What waiting does not mend.
+    Final(String),
+    /// The host said the end itself, and its words are passed on already.
+    Said,
+}
+
+#[derive(Debug)]
+enum Step {
+    HostCame,
+    End(End),
+}
+
+impl Stage {
+    /// The one table (docs/STATE-MACHINES.md). `None`: not a move it lists.
+    fn next(&self, step: Step) -> Option<Stage> {
+        match (self, step) {
+            (Stage::Asking, Step::HostCame) => Some(Stage::Live),
+            (Stage::Asking, Step::End(End::Lost | End::Stalled | End::Said)) => None,
+            (Stage::Live, Step::End(End::NoAnswer)) => None,
+            (Stage::Asking | Stage::Live, Step::End(end)) => Some(Stage::Ended(end)),
+            _ => None,
+        }
+    }
+}
+
+/// What the page is told of an end, if anything is left to tell.
+fn said_of(end: &End, host: &str) -> Option<String> {
+    match end {
+        End::Browser | End::Said => None,
+        End::NoAnswer => Some(gone(&format!("host {host} did not answer"), false)),
+        End::Lost => Some(gone(
+            &format!("the connection to host {host} was lost"),
+            false,
+        )),
+        End::Stalled => Some(gone("this view took nothing for too long", false)),
+        End::Final(why) => Some(gone(why, true)),
+    }
+}
+
+/// The commands that turn reading on for `host`, one for each machine.
+pub(super) fn commands(host: &str, instance: Option<&str>) -> Value {
+    let fleet = match instance {
+        Some(i) if i != "default" => format!(" --instance {i}"),
+        _ => String::new(),
+    };
+    let file = "panes.token";
+    json!([
+        {
+            "machine": "the hub's machine",
+            "command": format!("agent-fleet{fleet} mint-token panes:{host} --out {file}"),
+        },
+        {
+            "machine": host,
+            "command": format!("agent-fleet{fleet} panes on {file}"),
+        },
+    ])
+}
+
+fn not_connected(host: &str) -> String {
+    format!(
+        "it runs on host {host}, another computer, which does not offer its panes: it is turned \
+         off there, its host is down, or its agent-fleet is older"
+    )
+}
+
+/// The browser's side of a view of `seat`, from its upgrade on. Refusals are said as messages:
+/// a page cannot read an HTTP refusal.
+pub(super) async fn view(mut browser: WebSocket, hub: Shared, seat: Seat, ping: Duration) {
+    let machine = json!({
+        "type": "machine", "host": seat.host, "typing": false, "why": NOT_BUILT,
+    });
+    if say(&mut browser, machine.to_string()).await.is_none() {
+        return;
+    }
+    if say(&mut browser, json!({ "type": "answers" }).to_string())
+        .await
+        .is_none()
+    {
+        return;
+    }
+    let asked = {
+        let mut held = hub.lock().unwrap();
+        let remote = &mut held.remote;
+        match remote.hosts.get(&seat.host) {
+            None => Err(gone(&not_connected(&seat.host), true)),
+            Some(_) if remote.views.get(&seat.host) >= Some(&MAX_VIEWS) => Err(gone(
+                &format!("{} already shows {MAX_VIEWS} views; close one", seat.host),
+                false,
+            )),
+            Some(control) => {
+                remote.last += 1;
+                let view = remote.last.to_string();
+                let open = Open {
+                    view: view.clone(),
+                    agent: seat.agent.clone(),
+                    life: seat.life.clone(),
+                };
+                // Full or closed: the host takes nothing, and `ANSWER` says it.
+                let _ = control.open.try_send(open);
+                let (socket, came) = oneshot::channel();
+                let host = seat.host.clone();
+                remote
+                    .waiting
+                    .insert(view.clone(), Waiting { host, socket });
+                *remote.views.entry(seat.host.clone()).or_default() += 1;
+                Ok((view, came))
+            }
+        }
+    };
+    let (view, came) = match asked {
+        Ok(a) => a,
+        Err(said) => {
+            let _ = say(&mut browser, said).await;
+            return;
+        }
+    };
+    let place = Place {
+        hub: hub.clone(),
+        host: seat.host.clone(),
+        view,
+    };
+    let stage = Stage::Asking;
+    let (stage, socket) = asking(&stage, &mut browser, came).await;
+    let stage = match socket {
+        Some((host, token)) => live(&stage, &mut browser, host, &token, &hub, &seat, ping).await,
+        None => stage,
+    };
+    if let Stage::Ended(end) = &stage
+        && let Some(said) = said_of(end, &seat.host)
+    {
+        let _ = say(&mut browser, said).await;
+    }
+    let _ = browser.send(Message::Close(None)).await;
+    drop(place);
+}
+
+async fn say(socket: &mut WebSocket, text: String) -> Option<()> {
+    tokio::time::timeout(STALLED, socket.send(Message::Text(text.into())))
+        .await
+        .ok()?
+        .ok()
+}
+
+/// A probe asks whether this socket still reaches the hub, which answers it itself.
+fn probed(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    (v["type"] == "probe").then(|| json!({ "type": "probed", "n": v["n"] }).to_string())
+}
+
+#[derive(Debug, PartialEq)]
+enum Passed {
+    Frame,
+    Refused,
+    Gone,
+}
+
+/// What a host's message is, when it is one a read view may show.
+fn passed(text: &str) -> Option<Passed> {
+    #[derive(Deserialize)]
+    struct Kind<'a> {
+        r#type: &'a str,
+    }
+    match serde_json::from_str::<Kind>(text).ok()?.r#type {
+        "terminal.frame" => Some(Passed::Frame),
+        "refused" => Some(Passed::Refused),
+        "gone" => Some(Passed::Gone),
+        _ => None,
+    }
+}
+
+/// Every other input of the browser's, refused under its number.
+fn refusal(text: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(text).ok()?;
+    let mut said = json!({ "type": "refused", "reason": "typing there is not built yet" });
+    if !v["n"].is_null() {
+        said["n"] = v["n"].clone();
+    }
+    Some(said.to_string())
+}
+
+async fn asking(
+    stage: &Stage,
+    browser: &mut WebSocket,
+    mut came: oneshot::Receiver<(WebSocket, String)>,
+) -> (Stage, Option<(WebSocket, String)>) {
+    let limit = tokio::time::sleep(ANSWER);
+    tokio::pin!(limit);
+    let (step, socket) = loop {
+        tokio::select! {
+            socket = &mut came => break match socket {
+                Ok(s) => (Step::HostCame, Some(s)),
+                Err(_) => (Step::End(End::NoAnswer), None),
+            },
+            () = &mut limit => break (Step::End(End::NoAnswer), None),
+            said = browser.recv() => match said {
+                Some(Ok(Message::Text(text))) => {
+                    if let Some(answer) = probed(&text)
+                        && say(browser, answer).await.is_none()
+                    {
+                        break (Step::End(End::Browser), None);
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                _ => break (Step::End(End::Browser), None),
+            },
+        }
+    };
+    (stage.next(step).unwrap_or_else(|| stage.clone()), socket)
+}
+
+async fn live(
+    stage: &Stage,
+    browser: &mut WebSocket,
+    mut host: WebSocket,
+    token: &str,
+    hub: &Shared,
+    seat: &Seat,
+    ping: Duration,
+) -> Stage {
+    let tokens = hub.lock().unwrap().pane_tokens.clone();
+    let mut check = tokio::time::interval(CHECK);
+    let mut beat = tokio::time::interval_at((Instant::now() + ping).into(), ping);
+    // Pings sent and not yet followed by anything heard: the browser's, then the host's.
+    let (mut browser_quiet, mut host_quiet) = (0, 0);
+    let end = loop {
+        tokio::select! {
+            said = host.recv() => match said {
+                Some(Ok(Message::Text(text))) => {
+                    host_quiet = 0;
+                    // Nothing else of a host reaches the page: not a word that would have it
+                    // offer typing, from whoever holds that host's token.
+                    let Some(kind) = passed(&text) else { continue };
+                    if say(browser, text.as_str().to_string()).await.is_none() {
+                        break End::Stalled;
+                    }
+                    if kind == Passed::Gone {
+                        break End::Said;
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => host_quiet = 0,
+                _ => break End::Lost,
+            },
+            said = browser.recv() => match said {
+                Some(Ok(Message::Text(text))) => {
+                    browser_quiet = 0;
+                    // Answered here: no keystroke leaves the hub for another machine.
+                    let answer = probed(&text).or_else(|| refusal(&text));
+                    if let Some(answer) = answer
+                        && say(browser, answer).await.is_none()
+                    {
+                        break End::Browser;
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => browser_quiet = 0,
+                _ => break End::Browser,
+            },
+            _ = check.tick() => {
+                if let Some(why) = replaced(hub, seat) {
+                    break End::Final(why);
+                }
+                if seat.peer.as_ref().is_some_and(|p| !p.still_paired()) {
+                    break End::Browser;
+                }
+                if tokens.as_deref().and_then(|t| Tokens::pane_host(t, token)).as_deref()
+                    != Some(seat.host.as_str())
+                {
+                    break End::Final("that host's pane token was taken away".into());
+                }
+            }
+            _ = beat.tick() => {
+                if browser_quiet == 2 {
+                    break End::Browser;
+                }
+                if host_quiet == 2 {
+                    break End::Lost;
+                }
+                (browser_quiet, host_quiet) = (browser_quiet + 1, host_quiet + 1);
+                let empty = || Message::Ping(Default::default());
+                let _ = tokio::time::timeout(STALLED, browser.send(empty())).await;
+                let _ = tokio::time::timeout(STALLED, host.send(empty())).await;
+            }
+        }
+    };
+    stage.next(Step::End(end)).unwrap_or_else(|| stage.clone())
+}
+
+/// The host a request's bearer is a pane token of, and the token.
+fn host_of(hub: &Shared, headers: &HeaderMap) -> Option<(String, String)> {
+    let token = headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")?;
+    let table = hub.lock().unwrap().pane_tokens.clone()?;
+    Some((Tokens::pane_host(&table, token)?, token.to_string()))
+}
+
+fn refuse() -> Response {
+    error(StatusCode::UNAUTHORIZED, "missing or wrong pane token")
+}
+
+/// `GET /host/panes`: the control socket of one host. A newer one of the same host replaces it.
+pub(in crate::hub) async fn control(
+    AxState(hub): AxState<Shared>,
+    Extension(ping): Extension<Ping>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    let Some((host, token)) = host_of(&hub, &headers) else {
+        return refuse();
+    };
+    match ws {
+        Ok(ws) => ws
+            .max_message_size(1024)
+            .on_upgrade(move |socket| controlled(socket, hub, host, token, ping.0)),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// How often a host's sockets are pinged.
+#[derive(Clone, Copy)]
+pub(in crate::hub) struct Ping(pub(in crate::hub) Duration);
+
+async fn controlled(
+    mut socket: WebSocket,
+    hub: Shared,
+    host: String,
+    token: String,
+    ping: Duration,
+) {
+    let (open, mut opens) = mpsc::channel(MAX_VIEWS);
+    let (n, table) = {
+        let mut held = hub.lock().unwrap();
+        held.remote.last += 1;
+        let n = held.remote.last;
+        held.remote.hosts.insert(host.clone(), Control { n, open });
+        (n, held.pane_tokens.clone())
+    };
+    eprintln!("agent-fleet hub: host {host} offers its panes");
+    let mut check = tokio::time::interval(CHECK);
+    let mut beat = tokio::time::interval_at((Instant::now() + ping).into(), ping);
+    let mut quiet = 0;
+    loop {
+        tokio::select! {
+            asked = opens.recv() => {
+                let Some(asked) = asked else { break };
+                let Ok(text) = serde_json::to_string(&asked) else { break };
+                if say(&mut socket, text).await.is_none() {
+                    break;
+                }
+            }
+            said = socket.recv() => match said {
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Text(_))) => quiet = 0,
+                _ => break,
+            },
+            _ = check.tick() => {
+                let held = table.as_deref().and_then(|t| Tokens::pane_host(t, &token));
+                if held.as_deref() != Some(host.as_str()) {
+                    break;
+                }
+            }
+            _ = beat.tick() => {
+                if quiet == 2 {
+                    break;
+                }
+                quiet += 1;
+                let empty = Message::Ping(Default::default());
+                let _ = tokio::time::timeout(STALLED, socket.send(empty)).await;
+            }
+        }
+    }
+    let mut held = hub.lock().unwrap();
+    if held.remote.hosts.get(&host).is_some_and(|c| c.n == n) {
+        held.remote.hosts.remove(&host);
+        // Their views hear at once that no socket will come.
+        held.remote.waiting.retain(|_, w| w.host != host);
+        eprintln!("agent-fleet hub: host {host} offers its panes no more");
+    }
+}
+
+#[derive(Deserialize)]
+pub(in crate::hub) struct ViewQuery {
+    view: String,
+}
+
+/// `GET /host/pane?view=<id>`: the host's end of one view it was asked for.
+pub(in crate::hub) async fn host_view(
+    AxState(hub): AxState<Shared>,
+    Query(q): Query<ViewQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    let Some((host, token)) = host_of(&hub, &headers) else {
+        return refuse();
+    };
+    let ws = match ws {
+        Ok(ws) => ws,
+        Err(e) => return e.into_response(),
+    };
+    let waiting = {
+        let mut held = hub.lock().unwrap();
+        match held.remote.waiting.get(&q.view) {
+            Some(w) if w.host == host => held.remote.waiting.remove(&q.view),
+            _ => None,
+        }
+    };
+    let Some(waiting) = waiting else {
+        return error(StatusCode::NOT_FOUND, "no view waits for that");
+    };
+    ws.max_message_size(MAX_MESSAGE).on_upgrade(move |socket| {
+        let _ = waiting.socket.send((socket, token));
+        std::future::ready(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_moves_only_as_the_table_says() {
+        let ends = [
+            End::Browser,
+            End::NoAnswer,
+            End::Lost,
+            End::Stalled,
+            End::Final("why".into()),
+            End::Said,
+        ];
+        let stages = [Stage::Asking, Stage::Live]
+            .into_iter()
+            .chain(ends.iter().cloned().map(Stage::Ended));
+        let mut moves = Vec::new();
+        for from in stages {
+            let steps = std::iter::once(Step::HostCame).chain(ends.iter().cloned().map(Step::End));
+            for step in steps {
+                let said = format!("{from:?} {step:?}");
+                if from.next(step).is_some() {
+                    moves.push(said);
+                }
+            }
+        }
+        let legal = [
+            "Asking HostCame",
+            "Asking End(Browser)",
+            "Asking End(NoAnswer)",
+            "Asking End(Final(\"why\"))",
+            "Live End(Browser)",
+            "Live End(Lost)",
+            "Live End(Stalled)",
+            "Live End(Final(\"why\"))",
+            "Live End(Said)",
+        ];
+        assert_eq!(moves, legal);
+    }
+
+    #[test]
+    fn only_frames_refusals_and_the_end_pass_from_a_host() {
+        for said in [
+            r#"{"type":"machine","host":"far","typing":true}"#,
+            r#"{"type":"composes"}"#,
+            r#"{"type":"history","text":"x"}"#,
+            "not json",
+        ] {
+            assert_eq!(passed(said), None, "{said}");
+        }
+        assert_eq!(
+            passed(r#"{"type":"gone","reason":"x"}"#),
+            Some(Passed::Gone)
+        );
+        let frame = r#"{"type":"terminal.frame","bytes":""}"#;
+        assert_eq!(passed(frame), Some(Passed::Frame));
+    }
+
+    #[test]
+    fn only_a_final_end_says_so() {
+        let said = |e: End| said_of(&e, "far").map(|s| s.contains(r#""final":true"#));
+        assert_eq!(said(End::NoAnswer), Some(false));
+        assert_eq!(said(End::Lost), Some(false));
+        assert_eq!(said(End::Stalled), Some(false));
+        assert_eq!(
+            said(End::Final("the agent was replaced".into())),
+            Some(true)
+        );
+        assert_eq!(said(End::Browser), None);
+        assert_eq!(said(End::Said), None);
+    }
+}

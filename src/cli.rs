@@ -94,6 +94,15 @@ impl Cli {
 }
 
 #[derive(Subcommand)]
+pub(crate) enum PanesCmd {
+    /// Let them be read. It takes the file `mint-token panes:<this machine>` wrote on the hub's
+    /// machine; the running host picks it up by itself.
+    On { token_file: PathBuf },
+    /// No longer. Open views end within a second.
+    Off,
+}
+
+#[derive(Subcommand)]
 pub(crate) enum Cmd {
     /// Run the hub: the log, the fold and the sequencer, over HTTP + SSE.
     Hub {
@@ -110,13 +119,20 @@ pub(crate) enum Cmd {
         check: bool,
     },
     /// Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the
-    /// agents on that host), into the hub's token table. Run it where the hub runs.
+    /// agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing
+    /// and only lets that host show its panes. Run it where the hub runs.
     MintToken {
-        /// `host:<name>` or `agent:<name>`.
+        /// `host:<name>`, `agent:<name>` or `panes:<name>`.
         scope: String,
         /// A new file (mode 0600) to write the token to; copy it to that host.
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Whether the board on the hub may show the panes of this machine's coordinator and leads,
+    /// read only. Off until turned on; run it on the machine whose panes they are.
+    Panes {
+        #[command(subcommand)]
+        cmd: PanesCmd,
     },
     /// Run the host agent for one herdr session: presence, machine load/memory/disk, replica,
     /// doorbell delivery, and spawn requests for this host.

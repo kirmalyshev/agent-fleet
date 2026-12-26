@@ -150,6 +150,7 @@ installers goes there.
 | `src/hub/goals/press.rs` | The presses of that page, `POST /board/goals`, and the held "Not a goal". |
 | `src/cli/goals.rs` | `agent-fleet goal` and `--goal`: each event is folded first and written only if the fold takes it. |
 | `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |
+| `src/hub/panes/remote.rs` | A view of a pane on another machine (#2500): a host's two sockets, the view's table, and the relay, which passes frames one way and no keystroke the other. |
 | `src/hub/link.rs` | The one-time codes that sign a browser in to the board (#2170): the codes held, `/ui/code` and `/ui/sign-in` (docs/PROTOCOL.md, The board). |
 | `src/hub/phones.rs` | The phones' port (#1853): its own listener, the Noise XK handshake, the carried stream and its limits (docs/PROTOCOL.md, Phones). `src/hub/phones/store.rs`: the hub's key, the paired devices and the pairing code with its transition table. `src/hub/phones/routes.rs`: the routes a paired phone has, and the operator's `/phones/*`. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
@@ -168,6 +169,7 @@ installers goes there.
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
 | `src/host/restart/right.rs` | #2215: putting a bare program right after a loss: the proof, the wait for rest, the shell set up again, the starts. |
 | `src/host/tokens.rs` | The host's token counts loop (#1721): once a minute it reads what is new in this machine's claude transcripts and Codex rollout files and writes the `tokens.used` totals that changed. |
+| `src/host/panes.rs` | This machine's panes read on the hub's board (#2500): dials the hub, proves seat, life and pane, sends the screen, types nothing. |
 | `src/host/succession.rs` | The host's side of a succession: the old pane leaves the name, the event, the name put back when the hub refuses, and one a dead host left half done. |
 | `src/host/retire.rs` | The host's side of retiring a tree: who claims a tree (a spawn, a marker, a name), the ground a process may stand in (`Ground`), a retire's own claim (`claim_tree`, `LiveRetire`) and its end, the recovery of a retire nothing runs, a closed pane's retire, the dead-tree retire (`retire_dead`, `retire_tree`, `kept_patches`) and its per-lead report, and the reap of a retired agent's extra trees and clones (`reap_extras`, `CloneScan`). |
 | `src/mux.rs` | The multiplexer port: `Mux` (herdr's socket, Orca, tmux or T3 Code), the pane model the Orca and tmux sides share, and the shared poller (`feed`) for their events. |
@@ -176,6 +178,7 @@ installers goes there.
 | `src/mux/taken.rs` | Chats taken in from T3 Code (#2193): their own file in the data dir, and each as a pane that is listed and never changed or read. |
 | `src/mux/orca.rs` | The Orca side of the port: herdr's RPC vocabulary answered through Orca's CLI. |
 | `src/mux/view.rs` | One pane for the board's Panes tab: occupant check, size, output stream, typing, history and the held size. herdr's half is `src/mux/herdr/view.rs` (`terminal session observe` and `control`), tmux's `src/mux/tmux/view.rs` (a control mode client nothing is written to, paste buffers, `resize-window`), Orca's `src/mux/orca/view.rs` (the screen read once a second). No process they hold stays the hub's child. |
+| `src/remote_pane.rs` | What the hub and a host share for a pane on another machine: `panes.toml`, the pane token, finding a pane by its id. |
 | `src/mux/t3code.rs` | The T3 Code side of the port: herdr's vocabulary answered through T3 Code's MCP endpoint (a pane is a thread), and the ledger of the threads the fleet launched, the only proof one is its own. Research: [docs/mux-t3code.md](docs/mux-t3code.md). |
 | `src/mux/tmux.rs` | The tmux side of the port: herdr's RPC vocabulary answered through the `tmux` CLI on the fleet's own server. |
 | `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |

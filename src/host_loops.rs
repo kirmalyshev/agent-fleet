@@ -13,13 +13,25 @@ use crate::host::{Config, Host};
 
 /// `hub_db` is where this machine's hub keeps its log, when it has one; `tick` are the arguments
 /// that start `coordinator tick` against the hub this host was given.
-pub async fn run(cfg: Config, client: Client, hub_db: PathBuf, tick: Vec<String>) -> Result<()> {
-    crate::host::run(cfg, client, |host| loops(host, hub_db, tick)).await
+pub async fn run(
+    cfg: Config,
+    client: Client,
+    hub_db: PathBuf,
+    tick: Vec<String>,
+    instance: String,
+) -> Result<()> {
+    crate::host::run(cfg, client, |host| loops(host, hub_db, tick, instance)).await
 }
 
 /// Ends when one of them stops, which none is meant to do.
-async fn loops(host: Arc<Host>, hub_db: PathBuf, tick: Vec<String>) -> Result<()> {
+async fn loops(
+    host: Arc<Host>,
+    hub_db: PathBuf,
+    tick: Vec<String>,
+    instance: String,
+) -> Result<()> {
     tokio::select! {
+        r = tokio::spawn(crate::host::panes_loop(host.clone(), instance)) => bail!("the panes for the board stopped: {r:?}"),
         r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
         r = tokio::spawn(requests_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
         r = tokio::spawn(crate::update::update_loop(host.clone())) => bail!("self-update stopped: {r:?}"),

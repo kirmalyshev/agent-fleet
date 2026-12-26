@@ -309,7 +309,15 @@ async fn only_the_boards_own_page_with_the_shared_token_opens_a_lead() {
     assert_eq!(status(COORD, Some("scoped"), None).await, Some(403));
     assert_eq!(status(WORKER, shared, None).await, Some(403));
     assert_eq!(status("agent:h/s/nobody", shared, None).await, Some(403));
-    assert_eq!(status(FAR, shared, None).await, Some(409));
+    // Another machine's seat is upgraded, and told why in messages: its host offers nothing.
+    let mut far = rig.open(FAR, shared, None).await.unwrap();
+    assert_eq!(next(&mut far).await["type"], "machine");
+    assert_eq!(next(&mut far).await["type"], "answers");
+    let end = next(&mut far).await;
+    assert_eq!(
+        (&end["type"], &end["final"]),
+        (&json!("gone"), &json!(true))
+    );
     assert!(rig.open(LEAD, shared, None).await.is_ok());
 
     let list = format!("http://{}/board/panes", rig.addr);

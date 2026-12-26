@@ -99,6 +99,10 @@ pub struct Hub {
     stats_folds: u64,
     /// What this machine can show of the leads' panes (#1397).
     local: panes::Local,
+    /// The other machines that offer their panes (#2500).
+    remote: panes::Remote,
+    /// The hub's `pane-tokens` file, read at each connection.
+    pane_tokens: Option<PathBuf>,
     /// The fleet instance this hub serves: its tmux server holds the panes it may show.
     instance: Option<String>,
 }
@@ -378,6 +382,8 @@ impl Hub {
             did: Default::default(),
             stats_folds: 0,
             local: panes::Local::default(),
+            remote: Default::default(),
+            pane_tokens: None,
             instance: None,
             pane_message_field: false,
         })
@@ -2013,6 +2019,9 @@ pub struct Tokens {
     scoped: Vec<(String, Scope)>,
     /// Hosts with a `host:` token, which the shared token may no longer post as.
     own: Arc<BTreeSet<String>>,
+    /// The file of pane tokens (#2500). Its tokens are no [`Scope`]: they open the two sockets
+    /// of a host's panes and nothing else.
+    panes: Option<PathBuf>,
 }
 
 impl Tokens {
@@ -2021,6 +2030,7 @@ impl Tokens {
             shared,
             scoped: Vec::new(),
             own: Arc::default(),
+            panes: None,
         }
     }
 
@@ -2052,7 +2062,23 @@ impl Tokens {
             t.scoped.push((token.into(), scope));
         }
         t.own = Arc::new(own);
+        t.panes = Some(table.with_file_name(crate::remote_pane::TOKENS));
         Ok(t)
+    }
+
+    /// The host `presented` is the pane token of, as `table` says now.
+    fn pane_host(table: &Path, presented: &str) -> Option<String> {
+        let text = std::fs::read_to_string(table).ok()?;
+        let mut found = None;
+        for line in text.lines() {
+            if let Some((scope, token)) = line.trim().split_once(' ')
+                && let Some(host) = scope.strip_prefix("panes:")
+                && same(presented.as_bytes(), token.trim().as_bytes())
+            {
+                found = Some(host.to_string());
+            }
+        }
+        found
     }
 
     /// The token a browser signs in with.
@@ -2076,7 +2102,19 @@ impl Tokens {
 /// `agent-fleet mint-token`: a new token for `scope` in `out` (mode 0600, never overwritten),
 /// and its line in the hub's token table. The hub reads the table when it starts.
 pub fn mint(table: &Path, scope: &str, out: &Path) -> Result<()> {
-    parse_scope(scope)?;
+    // A pane token goes into a file of its own, which no older hub reads.
+    let pane = scope.strip_prefix("panes:");
+    let pane_table = table.with_file_name(crate::remote_pane::TOKENS);
+    let table = match pane {
+        Some(host) => {
+            parse_scope(&format!("host:{host}"))?;
+            pane_table.as_path()
+        }
+        None => {
+            parse_scope(scope)?;
+            table
+        }
+    };
     let token = crate::client::write_new_token(out)?;
     let mut f = OpenOptions::new()
         .create(true)
@@ -2538,6 +2576,8 @@ pub fn scoped_router(hub: Hub, tokens: Tokens) -> Router {
 }
 
 fn router_shared(hub: Shared, tokens: Tokens) -> Router {
+    hub.lock().unwrap().pane_tokens = tokens.panes.clone();
+    let ping = panes::Ping(hub.lock().unwrap().local.ping);
     let tokens = Arc::new(tokens);
     let links = Arc::new(link::Links::default());
     let api = Router::new()
@@ -2590,6 +2630,9 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
             "/board/pane",
             get(panes::open_pane).layer(Extension(tokens.clone())),
         )
+        // A host's two pane sockets: a pane token and nothing else opens them.
+        .route("/host/panes", get(panes::control).layer(Extension(ping)))
+        .route("/host/pane", get(panes::host_view))
         .route("/ui/fleet", get(link::fleet))
         .route(
             "/ui/sign-in",

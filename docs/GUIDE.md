@@ -1557,6 +1557,24 @@ shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pa
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
 machine. Narrower, the focused pane is shown alone and these chords reach the program.
 
+**A pane on another machine** (#2500) can be read, not typed into. A machine whose host is not
+the hub's shows no terminal until its owner turns that on, per machine:
+
+```sh
+# on the hub's machine
+agent-fleet mint-token panes:<that host's name> --out panes.token
+# copy panes.token to the other machine, and there
+agent-fleet panes on panes.token
+```
+
+The running host picks it up by itself; `agent-fleet panes off` there ends open views within a
+second, and `agent-fleet doctor` on that machine says what is missing. Know what it opens: whoever
+holds the hub's shared token or a paired phone then sees the screens of that machine's coordinator
+and leads, with whatever stands on them, secrets included. The token posts nothing and reads
+nothing of the hub; a lost one lets someone pose as that host's panes. Take it away by deleting its
+line in `pane-tokens` beside the hub's log. Screen bytes cross your network as the hub's address
+carries them: plain HTTP, so private only over a private link such as Tailscale.
+
 **The composer** is the box under the focused pane, beside the terminal: typing into the terminal
 works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new
 line and the button sends. A message goes whole, as one paste and then Enter, with the paths of its
@@ -2229,7 +2247,8 @@ From `agent-fleet --help`; every command has its own `--help`.
 | Command | What |
 |---|---|
 | `hub` | Run the hub: the log, the fold and the sequencer, over HTTP + SSE |
-| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table. Run it where the hub runs |
+| `mint-token` | Mint a token that may post only as `host:<name>` (and its agents) or `agent:<name>` (the agents on that host), into the hub's token table; or `panes:<name>`, which posts nothing and only lets that host show its panes. Run it where the hub runs |
+| `panes` | Whether the board on the hub may show the panes of this machine's coordinator and leads, read only: `on <token file>` or `off`. Run it on the machine whose panes they are |
 | `host` | Run the host agent for one herdr session: presence, machine load/memory/disk, replica, doorbell delivery, and spawn requests for this host |
 | `host-install` | Linux, as root, once per host: keep the host's token where its agents cannot read it (see Sealed host token) |
 | `gate` | Report a release gate run to the hub: `started` (prints the run id), one `lane` per lane, `finished` with the verdict. A red `finished` also opens one unowned root-cause task for the run |
