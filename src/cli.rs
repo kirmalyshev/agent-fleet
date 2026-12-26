@@ -371,8 +371,13 @@ pub(crate) enum Cmd {
         /// heavy job may run in the foreground.
         #[arg(long, required_unless_present = "heavy")]
         detach: bool,
+        /// With `--heavy`: print the queue instead: what runs, who waits and what holds the
+        /// next one.
+        #[arg(long, requires = "heavy", conflicts_with_all = ["detach", "cmd"])]
+        list: bool,
         /// The command to run, after `--`.
-        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        // No `allow_hyphen_values`: an unknown flag here would be queued as a command.
+        #[arg(required_unless_present = "list", trailing_var_arg = true)]
         cmd: Vec<String>,
     },
     /// Hooks for agent harnesses.
@@ -1761,5 +1766,30 @@ mod tests {
         assert!(
             Cli::try_parse_from(["agent-fleet", "hook", "signal", "--bogus", "x", "-f"]).is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod run_flags {
+    use clap::Parser;
+
+    #[test]
+    fn an_unknown_flag_of_run_is_refused_and_the_commands_own_pass() {
+        let parse = |line: &str| super::Cli::try_parse_from(line.split(' '));
+        for ok in [
+            "agent-fleet run --heavy -- cargo test --release",
+            "agent-fleet run --heavy cargo test --release",
+            "agent-fleet run --heavy --list",
+        ] {
+            assert!(parse(ok).is_ok(), "{ok}");
+        }
+        for refused in [
+            "agent-fleet run --heavy --lsit",
+            "agent-fleet run --heavy --verbose cargo test",
+            "agent-fleet run --heavy --list cargo",
+            "agent-fleet run --detach --list",
+        ] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
     }
 }

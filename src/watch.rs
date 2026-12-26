@@ -832,10 +832,20 @@ impl<'a> Tick<'a> {
             let live_writer = members.iter().enumerate().any(|(j, &(other, b, y))| {
                 j != i && self.now.0[&other].pgid == group && !self.hung_range(b, y)
             });
-            let reader = FILTERS.contains(&self.now.0[&pid].name.as_str());
+            let reader = self.reads_a_pipe(pid);
             if group.is_some() && reader && live_writer && self.hung_range(a, z) {
                 self.revive(a, z);
             }
+        }
+    }
+
+    /// A filter, or the subshell an agent's shell runs one in: Claude Code's `grep` is a
+    /// function whose subshell names itself `_`, with the real `ugrep` under it.
+    fn reads_a_pipe(&self, pid: u32) -> bool {
+        let filter = |pid: &u32| FILTERS.contains(&self.now.0[pid].name.as_str());
+        match self.kids(pid) {
+            [only] if self.now.0[&pid].name == "_" => filter(only),
+            _ => filter(&pid),
         }
     }
 
@@ -2876,6 +2886,42 @@ mod tests {
         // Both stuck: the pipeline is one hang, reader included.
         let v = run(20, false);
         assert!(matches!(verdict(&v, 51), Some(Verdict::Hung(_))), "{v:#?}");
+    }
+
+    #[test]
+    fn a_reader_in_a_shells_subshell_beside_a_queued_writer_is_not_hung() {
+        // `agent-fleet run --heavy -- cargo clippy | grep error` from Claude Code: the right
+        // side is a subshell named `_` over `ugrep` (#2224).
+        let pipe = || {
+            let mut t = tree(&[
+                (
+                    50,
+                    SHELL,
+                    "agent-fleet",
+                    "agent-fleet run --heavy -- cargo clippy",
+                    0,
+                    20,
+                ),
+                (51, SHELL, "_", "_", 0, 20),
+                (52, 51, "ugrep", "ugrep -E error", 0, 20),
+            ]);
+            for pid in [50, 51, 52] {
+                t.0.get_mut(&pid).unwrap().pgid = Some(50);
+            }
+            t
+        };
+        let mut s = seen();
+        s.waiting.insert(50, ("heavy".into(), at(0)));
+        let mut w = Watch::default();
+        w.step(pipe(), at(0), &s);
+        w.step(pipe(), at(2), &s);
+        let v = w.step(pipe(), at(4), &s);
+        for pid in [51, 52] {
+            assert!(
+                !matches!(verdict(&v, pid), Some(Verdict::Hung(_))),
+                "{v:#?}"
+            );
+        }
     }
 
     #[test]

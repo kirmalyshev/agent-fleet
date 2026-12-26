@@ -382,6 +382,49 @@ fn stop_job(pid: u32) {
     }
 }
 
+/// The queue as `run --heavy --list` prints it: the running jobs, the waiters oldest first,
+/// and what holds the next one.
+pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<String>> {
+    let _lock = crate::lock::lock_blocking(&flock_path(root))?;
+    prune(root);
+    let age = |since: i64| {
+        let s = (now - since).max(0);
+        format!("{}m{:02}s", s / 60, s % 60)
+    };
+    let mut run = running(root);
+    run.sort_by_key(|r| (r.admitted, r.pid));
+    let waiting = tickets(root);
+    let mut out: Vec<String> = run
+        .iter()
+        .map(|r| {
+            let scope = r.scope.as_deref().unwrap_or("?");
+            format!("running {} pid {}: {scope}", age(r.admitted), r.pid)
+        })
+        .collect();
+    for t in &waiting {
+        let scope = t.scope.as_deref().unwrap_or("?");
+        out.push(format!("waiting {} pid {}: {scope}", age(t.at), t.pid));
+    }
+    let gap = last_admission(root)
+        .filter(|t| *t <= now)
+        .map_or(0, |t| m.gap() - (now - t));
+    out.push(if waiting.is_empty() {
+        format!("{} running, nothing waits", run.len())
+    } else if m.under_floor(rule) {
+        format!("next is held by memory: {}", m.why(rule))
+    } else if !run.is_empty() && m.load_per_core >= rule.max_load_per_core {
+        format!(
+            "next is held by load: {:.2} a core, ceiling {:.2}",
+            m.load_per_core, rule.max_load_per_core
+        )
+    } else if !run.is_empty() && gap > 0 {
+        format!("next is held by the gap between starts: {gap} s left")
+    } else {
+        "nothing holds the next one: it goes at its next look".to_string()
+    });
+    Ok(out)
+}
+
 /// Whether `token` — this process's `AGENT_FLEET_HEAVY` — names a live running job: then
 /// this process runs inside an admitted job, and a `run --heavy` here runs at once. Queuing
 /// would wait for the job it is part of, which waits for it in turn.
@@ -478,6 +521,7 @@ struct Ticket {
     pid: u32,
     at: i64,
     gate: bool,
+    scope: Option<String>,
 }
 
 /// The tickets as the queue reads them, oldest first: the file's `<unix>.<pid>` name gives
@@ -492,8 +536,14 @@ fn tickets(root: &Path) -> Vec<Ticket> {
                 .and_then(|n| n.to_str())
                 .and_then(|n| n.split('.').next()?.parse::<i64>().ok())
                 .or_else(|| mtime_secs(&p))?;
-            let gate = line(&p, 1).is_some_and(|s| is_gate(&s));
-            Some(Ticket { pid, at, gate })
+            let scope = line(&p, 1);
+            let gate = scope.as_deref().is_some_and(is_gate);
+            Some(Ticket {
+                pid,
+                at,
+                gate,
+                scope,
+            })
         })
         .collect();
     out.sort_by_key(|t| (t.at, t.pid));
@@ -867,6 +917,36 @@ mod tests {
         std::fs::write(dir(root).join("last"), "900\n").unwrap();
         assert!(!look(1000 + PASSED_OVER_S));
         assert!(look(1000 + 2 * PASSED_OVER_S));
+    }
+
+    #[test]
+    fn the_list_says_what_runs_who_waits_and_what_holds_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (a, b, job) = (Sleeper::new(), Sleeper::new(), Sleeper::new());
+        enqueue(root, a.pid(), "cargo test", "/w", at(100)).unwrap();
+        enqueue(root, b.pid(), "cargo clippy", "/w", at(160)).unwrap();
+        assert!(pass(root, &a, "cargo test", &job, calm(), 200));
+        let said = |m: Measure| list(root, &rule(), &m, 230).unwrap();
+        let lines = said(calm());
+        assert_eq!(
+            lines[0],
+            format!("running 0m30s pid {}: cargo test", job.pid())
+        );
+        assert_eq!(
+            lines[1],
+            format!("waiting 1m10s pid {}: cargo clippy", b.pid())
+        );
+        assert!(
+            lines[2].contains("gap between starts: 30 s left"),
+            "{lines:?}"
+        );
+        assert!(said(busy())[2].contains("held by load"));
+        let low = Measure {
+            pressed: true,
+            ..calm()
+        };
+        assert!(said(low)[2].contains("held by memory"));
     }
 
     #[test]
