@@ -9,7 +9,7 @@
 //! on `heavy.flock`. The oldest live waiter goes first, but for the merge gate (`next`). No job is admitted while the machine is
 //! under the memory floor (little memory available, or swap nearly full), except one: a waiter
 //! of 15 minutes goes while no heavy job runs. A job beyond the first also needs the 1-minute
-//! load per core under `[heavy] max_load_per_core` and the last admission at least 60 s old
+//! load per core under `[heavy] max_load_per_core` (the merge gate: `GATE_OVER_LOAD` more) and the last admission at least 60 s old
 //! (the load already shows that job), 20 s with half the memory available. A dead ticket — its pid gone, or its recorded start no longer matching — is
 //! pruned by whichever process next takes the lock.
 
@@ -31,6 +31,9 @@ const ADMIT_EVERY_S: i64 = 60;
 const ADMIT_EVERY_ROOMY_S: i64 = 20;
 /// How long the oldest waiter, with room for it, leaves its turn to the one picked ahead of it.
 const PASSED_OVER_S: i64 = 60;
+/// How far over `max_load_per_core` the merge gate still starts, in load per core: it holds up
+/// every merge behind it (#2224). The memory floor, the gap and one gate at a time stay.
+const GATE_OVER_LOAD: f64 = 1.0;
 /// A waiter this old goes under the memory floor while no heavy job runs, so a machine that
 /// stays short of memory still works through its queue.
 const RELEASE_AFTER_S: i64 = 15 * 60;
@@ -42,6 +45,8 @@ const SWAP_MATTERS_UNDER: u64 = 4;
 /// How long the ticket of a waiter that was stopped keeps its place: an agent's program cuts a
 /// foreground command off after some minutes, and its next try is the same command (#2224).
 const PLACE_KEPT_S: i64 = 5 * 60;
+/// The same for a host's build: its next try waits for a merge under way, a gate's hour at most.
+const BUILD_PLACE_KEPT_S: i64 = 60 * 60;
 /// The ticket scope (the command line) is cut to this many chars.
 const SCOPE_MAX: usize = 200;
 
@@ -74,7 +79,9 @@ pub struct Measure {
 }
 
 impl Measure {
-    fn under_floor(&self, rule: &Rule) -> bool {
+    /// Whether memory is short, by the rule no job is admitted under. The HIGH LOAD warning
+    /// asks it too (`load_watch`).
+    pub(crate) fn under_floor(&self, rule: &Rule) -> bool {
         let swap_full = self.swap_counts
             && self.swap_total > 0
             && self.swap_used as f64 >= SWAP_FULL * self.swap_total as f64;
@@ -263,10 +270,10 @@ pub(crate) fn take(
     let m = measure();
     let low = m.under_floor(rule);
     // Under the floor the oldest goes, gate or not: the release after 15 minutes is its own.
-    let head = if low {
-        waiting.first()
+    let (head, ceiling) = if low {
+        (waiting.first(), rule.max_load_per_core)
     } else {
-        next(root, &waiting)
+        next(root, rule, m.load_per_core, &waiting, now.timestamp())
     };
     let picked = head.is_some_and(|t| t.pid == me.pid);
     let oldest = waiting.first().filter(|t| t.pid == me.pid);
@@ -284,7 +291,14 @@ pub(crate) fn take(
     let admit = if running(root).is_empty() {
         !low || now.timestamp() - mine.at >= RELEASE_AFTER_S
     } else {
-        !low && m.load_per_core < rule.max_load_per_core
+        // The gate's ceiling is for the gate whose turn it is, not for one that only waited
+        // longest.
+        let ceiling = if picked {
+            ceiling
+        } else {
+            rule.max_load_per_core
+        };
+        !low && m.load_per_core < ceiling
             && last_admission(root).is_none_or(|t| {
                 // A `last` in the future — the clock stepped back — reads as spaced, never
                 // as a wall the queue sits behind until real time catches up.
@@ -354,6 +368,86 @@ pub(crate) fn take(
     Ok(Some(job))
 }
 
+/// The scope of a host's build of itself in the queue.
+pub(crate) const BUILD_SCOPE: &str = "agent-fleet self-update build";
+
+/// A place in the queue for a job this process runs as a child and outlives: the host, for its
+/// self-update's build (#2374). The rule is every waiter's. Dropped once admitted, it gives the
+/// seat back; dropped while it waits, its place is kept as a stopped waiter's is. Only a path
+/// that takes no updates may exec under this pid: a live ticket would stay at the head.
+pub(crate) struct Seat {
+    root: PathBuf,
+    rule: Rule,
+    cwd: String,
+    token: String,
+    passed: Option<(i64, Option<i64>)>,
+    admitted: bool,
+}
+
+impl Seat {
+    pub fn new(root: &Path, rule: Rule, cwd: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            rule,
+            cwd: cwd.to_string_lossy().into_owned(),
+            token: ulid::Ulid::new().to_string(),
+            passed: None,
+            admitted: false,
+        }
+    }
+
+    /// What the job's processes carry as `ENV`.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// One look at the queue (`take`): whether the job may run now.
+    pub fn try_take(&mut self, measure: &dyn Fn() -> Measure) -> Result<bool> {
+        let me = Waiter {
+            pid: std::process::id(),
+            scope: BUILD_SCOPE,
+            cwd: &self.cwd,
+            token: &self.token,
+            passed: std::cell::Cell::new(self.passed),
+        };
+        let pid = me.pid;
+        std::fs::create_dir_all(&self.root)
+            .with_context(|| format!("create {}", self.root.display()))?;
+        let job = take(
+            &self.root,
+            &self.rule,
+            &me,
+            measure,
+            &mut || Ok(pid),
+            &Utc::now,
+        )?;
+        self.passed = me.passed.get();
+        self.admitted = job.is_some();
+        Ok(self.admitted)
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        let pid = std::process::id();
+        let given = if self.admitted {
+            release(&self.root, pid)
+        } else {
+            crate::lock::lock_blocking(&flock_path(&self.root)).map(|_lock| {
+                let now = Utc::now().timestamp();
+                for t in tickets(&self.root).iter().filter(|t| t.pid == pid) {
+                    let name = format!("{}.{}", t.at, t.pid);
+                    set_aside(&self.root, &waiting_dir(&self.root).join(name), now, now);
+                }
+                unticket(&self.root, pid);
+            })
+        };
+        if let Err(e) = given {
+            eprintln!("agent-fleet: the heavy queue's seat was not given back: {e:#}");
+        }
+    }
+}
+
 /// Whether a ticket or a mark is the merge gate, by its command: `agent-fleet merge …`.
 fn is_gate(scope: &str) -> bool {
     let mut words = scope.split_whitespace();
@@ -364,22 +458,43 @@ fn is_gate(scope: &str) -> bool {
         && words.next() == Some("merge")
 }
 
-/// The waiter whose turn it is while there is room: the oldest, but the oldest merge gate goes
-/// ahead of the others, one at a time (#2224). Right after a gate was admitted the oldest other
-/// waiter goes, so gates back to back starve nobody.
-fn next<'a>(root: &Path, waiting: &'a [Ticket]) -> Option<&'a Ticket> {
-    let after_gate = after_gate_path(root).exists();
+/// The waiter whose turn it is while there is room, and the load per core it starts under: the
+/// oldest, but the oldest merge gate goes ahead of the others, one at a time (#2224). Right after
+/// a gate was admitted the oldest other waiter goes, so gates back to back starve nobody. While
+/// the load holds that one the next gate goes instead, up to its own higher ceiling; once it has
+/// waited `RELEASE_AFTER_S` the gates wait for it.
+fn next<'a>(
+    root: &Path,
+    rule: &Rule,
+    load: f64,
+    waiting: &'a [Ticket],
+    now: i64,
+) -> (Option<&'a Ticket>, f64) {
+    let usual = rule.max_load_per_core;
     let gate_runs = running(root)
         .iter()
         .any(|r| r.scope.as_deref().is_some_and(is_gate));
-    let first = if after_gate {
-        waiting.iter().find(|t| !t.gate)
+    let gate = waiting.iter().find(|t| t.gate);
+    let first = if after_gate_path(root).exists() {
+        waiting
+            .iter()
+            .find(|t| !t.gate)
+            .filter(|t| load < usual || now - t.at >= RELEASE_AFTER_S)
+            .or(gate)
     } else if gate_runs {
         None
     } else {
-        waiting.iter().find(|t| t.gate)
+        gate
     };
-    first.or_else(|| waiting.first())
+    let first = first.or_else(|| waiting.first());
+    // No ceiling (0) is one job at a time, for the gate too.
+    let raised = usual > 0.0 && !gate_runs && first.is_some_and(|t| t.gate);
+    let ceiling = if raised {
+        usual + GATE_OVER_LOAD
+    } else {
+        usual
+    };
+    (first, ceiling)
 }
 
 /// Stop a job whose seat could not be written. The detached child is its own session's
@@ -420,14 +535,20 @@ pub fn list(root: &Path, rule: &Rule, m: &Measure, now: i64) -> Result<Vec<Strin
     let gap = last_admission(root)
         .filter(|t| *t <= now)
         .map_or(0, |t| m.gap() - (now - t));
+    let (_, ceiling) = next(root, rule, m.load_per_core, &waiting, now);
     out.push(if waiting.is_empty() {
         format!("{} running, nothing waits", run.len())
     } else if m.under_floor(rule) {
         format!("next is held by memory: {}", m.why(rule))
-    } else if !run.is_empty() && m.load_per_core >= rule.max_load_per_core {
+    } else if !run.is_empty() && m.load_per_core >= ceiling {
+        let whose = if ceiling > rule.max_load_per_core {
+            " (the merge gate's)"
+        } else {
+            ""
+        };
         format!(
-            "next is held by load: {:.2} a core, ceiling {:.2}",
-            m.load_per_core, rule.max_load_per_core
+            "next is held by load: {:.2} a core, ceiling {ceiling:.2}{whose}",
+            m.load_per_core
         )
     } else if !run.is_empty() && gap > 0 {
         format!("next is held by the gap between starts: {gap} s left")
@@ -481,12 +602,27 @@ fn reseat(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Move a ticket to `heavy.left/`, where its place is kept for `PLACE_KEPT_S` from `seen`.
+fn set_aside(root: &Path, ticket: &Path, seen: i64, now: i64) {
+    if now - seen < PLACE_KEPT_S
+        && let Some(name) = ticket.file_name().and_then(|n| n.to_str())
+    {
+        let left = left_dir(root);
+        let _ = std::fs::create_dir_all(&left)
+            .and_then(|()| std::fs::rename(ticket, left.join(format!("{seen}.{name}"))));
+    }
+}
+
 /// Dead tickets and dead running marks go; the lock dir goes once no live job runs. A dead
 /// ticket is set aside for `PLACE_KEPT_S`, where nothing reads it as waiting.
 fn prune(root: &Path, now: i64) {
     let left = left_dir(root);
     for p in entries(&left) {
-        if left_at(&p).is_none_or(|t| now - t >= PLACE_KEPT_S) {
+        let kept = match line(&p, 1).as_deref() {
+            Some(BUILD_SCOPE) => BUILD_PLACE_KEPT_S,
+            _ => PLACE_KEPT_S,
+        };
+        if left_at(&p).is_none_or(|t| now - t >= kept) {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -495,9 +631,8 @@ fn prune(root: &Path, now: i64) {
             // Counted from the waiter's last look, not from this pass: with nobody else
             // queued, this pass may come hours after it ended.
             let seen = mtime_secs(&p).filter(|t| now - t < PLACE_KEPT_S);
-            if let (Some(seen), Some(name)) = (seen, p.file_name().and_then(|n| n.to_str())) {
-                let _ = std::fs::create_dir_all(&left)
-                    .and_then(|()| std::fs::rename(&p, left.join(format!("{seen}.{name}"))));
+            if let Some(seen) = seen {
+                set_aside(root, &p, seen, now);
             }
             let _ = std::fs::remove_file(&p);
         }
@@ -996,6 +1131,57 @@ mod tests {
         assert!(look(1000 + 2 * PASSED_OVER_S));
     }
 
+    /// One job runs beside, and the load is over the usual ceiling (2.0) but under the gate's.
+    #[test]
+    fn the_merge_gate_starts_over_the_ceiling_and_back_to_back_gates_starve_nobody() {
+        const GATE: &str = "agent-fleet merge x";
+        let load = |load_per_core| Measure {
+            load_per_core,
+            ..calm()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let w: Vec<Sleeper> = (0..5).map(|_| Sleeper::new()).collect();
+        let jobs: Vec<Sleeper> = (0..5).map(|_| Sleeper::new()).collect();
+        std::fs::create_dir_all(dir(root).join("running")).unwrap();
+        let text = mark(w[4].pid(), "s", "/w", at(1), "t");
+        std::fs::write(dir(root).join("running").join("1"), text).unwrap();
+        enqueue(root, w[0].pid(), "a", "/w", at(1000)).unwrap();
+        for (i, gate) in (1..).zip(&w[1..4]) {
+            enqueue(root, gate.pid(), GATE, "/w", at(1000 + i)).unwrap();
+        }
+        let ends = |i: usize| {
+            std::fs::remove_file(dir(root).join("running").join(jobs[i].pid().to_string())).unwrap()
+        };
+        let said = |l: f64, s: i64| list(root, &rule(), &load(l), s).unwrap().pop().unwrap();
+        assert!(said(3.0, 1100).contains("ceiling 3.00 (the merge gate's)"));
+        assert!(!pass(root, &w[1], GATE, &jobs[1], load(3.0), 1100));
+        assert!(!pass(root, &w[0], "a", &jobs[0], load(2.5), 1100));
+        assert!(pass(root, &w[1], GATE, &jobs[1], load(2.5), 1100));
+        // A second gate does not use the higher ceiling while the first runs.
+        assert!(!pass(root, &w[2], GATE, &jobs[2], load(2.5), 1200));
+        ends(1);
+        // After a gate, the load holds the other waiter: the next gate goes, not nobody.
+        assert!(pass(root, &w[2], GATE, &jobs[2], load(2.5), 1300));
+        ends(2);
+        // Fifteen minutes in the queue: now the gates wait for it, and it for the load.
+        let late = 1000 + RELEASE_AFTER_S;
+        let held = said(2.5, late);
+        assert!(held.ends_with("ceiling 2.00"), "{held}");
+        assert!(!pass(root, &w[3], GATE, &jobs[3], load(2.5), late));
+        assert!(!pass(root, &w[0], "a", &jobs[0], load(2.5), late));
+        assert!(!pass(
+            root,
+            &w[3],
+            GATE,
+            &jobs[3],
+            load(2.5),
+            late + 2 * PASSED_OVER_S
+        ));
+        assert!(pass(root, &w[0], "a", &jobs[0], load(1.5), late + 200));
+        assert!(pass(root, &w[3], GATE, &jobs[3], load(2.5), late + 300));
+    }
+
     #[test]
     fn the_list_says_what_runs_who_waits_and_what_holds_the_next() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1024,6 +1210,21 @@ mod tests {
             ..calm()
         };
         assert!(said(low)[2].contains("held by memory"));
+    }
+
+    /// #2374: the host's next try may stand behind a merge gate for long.
+    #[test]
+    fn a_builds_place_is_kept_longer_than_another_waiters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (build, test) = (Sleeper::new(), Sleeper::new());
+        for (scope, pid) in [(BUILD_SCOPE, build.pid()), ("cargo test", test.pid())] {
+            let ticket = enqueue(root, pid, scope, "/w", at(100)).unwrap();
+            set_aside(root, &ticket, 200, 200);
+        }
+        prune(root, 200 + BUILD_PLACE_KEPT_S - 1);
+        assert_eq!(kept_place(root, "cargo test", "/w"), None);
+        assert_eq!(kept_place(root, BUILD_SCOPE, "/w"), Some(at(100)));
     }
 
     #[test]

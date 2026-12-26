@@ -24,6 +24,18 @@ use crate::starts::{Origin, Read, Record, Source};
 /// agent is bare together, on a machine that may just have run out of memory.
 const AT_ONCE: usize = 3;
 
+/// How long after claude's exit dialog no new `/exit` is typed.
+const AFTER_DIALOG: chrono::Duration = chrono::Duration::minutes(30);
+
+/// What its lead hears of an agent that has been due since `since`, once that is long.
+fn never_rests(since: DateTime<Utc>) -> Option<String> {
+    (Utc::now() - since >= NEVER_RESTS).then(|| {
+        "runs without the fleet's settings and has not come to rest for 30 minutes; it is not \
+         forced"
+            .to_string()
+    })
+}
+
 pub(super) struct Permits(Arc<tokio::sync::Semaphore>);
 
 impl Default for Permits {
@@ -165,23 +177,10 @@ impl Host {
                 MayStart::Unreadable(why) => return cannot(why),
             },
             Source::Profile { profile, repo } => {
-                let prof = match self.profile_now(profile, repo) {
+                let prof = match self.profile_checked(&record.kind, profile, repo) {
                     Ok(p) => p,
-                    Err(e) => return cannot(format!("its profile cannot be read: {e:#}")),
+                    Err(why) => return cannot(why),
                 };
-                if prof.kind != record.kind {
-                    return cannot(format!(
-                        "profile {profile:?} now starts {}, not {}",
-                        prof.kind, record.kind
-                    ));
-                }
-                if !prof.env_file.is_empty()
-                    && let Err(e) = home()
-                        .context("no home directory")
-                        .and_then(|h| check_env_files(&prof.env_file, &h))
-                {
-                    return cannot(format!("{e:#}"));
-                }
                 theirs = prof.args;
                 start.profile = profile.clone();
                 start.unset_env = prof.unset_env;
@@ -277,6 +276,31 @@ impl Host {
         }
     }
 
+    /// The profile as it reads now, if a start of `kind` can be made from it.
+    pub(in crate::host) fn profile_checked(
+        &self,
+        kind: &str,
+        profile: &str,
+        repo: &str,
+    ) -> Result<crate::fleet_config::Profile, String> {
+        let prof = self
+            .profile_now(profile, repo)
+            .map_err(|e| format!("its profile cannot be read: {e:#}"))?;
+        if prof.kind != kind {
+            return Err(format!(
+                "profile {profile:?} now starts {}, not {kind}",
+                prof.kind
+            ));
+        }
+        if !prof.env_file.is_empty() {
+            home()
+                .context("no home directory")
+                .and_then(|h| check_env_files(&prof.env_file, &h))
+                .map_err(|e| format!("{e:#}"))?;
+        }
+        Ok(prof)
+    }
+
     /// Starts a run for `agent`, unless it was given up. Says why its lead is to hear of it.
     fn right_due(self: &Arc<Self>, agent: &str, pane: &str) -> Option<String> {
         let id = ulid::Ulid::new().to_string();
@@ -287,8 +311,10 @@ impl Host {
                 Some(Stage::Due { since, .. }) => *since,
                 _ => return None,
             };
-            if !self.right_moved(&mut r, agent, &Step::Begin(id.clone())) {
-                return None;
+            if !self.right_moved(&mut r, agent, &Step::Begin(id.clone(), Utc::now())) {
+                // Held after its exit dialog: nothing runs, and its lead hears of it as of any
+                // that never comes to rest.
+                return never_rests(since);
             }
             let run = Run {
                 agent: agent.into(),
@@ -305,11 +331,7 @@ impl Host {
             since
         };
         tokio::spawn(self.clone().restart_run(id));
-        (Utc::now() - since >= NEVER_RESTS).then(|| {
-            "runs without the fleet's settings and has not come to rest for 30 minutes; it is \
-             not forced"
-                .to_string()
-        })
+        never_rests(since)
     }
 
     fn project_of(&self, agent: &str) -> String {
@@ -438,7 +460,14 @@ impl Host {
             }
             tokio::time::sleep(WAITS.poll).await;
         };
-        self.restart_left(pane).await?;
+        let left = self.restart_left(pane).await;
+        // Its one refusal is claude's exit dialog: the work behind it may run for long, and each
+        // try types `/exit` into the pane.
+        if matches!(left, Err(Stop::Refuse(_))) {
+            let until = Utc::now() + AFTER_DIALOG;
+            self.right_move(agent, &Step::Busy(id.into(), until));
+        }
+        left?;
         self.restart_move(id, Move::Left);
         // Nothing is typed unless the same shell is in front with no child of it.
         let deadline = tokio::time::Instant::now() + WAITS.shell;

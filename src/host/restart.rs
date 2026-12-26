@@ -319,7 +319,8 @@ impl Host {
             _ => Vec::new(),
         };
         for (to, kind, text) in tells {
-            eprintln!("agent-fleet host: {text}");
+            let said = crate::cmdline::unlogged(&text);
+            eprintln!("agent-fleet host: tells {to} of a restart ({kind}): {said}");
             self.publish(self.presence(Known::MsgSent(MsgSent {
                 to,
                 kind: kind.into(),
@@ -1500,7 +1501,7 @@ mod tests {
         for n in 1..=3 {
             f.host.right_move(AGENT, &crate::right::Move::Seen(at));
             f.host
-                .right_move(AGENT, &crate::right::Move::Begin("gone".into()));
+                .right_move(AGENT, &crate::right::Move::Begin("gone".into(), Utc::now()));
             f.host.right_move(AGENT, &crate::right::Move::Cut);
             match stage(&f) {
                 Some(crate::right::Stage::Due { tries, .. }) => assert_eq!(tries, n),
@@ -1572,7 +1573,7 @@ mod tests {
         f.host
             .right_move(AGENT, &crate::right::Move::Seen(Utc::now()));
         f.host
-            .right_move(AGENT, &crate::right::Move::Begin("cut".into()));
+            .right_move(AGENT, &crate::right::Move::Begin("cut".into(), Utc::now()));
         let run = Run {
             agent: AGENT.into(),
             by: AGENT.into(),
@@ -1672,6 +1673,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn after_the_exit_dialog_no_new_exit_is_typed_for_half_an_hour() {
+        let (f, _repo) = bare(|f| {
+            f.stays = true;
+            f.below = "dialog-after-exit".into();
+        })
+        .await;
+        let mut looked = Default::default();
+        passes(&f, &mut looked, 3).await;
+        let asked = |f: &Fx| f.fake.lock().unwrap().keys.len();
+        assert_eq!(asked(&f), 1, "one /exit, one esc");
+        let Some(crate::right::Stage::Due {
+            tries: 0,
+            not_before: Some(until),
+            ..
+        }) = stage(&f)
+        else {
+            panic!("{:?}", stage(&f));
+        };
+        assert!(until > Utc::now() + chrono::Duration::minutes(29));
+        // The half hour over.
+        if let Some(crate::right::Stage::Due { not_before, .. }) =
+            f.host.restarts.lock().unwrap().right.get_mut(AGENT)
+        {
+            *not_before = Some(Utc::now());
+        }
+        passes(&f, &mut looked, 1).await;
+        assert_eq!(asked(&f), 2);
+    }
+
+    #[tokio::test]
     async fn a_run_cut_before_exit_spends_no_try() {
         let (f, _repo) = bare(|f| f.status = "working".into()).await;
         f.host
@@ -1679,7 +1710,7 @@ mod tests {
         for n in 0..4 {
             let id = format!("cut{n}");
             f.host
-                .right_move(AGENT, &crate::right::Move::Begin(id.clone()));
+                .right_move(AGENT, &crate::right::Move::Begin(id.clone(), Utc::now()));
             let run = Run {
                 agent: AGENT.into(),
                 by: AGENT.into(),
@@ -1787,6 +1818,77 @@ mod tests {
         assert_eq!(outcome, crate::event::RestartOutcome::Refused);
         let fake = f.fake.lock().unwrap();
         assert!(fake.prompts.is_empty() && fake.keys.is_empty() && fake.starts.is_empty());
+    }
+
+    /// The record a spawn writes before its program says which session it runs, then the
+    /// sighting of that session and the pass that proves it. No scan runs.
+    async fn proved_on_sight(f: &Fx, proved: Option<&str>) -> Option<String> {
+        spawned_into(f, "w:1");
+        let data = &f.host.cfg.data_dir;
+        let record = crate::starts::Record {
+            agent: AGENT.into(),
+            kind: "claude".into(),
+            args: Some(settings_args()[2..4].to_vec()),
+            origin: crate::starts::Origin::Fleet,
+            fleet_session: proved.map(str::to_string),
+            ..Default::default()
+        };
+        crate::starts::save(data, &record);
+        let row = json!({ "name": "a", "pane_id": "w:1", "agent": "claude",
+            "agent_status": "idle", "agent_session": { "value": "s1" } });
+        f.host.agent_up("w:1", &row).await;
+        f.host.prove_waiting(&mut Default::default()).await;
+        match crate::starts::read(data, AGENT) {
+            crate::starts::Read::Found(r) => r.fleet_session,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_is_proved_when_it_is_first_seen() {
+        let f = fx(|f| f.args = settings_args()).await;
+        assert_eq!(proved_on_sight(&f, None).await.as_deref(), Some("s1"));
+    }
+
+    /// The coordinator's rotation writes its record after the session was seen, and no bell.
+    #[tokio::test]
+    async fn a_record_written_after_the_sighting_is_proved_by_the_next_round() {
+        let f = fx(|f| f.args = settings_args()).await;
+        assert_eq!(proved_on_sight(&f, None).await.as_deref(), Some("s1"));
+        let data = &f.host.cfg.data_dir;
+        let found = || match crate::starts::read(data, AGENT) {
+            crate::starts::Read::Found(r) => *r,
+            other => panic!("{other:?}"),
+        };
+        let mut record = found();
+        record.fleet_session = None;
+        crate::starts::save(data, &record);
+        f.host.queue_unproved();
+        f.host.prove_waiting(&mut Default::default()).await;
+        assert_eq!(found().fleet_session.as_deref(), Some("s1"));
+    }
+
+    #[tokio::test]
+    async fn a_session_herdr_did_not_answer_for_is_proved_once_it_answers() {
+        let f = fx(|f| f.args = settings_args()).await;
+        f.fake.lock().unwrap().mute = true;
+        assert_eq!(proved_on_sight(&f, None).await, None);
+        f.fake.lock().unwrap().mute = false;
+        f.host.queue_unproved();
+        f.host.prove_waiting(&mut Default::default()).await;
+        match crate::starts::read(&f.host.cfg.data_dir, AGENT) {
+            crate::starts::Read::Found(r) => assert_eq!(r.fleet_session.as_deref(), Some("s1")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_persons_own_program_under_the_name_never_becomes_the_proved_one() {
+        let f = fx(|_| {}).await;
+        assert_eq!(
+            proved_on_sight(&f, Some("before")).await.as_deref(),
+            Some("before")
+        );
     }
 
     async fn kept_record(f: &Fx) -> crate::starts::Read {
@@ -2082,6 +2184,20 @@ mod tests {
         // `/clear`, before any answer.
         names("B", own);
         assert_eq!(proved(kept_record(&f).await).as_deref(), Some("B"));
+        // What the status line proved is the last session seen under the name too, also when
+        // the record named it already: a return is refused while the two differ.
+        let last = || {
+            f.host
+                .sessions
+                .lock()
+                .unwrap()
+                .get(AGENT)
+                .map(|s| s.id.clone())
+        };
+        assert_eq!(last().as_deref(), Some("B"));
+        f.host.remember_session(AGENT, "claude", "old");
+        kept_record(&f).await;
+        assert_eq!(last().as_deref(), Some("B"));
         // herdr's own word wins whenever there is one.
         f.fake.lock().unwrap().session = Some("H".into());
         assert_eq!(proved(kept_record(&f).await).as_deref(), Some("H"));

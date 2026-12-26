@@ -7,6 +7,7 @@ import {after, before, test} from 'node:test';
 import {chromium, type Browser, type BrowserContextOptions, type Page} from 'playwright';
 import {polled, soon} from './clock.ts';
 import {BOARD, EVERY_TASK, LONG, REDS, TABLES} from './fixture.ts';
+import {fontAt} from './fontFiles.ts';
 import {widen} from './harness.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
@@ -50,12 +51,15 @@ const server = createServer((request, reply) => {
     return void request.on('end', () => {
       const {code} = JSON.parse(body);
       if (code === 'proxied') return reply.writeHead(403).end();
+      if (code === 'theirs') return reply.writeHead(409).end();
       if (code === 'broken') return reply.writeHead(500).end();
       if (code === 'silent') return request.socket.destroy();
       if (!unused.delete(code)) return reply.writeHead(410).end();
       reply.writeHead(200, {'content-type': 'application/json'}).end('{"token":"good"}');
     });
   }
+  const font = fontAt(path);
+  if (font) return reply.writeHead(200, {'content-type': 'font/woff2'}).end(font);
   if (path === '/ui/fleet') return reply.writeHead(200, {'content-type': 'application/json'}).end('{"name":"blue"}');
   if (path !== '/board') return reply.writeHead(404).end();
   if (isDown) return reply.writeHead(503).end();
@@ -577,6 +581,11 @@ test('the sign-in page names the command with the fleet, and says why a link did
     assert.equal(await tab.getByText(/used already|the hub sees/).count(), 0);
   });
   await open('#code=spent', {}, tab => tab.getByText(/used already or is older than 10 minutes/).waitFor());
+  await open('#code=theirs', {}, async tab => {
+    await tab.getByText('This link was made for another user of this computer.').waitFor();
+    await tab.getByText('agent-fleet --instance blue ui --link prints').waitFor();
+    assert.equal(await tab.getByText(/used already/).count(), 0);
+  });
   await open('#code=proxied', {}, async tab => {
     await tab.getByText(/not the one the hub sees/).waitFor();
     assert.equal(await tab.getByText(/used already/).count(), 0);

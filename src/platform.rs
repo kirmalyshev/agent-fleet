@@ -85,6 +85,29 @@ pub(crate) struct Memory {
     pub swap_total: u64,
 }
 
+/// What a slice of agents' commands says of its memory, each file's text as it is.
+pub(crate) struct SliceMemory {
+    /// `memory.events` and `memory.events.local`.
+    pub events: String,
+    pub local: String,
+    /// Its `memory.max`, and that of the group of all agents.
+    pub max: String,
+    pub all_max: String,
+}
+
+/// What one group of processes may hold (`groups`, #2216). `None`: not limited.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct GroupLimits {
+    /// Bytes of memory, past which the kernel ends a process of the group.
+    pub memory: u64,
+    pub swap: Option<u64>,
+    /// Processes and threads, past which none more starts.
+    pub tasks: Option<u64>,
+}
+
+/// Groups of processes the system limits, named as the system names them.
+pub(crate) use os::groups;
+
 /// What is so on a platform, whatever machine it is.
 pub(crate) struct Facts {
     /// `expr` by its full path.
@@ -118,9 +141,15 @@ pub(crate) struct Facts {
     pub lower_shell: Option<&'static str>,
     /// Whether that line replaces the shell with a new one, which must be awaited.
     pub lower_replaces_shell: bool,
+    /// What a shell runs to say `low` when it is in that class.
+    pub lower_check: &'static str,
 }
 
 pub(crate) const FACTS: Facts = os::FACTS;
+
+/// The user who holds the TCP connection from `peer` to `local`, both ends on this machine;
+/// `None` when this system does not say, or has no such connection.
+pub(crate) use os::peer_user;
 
 /// Every process on this machine at one moment. Empty where it cannot be read.
 pub(crate) use os::processes;
@@ -178,11 +207,42 @@ pub(crate) use os::services;
 /// has them, and the command that starts the one of each. `config` is `$XDG_CONFIG_HOME`.
 pub(crate) use os::service_files;
 
+/// Whether `setup` makes services of the user on this platform, and can here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) enum UserServices {
+    Here,
+    /// This platform has them, and `setup` does not make them yet.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    NotYet,
+    /// The system runs no service manager, as in a container.
+    Absent,
+    /// It runs one, and this user's does not answer.
+    NoManager,
+}
+pub(crate) use os::user_services;
+
 pub(crate) use os::memory;
 
 /// A command for `program` that runs, with all it starts, in a class below the person's own
 /// programs: the agents' work must not freeze their windows (#2367). Lower, never stopped.
 pub(crate) use os::lower_command;
+
+/// [`lower_command`] where `lower`, else `program` as it is.
+pub(crate) fn class_command(program: &std::ffi::OsStr, lower: bool) -> std::process::Command {
+    match lower {
+        true => lower_command(program),
+        false => std::process::Command::new(program),
+    }
+}
+
+/// A shell cannot clamp itself, so macOS replaces it by itself under `taskpolicy`, by the same
+/// pid. The same shell is run under it first: an `exec` that fails can end the shell and its
+/// pane. The exported environment stays; the rc files run again.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const REPLACE_SHELL: &str = "s=$(ps -o comm= -p $$) && s=${s#-} && \
+    /usr/sbin/taskpolicy -c utility \"$s\" -c : >/dev/null 2>&1 && \
+    exec /usr/sbin/taskpolicy -c utility \"$s\" -i";
 
 /// Gives `owner`'s rights on the folder `name` in the open folder `parent` back to it, also when
 /// it has none. Never through a link, and only on a folder `owner` owns.
@@ -265,6 +325,38 @@ mod lower_tests {
         std::io::Write::write_all(&mut sh.stdin.take().unwrap(), script.as_bytes()).unwrap();
         let out = sh.wait_with_output().unwrap();
         assert_lower(&String::from_utf8_lossy(&out.stdout));
+    }
+
+    /// The Mac's line with a stand-in for `taskpolicy`: with none, or one that may not run,
+    /// the shell lives and reads on; with a working one it is replaced and reads on.
+    #[test]
+    fn the_replacing_line_never_ends_the_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("taskpolicy");
+        let ran = |text: Option<&str>| {
+            if let Some(text) = text {
+                crate::write_script(&tool, text);
+            }
+            let line =
+                super::REPLACE_SHELL.replace("/usr/sbin/taskpolicy", &tool.to_string_lossy());
+            let script = format!("{line}\necho \"alive ${{CLAMPED:-no}}\"\n");
+            // bash, as a pane's: dash reads a piped script whole, and its successor gets none.
+            let mut sh = Command::new("bash")
+                .env("HOME", dir.path())
+                .env_remove("ENV")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(&mut sh.stdin.take().unwrap(), script.as_bytes()).unwrap();
+            String::from_utf8_lossy(&sh.wait_with_output().unwrap().stdout).into_owned()
+        };
+        assert_eq!(ran(None), "alive no\n", "no tool");
+        let refuses = "#!/bin/sh\nexit 1\n";
+        assert_eq!(ran(Some(refuses)), "alive no\n", "a tool that may not run");
+        let works = "#!/bin/sh\nshift 2\nCLAMPED=yes exec \"$@\"\n";
+        assert_eq!(ran(Some(works)), "alive yes\n");
     }
 
     #[test]

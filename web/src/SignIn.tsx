@@ -10,8 +10,8 @@ import {Heading, Text} from '@astryxdesign/core/Text';
 import {TextInput} from '@astryxdesign/core/TextInput';
 import {ExtLink} from './ExtLink.tsx';
 
-/** Why a one-time link did not sign in: used or old, the page's address refused, or no answer from the hub. */
-export type LinkFailure = 'dead' | 'refused' | 'unanswered';
+/** Why a one-time link did not sign in: used or old, the page's address refused, made for another user, or no answer from the hub. */
+export type LinkFailure = 'dead' | 'refused' | 'other-user' | 'unanswered';
 
 const NEW_TOKEN = 'https://github.com/kirmalyshev/agent-fleet/blob/main/docs/GUIDE.md#a-new-token-for-the-hub';
 
@@ -58,6 +58,9 @@ export function SignIn({isRefused, linkFailure, onSignIn}: {isRefused: boolean; 
             )}
             {linkFailure === 'unanswered' && (
               <Banner status="warning" title="The hub did not answer." description="Is the fleet running? Then ask for a new link: this one may be used up." />
+            )}
+            {linkFailure === 'other-user' && (
+              <Banner status="error" title="This link was made for another user of this computer." description={`If it should be yours, ${command} --link prints a link without this limit. Or paste the hub token below.`} />
             )}
             {linkFailure === 'refused' && (
               <Banner

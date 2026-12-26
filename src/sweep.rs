@@ -19,7 +19,9 @@ use crate::state::State;
 pub(crate) use keep::{Class, Keep};
 
 mod copies;
+pub(crate) mod deletions;
 mod keep;
+pub(crate) mod leftover;
 mod scratchpad;
 mod tmp;
 pub(crate) use crate::platform::in_memory;
@@ -1018,7 +1020,7 @@ async fn ask(dir: &Path, args: &[&str]) -> Result<String, Keep> {
 
 /// The newest mtime among the tree root, its `.git` file and its gitdir's HEAD, index and reflog:
 /// a commit, checkout or `git add` touches those, though not the root.
-fn newest_touch(tree: &Path) -> Option<SystemTime> {
+pub(crate) fn newest_touch(tree: &Path) -> Option<SystemTime> {
     let mut files = vec![tree.to_path_buf(), tree.join(".git")];
     if let Ok(t) = std::fs::read_to_string(tree.join(".git"))
         && let Some(dir) = t.trim().strip_prefix("gitdir:")
@@ -1168,7 +1170,7 @@ pub fn real_pr_head<'a>(
     tree: &'a Path,
     sha: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     Box::pin(async move { pr_head_with(&gh, tree, sha).await })
 }
 
@@ -1185,23 +1187,7 @@ async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> 
     if crate::forge::for_proof(&slug, tree) != crate::forge::Forge::GitHub {
         return Ok(false);
     }
-    let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
-    let path = format!("repos/{slug}/commits/{sha}/pulls");
-    let args = ["api", &path, "--jq", &jq];
-    let c = tokio::process::Command::from(
-        crate::forge::github::command(gh, &args).map_err(|e| format!("{e:#}"))?,
-    );
-    let out = crate::kill::limited(c, GH_LIMIT)
-        .await
-        .map_err(|e| format!("gh: {e:#}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("gh: {}", err.lines().next().unwrap_or("failed")));
-    }
-    let count = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse::<u32>()
-        .map_err(|_| "gh: no count")?;
+    let count = crate::forge::closed_prs_headed(gh, &slug, sha, GH_LIMIT).await?;
     if count > 0 {
         return Ok(true);
     }
@@ -1751,7 +1737,7 @@ fn keep_target_cache(
 /// The newest mtime anywhere in `dir` (symlinks not followed), cut short once an entry newer
 /// than `fresh` is seen: the cache is then too new, whatever else is in it. Any entry it cannot
 /// read makes the age unproven: `Err`.
-fn newest_under(dir: &Path, fresh: SystemTime) -> std::io::Result<SystemTime> {
+pub(crate) fn newest_under(dir: &Path, fresh: SystemTime) -> std::io::Result<SystemTime> {
     let mut newest = std::fs::symlink_metadata(dir)?.modified()?;
     for e in std::fs::read_dir(dir)? {
         if newest > fresh {
@@ -3529,14 +3515,36 @@ mod tests {
         assert!(rep.kept.is_empty(), "{:?}", rep.kept);
     }
 
-    fn tmp(tag: &str) -> PathBuf {
+    /// A test's own folder, gone when it is dropped, also by a failed assertion. Hold it as long
+    /// as anything in it is used: `tmp("x").join("y")` drops it at the end of the statement.
+    struct Tmp {
+        path: PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for Tmp {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for Tmp {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn tmp(tag: &str) -> Tmp {
         // Test trees must not take the machine's umask: `private_dir` refuses group-writable dirs (#740).
         // SAFETY: umask only sets this process's file-creation mask.
         unsafe { libc::umask(0o022) };
-        let d = std::env::temp_dir().join(format!("af-sweep-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::canonicalize(&d).unwrap()
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("af-sweep-{tag}-"))
+            .tempdir()
+            .unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap();
+        Tmp { path, _dir: dir }
     }
 
     fn sh(dir: &Path, args: &[&str]) {
@@ -3683,7 +3691,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_orphan_sweep_leaves_a_tree_in_a_kept_scratchpad() {
-        let root = tmp("keepwt").join("scratchpad");
+        let dir = tmp("keepwt");
+        let root = dir.join("scratchpad");
         std::fs::create_dir_all(&root).unwrap();
         let (_, tree) = repo_with_tree(&root, "wt", true);
         std::fs::write(root.join("keep"), "").unwrap();
@@ -4850,7 +4859,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_proved_tree_with_clean_pushed_submodules_goes() {
-        let tree = tree_with_submodule(&tmp("sub-clean"));
+        let dir = tmp("sub-clean");
+        let tree = tree_with_submodule(&dir);
         old(&tree);
         let rep = sweep_orphans(
             std::slice::from_ref(&tree),
@@ -4872,13 +4882,15 @@ mod tests {
     #[tokio::test]
     async fn the_removal_rechecks_and_never_forces_past_submodule_work() {
         // Untracked work in the submodule.
-        let tree = tree_with_submodule(&tmp("sub-untracked"));
+        let dir = tmp("sub-untracked");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         std::fs::write(tree.join("s/new.txt"), "work").unwrap();
         assert!(remove_tree(&tree, &h).await.is_err());
         assert!(tree.join("s/new.txt").exists());
         // A commit only the submodule has, on a side branch: its status is clean.
-        let tree = tree_with_submodule(&tmp("sub-side"));
+        let dir = tmp("sub-side");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         let s = tree.join("s");
         sh(&s, &["checkout", "-qb", "side"]);
@@ -4888,14 +4900,16 @@ mod tests {
         assert!(e.contains("on no remote"), "{e}");
         assert!(tree.exists());
         // Hidden by `submodule.s.ignore = all`, still seen.
-        let tree = tree_with_submodule(&tmp("sub-ignored"));
+        let dir = tmp("sub-ignored");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         sh(&tree, &["config", "submodule.s.ignore", "all"]);
         std::fs::write(tree.join("s/new.txt"), "work").unwrap();
         assert!(remove_tree(&tree, &h).await.is_err());
         assert!(tree.join("s/new.txt").exists());
         // HEAD moved since the proof.
-        let tree = tree_with_submodule(&tmp("sub-moved"));
+        let dir = tmp("sub-moved");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         sh(&tree, &["commit", "-q", "--allow-empty", "-m", "since"]);
         let e = remove_tree(&tree, &h).await.unwrap_err();
@@ -4929,7 +4943,8 @@ mod tests {
             "{e}"
         );
         // A deinited submodule `b` whose git dir keeps a local commit, beside a clean `a`.
-        let tree = tree_with_submodules(&tmp("sub-deinit"), &["a", "b"]);
+        let dir = tmp("sub-deinit");
+        let tree = tree_with_submodules(&dir, &["a", "b"]);
         let h = head(&tree);
         let b = tree.join("b");
         sh(&b, &["checkout", "-qb", "side"]);
@@ -4940,7 +4955,8 @@ mod tests {
         assert!(e.contains("on no remote"), "{e}");
         assert!(tree.exists());
         // An untracked file hidden by `status.showUntrackedFiles = no`.
-        let tree = tree_with_submodule(&tmp("sub-hidden"));
+        let dir = tmp("sub-hidden");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         sh(&tree, &["config", "status.showUntrackedFiles", "no"]);
         std::fs::write(tree.join("new.txt"), "work").unwrap();
@@ -4948,7 +4964,8 @@ mod tests {
         assert!(tree.join("new.txt").exists());
         // A submodule commit only its reflog holds: made on a detached HEAD, then the gitlink's
         // commit checked out again.
-        let tree = tree_with_submodule(&tmp("sub-reflog"));
+        let dir = tmp("sub-reflog");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         let s = tree.join("s");
         sh(&s, &["checkout", "-q", "--detach"]);
@@ -4959,7 +4976,8 @@ mod tests {
         assert!(tree.exists());
         // An untracked file the submodule's own `status.showUntrackedFiles = no` hides from the
         // superproject's status: only the per-submodule check sees it.
-        let tree = tree_with_submodule(&tmp("sub-own-hidden"));
+        let dir = tmp("sub-own-hidden");
+        let tree = tree_with_submodule(&dir);
         let h = head(&tree);
         sh(
             &tree.join("s"),
@@ -4988,7 +5006,8 @@ mod tests {
         assert!(e.contains("only a reflog"), "{e}");
         assert!(e2.join(".git").is_dir());
         // Clean, everything pushed: the walk proves it.
-        let tree = tree_with_submodules(&tmp("sub-walk-ok"), &["a", "b"]);
+        let dir = tmp("sub-walk-ok");
+        let tree = tree_with_submodules(&dir, &["a", "b"]);
         assert_eq!(crate::retire::repos_pushed(&tree, false), Ok(()));
     }
 
@@ -5200,11 +5219,37 @@ mod tests {
         );
         let missing = root.join("no-such-gh").to_string_lossy().into_owned();
         assert!(pr_head_with(&missing, &tree, sha).await.is_err());
-        let (_, bare) = repo_with_tree(&tmp("ghfake-noslug"), "t", false);
+        let dir = tmp("ghfake-noslug");
+        let (_, bare) = repo_with_tree(&dir, "t", false);
         assert_eq!(
             pr_head_with(&gh("one2", "echo 1"), &bare, sha).await,
             Err("no GitHub slug".into())
         );
+    }
+
+    #[tokio::test]
+    async fn a_repository_not_on_github_gives_no_proof_and_is_not_asked_about() {
+        let root = tmp("elsewhere");
+        let (repo, tree) = repo_with_tree(&root, "t", false);
+        sh(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://git.example.org/team/app",
+            ],
+        );
+        let asked = root.join("asked");
+        let gh = root.join("gh");
+        let body = format!("#!/bin/sh\ntouch '{}'\necho 1\n", asked.display());
+        crate::write_script(&gh, &body);
+        // `false` keeps the tree: only `true` lets one go.
+        assert_eq!(
+            pr_head_with(gh.to_str().unwrap(), &tree, "abc").await,
+            Ok(false)
+        );
+        assert!(!asked.exists());
     }
 
     /// A tree on `feat` whose tip is pushed, then a commit added on GitHub's side on top of it

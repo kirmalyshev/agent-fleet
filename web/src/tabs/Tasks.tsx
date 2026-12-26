@@ -13,6 +13,7 @@ import {ExtLink} from '../ExtLink.tsx';
 import {shortId} from '../findings.ts';
 import {webUrl} from '../inbox.ts';
 import {Page} from '../Page.tsx';
+import {count, offWords, partialWords, priceNote, type Sum} from '../tokens.ts';
 import {gateRows, taskChoices, taskRows, type GateRow, type TaskRow} from '../tables.ts';
 import {FACETS, NO_OWNER, NO_VIEW, readView, viewAddress, type Facet, type SortKey, type TaskView} from '../taskView.ts';
 import {useGrowing} from '../useGrowing.ts';
@@ -21,6 +22,42 @@ import type {TabProps} from './tab.ts';
 
 type Row = TaskRow & Record<string, unknown>;
 type Run = GateRow & Record<string, unknown>;
+
+/** What a task used, over the 90 days kept: output, and all input under it. */
+const used = (sum: Sum, isOneLine = false) => {
+  const out = `${count(sum.output)} out${sum.partial?.length ? ' *' : ''}`;
+  const all = `${count(sum.input)} in`;
+  return isOneLine ? (
+    <Text type="supporting" color="secondary">{[out, all, sum.price].filter(Boolean).join(' · ')}</Text>
+  ) : (
+    <VStack gap={0} hAlign="end">
+      <Text>{out}</Text>
+      <Text type="supporting" color="secondary">{all}</Text>
+      {sum.price && <Text type="supporting">{sum.price}</Text>}
+    </VStack>
+  );
+};
+
+const tokenColumn = (tasks: Record<string, Sum>): TableColumn<Row> => ({
+  key: 'tokens',
+  header: 'Tokens',
+  align: 'end',
+  width: proportional(1, {minWidth: 120}),
+  renderCell: t => (tasks[t.id] ? used(tasks[t.id]!) : '–'),
+});
+
+/** The columns, with what each task used where the hub counts it. A phone has it under the title. */
+function withTokens(columns: TableColumn<Row>[], tasks: Record<string, Sum> | undefined, isPhone: boolean): TableColumn<Row>[] {
+  if (!tasks) return columns;
+  // The title gives it the room, so the last column stays in view at 1440 px.
+  const narrower = columns.map(c => (c.key === 'title' ? {...c, width: proportional(2.5, {minWidth: 300})} : c));
+  // What is off the list price is said in the task's details, not in its cell.
+  const off = (t: Row) => tasks[t.id]?.off && offWords(tasks[t.id]!.off!);
+  const said = (cs: TableColumn<Row>[]) => cs.map(c => (c.key === 'owner' ? {...c, renderCell: (t: Row) => owner(t, off(t))} : c));
+  if (!isPhone) return said([...narrower.slice(0, -1), tokenColumn(tasks), ...narrower.slice(-1)]);
+  const [first, ...rest] = columns;
+  return said([{...first!, renderCell: (t: Row) => (<VStack>{first!.renderCell!(t)}{tasks[t.id] && used(tasks[t.id]!, true)}</VStack>)}, ...rest]);
+}
 
 const code = (t: Row) => t.id.replace(/^task:/, '');
 
@@ -36,16 +73,18 @@ const titleOf = (t: Row) =>
     <Cell>{t.title}</Cell>
   );
 
+const owner = (t: Row, more?: string) => (
+  <VStack gap={0.5}>
+    <Cell isCode>{shortId(t.head) || '–'}</Cell>
+    <Members id={t.id} names={t.owner && t.owner !== t.head ? [shortId(t.owner)] : []} more={more} />
+  </VStack>
+);
+
 const COLUMNS: TableColumn<Row>[] = [
   {key: 'id', header: 'Task', sortable: true, width: proportional(2, {minWidth: 240}), renderCell: t => <Cell isCode>{code(t)}</Cell>},
   {key: 'title', header: 'Title', sortable: true, width: proportional(3, {minWidth: 360}), renderCell: titleOf},
   {key: 'state', header: 'State', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => <State state={t.state} />},
-  {key: 'owner', header: 'Owner', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => (
-    <VStack gap={0.5}>
-      <Cell isCode>{shortId(t.head) || '–'}</Cell>
-      <Members id={t.id} names={t.owner && t.owner !== t.head ? [shortId(t.owner)] : []} />
-    </VStack>
-  )},
+  {key: 'owner', header: 'Owner', sortable: true, width: proportional(1, {minWidth: 120}), renderCell: t => owner(t)},
   {
     key: 'blockers',
     header: 'Blockers',
@@ -169,6 +208,9 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
   useFilterInAddress(card, filter, onFilter);
   // The same rows across the draws of a growing table, so only the new ones are built.
   const {rows, matched, unfiltered} = useMemo(() => taskRows(board, filter, all.isShown, Date.now(), view), [board, filter, all.isShown, view]);
+  // The column is there only when a task shown has a number to put in it.
+  const sums = rows.some(r => board.tokens?.tasks[r.id]) ? board.tokens?.tasks : undefined;
+  const columns = useMemo(() => withTokens(isMobile ? PHONE_COLUMNS : COLUMNS, sums, isMobile), [isMobile, sums]);
   const choices = useMemo(() => taskChoices(board, view), [board, view]);
   const sortable = useTableSortable<Row, SortKey>({
     sort: view.sort ? [{sortKey: view.sort.key, direction: view.sort.isDescending ? 'descending' : 'ascending'}] : [],
@@ -183,6 +225,7 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
   };
   const count = useGrowing(rows.length);
   const drawn = useMemo(() => rows.slice(0, count) as Row[], [rows, count]);
+  const why = partialWords(drawn.map(r => sums?.[r.id]));
   const gates = gateRows(board, filter) as Run[];
   const total = board.task_window?.total ?? Object.keys(board.state.tasks).length;
   const open = Object.values(board.state.tasks).filter(t => !TERMINAL.includes(taskState(t) ?? '')).length;
@@ -207,7 +250,9 @@ export function Tasks({title, board, filter, onFilter, all, card}: TabProps) {
       {rows.length > 0 ? (
         <VStack gap={2} paddingBlockStart={gates.length > 0 ? 4 : 0}>
           {gates.length > 0 && <Heading level={2}>Tasks</Heading>}
-          <Table density="compact" hasHover idKey="id" plugins={{sortable}} data={drawn} columns={isMobile ? PHONE_COLUMNS : COLUMNS} verticalAlign="top" />
+          <Table density="compact" hasHover idKey="id" plugins={{sortable}} data={drawn} columns={columns} verticalAlign="top" />
+          {why && <Text type="supporting" color="secondary">{why}</Text>}
+          {sums && board.tokens?.priced && <Text type="supporting" color="secondary">{priceNote(board.tokens.priced)}</Text>}
         </VStack>
       ) : total === 0 ? (
         <EmptyState headingLevel={2} title="No tasks yet" description="Agents record theirs with agent-fleet task add when they start an issue." />

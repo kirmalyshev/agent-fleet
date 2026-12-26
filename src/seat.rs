@@ -16,8 +16,7 @@
 //! | `seated` | yes | nothing |
 //! | `returning` | no | a coordinator in the multiplexer, then `home` |
 //!
-//! A host builds the port with the chat only when the file is there **at its start**, so the
-//! move must bring a running host to it (a restart, or a port that reads the file again).
+//! The port reads the file at each listing, so a running host follows the move with no restart.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -172,6 +171,27 @@ pub(crate) const COORDINATOR: &str = "coordinator";
 /// thread id on to every pane it opens, so who has one of these is in no chat.
 pub(crate) const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PANE_KEY"];
 
+static MARKED: OnceLock<()> = OnceLock::new();
+
+/// What a shell that is nobody is told (`note_marked`).
+pub(crate) const MARKED_SHELL: &str = "this shell is a T3 Code chat of the fleet and carries a \
+    terminal pane's mark as well, so it is nobody here: start T3 Code from its own app icon, or \
+    outside tmux and herdr";
+
+/// Why a chat whose program carries a pane's mark is not taken in.
+pub(crate) const MARKED_CHAT: &str = "T3 Code was started from a terminal pane and this chat \
+    carries its mark: start T3 Code from its own app icon, or outside tmux and herdr";
+
+/// Keeps that `main` found this process in a shell with both a chat's thread id and a pane's
+/// mark: either may be the inherited one, so it speaks for neither.
+pub(crate) fn note_marked() {
+    let _ = MARKED.set(());
+}
+
+pub(crate) fn marked() -> bool {
+    MARKED.get().is_some()
+}
+
 /// The id T3 Code gives every shell of a chat.
 const THREAD_VAR: &str = "T3CODE_THREAD_ID";
 
@@ -188,6 +208,18 @@ pub(crate) unsafe fn take_thread() {
     }
     // SAFETY: the caller's promise.
     unsafe { std::env::remove_var(THREAD_VAR) };
+}
+
+static CHAT: OnceLock<Place> = OnceLock::new();
+
+/// Keeps that this process runs in the coordinator's chat, as `main` found at its start: a
+/// hook asks who it runs for and has no data dir at hand.
+pub(crate) fn note_chat(place: Place) {
+    let _ = CHAT.set(place);
+}
+
+pub(crate) fn noted_chat() -> Option<&'static Place> {
+    CHAT.get()
 }
 
 /// Gives `cmd` the chat id this process was started with. Only for a command run **for the
@@ -213,7 +245,7 @@ pub(crate) fn var(key: &str) -> Option<String> {
 pub(crate) fn coordinator_chat(
     data_dir: &Path,
     var: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
+) -> Option<Place> {
     if PANE_MARKS
         .iter()
         .any(|k| var(k).is_some_and(|v| !v.is_empty()))
@@ -225,7 +257,7 @@ pub(crate) fn coordinator_chat(
         Read::Seat(Seat {
             at: At::Seated { place, thread },
             ..
-        }) if thread == id => Some(place.session),
+        }) if thread == id => Some(place),
         _ => None,
     }
 }
@@ -397,7 +429,7 @@ mod tests {
             std::fs::write(path(dir.path()), seat.to_string()).unwrap();
         };
         write("seated", "mcp:chat");
-        assert_eq!(said(chat).as_deref(), Some("s"));
+        assert_eq!(said(chat).unwrap().session, "s");
         for other in [
             env(&[("T3CODE_THREAD_ID", "mcp:of-a-person")]),
             env(&[]),

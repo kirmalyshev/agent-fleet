@@ -14,6 +14,11 @@ use super::tools::{
 };
 use super::{BootStart, Facts, Glance, Memory, Proc, Services};
 
+/// Not told here.
+pub(crate) fn peer_user(_: std::net::SocketAddr, _: std::net::SocketAddr) -> Option<u32> {
+    None
+}
+
 pub(super) const FACTS: Facts = Facts {
     expr: "/bin/expr",
     opener: "open",
@@ -26,12 +31,10 @@ pub(super) const FACTS: Facts = Facts {
     published_only: true,
     maxrss_unit: 1,
     oom_score: None,
-    // A shell cannot clamp itself, so it is replaced by itself under `taskpolicy`, by the same
-    // pid. The exported environment stays.
-    lower_shell: Some(
-        "s=$(ps -o comm= -p $$) && exec /usr/sbin/taskpolicy -c utility \"${s#-}\" -i",
-    ),
+    lower_shell: Some(super::REPLACE_SHELL),
     lower_replaces_shell: true,
+    // The priority of an unclamped shell is 31.
+    lower_check: "[ \"$(($(ps -o pri= -p $$)))\" -le 20 ] && echo low",
 };
 
 /// The QoS clamp every child inherits. `taskpolicy` becomes `program`, by the same pid. A
@@ -217,6 +220,10 @@ pub fn program_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
+pub(crate) fn user_services() -> super::UserServices {
+    super::UserServices::NotYet
+}
+
 pub fn service_files(home: &Path, _config: Option<PathBuf>, role: &str) -> Vec<(PathBuf, String)> {
     let file = home.join(format!("Library/LaunchAgents/agent-fleet.{role}.plist"));
     let start = format!("launchctl load '{}'", file.display());
@@ -291,6 +298,67 @@ pub fn in_memory(_: &Path) -> bool {
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let home = env("HOME").filter(|h| Path::new(h).is_absolute())?;
     Some(Path::new(&home).join("Library/Application Support/agent-fleet"))
+}
+
+pub(crate) mod groups {
+    use anyhow::{Result, bail};
+
+    use crate::platform::{GroupLimits, SliceMemory};
+
+    const NONE: &str = "macOS has no limits for groups of processes";
+
+    /// No groups here: the line is never written.
+    pub(crate) fn shell_view() -> (&'static str, &'static str) {
+        ("", "")
+    }
+
+    pub(crate) fn peak(_slice: &str) -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn slice_memory(_slice: &str) -> Option<SliceMemory> {
+        None
+    }
+
+    pub(crate) fn unavailable() -> Option<String> {
+        Some(NONE.into())
+    }
+
+    pub(crate) fn limit(_group: &str, _limits: &GroupLimits) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn in_command_scope() -> bool {
+        false
+    }
+
+    pub(crate) fn leave_command_scope(_scope: &str) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn scope_outside(_policy: bool) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn scope_in(_group: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn limited(_group: &str) -> bool {
+        false
+    }
+
+    pub(crate) fn ended_for_memory(_group: &str) -> u64 {
+        0
+    }
+
+    pub(crate) fn list(_prefix: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn drop_if_empty(_group: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 /// macOS opens no folder without the right to read it, so the change is by name inside the open

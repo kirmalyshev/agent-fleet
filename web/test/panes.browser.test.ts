@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import type {Locator, Page, WebSocketRoute} from 'playwright';
 import {BOARD} from './fixture.ts';
+import {goalsBoard} from './goalsFixture.ts';
 import {fakeHub} from './harness.ts';
 import {arrived} from './fakeHub.ts';
 
@@ -67,10 +68,29 @@ for (const [width, height] of [[390, 844], [1440, 900]]) {
       await shows(page, count => count === 30);
       await page.getByRole('button', {name: 'Fit to this screen'}).click();
       await shows(page, count => count > 30);
+      // The size asked for fits the box in the font the terminal is drawn in (#2311).
+      await page.waitForFunction(() => {
+        const host = document.querySelector('[data-pane]')!;
+        const screen = host.querySelector('.xterm-screen')!.getBoundingClientRect();
+        return screen.width <= host.parentElement!.clientWidth && screen.height <= host.parentElement!.clientHeight;
+      });
       await page.getByRole('button', {name: 'Release size'}).click();
       await shows(page, count => count === 30);
     }));
 }
+
+test('the terminal is drawn in a font the page has, Latin and Cyrillic', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    await live(page);
+    await shows(page, count => count === 30);
+    const asked = await page.locator('[data-pane] .xterm-rows').evaluate(node => getComputedStyle(node).fontFamily.split(',')[0].replaceAll('"', ''));
+    assert.equal(await page.locator('[data-pane] .xterm-rows').evaluate(node => getComputedStyle(node).fontVariantLigatures), 'none');
+    // Both faces of that name, one for each script.
+    await page.waitForFunction(family => [...document.fonts].filter(face => face.family.replaceAll('"', '') === family && face.status === 'loaded').length === 2, asked);
+    // A row no taller than the system's box-drawing letters.
+    const line = await page.locator('[data-pane] .xterm-rows > div').first().evaluate(row => row.getBoundingClientRect().height / Number.parseFloat(getComputedStyle(row.parentElement!).fontSize));
+    assert.ok(line <= 1.2, `a row is ${line} em high`);
+  }));
 
 /** A finger drag down (`by` > 0) or up, from the middle of what `at` finds. */
 async function drag(page: Page, at: Locator, by: number) {
@@ -935,3 +955,33 @@ test('an Enter while a word is still composed is sent, once', () =>
     await arrived(pane.said, 3);
     assert.deepEqual(pane.said, ['status', '\r', 'x'].map(text => ({type: 'text', text})));
   }));
+
+test('with goals a phone’s bar stands under the coordinator’s pane, and covers neither it nor what is over the keyboard', async () => {
+  board = {...BOARD, goals: goalsBoard(), given: {coordinator: seat.agent, sent: []}};
+  try {
+    await hub.open('#tab=kanban&token=good', PHONE, async page => {
+      const pane = await live(page);
+      await shows(page, count => count === 30);
+      pane.send(JSON.stringify({type: 'composes'}));
+      const bar = page.getByRole('navigation', {name: 'Views'});
+      assert.equal(await bar.getByRole('link', {name: 'Coordinator'}).getAttribute('aria-current'), 'true');
+      const key = page.getByRole('button', {name: 'Esc'});
+      const {y} = (await bar.boundingBox())!;
+      for (const at of [key, page.getByRole('textbox', {name: 'Message to the agent'})]) {
+        const box = (await at.boundingBox())!;
+        assert.ok(box.y + box.height <= y, `${box.y + box.height} over ${y}`);
+        await inSight(page, at, 844);
+      }
+      const screen = (await page.locator('[data-talk]').boundingBox())!;
+      assert.ok(screen.y + screen.height <= y + 1, `${screen.y + screen.height} over ${y}`);
+      const field = page.getByRole('textbox', {name: 'Message to the agent'});
+      await field.tap();
+      await keyboard(page, 420);
+      await inSight(page, field, 420);
+      await inSight(page, key, 420);
+      await inSight(page, page.getByRole('button', {name: 'Back'}), 420);
+    });
+  } finally {
+    board = BOARD;
+  }
+});

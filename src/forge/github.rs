@@ -3,12 +3,69 @@
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use std::path::Path;
 use std::process::Output;
 use std::time::Duration;
+
+mod answer;
+pub(super) mod reads;
+pub(super) mod writes;
+use answer::answer;
 
 /// The `gh` to run: what `AGENT_FLEET_GH` names, else `gh` from the PATH.
 pub fn bin() -> String {
     std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into())
+}
+
+/// What to say of `gh`'s sign-in; `None` when it is signed in. `gh auth status` fails alike for a
+/// refused token and for no network, so "not signed in" is said only on proof: no account at
+/// all, or GitHub's own refusal. Nothing `gh` printed is repeated: it names accounts.
+pub(super) fn sign_in(gh: &Path, limit: std::time::Duration) -> Option<String> {
+    let unchecked = "could not check that `gh` is signed in: run `gh auth status`";
+    let Ok(c) = command(&gh.to_string_lossy(), &["auth", "status"]) else {
+        return Some(unchecked.into());
+    };
+    let Ok(out) = crate::kill::limited_sync(c, limit) else {
+        return Some(unchecked.into());
+    };
+    if out.status.success() {
+        return None;
+    }
+    let said = [out.stdout, out.stderr].concat();
+    let said = String::from_utf8_lossy(&said);
+    // Another account that works leaves open which of them `gh` uses.
+    let refused = said.contains("not logged into any")
+        || (said.contains("Bad credentials") && !said.contains("Logged in to"));
+    Some(if refused {
+        "`gh` is not signed in: run `gh auth login`".into()
+    } else {
+        unchecked.into()
+    })
+}
+
+/// `gh api repos/<repo>/commits/<sha>/pulls`, counting the closed PRs headed at `sha`.
+pub(super) async fn closed_prs_headed(
+    gh: &str,
+    repo: &str,
+    sha: &str,
+    limit: Duration,
+) -> Result<u32, String> {
+    let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
+    let path = format!("repos/{repo}/commits/{sha}/pulls");
+    let args = ["api", &path, "--jq", &jq];
+    let c = tokio::process::Command::from(command(gh, &args).map_err(|e| format!("{e:#}"))?);
+    let out = crate::kill::limited(c, limit)
+        .await
+        .map_err(|e| format!("gh: {e:#}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("gh: {}", err.lines().next().unwrap_or("failed")));
+    }
+    let count = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "gh: no count")?;
+    Ok(count)
 }
 
 /// `bin args`, the only way a `gh` command is made (`tests/forge_gate.rs`): refused when the
@@ -246,6 +303,66 @@ pub(super) async fn open_heads(bin: &str, repo: &str, limit: usize) -> Result<Ve
         "list", "-R", repo, "--state", "open", "--limit", &limit, "--json", fields,
     ];
     pr_json(bin, &args).await
+}
+
+/// The stdout of `gh pr list` run to its end within `limit`.
+fn listed(c: std::process::Command, limit: Duration) -> Result<Vec<u8>> {
+    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out.stdout)
+}
+
+/// As [`crate::forge::own_prs`] answers it.
+pub(super) fn own_prs(bin: &str, repo: &str, limit: Duration) -> Result<Vec<super::Pr>> {
+    let args = [
+        "pr", "list", "-R", repo, "--state", "all", "--author", "@me",
+    ];
+    let mut c = command(bin, &args)?;
+    c.args([
+        "--limit",
+        "1000",
+        "--json",
+        "headRefName,state,headRefOid,number",
+    ]);
+    Ok(serde_json::from_slice(&listed(c, limit)?)?)
+}
+
+/// As [`crate::forge::merged_prs_of`] answers it.
+pub(super) fn merged_prs_of(
+    bin: &str,
+    repo: &str,
+    branch: &str,
+    limit: Duration,
+) -> Result<Vec<super::Pr>> {
+    let args = [
+        "pr", "list", "-R", repo, "--head", branch, "--state", "merged",
+    ];
+    let mut c = command(bin, &args)?;
+    c.args(["--json", "headRefName,state,headRefOid,number"]);
+    serde_json::from_slice(&listed(c, limit)?).context("gh pr list: bad JSON")
+}
+
+/// As [`crate::forge::open_heads_now`] answers it.
+pub(super) fn open_heads_now(
+    bin: &str,
+    repo: &str,
+    max: usize,
+    limit: Duration,
+) -> Result<Vec<super::Head>> {
+    let max = max.to_string();
+    let args = ["pr", "list", "-R", repo, "--state", "open", "--limit", &max];
+    let mut c = command(bin, &args)?;
+    c.args(["--json", "number,headRefName,isCrossRepository"]);
+    let out = crate::kill::limited_sync(c, limit).context("gh pr list")?;
+    if !out.status.success() {
+        bail!(
+            "gh pr list: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    serde_json::from_slice(&out.stdout).context("gh pr list: bad JSON")
 }
 
 /// As [`crate::forge::ended_pr`] answers it.

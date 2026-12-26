@@ -15,10 +15,10 @@
           // the token. main.tsx draws once that is over; a code that fails leaves an old sign-in as it is.
           history.replaceState(null, '', location.pathname + location.search);
           window.signingIn = fetch('/ui/sign-in', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({code}), cache: 'no-store', signal: AbortSignal.timeout(30000)})
-            // What it resolves to is what the sign-in page says: nothing, a 403, a 410 (a dead link), or no answer.
+            // What it resolves to is what the sign-in page says: nothing, a 403, a 409 (another user's link), a 410 (a dead link), or no answer.
             .then(async reply => {
               const answer = reply.ok ? await reply.json() : null;
-              if (!answer?.token) return reply.status === 410 ? 'dead' : reply.status === 403 ? 'refused' : 'unanswered';
+              if (!answer?.token) return reply.status === 410 ? 'dead' : reply.status === 403 ? 'refused' : reply.status === 409 ? 'other-user' : 'unanswered';
               localStorage.setItem('agent-fleet-token', answer.token);
             })
             .catch(() => 'unanswered');
@@ -28,6 +28,18 @@
           early.reply = fetch('/board', {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(30000)});
           early.reply.then(() => (early.answeredAt = Date.now()), () => {});
           window.early = early;
+        }
+      } catch {
+        // No storage: the script below asks as usual.
+      }
+      // An address that names the Goals tab asks for its file now, too (#2166): `loadLate` takes
+      // the answer.
+      try {
+        const raw = location.hash.slice(1);
+        const named = /(^|&)(token|tab)=/.test(raw) ? new URLSearchParams(raw).get('tab') : raw.split('/')[0];
+        if ((named || localStorage.getItem('agent-fleet-token-tab')) === 'goals') {
+          window.earlyLate = fetch('/board/late.js', {signal: AbortSignal.timeout(30000)});
+          window.earlyLate.catch(() => {});
         }
       } catch {
         // No storage: the script below asks as usual.

@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::account::{Account, Floor, Floors, Gate, Quota, QuotaProbe, Run, Sessions, ts, ts_str};
 use super::screen::{ProgramScreen, StateReader, USUAL, last_said, plain};
 use super::start::{At, BeforeBrief, Coordinator, Setup, Start};
-use super::{Commands, Compaction, Offer, OneShot, Program};
+use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const AGY: Program = Program {
@@ -19,6 +19,8 @@ pub(super) const AGY: Program = Program {
     process: "agy",
     offered: Offer::Rules,
     queues_input: false,
+    takes_in: false,
+    token_log: TokenLog::No,
     compaction: Compaction::Before,
     cache_dir: None,
     ends_turn_with: Some(StuckCause::Quota),
@@ -45,6 +47,7 @@ pub(super) const AGY: Program = Program {
         strongest: &[],
         t3code: None,
     },
+    skills: None,
     account: Account {
         quota: Quota::Probe(QuotaProbe {
             run: Run {

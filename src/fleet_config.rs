@@ -95,6 +95,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub hub: HubConfig,
+    /// `[log]`: the daemons' own log file (`fleet_config::log_config`), of the machine's
+    /// fleet.toml alone; accepted and ignored in a checkout's.
+    #[serde(default)]
+    #[allow(dead_code)]
+    // lint-allow(wire): a table a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub log: LogConfig,
     /// `[phones]`: the port the hub opens for paired phones (`fleet_config::phones_config`).
     /// Read only from the machine's own fleet.toml. Untyped here: a later key inside it must not
     /// make this binary refuse the whole file.
@@ -128,7 +134,7 @@ pub struct FleetConfig {
     // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
     pub priority: Option<toml::Value>,
     /// `[heavy]`: in the machine's fleet.toml, the heavy-job queue (`fleet_config::heavy_config`);
-    /// in a checkout's, the repository's heavy `commands` (`fleet_config::repo_heavy_commands`).
+    /// in either file, heavy `commands` (`fleet_config::heavy_commands`, `repo_heavy_commands`).
     /// Both read the file themselves, so nothing reads this field.
     #[serde(default)]
     #[allow(dead_code)]
@@ -146,6 +152,16 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub forge: Option<toml::Value>,
+    /// `[limits]` (`limits::read`): what agents may hold on this machine. Read only from the
+    /// machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub limits: Option<toml::Value>,
+    /// `[prices."<model>"]`: rows over `src/prices.toml` (#1721). Read only from the machine's
+    /// own fleet.toml; raw, and accepted and ignored in a checkout's, as `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub prices: Option<toml::Value>,
     /// `[update]` (`fleet_config::update_follows`): what this machine's self-update takes. Read
     /// only from the machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as
     /// `phones` is.
@@ -653,6 +669,7 @@ pub(crate) fn uncounted_review(repo: &str, title: &str, profile: &str) -> Option
     let (slug, pr) = words.find_map(|w| {
         let (slug, n) = w.trim_matches(crate::state::PUNCT).split_once('#')?;
         let slug = if slug.contains('/') { slug } else { repo };
+        let n = n.strip_prefix("pr").unwrap_or(n);
         Some((slug, n.parse::<u64>().ok()?))
     })?;
     Some(format!(
@@ -1468,11 +1485,9 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn a_title_with_the_pr_form_of_a_forge_that_numbers_apart_names_no_pr() {
-        assert_eq!(
-            uncounted_review("team/app", "review team/app#pr2", "opus"),
-            None
-        );
+    fn a_title_with_the_pr_form_of_a_forge_that_numbers_apart_names_that_pr() {
+        let why = uncounted_review("team/app", "review team/app#pr2", "opus").unwrap();
+        assert!(why.contains("reviews team/app#2,"), "{why}");
     }
 
     #[test]

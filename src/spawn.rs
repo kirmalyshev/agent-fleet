@@ -20,7 +20,9 @@ use crate::client::Refused;
 use crate::event::*;
 use crate::host::{Busy, Host};
 use crate::mux::herdr_call;
+use crate::service_unit::Away;
 use crate::state::{SPAWN_EXPIRED, Spawn, State};
+use std::sync::atomic::Ordering;
 
 mod grok;
 mod pane;
@@ -343,7 +345,10 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
     if !script.is_file() {
         bail!("ready script {ready:?} is not in {}", checkout.display());
     }
-    let mut cmd = tokio::process::Command::new(&script);
+    // A ready script builds: below the person's own programs, as a heavy job (#2367).
+    let lower = crate::fleet_config::lowers();
+    let mut cmd =
+        tokio::process::Command::from(crate::platform::class_command(script.as_os_str(), lower));
     cmd.args(args).arg(worktree).current_dir(worktree);
     let out = crate::kill::limited(cmd, Duration::from_secs(15 * 60))
         .await
@@ -650,8 +655,9 @@ async fn run_spawn(
             // A stale base still exists when fetch has no network; create fails clearly without it.
             if let Err(e) = git(&checkout, &["fetch", "origin"]).await {
                 eprintln!(
-                    "agent-fleet host: spawn {}: git fetch origin: {e:#}",
-                    r.name
+                    "agent-fleet host: spawn {}: git fetch origin: {}",
+                    r.name,
+                    crate::cmdline::without_userinfo(&format!("{e:#}"))
                 );
             }
             let has = |rf: String| {
@@ -1909,6 +1915,24 @@ async fn start_and_run(
             return;
         }
     }
+    // With tmux's server a unit of its own (#1901), nothing starts until that one has it. While
+    // it is on its way the request stays as it is, with no start written and nothing tried, until
+    // the server answers or the request is too old; a unit that is down is said.
+    match host.cfg.mux.server_away().await {
+        None => host.awaits_server.store(false, Ordering::Relaxed),
+        Some((name, Away::OnItsWay)) => {
+            if !host.awaits_server.swap(true, Ordering::Relaxed) {
+                eprintln!("agent-fleet host: spawn {id}: waits for {name} to have its server");
+            }
+            seen.remove(id);
+            return;
+        }
+        Some((name, Away::Down)) => {
+            let why = crate::service_unit::words(&name, Away::Down);
+            reject(host, id, sp, &why, state).await;
+            return;
+        }
+    }
     // A restart that began meanwhile takes no new spawn: the new process runs it.
     let Some(busy) = host.busy_guard(format!("spawn of {}", sp.request.agent)) else {
         return;
@@ -1986,13 +2010,18 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
     }
 }
 
-/// The lead a spawn gives its agent: the one the request names, else the agent that asked.
+/// The lead a spawn gives its agent: the one the request names, else the agent that asked. The
+/// root coordinator has none but a named one.
 fn spawned_lead(sp: &Spawn) -> Option<String> {
+    let asked_by = || {
+        let root = sp.request.level == Some(Level::RootCoordinator);
+        (!root && is_agent_id(&sp.by)).then(|| sp.by.clone())
+    };
     sp.request
         .lead
         .clone()
         .filter(|l| is_agent_id(l))
-        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()))
+        .or_else(asked_by)
 }
 
 /// The domain a handoff's replacement keeps: the replaced lead's (#1223).
@@ -5548,7 +5577,7 @@ profile = "devin"
         );
         assert!(stub.calls().is_empty());
 
-        crate::setup::add(&machine, "o/r", &co).unwrap();
+        crate::setup::add(&machine, "o/r", &co, false).unwrap();
         execute(
             &host,
             "req2",
@@ -5563,7 +5592,8 @@ profile = "devin"
         assert_eq!(r.worktree.as_deref(), Some(real.as_str()));
         assert_eq!(stub.calls()[0], "worktree.create");
         let cwd = &stub.calls.lock().unwrap()[0].1;
-        assert!(cwd.to_string().contains(co.to_str().unwrap()), "{cwd}");
+        let real_co = crate::scan::real(co.to_str().unwrap());
+        assert!(cwd.to_string().contains(&real_co), "{cwd}");
     }
 
     #[tokio::test]
@@ -9999,6 +10029,52 @@ profile = "devin"
             .collect()
     }
 
+    /// A host whose tmux server has a unit that says `says`, and no server.
+    fn host_without_server(dir: &std::path::Path, says: Away) -> Arc<Host> {
+        let file = dir.join("unit");
+        std::fs::write(&file, crate::service_unit::MARK).unwrap();
+        let instance = format!("t{}-{says:?}", std::process::id());
+        let tmux = crate::mux::Tmux::new(&instance, "s").unwrap();
+        let mut cfg = host_cfg(dir, dir.join("no"), true);
+        // As a host builds it: the agents' port inside the joined one.
+        let port = crate::mux::Mux::Tmux(Arc::new(tmux.under_unit(&file, says)));
+        cfg.mux = port.with_seat(dir, "s", "i");
+        host_of(dir, cfg)
+    }
+
+    /// #1901: while tmux's unit is on its way the request stays as it was, with nothing
+    /// started and nothing tried; with the unit down it is answered, in words.
+    #[tokio::test]
+    async fn a_spawn_waits_for_the_units_server_and_is_refused_when_it_is_down() {
+        for says in [Away::OnItsWay, Away::Down] {
+            let dir = tempfile::tempdir().unwrap();
+            let host = host_without_server(dir.path(), says);
+            let id = asked(&host, &req(None));
+            let mut seen = HashSet::from([id.clone()]);
+            start_and_run(
+                &host,
+                &id,
+                &spawn_of(req(None)),
+                &State::default(),
+                RUN,
+                &mut seen,
+            )
+            .await;
+            assert!(started_recorded(&host).is_empty(), "{says:?}");
+            match says {
+                Away::OnItsWay => {
+                    assert!(result(&host).is_none());
+                    assert!(!seen.contains(&id), "the next pass takes it again");
+                }
+                Away::Down => {
+                    let error = result(&host).unwrap().error.unwrap();
+                    assert!(error.contains("is not running"), "{error}");
+                    assert!(error.contains("systemctl --user start"), "{error}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_draining_host_writes_no_start_and_runs_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -12703,10 +12779,9 @@ env = { API_KEY = "sk-made-up-env" }"#,
         host.agent_down("w:1", "pane closed").await;
         for _ in 0..50 {
             if let [b] = &blockers(&host)[..] {
-                assert!(
-                    b.contains("dirty tree") && b.contains(wt.to_str().unwrap()),
-                    "{b}"
-                );
+                // The blocker names the tree resolved.
+                let real = crate::scan::real(wt.to_str().unwrap());
+                assert!(b.contains("dirty tree") && b.contains(&real), "{b}");
                 assert!(wt.is_dir(), "a refusal removes nothing");
                 return;
             }

@@ -1,0 +1,67 @@
+# List prices in USD per million tokens (#1721), copied from the vendor's own page. A model with no
+# row has no price: never give it another model's. `cache_write` is the shorter cache lifetime
+# (Anthropic 5 minutes, OpenAI 30 minutes), `cache_write_long` the longer (1 hour, 12 hours).
+# `above` prices a request whose whole prompt is above `prompt_over` tokens. A rate a page does not
+# give is left out. A machine replaces a row in its fleet.toml, `[prices."<model>"]`.
+# Model ids not on the price page are from the vendor's models and deprecations pages.
+
+[[source]]
+page = "https://platform.claude.com/docs/en/about-claude/pricing"
+read = "2026-12-26"
+
+[source.models]
+"claude-fable-5-2" = { input = 8, cache_write = 10, cache_write_long = 16, cache_read = 0.2, output = 40 }
+"claude-mythos-5-2" = { input = 8, cache_write = 10, cache_write_long = 16, cache_read = 0.2, output = 40 }
+"claude-fable-5-1" = { input = 10, cache_write = 12.5, cache_write_long = 20, cache_read = 0.25, output = 50 }
+"claude-mythos-5-1" = { input = 10, cache_write = 12.5, cache_write_long = 20, cache_read = 0.25, output = 50 }
+"claude-fable-5" = { input = 10, cache_write = 12.5, cache_write_long = 20, cache_read = 1, output = 50 }
+"claude-mythos-5" = { input = 10, cache_write = 12.5, cache_write_long = 20, cache_read = 1, output = 50 }
+"claude-opus-5-6" = { input = 4, cache_write = 5, cache_write_long = 8, cache_read = 0.2, output = 20 }
+"claude-opus-5-5" = { input = 4, cache_write = 5, cache_write_long = 8, cache_read = 0.2, output = 20 }
+"claude-opus-5" = { input = 5, cache_write = 6.25, cache_write_long = 10, cache_read = 0.5, output = 25 }
+"claude-opus-4-8" = { input = 5, cache_write = 6.25, cache_write_long = 10, cache_read = 0.5, output = 25 }
+"claude-opus-4-7" = { input = 5, cache_write = 6.25, cache_write_long = 10, cache_read = 0.5, output = 25 }
+"claude-opus-4-6" = { input = 5, cache_write = 6.25, cache_write_long = 10, cache_read = 0.5, output = 25 }
+"claude-opus-4-5" = { input = 5, cache_write = 6.25, cache_write_long = 10, cache_read = 0.5, output = 25 }
+"claude-opus-4-5-20251101" = { input = 5, cache_write = 6.25, cache_write_long = 10, cache_read = 0.5, output = 25 }
+"claude-opus-4-1-20250805" = { input = 15, cache_write = 18.75, cache_write_long = 30, cache_read = 1.5, output = 75 }
+"claude-sonnet-5-6" = { input = 2, cache_write = 2.5, cache_write_long = 4, cache_read = 0.1, output = 10 }
+"claude-sonnet-5-5" = { input = 2, cache_write = 2.5, cache_write_long = 4, cache_read = 0.1, output = 10 }
+"claude-sonnet-5" = { input = 2, cache_write = 2.5, cache_write_long = 4, cache_read = 0.2, output = 10 }
+"claude-sonnet-4-6" = { input = 3, cache_write = 3.75, cache_write_long = 6, cache_read = 0.3, output = 15 }
+"claude-sonnet-4-5" = { input = 3, cache_write = 3.75, cache_write_long = 6, cache_read = 0.3, output = 15 }
+"claude-sonnet-4-5-20250929" = { input = 3, cache_write = 3.75, cache_write_long = 6, cache_read = 0.3, output = 15 }
+"claude-haiku-5-5" = { input = 0.1, cache_write = 0.125, cache_write_long = 0.2, cache_read = 0.01, output = 0.5, above = { prompt_over = 100000, input = 0.5, cache_write = 0.625, cache_write_long = 1, cache_read = 0.05, output = 2.5 } }
+"claude-haiku-4-5" = { input = 1, cache_write = 1.25, cache_write_long = 2, cache_read = 0.1, output = 5 }
+"claude-haiku-4-5-20251001" = { input = 1, cache_write = 1.25, cache_write_long = 2, cache_read = 0.1, output = 5 }
+
+[[source]]
+page = "https://developers.openai.com/api/docs/pricing"
+read = "2026-12-26"
+
+[source.models]
+"gpt-6.3-astra" = { input = 8, cache_write = 10, cache_write_long = 20, cache_read = 0.4, output = 40, above = { prompt_over = 272000, input = 16, cache_write = 20, cache_write_long = 40, cache_read = 0.8, output = 60 } }
+"gpt-6.2-astra" = { input = 8, cache_write = 10, cache_write_long = 20, cache_read = 0.4, output = 40, above = { prompt_over = 272000, input = 16, cache_write = 20, cache_write_long = 40, cache_read = 0.8, output = 60 } }
+"gpt-6-astra" = { input = 10, cache_write = 12.5, cache_write_long = 25, cache_read = 1, output = 50, above = { prompt_over = 272000, input = 20, cache_write = 25, cache_write_long = 50, cache_read = 2, output = 75 } }
+"gpt-6.2-sol" = { input = 2, cache_write = 2.5, cache_write_long = 5, cache_read = 0.1, output = 10, above = { prompt_over = 272000, input = 4, cache_write = 5, cache_write_long = 10, cache_read = 0.2, output = 15 } }
+"gpt-6.1-sol" = { input = 2, cache_write = 2.5, cache_write_long = 5, cache_read = 0.1, output = 10, above = { prompt_over = 272000, input = 4, cache_write = 5, cache_write_long = 10, cache_read = 0.2, output = 15 } }
+"gpt-6-sol" = { input = 2, cache_write = 2.5, cache_write_long = 5, cache_read = 0.2, output = 10, above = { prompt_over = 272000, input = 4, cache_write = 5, cache_write_long = 10, cache_read = 0.4, output = 15 } }
+"gpt-6.1-terra" = { input = 1, cache_write = 1.25, cache_write_long = 2.5, cache_read = 0.05, output = 5, above = { prompt_over = 272000, input = 2, cache_write = 2.5, cache_write_long = 5, cache_read = 0.1, output = 7.5 } }
+"gpt-6-luna" = { input = 0.1, cache_write = 0.125, cache_write_long = 0.25, cache_read = 0.01, output = 0.5, above = { prompt_over = 272000, input = 0.2, cache_write = 0.25, cache_write_long = 0.5, cache_read = 0.02, output = 0.75 } }
+"gpt-5.6-sol" = { input = 5, cache_write = 6.25, cache_write_long = 12.5, cache_read = 0.5, output = 30, above = { prompt_over = 272000, input = 10, cache_write = 12.5, cache_write_long = 25, cache_read = 1, output = 45 } }
+"gpt-5.6-terra" = { input = 2, cache_write = 2.5, cache_write_long = 5, cache_read = 0.2, output = 12, above = { prompt_over = 272000, input = 4, cache_write = 5, cache_write_long = 10, cache_read = 0.4, output = 18 } }
+"gpt-5.6-luna" = { input = 0.2, cache_write = 0.25, cache_write_long = 0.5, cache_read = 0.02, output = 1.2, above = { prompt_over = 272000, input = 0.4, cache_write = 0.5, cache_write_long = 1, cache_read = 0.04, output = 1.8 } }
+"gpt-5.5" = { input = 5, cache_read = 0.5, output = 30, above = { prompt_over = 272000, input = 10, cache_read = 1, output = 45 } }
+"gpt-5.5-pro" = { input = 30, output = 180, above = { prompt_over = 272000, input = 60, output = 270 } }
+"gpt-5.4" = { input = 2.5, cache_read = 0.25, output = 15, above = { prompt_over = 272000, input = 5, cache_read = 0.5, output = 22.5 } }
+"gpt-5.4-pro" = { input = 30, output = 180, above = { prompt_over = 272000, input = 60, output = 270 } }
+"gpt-5.4-mini" = { input = 0.75, cache_read = 0.075, output = 4.5 }
+"gpt-5.4-nano" = { input = 0.2, cache_read = 0.02, output = 1.25 }
+"gpt-5.3-codex" = { input = 1.75, cache_read = 0.175, output = 14 }
+"gpt-5.2" = { input = 1.75, cache_read = 0.175, output = 14 }
+"gpt-5.2-pro" = { input = 21, output = 168 }
+"gpt-5.1" = { input = 1.25, cache_read = 0.125, output = 10 }
+"gpt-4.1" = { input = 2, cache_read = 0.5, output = 8 }
+"gpt-4.1-mini" = { input = 0.4, cache_read = 0.1, output = 1.6 }
+"gpt-4o" = { input = 2.5, cache_read = 1.25, output = 10 }
+"gpt-4o-mini" = { input = 0.15, cache_read = 0.075, output = 0.6 }

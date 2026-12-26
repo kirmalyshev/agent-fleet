@@ -1,5 +1,6 @@
 // The Inbox on a phone (#1504): a list, and one question a screen at the card's own address,
 // `#inbox/<id>`. The same board, presses and drafts as the cards of a wide screen.
+import {ChatAnswered} from './FromChats.tsx';
 import {useLayoutEffect, useRef, type ReactNode} from 'react';
 import {FirstSteps} from './FirstSteps.tsx';
 import {firstSteps} from './firstSteps.ts';
@@ -14,16 +15,17 @@ import {Token} from '@astryxdesign/core/Token';
 import {ChevronLeft, ChevronRight} from 'lucide-react';
 import {AnswerCard} from './AnswerCard.tsx';
 import {folded} from './answers.ts';
-import {age, type Board} from './board.ts';
+import {age, hasHosts, type Board} from './board.ts';
 import {ExtLink} from './ExtLink.tsx';
-import {GiveTask} from './GiveTask.tsx';
+import {GiveTask, SentTasks} from './GiveTask.tsx';
 import {OpenPane, usePanes} from './OpenPane.tsx';
 import {PlainWords} from './PlainWords.tsx';
 import {headingOf, inboxItems, inboxOrder, isShort, refLabel, webUrl, type Item} from './inbox.ts';
-import {setCard, useAnswers, useKept} from './inboxStore.ts';
+import {setCard, useAnswers, useKept, retakeAsk} from './inboxStore.ts';
 import {useKeptInSight, useSeen} from './seen.ts';
 import {StateMark, type Mark} from './StateMark.tsx';
 import {agentRows, type AgentRow} from './tables.ts';
+import {useInboxGoals} from './Late.tsx';
 import {Answered, AskerMark, Context, FailedPress, GoneNote, ManyRepos, OnTheWay, QuestionBody, QuestionLinks, Shot, cardKeys, lateLine, manyReposOf, markMoved, useActions, useBoardTruth,
   useCardGuards, WhyYou} from './tabs/Inbox.tsx';
 
@@ -31,11 +33,11 @@ const short = (id: string) => id.split('/').pop() ?? id;
 const ago = (since: string, skew: number) => age(Date.now() + skew - Date.parse(since));
 const href = (id: string) => `#inbox/${encodeURIComponent(id)}`;
 
-/** Whether the list is the history entry behind the page shown. */
-let isFromList = false;
-addEventListener('hashchange', event => (isFromList = new URL(event.oldURL).hash === '#inbox'));
-/** To the list: back to it when it is behind, so Back does not return to the question. */
-const toList = () => (isFromList ? history.back() : location.replace('#inbox'));
+/** Whether the history entry behind is where the question was opened: the list, or a goal. */
+let isBehind = false;
+addEventListener('hashchange', event => (isBehind = /^#(inbox$|goals\/)/.test(new URL(event.oldURL).hash)));
+/** Back there when it is behind, so Back does not return to the question; else to the list. */
+const toList = () => (isBehind ? history.back() : location.replace('#inbox'));
 
 type Props = {board: Board; token: string; skew: number; askedAt: number};
 
@@ -105,7 +107,8 @@ function Agents({board, skew}: {board: Board; skew: number}) {
   );
 }
 
-export function PhoneList({board, skew, askedAt}: Props) {
+export function PhoneList({board, token, skew, askedAt}: Props) {
+  const onGoals = useInboxGoals(board, token, skew);
   const mine = useAnswers();
   const actions = useActions();
   const kept = useKept();
@@ -116,7 +119,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
   const {live, sent} = inboxItems(all, '', Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const heading = (item: Item) => headingFor(item, board).heading;
   const {now, later, gone} = inboxOrder(live);
-  const isEmpty = !!board.given && !live.length && !sent.length;
+  const isEmpty = !!board.given && !live.length && !sent.length && !onGoals.count;
   const open = (items: Item[]) => items.filter(i => !folded(i, mine[i.id]));
   const waiting = open(live).length;
   const rows = (items: Item[]) =>
@@ -142,7 +145,7 @@ export function PhoneList({board, skew, askedAt}: Props) {
       <Heading level={1}>Inbox</Heading>
       {/* Nothing above the field but the title: with a keyboard up, Send has to stay over it. */}
       {board.given && (
-        <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
+        <GiveTask given={board.given} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
       )}
       <FirstSteps board={board} hasField={isEmpty} />
       {/* What was just chosen, with its Undo, and what did not go through. */}
@@ -162,6 +165,23 @@ export function PhoneList({board, skew, askedAt}: Props) {
         if (late) return <Text key={item.id} wordBreak="break-word">{late}</Text>;
         return null;
       })}
+      {isEmpty ? (
+        <Text type="supporting" color="secondary" display="block" justify="center">No questions for you right now.</Text>
+      ) : (
+        !waiting && !onGoals.waiting && !onGoals.proposed && <Text color="secondary">Nothing is waiting for you.</Text>
+      )}
+      {groups.map(
+        ([title, items, mark]) =>
+          items.length > 0 && (
+            <Group key={title} title={title} count={items.length} mark={mark}>
+              {rows(items)}
+            </Group>
+          ),
+      )}
+      {onGoals.sections}
+      {(sent.some(item => !folded(item, mine[item.id]) && mine[item.id]?.phase !== 'failed') || !!board.given?.chats?.answered.length) && (
+        <Heading level={5} accessibilityLevel={2} color="secondary">Answered</Heading>
+      )}
       {sent
         .filter(item => !folded(item, mine[item.id]) && mine[item.id]?.phase !== 'failed')
         .map(item => (
@@ -176,20 +196,9 @@ export function PhoneList({board, skew, askedAt}: Props) {
             }}
           />
         ))}
-      {isEmpty ? (
-        <Text type="supporting" color="secondary" display="block" justify="center">No questions for you right now.</Text>
-      ) : (
-        !waiting && <Text color="secondary">Nothing is waiting for you.</Text>
-      )}
-      {groups.map(
-        ([title, items, mark]) =>
-          items.length > 0 && (
-            <Group key={title} title={title} count={items.length} mark={mark}>
-              {rows(items)}
-            </Group>
-          ),
-      )}
+      {board.given?.chats?.answered.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={retakeAsk} />)}
       <Agents board={board} skew={skew} />
+      {board.given && <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} under={onGoals.under} />}
     </VStack>
   );
 }

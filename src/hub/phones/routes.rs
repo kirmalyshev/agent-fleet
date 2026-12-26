@@ -15,8 +15,9 @@ use serde_json::json;
 use super::Peer;
 use super::store::{Moment, Offered, Phones};
 use crate::hub::{
-    MAX_IMAGE_BYTES, Scope, Shared, board_page, board_term, error, files, get_board, get_image,
-    goals, operator_only, panes, post_answer, post_image, post_task, post_undo, reject,
+    MAX_IMAGE_BYTES, Scope, Shared, board_late, board_page, board_term, chats, error, files, fonts,
+    get_board, get_did, get_disk, get_flow, get_image, get_kept, get_stats, get_tokens, goals,
+    operator_only, panes, post_answer, post_dismiss, post_image, post_task, post_undo, reject,
 };
 
 /// The routes a paired phone has: the board's, and no other. The hub gives them the operator's
@@ -25,13 +26,27 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
     Router::new()
         .route("/", get(board_page))
         .route("/board/term.js", get(board_term))
+        .route("/board/late.js", get(board_late))
+        .route("/board/font/{file}", get(fonts::board_font))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))
         .route("/board/task", post(post_task))
+        .route("/board/dismiss", post(post_dismiss))
+        .route("/board/retake", post(chats::post_retake))
+        .route("/board/goals", post(goals::press::post_goal))
         .route("/board/goals/goal", get(goals::get_goal))
+        .route("/board/goals/history", get(goals::get_history))
+        .route("/board/goals/none", get(goals::get_no_goal))
+        .route("/board/goals/reached", get(goals::get_reached))
         .route("/board/panes", get(panes::get_panes))
         .route("/board/pane", get(panes::open_for_phone))
+        .route("/stats", get(get_stats))
+        .route("/flow", get(get_flow))
+        .route("/disk", get(get_disk))
+        .route("/did", get(get_did))
+        .route("/kept", get(get_kept))
+        .route("/tokens", get(get_tokens))
         .route(
             "/asks/{ask}/images",
             post(post_image).layer(DefaultBodyLimit::max(MAX_IMAGE_BYTES)),

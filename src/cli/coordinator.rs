@@ -12,7 +12,9 @@ fn for_the_person(instance: &str) -> String {
         "\nInstalling for somebody? Bring them to the web board, not the TUI. Tell them:\n  \
          1. The board: run `agent-fleet ui` for them: on their computer it opens their browser, signed \
          in, and prints no token. Do not hand over the bare address of `agent-fleet ui --url`: that \
-         page asks for a token.\n  \
+         page asks for a token. Where you cannot open the board for them, give them the address of \
+         `agent-fleet ui --link`, to open on the computer where the fleet runs: it works once, for \
+         10 minutes.\n  \
          2. Inbox: agents ask you their questions there.\n  \
          3. Panes: you talk to the coordinator and the leads there.\n  \
          4. An agent on an issue, from a herdr pane in the repository's checkout: \
@@ -72,19 +74,38 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             print!("{}", setup::skills_report(&found));
         }
         Cmd::Repo {
-            cmd: RepoCmd::Add { repo, dir: co },
+            cmd:
+                RepoCmd::Add {
+                    repo,
+                    dir: co,
+                    no_forge,
+                },
         } => {
             let co = match co {
                 Some(d) => d.clone(),
                 None => std::env::current_dir()?,
             };
-            let (top, changed) = setup::add(&dir, repo, &co)?;
+            let (top, changed) = setup::add(&dir, repo, &co, *no_forge)?;
             let what = if changed {
                 "connected"
             } else {
                 "already connected:"
             };
             println!("{what} {repo} {}", top.display());
+            match crate::forge::to_ask(repo) {
+                crate::forge::Forge::GitHub => {
+                    let path = std::env::var_os("PATH").unwrap_or_default();
+                    for (program, line) in setup::missing(&path, None) {
+                        if program == "gh" {
+                            println!("{line}");
+                        }
+                    }
+                }
+                crate::forge::Forge::None => println!(
+                    "no forge: no pull requests, issues or checks. A worker reports the sha it pushed, and its lead merges it with git"
+                ),
+                crate::forge::Forge::Elsewhere => {}
+            }
             let found = setup::terminal_skills(&setup::project_skill_dirs(&top));
             print!("{}", setup::skills_report(&found));
             let scripts = crate::repo_scripts::check_all(&top, Some(&dir)).await;
@@ -689,13 +710,12 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
     // #2233: for a first baseline, every PR on no live branch, sure or not.
     let mut unheld = tick::Snapshot::default();
     if cfg.prs {
-        let gh = crate::forge::github::bin();
+        let gh = crate::forge::program();
         // CI is also read of what this machine's host serves by its `--repo` flag (#2012): the
         // coordinator hears of its red main and slow checks. Its PRs are nothing to wake for.
         let mine = crate::fleet_config::registered(&dir)?;
-        let slugs: Vec<String> = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir)?
-            .into_keys()
-            .collect();
+        let checkouts = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir)?;
+        let slugs: Vec<String> = checkouts.keys().cloned().collect();
         let watch = crate::fleet_config::watch_prs(&dir);
         let mut listed = tick::list_watched(&gh, &state, slugs, &watch).await;
         let others = listed.split_off(|slug| !mine.contains_key(slug));
@@ -738,7 +758,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
             .flat_map(|(repo, prs)| prs.iter().map(move |pr| ci_time::Green { repo, pr }))
             .collect();
         if !*dry_run && replica.is_none() {
-            ci_time::attach(&gh, &dir, &state, &greens, &mut observed.0).await;
+            ci_time::attach(&gh, &dir, &checkouts, &state, &greens, &mut observed.0).await;
             timed = greens.iter().map(|g| g.pr.head.clone()).collect();
         }
         let spooled = tick::spooled_tells(&ctx.paths.spool());
@@ -950,7 +970,7 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         Ok::<(), anyhow::Error>(())
     }
     .await;
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     let mut observed = observed;
     let ended = tick::ended_observations(&gh, &ended).await;
     let greens: Vec<_> = ended
@@ -963,7 +983,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
         .collect();
     let mut ends: Vec<_> = ended.iter().map(|e| e.state.clone()).collect();
     // Only what was asked of the hub's state is ended, so this is no dry run and no replica.
-    ci_time::attach(&gh, &dir, &state, &greens, &mut ends).await;
+    let checkouts = crate::fleet_config::ci_repos(&ctx.paths.dir, &dir).unwrap_or_default();
+    ci_time::attach(&gh, &dir, &checkouts, &state, &greens, &mut ends).await;
     observed.extend(ends);
     let host = Actor {
         kind: ActorKind::Host,

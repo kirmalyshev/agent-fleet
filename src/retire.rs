@@ -208,11 +208,12 @@ fn head_advertised(inner: &Path) -> bool {
                     eprintln!(
                         "agent-fleet: retire: {} could not ask its remote {r} for {head}: {}",
                         inner.display(),
-                        String::from_utf8_lossy(&o.stderr).trim()
+                        crate::cmdline::without_userinfo(String::from_utf8_lossy(&o.stderr).trim())
                     );
                     false
                 }
                 Err(e) => {
+                    let e = crate::cmdline::without_userinfo(&e.to_string());
                     eprintln!("agent-fleet: retire: git ls-remote {r}: {e}");
                     false
                 }
@@ -2622,27 +2623,30 @@ pub(crate) enum Scratch {
     Deleted,
 }
 
-/// What `agent` left running from its own scratch `dir` (`kill::scratch_ground`, #1440):
+/// What `agent` left running from its own scratch `dir` (`kill::ScratchDir`, #1440):
 /// the reparented processes there and what runs under them, an `agent-fleet` one only as a
 /// proven test daemon or the agent's own CLI call. Never a kept one, one marked as another
 /// `live` agent's, or the caller's lineage. A folder or environment that cannot be read
 /// proves nothing.
 pub(crate) fn scratch_leaks(
     procs: &crate::scan::Procs,
-    dir: &str,
+    dir: &crate::kill::ScratchDir,
     agent: &str,
     live: &std::collections::HashSet<String>,
     when: Scratch,
     kept: &dyn Fn(u32) -> bool,
 ) -> Vec<crate::scan::Leftover> {
-    let inside = |p: &str| crate::scan::inside(p, dir);
+    let inside = |p: &str| crate::scan::inside(p, &dir.real);
+    // For what a process spelled itself; the kernel gives the cwd and program file resolved.
+    let spelled = |p: &str| dir.resolve(p);
     let rooted = |pid: u32, p: &crate::scan::Proc| {
         let cwd = p.cwd.as_deref().is_some_and(inside);
         let exe = crate::scan::exe_of(pid);
         let here = match when {
             Scratch::Deleting => {
                 cwd || exe.is_some_and(|(x, _)| inside(&x))
-                    || crate::scan::env_value(pid, "AGENT_FLEET_HOME").is_some_and(|h| inside(&h))
+                    || crate::scan::env_value(pid, "AGENT_FLEET_HOME")
+                        .is_some_and(|h| dir.place(&h).is_some())
             }
             Scratch::Deleted => {
                 (cwd && p.deleted) || exe.is_some_and(|(x, deleted)| deleted && inside(&x))
@@ -2655,7 +2659,7 @@ pub(crate) fn scratch_leaks(
     };
     let registered = crate::client::Paths::instance_dirs();
     let grounds = crate::kill::temp_roots();
-    let own = [dir.to_string()];
+    let own = [dir.real.clone()];
     let test = |pid: u32| {
         procs.0.get(&pid).is_some_and(|p| {
             let call = p
@@ -2668,13 +2672,14 @@ pub(crate) fn scratch_leaks(
                 && p.service.is_none()
                 && (call
                     || registered.as_deref().is_some_and(|reg| {
-                        crate::kill::test_daemon(
+                        crate::kill::test_daemon_by(
                             &p.name,
                             p.args.as_deref(),
                             reg,
                             &|k| crate::scan::env_value(pid, k),
                             &grounds,
                             &own,
+                            &spelled,
                         )
                     }))
         })
@@ -2948,7 +2953,7 @@ async fn stop_in_scratch(
     if crate::cache::respawning(state, agent) {
         return None;
     }
-    let dir = crate::tmpdir::base().and_then(|b| crate::kill::scratch_ground(&b, agent))?;
+    let dir = crate::tmpdir::base().and_then(|b| crate::kill::ScratchDir::of(&b, agent))?;
     let procs = crate::scan::table_wait().await?;
     let live = crate::scan::Fleet::of(state, host, "", &[]).live;
     let kept = |pid: u32| protect(&procs, pid);
@@ -3017,7 +3022,7 @@ pub async fn guarded(
     decide: Option<Decide>,
     wait: Duration,
 ) -> Result<(Outcome, Clean)> {
-    guarded_leaving(plan, wt, decide, wait, &[]).await
+    guarded_leaving(plan, wt, decide, wait, &[], None).await
 }
 
 /// `guarded`, with the pids in `leave` neither stopped nor a reason to keep the tree (#1830).
@@ -3027,12 +3032,18 @@ async fn guarded_leaving(
     decide: Option<Decide>,
     wait: Duration,
     leave: &[u32],
+    before: Option<Before<'_>>,
 ) -> Result<(Outcome, Clean)> {
     let tree = Path::new(wt);
     if !tree.exists() {
         return Ok((Outcome::Gone, Clean::default()));
     }
     let (_a, b) = locks(plan.checkout, tree, wait).await?;
+    if let Some(first) = before
+        && let Err(why) = first()
+    {
+        return Ok((Outcome::Refused(Keep::work(why)), Clean::default()));
+    }
     match assess(plan, wt, decide) {
         Ready::Gone => Ok((Outcome::Gone, Clean::default())),
         Ready::Kept => Ok((Outcome::Kept, Clean::default())),
@@ -3530,7 +3541,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                         given_up: None,
                         prs: &gh_prs,
                     };
-                    try_path(&args, Some((&u, h.sock.as_ref())), h.recheck, h.names).await?
+                    try_path(&args, Some((&u, h.sock.as_ref())), h.recheck, h.names, None).await?
                 }
                 None => {
                     close_then_leave(&Leave {
@@ -3876,7 +3887,15 @@ fn blocked(
 /// step nothing recorded; the safety gates are that the path is a real linked worktree (its
 /// own checkout answers `worktree list`), not a main checkout, and nobody up claims it.
 pub async fn run_path(h: &PathArgs<'_>) -> Done {
-    match try_path(h, None, None, None).await {
+    run_path_after(h, None).await
+}
+
+/// What a removal writes first, past the refusals and under the retire's locks.
+pub type Before<'a> = &'a (dyn Fn() -> Result<(), String> + Sync);
+
+/// `run_path` with `before` run between the two.
+pub async fn run_path_after(h: &PathArgs<'_>, before: Option<Before<'_>>) -> Done {
+    match try_path(h, None, None, None, before).await {
         Ok(d) => d,
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
@@ -4147,7 +4166,7 @@ async fn run_unrecorded_rechecked(
             Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
         };
     }
-    match try_path(h, Some((u, sock)), recheck, names).await {
+    match try_path(h, Some((u, sock)), recheck, names, None).await {
         Ok(d) => d,
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
@@ -4507,6 +4526,7 @@ async fn try_path(
     up: Option<(&Unrecorded, Option<&Mux>)>,
     recheck: Option<Recheck<'_>>,
     names: Option<Names<'_>>,
+    before: Option<Before<'_>>,
 ) -> Result<Done> {
     let me = up.map(|(u, _)| u.agent.as_str());
     if h.wt.trim().is_empty() {
@@ -4847,7 +4867,7 @@ async fn try_path(
     let (outcome, clean) = match up {
         None => {
             let leave = h.given_up.unwrap_or_default();
-            guarded_leaving(&plan, &wt, h.decide, WAIT, leave).await?
+            guarded_leaving(&plan, &wt, h.decide, WAIT, leave, before).await?
         }
         // As `try_here`: locked and read before the pane closes, so a refusal leaves it up.
         Some((u, sock)) => {
@@ -6373,6 +6393,12 @@ mod tests {
         /// environment, its launcher gone. It is `sh` under the name `agent-fleet` running the
         /// script `hub`, copied by another process so no fork here holds its write fd.
         fn bare_hub(dir: &Path) -> u32 {
+            bare_hub_at(dir, dir)
+        }
+
+        /// `bare_hub` with its data dir in `home`, its program and cwd in `dir`.
+        fn bare_hub_at(dir: &Path, home: &Path) -> u32 {
+            std::fs::create_dir_all(home).unwrap();
             std::fs::create_dir_all(dir.join("bin")).unwrap();
             let bin = dir.join("bin/agent-fleet");
             let copy = std::process::Command::new("cp")
@@ -6389,11 +6415,20 @@ mod tests {
                 ])
                 .current_dir(dir)
                 .env_clear()
-                .env("AGENT_FLEET_HOME", dir)
+                .env("AGENT_FLEET_HOME", home)
                 .process_group(0)
                 .output()
                 .unwrap();
-            String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+            let pid = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+            // Until it is the program and no longer the shell that starts it.
+            for _ in 0..500 {
+                let procs = crate::scan::Procs::read();
+                if procs.0.get(&pid).is_some_and(|p| p.name == "agent-fleet") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            pid
         }
 
         /// Whether `pid` still runs; a zombie its new parent has not reaped does not.
@@ -6439,30 +6474,86 @@ mod tests {
         /// #1440: what counts as left in a scratch, before the folder goes and after.
         #[tokio::test]
         async fn a_scratch_leak_needs_the_folder_or_its_deleted_mark() {
-            let t = tempfile::tempdir().unwrap();
-            let base = t.path().join("tmp");
-            let dir = base.join("s/me");
-            let hub = bare_hub(&dir);
-            let dir = crate::kill::scratch_ground(&base, "agent:h/s/me").unwrap();
+            // Plain, and with the root behind a link, as `~/.cache` may be (#2456).
+            for linked in [false, true] {
+                let t = tempfile::tempdir().unwrap();
+                let base = root(t.path(), linked);
+                let dir = base.join("s/me");
+                let hub = bare_hub(&dir);
+                let mine = crate::kill::ScratchDir::of(&base, "agent:h/s/me").unwrap();
+                let other = crate::kill::ScratchDir::of(&base, "agent:h/s/m").unwrap();
+                let got = (
+                    found(hub, &mine, Scratch::Deleting, false),
+                    found(hub, &mine, Scratch::Deleting, true),
+                    found(hub, &other, Scratch::Deleting, false),
+                    found(hub, &mine, Scratch::Deleted, false),
+                );
+                std::fs::remove_dir_all(&dir).unwrap();
+                let after = found(hub, &mine, Scratch::Deleted, false);
+                // Also when asked for after the folder is gone, as the later pass does.
+                let later = crate::kill::ScratchDir::of(&base, "agent:h/s/me").unwrap();
+                let later = found(hub, &later, Scratch::Deleted, false);
+                stop_bare_hub(hub).await;
+                assert_eq!(got, (true, false, false, false), "linked: {linked}");
+                assert!(after && later, "linked: {linked}");
+            }
+        }
+
+        /// #2456: a process whose only tie to a scratch is the data dir it names.
+        #[tokio::test]
+        async fn a_data_dir_in_a_scratch_counts_in_either_spelling_and_where_it_leads() {
+            for linked in [false, true] {
+                let t = tempfile::tempdir().unwrap();
+                let base = root(t.path(), linked);
+                let (me, theirs) = (base.join("s/me"), base.join("s/other"));
+                std::fs::create_dir_all(&theirs).unwrap();
+                std::fs::create_dir_all(&me).unwrap();
+                std::os::unix::fs::symlink(&theirs, me.join("to-other")).unwrap();
+                let mine = crate::kill::ScratchDir::of(&base, "agent:h/s/me").unwrap();
+                let other = crate::kill::ScratchDir::of(&base, "agent:h/s/other").unwrap();
+                let out = t.path().join("elsewhere");
+
+                let hub = bare_hub_at(&out, &me.join("data"));
+                let own = found(hub, &mine, Scratch::Deleting, false);
+                stop_bare_hub(hub).await;
+                assert!(own, "linked: {linked}");
+
+                // Spelled in my scratch, led into theirs: proves nothing for either.
+                let hub = bare_hub_at(&out, &me.join("to-other/data"));
+                let got = (
+                    found(hub, &mine, Scratch::Deleting, false),
+                    found(hub, &other, Scratch::Deleting, false),
+                );
+                stop_bare_hub(hub).await;
+                assert_eq!(got, (false, false), "linked: {linked}");
+
+                // A neighbour whose name begins the same, and a person's own, stay.
+                for home in [base.join("s/me-too/data"), t.path().join("person")] {
+                    let hub = bare_hub_at(&out, &home);
+                    let got = found(hub, &mine, Scratch::Deleting, false);
+                    stop_bare_hub(hub).await;
+                    assert!(!got, "linked: {linked}, {}", home.display());
+                }
+            }
+        }
+
+        /// A scratch root under `t`, behind a link when asked.
+        fn root(t: &Path, linked: bool) -> PathBuf {
+            let t = std::fs::canonicalize(t).unwrap();
+            std::fs::create_dir(t.join("real")).unwrap();
+            if !linked {
+                return t.join("real");
+            }
+            std::os::unix::fs::symlink(t.join("real"), t.join("link")).unwrap();
+            t.join("link")
+        }
+
+        fn found(pid: u32, dir: &crate::kill::ScratchDir, when: Scratch, kept: bool) -> bool {
+            let procs = crate::scan::Procs::read();
             let live = std::collections::HashSet::new();
-            let found = |dir: &str, when, kept: bool| -> bool {
-                let procs = crate::scan::Procs::read();
-                scratch_leaks(&procs, dir, "agent:h/s/me", &live, when, &|_| kept)
-                    .iter()
-                    .any(|l| l.pid == hub)
-            };
-            let other = base.join("s/m");
-            let got = (
-                found(&dir, Scratch::Deleting, false),
-                found(&dir, Scratch::Deleting, true),
-                found(other.to_str().unwrap(), Scratch::Deleting, false),
-                found(&dir, Scratch::Deleted, false),
-            );
-            std::fs::remove_dir_all(&dir).unwrap();
-            let after = found(&dir, Scratch::Deleted, false);
-            stop_bare_hub(hub).await;
-            assert_eq!(got, (true, false, false, false));
-            assert!(after);
+            scratch_leaks(&procs, dir, "agent:h/s/me", &live, when, &|_| kept)
+                .iter()
+                .any(|l| l.pid == pid)
         }
     }
 
@@ -8560,15 +8651,7 @@ profile = "p"
         assert_eq!(outcome, Outcome::Retired);
         assert!(!f.wt.exists());
         assert!(clean.stopped.contains(&stray.to_string()), "{clean:?}");
-        // The signalled leftover is a zombie for a breath before init reaps it.
-        for _ in 0..50 {
-            // SAFETY: kill(0) sends no signal, it only probes.
-            if unsafe { libc::kill(stray, 0) } == -1 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        panic!("the leftover outlived the retire");
+        crate::wait_gone(stray.try_into().unwrap());
     }
 
     /// The retire's stop honors the protection proof it is handed: another agent's live keep

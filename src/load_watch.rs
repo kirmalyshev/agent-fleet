@@ -1,61 +1,94 @@
-//! #2367: the HIGH LOAD warning. While a heavy job runs, a machine that stays overloaded and deep
-//! in swap for a minute is told to the job's owner and the root coordinator, once per job, with
-//! the job's processes. Nothing is stopped.
+//! #2367: the HIGH LOAD warning. While a heavy job runs, a machine that stays overloaded for a
+//! minute, with memory short or far overloaded, is told to the job's owner and the root
+//! coordinator, once per job, with the job's processes. Nothing is stopped.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 
-use crate::heavy::Job;
+use crate::heavy::{Job, Measure, Rule};
 use crate::host::Host;
 use crate::scan::Procs;
 use crate::state::State;
 
-/// The 1-minute load per core over which the machine is overloaded.
+/// The 1-minute load per core over which the machine is overloaded, when memory is short too.
 const LOAD_PER_CORE: f64 = 3.0;
-/// The swap in use over which it is also short of memory.
-const SWAP: u64 = 10 << 30;
-/// How long both must hold.
+/// The load per core that warns by itself, whatever the memory.
+const LOAD_ALONE_PER_CORE: f64 = 8.0;
+/// How long it must hold.
 const HELD: Duration = Duration::seconds(60);
 /// The most processes of a job's tree a warning names.
 const NAMED: usize = 20;
 
-pub(crate) fn over(load1: f64, cores: u32, swap_used: u64) -> bool {
-    cores > 0 && load1 > LOAD_PER_CORE * f64::from(cores) && swap_used > SWAP
+/// Which way the machine is over.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Way {
+    MemoryShort,
+    LoadAlone,
 }
 
-/// Since when the machine has been over, and the jobs already told of.
+impl Way {
+    fn said(self) -> String {
+        match self {
+            Way::MemoryShort => format!(
+                "load over {LOAD_PER_CORE} a core and memory short by the queue's own floor"
+            ),
+            Way::LoadAlone => format!("load over {LOAD_ALONE_PER_CORE} a core"),
+        }
+    }
+}
+
+/// Memory is short by the queue's own rule (`Measure::under_floor`): no number of its own.
+pub(crate) fn over(m: &Measure, rule: &Rule) -> Option<Way> {
+    // `measure` says `MAX` where the cores are not known.
+    if m.load_per_core >= f64::MAX {
+        return None;
+    }
+    if m.load_per_core > LOAD_PER_CORE && m.under_floor(rule) {
+        return Some(Way::MemoryShort);
+    }
+    (m.load_per_core > LOAD_ALONE_PER_CORE).then_some(Way::LoadAlone)
+}
+
+/// Since when the machine has been over, and who was told of which job.
 #[derive(Debug, Default)]
 pub(crate) struct Watch {
     since: Option<DateTime<Utc>>,
-    told: HashSet<(u32, i64)>,
+    told: HashSet<(u32, i64, String)>,
 }
 
 impl Watch {
-    /// One look at `now`: the jobs to tell of. A job counts as told only once [`Watch::told`].
+    /// One look at `now`: the jobs a warning is due for. Who has had it is [`Watch::untold`].
     pub(crate) fn look<'a>(
         &mut self,
         over: bool,
         jobs: &'a [Job],
         now: DateTime<Utc>,
-    ) -> Vec<&'a Job> {
-        self.told
-            .retain(|k| jobs.iter().any(|j| (j.pid, j.admitted) == *k));
+    ) -> &'a [Job] {
+        self.told.retain(|(pid, admitted, _)| {
+            jobs.iter()
+                .any(|j| (j.pid, j.admitted) == (*pid, *admitted))
+        });
         if !over || jobs.is_empty() {
             self.since = None;
-            return Vec::new();
+            return &[];
         }
-        if now - *self.since.get_or_insert(now) < HELD {
-            return Vec::new();
+        match now - *self.since.get_or_insert(now) < HELD {
+            true => &[],
+            false => jobs,
         }
-        jobs.iter()
-            .filter(|j| !self.told.contains(&(j.pid, j.admitted)))
+    }
+
+    /// Of `to`, those not yet told of `job`: one whose tell failed is tried again, alone.
+    pub(crate) fn untold(&self, job: &Job, to: Vec<String>) -> Vec<String> {
+        to.into_iter()
+            .filter(|to| !self.told.contains(&(job.pid, job.admitted, to.clone())))
             .collect()
     }
 
-    pub(crate) fn told(&mut self, job: &Job) {
-        self.told.insert((job.pid, job.admitted));
+    pub(crate) fn told(&mut self, job: &Job, to: String) {
+        self.told.insert((job.pid, job.admitted, to));
     }
 }
 
@@ -97,13 +130,17 @@ pub(crate) async fn serve(host: &Arc<Host>, state: &State, watch: &mut Watch) {
         return;
     };
     let jobs = crate::heavy::jobs(root);
-    // The machine is measured only while a heavy job runs.
-    let machine = (!jobs.is_empty()).then(crate::stats::machine_usage);
-    let over = machine
-        .as_ref()
-        .is_some_and(|m| over(m.load1, m.cores, m.swap_used));
-    let due = watch.look(over, &jobs, Utc::now());
-    let Some(m) = machine.filter(|_| !due.is_empty()) else {
+    // The machine is measured only while a heavy job runs, and by the queue's own rule.
+    let measured = (!jobs.is_empty())
+        .then(|| {
+            let config = crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)?;
+            let rule = crate::fleet_config::heavy_config(&config).ok()??;
+            let m = crate::heavy::measure();
+            over(&m, &rule).map(|way| (way, m))
+        })
+        .flatten();
+    let due = watch.look(measured.is_some(), &jobs, Utc::now());
+    let Some((way, m)) = measured.filter(|_| !due.is_empty()) else {
         return;
     };
     let homes: Vec<(String, String)> = state
@@ -111,44 +148,56 @@ pub(crate) async fn serve(host: &Arc<Host>, state: &State, watch: &mut Watch) {
         .into_iter()
         .filter_map(|(a, t)| Some((a, crate::scan::real(&t?))))
         .collect();
-    let procs = Procs::read();
-    let mut told: HashMap<u32, bool> = HashMap::new();
+    let mut procs = None;
     for job in due {
         let owner = job.cwd.as_deref().and_then(|c| {
             let real = crate::scan::real(c);
             owner(&real, &homes).map(str::to_string)
         });
+        let mut to = vec![crate::event::COORDINATOR.to_string()];
+        to.extend(
+            owner
+                .clone()
+                .filter(|a| state.coordinator() != Some(a.as_str())),
+        );
+        let to = watch.untold(job, to);
+        if to.is_empty() {
+            continue;
+        }
+        let procs = procs.get_or_insert_with(Procs::read);
         let text = format!(
-            "HIGH LOAD on {}: load {:.0} on {} cores, swap {:.1} GB, for a minute while this \
-             heavy job runs: `{}` (pid {}, in {}, of {}). Its processes: {}. Nothing was stopped.",
+            "HIGH LOAD on {}: for a minute while this heavy job runs, {}. Measured: load {:.1} a \
+             core, {} memory available, swap {}. The job: `{}` (pid {}, in {}, of {}). Its \
+             processes: {}. Nothing was stopped.",
             host.cfg.host,
-            m.load1,
-            m.cores,
-            m.swap_used as f64 / f64::from(1 << 30),
+            way.said(),
+            m.load_per_core,
+            m.memory_free.map_or("unknown".into(), gb),
+            match m.swap_total {
+                0 => "none".to_string(),
+                total => format!("{} of {} in use", gb(m.swap_used), gb(total)),
+            },
             job.scope.as_deref().unwrap_or("?"),
             job.pid,
             job.cwd.as_deref().unwrap_or("?"),
             owner.as_deref().unwrap_or("no agent the fleet knows"),
-            tree(&procs, job.pid),
+            tree(procs, job.pid),
         );
         let reference = format!("heavy:{}", job.pid);
-        let mut to = vec![crate::event::COORDINATOR.to_string()];
-        to.extend(owner.filter(|a| state.coordinator() != Some(a.as_str())));
         for to in to {
-            let sent = host
-                .tell_ref(
-                    to,
-                    crate::event::TellKind::HighLoad.wire(),
-                    &reference,
-                    text.clone(),
-                )
-                .await;
-            *told.entry(job.pid).or_insert(true) &= sent;
-        }
-        if told.get(&job.pid) == Some(&true) {
-            watch.told(job);
+            let kind = crate::event::TellKind::HighLoad.wire();
+            if host
+                .tell_ref(to.clone(), kind, &reference, text.clone())
+                .await
+            {
+                watch.told(job, to);
+            }
         }
     }
+}
+
+fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / f64::from(1 << 30))
 }
 
 #[cfg(test)]
@@ -168,32 +217,68 @@ mod tests {
         DateTime::from_timestamp(1_000_000 + s, 0).unwrap()
     }
 
+    const GB: u64 = 1 << 30;
+    const RULE: Rule = Rule {
+        max_load_per_core: 2.0,
+        min_memory_free: 8 * GB,
+    };
+
+    fn machine(load_per_core: f64, free: u64, swap_used: u64) -> Measure {
+        Measure {
+            load_per_core,
+            memory_free: Some(free),
+            memory_total: 64 * GB,
+            swap_used,
+            swap_total: 8 * GB,
+            swap_counts: true,
+            pressed: false,
+        }
+    }
+
     #[test]
-    fn both_thresholds_must_be_passed() {
-        let swap = 11 << 30;
-        assert!(over(37.0, 12, swap));
-        assert!(!over(36.0, 12, swap), "load at three a core");
-        assert!(!over(37.0, 12, 10 << 30), "swap at ten GB");
-        assert!(!over(37.0, 0, swap), "cores unknown");
+    fn high_load_needs_memory_short_unless_it_is_very_high() {
+        let of = |m: Measure| over(&m, &RULE);
+        assert_eq!(of(machine(3.1, 4 * GB, 0)), Some(Way::MemoryShort));
+        // Full swap with much memory available is no shortage.
+        assert_eq!(of(machine(3.1, 42 * GB, 8 * GB)), None);
+        // Full swap with little available is, by the queue's rule.
+        assert_eq!(of(machine(3.1, 12 * GB, 8 * GB)), Some(Way::MemoryShort));
+        // The system's own word of pressure.
+        let pressed = Measure {
+            pressed: true,
+            ..machine(3.1, 42 * GB, 0)
+        };
+        assert_eq!(of(pressed), Some(Way::MemoryShort));
+        // Load alone, or memory alone, is silent.
+        assert_eq!(of(machine(8.0, 42 * GB, 0)), None);
+        assert_eq!(of(machine(3.0, GB, 8 * GB)), None);
+        // Far over, whatever the memory; unknown cores are no load.
+        assert_eq!(of(machine(8.1, 42 * GB, 0)), Some(Way::LoadAlone));
+        assert_eq!(of(machine(f64::MAX, GB, 0)), None);
     }
 
     #[test]
     fn a_job_is_told_once_after_a_minute_over() {
         let jobs = [job(7)];
         let mut w = Watch::default();
+        let to = || vec!["coordinator".to_string(), "owner".to_string()];
         assert!(w.look(true, &jobs, at(0)).is_empty());
         assert!(w.look(true, &jobs, at(59)).is_empty());
-        let due = w.look(true, &jobs, at(60));
-        assert_eq!(due, [&jobs[0]]);
-        w.told(due[0]);
-        assert!(w.look(true, &jobs, at(65)).is_empty());
+        assert_eq!(w.look(true, &jobs, at(60)), jobs);
+        assert_eq!(w.untold(&jobs[0], to()), to());
+        // The owner's tell failed: it alone is tried again.
+        w.told(&jobs[0], "coordinator".into());
+        assert_eq!(w.untold(&jobs[0], to()), ["owner"]);
+        w.told(&jobs[0], "owner".into());
         // A calm look between does not make the same job news again.
         w.look(false, &jobs, at(70));
         w.look(true, &jobs, at(75));
-        assert!(w.look(true, &jobs, at(200)).is_empty());
+        assert_eq!(w.look(true, &jobs, at(200)), jobs);
+        assert!(w.untold(&jobs[0], to()).is_empty());
         // The next job is its own.
         let next = [job(8)];
-        assert_eq!(w.look(true, &next, at(205)), [&next[0]]);
+        assert_eq!(w.look(true, &next, at(205)), next);
+        assert_eq!(w.untold(&next[0], to()), to());
     }
 
     #[test]

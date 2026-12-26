@@ -10,6 +10,11 @@ use chrono::{DateTime, Utc};
 use super::tools::{lsof_cwd, ps_argv, ps_argvs};
 use super::{BootStart, Facts, Glance, Memory, Proc, Services};
 
+/// Not told here.
+pub(crate) fn peer_user(_: std::net::SocketAddr, _: std::net::SocketAddr) -> Option<u32> {
+    None
+}
+
 pub(super) const FACTS: Facts = Facts {
     expr: "/usr/bin/expr",
     opener: "xdg-open",
@@ -24,6 +29,7 @@ pub(super) const FACTS: Facts = Facts {
     oom_score: None,
     lower_shell: None,
     lower_replaces_shell: false,
+    lower_check: "",
 };
 
 pub fn lower_command(program: &std::ffi::OsStr) -> std::process::Command {
@@ -96,6 +102,10 @@ pub fn program_files() -> Vec<PathBuf> {
     Vec::new()
 }
 
+pub(crate) fn user_services() -> super::UserServices {
+    super::UserServices::Absent
+}
+
 pub fn service_files(_: &Path, _: Option<PathBuf>, _: &str) -> Vec<(PathBuf, String)> {
     Vec::new()
 }
@@ -118,6 +128,67 @@ pub fn in_memory(_: &Path) -> bool {
 
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
+}
+
+pub(crate) mod groups {
+    use anyhow::{Result, bail};
+
+    use crate::platform::{GroupLimits, SliceMemory};
+
+    const NONE: &str = "this system has no limits for groups of processes";
+
+    /// No groups here: the line is never written.
+    pub(crate) fn shell_view() -> (&'static str, &'static str) {
+        ("", "")
+    }
+
+    pub(crate) fn peak(_slice: &str) -> Option<u64> {
+        None
+    }
+
+    pub(crate) fn slice_memory(_slice: &str) -> Option<SliceMemory> {
+        None
+    }
+
+    pub(crate) fn unavailable() -> Option<String> {
+        Some(NONE.into())
+    }
+
+    pub(crate) fn limit(_group: &str, _limits: &GroupLimits) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn in_command_scope() -> bool {
+        false
+    }
+
+    pub(crate) fn leave_command_scope(_scope: &str) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn scope_outside(_policy: bool) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn scope_in(_group: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub(crate) fn limited(_group: &str) -> bool {
+        false
+    }
+
+    pub(crate) fn ended_for_memory(_group: &str) -> u64 {
+        0
+    }
+
+    pub(crate) fn list(_prefix: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn drop_if_empty(_group: &str) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 pub fn open_to_owner(_: BorrowedFd<'_>, _: &CStr, _: u32) -> std::io::Result<()> {
