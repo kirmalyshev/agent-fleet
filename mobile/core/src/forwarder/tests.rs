@@ -195,6 +195,8 @@ async fn the_launch_address_sets_a_cookie_no_script_reads() {
         f.secret.as_str()
     );
     assert!(said.contains(&set), "{said}");
+    // The page moves on: what it leads to must not learn this address, which holds the secret.
+    assert!(said.contains("Referrer-Policy: no-referrer\r\n"), "{said}");
     // A redirect would take the Strict cookie's request for another site's (iOS).
     assert!(!said.contains("Location:"), "{said}");
     assert!(said.ends_with("content=\"0;url=/#token=phone\">"), "{said}");

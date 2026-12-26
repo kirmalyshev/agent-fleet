@@ -240,7 +240,8 @@ async fn serve(mut client: TcpStream, door: Arc<Door>, evicted: oneshot::Receive
             // then sends no `SameSite=Strict` cookie with what a redirect leads to. A page of this
             // origin moves on by itself, and that request is the site's own.
             let set = Zeroizing::new(format!(
-                "Set-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+                "Set-Cookie: {}={}; HttpOnly; SameSite=Strict; Path=/\r\n\
+                 Referrer-Policy: no-referrer\r\n",
                 door.cookie(),
                 door.secret.as_str()
             ));
