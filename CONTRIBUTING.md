@@ -495,6 +495,7 @@ workflow is started by hand (`gh workflow run setup-clean.yml`). No publish wait
 `gh workflow run setup-clean.yml -f program='the released program'` sets up on a Mac what
 `brew install` gives instead (`-f mac=macos-26` for the other runner), with
 `scripts/setup-e2e.sh` of that release's tag, and ends with the times and `setup --check`.
+`-f mux=tmux` sets up a tmux fleet instead, with `scripts/setup-released-tmux.sh` of the branch.
 A PR that changes `docs/START.md`, and each release, run `start-commands.yml`: every `agent-fleet`
 command of that page must be one the program in the Homebrew formula knows
 (`scripts/start-commands.py`, which also says the mark for a command only a newer release has).
