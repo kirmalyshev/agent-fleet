@@ -602,13 +602,14 @@ async fn run_spawn(
         .unwrap_or_else(|| checkout.clone());
     if claude_setup(&prof.kind)
         && let Some(c) = config.as_deref()
+        && let Some(h) = home.as_deref()
         && claude_trusts_tree(c, &checkout, &tree) == Some(false)
     {
         bail!(
             "Claude Code would ask to trust {} on {}, and the fleet never answers: the operator runs `{}` there once and accepts its question about the folder",
             r.repo,
             host.cfg.host,
-            crate::lean::trust_command(&checkout)
+            crate::lean::trust_command(&checkout, c, h, &prof.unset_env)
         );
     }
     let mut other_branch = None;

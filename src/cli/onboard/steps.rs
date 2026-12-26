@@ -1200,15 +1200,14 @@ async fn coordinator(
                     ),
                     format!(
                         "run `{}` once, accept its question about the folder and leave it",
-                        lean::trust_command(&folder)
+                        lean::root_trust_command(&folder)
                     ),
                 ));
             }
             say(note(format!(
-                "{program} will ask whether to trust {}: the answer is yours. Run `{}` once and \
-                 accept; the {place} `coordinator` (`{open}`) asks it too",
-                folder.display(),
-                lean::trust_command(&folder)
+                "{program} will ask whether to trust {}: the answer is yours. Run `{open}`, open \
+                 the {place} `coordinator` and answer",
+                folder.display()
             )));
         }
         // Its commands are this fleet's, also in a session that has another name (#2180).

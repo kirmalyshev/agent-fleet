@@ -25,14 +25,18 @@ pub(crate) fn root_would_ask_trust(dir: &Path) -> bool {
 }
 
 /// The config file the root coordinator's claude reads, started from here.
-fn root_config() -> Result<PathBuf> {
+fn root_home() -> Result<PathBuf> {
     // A test never reads the operator's own configs.
-    let home = if cfg!(test) {
+    if cfg!(test) {
         crate::tmpdir::base()
     } else {
         crate::tmpdir::home()
     }
-    .ok_or_else(|| anyhow::anyhow!("lean start: no home directory"))?;
+    .ok_or_else(|| anyhow::anyhow!("lean start: no home directory"))
+}
+
+fn root_config() -> Result<PathBuf> {
+    let home = root_home()?;
     agent_config("claude", &[], &Default::default(), &home, |v| {
         std::env::var_os(v).filter(|_| !cfg!(test))
     })
@@ -319,9 +323,33 @@ fn main_of(root: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The command a person runs once to answer Claude's question about `dir`'s repository.
-pub(crate) fn trust_command(dir: &Path) -> String {
-    format!("cd {} && claude", sh_quote(&dir.to_string_lossy()))
+/// The command a person runs once to answer Claude's question about `dir`'s repository, so
+/// that the answer lands in `config`, the `.claude.json` that was read: a config outside `home`
+/// is named, and a profile that unsets `CLAUDE_CONFIG_DIR` does not take the shell's.
+pub(crate) fn trust_command(
+    dir: &Path,
+    config: &Path,
+    home: &Path,
+    unset_env: &[String],
+) -> String {
+    let env = match config.parent() {
+        Some(own) if own != home => {
+            format!("CLAUDE_CONFIG_DIR={} ", sh_quote(&own.to_string_lossy()))
+        }
+        _ if unset_env.iter().any(|v| v == "CLAUDE_CONFIG_DIR") => {
+            "env -u CLAUDE_CONFIG_DIR ".to_string()
+        }
+        _ => String::new(),
+    };
+    format!("cd {} && {env}claude", sh_quote(&dir.to_string_lossy()))
+}
+
+/// `trust_command` for the config a root's claude reads (`root_would_ask_trust`).
+pub(crate) fn root_trust_command(dir: &Path) -> String {
+    match (root_config(), root_home()) {
+        (Ok(config), Ok(home)) => trust_command(dir, &config, &home, &[]),
+        _ => format!("cd {} && claude", sh_quote(&dir.to_string_lossy())),
+    }
 }
 
 /// The repositories of `checkouts` (slug → checkout) that Claude Code would ask to trust for one
@@ -1330,6 +1358,32 @@ mod tests {
         assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
         trust(&[&t.path().join("trees")]);
         assert_eq!(claude_trusts_tree(&cfg, &co, &wt), Some(true));
+    }
+
+    /// #2151: the trust is written where the check read: a profile's own config is named.
+    #[test]
+    fn the_trust_command_reaches_the_config_that_was_read() {
+        let (home, dir) = (Path::new("/h"), Path::new("/co"));
+        let said = |unset: &[&str], env: &[(&str, &str)]| {
+            let unset: Vec<String> = unset.iter().map(|v| v.to_string()).collect();
+            let env = env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            // The operator's shell points elsewhere.
+            let shell = |v: &str| (v == "CLAUDE_CONFIG_DIR").then(|| "/shell".into());
+            let config = agent_config("claude", &unset, &env, home, shell).unwrap();
+            trust_command(dir, &config, home, &unset)
+        };
+        assert_eq!(
+            said(&[], &[("CLAUDE_CONFIG_DIR", "/own")]),
+            "cd /co && CLAUDE_CONFIG_DIR=/own claude"
+        );
+        assert_eq!(
+            said(&["CLAUDE_CONFIG_DIR"], &[]),
+            "cd /co && env -u CLAUDE_CONFIG_DIR claude"
+        );
+        assert_eq!(said(&[], &[]), "cd /co && CLAUDE_CONFIG_DIR=/shell claude");
     }
 
     /// #2151: in a repository no folder above its root counts. The rows are what Claude Code
