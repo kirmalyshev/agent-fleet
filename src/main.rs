@@ -1,6 +1,7 @@
 mod adopt;
 mod agent_id;
 mod asklog;
+mod assess;
 mod batch;
 mod behind;
 mod bench;
@@ -889,6 +890,24 @@ async fn main() -> Result<()> {
         Cmd::Sweep { .. } => return cli::teardown::sweep(&ctx, now).await,
         Cmd::Leads { repo, work } => {
             return cli::leads::run(&ctx, repo.as_deref(), work.as_deref()).await;
+        }
+        Cmd::Assess {
+            issue,
+            title,
+            repo,
+            score,
+            db,
+            json,
+        } => {
+            let asked = cli::assess::Asked {
+                issue: issue.as_deref(),
+                title: title.as_deref(),
+                repo: repo.as_deref(),
+                score: *score,
+                db: db.as_deref(),
+                json: *json,
+            };
+            return cli::assess::run(&ctx, asked).await;
         }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;

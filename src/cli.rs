@@ -1,6 +1,7 @@
 //! The command line: the clap definitions of every command and subcommand, and the parsers of
 //! their argument values.
 
+pub(crate) mod assess;
 pub(crate) mod coordinator;
 pub(crate) mod ctx;
 pub(crate) mod gate;
@@ -818,6 +819,28 @@ pub(crate) enum Cmd {
         /// An issue (`owner/name#12`, or `12` with `--repo`), or what is to be done, in words.
         #[arg(long = "for", value_name = "WHAT")]
         work: Option<String>,
+    },
+    /// How long a task may take, by rules from the record (#2198): the usual time and the slow
+    /// quarter of its repository, and of the tasks alike it.
+    Assess {
+        /// An issue: `owner/name#12`, or `12` with `--repo`.
+        #[arg(required_unless_present_any = ["title", "score"])]
+        issue: Option<String>,
+        /// What is to be done, in words, instead of an issue.
+        #[arg(long, requires = "repo", conflicts_with = "issue")]
+        title: Option<String>,
+        /// The repository, `owner/name`.
+        #[arg(long)]
+        repo: Option<String>,
+        /// How good the advice is over the newest third of the finished tasks, each judged only
+        /// by what had ended before it began.
+        #[arg(long, conflicts_with_all = ["issue", "title", "repo"])]
+        score: bool,
+        /// Read this event log instead of asking the hub.
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
     /// Scorecard per routing profile (or agent program): speed, quality and predictability,
     /// computed from the events the hub already logs. `--log` prints the fleet's own vitals
