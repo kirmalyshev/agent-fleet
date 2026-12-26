@@ -186,6 +186,8 @@ mod tests {
         let says: Says = Arc::new(Mutex::new(says));
         let sent = dir.join("sent");
         let (now, lines) = (says.clone(), sent.clone());
+        // While this file is there, the look before a send gives the taken chat back.
+        let (give_back, taken) = (dir.join("give-back"), crate::mux::taken::path(dir));
         let (url, _) = crate::mux::serve(move |tool, args| {
             let (listed, mut read) = now.lock().unwrap().clone();
             let text = std::fs::read_to_string(&lines).unwrap_or_default();
@@ -201,6 +203,9 @@ mod tests {
                     json!({"nextCursor": null, "threads": threads})
                 }
                 _ => {
+                    if args["limit"] == json!(1) && give_back.exists() {
+                        std::fs::write(&taken, r#"{"version":1,"chats":[]}"#).unwrap();
+                    }
                     read["threadId"] = "mcp:chat".into();
                     let items: Vec<Value> = text
                         .lines()
@@ -321,6 +326,34 @@ mod tests {
         looping.abort();
     }
 
+    /// The seat's chat becomes the taken chat `mine`.
+    fn take_the_seated_chat(dir: &Path) {
+        let seat = std::fs::read_to_string(crate::seat::path(dir)).unwrap();
+        let mut chat: Value = serde_json::from_str(&seat).unwrap();
+        chat["name"] = "mine".into();
+        std::fs::remove_file(crate::seat::path(dir)).unwrap();
+        std::fs::write(
+            crate::mux::taken::path(dir),
+            json!({"version": 1, "chats": [chat]}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_chat_given_back_between_the_look_and_the_send_gets_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _) = seated(dir.path(), idle(), "").await;
+        take_the_seated_chat(dir.path());
+        host.inventory().await.unwrap();
+        std::fs::write(dir.path().join("give-back"), "").unwrap();
+        let params = json!({"target": "t3chat-mine", "text": "x"});
+        let err = herdr_call(&host.cfg.mux, "agent.prompt", params)
+            .await
+            .unwrap_err();
+        assert!(err.downcast_ref::<NotTaken>().is_some(), "{err:#}");
+        assert_eq!(sent(dir.path()).len(), 0);
+    }
+
     /// A taken chat (#2193) is written to the same way, and held while it has a question.
     #[tokio::test]
     async fn a_tell_reaches_a_taken_chat_only_while_it_is_proved_idle() {
@@ -332,16 +365,7 @@ mod tests {
             json!({"status": "completed", "pendingRequestCount": 1}),
         );
         let (host, says) = seated(dir.path(), open, "").await;
-        // The seat's chat becomes a taken one.
-        let seat = std::fs::read_to_string(crate::seat::path(dir.path())).unwrap();
-        let mut chat: Value = serde_json::from_str(&seat).unwrap();
-        chat["name"] = "mine".into();
-        std::fs::remove_file(crate::seat::path(dir.path())).unwrap();
-        std::fs::write(
-            crate::mux::taken::path(dir.path()),
-            json!({"version": 1, "chats": [chat]}).to_string(),
-        )
-        .unwrap();
+        take_the_seated_chat(dir.path());
         host.inventory().await.unwrap();
         let mut e = tell("GO");
         let Known::MsgSent(m) = &mut e.body else {

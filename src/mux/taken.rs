@@ -1,6 +1,6 @@
 //! Chats of a person's T3 Code taken into the fleet (#2193), listed by the joined port
-//! (`joined.rs`) and **only read**: nothing is sent to one, stopped, archived or closed, and no
-//! text of it is read.
+//! (`joined.rs`). One thing is written into a chat, the line of its waiting tells, and its
+//! messages are read only to see that line arrive. None is stopped, archived or closed.
 //!
 //! They are kept in a file of their own in the data dir, never in the `t3code` ledger: that is
 //! the list of what the fleet started, and a program from before this file would archive on
@@ -112,9 +112,6 @@ pub(crate) fn change(
     Ok(())
 }
 
-/// What a terminal program gives what runs in its panes.
-const PANE_MARKS: [&str; 3] = ["TMUX_PANE", "HERDR_PANE_ID", "ORCA_PANE_KEY"];
-
 /// The processes of this machine that are taken chats' own, so they are not also shown as
 /// running outside the fleet. Nothing is read with no taken chat: every host asks at each
 /// scan. A thread id in an environment is inherited, so it proves a
@@ -131,7 +128,11 @@ pub(crate) fn own<'a>(
     // The name first: an environment is read only of a program a chat could be.
     let of_a_thread: Vec<(u32, &str, String)> = processes
         .filter(|(_, program)| chats.iter().any(|c| c.program == *program))
-        .filter(|(pid, _)| PANE_MARKS.iter().all(|m| env(*pid, m).is_none()))
+        .filter(|(pid, _)| {
+            crate::seat::PANE_MARKS
+                .iter()
+                .all(|m| env(*pid, m).is_none())
+        })
         .filter_map(|(pid, program)| Some((pid, program, env(pid, "T3CODE_THREAD_ID")?)))
         .collect();
     chats
@@ -164,7 +165,7 @@ pub(crate) fn chat_here(data_dir: &Path, var: impl Fn(&str) -> Option<String>) -
             name: crate::seat::COORDINATOR.into(),
         });
     }
-    if PANE_MARKS
+    if crate::seat::PANE_MARKS
         .iter()
         .any(|k| var(k).is_some_and(|v| !v.is_empty()))
     {
