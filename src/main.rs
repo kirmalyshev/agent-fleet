@@ -206,15 +206,34 @@ fn main() -> Result<()> {
     // SAFETY: no thread has started yet, here and at the `set_var` below.
     unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
-    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    // The coordinator in its chat has no pane to name its session: the seat does, for every
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    // An agent in a chat has no pane to name its session: the chat's file does, for every
     // command that asks the environment.
-    if let Ok(paths) = Paths::resolve(&cli.instance)
-        && let Some(place) = seat::coordinator_chat(&paths.dir, seat::var)
-    {
-        // SAFETY: as above.
-        unsafe { std::env::set_var("HERDR_SESSION", &place.session) };
-        seat::note_chat(place);
+    if let Ok(paths) = Paths::resolve(&cli.instance) {
+        match mux::taken::chat_here(&paths.dir, seat::var) {
+            mux::taken::Shell::Neither => {}
+            mux::taken::Shell::Chat(here) => {
+                // SAFETY: as above.
+                unsafe { std::env::set_var("HERDR_SESSION", &here.session) };
+                // The hooks are the coordinator's: a taken chat's project has none of the
+                // fleet's.
+                if let Some(place) = seat::coordinator_chat(&paths.dir, seat::var) {
+                    seat::note_chat(place);
+                }
+            }
+            // What says who this is goes, so that no command and no hook speaks as the pane's
+            // agent; `--as` on the command line still says it.
+            mux::taken::Shell::Marked => {
+                for key in seat::PANE_MARKS.iter().chain(&["AGENT_FLEET_AGENT"]) {
+                    // SAFETY: as above.
+                    unsafe { std::env::remove_var(key) };
+                }
+                if matches.value_source("me") == Some(clap::parser::ValueSource::EnvVariable) {
+                    cli.me = None;
+                }
+                seat::note_marked();
+            }
+        }
     }
     run(matches, cli)
 }
@@ -907,7 +926,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             top::run(&ctx.state_to_show().await?, &ctx.host_name())
         ),
         Cmd::Peek { agent } => return cli::peek::run(&ctx, agent).await,
-        Cmd::Found { json } => return cli::found::run(&ctx, *json).await,
+        Cmd::Found { json, change } => {
+            return match (&change.take, &change.release) {
+                (Some(_), _) => cli::found::take::take(&ctx, change).await,
+                (_, Some(name)) => cli::found::take::release(&ctx, name).await,
+                _ => cli::found::run(&ctx, *json).await,
+            };
+        }
         Cmd::Pair => return cli::phones::pair(&ctx).await,
         Cmd::Devices { cmd } => return cli::phones::devices(&ctx, cmd.as_ref()).await,
         Cmd::SelfUpdate { host: only } => {

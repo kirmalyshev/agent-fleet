@@ -255,21 +255,24 @@ impl Ctx {
         self.pane_agent().await
     }
 
-    /// The coordinator, when this is the shell of the chat it sits in (`seat::coordinator_chat`).
+    /// The agent of the chat this is the shell of (`mux::taken::chat_here`).
     fn chat_agent(&self) -> Option<Actor> {
-        let session = crate::seat::coordinator_chat(&self.paths.dir, crate::seat::var)?.session;
+        if crate::seat::marked() {
+            return None;
+        }
+        let dir = &self.paths.dir;
+        let crate::mux::taken::Shell::Chat(here) =
+            crate::mux::taken::chat_here(dir, crate::seat::var)
+        else {
+            return None;
+        };
         Some(Actor {
             kind: ActorKind::Agent,
-            id: format!(
-                "agent:{}/{session}/{}",
-                self.host_name(),
-                crate::seat::COORDINATOR
-            ),
+            id: format!("agent:{}/{}/{}", self.host_name(), here.session, here.name),
         })
     }
 
-    /// The agent this herdr pane holds, answered by herdr itself; in no pane, the coordinator
-    /// in its chat.
+    /// The agent this herdr pane holds, answered by herdr itself; in no pane, the chat's.
     async fn pane_agent(&self) -> Result<Actor> {
         if let (Ok("1"), Ok(pane), Ok(sock)) = (
             std::env::var("HERDR_ENV").as_deref(),
@@ -295,6 +298,12 @@ impl Ctx {
         }
         if let Some(chat) = self.chat_agent() {
             return Ok(chat);
+        }
+        if crate::seat::marked() {
+            bail!(
+                "who is writing? {}; or pass --as agent:<host>/<session>/<name>",
+                crate::seat::MARKED_SHELL
+            );
         }
         bail!("who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT")
     }

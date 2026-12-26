@@ -865,6 +865,7 @@ impl Host {
         if epoch.is_some_and(|e| !write.running(pane).is_some_and(|l| l.epoch == e)) {
             return;
         }
+        let reason = self.reason_of(Some(pane), reason);
         let ran = write.running(pane);
         let left = reason == "agent left the pane";
         // A restart emptied it and fills it again.
@@ -997,6 +998,111 @@ impl Host {
         self.inventory_keeping(false).await
     }
 
+    /// Why the agent of `pane` goes down: `reason`, unless it is a taken chat given back.
+    fn reason_of<'a>(&self, pane: Option<&str>, reason: &'a str) -> &'a str {
+        if pane.is_some_and(|p| self.cfg.mux.released(p)) {
+            "released"
+        } else {
+            reason
+        }
+    }
+
+    /// What `stats` says of each taken chat the hub does not take in, while the file names it.
+    pub(super) fn refused_adoption_errors(&self) -> Vec<crate::event::HostError> {
+        let named = self.cfg.mux.taken_chats();
+        let mut refused = self.refused_adoptions.lock().unwrap();
+        // Given back, or taken out by `--take` after the refusal: nothing is left to say.
+        refused.retain(|_, r| named.iter().any(|c| c.name == r.chat.name));
+        refused
+            .iter()
+            .map(|(agent, r)| crate::event::HostError {
+                at: r.at,
+                kind: "write".into(),
+                subject: crate::host::short(agent).into(),
+                text: "The hub does not take this taken chat in; the host's log says why.".into(),
+                recovered_at: None,
+            })
+            .collect()
+    }
+
+    /// A chat taken in (#2193) is up once it is listed; only then does the hub take its
+    /// adoption. Written in the same pass, and again at each pass until it is in the log.
+    async fn adopt_taken(&self, pane: &str) {
+        let Some(chat) = self.cfg.mux.taken_chat(pane) else {
+            return;
+        };
+        let (Some(repo), Some(profile)) = (chat.repo.clone(), chat.profile.clone()) else {
+            return;
+        };
+        let agent = self.agent_id(&chat.name);
+        let Ok(view) = self.view() else {
+            return;
+        };
+        if !view.state.agents.contains_key(&agent) || view.state.adopted(&agent) {
+            self.refused_adoptions.lock().unwrap().remove(&agent);
+            return;
+        }
+        let event = self.presence(Known::AgentAdopted(crate::event::AgentAdopted {
+            agent: agent.clone(),
+            repo,
+            profile,
+            worktree: None,
+            branch: None,
+            lead: chat.lead.clone(),
+        }));
+        // Asked here first: what the hub would refuse by this host's own view is never sent.
+        // What only the hub knew is sent again once the entry changes.
+        match view.state.refuses_adoption(&event.clone().into_event()) {
+            Some(why) => return self.adoption_refused(agent, chat, why, false),
+            None => {
+                let refused = self.refused_adoptions.lock().unwrap();
+                if refused
+                    .get(&agent)
+                    .is_some_and(|r| r.by_hub && r.chat == chat)
+                {
+                    return;
+                }
+            }
+        }
+        match self.publish_outcome(event).await {
+            PublishOutcome::Refused(why) => self.adoption_refused(agent, chat, why, true),
+            PublishOutcome::Written { .. } => {
+                self.refused_adoptions.lock().unwrap().remove(&agent);
+            }
+            // The hub is away: nothing is kept, and the next pass tries again.
+            PublishOutcome::Unwritten(_) => {}
+        }
+    }
+
+    fn adoption_refused(
+        &self,
+        agent: String,
+        chat: crate::mux::taken::Chat,
+        why: String,
+        by_hub: bool,
+    ) {
+        let mut refused = self.refused_adoptions.lock().unwrap();
+        if refused
+            .get(&agent)
+            .is_some_and(|r| r.chat == chat && r.why == why)
+        {
+            return;
+        }
+        let name = &chat.name;
+        eprintln!(
+            "agent-fleet host: {agent} is not taken in: {why}. To try again: agent-fleet found \
+             --release {name}, then --take it anew"
+        );
+        let at = Utc::now();
+        let entry = RefusedAdoption {
+            chat,
+            why,
+            by_hub,
+            at,
+        };
+        refused.insert(agent, entry);
+    }
+
     /// `inventory`; `keep` leaves the epoch of an agent still up under its session, so the
     /// watcher it already has stays current (the slow re-read, #725).
     async fn inventory_keeping(self: &Arc<Self>, keep: bool) -> Result<Vec<(String, u64)>> {
@@ -1074,6 +1180,7 @@ impl Host {
             let epoch = self
                 .agent_listed_ordered(&pane, a, hub.as_ref(), asked, report, &mut write, keep)
                 .await;
+            self.adopt_taken(&pane).await;
             watch.push((pane, epoch));
         }
         let live: HashSet<String> = write.agents().into_iter().map(|(_, l)| l.agent).collect();
@@ -1128,10 +1235,12 @@ impl Host {
             }
             // A legacy record with no session: a down must name one (#574).
             let Some(session) = session else { continue };
+            let pane = known.agents.get(&agent).and_then(|a| a.pane.as_deref());
+            let reason = self.reason_of(pane, "gone from herdr").to_string();
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 session: Some(session),
                 agent,
-                reason: Some("gone from herdr".into()),
+                reason: Some(reason),
             })))
             .await;
         }
@@ -1603,6 +1712,123 @@ mod tests {
                 .iter()
                 .all(|(tool, _)| tool == "t3_thread_read")
         );
+    }
+
+    /// A host that lists the chat `mine`, with the lead `agent:h/s/a` in a pane. `role` makes
+    /// it a lead, in the hub too or only in the host's own log.
+    async fn with_a_taken_chat(dir: &Path, hub: bool, role: Option<bool>) -> Arc<Host> {
+        let (url, _) = crate::mux::serve(|_, _| {
+            Some(json!({"thread": {"status": "completed", "archived": false}}))
+        })
+        .await;
+        std::fs::write(dir.join("tok"), "tok\n").unwrap();
+        let chat = json!({"name": "mine", "session": "s", "program": "claude", "url": url,
+            "token_file": dir.join("tok"), "thread": "mcp:mine", "repo": "o/r",
+            "profile": "implementer", "lead": "agent:h/s/a", "cwd": "/w"});
+        let file = crate::mux::taken::path(dir);
+        std::fs::write(&file, json!({"version": 1, "chats": [chat]}).to_string()).unwrap();
+        let (host, fake) = match hub {
+            true => fake_host_with_hub(dir).await,
+            false => {
+                let (host, fake, _) = fake_host(dir, "idle", "claude", ("> ", true)).await;
+                (host, fake)
+            }
+        };
+        let mut row = agent_info("a", "idle", "1");
+        row["pane_id"] = json!("w:1");
+        *fake.list.lock().unwrap() = vec![row];
+        if let Some(in_the_hub) = role {
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/a".into(),
+            };
+            let role = Known::AgentRole(crate::event::AgentRole {
+                agent: "agent:h/s/a".into(),
+                level: Some(crate::event::Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            });
+            if in_the_hub {
+                let role = Envelope::new(by.clone(), "p", role.clone());
+                host.client.write(&role).await.unwrap();
+            }
+            put(&host, by, role);
+        }
+        host
+    }
+
+    /// #2193: a taken chat is up and adopted in one pass, and goes down as released once the
+    /// file names it no more.
+    #[tokio::test]
+    async fn a_taken_chat_is_adopted_in_the_pass_that_lists_it_and_released_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = with_a_taken_chat(dir.path(), true, Some(true)).await;
+        host.inventory().await.unwrap();
+        let s = host.view().unwrap().state.clone();
+        assert!(
+            s.adopted("agent:h/s/mine"),
+            "{:?}",
+            s.spawn_of("agent:h/s/mine")
+        );
+        let sp = s.spawn_of("agent:h/s/mine").unwrap();
+        assert!(sp.request.in_place && sp.request.worktree.is_none());
+
+        let none = json!({"version": 1, "chats": []}).to_string();
+        std::fs::write(crate::mux::taken::path(dir.path()), none).unwrap();
+        host.inventory().await.unwrap();
+        let s = host.view().unwrap().state.clone();
+        assert!(!s.agents.contains_key("agent:h/s/mine"));
+        let downs = logged(&host, |e| match &e.body {
+            Body::Known(Known::AgentDown(d)) => d.reason.clone(),
+            _ => None,
+        });
+        assert_eq!(downs, ["released"]);
+    }
+
+    fn writes_of_adoptions(host: &Host) -> usize {
+        let n = host.n.write_failures.load(Ordering::Relaxed);
+        usize::try_from(n).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_adoption_this_host_knows_to_be_refused_is_never_sent_and_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        // The chat's lead has no role.
+        let host = with_a_taken_chat(dir.path(), true, None).await;
+        for _ in 0..3 {
+            host.inventory().await.unwrap();
+        }
+        assert_eq!(writes_of_adoptions(&host), 0);
+        let said = host.refused_adoption_errors();
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].subject, "mine");
+    }
+
+    #[tokio::test]
+    async fn an_adoption_only_the_hub_refuses_is_sent_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = with_a_taken_chat(dir.path(), true, Some(false)).await;
+        for _ in 0..3 {
+            host.inventory().await.unwrap();
+        }
+        assert_eq!(writes_of_adoptions(&host), 1);
+        assert_eq!(host.refused_adoption_errors().len(), 1);
+        // As `--take` does after the refusal: the entry is taken out, and it is said no more.
+        let none = json!({"version": 1, "chats": []}).to_string();
+        std::fs::write(crate::mux::taken::path(dir.path()), none).unwrap();
+        assert!(host.refused_adoption_errors().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_adoption_is_not_spooled_while_the_hub_is_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = with_a_taken_chat(dir.path(), false, Some(false)).await;
+        for _ in 0..3 {
+            host.inventory().await.unwrap();
+        }
+        let spool = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
+        assert!(spool.contains("agent.up"), "{spool}");
+        assert!(!spool.contains("agent.adopted"), "{spool}");
     }
 
     /// #2225, #2227: of the chat, only T3 Code's own word proves a close, and another server

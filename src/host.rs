@@ -211,6 +211,14 @@ fn unreadable(why: &str) -> bool {
         || why.contains("is not supported (this hub speaks")
 }
 
+/// A taken chat's adoption that the hub refuses, by this host's view or by its own word.
+pub(crate) struct RefusedAdoption {
+    pub(crate) chat: crate::mux::taken::Chat,
+    pub(crate) why: String,
+    pub(crate) by_hub: bool,
+    pub(crate) at: DateTime<Utc>,
+}
+
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -227,6 +235,7 @@ pub(crate) struct Host {
     /// What is in each herdr pane. `PaneStore` hands out one ordered write permit at a time:
     /// a report is applied whole before the next one moves a pane (#535).
     panes: PaneStore,
+    refused_adoptions: Mutex<BTreeMap<String, RefusedAdoption>>,
     /// Agent id → the herdr session it last ran (`sessions.json` in the data dir), so a pane
     /// herdr restores unnamed on that session is the agent again (#404).
     sessions: Mutex<BTreeMap<String, Session>>,
@@ -662,6 +671,7 @@ impl Host {
             retiring_live: Mutex::default(),
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
+            refused_adoptions: Mutex::default(),
             sessions,
             next_epoch: AtomicU64::new(1),
             next_report: AtomicU64::new(1),
@@ -984,6 +994,7 @@ impl Host {
                 recovered_at: None,
             });
         }
+        recent.extend(self.refused_adoption_errors());
         HostStats {
             uptime_s: self.started.elapsed().as_secs(),
             max_rss_kb,
@@ -1045,7 +1056,9 @@ impl Host {
                 .map(|duplicate| Sent::Accepted { duplicate }),
             // The other exclusive writes: the host's own `task.state`/`task.unassigned`
             // (its GitHub check, a repo's disconnect) need the sequencer, never the spool.
-            Known::TaskUnassigned(_) | Known::TaskState(_) => self
+            // An adoption is written again each pass until it is in the log (#2193), so
+            // never spooled.
+            Known::TaskUnassigned(_) | Known::TaskState(_) | Known::AgentAdopted(_) => self
                 .client
                 .write_unspooled(&e)
                 .await
@@ -2105,9 +2118,17 @@ impl Host {
             .filter(|&(&pid, _)| crate::scan::daemonish(pid))
             .map(|(&pid, _)| pid)
             .collect();
+        // A taken chat's own program (#2193) is in the fleet already.
+        let chats = self.cfg.mux.taken_chats();
+        let taken = crate::mux::taken::own(
+            &chats,
+            procs.0.iter().map(|(&pid, p)| (pid, p.name.as_str())),
+            scan::env_value,
+        );
         let mut seen = HashSet::new();
         for (&pid, p) in &procs.0 {
-            if !crate::kill::agents().contains(&p.name.as_str())
+            if taken.contains(&pid)
+                || !crate::kill::agents().contains(&p.name.as_str())
                 || own.contains(&pid)
                 || procs.under(pid, "herdr")
                 || self.cfg.mux.holds(procs, pid)
@@ -4552,9 +4573,34 @@ pub(crate) mod tests {
         fake_host_fs(dir, status, program, screen_echo, config_dir, roomy).await
     }
 
+    /// As `fake_host`, with a hub that answers.
+    pub(super) async fn fake_host_with_hub(dir: &Path) -> (Arc<Host>, Arc<FakeHerdr>) {
+        let hub = crate::hub::Hub::new(Store::open(&dir.join("hub.db")).unwrap()).unwrap();
+        let app = crate::hub::router(hub, "t".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let roomy = crate::sweep::roomy_fs;
+        let at = (dir, url.as_str());
+        let (host, fake, _) = fake_host_at(at, "idle", "claude", ("> ", true), None, roomy).await;
+        (host, fake)
+    }
+
     /// As `fake_host_cfg`, reading free space with `fs`.
     pub(super) async fn fake_host_fs(
         dir: &Path,
+        status: &str,
+        program: &str,
+        screen_echo: (&str, bool),
+        config_dir: Option<PathBuf>,
+        fs: crate::sweep::FsReader,
+    ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
+        let nobody = (dir, "http://127.0.0.1:1");
+        fake_host_at(nobody, status, program, screen_echo, config_dir, fs).await
+    }
+
+    async fn fake_host_at(
+        (dir, hub): (&Path, &str),
         status: &str,
         program: &str,
         (screen, echo): (&str, bool),
@@ -4585,7 +4631,7 @@ pub(crate) mod tests {
             stuck_act: false,
             scratch: None,
         };
-        let client = Client::new("http://127.0.0.1:1", "t".into(), dir.join("spool.jsonl"));
+        let client = Client::new(hub, "t".into(), dir.join("spool.jsonl"));
         let mut host = Host::new(cfg, client, Store::open(&dir.join("replica.db")).unwrap());
         host.fs = fs;
         let host = Arc::new(host);

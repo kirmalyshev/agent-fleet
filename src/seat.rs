@@ -171,6 +171,27 @@ pub(crate) const COORDINATOR: &str = "coordinator";
 /// thread id on to every pane it opens, so who has one of these is in no chat.
 pub(crate) const PANE_MARKS: [&str; 3] = ["HERDR_PANE_ID", "TMUX_PANE", "ORCA_PANE_KEY"];
 
+static MARKED: OnceLock<()> = OnceLock::new();
+
+/// What a shell that is nobody is told (`note_marked`).
+pub(crate) const MARKED_SHELL: &str = "this shell is a T3 Code chat of the fleet and carries a \
+    terminal pane's mark as well, so it is nobody here: start T3 Code from its own app icon, or \
+    outside tmux and herdr";
+
+/// Why a chat whose program carries a pane's mark is not taken in.
+pub(crate) const MARKED_CHAT: &str = "T3 Code was started from a terminal pane and this chat \
+    carries its mark: start T3 Code from its own app icon, or outside tmux and herdr";
+
+/// Keeps that `main` found this process in a shell with both a chat's thread id and a pane's
+/// mark: either may be the inherited one, so it speaks for neither.
+pub(crate) fn note_marked() {
+    let _ = MARKED.set(());
+}
+
+pub(crate) fn marked() -> bool {
+    MARKED.get().is_some()
+}
+
 /// The id T3 Code gives every shell of a chat.
 const THREAD_VAR: &str = "T3CODE_THREAD_ID";
 
