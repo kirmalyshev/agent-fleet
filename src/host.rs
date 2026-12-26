@@ -1080,6 +1080,9 @@ impl Host {
             if self.owes_up(&agent) {
                 self.born_again(pane, a).await;
             }
+            if !self.cfg.mux.has_processes(pane) {
+                continue;
+            }
             let target = json!({ "pane_id": pane });
             let info = match herdr_call(&self.cfg.mux, "pane.process_info", target).await {
                 Ok(info) => {
@@ -1765,6 +1768,9 @@ impl Host {
         let mut tops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for a in list["agents"].as_array().into_iter().flatten() {
             let pane = a["pane_id"].as_str().unwrap_or_default();
+            if !self.cfg.mux.has_processes(pane) {
+                continue;
+            }
             let cwd = a["foreground_cwd"]
                 .as_str()
                 .or(a["cwd"].as_str())

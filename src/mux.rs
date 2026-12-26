@@ -72,6 +72,12 @@ impl Mux {
         }
     }
 
+    /// Whether `pane` is a terminal with processes to ask after; the coordinator's chat is
+    /// none, and asking it would read as a listing that failed.
+    pub(crate) fn has_processes(&self, pane: &str) -> bool {
+        !(matches!(self, Mux::Joined(_)) && pane == joined::SEAT_PANE)
+    }
+
     pub(crate) fn is_herdr(&self) -> bool {
         matches!(self.agents(), Mux::Herdr(_))
     }

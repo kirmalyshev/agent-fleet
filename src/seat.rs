@@ -4,7 +4,8 @@
 //! refuses a key it does not know.
 //!
 //! This build only reads the file. The command that moves the coordinator writes it, by the one
-//! table of [`At::can_become`]. What each state means for a host that starts in it:
+//! table of [`At::can_become`], and removes it once the coordinator holds the role at home
+//! again: no file and `home` read the same. What each state means for a host that starts in it:
 //!
 //! | state | the chat in the host's list | what is due, by the move (not built yet) |
 //! | --- | --- | --- |
@@ -85,27 +86,39 @@ impl At {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Seat {
     pub version: u32,
-    /// Counts the moves out of `home`: a write of an older one is refused.
-    pub attempt: u64,
+    /// The move this is, an id that never comes back, so a late writer of an earlier move is
+    /// refused also after the file was removed and written again.
+    pub attempt: String,
     #[serde(flatten)]
     pub at: At,
 }
 
 #[allow(dead_code, reason = "the move (#2227) writes; this build reads")]
 impl Seat {
+    /// The first write of a move: the person said yes, under a new attempt.
+    pub(crate) fn begin(place: Place) -> Seat {
+        Seat {
+            version: VERSION,
+            attempt: ulid::Ulid::new().to_string(),
+            at: At::Agreed(place),
+        }
+    }
+
     /// This seat moved to `to` by a writer of `attempt`, if the table lists the move. Leaving
-    /// `home` begins the next attempt.
-    pub(crate) fn advance(&self, attempt: u64, to: At) -> Result<Seat> {
+    /// `home` is [`Seat::begin`], under a new id.
+    pub(crate) fn advance(&self, attempt: &str, to: At) -> Result<Seat> {
         if attempt != self.attempt {
             bail!("seat: attempt {attempt} is over, it is {}", self.attempt);
         }
         if !self.at.can_become(&to) {
             bail!("seat: may not go from {:?} to {to:?}", self.at);
         }
-        let attempt = attempt + u64::from(self.at == At::Home);
+        if self.at == At::Home {
+            bail!("seat: a move out of `home` begins a new attempt");
+        }
         Ok(Seat {
             version: VERSION,
-            attempt,
+            attempt: attempt.to_string(),
             at: to,
         })
     }
@@ -223,16 +236,20 @@ mod tests {
             (5, 0),
         ];
         assert_eq!(listed, table);
+        let first = Seat::begin(place());
+        let id = first.attempt.clone();
+        let ended = first.advance(&id, all()[2].clone()).unwrap();
+        assert_eq!(ended.attempt, id);
+        assert!(first.advance(&id, all()[4].clone()).is_err(), "not listed");
+        // A later move, after the file was removed, has another id.
+        let next = Seat::begin(place());
+        assert!(next.advance(&id, all()[2].clone()).is_err(), "older");
         let home = Seat {
-            version: 1,
-            attempt: 1,
             at: At::Home,
+            ..next
         };
-        let agreed = home.advance(1, all()[1].clone()).unwrap();
-        assert_eq!(agreed.attempt, 2);
-        assert!(agreed.advance(1, all()[2].clone()).is_err(), "older");
-        assert!(agreed.advance(2, all()[4].clone()).is_err(), "not listed");
-        assert_eq!(agreed.advance(2, all()[2].clone()).unwrap().attempt, 2);
+        let id = home.attempt.clone();
+        assert!(home.advance(&id, all()[1].clone()).is_err(), "only begin");
     }
 
     #[test]
@@ -243,7 +260,7 @@ mod tests {
         for (n, at) in all().into_iter().enumerate() {
             let seat = Seat {
                 version: 1,
-                attempt: 3,
+                attempt: "a".into(),
                 at,
             };
             write(dir.path(), &serde_json::to_string(&seat).unwrap());
@@ -259,9 +276,9 @@ mod tests {
         for text in [
             "",
             "{",
-            r#"{"version":1,"attempt":1,"state":"gone"}"#,
-            r#"{"version":1,"attempt":1,"state":"seated","thread":"t"}"#,
-            r#"{"version":2,"attempt":1,"state":"home"}"#,
+            r#"{"version":1,"attempt":"a","state":"gone"}"#,
+            r#"{"version":1,"attempt":"a","state":"seated","thread":"t"}"#,
+            r#"{"version":2,"attempt":"a","state":"home"}"#,
         ] {
             write(dir.path(), text);
             assert!(
@@ -282,7 +299,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(
             dir.path(),
-            r#"{"version":1,"attempt":1,"state":"home","later":true}"#,
+            r#"{"version":1,"attempt":"a","state":"home","later":true}"#,
         );
         assert_eq!(may_start_coordinator(dir.path()), MayStart::Yes);
     }

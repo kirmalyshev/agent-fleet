@@ -1415,7 +1415,7 @@ mod tests {
         })
         .await;
         std::fs::write(dir.path().join("tok"), "tok\n").unwrap();
-        let seat = json!({"version": 1, "attempt": 1, "state": "seated", "session": "s",
+        let seat = json!({"version": 1, "attempt": "a", "state": "seated", "session": "s",
             "program": "claude", "url": url, "token_file": dir.path().join("tok"), "thread": "mcp:chat"});
         std::fs::write(crate::seat::path(dir.path()), seat.to_string()).unwrap();
         let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
@@ -1432,6 +1432,10 @@ mod tests {
 
         host.inventory().await.unwrap();
         assert_eq!(up(), both);
+        // The chat is never asked for processes: that would be a failed read on every pass.
+        assert!(!host.cfg.mux.has_processes("t3seat") && host.cfg.mux.has_processes("w:1"));
+        let shells = host.pane_shells().await.unwrap();
+        assert!(shells.iter().all(|(a, _)| a != "agent:h/s/coordinator"));
 
         *answer.lock().unwrap() = "shut";
         host.inventory().await.unwrap();

@@ -39,6 +39,30 @@ struct SeatSide {
     /// The last answer of a readable file: an unreadable one changes nothing.
     last: Mutex<Option<(Place, String)>>,
     feed: OnceLock<watch::Sender<Shot>>,
+    /// What is wrong now with the file, the server, or a second coordinator: each is read every
+    /// two seconds and said when it begins or changes, not each time.
+    file_wrong: Said,
+    server_wrong: Said,
+    twice: Said,
+}
+
+#[derive(Debug, Default)]
+struct Said(Mutex<Option<String>>);
+
+impl Said {
+    /// Writes `now` to the host's log unless it is what was last said; whether it did.
+    fn say(&self, now: Option<String>) -> bool {
+        let mut last = self.0.lock().unwrap();
+        if *last == now {
+            return false;
+        }
+        let new = now.is_some();
+        if let Some(line) = &now {
+            eprintln!("agent-fleet host: seat: {line}");
+        }
+        *last = now;
+        new
+    }
 }
 
 impl Joined {
@@ -52,6 +76,9 @@ impl Joined {
                 server: Mutex::new(None),
                 last: Mutex::new(None),
                 feed: OnceLock::new(),
+                file_wrong: Said::default(),
+                server_wrong: Said::default(),
+                twice: Said::default(),
             }),
         }
     }
@@ -68,12 +95,14 @@ impl Joined {
             && let Some(chat) = self.seat.panes().await.get(SEAT_PANE)
         {
             // Two agents of one id would take turns in the log: the one with a pane stays.
-            if agents.iter().any(|a| a["name"] == COORDINATOR) {
-                eprintln!(
-                    "agent-fleet host: seat: a `{COORDINATOR}` runs in a pane while the seat \
-                     file says it sits in a chat; the chat is left out"
-                );
-            } else {
+            let twice = agents.iter().any(|a| a["name"] == COORDINATOR);
+            self.seat.twice.say(twice.then(|| {
+                format!(
+                    "a `{COORDINATOR}` runs in a pane while the seat file says it sits in a \
+                     chat; the chat is left out"
+                )
+            }));
+            if !twice {
                 agents.push(self.seat.info(chat));
             }
         }
@@ -113,10 +142,11 @@ impl SeatSide {
             },
             Read::Missing => None,
             Read::Unreadable(why) => {
-                eprintln!("agent-fleet host: seat: {why}; kept as it was");
+                self.file_wrong.say(Some(format!("{why}; kept as it was")));
                 return self.last.lock().unwrap().clone();
             }
         };
+        self.file_wrong.say(None);
         self.last.lock().unwrap().clone_from(&now);
         now
     }
@@ -151,14 +181,13 @@ impl SeatSide {
             Ok(t3) => t3.thread_status(&thread).await,
             Err(e) => Err(e),
         };
+        self.server_wrong
+            .say(status.as_ref().err().map(|e| format!("T3 Code: {e:#}")));
         let status = match status {
             Ok(Some(status)) => status,
             // Archived, or not found: proof that the chat is over.
             Ok(None) => return Panes::new(),
-            Err(e) => {
-                eprintln!("agent-fleet host: seat: T3 Code: {e:#}");
-                "unknown"
-            }
+            Err(_) => "unknown",
         };
         let pane = Pane {
             name: Some(COORDINATOR.into()),
@@ -202,5 +231,19 @@ impl SeatSide {
             ))
             .into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_problem_is_said_when_it_begins_or_changes_and_not_again() {
+        let said = Said::default();
+        let say = |s: Option<&str>| said.say(s.map(str::to_string));
+        assert!(!say(None));
+        assert!(say(Some("a")) && !say(Some("a")) && say(Some("b")));
+        assert!(!say(None) && say(Some("b")), "back again is new");
     }
 }
