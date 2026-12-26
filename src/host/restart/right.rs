@@ -12,7 +12,7 @@ use super::*;
 use crate::fleet_config::FleetConfig;
 use crate::host::starts::{InPane, Silent};
 use crate::pane_setup::{
-    cargo_debuginfo_line, check_env_files, goes_first, pane_identity, pane_ready,
+    ProfileEnv, cargo_debuginfo_line, check_env_files, goes_first, pane_identity, pane_ready,
     pane_run_confirmed, profile_env,
 };
 use crate::pane_shell::{program_missing, shell_alone};
@@ -444,10 +444,12 @@ impl Host {
             mux,
             pane,
             name,
-            &start.profile,
-            &start.unset_env,
-            &start.env,
-            &start.env_file,
+            ProfileEnv {
+                name: &start.profile,
+                unset_env: &start.unset_env,
+                env: &start.env,
+                env_file: &start.env_file,
+            },
             home(),
         )
         .await

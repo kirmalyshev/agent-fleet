@@ -298,6 +298,14 @@ pub(crate) async fn pane_run_confirmed(
     Err(err.context(format!("the pane's shell never confirmed {use_}")))
 }
 
+/// What of a profile goes into the pane's shell. `name` is the profile's.
+pub(crate) struct ProfileEnv<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) unset_env: &'a [String],
+    pub(crate) env: &'a BTreeMap<String, String>,
+    pub(crate) env_file: &'a BTreeMap<String, String>,
+}
+
 /// A profile's shell setup, in the order every start makes it: `unset_env` scrubbed, `env`
 /// exported, the key files of `env_file` exported. Each line is confirmed. `home` is where a `~`
 /// points, `None` where this machine has no home.
@@ -305,12 +313,15 @@ pub(crate) async fn profile_env(
     sock: &Mux,
     pane: &str,
     agent: &str,
-    profile: &str,
-    unset_env: &[String],
-    env: &BTreeMap<String, String>,
-    env_file: &BTreeMap<String, String>,
+    prof: ProfileEnv<'_>,
     home: Option<PathBuf>,
 ) -> Result<()> {
+    let ProfileEnv {
+        name,
+        unset_env,
+        env,
+        env_file,
+    } = prof;
     if !unset_env.is_empty() {
         let scrub = format!("unset {}", unset_env.join(" "));
         // Repeat each guard: the startup reply itself contains a command separator, so the
@@ -332,7 +343,7 @@ pub(crate) async fn profile_env(
     if !env.is_empty() {
         let needs_home = env.values().any(|v| v == "~" || v.starts_with("~/"));
         if needs_home && home.is_none() {
-            bail!("profile {profile:?} env uses ~ but the host has no home directory");
+            bail!("profile {name:?} env uses ~ but the host has no home directory");
         }
         let home = home.clone().unwrap_or_else(|| PathBuf::from("/"));
         // Repeat each guard, as the scrub does: one corrupted copy still leaves the other.

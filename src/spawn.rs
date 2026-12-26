@@ -896,10 +896,12 @@ async fn run_spawn(
             &host.cfg.mux,
             made.pane.as_deref().unwrap_or_default(),
             &r.name,
-            &r.profile,
-            &prof.unset_env,
-            &prof.env,
-            &prof.env_file,
+            ProfileEnv {
+                name: &r.profile,
+                unset_env: &prof.unset_env,
+                env: &prof.env,
+                env_file: &prof.env_file,
+            },
             home,
         )
         .await?;
