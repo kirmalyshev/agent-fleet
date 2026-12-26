@@ -84,9 +84,11 @@ if (!isIos)
     do {
       focus = adb('dumpsys', 'window').match(/mCurrentFocus=.*/)?.[0] ?? 'no mCurrentFocus';
       // One that was up already stays until its program is gone.
-      const stuck = focus.match(/Application Not Responding: ([\w.]+)/)?.[1];
+      const stuck = focus.match(/Application (?:Not Responding|Error): ([\w.]+)/)?.[1];
       if (stuck && stuck !== appId) adb('am', 'force-stop', stuck);
       else if (focus.includes(`${appId}/`)) await link.click();
+      // Another program's window is over ours.
+      else await driver.activateApp(appId);
       await sleep(1000);
       types = adb('dumpsys', 'input_method').match(/inputType=0x[0-9a-f]+/g) ?? [];
     } while (!types.includes(wanted) && Date.now() < end);
