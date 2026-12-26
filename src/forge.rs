@@ -67,6 +67,21 @@ pub async fn open_prs_listed(repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
     }
 }
 
+/// The server a pull request or a comment of `repo` is written to: a OneDev one. On GitHub the
+/// fleet has no command of its own for it, and `gh` is named instead.
+pub fn writes_to(repo: &str, gh: &str) -> Result<onedev::Server> {
+    if let Some(server) = sources().onedev(repo)? {
+        return Ok(server);
+    }
+    match to_ask(repo) {
+        Forge::GitHub => bail!("{repo} is on GitHub: use `{gh}`"),
+        Forge::None => require_github(repo).map(|()| unreachable!("it has no forge")),
+        Forge::Elsewhere => bail!(
+            "{repo} names no server the fleet writes to: fleet.toml needs [forge.\"{repo}\"] with kind = \"onedev\""
+        ),
+    }
+}
+
 /// The open PR `n` of `repo`.
 pub async fn open_pr(gh: &str, repo: &str, n: u64) -> Result<OpenPr> {
     github::open_pr(gh, repo, n).await
@@ -274,7 +289,7 @@ async fn onedev_looked(
         Ok((branch, warning)) => {
             out.extend(warning.map(|w| (true, repo.clone(), w)));
             let what = format!(
-                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests; the fleet opens, reviews and merges none yet. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
+                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests and `pr open` makes one; the fleet reviews and merges none yet. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
             );
             (false, what)
         }
