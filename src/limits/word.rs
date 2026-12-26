@@ -31,21 +31,21 @@ const ASK_AGAIN: Duration = Duration::from_secs(2);
 /// How long the record of a job is kept once it is gone and nothing waits on it.
 const JOB_KEPT: Duration = Duration::from_secs(60 * 60);
 
-/// Beside the job's log, `run/<pid>.job`: the scope of the command that started it, and when
-/// the job started (ms).
+/// Beside the job's log, `run/<pid>.job`: the scope of the command that started it, when the
+/// job started (ms), and the agent that started it.
 fn job_file(data_dir: &Path, pid: u32) -> PathBuf {
     data_dir.join("run").join(format!("{pid}.job"))
 }
 
 /// Keep where a job this command detached runs, so that its end can be told (#2475). Only a
 /// command that limits hold is in a scope: with them off nothing is written.
-pub(crate) fn note_job(data_dir: &Path, pid: u32, started: DateTime<Utc>) {
+pub(crate) fn note_job(data_dir: &Path, pid: u32, started: DateTime<Utc>, agent: &str) {
     if let Some(scope) = groups::own_command_scope() {
-        let _ = write_job(&job_file(data_dir, pid), &scope, started);
+        let _ = write_job(&job_file(data_dir, pid), &scope, started, agent);
     }
 }
 
-fn write_job(file: &Path, scope: &str, started: DateTime<Utc>) -> std::io::Result<()> {
+fn write_job(file: &Path, scope: &str, started: DateTime<Utc>, agent: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut to = std::fs::OpenOptions::new()
@@ -54,7 +54,7 @@ fn write_job(file: &Path, scope: &str, started: DateTime<Utc>) -> std::io::Resul
         .truncate(true)
         .mode(0o600)
         .open(file)?;
-    writeln!(to, "{scope} {}", started.timestamp_millis())
+    writeln!(to, "{scope} {} {agent}", started.timestamp_millis())
 }
 
 /// Whether a record was kept of the job `pid`.
@@ -62,17 +62,18 @@ pub(crate) fn has_job(data_dir: &Path, pid: u32) -> bool {
     job_file(data_dir, pid).is_file()
 }
 
-/// What to add to the word that a detached job of `agent` is gone, when the group it ran in was
-/// ended for memory. It is then told: the hook does not count that end again. Blocks, a few
-/// seconds at most.
+/// What to add to the word that a detached job is gone, for `waiter`, when the group it ran in
+/// was ended for memory. The caps are those of the agent that started it. Where that is the one
+/// that waits, it is then told: its hook does not count that end again. Blocks, a few seconds at
+/// most.
 pub(crate) fn job_ended(
     data_dir: &Path,
-    agent: &str,
+    waiter: &str,
     pid: u32,
     started: DateTime<Utc>,
 ) -> Option<String> {
     let kept = std::fs::read_to_string(job_file(data_dir, pid)).ok()?;
-    let scope = job_scope(&kept, started)?;
+    let (scope, starter) = job_record(&kept, started)?;
     let since = started.timestamp();
     if !asked_twice(|| groups::scope_ended_for_memory(scope, since), ASK_AGAIN) {
         return None;
@@ -80,8 +81,9 @@ pub(crate) fn job_ended(
     let line = std::fs::read_to_string(data_dir.join(COMMAND_LIMITS)).unwrap_or_default();
     Some(counted(
         data_dir,
-        slice_of(agent).as_ref(),
+        slice_of(starter).as_ref(),
         command_cap(&line),
+        starter == waiter,
     ))
 }
 
@@ -92,27 +94,41 @@ fn asked_twice(ask: impl Fn() -> bool, pause: Duration) -> bool {
     }
 }
 
-/// The scope of this job: a record of an earlier one with the same pid is not it.
-fn job_scope(kept: &str, started: DateTime<Utc>) -> Option<&str> {
-    let (scope, at) = kept.trim().split_once(' ')?;
-    (at.parse() == Ok(started.timestamp_millis())).then_some(scope)
+/// The scope of this job and the agent that started it: a record of an earlier job with the
+/// same pid is not it.
+fn job_record(kept: &str, started: DateTime<Utc>) -> Option<(&str, &str)> {
+    let mut words = kept.split_whitespace();
+    let (scope, at, agent) = (words.next()?, words.next()?, words.next()?);
+    (at.parse() == Ok(started.timestamp_millis())).then_some((scope, agent))
 }
 
-/// The words for a job ended for memory, and one end of the slice marked as told.
-fn counted(data_dir: &Path, slice: Option<&(String, SliceMemory)>, command: Option<u64>) -> String {
+/// The words for a job ended for memory. `own`: the agent that waits is the one of `slice`, and
+/// one end of it is marked as told. The mark is a number, not which command: when the hook has
+/// told one end and another is still untold as the host looks, that other one is taken for the
+/// job's.
+fn counted(
+    data_dir: &Path,
+    slice: Option<&(String, SliceMemory)>,
+    command: Option<u64>,
+    own: bool,
+) -> String {
     let mut caps = Vec::new();
     if let Some(command) = command {
         caps.push(format!("one command {} GB", gb(command)));
     }
     if let Some((slice, memory)) = slice {
         if let Ok(all) = memory.max.trim().parse() {
-            caps.push(format!("all yours together {} GB", gb(all)));
+            let whose = match own {
+                true => "all yours",
+                false => "its agent's commands",
+            };
+            caps.push(format!("{whose} together {} GB", gb(all)));
         }
         let mark = data_dir.join(format!("{ENDED}{slice}"));
-        let (mut had, own) = read_mark(&mark);
-        if had < count(&memory.events, "oom_group_kill") {
+        let (mut had, agents_own) = read_mark(&mark);
+        if own && had < count(&memory.events, "oom_group_kill") {
             had += 1;
-            let _ = super::replace(&mark, &format!("{had} {own}\n"));
+            let _ = super::replace(&mark, &format!("{had} {agents_own}\n"));
         }
     }
     let caps = match caps.is_empty() {
@@ -283,7 +299,7 @@ mod tests {
     fn a_job_ended_for_memory_is_told_with_the_caps_and_the_hook_stays_silent() {
         let dir = tempfile::tempdir().unwrap();
         let slice = ("af-s:a.slice".to_string(), memory(1, 0));
-        let word = counted(dir.path(), Some(&slice), Some(16 * GB));
+        let word = counted(dir.path(), Some(&slice), Some(16 * GB), true);
         assert_eq!(
             word,
             "the group of the command that started it was ended for memory (at most: one command \
@@ -296,6 +312,20 @@ mod tests {
     }
 
     #[test]
+    fn another_who_waits_gets_the_starters_caps_and_nothing_is_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let slice = ("af-s:a.slice".to_string(), memory(1, 0));
+        let word = counted(dir.path(), Some(&slice), None, false);
+        assert!(
+            word.contains("(at most: its agent's commands together 24 GB)"),
+            "{word}"
+        );
+        assert!(!word.contains("yours"), "{word}");
+        // The starter's hook still has it to say.
+        assert!(look(dir.path(), &slice.0, &slice.1, None).is_some());
+    }
+
+    #[test]
     fn only_the_record_of_this_very_job_names_its_scope() {
         let started = DateTime::from_timestamp_millis(5000).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -303,7 +333,7 @@ mod tests {
         // None was written: limits off, or a job of before this.
         assert_eq!(job_ended(d, "agent:h/s/a", 1, started), None);
         std::fs::create_dir(d.join("run")).unwrap();
-        write_job(&job_file(d, 1), "afc-1-2.scope", started).unwrap();
+        write_job(&job_file(d, 1), "afc-1-2.scope", started, "agent:h/s/a").unwrap();
         assert!(has_job(d, 1));
         let mode = std::fs::metadata(job_file(d, 1)).unwrap().permissions();
         assert_eq!(
@@ -311,9 +341,17 @@ mod tests {
             0o600
         );
         let kept = std::fs::read_to_string(job_file(d, 1)).unwrap();
-        assert_eq!(job_scope(&kept, started), Some("afc-1-2.scope"));
-        for broken in ["", "afc-1-2.scope", "afc-1-2.scope 4000", "afc-1-2.scope x"] {
-            assert_eq!(job_scope(broken, started), None, "{broken}");
+        let record = Some(("afc-1-2.scope", "agent:h/s/a"));
+        assert_eq!(job_record(&kept, started), record);
+        // The third has no agent: the note of today.
+        for broken in [
+            "",
+            "afc-1-2.scope",
+            "afc-1-2.scope 5000",
+            "afc-1-2.scope 4000 agent:h/s/a",
+            "afc-1-2.scope x agent:h/s/a",
+        ] {
+            assert_eq!(job_record(broken, started), None, "{broken}");
         }
     }
 

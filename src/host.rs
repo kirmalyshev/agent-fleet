@@ -1821,7 +1821,7 @@ impl Host {
                 let started = b.started?;
                 crate::limits::has_job(&self.cfg.data_dir, pid).then(|| (b.by.clone(), started))
             });
-            let Some((agent, started)) = job else {
+            let Some((waiter, started)) = job else {
                 self.publish_gone(id, pid, None).await;
                 continue;
             };
@@ -1830,7 +1830,7 @@ impl Host {
                 tokio::spawn(async move {
                     let data_dir = host.cfg.data_dir.clone();
                     let memory = tokio::task::spawn_blocking(move || {
-                        crate::limits::job_ended(&data_dir, &agent, pid, started)
+                        crate::limits::job_ended(&data_dir, &waiter, pid, started)
                     });
                     host.publish_gone(id, pid, memory.await.ok().flatten())
                         .await;
