@@ -310,9 +310,10 @@ impl State {
 
     /// What an `ASK` (`ask`) or `BLOCKED` tell from `by` raises on its task (#456): nothing
     /// unless [`State::tell_raises`] and [`State::tell_task`] find one; the open one an earlier
-    /// tell with the same text raised, so a re-sent tell raises no second one; else a new one.
-    /// An ask raised any other way (`agent-fleet ask`, another question) is never reused: the
-    /// tell's note would have its answerer withdraw it.
+    /// tell with the same text (and, for `ASK`, the same addressee) raised, so a re-sent tell
+    /// raises no second one; else a new one. An ask raised any other way (`agent-fleet ask`,
+    /// another question, or another addressee) is never reused: the tell's note would have its
+    /// recipient answer or pass it on.
     pub fn tell_raise(
         &self,
         by: &str,
@@ -333,12 +334,24 @@ impl State {
                 .and_then(|c| c.split_once(" tell to "))
                 .is_some_and(|(k, _)| k.eq_ignore_ascii_case("ASK"))
         };
+        let target = self.recipient(to).map(|r| self.running_now(r));
+        let same_to = |a: &Option<String>| {
+            target.is_some()
+                && a.as_deref()
+                    .and_then(|a| self.recipient(a))
+                    .map(|r| self.running_now(r))
+                    == target
+        };
         let found = if ask {
             self.asks
                 .iter()
                 .find(|(_, a)| {
                     a.open().is_some_and(|a| {
-                        a.by == by && on(&a.task) && a.question == said && from_tell(&a.context)
+                        a.by == by
+                            && on(&a.task)
+                            && a.question == said
+                            && from_tell(&a.context)
+                            && same_to(&a.addressee)
                     })
                 })
                 .map(|(id, _)| id)
@@ -394,12 +407,6 @@ pub enum TellRaise {
     Raise {
         task: String,
     },
-}
-
-/// What an `ASK` tell carries of the ask it raised (#456): whoever answers it closes the card,
-/// so the root gets no `DECISION` for an ask answered by tell.
-pub fn ask_note(id: &str) -> String {
-    format!("[ask {id}: answer, then `agent-fleet ask withdraw {id} --reason answered`]")
 }
 
 /// What a tell that brings a question to a lead says of it (#1750).
@@ -3184,9 +3191,9 @@ mod tests {
             s.apply(&e);
             e.id
         };
-        let ask = |q: &str, context: Option<&str>| {
+        let ask = |q: &str, to: Option<&str>, context: Option<&str>| {
             Known::AskRaised(AskRaised {
-                addressee: None,
+                addressee: to.map(Into::into),
                 passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
@@ -3201,19 +3208,38 @@ mod tests {
                 cause: None,
             })
         };
-        // An operator card from `agent-fleet ask`, same words or not, is never reused or named.
-        raised(&mut s, me, ask("q", None));
-        raised(&mut s, me, ask("q", Some("from the CLI")));
+        // An operator card from `agent-fleet ask`, or an older binary's tell with no addressee,
+        // is never reused or named.
+        raised(&mut s, me, ask("q", None, None));
+        raised(&mut s, me, ask("q", None, Some("from the CLI")));
+        raised(
+            &mut s,
+            me,
+            ask("q", None, Some("ASK tell to lead on o/r#1")),
+        );
         assert_eq!(
             decide(&s, COORDINATOR, true, "q"),
             raise,
             "an operator card"
         );
-        let by_tell = raised(&mut s, me, ask("q", Some("ASK tell to lead on o/r#1")));
+        assert_eq!(
+            decide(&s, "agent:h/s/lead", true, "q"),
+            raise,
+            "an ask with no addressee is not reused"
+        );
+        let by_tell = raised(
+            &mut s,
+            me,
+            ask(
+                "q",
+                Some("agent:h/s/lead"),
+                Some("ASK tell to lead on o/r#1"),
+            ),
+        );
         raised(
             &mut s,
             "agent:h/s/peer",
-            ask("p", Some("ASK tell to lead on o/r#1")),
+            ask("p", Some(COORDINATOR), Some("ASK tell to root on o/r#1")),
         );
         let reuse = |id: &str| TellRaise::Reuse {
             task: t.into(),
@@ -3222,7 +3248,17 @@ mod tests {
         assert_eq!(
             decide(&s, "agent:h/s/lead", true, "q"),
             reuse(&by_tell),
-            "re-sent"
+            "re-sent to the same lead"
+        );
+        assert_eq!(
+            decide(&s, "agent:h/s/impl", true, "q"),
+            raise,
+            "same question to a second lead raises a new ask"
+        );
+        assert_eq!(
+            decide(&s, COORDINATOR, true, "q"),
+            raise,
+            "same question to the coordinator raises a new ask"
         );
         assert_eq!(
             decide(&s, "agent:h/s/impl", true, "q2"),
@@ -3246,7 +3282,7 @@ mod tests {
             .re(&by_tell)
             .into_event(),
         );
-        assert_eq!(decide(&s, COORDINATOR, true, "q"), raise, "withdrawn");
+        assert_eq!(decide(&s, "agent:h/s/lead", true, "q"), raise, "withdrawn");
 
         let blocker = raised(
             &mut s,
@@ -3266,7 +3302,7 @@ mod tests {
             raise,
             "another blocker"
         );
-        assert!(ask_note(&blocker).contains(&format!("agent-fleet ask withdraw {blocker}")));
+        assert!(how_to_answer(&by_tell).contains(&format!("agent-fleet ask answer {by_tell}")));
     }
 
     #[test]

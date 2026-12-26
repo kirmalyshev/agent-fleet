@@ -1104,7 +1104,11 @@ fn question(key: &str, card: &Card, now: DateTime<Utc>) -> String {
     )
 }
 
-/// The escalation steps due now, on the root's host only. A cause held for `escalate_min` raises
+/// Minutes the root coordinator must sit idle after its `WAKE` before `root-idle` raises a card (#2352).
+const ROOT_IDLE_MIN: i64 = 60;
+
+/// The escalation steps due now, on the root's host only. A cause held for `escalate_min`
+/// (`ROOT_IDLE_MIN` for `root-idle`) raises
 /// one ask, unless one with that cause is open, or was answered or withdrawn since the cause
 /// began: a second PR it blocks adds nothing. An escalation whose cause cleared is withdrawn.
 pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) -> Vec<Step> {
@@ -1128,11 +1132,16 @@ pub fn escalations(s: &State, host: &str, now: DateTime<Utc>, cfg: &SlowConfig) 
             crate::state::AskState::Answered(x) => mine(&x.ask) && x.at >= since,
             crate::state::AskState::Withdrawn(x) => mine(&x.ask) && x.at >= since,
         });
+        let root_idle = key.starts_with("root-idle@");
         // Tasks already put before the operator, or fewer of them, are no news (#1779).
-        let carded =
-            key.starts_with("root-idle@") && s.coordinator_work_ids(now).is_subset(&s.carded_for);
+        let carded = root_idle && s.coordinator_work_ids(now).is_subset(&s.carded_for);
         let resets_soon = key.starts_with("quota:") && card.until.is_some_and(|u| u - now <= min);
-        if now - since < min || settled || carded || resets_soon {
+        let wait = if root_idle {
+            min.max(Duration::minutes(ROOT_IDLE_MIN))
+        } else {
+            min
+        };
+        if now - since < wait || settled || carded || resets_soon {
             continue;
         }
         out.push(Step::Raise {
@@ -3109,16 +3118,17 @@ mod tests {
         let mut of_digest = shown;
         of_digest.re = Some("digest".into());
         log.push(of_digest);
-        assert_eq!(escalations(&fold(&log), "h", at(16), &cfg).len(), 1);
+        assert!(escalations(&fold(&log), "h", at(59), &cfg).is_empty());
+        assert_eq!(escalations(&fold(&log), "h", at(61), &cfg).len(), 1);
     }
 
     #[test]
-    fn a_root_idle_with_no_open_task_moving_raises_one_ask_after_escalate_min() {
+    fn a_root_idle_with_no_open_task_moving_raises_one_ask_after_60_min() {
         let cfg = SlowConfig::default();
         for owner in [Some(AgentState::Idle), None] {
             let s = fold(&root_idle_log(owner));
-            assert!(escalations(&s, "h", at(10), &cfg).is_empty(), "idle 10 min");
-            let got = escalations(&s, "h", at(16), &cfg);
+            assert!(escalations(&s, "h", at(59), &cfg).is_empty(), "idle 59 min");
+            let got = escalations(&s, "h", at(61), &cfg);
             let [
                 Step::Raise {
                     cause, question, ..
@@ -3130,6 +3140,16 @@ mod tests {
             assert_eq!(cause, "root-idle@h");
             assert!(question.contains("coordinator is idle"), "{question}");
         }
+        let longer = SlowConfig {
+            escalate_min: 90,
+            ..SlowConfig::default()
+        };
+        let s = fold(&root_idle_log(Some(AgentState::Idle)));
+        assert!(
+            escalations(&s, "h", at(61), &longer).is_empty(),
+            "escalate_min > 60 waits for escalate_min"
+        );
+        assert_eq!(escalations(&s, "h", at(91), &longer).len(), 1);
     }
 
     /// #1852: the card is for a coordinator that took no turn on a delivered `WAKE`.
@@ -3137,7 +3157,7 @@ mod tests {
     fn only_an_unanswered_wake_raises_the_coordinators_card() {
         let cfg = SlowConfig::default();
         let own = root_idle_log(Some(AgentState::Working));
-        assert_eq!(escalations(&fold(&own), "h", at(16), &cfg).len(), 1);
+        assert_eq!(escalations(&fold(&own), "h", at(61), &cfg).len(), 1);
         let turn = |id: &str, state| {
             let body = AgentStateChanged {
                 agent: ROOT.into(),
@@ -3162,8 +3182,8 @@ mod tests {
             ("delivered into a turn", at_once),
         ] {
             let s = fold(&log);
-            assert!(!s.coordinator_work(at(60)).is_empty(), "{why}");
-            assert!(escalations(&s, "h", at(60), &cfg).is_empty(), "{why}");
+            assert!(!s.coordinator_work(at(61)).is_empty(), "{why}");
+            assert!(escalations(&s, "h", at(61), &cfg).is_empty(), "{why}");
         }
     }
 
@@ -3172,16 +3192,16 @@ mod tests {
     fn a_task_with_no_owner_yet_is_not_the_coordinators_for_a_moment() {
         let cfg = SlowConfig::default();
         let mut log = root_idle_log(Some(AgentState::Idle));
-        let step = escalations(&fold(&log), "h", at(30), &cfg).remove(0);
-        log.push(raised("card", 30, &step));
+        let step = escalations(&fold(&log), "h", at(61), &cfg).remove(0);
+        log.push(raised("card", 61, &step));
         let body = serde_json::json!({ "title": "next" });
         let body = Known::TaskCreated(serde_json::from_value(body).unwrap());
-        let mut new = event("new", 40, "r", body);
+        let mut new = event("new", 70, "r", body);
         new.task = Some("task:r/2".into());
         log.push(new);
         let s = fold(&log);
-        assert!(s.coordinator_work_ids(at(41)).is_subset(&s.carded_for));
-        assert!(!s.coordinator_work_ids(at(42)).is_subset(&s.carded_for));
+        assert!(s.coordinator_work_ids(at(71)).is_subset(&s.carded_for));
+        assert!(!s.coordinator_work_ids(at(72)).is_subset(&s.carded_for));
     }
 
     /// #1852: the `WAKE` says what is wrong with each kind and what settles it.
@@ -3246,8 +3266,8 @@ mod tests {
     fn only_the_tasks_the_coordinator_can_act_on_raise_its_card() {
         let cfg = SlowConfig::default();
         let own = root_idle_log(Some(AgentState::Idle));
-        assert_eq!(fold(&own).coordinator_work(at(30)).len(), 1);
-        assert_eq!(escalations(&fold(&own), "h", at(30), &cfg).len(), 1);
+        assert_eq!(fold(&own).coordinator_work(at(61)).len(), 1);
+        assert_eq!(escalations(&fold(&own), "h", at(61), &cfg).len(), 1);
         let mut led = own.clone();
         led.retain(|e| e.id != "lead-down");
         let with = |more: Event| [own.clone(), vec![more]].concat();
@@ -3259,8 +3279,8 @@ mod tests {
             ("its owner waits", with(blocks("b2", WORKER, None))),
         ] {
             let s = fold(&log);
-            assert!(s.coordinator_work(at(30)).is_empty(), "{why}");
-            assert!(escalations(&s, "h", at(30), &cfg).is_empty(), "{why}");
+            assert!(s.coordinator_work(at(61)).is_empty(), "{why}");
+            assert!(escalations(&s, "h", at(61), &cfg).is_empty(), "{why}");
         }
     }
 
@@ -3281,7 +3301,7 @@ mod tests {
     fn the_same_set_of_tasks_is_not_carded_twice() {
         let cfg = SlowConfig::default();
         let mut log = root_idle_log(Some(AgentState::Idle));
-        let step = escalations(&fold(&log), "h", at(30), &cfg).remove(0);
+        let step = escalations(&fold(&log), "h", at(61), &cfg).remove(0);
         let Step::Raise { action, .. } = &step else {
             panic!("{step:?}")
         };
@@ -3289,23 +3309,23 @@ mod tests {
             action.ends_with(": task:r/1"),
             "it names the task: {action}"
         );
-        log.push(raised("card", 30, &step));
+        log.push(raised("card", 61, &step));
         let gone = serde_json::json!({ "reason": "cleared" });
         let gone = Known::AskWithdrawn(serde_json::from_value(gone).unwrap());
-        let mut e = event("gone", 31, "p", gone);
+        let mut e = event("gone", 62, "p", gone);
         e.re = Some("card".into());
         log.push(e);
         // Past the stall the withdraw answered for: it was woken again since, and did nothing.
-        log.extend(woke("wake2", 40, AgentState::Idle));
+        log.extend(woke("wake2", 70, AgentState::Idle));
         let mut s = fold(&log);
-        assert!(escalations(&s, "h", at(90), &cfg).is_empty(), "same set");
+        assert!(escalations(&s, "h", at(131), &cfg).is_empty(), "same set");
         s.carded_for.insert("task:r/done".into());
         assert!(
-            escalations(&s, "h", at(90), &cfg).is_empty(),
+            escalations(&s, "h", at(131), &cfg).is_empty(),
             "a smaller set"
         );
         s.carded_for.clear();
-        assert_eq!(escalations(&s, "h", at(90), &cfg).len(), 1);
+        assert_eq!(escalations(&s, "h", at(131), &cfg).len(), 1);
     }
 
     /// #1779: a task that was held and is free again is news, however it was held.
@@ -3313,8 +3333,8 @@ mod tests {
     fn a_task_freed_again_is_carded_again() {
         let cfg = SlowConfig::default();
         let mut log = root_idle_log(Some(AgentState::Idle));
-        let step = escalations(&fold(&log), "h", at(30), &cfg).remove(0);
-        log.push(raised("card", 30, &step));
+        let step = escalations(&fold(&log), "h", at(61), &cfg).remove(0);
+        log.push(raised("card", 61, &step));
         let end = |id: &str, re: &str, body: Known| {
             let mut e = by(id, WORKER, Some(TASK), body);
             e.re = Some(re.into());
