@@ -68,14 +68,11 @@ async function step(name, run) {
 }
 
 await inWeb();
-if (!isIos) {
-  const keyboard = provoke => async () => {
+if (!isIos)
+  await step('00-keyboard-is-told-no-suggestions', async () => {
     const adb = (...args) => execFileSync('adb', ['shell', ...args], {encoding: 'utf8'});
     // A slow emulator puts "Application Not Responding" windows of its own over the app, and
     // they take the input focus (#2236).
-    // TEMPORARY: put a window over the app first.
-    for (const line of provoke) adb(...line.split(' '));
-    await sleep(3000);
     adb('settings', 'put', 'global', 'hide_error_dialogs', '1');
     await onScreen('home');
     const link = await driver.$('#link');
@@ -86,7 +83,6 @@ if (!isIos) {
     let focus;
     do {
       focus = adb('dumpsys', 'window').match(/mCurrentFocus=.*/)?.[0] ?? 'no mCurrentFocus';
-      console.log(`TEMPORARY ${focus}`);
       // One that was up already stays until its program is gone.
       const stuck = focus.match(/Application (?:Not Responding|Error): ([\w.]+)/)?.[1];
       if (stuck && stuck !== appId) adb('am', 'force-stop', stuck);
@@ -97,12 +93,7 @@ if (!isIos) {
       types = adb('dumpsys', 'input_method').match(/inputType=0x[0-9a-f]+/g) ?? [];
     } while (!types.includes(wanted) && Date.now() < end);
     assert.ok(types.includes(wanted), `the keyboard was told ${types.join(' ')}; ${focus}`);
-  };
-  // TEMPORARY, to show that the step gets over each. The launcher's crash window is of the
-  // same kind as the one that was seen.
-  await step('00a-temporary-crash-window', keyboard(['settings put global show_first_crash_dialog 1', 'settings put secure anr_show_background 1', 'am crash com.google.android.apps.nexuslauncher']));
-  await step('00b-temporary-another-app', keyboard(['am start -a android.settings.SETTINGS']));
-}
+  });
 await step('01-pairs-and-shows-the-board', async () => {
   await onScreen('home');
   await pair('a');
