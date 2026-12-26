@@ -75,6 +75,7 @@ while IFS=' ' read -r what value; do
     process) b=$(born "$value"); [ -n "$b" ] && pids="$pids$value $b$nl" ;;
     tmux) servers="$servers$value$nl" ;;
     folder) folders="$folders$value$nl" ;;
+    end) break ;;
   esac
 done
 killed=
@@ -154,10 +155,14 @@ impl Watch {
 }
 
 impl Drop for Watch {
-    /// The same end a stopped run gets: the pipe closes, and the watcher cleans up.
+    /// The same end a stopped run gets, the cleaning of the watcher. It is told so, not left to
+    /// the end of the pipe: on a Mac a child that another test starts at the wrong moment holds
+    /// the pipe too, for as long as it runs.
     fn drop(&mut self) {
         if let Some(mut sh) = self.sh.take() {
-            drop(sh.stdin.take());
+            if let Some(mut pipe) = sh.stdin.take() {
+                let _ = writeln!(pipe, "end");
+            }
             let _ = sh.wait();
         }
         for child in self.kept.get_mut().into_iter().flatten() {
