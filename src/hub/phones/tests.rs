@@ -411,14 +411,20 @@ fn paths_the_page_asks() -> std::collections::BTreeSet<String> {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 read_all(&path, out);
-            } else if matches!(path.extension().and_then(|e| e.to_str()), Some("ts" | "tsx")) {
+            } else if matches!(
+                path.extension().and_then(|e| e.to_str()),
+                Some("ts" | "tsx")
+            ) {
                 out.push_str(&std::fs::read_to_string(&path).unwrap());
                 out.push('\n');
             }
         }
     }
     let mut src = String::new();
-    read_all(&Path::new(env!("CARGO_MANIFEST_DIR")).join("web/src"), &mut src);
+    read_all(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("web/src"),
+        &mut src,
+    );
     src.lines()
         .filter(|l| l.contains("useAsked<") || l.contains("isSettled('"))
         .filter_map(|l| {
@@ -442,8 +448,8 @@ async fn the_page_asks_a_phone_has_and_a_removed_phone_has_not() {
     let dir = tempfile::tempdir().unwrap();
     let (peer, phones) = test_peer(dir.path());
     let operator = crate::hub::Scope::Shared(Default::default());
-    let app = phone_router(shared, operator)
-        .layer(axum::Extension(axum::extract::ConnectInfo(peer)));
+    let app =
+        phone_router(shared, operator).layer(axum::Extension(axum::extract::ConnectInfo(peer)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
