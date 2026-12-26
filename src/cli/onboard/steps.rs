@@ -23,7 +23,7 @@ use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::cmdline::sh_quote;
 use crate::fleet_config::FleetConfig;
-use crate::fleet_config::{self, MuxKind, host_runs};
+use crate::fleet_config::{self, MuxKind, host_lock_stays_free, host_runs};
 use crate::mux::{self, Mux, herdr_call};
 use crate::platform::UserServices;
 use crate::program::Program;
@@ -1088,6 +1088,29 @@ async fn host_gone(ctx: &Ctx) -> Result<bool> {
     Ok(!host_runs(&ctx.paths.dir)? && !lately)
 }
 
+/// How long the host's lock must stay free. A host that execs itself takes it again within
+/// milliseconds; a sealed one exits, and its system service (`RestartSec=2`, which [`service`]
+/// does not look for) starts it again.
+const GONE_OVER: Duration = Duration::from_secs(5);
+
+/// Whether the last report proves this computer's host gone: it is of this very build, whose
+/// hosts hold their lock for as long as they run, and the lock's file is there and stays
+/// free. Of
+/// another build, or with no file, it is not known.
+async fn proved_gone(ctx: &Ctx) -> Result<bool> {
+    let state = state(ctx).await;
+    let build = state.and_then(|s| s.hosts.get(&ctx.host_name())?.commit.clone());
+    let ours = build.is_some() && build.as_deref() == crate::cmdline::COMMIT;
+    if !ours {
+        return Ok(false);
+    }
+    say(note(format!(
+        "looking for {} s that no host of this computer takes its lock",
+        GONE_OVER.as_secs()
+    )));
+    host_lock_stays_free(&ctx.paths.dir, GONE_OVER).await
+}
+
 /// Whether a host was started here.
 async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
     let name = ctx.host_name();
@@ -1099,7 +1122,10 @@ async fn host(ctx: &Ctx, panes: &mut Panes, home: &Path) -> Result<bool> {
         return Ok(false);
     }
     // Not known: a host may run that holds no lock. Its next report says.
-    if !runs && let Some(seen) = last {
+    if !runs
+        && let Some(seen) = last
+        && !proved_gone(ctx).await?
+    {
         say(note(format!(
             "the hub heard this computer's host a moment ago, and whether it still runs is not \
              known: waiting up to {} s for its next report before starting one",
