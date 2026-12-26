@@ -81,12 +81,14 @@ mod repo_scripts;
 mod restart;
 mod retire;
 mod retire_state;
+mod returns;
 mod review;
 mod right;
 mod room;
 mod rotate;
 mod run_mode;
 mod scan;
+mod scan_held;
 mod scorecard;
 mod scratch_host;
 mod seat;
@@ -209,6 +211,8 @@ fn main() -> Result<()> {
     unsafe { seat::take_thread() };
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    cli.project_given =
+        matches.value_source("project") == Some(clap::parser::ValueSource::CommandLine);
     // An agent in a chat has no pane to name its session: the chat's file does, for every
     // command that asks the environment.
     if let Ok(paths) = Paths::resolve(&cli.instance) {
@@ -1300,6 +1304,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     }),
             );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
+            let host = ctx.host_name();
+            let scanned = state.hosts.get(&host).and_then(|h| h.scanned_at);
+            f.extend(scan_held::findings(&ctx.paths.dir, &host, scanned, now));
             let kept = ctx.paths.dir.join(retire::KEPT_DIR);
             f.extend(doctor::bundle_findings(&ctx.host_name(), &kept));
             // A gate `agent-fleet merge` runs here writes no `merge.requested`: seen only here.
