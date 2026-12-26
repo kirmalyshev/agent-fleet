@@ -282,7 +282,7 @@ pub(crate) async fn remove_unused_with(
             unseen.extend(second.unseen);
             unseen.sort_unstable();
             unseen.dedup();
-            std::fs::remove_dir_all(&aside)
+            crate::tmpdir::remove(&aside)
                 .map(|()| {
                     Some(Freed {
                         bytes,

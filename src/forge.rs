@@ -12,8 +12,58 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
+use serde::Deserialize;
 
 pub mod github;
+mod open;
+
+pub use open::{Check, OpenPr};
+
+/// As many open PRs as [`open_prs`] lists: a list this long may be cut short.
+pub const OPEN_PRS_LIMIT: usize = 200;
+
+/// An open PR by its head branch.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Head {
+    pub number: u64,
+    #[serde(rename = "headRefName")]
+    pub branch: String,
+    #[serde(rename = "isCrossRepository")]
+    pub fork: bool,
+}
+
+/// How a PR ended, and its checks as they then stood: a merge before a tick saw it green.
+pub struct Ended {
+    pub state: crate::event::PrState,
+    pub pr: OpenPr,
+}
+
+/// The open PRs of `repo`, at most [`OPEN_PRS_LIMIT`], only the fleet's account's when `mine`.
+pub async fn open_prs(gh: &str, repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    github::open_prs(gh, repo, mine).await
+}
+
+/// [`open_prs`] for a command that waits: what `dev prs` shows, so without the head, the review
+/// and the base.
+pub fn open_prs_now(repo: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    github::open_prs_now(&github::bin(), repo, mine)
+}
+
+/// The open PR `n` of `repo`.
+pub async fn open_pr(gh: &str, repo: &str, n: u64) -> Result<OpenPr> {
+    github::open_pr(gh, repo, n).await
+}
+
+/// The head branches of the open PRs of `repo`, anyone's, at most `limit`.
+pub async fn open_heads(gh: &str, repo: &str, limit: usize) -> Result<Vec<Head>> {
+    github::open_heads(gh, repo, limit).await
+}
+
+/// How a PR that left the open list ended: `None` while it is still open. A number that is no
+/// pull request reads as closed, which ends a lifecycle opened under an issue number.
+pub async fn ended_pr(gh: &str, repo: &str, pr: u64) -> Result<Option<Ended>> {
+    github::ended_pr(gh, repo, pr).await
+}
 
 /// What a forge says of an issue. A caller that needs one field leaves the others.
 #[derive(Debug, Clone, Default, PartialEq)]

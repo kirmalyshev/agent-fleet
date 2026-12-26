@@ -148,6 +148,7 @@ pub(crate) use os::argvs;
 /// `pid`'s working directory.
 pub(crate) use os::cwd;
 pub(crate) use os::terminal_input;
+pub(crate) use os::terminal_of;
 
 /// `pid`'s environment, NUL-separated.
 pub(crate) use os::environ;
@@ -173,6 +174,10 @@ pub(crate) use os::services;
 pub(crate) use os::service_files;
 
 pub(crate) use os::memory;
+
+/// Gives `owner`'s rights on the folder `name` in the open folder `parent` back to it, also when
+/// it has none. Never through a link, and only on a folder `owner` owns.
+pub(crate) use os::open_to_owner;
 
 /// Every mount point on this machine but `/`, from the table the kernel keeps, without asking a
 /// filesystem anything; empty if it cannot be read.
