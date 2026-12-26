@@ -525,7 +525,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
     setNew(false);
   };
 
-  const note = !code && hasFailed ? 'The terminal did not load. Trying again; reload the page if this stays.' : said(link);
+  const note = !code && hasFailed ? 'The terminal did not load. Reload the page if this stays.' : said(link);
   const fit = () => {
     const {clientWidth: width, clientHeight: height} = box.current!;
     // Less the box's padding, on both sides.
@@ -569,6 +569,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
         {((!isNarrow && !split) || note) && (
           <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>
             {!isNarrow && !split && !onlyReads && `${isFitted ? HELD : FITS} `}
+            {!code && hasFailed && <Button size="sm" label="Reload" onClick={() => location.reload()} />}
             {note ?? (isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : `Watching. ${isAndroid ? 'Type in the field below the terminal.' : 'Click the terminal to type.'}`)}
           </Text>
         )}

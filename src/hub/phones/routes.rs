@@ -15,7 +15,7 @@ use serde_json::json;
 use super::Peer;
 use super::store::{Moment, Offered, Phones};
 use crate::hub::{
-    MAX_IMAGE_BYTES, Scope, Shared, board_late, board_page, board_term, chats, error, files, fonts,
+    MAX_IMAGE_BYTES, Scope, Shared, app::app_file, board_page, chats, error, files, fonts,
     get_board, get_did, get_disk, get_flow, get_image, get_kept, get_stats, get_tokens, goals,
     operator_only, panes, post_answer, post_dismiss, post_image, post_task, post_undo, reject,
 };
@@ -25,9 +25,8 @@ use crate::hub::{
 pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
     Router::new()
         .route("/", get(board_page))
-        .route("/board/term.js", get(board_term))
-        .route("/board/late.js", get(board_late))
         .route("/board/font/{file}", get(fonts::board_font))
+        .route("/board/app/{build}/{name}", get(app_file))
         .route("/board", get(get_board))
         .route("/board/answer", post(post_answer))
         .route("/board/undo", post(post_undo))

@@ -49,9 +49,10 @@ pub(crate) fn reading(config_dir: &Path) -> Result<bool> {
     let said: Setting = toml::from_str(&text).with_context(|| file.display().to_string())?;
     match said.remote.as_deref() {
         None | Some("off") => Ok(false),
-        Some("read") => Ok(true),
+        // Typing is a later step: it reads meanwhile, and `doctor` says so.
+        Some("read" | "type") => Ok(true),
         Some(other) => anyhow::bail!(
-            "{}: remote = {other:?}; this release knows \"off\" and \"read\"",
+            "{}: remote = {other:?}; it is \"off\", \"read\" or \"type\"",
             file.display()
         ),
     }
@@ -95,7 +96,7 @@ pub(crate) fn missing(config_dir: &Path, data_dir: &Path) -> Vec<String> {
              mint-token panes:<this host> --out <file>`, then {on} here"
         )],
         Ok(true) => match std::fs::read_to_string(data_dir.join(LINK)) {
-            Ok(l) if l.trim() == CONNECTED => Vec::new(),
+            Ok(l) if l.trim() == CONNECTED => typing_word(config_dir),
             Ok(l) => vec![format!(
                 "reading is on and the hub sees no socket: {}",
                 l.trim()
@@ -107,6 +108,17 @@ pub(crate) fn missing(config_dir: &Path, data_dir: &Path) -> Vec<String> {
             ],
         },
     }
+}
+
+/// For an owner who asked for typing, which is not built.
+fn typing_word(config_dir: &Path) -> Vec<String> {
+    let asked = std::fs::read_to_string(config_dir.join(SETTING))
+        .ok()
+        .and_then(|t| toml::from_str::<Setting>(&t).ok())
+        .is_some_and(|s| s.remote.as_deref() == Some("type"));
+    (asked.then(|| "remote = \"type\": typing is not there yet, the board only reads".into()))
+        .into_iter()
+        .collect()
 }
 
 /// Orca's terminals, read once however many panes are in them, and only when one is.

@@ -412,8 +412,15 @@ fn a_hub_with_no_name_of_its_own_goes_by_the_hosts_short_one() {
 const PATHS: &[(&str, Option<&str>)] = &[
     ("/", None),
     ("/board", None),
-    ("/board/term.js", None),
-    ("/board/late.js", None),
+    ("/board/app/{build}/{name}", None),
+    (
+        "/board/term.js",
+        Some("404 on the board's port, for a page from before the files; no route here"),
+    ),
+    (
+        "/board/late.js",
+        Some("404 on the board's port, for a page from before the files; no route here"),
+    ),
     ("/board/font/{file}", None),
     ("/board/answer", None),
     ("/board/undo", None),

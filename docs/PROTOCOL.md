@@ -285,16 +285,16 @@ it also opens the board on that tab in the machine's browser (`$BROWSER`, else `
 and `xdg-open` elsewhere). The URL carries no token, since the opener's argv is visible to every
 local user: the browser is signed in from an earlier `agent-fleet ui`, or the page asks for the
 token. The board page is
-served with a Content-Security-Policy that allows only its own inline script, fonts from the hub alone and
-refuses framing (`frame-ancestors 'none'`). Its fonts are files of their own,
-`/board/font/<name>-<hash of the bytes>.woff2`, open like the page and sent with
-`Cache-Control: public, max-age=31536000, immutable`; a path the hub's build does not have is `404`,
-and the page then draws in a system font. The Goals tab is a second file, `/board/late.js`, open like the page:
-the page fetches it once a board with goals is drawn, or at once on the tab's address. Its first
-line names the build; a page of another build loads again, but not over typed text or an upload.
-The terminal code is a third file, `/board/term.js`, open like the page:
-the page fetches it when a pane is first shown and runs it as an inline script. Its first line names
-the build, and a page of another build loads again. A picture is served with `default-src 'none'; sandbox`.
+served with a Content-Security-Policy that allows only its own files and the one inline script it
+names by hash, fonts from the hub alone, and
+refuses framing (`frame-ancestors 'none'`). Its modules are files of their own,
+`/board/app/<hash of the build>/<name>`, and its fonts
+`/board/font/<name>-<hash of the bytes>.woff2`, all open like the page and sent with
+`Cache-Control: public, max-age=31536000, immutable`; a path the hub's build does not have is `404`.
+A page of another build says so and offers to reload, and a font it does not get is drawn as a system
+one. A page open since before the files asks for
+`/board/late.js` or `/board/term.js`, which are `404`, and takes that as another build. A page whose script is not there loads
+again; a page that is itself a reload says so instead, so it never loops. A picture is served with `default-src 'none'; sandbox`.
 
 `ask.withdrawn` drops an `ask.raised` that went stale — the PR merged, a later release
 superseded the gate, the human answered in chat — without deciding anything, so it is not
@@ -4866,7 +4866,7 @@ is not tried again; without it the page retries. At most 4 views a host; a host 
 the hub holds one message of at most 4 MiB a view, and ends one whose browser takes nothing for
 30 s. Nothing shown is logged or kept.
 
-**What a paired phone reaches** is a router of its own: `/`, `/board/late.js`, `/board/term.js`, `/board/font/<file>`, `GET /board`,
+**What a paired phone reaches** is a router of its own: `/`, `/board/app/<build>/<name>`, `/board/font/<file>`, `GET /board`,
 `POST /board/answer`, `/board/undo`, `/board/task`, `/board/dismiss` and `/board/retake`, `POST /board/goals`, `GET /board/goals/goal`, `GET /board/goals/history`, `GET /board/goals/none`, `GET /board/goals/reached`, `GET /board/panes`, the WebSocket
 `/board/pane`, `POST` and `GET` of `/asks/<ask>/images`, `POST /files` and `GET /files/<file>`,
 and the board's read-only numbers `GET /stats`, `/flow`, `/disk`, `/did`, `/kept` and `/tokens`, each as under

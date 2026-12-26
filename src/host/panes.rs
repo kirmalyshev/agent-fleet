@@ -355,6 +355,13 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(data.path().join(LINK), CONNECTED).unwrap();
+        assert!(remote_pane::missing(dir.path(), data.path()).is_empty());
+        std::fs::write(dir.path().join(remote_pane::SETTING), "remote = \"type\"\n").unwrap();
+        assert_eq!(allowed(dir.path()).as_deref(), Some("abc"));
+        let said = remote_pane::missing(dir.path(), data.path());
+        assert!(said[0].contains("typing is not there yet"), "{said:?}");
         remote_pane::turn(dir.path(), None).unwrap();
         assert_eq!(allowed(dir.path()), None);
     }
