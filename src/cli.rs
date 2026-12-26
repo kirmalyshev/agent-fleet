@@ -251,7 +251,7 @@ pub(crate) enum Cmd {
     Setup {
         /// Only print the steps for the agent that sets the fleet up for a person, as this
         /// version does it. Looks at nothing and changes nothing.
-        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed", "service"])]
+        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed", "service", "test", "again"])]
         guide: bool,
         /// Only look: each thing in one line. Changes nothing; exits 1 while something is to fix.
         #[arg(long, conflicts_with_all = ["remove", "repo", "checkout", "program", "port"])]
@@ -283,7 +283,7 @@ pub(crate) enum Cmd {
         /// On trial, may change or go away: only give the person's own chats the skill `fleet`
         /// (Claude Code, Codex), or with `--remove` take only it away. Works on any fleet and
         /// touches nothing else.
-        #[arg(long, conflicts_with_all = ["guide", "check", "repo", "checkout", "no_forge", "program", "session", "port", "agreed", "service"])]
+        #[arg(long, conflicts_with_all = ["guide", "check", "repo", "checkout", "no_forge", "program", "session", "port", "agreed", "service", "test", "again"])]
         chat_skill: bool,
         /// What the person said yes to; repeatable. Recorded with the time and version. setup
         /// knows it only from whoever passes this: it cannot prove that a person said it.
@@ -294,6 +294,13 @@ pub(crate) enum Cmd {
         /// that already runs is not moved yet.
         #[arg(long, conflicts_with_all = ["check", "remove"])]
         service: bool,
+        /// Run the last test: one small task through the fleet, on the plan of the agent
+        /// program. Needs `--agreed test-task`, now or in a run before.
+        #[arg(long, conflicts_with_all = ["check", "remove"])]
+        test: bool,
+        /// With --test: test a fleet that passed before. It spends again.
+        #[arg(long, requires = "test")]
+        again: bool,
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository

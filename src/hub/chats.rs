@@ -34,6 +34,11 @@ pub(super) async fn post_retake(
 }
 
 impl Hub {
+    fn is_on_a_card(&self, work: &GivenWork) -> bool {
+        matches!(&work.phase, GivenPhase::Answered { words, .. }
+            if work.is_setup_test() && self.state.asks.contains_key(words.trim()))
+    }
+
     /// The open tasks before the reported ones, each newest first, and the answers chats gave
     /// in the last day. `None` when there is neither.
     pub(super) fn chats(&self, now: DateTime<Utc>, dismissed: &BTreeSet<String>) -> Option<Value> {
@@ -42,6 +47,8 @@ impl Hub {
             .given_work
             .iter()
             .filter(|(id, w)| w.chat.is_some() && !dismissed.contains(*id))
+            // #2151: a setup test whose report names its card is that card, also once answered.
+            .filter(|(_, w)| !self.is_on_a_card(w))
             .filter_map(|(id, w)| match &w.phase {
                 GivenPhase::Open => Some((false, w.since, id, w)),
                 GivenPhase::Answered { at, .. } => {

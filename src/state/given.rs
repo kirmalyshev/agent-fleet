@@ -81,6 +81,18 @@ impl GivenPhase {
     }
 }
 
+/// What the chat id of `setup`'s own test starts with (#2151): by it the test is told from work
+/// of a person.
+pub(crate) const SETUP_TEST_CHAT: &str = "setuptest";
+
+impl GivenWork {
+    /// Whether this is `setup`'s test of the fleet.
+    pub(crate) fn is_setup_test(&self) -> bool {
+        let id = self.chat.as_deref().and_then(|c| c.rsplit('/').next());
+        id.is_some_and(|id| id.starts_with(SETUP_TEST_CHAT))
+    }
+}
+
 /// One task given on the board.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct GivenWork {

@@ -1,20 +1,31 @@
 //! The last test of `setup` (#2151 1c): one small task, handed in as a chat's (#2192), done by an
-//! agent in a worktree of its own and told to the person as one card. Here are its words and what
-//! the fleet's state says of how far it is; nothing is read or written from here.
+//! agent in a worktree of its own and told to the person as one card. Its words, what the fleet's
+//! state says of how far it is, and the step of `setup` that runs it.
 
-use crate::state::{AskState, GivenPhase, GivenWork, Outcome, State};
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+
+use super::run::{self, Agreed, Journal, Step};
+use super::steps::{run_own_within, say, state, until};
+use super::stop::Halt;
+use super::{good, note as noted};
+use crate::cli::chat::{chat_actor, give};
+use crate::cli::ctx::Ctx;
+use crate::state::{
+    AskState, GivenPhase, GivenWork, Outcome, SETUP_TEST_CHAT, State, chat_task_text, find_spawn,
+};
 
 /// The task, in the words the person reads.
 pub(super) const TASK: &str =
     "Read the project and say in one sentence what it is. Change nothing.";
 
-/// What the chat id of a test starts with: by it the test is told from work of a person.
-const CHAT: &str = "setuptest";
-
 /// The chat id of one try, from a new ULID: its end, as its start is the time.
 pub(super) fn chat_id(new: &str) -> String {
     let end = &new[new.len().saturating_sub(8)..];
-    format!("{CHAT}{}", end.to_ascii_lowercase())
+    format!("{SETUP_TEST_CHAT}{}", end.to_ascii_lowercase())
 }
 
 /// What the coordinator is told beside [`TASK`]. In the tell, not in its role file: a machine's
@@ -36,6 +47,175 @@ pub(super) fn note(repo: &str) -> String {
          <this task's id> \"<card id>\"`.\n\
          If you must ask the person something before you start the agent, ask as you always do."
     )
+}
+
+/// How long the whole test may take before `setup` says why it did not pass.
+const WAIT: Duration = Duration::from_secs(10 * 60);
+const RETIRE_WAIT: Duration = Duration::from_secs(5 * 60);
+
+fn wait() -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_PROOF_WAIT_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    set.map_or(WAIT, Duration::from_secs)
+}
+
+/// What the command says of the test.
+pub(super) struct Wanted {
+    /// The yes was said in this run.
+    pub agreed: bool,
+    /// `--test`: the yes of a run before counts.
+    pub asked: bool,
+    /// `--again`: test a fleet that already passed.
+    pub again: bool,
+}
+
+/// Runs the test, or says why not. An error is a test that did not pass.
+pub(super) async fn run(
+    ctx: &Ctx,
+    journal: &mut Journal,
+    slug: &str,
+    checkout: &Path,
+    wanted: Wanted,
+) -> Result<()> {
+    let data = &ctx.paths.dir;
+    if !wanted.again
+        && let Some(proof) = run::proof(data)?
+    {
+        journal.reached(Step::Testing)?;
+        journal.reached(Step::Proven)?;
+        say(good(format!(
+            "the fleet passed its test on {} (`agent-fleet setup --test --again` tests again)",
+            proof.at.format("%Y-%m-%d")
+        )));
+        return Ok(());
+    }
+    if !wanted.agreed && !(wanted.asked && run::said_yes(data, Agreed::TestTask)?) {
+        say(noted(
+            "not tested: the test is one small task on your agent program's plan; \
+             `agent-fleet setup --agreed test-task` runs it",
+        ));
+        return Ok(());
+    }
+    journal.doing = Step::Testing;
+    let now = state(ctx).await.context("the hub does not answer")?;
+    // A try that is not over is waited for, not doubled.
+    let earlier = now
+        .given_work
+        .iter()
+        .rfind(|(_, w)| w.is_setup_test())
+        .map(|(id, _)| id.clone())
+        .filter(|id| !wanted.again && !matches!(seen(&now, id), Seen::Failed(_)));
+    let task = match earlier {
+        Some(task) => task,
+        None => {
+            let project = now
+                .coordinator()
+                .and_then(|c| c.split('/').nth(1))
+                .context("no coordinator is up")?;
+            let actor = chat_actor(ctx, &chat_id(&ulid::Ulid::new().to_string()));
+            let text = chat_task_text(slug, TASK, Some(&note(slug)));
+            give(ctx, actor, project, text, Utc::now()).await?
+        }
+    };
+    journal.reached(Step::Testing)?;
+    println!("Now the test. The coordinator has one small task: \"{TASK}\"");
+    let limit = wait();
+    say(noted(format!(
+        "waiting up to {} minutes for it",
+        limit.as_secs().div_ceil(60)
+    )));
+    let (mut said, mut last) = (0, Seen::NotRead);
+    until(limit, async || {
+        let now = state(ctx).await?;
+        last = seen(&now, &task);
+        for line in last.passed().iter().skip(said) {
+            say(good(*line));
+            said += 1;
+        }
+        matches!(
+            last,
+            Seen::Card { .. } | Seen::Failed(_) | Seen::CoordinatorAsks
+        )
+        .then_some(())
+    })
+    .await;
+    if let Some(why) = last.why_not() {
+        return Err(Halt::failed(
+            format!("the test did not pass: {why}"),
+            "the fleet keeps running; look at its board (`agent-fleet ui`), then run \
+             `agent-fleet setup --test`",
+        ));
+    }
+    run::note_proof(data, &task)?;
+    journal.reached(Step::Proven)?;
+    if let Seen::Card { agent, .. } = &last {
+        clean_up(ctx, slug, checkout, &task, agent).await;
+    }
+    Ok(())
+}
+
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut command = std::process::Command::new("git");
+    let out = command.arg("-C").arg(dir).args(args).output().ok()?;
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    out.status.success().then_some(said)
+}
+
+/// Takes away the test's agent, its worktree and its branch, each only when it proves that the
+/// agent changed nothing; else says what stays.
+async fn clean_up(ctx: &Ctx, slug: &str, checkout: &Path, task: &str, agent: &str) {
+    let state = state(ctx).await;
+    let spawn = state.as_ref().and_then(|s| find_spawn(s, agent));
+    let tree = spawn.and_then(|s| s.result()?.worktree.clone());
+    let tree = tree.as_deref().map(Path::new).filter(|t| t.is_dir());
+    // The branch, and the commit it was made at.
+    let mut branch = None;
+    if let Some(tree) = tree {
+        let name = git(tree, &["symbolic-ref", "-q", "--short", "HEAD"]);
+        let tip = git(tree, &["rev-parse", "HEAD"]);
+        let start = name.as_deref().and_then(|b| {
+            let log = git(tree, &["log", "-g", "--format=%H", b])?;
+            log.lines().last().map(str::to_string)
+        });
+        let clean = git(tree, &["status", "--porcelain"]).is_some_and(|s| s.is_empty());
+        if !clean || start.is_none() || start != tip {
+            say(noted(format!(
+                "the test's agent changed something in {}: nothing of it was deleted; look there, \
+                 then `agent-fleet retire {agent}`",
+                tree.display()
+            )));
+            return;
+        }
+        branch = name.zip(tip);
+    }
+    // The coordinator's name for the chat that handed in: the retire is asked in that name.
+    let by = state
+        .as_ref()
+        .and_then(|s| s.given_work.get(task)?.chat.clone());
+    let mut args = vec!["retire", agent];
+    if let Some(by) = &by {
+        args.extend(["--as", by]);
+    }
+    if let Err(e) = run_own_within(RETIRE_WAIT, ctx, checkout, None, &args) {
+        say(noted(format!(
+            "the test's agent {agent} was not retired ({e:#}); `agent-fleet retire {agent}`"
+        )));
+        return;
+    }
+    say(good("the test's agent is retired"));
+    if let Some((name, tip)) = branch
+        && git(
+            checkout,
+            &["rev-parse", "-q", "--verify", &format!("refs/heads/{name}")],
+        )
+        .is_some()
+        && let Err(why) = crate::worktree::delete_if_finished(slug, checkout, &name, &tip)
+    {
+        say(noted(format!(
+            "the test's branch {name} stays in {} ({why}); `git branch -d {name}` there deletes it",
+            checkout.display()
+        )));
+    }
 }
 
 /// How far a test is.

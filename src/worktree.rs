@@ -1027,6 +1027,62 @@ struct Scan {
     notes: Vec<String>,
 }
 
+/// What a branch of `dir` is judged against.
+struct Judging {
+    of: Listed,
+    /// The default branch as git knows it, and its name.
+    base: String,
+    default: String,
+}
+
+fn judging(slug: &str, dir: &Path) -> Judging {
+    let forge = crate::forge::for_proof(slug, dir);
+    let of = listed(forge, slug, || (prs(slug), open_heads(slug)));
+    // With no forge and no remote the proof is the local default branch.
+    let local = local_default(dir).filter(|_| matches!(of.open, Open::NoForge));
+    let base = local.map(str::to_string).unwrap_or_else(|| {
+        git(dir, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
+            .unwrap_or_else(|| "origin/main".into())
+    });
+    let default = base.trim_start_matches("origin/").to_string();
+    Judging { of, base, default }
+}
+
+/// Why branch `b` at `tip` is finished, if it is.
+fn why_finished(dir: &Path, of: &Listed, base: &str, b: &str, tip: &str) -> Option<&'static str> {
+    let remote = format!("refs/remotes/origin/{b}");
+    let pushed = git(dir, &["rev-parse", "-q", "--verify", &remote]).is_some()
+        && ancestor(dir, tip, &remote);
+    let in_main = ancestor(dir, tip, base);
+    // Asked of a tip on no remote alone: a tree just made off another branch is not done.
+    let behind = || {
+        !in_main
+            && !pushed
+            && git(dir, &["branch", "-r", "--contains", tip]).is_some_and(|o| o.is_empty())
+            && in_merged_pr(dir, b, tip, &of.prs) == Ok(true)
+    };
+    finished(of, b, tip, in_main, pushed, behind)
+}
+
+/// `dev clean`'s delete for the one branch `b` of `dir`: only while it is at `tip`, finished by
+/// the same rule, not the default branch and in no worktree. The line said, or why it is kept.
+pub(crate) fn delete_if_finished(
+    slug: &str,
+    dir: &Path,
+    b: &str,
+    tip: &str,
+) -> Result<String, String> {
+    delete_judged(dir, &judging(slug, dir), b, tip)
+}
+
+fn delete_judged(dir: &Path, judged: &Judging, b: &str, tip: &str) -> Result<String, String> {
+    let Judging { of, base, default } = judged;
+    if b == default || why_finished(dir, of, base, b, tip).is_none() {
+        return Err("it is not proved finished".into());
+    }
+    delete_branch(dir, b, tip)
+}
+
 /// `procs`: `None` when no cwd could be read; every worktree is then kept.
 async fn scan(
     slug: &str,
@@ -1041,34 +1097,13 @@ async fn scan(
     if git_within(dir, &["fetch", "origin", "--prune", "--quiet"], FETCH_LIMIT).is_none() {
         notes.push("fetch failed, origin may be stale".into());
     }
-    let forge = crate::forge::for_proof(slug, dir);
-    let of = listed(forge, slug, || (prs(slug), open_heads(slug)));
+    let Judging { of, base, default } = judging(slug, dir);
     notes.extend(of.note.clone());
-    // With no forge and no remote the proof is the local default branch.
-    let local = local_default(dir).filter(|_| matches!(of.open, Open::NoForge));
-    let base = local.map(str::to_string).unwrap_or_else(|| {
-        git(dir, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
-            .unwrap_or_else(|| "origin/main".into())
-    });
-    let default = base.trim_start_matches("origin/").to_string();
     let prs = &of.prs;
     let Some(list) = git(dir, &["worktree", "list", "--porcelain"]) else {
         bail!("{} is not a git checkout", dir.display());
     };
-    let why = |b: &str, tip: &str| {
-        let remote = format!("refs/remotes/origin/{b}");
-        let pushed = git(dir, &["rev-parse", "-q", "--verify", &remote]).is_some()
-            && ancestor(dir, tip, &remote);
-        let in_main = ancestor(dir, tip, &base);
-        // Asked of a tip on no remote alone: a tree just made off another branch is not done.
-        let behind = || {
-            !in_main
-                && !pushed
-                && git(dir, &["branch", "-r", "--contains", tip]).is_some_and(|o| o.is_empty())
-                && in_merged_pr(dir, b, tip, prs) == Ok(true)
-        };
-        finished(&of, b, tip, in_main, pushed, behind)
-    };
+    let why = |b: &str, tip: &str| why_finished(dir, &of, &base, b, tip);
     let mut rows = Vec::new();
     for (i, (path, tip, branch)) in crate::scan::parse_worktrees(&list).into_iter().enumerate() {
         let Judged {
@@ -2411,6 +2446,32 @@ mod tests {
         let line = delete_branch(&repo, "done", &now).unwrap();
         assert_eq!(line, format!("Deleted branch done (was {}).", &now[..7]));
         assert_eq!(has(), None);
+    }
+
+    /// #2151: the one-branch delete asks what the scan asks: in the default branch or not.
+    #[test]
+    fn one_branch_goes_only_when_it_is_finished() {
+        let (_dir, repo, tree, _) = checkout();
+        git(Path::new(&tree), &["checkout", "-q", "--detach"]).unwrap();
+        let tip = |b: &str| git(&repo, &["rev-parse", b]).unwrap();
+        git(&repo, &["branch", "-f", "done", "main"]).unwrap();
+        git(
+            Path::new(&tree),
+            &["commit", "-q", "--allow-empty", "-m", "w"],
+        )
+        .unwrap();
+        git(Path::new(&tree), &["branch", "-f", "work", "HEAD"]).unwrap();
+        // A repository with no forge and no remote: the local default branch is the proof.
+        let judged = Judging {
+            of: listed(crate::forge::Forge::None, "o/r", || unreachable!()),
+            base: "main".into(),
+            default: "main".into(),
+        };
+        let delete = |b: &str| delete_judged(&repo, &judged, b, &tip(b));
+        assert_eq!(delete("work").unwrap_err(), "it is not proved finished");
+        assert_eq!(delete("main").unwrap_err(), "it is not proved finished");
+        delete("done").unwrap();
+        assert!(git(&repo, &["rev-parse", "-q", "--verify", "refs/heads/done"]).is_none());
     }
 
     fn nobody(
