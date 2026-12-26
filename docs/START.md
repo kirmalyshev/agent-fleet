@@ -241,8 +241,9 @@ herdr the agents do not come back whole yet. A Mac, or a fleet that runs already
 [Run the hub and host as services](GUIDE.md#run-the-hub-and-host-as-services). What `setup` started,
 `agent-fleet setup --remove` takes away.
 It asks before it closes the coordinator, and leaves it while other agents run. A fleet that
-0.1.3 set up on tmux has no record of its coordinator: end its program in its window (`/exit` in
-Claude Code), then run `setup --remove`.
+0.1.3 set up on tmux has no record of its coordinator: run `setup` once more, which writes it down,
+then `setup --remove`. If that still says there is no record, end the coordinator's program in its
+window (`/exit` in Claude Code) and run it again.
 
 ### Step 4. Give the person the board
 
