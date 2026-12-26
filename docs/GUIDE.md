@@ -1302,8 +1302,8 @@ and a host's own escalation has none. It changes nothing in who decides what. Wh
 in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a merge, a
-deploy, money, deleting, sending outside, access or a login, or names no rule the fleet knows: such
-a card waits for your press on the board.
+deploy, money, deleting, sending outside, access or a login, personal or customer data, the fleet's
+settings or guards, or names no rule the fleet knows: such a card waits for your press on the board.
 A command you are to run (`agent-fleet ask --run "<command>"`) stands under the context in its
 own block, with the machine it is for and a **Copy** button (`Y` on a computer); over plain http
 from another machine the browser gives no clipboard, and the press selects the command instead.

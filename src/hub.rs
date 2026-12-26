@@ -685,7 +685,7 @@ impl Hub {
             && self.state.needs_press(&e.actor.id, ask)
         {
             return Err(Reject::Forbidden(format!(
-                "{ask} {WAITS_FOR_PRESS}: a chat answer written by another agent does not close a card that has a command to run, comes from a host, or names a rule of merge approval, deploy, money, deleting, sending outside, access or login, an unknown rule or none"
+                "{ask} {WAITS_FOR_PRESS}: a chat answer written by another agent does not close a card that has a command to run, comes from a host, or names a rule of merge approval, deploy, money, deleting, sending outside, access or login, personal or customer data, fleet settings or guards, an unknown rule or none"
             )));
         }
         // A card answered in chat: each question it passed on hears that answer (#1750), and so
@@ -6956,6 +6956,8 @@ console.log("ok");
             card(Some("deleting or irreversible"), None),
             card(Some("sending or publishing outside"), None),
             card(Some("access or login"), None),
+            card(Some("personal or customer data"), None),
+            card(Some("fleet settings or guards"), None),
             card(Some("a rule of my own"), None),
             card(None, None),
             card(Some("product choice"), Some("facts\n$ h: rm x")),
