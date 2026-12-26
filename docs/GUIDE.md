@@ -919,14 +919,18 @@ gate, named `gate`, gets the limits of one agent; a gate the kernel ended for me
 
 Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
 the command runs, with no limit; after two failures in a row an agent's commands do not try for a
-minute, and the host logs why. With no user service manager (a container), and on macOS, there is
-no limit, and `setup` and `doctor` say so.
+minute, and the host logs why. With no user service manager (a container), with the older layout
+of control groups (v1 or hybrid), and on macOS, there is no limit, and `setup` and `doctor` say
+so. A manager older than systemd 253 takes no `OOMPolicy` on a scope: the command then asks the
+kernel itself to end it whole (`memory.oom.group`).
 
 What is not covered:
 
 - commands of programs other than Claude Code, and the agent's program itself;
-- a multiplexer, hub or host that an agent's command starts itself: it is in that command's scope,
-  under its cap, and ends with it (a later change moves these out);
+- a server an agent starts by hand (a plain `tmux`, `herdr server`, a web server of its own): it
+  is in that command's scope, under its cap, and ends with it. The fleet's own are moved out: a
+  hub, a host, and a herdr or tmux server `agent-fleet` starts. A scratch hub or host
+  (`agent-fleet dev up`, a data dir in `/tmp`) stays inside;
 - containers an agent starts, which the container daemon runs;
 - what a command leaves running (`setsid`, `&`) stays in its scope and ends when the service
   manager restarts;
