@@ -45,6 +45,8 @@ const SWAP_MATTERS_UNDER: u64 = 4;
 /// How long the ticket of a waiter that was stopped keeps its place: an agent's program cuts a
 /// foreground command off after some minutes, and its next try is the same command (#2224).
 const PLACE_KEPT_S: i64 = 5 * 60;
+/// The same for a host's build: its next try waits for a merge under way, a gate's hour at most.
+const BUILD_PLACE_KEPT_S: i64 = 60 * 60;
 /// The ticket scope (the command line) is cut to this many chars.
 const SCOPE_MAX: usize = 200;
 
@@ -369,7 +371,8 @@ pub(crate) const BUILD_SCOPE: &str = "agent-fleet self-update build";
 
 /// A place in the queue for a job this process runs as a child and outlives: the host, for its
 /// self-update's build (#2374). The rule is every waiter's. Dropped once admitted, it gives the
-/// seat back; dropped while it waits, its place is kept as a stopped waiter's is.
+/// seat back; dropped while it waits, its place is kept as a stopped waiter's is. Only a path
+/// that takes no updates may exec under this pid: a live ticket would stay at the head.
 pub(crate) struct Seat {
     root: PathBuf,
     rule: Rule,
@@ -613,7 +616,11 @@ fn set_aside(root: &Path, ticket: &Path, seen: i64, now: i64) {
 fn prune(root: &Path, now: i64) {
     let left = left_dir(root);
     for p in entries(&left) {
-        if left_at(&p).is_none_or(|t| now - t >= PLACE_KEPT_S) {
+        let kept = match line(&p, 1).as_deref() {
+            Some(BUILD_SCOPE) => BUILD_PLACE_KEPT_S,
+            _ => PLACE_KEPT_S,
+        };
+        if left_at(&p).is_none_or(|t| now - t >= kept) {
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -1187,6 +1194,21 @@ mod tests {
             ..calm()
         };
         assert!(said(low)[2].contains("held by memory"));
+    }
+
+    /// #2374: the host's next try may stand behind a merge gate for long.
+    #[test]
+    fn a_builds_place_is_kept_longer_than_another_waiters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (build, test) = (Sleeper::new(), Sleeper::new());
+        for (scope, pid) in [(BUILD_SCOPE, build.pid()), ("cargo test", test.pid())] {
+            let ticket = enqueue(root, pid, scope, "/w", at(100)).unwrap();
+            set_aside(root, &ticket, 200, 200);
+        }
+        prune(root, 200 + BUILD_PLACE_KEPT_S - 1);
+        assert_eq!(kept_place(root, "cargo test", "/w"), None);
+        assert_eq!(kept_place(root, BUILD_SCOPE, "/w"), Some(at(100)));
     }
 
     #[test]

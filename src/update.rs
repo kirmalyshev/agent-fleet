@@ -77,7 +77,10 @@ const GATE_DRAIN_MAX: Duration = Duration::from_secs(3 * 60 * 60);
 pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(35 * 60);
 /// How long a build waits for its seat in the machine's heavy queue (#2374): over the longest
 /// wait seen there. It then gives up, and the next look asks again.
-const SEAT_WAIT: Duration = Duration::from_secs(20 * 60);
+pub(crate) const SEAT_WAIT: Duration = Duration::from_secs(20 * 60);
+/// How long an update is due before a host with a heavy queue asks for it over its load limit: a
+/// busy host then updates about twice an hour at most, not after every merge.
+const DUE_OVER_LOAD: chrono::Duration = chrono::Duration::minutes(30);
 /// How an update that got no seat begins its error. Not a try that failed: `settled` asks again,
 /// and `doctor` says it only once such tries have gone on for an hour.
 pub(crate) const NO_SEAT: &str = "no seat in the heavy queue";
@@ -1671,7 +1674,8 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
             } else {
                 target
             };
-            t.due_since.get_or_insert_with(Utc::now);
+            // Not started again when `origin/main` moves: since when there was one to take.
+            let due = *t.due_since.get_or_insert_with(Utc::now);
             // A target this host is done with (it answered ok, or failed `UPDATE_TRIES` times) is
             // not asked for again until `origin/main` moves, and holds no merge. A failed one is
             // asked again, and so is one never answered. A replica read error asks nothing.
@@ -1680,9 +1684,6 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
                 Some(true) => return io.order(OrderEvent::Clear).await,
                 None => return,
             }
-            // An auto-update builds, then restarts the host, which folds its whole replica
-            // again: never on a machine already past its load limit (#1245). Asked once the
-            // load is back under; a person's `agent-fleet update` is not held back.
             if let Some(why) = io.merging().await {
                 // Held by a merge: it goes before the next one (#1468).
                 io.due_for(Some(&target));
@@ -1696,19 +1697,31 @@ async fn timer<I: Io>(io: &I, c: &Ctx<'_>, t: &mut Timer) {
                 ));
                 return;
             }
+            // An auto-update builds, then restarts the host, which folds its whole replica
+            // again: not on a machine past its load limit (#1245), asked once the load is back
+            // under. With a heavy queue the build waits there for room anyway, so after
+            // `DUE_OVER_LOAD` the request goes out over the limit (#2374). A person's
+            // `agent-fleet update` is not held back.
+            let mut over = String::new();
             if let Some(why) = io.overloaded() {
-                // Nothing is asked for, so merges have nothing to wait for.
-                io.order(OrderEvent::Clear).await;
-                io.note(format!(
-                    "update: {} is {}; not asking while {why}",
-                    c.takes.newest(),
-                    short(Some(&target))
-                ));
-                return;
+                if io.queue().is_none() || Utc::now() - due < DUE_OVER_LOAD {
+                    // Nothing is asked for, so merges have nothing to wait for.
+                    io.order(OrderEvent::Clear).await;
+                    io.note(format!(
+                        "update: {} is {}; not asking while {why}",
+                        c.takes.newest(),
+                        short(Some(&target))
+                    ));
+                    return;
+                }
+                over = format!(
+                    ", over the load limit ({why}), due since {}",
+                    due.format("%H:%M:%SZ")
+                );
             }
             if io.ask(Some(&target)).await {
                 io.note(format!(
-                    "update: running {}, {} is {}; asked this host to update",
+                    "update: running {}, {} is {}; asked this host to update{over}",
                     short(c.running),
                     c.takes.newest(),
                     short(Some(&target))
@@ -3936,6 +3949,42 @@ echo "$AGENT_FLEET_HEAVY" > "$here/token"
             "at the limit is not over it"
         );
         assert!(overload(&crate::event::MachineStats::default(), 2.0).is_none());
+    }
+
+    /// #2374: with a heavy queue a loaded machine asks too, once the update has been due for
+    /// `DUE_OVER_LOAD`; without one never. A merge under way goes first all the same.
+    #[tokio::test]
+    async fn over_the_load_limit_a_host_with_a_queue_asks_once_the_update_is_long_due() {
+        for queued in [true, false] {
+            let (dir, origin, clone, exe) = fixture();
+            let first = sh(&clone, &["rev-parse", "HEAD"]);
+            let exe = Ok(exe);
+            let io = Fake::default();
+            *io.queue.borrow_mut() = queued.then(|| queue(dir.path(), SEAT_WAIT).0);
+            *io.overloaded.borrow_mut() = Some("5-minute load is over".into());
+            newer(&origin);
+            let c = ctx(&clone, &exe, Some(&first));
+            let mut t = Timer::default();
+            let asked = || io.log.borrow().iter().filter(|l| *l == "ask").count();
+            timer(&io, &c, &mut t).await;
+            assert!(t.due_since.is_some());
+            let minutes = |m| Some(Utc::now() - chrono::Duration::minutes(m));
+            // A newer commit meanwhile does not start the count again.
+            let due = minutes(29);
+            t.due_since = due;
+            commit_file(&origin, "src/lib.rs", "// three\n", "three");
+            timer(&io, &c, &mut t).await;
+            assert_eq!((t.due_since, asked()), (due, 0), "queue: {queued}");
+            t.due_since = minutes(31);
+            *io.merging.borrow_mut() = Some("a merge gate is running".into());
+            timer(&io, &c, &mut t).await;
+            assert_eq!(asked(), 0, "the merge goes first");
+            *io.merging.borrow_mut() = None;
+            timer(&io, &c, &mut t).await;
+            assert_eq!(asked(), usize::from(queued), "queue: {queued}");
+            let said = io.notes.borrow().last().cloned().unwrap_or_default();
+            assert_eq!(said.contains("over the load limit"), queued, "{said}");
+        }
     }
 
     #[tokio::test]
