@@ -18,6 +18,7 @@ use crate::cli::ctx::{Ctx, open_board, read_token};
 use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
 use crate::cmdline::sh_quote;
+use crate::fleet_config::FleetConfig;
 use crate::fleet_config::{self, MuxKind};
 use crate::mux::{self, Mux, herdr_call};
 use crate::program::Program;
@@ -361,15 +362,21 @@ async fn herdr_server(session: &str, made: &mut Made, data_dir: &Path) -> Result
     })
 }
 
-fn session_of(answers: &Answers, made: &Made, kind: MuxKind) -> String {
+fn session_of(dir: &Path, answers: &Answers, made: &Made, kind: MuxKind) -> String {
     let here = || match kind {
         MuxKind::Herdr => agent_id::session_here(|k| std::env::var(k).ok()),
+        _ => None,
+    };
+    // tmux's agents learn the session from fleet.toml alone.
+    let named = || match kind {
+        MuxKind::Tmux => setup::named_session(dir),
         _ => None,
     };
     answers
         .session
         .clone()
         .or_else(|| Some(made.session.clone()).filter(|s| !s.is_empty()))
+        .or_else(named)
         .or_else(here)
         .unwrap_or_else(|| match kind {
             MuxKind::Herdr => "default".into(),
@@ -405,6 +412,24 @@ async fn multiplexer(
     };
     let mux = mux::for_host(kind, socket.clone(), &ctx.cli.instance, session, None)?;
     Ok((mux, socket))
+}
+
+/// The profile of `program` on its strongest model, by `Program`'s list; one that names no
+/// model, or another, comes after those.
+fn strongest_profile(fleet: &FleetConfig, program: &str) -> Option<String> {
+    let order = Program::of(program).map_or(&[][..], |p| p.start.strongest);
+    let rank = |p: &fleet_config::Profile| {
+        let model = p.args.iter().skip_while(|a| *a != "--model").nth(1);
+        model
+            .and_then(|m| order.iter().position(|s| m.contains(s)))
+            .unwrap_or(order.len())
+    };
+    fleet
+        .profiles
+        .iter()
+        .filter(|(_, p)| p.kind == program)
+        .min_by_key(|(_, p)| rank(p))
+        .map(|(name, _)| name.clone())
 }
 
 /// The agent program to run the coordinator, and the repository with its checkout: everything a
@@ -659,6 +684,19 @@ async fn coordinator(
     let (open, place) = to_open(&panes.mux, &session);
     if !panes.running(Role::Coordinator) {
         if matches!(how, Some(Coordinator::PromptFile)) && lean::root_would_ask_trust(&folder) {
+            // With no herdr pane the host starts it, and it opens none that would ask.
+            if socket.is_none() {
+                return Err(Halt::person(
+                    format!(
+                        "{program} has not been told to trust {}, and only you can",
+                        folder.display()
+                    ),
+                    format!(
+                        "run `{program}` there once, accept its question about the folder and \
+                         leave it"
+                    ),
+                ));
+            }
             say(note(format!(
                 "{program} will ask whether to trust {}: the answer is yours. Run `{open}`, open \
                  the {place} `coordinator` and answer",
@@ -692,11 +730,7 @@ async fn coordinator(
             // The host starts it, in a pane of its own.
             _ => {
                 let (fleet, _) = fleet_config::load(checkout, &ctx.cli.instance)?;
-                let profile = fleet
-                    .profiles
-                    .iter()
-                    .find(|(_, p)| p.kind == program)
-                    .map(|(name, _)| name.clone())
+                let profile = strongest_profile(&fleet, program)
                     .with_context(|| format!("no profile of {program} in fleet.toml"))?;
                 let me = format!("agent:{}/{session}/me", ctx.host_name());
                 run_own(
@@ -844,7 +878,7 @@ async fn steps(
     }));
     let url = ctx.cli.hub.clone().unwrap_or_default();
     let mut made = Made::load(&ctx.paths.dir)?;
-    let session = session_of(&answers, &made, kind);
+    let session = session_of(dir, &answers, &made, kind);
     made.session = session.clone();
     made.mux = Some(kind);
     let (mux, socket) = multiplexer(ctx, kind, &session, &mut made).await?;
@@ -862,6 +896,9 @@ async fn steps(
     // Connecting may change a settings file: one still as setup left it is listed anew.
     let ours = journal.unchanged()?;
     let slug = connect(dir, &choice)?;
+    if kind == MuxKind::Tmux {
+        setup::name_session(dir, &panes.session)?;
+    }
     journal.wrote(&ours)?;
     journal.doing = Step::HostUp;
     let started = host(ctx, &mut panes, &home).await?;

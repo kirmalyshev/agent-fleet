@@ -29,6 +29,8 @@ pub(crate) struct Start {
     /// The word before a session's id that resumes it, in a command shown to a person.
     pub resume_word: &'static str,
     pub coordinator: Coordinator,
+    /// Its models' names, the strongest first; empty where nothing needs to choose one.
+    pub strongest: &'static [&'static str],
     /// The provider T3 Code runs it as. `None`: T3 Code does not start it.
     pub t3code: Option<&'static str>,
 }

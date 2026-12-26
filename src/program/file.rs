@@ -93,6 +93,7 @@ const CAREFUL: Program = Program {
         resume: None,
         resume_word: "--resume",
         coordinator: Coordinator::No,
+        strongest: &[],
         t3code: None,
     },
     account: Account {
@@ -444,8 +445,10 @@ mod tests {
             resume,
             resume_word,
             coordinator,
+            strongest,
             t3code,
         } = start;
+        assert!(strongest.is_empty());
         assert!(setup == Setup::Untouched && before_brief == BeforeBrief::Nothing);
         assert!(home.is_none() && args.is_none() && log_flag.is_none());
         assert!(resume.is_none() && t3code.is_none());
