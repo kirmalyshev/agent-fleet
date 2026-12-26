@@ -134,6 +134,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/hub/wait.rs` | The `/board` requests kept until there is news (#1534): what wakes them, how many, how often the board is built for them. |
 | `src/hub/goals.rs` | What the board shows of goals (#2130): `board.goals` and one goal's page, in the types of `web/src/goals.ts`. It orders and words what `src/state/goals/marks.rs` counts. |
 | `src/hub/panes.rs` | The board's panes as terminals (#1397): who is shown (`seats`), the WebSocket's token and `Origin` checks, which multiplexer a seat's pane is in, and each socket's input, refused once the agent left its pane. |
+| `src/hub/link.rs` | The one-time codes that sign a browser in to the board (#2170): the codes held, `/ui/code` and `/ui/sign-in` (docs/PROTOCOL.md, The board). |
 | `src/hub/phones.rs` | The phones' port (#1853): its own listener, the Noise XK handshake, the carried stream and its limits (docs/PROTOCOL.md, Phones). `src/hub/phones/store.rs`: the hub's key, the paired devices and the pairing code with its transition table. `src/hub/phones/routes.rs`: the routes a paired phone has, and the operator's `/phones/*`. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
 | `src/host.rs` | The host agent: config, replica, the scan (`scan_once` and its steps, called in order); starts the presence and delivery loops. |
@@ -218,7 +219,8 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/fleet_config/project.rs` | What a project's `fleet.toml` sets for the work in it: `[slow]` and `[chores]`. |
 | `src/brief.rs` | What a brief is made of: its template filled in, the issue it is about (`gh_issue`), and which task a spawn works on, by id and title. |
 | `src/spawn.rs` | The host's spawn executor (`serve`, one pass over the requests). |
-| `src/spawn/pane.rs` | Driving a spawn's pane: shell input and ctrl-c, the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`), reading the screen. |
+| `src/spawn/pane.rs` | Driving a spawn's pane: the readiness probe, the confirmed setup lines (identity, env export), the agent start, the brief's send (`Brief`). |
+| `src/pane_shell.rs` | What is typed into a pane's shell and how it is known to have arrived: a line, ctrl-c and the proof after it, whether a started program is there, the screen's last lines. |
 | `src/rejects.rs` | The failed spawn answers a host process still owes: one state per request and its table of moves. |
 | `src/spawn/programs.rs` | Two steps of a spawn that a program may ask for in `src/program/<kind>.rs`: the wait for its input box, and a log file of its own. |
 | `src/lean.rs` | The lean start: the settings, hooks, MCP servers and flags an agent program starts with in place of the operator's own, and which folders claude trusts. |

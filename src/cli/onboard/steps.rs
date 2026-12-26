@@ -932,19 +932,23 @@ async fn coordinator(
 
 /// The end of a good run: the board opens signed in. For a person at the terminal it is `ui`;
 /// for an agent it opens once, and the token stays out of its output.
-fn show_board(ctx: &Ctx, url: &str, person: bool) -> Result<()> {
+async fn show_board(ctx: &Ctx, url: &str, person: bool) -> Result<()> {
     println!();
     if person {
-        remote_board::show(ctx, url)?;
+        remote_board::show(ctx, url).await?;
         if remote_board::screen_here() {
             board::remember(&ctx.paths.dir);
         }
         return Ok(());
     }
-    let said = board::open_once(&ctx.paths.dir, remote_board::screen_here(), || {
+    let said = board::open_once(&ctx.paths.dir, remote_board::screen_here(), async || {
         // As `ui` opens it: its error names the token file, so it is not passed on.
-        read_token(ctx).is_ok_and(|t| open_board(url, &t).is_ok())
-    });
+        match read_token(ctx) {
+            Ok(t) => open_board(url, &t, &ctx.cli.instance).await.is_ok(),
+            Err(_) => false,
+        }
+    })
+    .await;
     println!("{}", named(said));
     Ok(())
 }
@@ -1071,7 +1075,7 @@ async fn steps(
     journal.doing = Step::CoordinatorUp;
     coordinator(ctx, dir, &mut panes, choice.program, person, started).await?;
     journal.reached(Step::CoordinatorUp)?;
-    show_board(ctx, &url, person)?;
+    show_board(ctx, &url, person).await?;
     println!();
     let signed_out: Vec<&str> = agents
         .iter()

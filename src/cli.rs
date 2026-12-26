@@ -932,6 +932,10 @@ pub(crate) enum Cmd {
         /// Print the board's address instead of opening it (the token is not in it).
         #[arg(long, conflicts_with = "text")]
         url: bool,
+        /// Print an address that signs a browser in once, within 10 minutes: for a chat. Of the
+        /// fleet's agents, only the coordinator may.
+        #[arg(long, conflicts_with_all = ["text", "url"])]
+        link: bool,
     },
     /// Pair a phone with this hub: prints a QR code and a link, good for 10 minutes and one
     /// phone. Only in a terminal of your own.
