@@ -926,10 +926,24 @@ pub(crate) fn host_runs(data_dir: &Path) -> Result<bool> {
     Ok(lock.exists() && crate::lock::try_lock(&lock)?.is_none())
 }
 
-/// Whether the lock's file is there and nobody holds it: of a host that takes it, none runs.
-pub(crate) fn host_lock_free(data_dir: &Path) -> Result<bool> {
+/// Whether the lock's file is there and nobody holds it for the whole of `over`: of a host
+/// that takes it, none runs. One look proves nothing: a host that restarts lets the lock go
+/// until its new start takes it, so `over` must be longer than that.
+pub(crate) async fn host_lock_stays_free(
+    data_dir: &Path,
+    over: std::time::Duration,
+) -> Result<bool> {
     let lock = data_dir.join("served-repos.lock");
-    Ok(lock.exists() && crate::lock::try_lock(&lock)?.is_some())
+    let until = tokio::time::Instant::now() + over;
+    loop {
+        if !lock.exists() || crate::lock::try_lock(&lock)?.is_none() {
+            return Ok(false);
+        }
+        if tokio::time::Instant::now() >= until {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 }
 
 /// The checkouts the host of this instance serves, as another process reads them: `[repos]`
@@ -1028,7 +1042,6 @@ pub fn mux_kind(dir: &Path) -> Result<MuxKind> {
 mod served_tests {
     use super::*;
 
-    /// A flag wins over `[repos]`, and a start without flags takes the older ones back.
     /// A host that says it runs is never taken for gone: not when its flags cannot be written,
     /// and not when another held the lock as it started.
     #[tokio::test]
@@ -1037,7 +1050,7 @@ mod served_tests {
         let flags = BTreeMap::new();
         std::fs::create_dir(dir.path().join(SERVED)).unwrap();
         let held = note_flags(dir.path(), &flags).await.unwrap();
-        assert!(host_runs(dir.path()).unwrap() && !host_lock_free(dir.path()).unwrap());
+        assert!(host_runs(dir.path()).unwrap());
 
         let soon = std::time::Duration::from_millis(20);
         // Let go only after the second host's first wait for it is over.
@@ -1055,6 +1068,24 @@ mod served_tests {
         panic!("the second host never took the lock");
     }
 
+    /// A host that execs itself lets the lock go and takes it again: that is no host gone.
+    #[tokio::test]
+    async fn a_lock_taken_again_within_the_time_is_no_host_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ms = std::time::Duration::from_millis;
+        assert!(!host_lock_stays_free(dir.path(), ms(0)).await.unwrap());
+        drop(note_flags(dir.path(), &BTreeMap::new()).await.unwrap());
+        assert!(host_lock_stays_free(dir.path(), ms(300)).await.unwrap());
+
+        let again = async {
+            tokio::time::sleep(ms(300)).await;
+            note_flags(dir.path(), &BTreeMap::new()).await.unwrap()
+        };
+        let (free, _held) = tokio::join!(host_lock_stays_free(dir.path(), ms(5000)), again);
+        assert!(!free.unwrap());
+    }
+
+    /// A flag wins over `[repos]`, and a start without flags takes the older ones back.
     #[tokio::test]
     async fn what_a_host_notes_of_its_flags_is_served_over_repos() {
         let dir = tempfile::tempdir().unwrap();
