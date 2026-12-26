@@ -2617,6 +2617,11 @@ Rollout of the machine fleet.toml keys `[coordinator] mcp`, `connectors` and `ru
 read a fleet.toml that sets them. Set them only once the new binary runs on every host that
 reads that file; absent, they change nothing.
 
+Rollout of the machine fleet.toml table `[limits]` (#2216, the limits on agents' memory and
+tasks; docs/GUIDE.md "Limits"): the key `limits` is new, so a binary from before refuses a
+fleet.toml with the table. Set it only once every `agent-fleet` on the machine knows it, and
+remove it before a rollback. Absent, nothing is limited. No event and no `State` field carries it.
+
 `[lead_limits."owner/repo"]` in the machine's fleet.toml (#2009) sets when `agent-fleet leads`
 calls a lead of the repository overloaded: `reports` (10), `waited_hours` (3.0), `oldest_min`
 (30), `hold_min` (30). Rollout of the key `lead_limits`: a binary from before refuses a

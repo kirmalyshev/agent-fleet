@@ -179,6 +179,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/lock.rs` | File locks between programs of this machine: taken at once, within a time limit, or waited for. |
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
 | `src/forge/open.rs` | Pull requests and their checks, as every forge's answer is read into. |
+| `src/forge/reads.rs` | What a merge asks a forge before it writes (`Via`: the program and its time limit); GitHub's answers are in `src/forge/github/reads.rs`, its one `gh` with exit codes and a 404 in `src/forge/github/answer.rs`. |
 | `src/forge.rs` | Which forge a repository is on: `[forge."owner/repo"]`, else its checkout's `origin`. `for_proof` before a delete, `to_ask` for every other call. And what a forge is asked (issues, pull requests), answered in `src/forge/`. |
 | `src/git.rs` | How the fleet starts `git` on a repository it names: which of the caller's variables reach it, and no optional lock. |
 | `src/heavy.rs` | The machine-wide heavy-job queue (`run --heavy`): the `[heavy]` config, the ticket and running-mark lock-dir layout, and the flock-guarded admission rule (memory and swap floor, load, spacing). |
@@ -259,6 +260,7 @@ phone app in `mobile/` ([its README](mobile/README.md), `.github/workflows/mobil
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake, and the time of the last completed tick; the host's ten-minute watch for PRs merged or closed outside the queue. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, `wait_result` (the CLI waiting for its host's `merge.result`) and `checkout` (the gate's checkout of the repo). |
 | `src/job.rs` | A merge gate run as a process of its own (`agent-fleet job-run`): its directory, start, adoption by a restarted host and result. |
+| `src/limits.rs` | The limits on agents' memory and tasks (#2216), switched off by default: the `[limits]` settings, the line that moves each command into a scope of its own, the slices' limits and the merge gate's. |
 | `src/merge/labels.rs` | `[merge] label_checks` (#1563): the check runs a PR's labels ask for at the head that merges, read at admission and again before the merge. |
 | `src/merge/rebuild.rs` | The merge's own rebuild of committed built files that conflict (#1459), and the tree a merge of the base must have for an approval to carry over it. `.agent-fleet/rebuild.sh` says what is built here. |
 | `src/merge/serve.rs` | The host's side of `merge.requested`: each run once and answered, and the watch of a queued merge until its PR is terminal. |
@@ -466,7 +468,8 @@ command of that page must be one the program in the Homebrew formula knows
 The test browser is cached by the Playwright version, and `scripts/playwright-install.sh` gives its
 download two tries of 90 s each. A second try waits until what the first started has ended.
 On a push to `main` only: `web-webkit` runs Start new on an iPhone in WebKit (installed by the same
-script, two tries of 150 s, not cached; without WebKit those tests are skipped) and, a second time,
+script, which gives the system packages two tries of 150 s, the second from
+another mirror, and the download two more; not cached; without WebKit those tests are skipped) and, a second time,
 the files `WEBKIT_TOO` in `web/test/shards.ts` names; and `test` runs
 `tests/two_hosts.rs`.
 CI must be green before a PR merges.

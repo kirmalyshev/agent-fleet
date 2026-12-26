@@ -16,8 +16,10 @@ use serde::Deserialize;
 
 pub mod github;
 mod open;
+mod reads;
 
 pub use open::{Check, OpenPr, Pr};
+pub use reads::*;
 
 /// As many open PRs as [`open_prs`] lists: a list this long may be cut short.
 pub const OPEN_PRS_LIMIT: usize = 200;
