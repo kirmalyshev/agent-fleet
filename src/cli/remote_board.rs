@@ -22,7 +22,7 @@ pub(crate) const STEPS: &str = "\
 pub(crate) fn ssh_connection() -> Option<String> {
     let tmux = std::env::var_os("TMUX").and_then(|_| {
         let out = std::process::Command::new("tmux")
-            .args(["show-environment", "SSH_CONNECTION"])
+            .args(["-u", "show-environment", "SSH_CONNECTION"])
             .output()
             .ok()?;
         out.status
