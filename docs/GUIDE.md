@@ -955,7 +955,7 @@ where it did before, without the time the file puts in front of a line:
 [log]
 file = true
 max_mb = 10    # a part is renamed to `.1` at this size; one old part is kept
-keep_days = 7  # neither part is kept longer
+keep_days = 7  # a part is renamed at this age, and `.1` removed this long after its last line
 ```
 
 Restart the daemon after a change. Add `[log]` only after every machine runs a binary that knows
@@ -971,6 +971,9 @@ table it does not know.
   before it is renamed: 583 MB was measured with one writing about 2.5 GB a second.
 - A removed or emptied log file is noticed: the daemon opens it anew, or reads it from the
   start.
+- So a line can stay up to twice `keep_days`.
+- While the file is on, what a daemon prints to stdout comes out on its old stderr, not on its
+  old stdout.
 
 ## Your windows come first
 
