@@ -1139,6 +1139,7 @@ async fn run_spawn(
             },
             env: fleet_env,
             origin: crate::starts::Origin::Fleet,
+            fleet_session: None,
             at: Some(Utc::now()),
         },
     );

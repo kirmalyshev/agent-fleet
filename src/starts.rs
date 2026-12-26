@@ -4,7 +4,8 @@
 //!
 //! No secret is in it. Stored: the arguments the fleet itself added, the variables the fleet
 //! itself set and the model. What came from a profile or `[coordinator]` is only named
-//! ([`Source`]) and read again at a start. The session id stays in `sessions.json`.
+//! ([`Source`]) and read again at a start. The latest session id stays in `sessions.json`; here
+//! is only the one proved the fleet's ([`Record::fleet_session`]).
 //!
 //! A record that is missing or unreadable is said as such ([`Read`]), never guessed around.
 
@@ -28,7 +29,7 @@ pub(crate) struct Record {
     /// The program's kind. A profile that now names another one is no start of this agent.
     pub(crate) kind: String,
     /// The arguments the fleet added, without the session choice and the first message.
-    /// `None`: not seen (it ran bare when it was recorded), so a start makes them afresh.
+    /// `None`: the file does not say.
     pub(crate) args: Option<Vec<String>>,
     pub(crate) model: Option<String>,
     /// Flags it ran with that are neither the fleet's nor its source's: names only.
@@ -42,8 +43,30 @@ pub(crate) struct Record {
     /// The variables the fleet set itself.
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) origin: Origin,
+    /// The session last seen while the program in the pane ran with this record's settings
+    /// file: the proof that a session is this agent's. It is not the latest session of
+    /// `sessions.json`, which follows whatever runs under the name, a person's own too.
+    pub(crate) fleet_session: Option<String>,
     /// When this start was recorded.
     pub(crate) at: Option<DateTime<Utc>>,
+}
+
+impl Record {
+    /// The fleet's settings file the agent was started with; `None` for a program that takes
+    /// none, whose session is then never proved.
+    pub(crate) fn settings_file(&self) -> Option<&str> {
+        let args = self.args.as_deref()?;
+        let pairs = args.windows(2).filter(|w| w[0] == "--settings");
+        pairs
+            .map(|w| w[1].as_str())
+            .find(|f| Path::new(f).ends_with("fleet-settings.json"))
+    }
+}
+
+/// Whether `args` load the settings file `file`.
+pub(crate) fn loads(args: &[String], file: &str) -> bool {
+    args.windows(2)
+        .any(|w| w[0] == "--settings" && w[1] == file)
 }
 
 /// Where the rest of the arguments and variables are read again at a start.
@@ -121,6 +144,13 @@ fn write(data: &Path, r: &Record) -> std::io::Result<()> {
     tmp.as_file().sync_all()?;
     tmp.persist(&f)?;
     std::fs::File::open(dir)?.sync_all()
+}
+
+/// Replaces a record with more known of the same start: a failure leaves the older one.
+pub(crate) fn update(data: &Path, r: &Record) {
+    if let Err(e) = write(data, r) {
+        eprintln!("agent-fleet: record of {}: {e}", r.agent);
+    }
 }
 
 /// [`write`]; a failure is said, and an older record of the name goes, so that it is never taken

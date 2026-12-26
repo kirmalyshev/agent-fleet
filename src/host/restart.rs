@@ -1145,35 +1145,50 @@ mod tests {
         assert_eq!(r.args, Some(settings_args()[2..4].to_vec()));
         assert_eq!(r.model.as_deref(), Some("opus"));
         assert_eq!(r.origin, crate::starts::Origin::Fleet);
+        assert_eq!(r.fleet_session.as_deref(), Some("s1"));
         assert!(r.lost.is_empty());
     }
 
     #[tokio::test]
-    async fn a_bare_agent_is_recorded_only_with_this_hosts_spawn_and_its_session() {
-        use crate::starts::Read;
-        // Nobody's spawn: a person's own session.
-        let f = fx(|_| {}).await;
-        assert_eq!(kept_record(&f).await, Read::Missing);
-        // Spawned into another pane.
-        spawned_into(&f, "w:9");
-        assert_eq!(kept_record(&f).await, Read::Missing);
-
+    async fn an_agent_already_up_that_runs_bare_gets_no_record() {
         let f = fx(|_| {}).await;
         spawned_into(&f, "w:1");
-        f.fake.lock().unwrap().session = Some("somebody-elses".into());
-        assert_eq!(kept_record(&f).await, Read::Missing);
-        f.fake.lock().unwrap().session = Some("s1".into());
-        let Read::Found(r) = kept_record(&f).await else {
-            panic!("no record");
+        assert_eq!(kept_record(&f).await, crate::starts::Read::Missing);
+    }
+
+    #[tokio::test]
+    async fn the_proved_session_follows_clear_and_no_program_without_the_settings() {
+        let f = fx(|f| f.args = settings_args()).await;
+        let proved = |read: crate::starts::Read| match read {
+            crate::starts::Read::Found(r) => r.fleet_session,
+            other => panic!("{other:?}"),
         };
-        assert_eq!(r.args, None, "what a start adds is made afresh");
-        assert_eq!(
-            r.source,
-            crate::starts::Source::Profile {
-                profile: "p".into(),
-                repo: "o/r".into()
-            }
-        );
+        let runs = |args: Vec<String>, session: &str| {
+            let mut fake = f.fake.lock().unwrap();
+            fake.args = args;
+            fake.session = Some(session.into());
+        };
+        let bare = |id: &str| vec!["--resume".to_string(), id.to_string()];
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s1"));
+
+        // `/clear` in the program the fleet runs.
+        runs(settings_args(), "s2");
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
+
+        // A person's own session in the pane, under the agent's name.
+        runs(bare("theirs"), "theirs");
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
+
+        // A bare resume, of the same id and then cleared.
+        runs(bare("s2"), "s2");
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
+        runs(bare("s2"), "s3");
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
+
+        // Arguments that cannot be read leave it.
+        runs(settings_args(), "s4");
+        f.fake.lock().unwrap().argv = false;
+        assert_eq!(proved(kept_record(&f).await).as_deref(), Some("s2"));
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 //! The host's side of the start record (`crate::starts`): the records are kept right on every
-//! scan, and an agent that is up with none gets one, if it is proved the fleet's own.
+//! scan, the session proved the fleet's is followed, and an agent that is up with none gets
+//! one if it runs with the fleet's settings.
 
 use std::collections::HashSet;
 
@@ -7,9 +8,17 @@ use super::*;
 use crate::fleet_config::host_profile;
 use crate::starts::{Origin, Own, Read, Record, Source};
 
+/// The program in a pane, with the session herdr reports for it.
+struct InPane {
+    kind: String,
+    cwd: String,
+    args: Vec<String>,
+    session: Option<String>,
+}
+
 impl Host {
-    /// Moves and drops records, then records each agent up here that has none. `said` holds
-    /// the unreadable records already reported.
+    /// Moves and drops records, then looks at each agent up here: its proved session, or a
+    /// record where it has none. `said` holds the agents already reported.
     pub(super) async fn keep_starts(&self, said: &mut HashSet<String>) {
         let Ok(view) = self.view() else { return };
         let data = &self.cfg.data_dir;
@@ -25,7 +34,7 @@ impl Host {
                 continue;
             }
             match crate::starts::read(data, &agent) {
-                Read::Found(_) => {}
+                Read::Found(r) => self.follow_session(&r, &pane).await,
                 // Left as it is: a newer version may have written it.
                 Read::Unreadable(why) => {
                     if said.insert(agent.clone()) {
@@ -33,8 +42,16 @@ impl Host {
                     }
                 }
                 Read::Missing => {
-                    if let Some(r) = self.running_record(&view.state, &agent, &pane).await {
-                        crate::starts::save(data, &r);
+                    let Some(run) = self.in_pane(&pane).await else {
+                        continue;
+                    };
+                    match self.running_record(&view.state, &agent, &pane, run) {
+                        Some(r) => crate::starts::save(data, &r),
+                        None if said.insert(agent.clone()) => eprintln!(
+                            "agent-fleet host: {agent} runs without the fleet's settings: no \
+                             record of how it was started"
+                        ),
+                        None => {}
                     }
                 }
             }
@@ -50,9 +67,9 @@ impl Host {
                 r.at = Some(Utc::now());
                 Some(*r)
             }
-            _ => match self.view() {
-                Ok(v) => self.running_record(&v.state, agent, pane).await,
-                Err(_) => None,
+            _ => match (self.view(), self.in_pane(pane).await) {
+                (Ok(v), Some(run)) => self.running_record(&v.state, agent, pane, run),
+                _ => None,
             },
         };
         if let Some(r) = record {
@@ -60,10 +77,18 @@ impl Host {
         }
     }
 
-    /// The record of `agent`, running in `pane`, from what it runs with. `None` when it is not
-    /// proved the fleet's own: its arguments load the fleet's settings, or this host spawned it
-    /// into this pane and it runs the session last seen under its name.
-    async fn running_record(&self, state: &State, agent: &str, pane: &str) -> Option<Record> {
+    /// The session herdr reports for `pane`'s agent.
+    async fn pane_session(&self, pane: &str) -> Option<String> {
+        let got = herdr_call(&self.cfg.mux, "agent.get", json!({ "target": pane }))
+            .await
+            .ok()?;
+        let session = got["agent"]["agent_session"]["value"].as_str();
+        session.filter(|s| !s.is_empty()).map(str::to_string)
+    }
+
+    /// What runs in `pane`. `None` when it cannot be read, or its session changed between the
+    /// two looks around the arguments: they would not be one program's.
+    async fn in_pane(&self, pane: &str) -> Option<InPane> {
         // Only herdr says how a program was started.
         if !matches!(self.cfg.mux, crate::mux::Mux::Herdr(_)) {
             return None;
@@ -72,9 +97,58 @@ impl Host {
             .await
             .ok()?;
         let kind = got["agent"]["agent"].as_str()?.to_string();
+        let session = got["agent"]["agent_session"]["value"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let procs = self.restart_procs(pane, &kind).await.ok()?;
-        let (proc, running) = procs.first()?;
+        let (proc, args) = procs.into_iter().next()?;
+        if self.pane_session(pane).await != session {
+            return None;
+        }
+        Some(InPane {
+            kind,
+            cwd: proc["cwd"].as_str().unwrap_or_default().to_string(),
+            args,
+            session,
+        })
+    }
 
+    /// Takes a new session id (`/clear`) into `record`, only from a program that runs with the
+    /// record's settings file. Where nothing can be read the field stays.
+    async fn follow_session(&self, record: &Record, pane: &str) {
+        let Some(file) = record.settings_file() else {
+            return;
+        };
+        let seen = self.pane_session(pane).await;
+        if seen.is_none() || seen == record.fleet_session {
+            return;
+        }
+        let Some(run) = self.in_pane(pane).await else {
+            return;
+        };
+        if !crate::starts::loads(&run.args, file) || run.session.is_none() {
+            return;
+        }
+        // Read again: a start meanwhile wrote a record of its own.
+        let data = &self.cfg.data_dir;
+        if let Read::Found(mut now) = crate::starts::read(data, &record.agent)
+            && now.settings_file() == Some(file)
+        {
+            now.fleet_session = run.session;
+            crate::starts::update(data, &now);
+        }
+    }
+
+    /// The record of `agent`, running `run` in `pane`, from what it runs with. `None` unless
+    /// its arguments load the fleet's own settings: nothing weaker proves it the fleet's.
+    fn running_record(
+        &self,
+        state: &State,
+        agent: &str,
+        pane: &str,
+        run: InPane,
+    ) -> Option<Record> {
         let data = &self.cfg.data_dir;
         let names: Vec<&str> = state.scratch_names(agent).collect();
         let scratch_dirs: Vec<PathBuf> =
@@ -86,19 +160,17 @@ impl Host {
             data: data.clone(),
         };
 
+        if !own.settings_in(&run.args) {
+            return None;
+        }
         let spawn = names
             .iter()
             .find_map(|a| crate::state::find_spawn(state, a))
             .filter(|s| !s.adopted && s.request.host == self.cfg.host)
-            .filter(|s| s.result().is_some_and(|r| r.ok));
-        if !own.settings_in(running) {
-            let here = spawn?.result()?.pane.as_deref() == Some(pane);
-            let session = got["agent"]["agent_session"]["value"].as_str()?;
-            let saved = self.sessions.lock().unwrap().get(agent).cloned()?;
-            if !here || saved.id != session || saved.kind != kind {
-                return None;
-            }
-        }
+            .filter(|s| {
+                s.result()
+                    .is_some_and(|r| r.ok && r.pane.as_deref() == Some(pane))
+            });
 
         let profile = spawn.and_then(|s| {
             let checkout = self.cfg.checkouts_now().ok()?.remove(&s.request.repo)?;
@@ -114,7 +186,7 @@ impl Host {
             None => Source::Unknown,
         };
         let theirs = profile.as_ref().map(|p| p.args.clone()).unwrap_or_default();
-        let (args, model, lost) = crate::starts::from_running(&kind, running, &theirs, &own);
+        let (args, model, lost) = crate::starts::from_running(&run.kind, &run.args, &theirs, &own);
         let scratch = scratch_dirs.into_iter().find(|d| d.is_dir());
         let mut env = BTreeMap::new();
         if let Some(d) = &scratch {
@@ -129,20 +201,20 @@ impl Host {
             env.insert("AGENT_FLEET_PROJECT".into(), project.into());
         }
         let tree = spawn.and_then(|s| s.result()?.worktree.clone());
-        let cwd = proc["cwd"].as_str().unwrap_or_default().to_string();
         Some(Record {
             agent: agent.into(),
-            args: own.settings_in(running).then_some(args),
+            args: Some(args),
             model: model.or_else(|| crate::starts::model_of(&theirs)),
             lost,
-            folder: tree.unwrap_or(cwd),
+            folder: tree.unwrap_or(run.cwd),
             scratch,
             mux: self.cfg.mux.kind().into(),
             source,
             env,
             origin: Origin::Fleet,
+            fleet_session: run.session,
             at: Some(Utc::now()),
-            kind,
+            kind: run.kind,
         })
     }
 }
