@@ -63,6 +63,9 @@ pub(crate) struct MadePane {
     /// What `setup` started in it.
     #[serde(default)]
     pub program: Option<Proven>,
+    /// `setup` typed its command into this pane itself; not so for a pane a host opened.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typed: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -81,6 +84,9 @@ pub(crate) struct Made {
     /// The multiplexer they are in: fleet.toml may say another by the time they are taken away.
     #[serde(default)]
     pub mux: Option<MuxKind>,
+    /// The spawn request `setup` sent for its coordinator, when a host was to start it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
 }
 
 fn file(data_dir: &Path) -> PathBuf {
@@ -301,6 +307,7 @@ mod tests {
             workspace: "w1".into(),
             shell: Some(p(10, 1)),
             program: Some(p(11, 2)),
+            typed: false,
         }
     }
 

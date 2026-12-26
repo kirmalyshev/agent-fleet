@@ -246,6 +246,8 @@ agent-fleet setup --remove
 ```
 
 It closes what setup started. Settings, records, the secret and the copies of the repository stay.
+Before it asks about the coordinator it says which one that is: its name, its window, since when it
+runs and who asked for it. Read that to them before they answer.
 The program itself stays installed, and so do services made by hand.
 
 - While agents run, it takes nothing away and names them. Ask the person before you end one with

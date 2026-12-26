@@ -327,6 +327,65 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     let (ok, checked) = home.agent_fleet(&["setup", "--check"]);
     assert!(ok && !checked.contains("its lead"), "{checked}");
 
+    let id = said
+        .split("the coordinator is up (")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap_or_else(|| panic!("{said}"))
+        .to_string();
+    // With no terminal `--remove` says which coordinator it would close, and closes nothing.
+    let which = || {
+        let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
+        assert!(!ok && said.contains("nothing"), "{said}");
+        said
+    };
+    let own = which();
+    for part in [
+        &format!("The coordinator: {id}"),
+        "in window `coordinator` (`tmux -L agent-fleet-default attach -t fleet`)",
+        "running since 2",
+        "setup started it",
+    ] {
+        assert!(own.contains(part), "no {part:?} in:\n{own}");
+    }
+
+    // One that a person started by hand as `/me`, which a later `setup` writes down.
+    let closed = home
+        .command("tmux")
+        .args(["kill-window", "-t", "fleet:coordinator"])
+        .output()
+        .unwrap();
+    assert!(closed.status.success(), "{closed:?}");
+    soon("it is gone", || {
+        (!home.agent_fleet(&["ps"]).1.contains(&id)).then_some(())
+    });
+    let me = id.replace("/coordinator", "/me");
+    let (ok, said) = home.agent_fleet(&[
+        "spawn",
+        "o/r",
+        "--title",
+        "coordinator",
+        "--name",
+        "coordinator",
+        "--level",
+        "root-coordinator",
+        "--as",
+        &me,
+    ]);
+    assert!(ok, "{said}");
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let other = which();
+    assert!(
+        other.contains("by setup or by hand: which of the two is not recorded"),
+        "{other}"
+    );
+    assert!(
+        other.contains(" UTC, ") && other.contains(" ago\n"),
+        "{other}"
+    );
+    assert!(!other.contains("setup started it"), "{other}");
+
     let said = home.remove_in_a_terminal();
     assert!(!said.contains("left "), "{said}");
     soon("the server's end", || {
