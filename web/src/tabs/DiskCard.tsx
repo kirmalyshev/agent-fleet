@@ -9,8 +9,7 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useState, type KeyboardEvent} from 'react';
-import {columnsOf, dayName, groupFacts, groupsOf, notCounted, NOT_RECORDED, periodOf, PERIODS, share, size, SPLITS, type By, type Disk, type Group, type Period, type Told, unrecorded} from '../freed.ts';
-import {DISK_PERIOD, load, save} from '../storage.ts';
+import {columnsOf, dayName, groupFacts, groupsOf, notCounted, NOT_RECORDED, periodOf, share, size, SPLITS, type By, type Disk, type Group, type Period, type Told, unrecorded} from '../freed.ts';
 import {BARE, COLORS, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
 
 const colorOf = (groups: Group[], i: number) => (groups[i].name === NOT_RECORDED ? 'var(--color-data-neutral)' : COLORS[i]);
@@ -37,14 +36,14 @@ function Days({columns, groups, point, dim}: {columns: ReturnType<typeof columns
         {columns.map((d, i) => (
           <button key={d.day} type="button" tabIndex={i === Math.min(stop, columns.length - 1) ? 0 : -1}
             aria-label={`${name(d.day)}: ${said(d)}`} onKeyDown={event => move(event, i)}
-            style={{...BARE, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', gap: 2, borderRadius: 4}}
+            style={{...BARE, flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', gap: 2, borderRadius: 'var(--radius-inner)'}}
             {...point(`${name(d.day, false)}: ${said(d)}`, [
               ...d.parts.map(p => [p.name, size(p.bytes)] as [string, string]),
               ...(d.bytes ? [['Cleanups', String(d.cleanups)] as [string, string]] : []),
             ])}>
             {/* The first group stands on the baseline. */}
             {d.parts.toReversed().map(p => (
-              <span key={p.group} style={{display: 'block', minHeight: 2, height: `${(100 * p.bytes) / top}%`, borderRadius: 3, background: colorOf(groups, p.group), opacity: dim(p.group)}} />
+              <span key={p.group} style={{display: 'block', minHeight: 2, height: `${(100 * p.bytes) / top}%`, borderRadius: 'var(--radius-inner)', background: colorOf(groups, p.group), opacity: dim(p.group)}} />
             ))}
           </button>
         ))}
@@ -59,9 +58,8 @@ function Days({columns, groups, point, dim}: {columns: ReturnType<typeof columns
   );
 }
 
-export function DiskCard({told}: {told: Told}) {
+export function DiskCard({told, period}: {told: Told; period: Period}) {
   const [by, setBy] = useState<By>('repo');
-  const [period, setPeriod] = useState<Period>(() => PERIODS.find(p => p.period === load(DISK_PERIOD))?.period ?? 'all');
   const {tip, setTip, point} = useTip();
   const isNarrow = useMediaQuery('(max-width: 640px)');
   // A hub from before does not say what was measured: no card rather than its sums.
@@ -101,9 +99,6 @@ export function DiskCard({told}: {told: Told}) {
           <HStack gap={3} vAlign="center" hAlign="between" wrap="wrap">
             <Heading level={3}>Disk space cleared</Heading>
             <HStack gap={2} wrap="wrap">
-              <SegmentedControl label="Period" value={period} onChange={value => { setPeriod(value as Period); save(DISK_PERIOD, value); setTip(null); }}>
-                {PERIODS.map(p => <SegmentedControlItem key={p.period} value={p.period} label={p.label} />)}
-              </SegmentedControl>
               <SegmentedControl label="Split by" value={by} onChange={value => { setBy(value as By); setTip(null); }}>
                 {SPLITS.map(split => <SegmentedControlItem key={split.by} value={split.by} label={isNarrow ? split.short : split.label} />)}
               </SegmentedControl>
@@ -124,10 +119,10 @@ export function DiskCard({told}: {told: Told}) {
               <VStack gap={0}>
                 {groups.map((group, i) => (
                   <button key={`${by} ${group.name}`} type="button" {...about(i)}
-                    style={{...BARE, display: 'grid', gridTemplateColumns: '10px minmax(0, 1.4fr) minmax(0, 1fr) 72px 34px', gap: 8, alignItems: 'center', textAlign: 'left', padding: '1px 4px', borderRadius: 6, background: tip?.group === i ? RAIL : 'none', opacity: dim(i)}}>
+                    style={{...BARE, display: 'grid', gridTemplateColumns: '10px minmax(0, 1.4fr) minmax(0, 1fr) 72px 34px', gap: 8, alignItems: 'center', textAlign: 'left', padding: '1px 4px', borderRadius: 'var(--radius-inner)', background: tip?.group === i ? RAIL : 'none', opacity: dim(i)}}>
                     <Swatch color={colorOf(groups, i)} />
                     <Text>{group.name}</Text>
-                    <span aria-hidden="true" style={{display: 'flex', height: 6, borderRadius: 3, background: RAIL, overflow: 'hidden'}}>
+                    <span aria-hidden="true" style={{display: 'flex', height: 6, borderRadius: 'var(--radius-inner)', background: RAIL, overflow: 'hidden'}}>
                       <span style={{height: '100%', width: `${Math.max((100 * group.bytes) / total, 0.6)}%`, background: colorOf(groups, i)}} />
                     </span>
                     <span style={{textAlign: 'right'}}><Text type="supporting" color="secondary" hasTabularNumbers>{size(group.bytes)}</Text></span>

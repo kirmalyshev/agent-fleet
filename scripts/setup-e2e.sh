@@ -124,6 +124,7 @@ echo 'mux = ' >"$config/fleet.toml"
 show --port "$port"
 exits 1
 said "fleet.toml cannot be read"
+for part in "What failed:" "On this computer now:" "What to do next:"; do said "$part"; done
 if grep -qF "✓ started" "$t/out"; then echo "setup-e2e: started on an unread file" >&2; exit 1; fi
 rm "$config/fleet.toml"
 
@@ -132,9 +133,11 @@ opens() { [ "$(wc -l <"$t/opened")" -eq "$1" ] || { echo "setup-e2e: the browser
 start=$(date +%s)
 # A browser that fails: the run is good, gives the command and claims nothing.
 : >"$t/no-browser"
-show --port "$port"
+show --port "$port" --agreed work-without-asking
 rm "$t/no-browser"
 exits 0
+grep -q '"work-without-asking"' "$data/setup-record.json"
+grep -q '"coordinator_up"' "$data/setup-record.json"
 echo "setup-e2e: first run took $(($(date +%s) - start)) s"
 for line in "started the herdr server" "started the hub" "started the host" "connected o/r" \
   "the host serves o/r" "the coordinator is up" "run \`agent-fleet ui\` in your own terminal"; do
