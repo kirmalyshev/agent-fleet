@@ -286,7 +286,7 @@ pub struct Ask<'a> {
     /// The unit of every wait (1 s; the tests use 0): `mergeable` 5 × 6, checks 27 × 20, the
     /// merge's landing 5 × 3.
     pub tick: Duration,
-    /// How long one `gh` of the merge may run (`crate::gh::LIMIT`; a test uses less). One that
+    /// How long one `gh` of the merge may run (`crate::forge::github::LIMIT`; a test uses less). One that
     /// gives no answer refuses the merge.
     pub gh_limit: Duration,
 }
@@ -327,11 +327,11 @@ fn not_found(e: &anyhow::Error) -> bool {
 /// `gh args`' stdout; Err carries its stderr. `ok_codes` are exit codes that still answer
 /// (`gh pr checks` exits 8 while checks are pending).
 async fn gh(bin: &str, args: &[&str], ok_codes: &[i32]) -> Result<String> {
-    gh_within(bin, args, ok_codes, crate::gh::LIMIT).await
+    gh_within(bin, args, ok_codes, crate::forge::github::LIMIT).await
 }
 
 async fn gh_within(bin: &str, args: &[&str], ok_codes: &[i32], limit: Duration) -> Result<String> {
-    let out = crate::gh::output(bin, args, limit).await?;
+    let out = crate::forge::github::output(bin, args, limit).await?;
     let code = out.status.code().unwrap_or(-1);
     // An allowed failure still has to answer: empty stdout is the plain failure it looks like.
     if !out.status.success() && (!ok_codes.contains(&code) || out.stdout.is_empty()) {
@@ -1607,7 +1607,7 @@ async fn run_gate(
 
 /// The gate of one `agent-fleet job-run` (#1412).
 pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync)) -> Result<()> {
-    let gh = crate::gh::bin();
+    let gh = crate::forge::github::bin();
     let checkout = || Ok(s.checkout.clone());
     let ask = Ask {
         gh: &gh,
@@ -1622,7 +1622,7 @@ pub(crate) async fn gate_job(s: &crate::job::Spec, on: &(dyn Fn(GateStep) + Sync
         machine: &Config::default(),
         checkout: &checkout,
         tick: Duration::from_secs(1),
-        gh_limit: crate::gh::LIMIT,
+        gh_limit: crate::forge::github::LIMIT,
     };
     let say = |l| println!("{l}");
     run_gate(&ask, &s.gate, &s.base, &s.head, None, &say, on)
@@ -2299,7 +2299,7 @@ pub(crate) async fn run_detaching(
     // One that gave no answer may still have merged it: only GitHub showing that counts.
     let unanswered = match issued {
         Ok(_) => None,
-        Err(e) if crate::gh::timed_out(&e) => {
+        Err(e) if crate::forge::github::timed_out(&e) => {
             say(format!("#{n}: {e:#}: reading whether GitHub merged it"));
             Some(e)
         }
@@ -2720,7 +2720,11 @@ esac
             let gh = self.dir.path().join("gh").display().to_string();
             // Only a call that hangs is waited out: no other test depends on the machine's speed.
             let hangs = self.dir.path().join("hang").exists();
-            let gh_limit = if hangs { HANG } else { crate::gh::LIMIT };
+            let gh_limit = if hangs {
+                HANG
+            } else {
+                crate::forge::github::LIMIT
+            };
             let checkout = self.dir.path().join("checkout");
             let said = std::sync::Mutex::new(vec![]);
             let co = move || Ok(checkout.clone());
