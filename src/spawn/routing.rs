@@ -561,6 +561,11 @@ mod tests {
     use super::*;
     use crate::spawn::tests::{CFG, actor, agy_valid, cfg, issue, machine_host, req};
 
+    #[test]
+    fn the_pr_form_of_a_forge_that_numbers_apart_is_no_spawn_target() {
+        assert!(parse_target("team/app#pr2").is_err());
+    }
+
     /// #1881: a profile whose agents never start is routed round, like one out of quota.
     #[test]
     fn a_held_profile_falls_back_or_is_refused_with_the_reason() {

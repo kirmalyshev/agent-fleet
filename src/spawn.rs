@@ -1051,7 +1051,8 @@ async fn run_spawn(
         );
     }
     if shell {
-        pane_ctrl_c_retried(&host.cfg.mux, made.pane.as_deref().unwrap_or_default())
+        let pane = made.pane.as_deref().unwrap_or_default();
+        pane_interrupt(&host.cfg.mux, pane, &r.name)
             .await
             .context("ctrl-c before agent.start")?;
     }
@@ -1148,15 +1149,34 @@ async fn run_spawn(
     let started = Utc::now();
     let sent = loop {
         agent_start(host, &r.name, &prof, pane).await?;
+        // #2237: a command the shell dropped, or a program that ended at once.
+        // A role declared since is the agent's own word that it runs: never a second start then.
+        if shell
+            && program_missing(&host.cfg.mux, pane).await
+            && !declared_role(host, &r.agent, started).await
+        {
+            if tries > 0 {
+                bail!(not_started(&host.cfg.mux, pane).await);
+            }
+            tries += 1;
+            pane_interrupt(&host.cfg.mux, pane, &r.name)
+                .await
+                .context("ctrl-c before the agent.start retry")?;
+            continue;
+        }
         let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
-        // #799: a start whose typed command got a stray `~` is cleared and made once more.
+        // #799: a start whose typed command got a stray `~` is cleared and made once more. Only
+        // where the processes show the shell alone: what is typed into a program that runs
+        // reaches it as messages. Where that cannot be told there is no retry.
         if shell
             && !matches!(sent, Ok(Brief::Taken { .. }))
             && tries == 0
+            && !declared_role(host, &r.agent, started).await
             && mangled_start(&prof.kind, &screen_tail(&host.cfg.mux, pane).await)
+            && shell_alone(&host.cfg.mux, pane).await == Some(true)
         {
             tries += 1;
-            pane_ctrl_c_retried(&host.cfg.mux, pane)
+            pane_interrupt(&host.cfg.mux, pane, &r.name)
                 .await
                 .context("ctrl-c before the agent.start retry")?;
             continue;
@@ -5064,7 +5084,16 @@ profile = "devin"
                     vec![
                         json!({"result": {}}),
                         json!({"result": {}}),
+                        json!({"result": {}}),
+                        // The tmpdir line, then each proof of its retry's ctrl-c; the pane takes
+                        // what comes after.
                         err("agent_pane_busy"),
+                        err("agent_pane_busy"),
+                        err("agent_pane_busy"),
+                        err("agent_pane_busy"),
+                        err("agent_pane_busy"),
+                        err("agent_pane_busy"),
+                        json!({"result": {}}),
                     ],
                 ),
             ],
@@ -5372,8 +5401,13 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "agent.start",
+                "pane.process_info",
                 "agent.wait",
                 "agent.prompt",
                 "pane.read"
@@ -5568,8 +5602,13 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "agent.start",
+                "pane.process_info",
                 "agent.wait",
                 "agent.prompt",
                 "pane.read"
@@ -5617,7 +5656,12 @@ profile = "devin"
                 ("worktree.create", vec![created(wt.to_str().unwrap())]),
                 (
                     "pane.wait_for_output",
-                    vec![json!({"result": {}}), err("timeout"), json!({"result": {}})],
+                    vec![
+                        json!({"result": {}}),
+                        json!({"result": {}}),
+                        err("timeout"),
+                        json!({"result": {}}),
+                    ],
                 ),
             ],
         )
@@ -5648,15 +5692,22 @@ profile = "devin"
                 "pane.send_keys",
                 "pane.send_input",
                 "pane.wait_for_output",
-                "pane.send_keys",
-                "pane.send_input",
-                "pane.wait_for_output",
-                "pane.send_input",
-                "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
+                "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "agent.start",
+                "pane.process_info",
                 "agent.wait",
                 // A claude screen is read before the brief too (#487).
                 "pane.read",
@@ -5699,6 +5750,138 @@ profile = "devin"
         assert!(result(&host).unwrap().ok);
     }
 
+    /// #2237: by the pane's processes the shell is alone, so the program is not there.
+    #[tokio::test]
+    async fn a_program_that_is_not_there_is_started_once_more_and_then_refused() {
+        let alone = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        let there = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 7 } } });
+        // Gone for both starts; gone for the first alone.
+        for (looks, ok) in [
+            (vec![alone.clone()], false),
+            (
+                vec![alone.clone(), alone.clone(), alone.clone(), there],
+                true,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let wt = co.join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let (host, stub) = run(
+                dir.path(),
+                &[
+                    ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                    ("pane.process_info", looks),
+                ],
+            )
+            .await;
+            execute(
+                &host,
+                "req1",
+                &spawn_of(req(None)),
+                &State::default(),
+                busy(&host),
+            )
+            .await;
+            let calls = stub.calls();
+            let starts = calls.iter().filter(|m| *m == "agent.start").count();
+            assert_eq!(starts, 2, "never a third: {calls:?}");
+            let got = result(&host).unwrap();
+            assert_eq!(got.ok, ok, "{:?}", got.error);
+            if !ok {
+                let error = got.error.unwrap();
+                assert!(error.contains("did not start or ended at once"), "{error}");
+                assert!(!calls.contains(&"agent.prompt".to_string()), "{calls:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_declared_its_role_is_never_started_a_second_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let alone = json!({ "result": { "process_info": {
+            "shell_pid": 1, "foreground_process_group_id": 1 } } });
+        let (host, stub) = run_hubbed(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                ("pane.process_info", vec![alone]),
+            ],
+        )
+        .await;
+        let r = req(None);
+        let role = Known::AgentRole(AgentRole {
+            agent: r.agent.clone(),
+            level: Some(Level::Implementer),
+            lead: None,
+            domain: None,
+        });
+        let own = Actor {
+            id: r.agent.clone(),
+            ..actor()
+        };
+        // Stamped after the attempt began, which is all the host compares.
+        let mut said = Envelope::new(own, "p", role);
+        said.ts = Utc::now() + chrono::Duration::minutes(1);
+        host.client.write(&said).await.unwrap();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let calls = stub.calls();
+        let starts = calls.iter().filter(|m| *m == "agent.start").count();
+        assert_eq!(starts, 1, "{calls:?}");
+        let done = result(&host).unwrap();
+        assert!(done.ok, "{:?}", done.error);
+    }
+
+    /// The screen shows the stray `~` of #799; the processes decide whether to type at all.
+    #[tokio::test]
+    async fn a_stray_tilde_is_retried_only_where_the_shell_is_known_to_be_alone() {
+        let front = |pid: u32| {
+            json!({ "result": { "process_info": {
+                "shell_pid": 1, "foreground_process_group_id": pid } } })
+        };
+        let screen = json!({ "result": { "type": "pane_read", "read": {
+            "text": format!("claude --flag~\n{READY_BOX}") } } });
+        // A program in front, processes that cannot be told, and a shell alone by then.
+        for (looks, starts) in [
+            (vec![front(7)], 1),
+            (vec![json!({ "result": {} })], 1),
+            (vec![front(7), front(1)], 2),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let wt = co.join("wt");
+            std::fs::create_dir(&wt).unwrap();
+            let (host, stub) = run(
+                dir.path(),
+                &[
+                    ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                    ("pane.process_info", looks),
+                    ("pane.read", vec![screen.clone()]),
+                    ("agent.prompt", vec![err("agent_prompt_stalled")]),
+                    ("agent.wait", vec![json!({"result": {}}), err("timeout")]),
+                ],
+            )
+            .await;
+            // A claude profile: the line the screen shows names that program.
+            let mut r = req(None);
+            r.profile = "sonnet".into();
+            r.name = "s-7".into();
+            r.agent = "agent:h/s/s-7".into();
+            execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+            let calls = stub.calls();
+            let first = calls.iter().position(|m| m == "agent.start").unwrap();
+            let typed = calls[first..].iter().filter(|m| *m == "pane.send_input");
+            let got = calls.iter().filter(|m| *m == "agent.start").count();
+            assert_eq!(got, starts, "{calls:?}");
+            assert_eq!(typed.count(), starts - 1, "{calls:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_stalled_prompt_gets_one_enter_and_no_resend() {
         let dir = tempfile::tempdir().unwrap();
@@ -5732,8 +5915,13 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "agent.start",
+                "pane.process_info",
                 "agent.wait",
                 "agent.prompt",
                 // the screen is read before the Enter (#489)
@@ -10458,8 +10646,13 @@ profile = "devin"
                 "pane.wait_for_output",
                 "pane.send_input",
                 "pane.wait_for_output",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "pane.send_keys",
+                "pane.send_input",
+                "pane.wait_for_output",
                 "agent.start",
+                "pane.process_info",
                 "agent.wait",
                 // A claude screen is read before the brief too (#487).
                 "pane.read",
@@ -10797,7 +10990,19 @@ env = { API_KEY = "sk-made-up-env" }"#,
                 ("worktree.create", vec![created(wt.to_str().unwrap())]),
                 (
                     "pane.wait_for_output",
-                    vec![json!({"result": {}}), json!({"result": {}}), err("timeout")],
+                    // The probe, its proof and the scrub; then each export times out and the
+                    // proof before its retry comes.
+                    [
+                        true, true, true, false, true, false, true, false, true, false, true, false,
+                    ]
+                    .map(|ok| {
+                        if ok {
+                            json!({"result": {}})
+                        } else {
+                            err("timeout")
+                        }
+                    })
+                    .to_vec(),
                 ),
             ],
         )
