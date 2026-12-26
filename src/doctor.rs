@@ -782,9 +782,12 @@ pub fn tmp_findings(s: &State, host: &str, base: &std::path::Path) -> Vec<Findin
             let b = crate::tmpdir::size(&ae.path());
             if b > 0 {
                 let up = if s.agents.contains_key(&id) {
-                    ""
+                    String::new()
+                } else if let Some(until) = s.agents.lost_until(&id, chrono::Utc::now()) {
+                    // Nobody is asked to delete it (#2215).
+                    format!("; kept until {} for its return", until.format("%F %R UTC"))
                 } else {
-                    "; no agent up"
+                    "; no agent up".into()
                 };
                 let detail = format!("{} in {}{up}", mb(b / 1024), ae.path().display());
                 out.push(finding("tmp", &id, detail));
