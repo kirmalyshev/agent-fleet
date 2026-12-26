@@ -43,7 +43,7 @@ async function until(what: string, done: () => boolean | Promise<boolean>) {
 type Pane = {port: number; base: string; dir: string; got: string; pane: string; leadPane: string; leadGot: string; read: () => string; leadRead: () => string; answers: string; leadAnswers: string};
 
 /** A hub of its own on a tmux server of its own, with a coordinator and a lead that write down what they read. */
-async function withPane(run: (it: Pane) => Promise<void>) {
+async function withPane(run: (it: Pane) => Promise<void>, {hasField = false} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'panes-tmux-'));
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
@@ -71,8 +71,10 @@ async function withPane(run: (it: Pane) => Promise<void>) {
     await until('tmux answered the lead', () => leadRead().includes('$y'));
     const leadAnswers = leadRead();
 
+    // The message field is off on a computer unless the fleet sets it (#2093).
+    if (hasField) writeFileSync(join(dir, 'fleet.toml'), '[hub]\npane_message_field = true\n');
     hub = spawn(bin!, ['--instance', instance, '--token-file', join(dir, 'token'), 'hub', '--listen', `127.0.0.1:${port}`], {
-      env: {PATH: process.env.PATH, HOME: dir, AGENT_FLEET_HOME: join(dir, 'fleet')},
+      env: {PATH: process.env.PATH, HOME: dir, AGENT_FLEET_HOME: join(dir, 'fleet'), AGENT_FLEET_CONFIG_DIR: dir},
       stdio: 'ignore',
     });
     await until('the hub answers', () => fetch(`${base}/board`, {headers: {authorization: 'Bearer good'}}).then(r => r.ok, () => false));
@@ -146,6 +148,13 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
       await until('the message arrived', () => read().endsWith('composer\r'));
       assert.equal(read(), `${sofar}from the\rcomposer\r`);
       assert.equal(size(), '100x30', 'watching resized nothing');
+      // Shift+Enter is Claude's new line, Ctrl+J, and Enter its own (#2093).
+      const written = read();
+      await page.locator('[data-pane]').click();
+      await page.keyboard.press('Shift+Enter');
+      await page.keyboard.press('Enter');
+      await until('both arrived', () => read().endsWith('\n\r'));
+      assert.equal(read(), `${written}\n\r`);
       // Two panes at once: each takes its own typing, and neither window changes size.
       const before = read();
       await page.locator('[data-pane]').click();
@@ -176,7 +185,7 @@ test('on tmux the coordinator’s pane is shown, typed into, read back and fitte
     } finally {
       await browser.close();
     }
-  }));
+  }, {hasField: true}));
 
 /**
  * A proxy between page and hub whose `silence()` is a network that went away under an open pane: no
@@ -218,6 +227,8 @@ test('what is typed into a pane over a network gone silent is said to be unsent,
       await page.goto(`${proxy.base}/#tab=panes&token=good`);
       const screen = page.locator('[data-pane] .xterm-rows');
       await screen.getByText('ready').waitFor();
+      // This hub's fleet.toml says nothing of the message field: a computer has none (#2093).
+      assert.equal(await page.getByRole('textbox', {name: 'Message to the agent'}).count(), 0);
       await page.locator('[data-pane]').click();
       await page.keyboard.type('before');
       await until('it was typed', () => read().endsWith('before'));

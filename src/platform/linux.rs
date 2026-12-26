@@ -1,7 +1,10 @@
 //! Linux: `/proc`, systemd and the XDG folders.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::CStr;
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd as _, BorrowedFd};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -259,6 +262,20 @@ pub fn frees_its_blocks(p: &Path) -> bool {
 
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
+}
+
+/// An `O_PATH` handle opens a folder with no rights on it, and its `/proc` entry changes what is
+/// open, not whatever the name leads to by then.
+pub fn open_to_owner(parent: BorrowedFd<'_>, name: &CStr, owner: u32) -> std::io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(parent, name, flags, Mode::empty())?;
+    let s = rustix::fs::fstat(&fd)?;
+    if s.st_uid != owner {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mode = std::fs::Permissions::from_mode(s.st_mode & 0o7777 | 0o700);
+    std::fs::set_permissions(format!("/proc/self/fd/{}", fd.as_raw_fd()), mode)
 }
 
 #[cfg(test)]

@@ -404,7 +404,12 @@ These cover the connected repositories, the checkouts the host reports, and the 
 A local branch is finished when its tip is the head of one of your merged or closed PRs, is in the
 default branch, or is in `origin/<branch>`. A tip on no remote that is behind the head of a merged PR
 of that branch (commits added on GitHub after the last push) is finished too. A branch with an open
-PR, or with commits nowhere else, is never deleted. A finished PR retires a worktree at once; any other goes by the idle rule below.
+PR, anyone's, or with commits nowhere else, is never deleted. When the list of PRs cannot be had
+(`gh` fails, or 1000 or more are open, so the list may be cut short), no branch counts as finished,
+and one line says so; the next `clean` that gets the list takes them. The same holds for a
+repository not known to be on GitHub. In one with `[forge."owner/repo"] kind = "none"` a branch is
+finished only when its work is in the default branch: `origin`'s, or with no `origin` the local
+`main` or `master`. A finished PR retires a worktree at once; any other goes by the idle rule below.
 Neither takes the main checkout, the one you are in, a locked one (but for the fleet's own lock of
 an agent that is gone, below), one an agent works in (by the fleet's log, the same rule as `doctor`'s
 `forgotten`), or one with uncommitted files. Processes left in a worktree it retires are stopped
@@ -417,7 +422,7 @@ services, and `clean` runs `dev down --release` for a worktree before it retires
 retired as the TUI's `x` does it:
 `.agent-fleet/hook retire <path>`, else `git worktree remove`, forced only for a tree with
 submodules that are clean and pushed. `gh` (`AGENT_FLEET_GH`) reads the
-PRs, one `gh pr list` per repository.
+PRs, two `gh pr list` per repository: yours, and the open ones of anyone.
 
 While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,
 put on by the host's scan: `git worktree remove`, also with one `--force`, refuses it from any
@@ -600,6 +605,16 @@ the questions you answered and those taken back before an answer, each on the da
 how many are open now; the questions to each lead; and the hours agents with a task stood still, waiting for you, CI, a lead or nobody the log
 names. A lead with none of those reasons is waiting for its team's work and has a row of its own. One that is done and whose PR is merged or closed, or that said `DONE`, waits for nobody. An hour counts once, in that order, and an agent released at `READY` holds no seat, so that wait is not in them. It counts only what the log records and says from which day.
 A question told to a lead has no id of its own, so the number says where it went, not who answered.
+
+### What the tokens went to
+
+`agent-fleet stats --tokens` prints the tokens the hosts counted (#1721): per task, per lead with
+its team, and per day and model. It takes the last 14 days, or `--since`; the state keeps the
+newest 90 days that hold something. Output and all input stand apart and are never added;
+`--parts` shows input as new input, cache write and cache read, and `--json` gives everything, all
+tasks included. A lead's row holds the rows of the leads under it. A reviewer's task has its own
+row. A `*` marks a partial total, and the lines under the tables say why. Claude Code is the one
+program counted so far.
 
 ### What the cleanups freed
 
@@ -1421,6 +1436,15 @@ hub prints the Inbox address for each new ask, and with `[hub] open_asks = true`
 fleet.toml it opens the page in that machine's browser. Add `[hub]` only after every machine runs a
 binary that knows it: an older binary refuses a fleet.toml with a table it does not know, so
 remove the table before you roll a machine back.
+
+`[hub] pane_message_field = true` puts a message field under the terminal of the Panes tab on a
+computer, with its shortcut Alt+I and its line in the `?` list. It is off by default, so the
+terminal has the height; a phone, and a touch screen without a mouse, have the field either way.
+The hub reads it when it starts: restart the hub, then reload the page. A binary from before this
+key refuses a `[hub]` that has it, so remove the line before you roll a machine back. With the field
+off, a message left unsent in it is offered once above its terminal, to paste or to drop.
+Shift+Enter in the terminal makes a new line in a program whose input box takes one (`newline` in
+[EXTENDING](EXTENDING.md#an-agent-program)).
 
 **Start new**, on every tab's title line, gives the fleet new work (`C`). It opens a window that
 asks "What should the fleet do?": what you send reaches the root coordinator as a `TASK` from
