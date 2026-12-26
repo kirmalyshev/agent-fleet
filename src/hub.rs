@@ -2203,12 +2203,13 @@ fn restart_in_place(exe: &Path) -> ! {
     use std::os::unix::process::CommandExt;
     let mut c = restart_command(exe);
     hand_over(&mut c, LISTENING.get().map_or(&[], |v| v));
+    crate::daemon_log::hand_back(&mut c);
     let err = c.exec();
     eprintln!(
         "agent-fleet hub: cannot start {}: {err}; exiting",
         exe.display()
     );
-    std::process::exit(crate::update::RESTART_STATUS)
+    crate::daemon_log::exit(crate::update::RESTART_STATUS)
 }
 
 /// How long the new binary may take to read the whole log.

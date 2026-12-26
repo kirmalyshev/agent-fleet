@@ -363,7 +363,7 @@ the hub and every host run one that knows it, and remove the table before you ro
 ### A repository on OneDev
 
 Not ready to work with: the fleet can only look (`doctor`, and `dev prs`, which lists the open pull
-requests with their conflicts and builds). In the machine's `fleet.toml`:
+requests with their conflicts and builds, each parameter set of a job on its own). In the machine's `fleet.toml`:
 
 ```toml
 [forge."team/app"]
@@ -375,8 +375,8 @@ token_file = "~/.config/agent-fleet/onedev-token"
 `token_file` holds one access token of the account the fleet acts as, and nothing else; keep it
 `chmod 600`. The token is sent to that server only, never over `http://` to another machine.
 `agent-fleet doctor` says whether the server answers, the token signs in and the project is there.
-`agent-fleet dev prs` lists your pull requests there once the checkout is in `[repos]` under the same
-name (`"team/app" = "/path/to/checkout"`). Both only read. No pull request is opened, reviewed or merged there yet. And when it
+`agent-fleet dev prs` lists your pull requests there, and `dev agents` shows them beside your agents,
+once the checkout is in `[repos]` under the same name (`"team/app" = "/path/to/checkout"`). Both only read. No pull request is opened, reviewed or merged there yet. And when it
 is: OneDev does not tell which checks are required, has no merge queue, and a branch that requires
 a review is merged by a person.
 
@@ -944,6 +944,33 @@ The hub warns at start when it cannot run `gh`.
 ```sh
 while :; do agent-fleet host --herdr-socket <socket> --session <name>; [ $? = 75 ] || break; done
 ```
+
+### The hub's and the host's own log file
+
+Off by default. With this in the machine's `fleet.toml`, each daemon writes what it prints to
+`log/hub.log` or `log/host.log` in its data directory (readable by you alone), and still shows it
+where it did before, without the time the file puts in front of a line:
+
+```toml
+[log]
+file = true
+max_mb = 10    # a part is renamed to `.1` at this size; one old part is kept
+keep_days = 7  # neither part is kept longer
+```
+
+Restart the daemon after a change. Add `[log]` only after every machine runs a binary that knows
+it, and remove it before you roll a machine back: an older binary refuses a `fleet.toml` with a
+table it does not know.
+
+- A terminal that stops reading holds up only the copy to it. It catches up from the file, and
+  says how much it missed when the file has moved on twice.
+- While the disk is full the lines reach neither the file nor the terminal. The terminal says so,
+  and the file says how many lines were lost once it takes them again. A panic's lines and a
+  child's are not counted.
+- The size is looked at every 100 ms, so a writer without pause can take a part past `max_mb`
+  before it is renamed: 583 MB was measured with one writing about 2.5 GB a second.
+- A removed or emptied log file is noticed: the daemon opens it anew, or reads it from the
+  start.
 
 ## Your windows come first
 
