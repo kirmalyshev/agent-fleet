@@ -208,9 +208,11 @@ pub(crate) mod tests {
     fn a_running_program_is_looked_up_by_its_herdr_pane() {
         let root = tempfile::tempdir().unwrap();
         let (dir, bin) = install(root.path(), &["2.0.0"], "2.0.0");
+        // Of this test run alone, as in `src/host.rs` (#2134): a host's test reads every process.
+        let pane = format!("w:{}-look", std::process::id());
         let env = [
             ("HERDR_SESSION", "s"),
-            ("HERDR_PANE_ID", "w:1"),
+            ("HERDR_PANE_ID", pane.as_str()),
             ("PATH", bin.as_str()),
         ];
         let program = Running::copy(&dir.join("1.0.0"), &env);
@@ -231,8 +233,8 @@ pub(crate) mod tests {
             state.apply(&Envelope::new(by, "p", body).into_event());
             id
         };
-        let found = up("a", "h", "w:1");
-        up("elsewhere", "other", "w:1");
+        let found = up("a", "h", &pane);
+        up("elsewhere", "other", &pane);
         up("unseen", "h", "w:2");
         let mut procs = Procs::default();
         let p = crate::platform::Proc {

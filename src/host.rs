@@ -5288,25 +5288,39 @@ pub(crate) mod tests {
         assert_eq!(usage.session.as_deref(), Some(session.as_str()));
     }
 
+    /// Moves agent `a` to a pane no other test and no other test run has, and names it.
+    /// `behind::look` reads every process of the machine and says nothing where two claim one
+    /// pane, so a program another test starts for the same pane takes the answer away (#2134).
+    async fn own_pane(host: &Arc<Host>) -> String {
+        static PANES: AtomicU64 = AtomicU64::new(0);
+        let n = PANES.fetch_add(1, Ordering::Relaxed);
+        let pane = format!("w:{}-{n}", std::process::id());
+        host.agent_down("w:1", "agent left the pane").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up(&pane, &info).await;
+        pane
+    }
+
     /// #1968: the sample says what the pane's program is behind.
     #[tokio::test]
     async fn a_usage_sample_says_what_the_panes_program_is_behind() {
         let root = tempfile::tempdir().unwrap();
         let (versions, bin) = crate::behind::tests::install(root.path(), &["2.0.0"], "2.0.0");
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        let pane = own_pane(&host).await;
         let env = [
             ("HERDR_SESSION", "s"),
-            ("HERDR_PANE_ID", "w:1"),
+            ("HERDR_PANE_ID", pane.as_str()),
             ("PATH", bin.as_str()),
         ];
         let program = crate::platform::running::Running::copy(&versions.join("1.0.0"), &env);
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
-        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": pane.as_str(), "agent": "claude",
             "agent_status": "idle", "cwd": "/w/old" })];
         fake.shell_pids
             .lock()
             .unwrap()
-            .insert("w:1".into(), u64::from(program.0.id()));
+            .insert(pane.clone(), u64::from(program.0.id()));
         host.scan_once(
             &mut HashMap::new(),
             &mut Default::default(),
@@ -5332,14 +5346,15 @@ pub(crate) mod tests {
     async fn a_scan_says_why_an_agent_behind_is_not_restarted() {
         let root = tempfile::tempdir().unwrap();
         let (versions, bin) = crate::behind::tests::install(root.path(), &["2.0.0"], "2.0.0");
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let pane = own_pane(&host).await;
         let env = [
             ("HERDR_SESSION", "s"),
-            ("HERDR_PANE_ID", "w:1"),
+            ("HERDR_PANE_ID", pane.as_str()),
             ("PATH", bin.as_str()),
         ];
         let program = crate::platform::running::Running::copy(&versions.join("1.0.0"), &env);
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
         let mut procs = scan::Procs::default();
         let p = crate::platform::Proc {
             ppid: 1,
