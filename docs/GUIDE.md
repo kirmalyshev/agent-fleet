@@ -45,6 +45,7 @@ agent-fleet ps                         # every agent: working, idle or blocked, 
 agent-fleet tui                        # one screen: agents, worktrees, tasks, findings, questions
 agent-fleet doctor                     # what needs a look: stuck or hung agents, duplicate work,
                                        # runaway process groups, forgotten worktrees, unpushed commits
+agent-fleet doctor --comeback          # if the multiplexer's server ended now, who would come back
 ```
 
 When an agent stops on something it cannot clear itself (a question, a full context, an error,

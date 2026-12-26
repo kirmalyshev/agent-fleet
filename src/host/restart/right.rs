@@ -92,6 +92,49 @@ pub(super) fn load(dir: &Path) -> BTreeMap<String, Stage> {
     }
 }
 
+fn profile_in(
+    config: Option<&Path>,
+    checkouts: &BTreeMap<String, PathBuf>,
+    profile: &str,
+    repo: &str,
+) -> Result<Profile> {
+    let checkout = checkouts.get(repo).ok_or_else(|| no_checkout(repo))?;
+    let (cfg, dir) = crate::fleet_config::load_in(checkout, config)?;
+    let cfg: FleetConfig = cfg;
+    let found = cfg.profiles.get(profile).cloned();
+    found.with_context(|| {
+        format!(
+            "profile {profile:?} is not in {}",
+            dir.join("fleet.toml").display()
+        )
+    })
+}
+
+/// `Host::profile_checked`, for a reader that has no host.
+pub(in crate::host) fn profile_checked_in(
+    config: Option<&Path>,
+    checkouts: &BTreeMap<String, PathBuf>,
+    kind: &str,
+    profile: &str,
+    repo: &str,
+) -> Result<Profile, String> {
+    let prof = profile_in(config, checkouts, profile, repo)
+        .map_err(|e| format!("its profile cannot be read: {e:#}"))?;
+    if prof.kind != kind {
+        return Err(format!(
+            "profile {profile:?} now starts {}, not {kind}",
+            prof.kind
+        ));
+    }
+    if !prof.env_file.is_empty() {
+        home()
+            .context("no home directory")
+            .and_then(|h| check_env_files(&prof.env_file, &h))
+            .map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(prof)
+}
+
 fn home() -> Option<PathBuf> {
     // A test never reads the operator's own files.
     if cfg!(test) {
@@ -212,17 +255,8 @@ impl Host {
     }
 
     fn profile_now(&self, profile: &str, repo: &str) -> Result<Profile> {
-        let checkout = self.cfg.checkouts_now()?.remove(repo);
-        let checkout = checkout.ok_or_else(|| no_checkout(repo))?;
-        let (cfg, dir) = crate::fleet_config::load_in(&checkout, self.cfg.config_dir.as_deref())?;
-        let cfg: FleetConfig = cfg;
-        let found = cfg.profiles.get(profile).cloned();
-        found.with_context(|| {
-            format!(
-                "profile {profile:?} is not in {}",
-                dir.join("fleet.toml").display()
-            )
-        })
+        let checkouts = self.cfg.checkouts_now()?;
+        profile_in(self.cfg.config_dir.as_deref(), &checkouts, profile, repo)
     }
 
     /// One look of the scan at the program of an agent with a record. `Some(Some(why))`: bare
@@ -283,22 +317,10 @@ impl Host {
         profile: &str,
         repo: &str,
     ) -> Result<crate::fleet_config::Profile, String> {
-        let prof = self
-            .profile_now(profile, repo)
-            .map_err(|e| format!("its profile cannot be read: {e:#}"))?;
-        if prof.kind != kind {
-            return Err(format!(
-                "profile {profile:?} now starts {}, not {kind}",
-                prof.kind
-            ));
-        }
-        if !prof.env_file.is_empty() {
-            home()
-                .context("no home directory")
-                .and_then(|h| check_env_files(&prof.env_file, &h))
-                .map_err(|e| format!("{e:#}"))?;
-        }
-        Ok(prof)
+        let checkouts = self.cfg.checkouts_now();
+        let checkouts = checkouts.map_err(|e| format!("its profile cannot be read: {e:#}"))?;
+        let config = self.cfg.config_dir.as_deref();
+        profile_checked_in(config, &checkouts, kind, profile, repo)
     }
 
     /// Starts a run for `agent`, unless it was given up. Says why its lead is to hear of it.
