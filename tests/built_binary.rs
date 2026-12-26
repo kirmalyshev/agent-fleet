@@ -2864,3 +2864,68 @@ fn a_chats_shell_with_a_panes_mark_writes_as_nobody() {
     let (_, err) = ask("another", false, &["read"]);
     assert!(err.contains("which agent this pane holds"), "{err}");
 }
+
+/// What a shell of the taken chat "c" gets for `args`, under tmux when `marked`. The hub
+/// answers every request with an empty state and a code.
+fn in_taken_chat(home: &Path, marked: bool, args: &[&str], stdin: &str) -> Output {
+    use std::io::Write;
+    let chat = serde_json::json!({"version": 1, "chats": [{"name": "w", "session": "s",
+        "program": "claude", "url": "u", "token_file": "/t", "thread": "c"}]});
+    std::fs::write(home.join("taken-chats.json"), chat.to_string()).unwrap();
+    std::fs::write(home.join("token"), "t\n").unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+    cmd.args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("AGENT_FLEET_HOME", home)
+        .env(
+            "AGENT_FLEET_HUB",
+            // An empty state, and for `ui --link` a code.
+            hub_answering(
+                "200 OK",
+                r#"{"last":null,"hosts":{},"tasks":{},"blockers":{},"mail":{},"worktrees":{},"worktree_procs":{},"unknown":0,"agents":{},"asks":{},"code":"0123456789abcdef"}"#,
+            ),
+        )
+        .env("T3CODE_THREAD_ID", "c")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if marked {
+        cmd.env("TMUX_PANE", "%1");
+    }
+    let mut child = cmd.spawn().unwrap();
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn a_marked_chat_does_not_ask_for_a_restart_as_the_host() {
+    let home = tempfile::tempdir().unwrap();
+    let out = in_taken_chat(home.path(), true, &["restart", "--all"], "");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("so it is nobody here"), "{err}");
+}
+
+#[test]
+fn no_taken_chat_gets_the_operators_sign_in_address() {
+    let home = tempfile::tempdir().unwrap();
+    for marked in [false, true] {
+        let out = in_taken_chat(home.path(), marked, &["ui", "--link"], "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("signs in as the operator"),
+            "{marked}: {out:?}"
+        );
+    }
+}
+
+#[test]
+fn the_kill_guard_holds_in_a_marked_chat() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".git")).unwrap();
+    let call = serde_json::json!({"tool_name": "Bash", "cwd": home.path(),
+        "tool_input": {"command": "git checkout x"}});
+    let out = in_taken_chat(home.path(), true, &["hook", "bash"], &call.to_string());
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
