@@ -129,6 +129,23 @@ impl State {
         format!("{}\n{}", sp.request.why, title).to_ascii_lowercase()
     }
 
+    /// Whether an issue and a pull request of `repo` are numbered apart, as a host said: `#<n>`
+    /// is then the issue, and the pull request is `#pr<n>` (#2141).
+    pub fn numbers_apart(&self, repo: &str) -> bool {
+        self.numbers_apart.contains(&repo.to_ascii_lowercase())
+    }
+
+    /// The pull request free text names (`reference`, then `text`).
+    pub(crate) fn pr_in(&self, reference: &str, text: &str) -> Option<(String, u64)> {
+        pr_where(reference, text, |repo| !self.numbers_apart(repo))
+    }
+
+    /// Whether `reference` is the pull request `<repo>#<pr>`.
+    pub(crate) fn refers_to_pr(&self, reference: &str, repo: &str, pr: u64) -> bool {
+        reference.eq_ignore_ascii_case(&format!("{repo}#pr{pr}"))
+            || !self.numbers_apart(repo) && reference.eq_ignore_ascii_case(&format!("{repo}#{pr}"))
+    }
+
     /// Whether `sp` is a reviewer spawn for `<repo>#<pr>`: one a host made (`review::serve`),
     /// its text naming `<repo>#<pr>`; or one a lead or root (by level) asked for with the
     /// `reviewer` profile in the PR's repo and its host answered ok, its text naming `#<pr>`
@@ -141,7 +158,7 @@ impl State {
         }
         let text = self.spawn_text(sp);
         if crate::state::made(sp) {
-            return names_pr(&text, &Self::verdict_key(repo, pr));
+            return names_either(&text, &Self::verdict_key(repo, pr));
         }
         sp.request.profile == "reviewer"
             && sp.request.repo.eq_ignore_ascii_case(repo)
@@ -149,7 +166,8 @@ impl State {
                 || self.lead_or_root(&sp.by),
                 |at| self.lead_or_root_before(&sp.by, at),
             )
-            && names_pr(&text, &format!("#{pr}"))
+            && (names_pr(&text, &format!("#pr{pr}"))
+                || !self.numbers_apart(repo) && names_pr(&text, &format!("#{pr}")))
     }
 
     /// The newest reviewer spawn for `<repo>#<pr>` that made `agent` (`reviews_pr`).
@@ -217,7 +235,7 @@ impl State {
             let text = self.spawn_text(sp);
             sp.request.agent == writer
                 && made(sp)
-                && names_pr(&text, &Self::verdict_key(repo, pr))
+                && names_either(&text, &Self::verdict_key(repo, pr))
                 && text.contains(&sha8)
         })?;
         match (sp.result(), sp.answered()) {
@@ -728,7 +746,7 @@ impl State {
             Known::MsgSent(d)
                 if e.actor.kind == ActorKind::Agent && d.kind.eq_ignore_ascii_case("READY") =>
             {
-                if let Some((slug, pr)) = crate::state::pr_of(&d.reference, &d.text) {
+                if let Some((slug, pr)) = self.pr_in(&d.reference, &d.text) {
                     // #1611: a task in place of the repository is the writer's own repository. A
                     // record under the task's name could never be found on GitHub, nor closed.
                     let own = self.ready_context(&e.actor.id).1;
@@ -821,7 +839,7 @@ impl State {
                 // The GENERIC brief's mismatch stop (#713): `HEAD is <x>, not <sha8>: not
                 // reviewed` keyed at the PR. Whether the writer is the attempt's reviewer is
                 // the lifecycle's judgment, not the reducer's.
-                if let Some((slug, pr)) = crate::state::pr_of(&d.reference, &d.text) {
+                if let Some((slug, pr)) = self.pr_in(&d.reference, &d.text) {
                     let key = Self::verdict_key(&slug, pr);
                     one.push((
                         key,
@@ -1458,9 +1476,10 @@ pub fn task_of(sp: &crate::state::Spawn) -> String {
 /// What a word in a tell may be wrapped in.
 pub(crate) const PUNCT: &[char] = &[',', '.', ';', ':', '(', ')', '[', ']', '`', '"', '\'', '*'];
 
-/// The first `<owner>/<repo>#<n>` word in `ref`, then in `text`: any repository's, since a
-/// worker may open its PR in another one (a submodule's, say).
-pub(crate) fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
+/// The first word of `ref`, then of `text`, that names a pull request: `<owner>/<repo>#pr<n>`,
+/// or `<owner>/<repo>#<n>` where `bare` takes it for one. Any repository's, since a worker may
+/// open its PR in another one (a submodule's, say).
+fn pr_where(reference: &str, text: &str, bare: impl Fn(&str) -> bool) -> Option<(String, u64)> {
     let part = |p: &str| {
         !p.is_empty()
             && p.chars()
@@ -1473,8 +1492,24 @@ pub(crate) fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
             let (slug, n) = w.trim_matches(PUNCT).split_once('#')?;
             let (owner, repo) = slug.split_once('/')?;
             (part(owner) && part(repo)).then_some(())?;
+            let n = match n.strip_prefix("pr") {
+                Some(n) => n,
+                None => bare(slug).then_some(n)?,
+            };
             Some((slug.to_string(), n.parse().ok()?))
         })
+}
+
+/// The pull request a key or a command's argument names, `#<n>` included: for what is known to
+/// name one. Free text is read by [`State::pr_in`].
+pub(crate) fn pr_of(reference: &str, text: &str) -> Option<(String, u64)> {
+    pr_where(reference, text, |_| true)
+}
+
+/// Whether `text` names the pull request of `key` (`#<n>`, with or without a repository) in
+/// either form.
+fn names_either(text: &str, key: &str) -> bool {
+    names_pr(text, key) || names_pr(text, &key.replacen('#', "#pr", 1))
 }
 
 /// Whether `slug`, read as `<owner>/<repo>`, is a task of `repo` with its `task:` left out:
@@ -1497,22 +1532,48 @@ pub(crate) fn sha_of(text: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// `<owner>/<repo>#pr<n>` is how a pull request of a forge that numbers apart will be written
-    /// (#2141). A program that does not know the form must read it as no reference.
+    /// `<owner>/<repo>#pr<n>` is a pull request on every forge; where a repository numbers apart,
+    /// `#<n>` is the issue (#2141).
     #[test]
-    fn the_pr_form_of_a_forge_that_numbers_apart_is_no_reference_yet() {
-        for word in [
-            "team/app#pr2",
-            "`team/app#pr2`",
-            "(team/app#pr2).",
-            "#pr2",
-            "app#PR2",
-        ] {
-            assert_eq!(pr_of(word, &format!("READY {word} done")), None, "{word}");
+    fn the_pr_form_is_a_pull_request_and_a_bare_number_is_an_issue_where_numbered_apart() {
+        for word in ["team/app#pr2", "`team/app#pr2`", "(team/app#pr2)."] {
+            let named = Some(("team/app".to_string(), 2));
+            assert_eq!(pr_of(word, ""), named, "{word}");
+            assert!(names_either(word, "team/app#2"), "{word}");
+            assert!(names_either(word, "#2"), "{word}");
         }
-        for key in ["team/app#2", "#2"] {
-            assert!(!names_pr("review team/app#pr2", key), "{key}");
+        for word in ["#pr2", "app#PR2", "team/app#pr", "team/app#prx"] {
+            assert_eq!(pr_of(word, ""), None, "{word}");
         }
+        assert!(!names_either("team/app#pr21", "team/app#2"));
+        assert!(!names_either("other-team/app#pr2", "team/app#2"));
+    }
+
+    #[test]
+    fn a_hosts_word_that_a_repository_numbers_apart_stands_until_a_host_says_otherwise() {
+        use crate::event::Known;
+        let mut s = State::default();
+        let mut say = |min: i64, apart: Option<&[&str]>| {
+            let mut data = serde_json::json!({"host": "h", "disk_free": 1, "disk_total": 2,
+                "agents": 0, "repos": ["Team/App"]});
+            if let Some(a) = apart {
+                data["numbers_apart"] = serde_json::json!(a);
+            }
+            let mut e = crate::state::tests::ev(
+                crate::event::ActorKind::Host,
+                Known::HostHealth(Box::new(serde_json::from_value(data).unwrap())),
+            );
+            e.ts += chrono::Duration::minutes(min);
+            s.apply(&e.into_event());
+            s.numbers_apart("team/app")
+        };
+        assert!(!say(0, None));
+        assert!(say(1, Some(&["team/app"])));
+        assert!(
+            say(2, None),
+            "a host that says nothing of it changes nothing"
+        );
+        assert!(!say(3, Some(&[])));
     }
     use crate::event::*;
     use crate::state::tests::{

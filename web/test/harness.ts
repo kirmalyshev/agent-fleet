@@ -6,6 +6,7 @@ import type {AddressInfo} from 'node:net';
 import {after, before} from 'node:test';
 import type {Browser, BrowserContextOptions, Page} from 'playwright';
 import {engine, isWebKit} from './engine.ts';
+import {fontAt} from './fontFiles.ts';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
@@ -17,6 +18,9 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
   const server = createServer((request, reply) => {
     const {pathname, searchParams} = new URL(request.url!, 'http://hub');
     if (pathname === '/') return reply.writeHead(200, {'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp}).end(page);
+    // The fonts, not among the data a test counts.
+    const font = fontAt(pathname);
+    if (font) return reply.writeHead(200, {'content-type': 'font/woff2'}).end(font);
     asked.push(pathname);
     // Only a script stands in for one: a test may answer every `/board…` path with its board.
     const script = (path: string) => {
