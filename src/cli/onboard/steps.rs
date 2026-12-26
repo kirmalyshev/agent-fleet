@@ -1593,16 +1593,6 @@ async fn steps(
     journal.doing = Step::CoordinatorUp;
     coordinator(ctx, dir, &mut panes, choice.program, person, started).await?;
     journal.reached(Step::CoordinatorUp)?;
-    let repos = fleet_config::registered(dir)?;
-    let checkout = repos
-        .get(&slug)
-        .context("the repository is not connected")?;
-    let wanted = proof::Wanted {
-        agreed: answers.agreed.contains(&Agreed::TestTask),
-        asked: answers.test,
-        again: answers.again,
-    };
-    proof::run(ctx, journal, &slug, checkout, wanted).await?;
     let at_boot = match panes.services {
         Some(_) => Some(units::linger(&ctx.paths.dir, say)?),
         None => None,
@@ -1636,6 +1626,17 @@ async fn steps(
     if at_boot.is_some() && std::env::var_os("SSH_AUTH_SOCK").is_some() {
         println!("The services do not have the keys of your ssh agent after a restart.");
     }
+    // Last: a test that does not pass leaves nothing else unsaid or undone.
+    let repos = fleet_config::registered(dir)?;
+    let checkout = repos
+        .get(&slug)
+        .context("the repository is not connected")?;
+    let wanted = proof::Wanted {
+        agreed: answers.agreed.contains(&Agreed::TestTask),
+        asked: answers.test,
+        again: answers.again,
+    };
+    proof::run(ctx, journal, &slug, checkout, wanted).await?;
     Ok(())
 }
 

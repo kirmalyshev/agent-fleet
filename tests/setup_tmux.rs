@@ -350,6 +350,14 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
         said.contains("Now the test.") && said.contains("the test did not pass: the coordinator"),
         "{said}"
     );
+    // The test comes last: what `setup` has to say otherwise was said before it.
+    let before = said.split("Now the test.").next().unwrap_or_default();
+    for line in ["The board", "Workers run without asking", "After a restart"] {
+        assert!(
+            before.contains(line),
+            "no {line:?} before the test in:\n{said}"
+        );
+    }
 
     let said = home.remove_in_a_terminal();
     assert!(!said.contains("left "), "{said}");

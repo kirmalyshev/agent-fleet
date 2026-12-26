@@ -233,12 +233,29 @@ theirs() {
 }
 theirs >"$t/before"
 tested=$(date +%s)
-show --agreed test-task
+# A run that is cut off in the middle of the test, as an AI program may end a long command.
+run sh -c 'cd "$1" && echo $$ >"$2" && exec agent-fleet setup --agreed test-task' sh \
+  "$t/repo" "$t/cut.pid" >"$t/out" 2>&1 </dev/null &
+cut=$!
+for _ in $(seq 600); do grep -q "Now the test" "$t/out" && break; sleep 0.1; done
+said "Now the test"
+kill "$(cat "$t/cut.pid")"
+wait "$cut" || true
+if grep -q '"proof"' "$data/setup-record.json"; then
+  echo "setup-e2e: the cut run ended its test" >&2; exit 1
+fi
+show --test
 exits 0
 echo "setup-e2e: the last test took $(($(date +%s) - tested)) s"
 for line in "The coordinator started an agent for it" "The agent answered" \
   "The answer is in your Inbox" "the test's agent is retired"; do said "$line"; done
 grep -q '"proven"' "$data/setup-record.json"
+tries=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+  curl -sf -K - "http://127.0.0.1:$port/state" |
+  python3 -c 'import json, sys
+work = json.load(sys.stdin).get("given_work", {})
+print(sum("/chat/setuptest" in (w.get("chat") or "") for w in work.values()))')
+[ "$tries" -eq 1 ] || { echo "setup-e2e: $tries tasks for one test" >&2; exit 1; }
 theirs >"$t/after"
 diff "$t/before" "$t/after" || { echo "setup-e2e: the test changed the checkout" >&2; exit 1; }
 if run git -C "$t/repo" worktree list | grep -q reader; then

@@ -8608,6 +8608,13 @@
                   "format": "date-time",
                   "type": "string"
                 },
+                "by": {
+                  "description": "Who reported, kept for `setup`'s test alone: its card is that coordinator's.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "kind": {
                   "const": "answered",
                   "type": "string"

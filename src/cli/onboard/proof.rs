@@ -97,6 +97,7 @@ pub(super) async fn run(
         return Ok(());
     }
     journal.doing = Step::Testing;
+    let limit = wait();
     let now = state(ctx).await.context("the hub does not answer")?;
     // A try that is not over is waited for, not doubled.
     let earlier = now
@@ -105,6 +106,11 @@ pub(super) async fn run(
         .rfind(|(_, w)| w.is_setup_test())
         .map(|(id, _)| id.clone())
         .filter(|id| !wanted.again && !matches!(seen(&now, id), Seen::Failed(_)));
+    // An old try that ends another wait may never move again.
+    let stale = earlier.as_ref().is_some_and(|id| {
+        let age = |w: &GivenWork| (Utc::now() - w.since).to_std().unwrap_or_default();
+        now.given_work.get(id).is_some_and(|w| age(w) > limit)
+    });
     let task = match earlier {
         Some(task) => task,
         None => {
@@ -119,7 +125,6 @@ pub(super) async fn run(
     };
     journal.reached(Step::Testing)?;
     println!("Now the test. The coordinator has one small task: \"{TASK}\"");
-    let limit = wait();
     say(noted(format!(
         "waiting up to {} minutes for it",
         limit.as_secs().div_ceil(60)
@@ -140,10 +145,10 @@ pub(super) async fn run(
     })
     .await;
     if let Some(why) = last.why_not() {
+        let stale = stale && !matches!(last, Seen::Failed(_));
         return Err(Halt::failed(
             format!("the test did not pass: {why}"),
-            "the fleet keeps running; look at its board (`agent-fleet ui`), then run \
-             `agent-fleet setup --test`",
+            next_step(stale, limit),
         ));
     }
     run::note_proof(data, &task)?;
@@ -152,6 +157,20 @@ pub(super) async fn run(
         clean_up(ctx, slug, checkout, &task, agent).await;
     }
     Ok(())
+}
+
+/// What to do about a test that did not pass; `stale`: it waited on a try older than `limit`.
+fn next_step(stale: bool, limit: Duration) -> String {
+    let next = "the fleet keeps running; look at its board (`agent-fleet ui`), then run \
+                `agent-fleet setup --test`";
+    match stale {
+        false => next.into(),
+        true => format!(
+            "{next}\nthis try was handed in more than {} minutes ago and may stand still: \
+             `agent-fleet setup --test --again` starts a new one, which spends again",
+            limit.as_secs().div_ceil(60)
+        ),
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -261,9 +280,8 @@ pub(super) fn seen(state: &State, task: &str) -> Seen {
     let failed = state.outcome_of(&without_report) == Outcome::Failed;
     let agent = work.agents.keys().next();
     if let GivenPhase::Answered { words, .. } = &work.phase {
-        let card = words.trim();
-        return match agent {
-            Some(agent) if !failed && state.asks.contains_key(card) => Seen::Card {
+        return match (agent, state.test_card(task, work)) {
+            (Some(agent), Some(card)) if !failed => Seen::Card {
                 agent: agent.clone(),
                 card: card.into(),
             },
@@ -416,6 +434,42 @@ mod tests {
         let reference = "chat:setuptestab12cd34";
         let task = tell(&mut s, CHAT_ACTOR, "coordinator", "TASK", reference, TASK);
         (s, task)
+    }
+
+    #[test]
+    fn only_a_stale_try_is_offered_again() {
+        let ten = Duration::from_secs(600);
+        assert!(!next_step(false, ten).contains("--again"));
+        let said = next_step(true, ten);
+        assert!(said.contains("more than 10 minutes"), "{said}");
+        assert!(
+            said.contains("--test --again") && said.contains("spends"),
+            "{said}"
+        );
+    }
+
+    /// The card is one the coordinator that reports raised, after the task.
+    #[test]
+    fn another_agents_card_or_an_older_one_does_not_pass() {
+        let (mut s, task) = handed_in();
+        started(&mut s, &task);
+        let other = card(&mut s, A);
+        tell(&mut s, ROOT, "human:board", "DONE", &task, &other);
+        assert_eq!(seen(&s, &task), Seen::Failed(Some(other)));
+
+        let mut s = handed_in().0;
+        let older = card(&mut s, ROOT);
+        let task = tell(
+            &mut s,
+            CHAT_ACTOR,
+            "coordinator",
+            "TASK",
+            "chat:setuptestab12cd34",
+            TASK,
+        );
+        started(&mut s, &task);
+        tell(&mut s, ROOT, "human:board", "DONE", &task, &older);
+        assert_eq!(seen(&s, &task), Seen::Failed(Some(older)));
     }
 
     fn card(s: &mut State, by: &str) -> String {

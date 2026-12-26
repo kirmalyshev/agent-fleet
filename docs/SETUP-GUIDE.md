@@ -91,11 +91,15 @@ without asking first. Pass it only when they really said yes to that: the progra
 Without that yes, leave it out. `--agreed test-task` is their yes to the test: without it nothing is
 tested and nothing is spent on a test.
 
-The test takes some minutes, at most 10. It ends with a card in the board's **Inbox**: "Your fleet
+With the test, setup runs for some minutes, at most about 15 in all. Many AI programs end a command
+after a few minutes: let it run up to 15 minutes, or run it in the background. If it was cut off,
+run `agent-fleet setup --test`, which goes on with the same task.
+
+The test ends with a card in the board's **Inbox**: "Your fleet
 works. Did it get your project right?" Ask the person to press a button there; you never do. A test
 that did not pass says why, and the fleet keeps running. After what it names is done, run
 `agent-fleet setup --test`. A fleet that passed is not tested again, unless they ask: `--test --again`
-spends on their plan again.
+spends on their plan again. The same when a test that stands still is named by setup: ask first.
 
 If the project is not on GitHub, say that the fleet then has no pull requests and no checks: the
 agents push branches, and the work is merged with git. If they agree, add `--no-forge`; `OWNER/NAME`
@@ -132,7 +136,8 @@ Agree a short name with the person, then run setup with it:
 agent-fleet setup --instance <name> --session <name> --repo OWNER/NAME --checkout <folder> --program <program> --agreed work-without-asking
 ```
 
-The yes is asked for this fleet too: `--agreed` only after it, as in step 2.
+The yes is asked for this fleet too: `--agreed` only after it, as in step 2. `--agreed test-task`
+belongs to this command too, after their yes to the test.
 
 - Give the herdr session too. Without a session of its own, a second fleet gets no coordinator.
 - When another program or fleet has port 7710, add `--port 7711`.
