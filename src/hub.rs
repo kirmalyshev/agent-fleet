@@ -607,7 +607,7 @@ impl Hub {
             && !self.state.knows_agent(&m.to, e.ts)
             && !self
                 .store
-                .mentions(&m.to)
+                .mentions_after(&m.to, 0)
                 .map_err(|e| Reject::Internal(format!("{e:#}")))?
         {
             return Err(Reject::BadRequest(format!(
@@ -864,14 +864,40 @@ impl Hub {
         }
     }
 
-    /// The board's other human write (#1496): a `TASK` tell to whoever holds the
-    /// root-coordinator role. Its `ref` names the press, so the same press is one message: a
-    /// retry is found in the log, also after a restart or once the fold pruned the tell.
+    /// Whether any logged event holds `value`. `seen` is a search for it made outside the
+    /// lock: then only what was appended since is read here.
+    fn logged(&self, value: &str, seen: Option<&Searched>) -> Result<bool, Reject> {
+        let after = match seen.filter(|s| s.value == value) {
+            Some(s) if s.found => return Ok(true),
+            Some(s) => s.to,
+            None => 0,
+        };
+        self.store
+            .mentions_after(value, after)
+            .map_err(|e| Reject::Internal(format!("{e:#}")))
+    }
+
+    /// `give_after` with no search made: the whole log is read here.
+    #[cfg(test)]
     pub fn give(
         &mut self,
         text: &str,
         press: &str,
         now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Accepted, Reject> {
+        self.give_after(text, press, now, None)
+    }
+
+    /// The board's other human write (#1496): a `TASK` tell to whoever holds the
+    /// root-coordinator role. Its `ref` names the press, so the same press is one message: a
+    /// retry is found in the log, however old, also after a restart or once the fold pruned
+    /// the tell. `seen`: the search of the log made before the lock was taken.
+    pub fn give_after(
+        &mut self,
+        text: &str,
+        press: &str,
+        now: chrono::DateTime<chrono::Utc>,
+        seen: Option<&Searched>,
     ) -> Result<Accepted, Reject> {
         check_press(press)?;
         let reference = format!("{PRESS_REF}{press}");
@@ -886,8 +912,7 @@ impl Hub {
                 duplicate: true,
             });
         }
-        let internal = |e: anyhow::Error| Reject::Internal(format!("{e:#}"));
-        if self.store.mentions(&reference).map_err(internal)? {
+        if self.logged(&reference, seen)? {
             return Ok(Accepted {
                 id: String::new(),
                 duplicate: true,
@@ -1608,6 +1633,34 @@ const HOLD: chrono::Duration = chrono::Duration::seconds(5);
 
 /// How long the one who has an answer may leave it unread before it goes one higher (#1350).
 const HAND_ON: chrono::Duration = chrono::Duration::minutes(3);
+
+/// A search of the log made outside the hub lock (#2363): whether the log up to position `to`
+/// holds `value`. What was appended after `to` is for `Hub::logged` to read.
+pub struct Searched {
+    value: String,
+    to: i64,
+    found: bool,
+}
+
+impl Searched {
+    /// On a read-only twin of the log at `db`.
+    fn in_log(db: &Path, value: String) -> anyhow::Result<Self> {
+        let store = Store::open_readonly(db)?;
+        // The position first: a row appended during the search is read again, never missed.
+        let to = store.last_seq()?;
+        let found = store.mentions_after(&value, 0)?;
+        Ok(Self { value, to, found })
+    }
+}
+
+/// `Searched::in_log` off the runtime and the lock. `None` with no file to open (tests) or a
+/// read that failed: the search then runs under the lock.
+async fn search_outside(hub: &Shared, value: String) -> Option<Searched> {
+    let db = hub.lock().unwrap().db.clone()?;
+    tokio::task::spawn_blocking(move || Searched::in_log(&db, value).ok())
+        .await
+        .ok()?
+}
 
 /// The longest press id a page may send.
 const MAX_PRESS: usize = 64;
@@ -2965,9 +3018,14 @@ async fn post_task(
     Extension(scope): Extension<Scope>,
     Json(b): Json<TaskBody>,
 ) -> Response {
+    let seen = match operator_only(&scope).and_then(|()| check_press(&b.press)) {
+        Ok(()) => search_outside(&hub, format!("{PRESS_REF}{}", b.press)).await,
+        Err(_) => None,
+    };
     let mut hub = hub.lock().unwrap();
     let now = chrono::Utc::now();
-    match operator_only(&scope).and_then(|()| hub.give(&b.text, &b.press, now)) {
+    match operator_only(&scope).and_then(|()| hub.give_after(&b.text, &b.press, now, seen.as_ref()))
+    {
         Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate, "now": now })).into_response(),
         Err(r) => board_reject(r, now, json!({})),
     }
@@ -8411,6 +8469,65 @@ console.log("ok");
         assert_eq!(waits(&h), Value::Null);
         h.give(text, "p2", chrono::Utc::now()).unwrap();
         assert_eq!(waits(&h), "p2");
+    }
+
+    /// Serves `shared` with the token `tok`; returns the base URL.
+    async fn serve_on(shared: Shared) -> String {
+        let app = router_shared(shared, Tokens::new("tok".into()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    /// #2363: a press from the page is looked up outside the lock, the hub's own store never
+    /// reads the whole log for it, and it is still taken once: after a restart, once the fold
+    /// pruned its tell, and when it is appended between the search and the lock.
+    #[tokio::test]
+    async fn a_press_is_taken_once_without_reading_the_log_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("hub.db");
+        let root = "agent:h/s/root";
+        let open = || Hub::new(Store::open(&db).unwrap()).unwrap();
+        let mut h = open();
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        presence(&mut h, root, Some(AgentState::Idle));
+
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let base = serve_on(shared.clone()).await;
+        let press = |base: String| async move {
+            reqwest::Client::new()
+                .post(format!("{base}/board/task"))
+                .bearer_auth("tok")
+                .json(&json!({ "text": "do it", "press": "p1" }))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        assert_eq!(press(base.clone()).await["duplicate"], false);
+        assert_eq!(press(base).await["duplicate"], true);
+        assert_eq!(shared.lock().unwrap().store.scans.get(), 0);
+
+        // A restarted hub whose fold no longer holds the tell finds it in the log.
+        let mut h = open();
+        h.state.mail.clear();
+        let shared: Shared = Arc::new(Mutex::new(h));
+        let base = serve_on(shared.clone()).await;
+        assert_eq!(press(base).await["duplicate"], true);
+        assert_eq!(shared.lock().unwrap().store.scans.get(), 0);
+
+        // Appended after the search: the rows since are read under the lock.
+        let seen = Searched::in_log(&db, format!("{PRESS_REF}p2")).unwrap();
+        let mut h = shared.lock().unwrap();
+        let first = h.give("do it", "p2", chrono::Utc::now()).unwrap();
+        assert!(!first.duplicate);
+        h.state.mail.clear();
+        let again = h.give_after("do it", "p2", chrono::Utc::now(), Some(&seen));
+        assert!(again.unwrap().duplicate);
     }
 
     /// A task nothing rang for as long as `doctor` waits is said to be late.
