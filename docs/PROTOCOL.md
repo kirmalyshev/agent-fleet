@@ -542,7 +542,10 @@ asked or answered, a PR of a worker on it opens, merges or closes, and when it i
 
 ## Decisions
 
-A decision is an answered question, or what the person said in a chat. Nothing writes the four `State` keeps none of them, as it would grow for ever: `decisions::Book` reads them off
+A decision is an answered question, or what the person said in a chat. `agent-fleet goal decide` writes a note, `agent-fleet ask mark` an answer's mark, the board's presses
+the rest. The hub refuses with the reason what the book would not take, and answers a retried note
+with the id of the one that stands. A note whose `said` is not `chat` quotes that Start new text: its
+words stand in it, and its writer is who it went to or the coordinator. `State` keeps none of them, as it would grow for ever: `decisions::Book` reads them off
 the log, given each event after `State` folded it, and refuses what the tables below do not list.
 No goal is stored on an answer: it has that of its task when it is looked at.
 

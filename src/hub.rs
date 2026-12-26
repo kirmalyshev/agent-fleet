@@ -580,6 +580,12 @@ impl Hub {
         }
         self.refuses_start_text(&e)?;
         self.refuses_mark(&e)?;
+        if let Some(id) = self.refuses_note(&e)? {
+            return Ok(Accepted {
+                id,
+                duplicate: true,
+            });
+        }
         let raw_event = e.clone().into_event();
         if let Some(why) = self
             .state
@@ -877,12 +883,24 @@ impl Hub {
         }
     }
 
-    /// `goal.created` with `re` makes the words the person's own, so `re` has to be a text they
-    /// sent, and its writer the one it went to or the coordinator.
+    /// `goal.created` with `re` makes the words the person's own, so they have to stand in that
+    /// text.
     fn refuses_start_text(&self, e: &event::Envelope<Known>) -> Result<(), Reject> {
         let (Known::GoalCreated(goal), Some(re)) = (&e.body, &e.re) else {
             return Ok(());
         };
+        let words = [Some(goal.text.as_str()), goal.known.as_deref()];
+        self.refuses_quote(re, &e.actor.id, words.into_iter().flatten())
+    }
+
+    /// Words given as the person's from the text `re`: it has to be one they sent, `writer` the
+    /// one it went to or the coordinator, and the words stand in it.
+    fn refuses_quote<'a>(
+        &self,
+        re: &str,
+        writer: &str,
+        mut words: impl Iterator<Item = &'a str>,
+    ) -> Result<(), Reject> {
         let persons = |from: &str| from == event::BOARD_ACTOR || from == crate::state::OPERATOR;
         // Only a Start new text: the board sends other tells, which are the hub's words.
         let went_to = match self.state.mail.get(re) {
@@ -902,33 +920,50 @@ impl Hub {
                     })
             }
         };
-        let writer = e.actor.id.as_str();
         let coordinator = self.state.coordinator() == Some(writer);
         // Line breaks and runs of spaces are not words.
         let spaced = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         match went_to {
             Some((to, said)) if coordinator || self.state.recipient(&to) == Some(writer) => {
                 let said = spaced(&said);
-                let mut words = [Some(&goal.text), goal.known.as_ref()]
-                    .into_iter()
-                    .flatten();
                 if words.all(|w| said.contains(&spaced(w))) {
                     return Ok(());
                 }
                 Err(Reject::Conflict(format!(
-                    "the goal's words and --known must stand in {re} as the person wrote them: \
-                     quote them, or leave out --re and the goal waits for their yes"
+                    "the words must stand in {re} as the person wrote them: quote them, or \
+                     leave out --re"
                 )))
             }
             Some(_) => Err(Reject::Conflict(format!(
-                "{re} was not sent to you: the one it went to or the coordinator writes its goal"
+                "{re} was not sent to you: the one it went to or the coordinator writes from it"
             ))),
             None => Err(Reject::Conflict(format!(
-                "{re} is no text the person sent: leave out --re, and the goal waits for their yes"
+                "{re} is no text the person sent: leave out --re"
             ))),
         }
     }
 
+    /// `decision.noted` is not kept in the state: the decision book says whether it is taken.
+    /// The id of the note a retry stands for, where there is one.
+    fn refuses_note(&self, e: &event::Envelope<Known>) -> Result<Option<String>, Reject> {
+        let Known::DecisionNoted(d) = &e.body else {
+            return Ok(None);
+        };
+        let Some(book) = &self.book else {
+            return Err(Reject::Conflict("reading the log: try again".into()));
+        };
+        let taking = book
+            .takes_note(&self.state, &e.actor, &e.project, d)
+            .map_err(|why| Reject::Conflict(why.into()))?;
+        if let crate::state::decisions::Taking::Again(id) = taking {
+            return Ok(Some(id));
+        }
+        // From a chat the hub hears nothing; from a Start new text it has the words.
+        if d.said != "chat" {
+            self.refuses_quote(&d.said, &e.actor.id, std::iter::once(d.words.as_str()))?;
+        }
+        Ok(None)
+    }
     /// The board's human channel: the operator answers an open Inbox question, or changes an
     /// answer already given — the asker gets a fresh `msg.sent` that says it replaces the old
     /// one. Appends the doorbell to the asker and `ask.answered` naming it in one transaction,

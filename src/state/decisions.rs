@@ -160,6 +160,20 @@ impl Entry {
     }
 }
 
+/// What a note comes to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Taking {
+    /// Its writer sent the same words before: that note stands, and nothing is added.
+    Again(String),
+    New {
+        project: String,
+        /// The note it takes the place of.
+        corrects: Option<String>,
+        changes: Option<String>,
+        line: Option<String>,
+    },
+}
+
 /// The decisions of a log, by the id of the event that made each.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Book {
@@ -382,87 +396,127 @@ impl Book {
         );
     }
 
-    fn noted(&mut self, s: &State, e: &Event, d: &DecisionNoted) {
-        if e.actor.kind != ActorKind::Agent || d.words.trim().is_empty() {
-            return;
+    /// What a note `d` of `actor` in `project` comes to, or why it is not taken: what the fold
+    /// takes and what the hub refuses.
+    pub fn takes_note(
+        &self,
+        s: &State,
+        actor: &Actor,
+        project: &str,
+        d: &DecisionNoted,
+    ) -> Result<Taking, &'static str> {
+        if actor.kind != ActorKind::Agent || d.words.trim().is_empty() {
+            return Err("only an agent writes down what was said, and not nothing");
         }
         let goal = d.goal.as_ref().map(|g| s.goals.get(g));
         // Its project is its goal's; a goal nobody made is refused.
         let project = match goal {
-            None => e.project.clone(),
-            Some(Some(g)) => g.project.clone(),
-            Some(None) => return,
+            None => project,
+            Some(Some(g)) => g.project.as_str(),
+            Some(None) => return Err("there is no such goal"),
         };
         // The coordinator, or a lead for its own goals and projects.
-        let answers = |g: &Goal| g.answers().lead() == Some(e.actor.id.as_str());
+        let answers = |g: &Goal| g.answers().lead() == Some(actor.id.as_str());
         let own = match goal.flatten() {
             Some(g) => answers(g),
             None => (s.goals.values()).any(|g| g.project == project && answers(g)),
         };
-        if !(own || s.is_root(&e.actor.id)) {
-            return;
+        if !(own || s.is_root(&actor.id)) {
+            return Err("only the coordinator, or a lead for its own goals and projects");
         }
-        let writer = |entry: &Entry| s.current(&entry.by) == e.actor.id;
+        let writer = |entry: &Entry| s.current(&entry.by) == actor.id;
         let question = asked(&d.question);
         // The one it corrects is left out: a note may put right only what it changes.
-        let again = self.entries.iter().any(|(id, x)| {
+        let mut retried = None;
+        for (id, x) in &self.entries {
             let same = d.corrects.as_ref() != Some(id)
                 && x.words.trim() == d.words.trim()
                 && x.goal == d.goal
                 && self.project_of(s, x) == project;
+            if !same {
+                continue;
+            }
             let theirs = asked(&x.question);
-            same && match x.standing {
+            match x.standing {
                 // Struck words are refused from every agent: the way back is Undo. Leaving the
                 // question out does not get round it.
-                Standing::Struck { .. } => {
-                    theirs == question || theirs.is_none() || question.is_none()
+                Standing::Struck { .. }
+                    if theirs == question || theirs.is_none() || question.is_none() =>
+                {
+                    return Err("the operator struck these words out: Undo is the way back");
                 }
                 // A retry of the same writer.
-                Standing::Stands => {
-                    theirs == question && writer(x) && x.said.as_deref() == Some(d.said.as_str())
+                Standing::Stands
+                    if theirs == question
+                        && writer(x)
+                        && x.said.as_deref() == Some(d.said.as_str()) =>
+                {
+                    retried = Some(id.clone());
                 }
-                Standing::Corrected { .. } => false,
+                _ => {}
             }
-        });
-        if again {
-            return;
+        }
+        if let Some(id) = retried {
+            return Ok(Taking::Again(id));
         }
         let mut old = None;
         if let Some(id) = &d.corrects {
             let Some(entry) = self.entries.get(id).filter(|_| self.holds(id)) else {
-                return;
+                return Err("only a decision that holds can be corrected");
             };
-            let correct = StandingEvent::Correct { by: &e.id };
-            let next = entry.standing.next(correct, false, writer(entry));
-            let (Some(next), false) = (next, entry.kind == Kind::Answer) else {
-                return;
-            };
-            old = Some((id.clone(), next, entry.changes.clone(), entry.line.clone()));
+            // The id of the note is not known yet; the fold names it.
+            let correct = StandingEvent::Correct { by: "" };
+            if entry.kind == Kind::Answer
+                || entry.standing.next(correct, false, writer(entry)).is_none()
+            {
+                return Err("only the one who wrote a note corrects it, and no answer of a card");
+            }
+            old = Some((id.clone(), entry.changes.clone(), entry.line.clone()));
         }
         // The new one takes the place of the old: it changes what that one changed, unless it
         // names another, and then it is of that one's line.
-        let kept = old.as_ref().and_then(|(_, _, changes, _)| changes.clone());
+        let kept = old.as_ref().and_then(|(_, changes, _)| changes.clone());
         let changes = d.changes.clone().or_else(|| kept.clone());
         let mut line = old.as_ref().map(|(.., line)| line.clone());
         if let Some(target) = &changes
             && changes != kept
         {
             let Some(to) = self.entries.get(target) else {
-                return;
+                return Err("there is no decision to change by that id");
             };
             if d.corrects.as_ref() == Some(target)
                 || self.in_force(&to.line, d.corrects.as_deref()) != Some(target.as_str())
-                || to.whose() == Whose::Agent
-                || self.project_of(s, to) != project
             {
-                return;
+                return Err("only a decision that holds can be changed");
+            }
+            if to.whose() == Whose::Agent {
+                return Err("an answer of an agent is no decision of the operator");
+            }
+            if self.project_of(s, to) != project {
+                return Err("that decision is of another project");
             }
             line = Some(to.line.clone());
         }
-        if let Some((id, next, ..)) = old
-            && let Some(entry) = self.entries.get_mut(&id)
-        {
-            entry.standing = next;
+        Ok(Taking::New {
+            project: project.into(),
+            corrects: old.map(|o| o.0),
+            changes,
+            line,
+        })
+    }
+
+    fn noted(&mut self, s: &State, e: &Event, d: &DecisionNoted) {
+        let Ok(Taking::New {
+            project,
+            corrects,
+            changes,
+            line,
+        }) = self.takes_note(s, &e.actor, &e.project, d)
+        else {
+            return;
+        };
+        if let Some(entry) = corrects.and_then(|id| self.entries.get_mut(&id)) {
+            entry.standing = Standing::Corrected { by: e.id.clone() };
         }
         let order = self.entries.len();
         self.entries.insert(

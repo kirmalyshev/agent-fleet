@@ -606,3 +606,42 @@ fn an_answer_is_marked_and_the_person_settles_it() {
         "the operator has said which it is: only they change it"
     );
 }
+
+#[test]
+fn a_note_is_refused_with_the_reason_and_a_retry_gets_its_id() {
+    let mut h = hub();
+    let state = h.state.clone();
+    lead_says(&mut h, created(false));
+    h.take_book(state, Default::default(), None).unwrap();
+    let note = |words: &str, said: &str| {
+        Known::DecisionNoted(crate::event::DecisionNoted {
+            words: words.into(),
+            question: None,
+            goal: Some("goal:a".into()),
+            said: said.into(),
+            corrects: None,
+            changes: None,
+        })
+    };
+    let envelope = |body| {
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        Envelope::new(actor, "project:p", body)
+    };
+    let id = lead_says(&mut h, note("yes", "chat"));
+    let retry = h.refuses_note(&envelope(note("yes", "chat"))).unwrap();
+    assert_eq!(retry, Some(id.clone()));
+    let strike = json!({"do": "strike", "note": id});
+    press(&mut h, "p1", now(), strike).unwrap();
+    for (body, why) in [
+        (note("yes", "chat"), "Undo is the way back"),
+        (note("no", "nowhere"), "is no text the person sent"),
+    ] {
+        let Err(Reject::Conflict(refused)) = h.refuses_note(&envelope(body)) else {
+            panic!("taken");
+        };
+        assert!(refused.contains(why), "{refused}");
+    }
+}

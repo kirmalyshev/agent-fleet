@@ -9,6 +9,60 @@ use crate::state::{Asked, Goal, GoalPhase};
 use crate::*;
 
 /// `x` or `goal:x`.
+/// The goal, question and answer of `goal decide`.
+fn note(words: &[String], whole_project: bool) -> Result<(Option<String>, Option<String>, String)> {
+    let (goal, rest) = match (whole_project, words) {
+        (true, rest) => (None, rest),
+        (false, [goal, rest @ ..]) => (Some(goal_id(goal)), rest),
+        (false, []) => (None, words),
+    };
+    match rest {
+        [answer] => Ok((goal, None, answer.clone())),
+        [question, answer] => Ok((goal, Some(question.clone()), answer.clone())),
+        _ => bail!(
+            "goal decide <goal> [\"<question>\"] \"<answer>\", or with --whole-project no goal"
+        ),
+    }
+}
+
+async fn decide(
+    ctx: &Ctx,
+    (goal, question, answer): (Option<String>, Option<String>, String),
+    said: &str,
+    changes: Option<String>,
+    corrects: Option<String>,
+) -> Result<()> {
+    let me = ctx.me().await?;
+    let client = ctx.client()?;
+    // A goal's note is of the goal's project.
+    let project = match &goal {
+        None => ctx.cli.project.clone(),
+        Some(id) => {
+            let state = client.state().await.map_err(|err| {
+                anyhow::anyhow!("hub unreachable ({err}); a note is refused, not spooled")
+            })?;
+            let held = state.goals.get(id);
+            held.with_context(|| format!("no goal {id}"))?
+                .project
+                .clone()
+        }
+    };
+    let body = DecisionNoted {
+        words: crate::cli::chat::words_or_stdin(answer)?,
+        question,
+        goal,
+        said: said.into(),
+        corrects,
+        changes,
+    };
+    let e = Envelope::new(me, &project, Known::DecisionNoted(body));
+    match client.write_exclusive_id(&e).await? {
+        (true, id) => println!("written down already: {id}"),
+        (false, id) => println!("decision.noted {id}"),
+    }
+    Ok(())
+}
+
 pub(crate) fn goal_id(name: &str) -> String {
     match name.strip_prefix("goal:") {
         Some(_) => name.into(),
@@ -178,6 +232,18 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     let Cmd::Goal { cmd } = &ctx.cli.cmd else {
         unreachable!()
     };
+    if let GoalCmd::Decide {
+        words,
+        whole_project,
+        changes,
+        corrects,
+        re,
+    } = cmd
+    {
+        let note = note(words, *whole_project)?;
+        let said = re.as_deref().unwrap_or("chat");
+        return decide(ctx, note, said, changes.clone(), corrects.clone()).await;
+    }
     let me = ctx.me().await?;
     let client = ctx.client()?;
     let state = client.state().await.map_err(|err| {
@@ -186,6 +252,7 @@ pub(crate) async fn goal(ctx: &Ctx) -> Result<()> {
     // Where two events say it, the first the fold takes is written.
     let mut or = None;
     let (goal, body) = match cmd {
+        GoalCmd::Decide { .. } => unreachable!("answered above"),
         GoalCmd::Add {
             name,
             text,

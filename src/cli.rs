@@ -1178,6 +1178,26 @@ pub(crate) enum RepoCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum GoalCmd {
+    /// Write down what the person said in a chat: `<goal> ["<question>"] "<answer>"`. The
+    /// coordinator, or a lead for its own goals and projects. It is no approval.
+    Decide {
+        /// The goal, the question where one was asked, and what the person said. `-` for the
+        /// last reads it from the standard input.
+        #[arg(required = true, num_args = 1..=3)]
+        words: Vec<String>,
+        /// It holds for the whole project, not one goal: give no goal.
+        #[arg(long)]
+        whole_project: bool,
+        /// The earlier decision that no longer holds.
+        #[arg(long, value_name = "DECISION")]
+        changes: Option<String>,
+        /// Your own earlier note that this one puts right.
+        #[arg(long, value_name = "DECISION")]
+        corrects: Option<String>,
+        /// The Start new text's event id, where the words are quoted from it.
+        #[arg(long)]
+        re: Option<String>,
+    },
     /// Write down a goal: a lead, the coordinator or the person.
     Add {
         name: String,
