@@ -371,7 +371,8 @@ fn every_action_of_the_release_is_githubs_own_at_a_full_commit() {
 /// The call comes from a run dispatched on the tag: the text read is `main`'s all the same (#2221).
 #[test]
 fn a_release_reads_start_md_of_main_against_its_program() {
-    let call = job(&workflow("homebrew"), "start-commands");
+    let homebrew = workflow("homebrew");
+    let call = job(&homebrew, "start-commands");
     for line in [
         "if: ${{ !cancelled() && needs.homebrew.result == 'success' }}",
         "needs: [homebrew]",
