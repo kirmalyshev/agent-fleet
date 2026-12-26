@@ -63,6 +63,7 @@ mod pane_shell;
 mod platform;
 mod pr_lifecycle;
 mod presence;
+mod prices;
 mod program;
 mod proof;
 mod provider;
@@ -1074,7 +1075,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if *tokens {
                 let state = client.state().await?;
                 let days = since.map_or(14, |s| s.unsigned_abs().div_ceil(86_400));
-                let v = tokens::report::report(&state, chrono::Utc::now().date_naive(), days);
+                let own = match fleet_config::machine_dir(&ctx.cli.instance) {
+                    Some(dir) => fleet_config::prices_override(&dir)?,
+                    None => None,
+                };
+                let prices = prices::Table::load(own)?;
+                let today = chrono::Utc::now().date_naive();
+                let v = tokens::report::report(&state, today, days, Some(&prices));
                 if *json {
                     println!("{}", serde_json::to_string_pretty(&v)?);
                 } else {

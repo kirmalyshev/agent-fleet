@@ -40,11 +40,11 @@ fn says(instance: &str, host: &str) -> [String; 4] {
     ]
 }
 
-/// The line that tells the person which chat it is, by what T3 Code's list shows. Both parts are
-/// foreign text: nothing hidden, no link, cut short, and behind a quote sign, so that no title
+/// Which chat it is, by what T3 Code's list shows: the start of its line on the card. Both parts
+/// are foreign text: nothing hidden, no link, cut short, and behind a quote sign, so that no title
 /// stands as a line of the card's own. `--take` does not look at it: a chat may be renamed.
 fn called(chat: &Chat) -> String {
-    let shown = |text: &str| {
+    let shown = |text: &str, most: usize| {
         let plain: String = text
             .chars()
             .map(|c| match crate::state::is_hidden_char(c) {
@@ -53,24 +53,28 @@ fn called(chat: &Chat) -> String {
             })
             .collect();
         let unlinked = plain.replace("://", ": //").replace('#', "# ");
-        unlinked.chars().take(80).collect::<String>()
+        unlinked.chars().take(most).collect::<String>()
     };
-    let title = chat.title.as_deref().map_or("(no title)".into(), shown);
+    let title = chat.title.as_deref();
+    let title = title.map_or("(no title)".into(), |t| shown(t, 60));
     let folder = chat.folder.as_deref().map(Path::new);
     let folder = folder.and_then(|f| f.file_name()).and_then(|f| f.to_str());
     format!(
         "\"{title}\" in {}",
-        folder.map_or("no folder".into(), shown)
+        folder.map_or("no folder".into(), |f| shown(f, 40))
     )
 }
 
-/// How the chat `name` stands on the card: what T3 Code says it asks before doing, never a guess.
+/// The end of a chat's line on the card, which `--take` looks for: its name, and what T3 Code says
+/// it asks before doing, never a guess.
 fn way(name: &str, mode: Option<&str>) -> String {
     let way = match mode {
         Some("approval-required") => "asks before commands".into(),
         Some("full-access") => "full access".into(),
-        Some(other) => format!("not known (T3 Code says {other:?})"),
-        None => "not known".into(),
+        Some(other) => {
+            format!("access not known (T3 Code says {other:?}): it may run commands without asking")
+        }
+        None => "access not known: it may run commands without asking".into(),
     };
     format!("its name in the fleet: {name}, {way}")
 }
@@ -118,12 +122,12 @@ fn parse(chat: &str) -> Result<Line<'_>> {
     })
 }
 
-/// The card that asks the person about `chats`: what they read first (for each which it is and
-/// its way, then `says`), and last the lines `--take` looks for.
+/// The card that asks the person about `chats`: what they read first (a line for each chat, then
+/// `says`), and last the lines `--take` looks for.
 fn card(chats: &[(Line, String, String)], says: &[String]) -> AskRaised {
     let context: Vec<String> = chats
         .iter()
-        .flat_map(|(_, called, way)| [called.clone(), way.clone()])
+        .map(|(_, called, way)| format!("{called}, {way}"))
         .chain(says.iter().cloned())
         .chain(["For the program, nothing to read:".into()])
         .chain(chats.iter().map(|(line, ..)| line.text()))
@@ -230,7 +234,12 @@ fn vet<'a>(
     let (fleet, file) = crate::fleet_config::load_in(Path::new(&folder), machine.as_deref())
         .context("the profile cannot be checked")?;
     if !fleet.profiles.contains_key(profile) {
-        bail!("{} has no profile {profile:?}", file.display());
+        let has: Vec<_> = fleet.profiles.keys().map(String::as_str).collect();
+        let has = has.join(", ");
+        bail!(
+            "{} has no profile {profile:?}; it has: {has}",
+            file.display()
+        );
     }
     Ok(Vetted {
         chat,
@@ -278,7 +287,7 @@ pub(crate) async fn propose(
 
 /// Whether the person said yes to `line` on `card`. Only their own answer to the newest card
 /// that names the chat counts: not an agent's, not words written down on a withdrawn card.
-fn said_yes(s: &State, card: &str, line: &Line, must: &[String]) -> Result<()> {
+fn said_yes(s: &State, card: &str, line: &Line, says: &[String], way: &str) -> Result<()> {
     let text = line.text();
     let Some(AskState::Answered(a)) = s.asks.get(card) else {
         bail!("card {card} is not answered");
@@ -293,15 +302,19 @@ fn said_yes(s: &State, card: &str, line: &Line, must: &[String]) -> Result<()> {
         let context = ask.context.clone().unwrap_or_default();
         format!("{}\n{context}", ask.question)
     };
-    let holds = |want: &str| {
-        lines(&a.ask)
-            .lines()
-            .any(|l| l.trim().trim_start_matches("- ") == want)
-    };
+    let text_of = lines(&a.ask);
+    let on_card = text_of.lines().map(|l| l.trim().trim_start_matches("- "));
+    let holds = |want: &str| on_card.clone().any(|l| l == want);
     if !holds(&text) {
         bail!("card {card} does not hold this line:\n{text}");
     }
-    if let Some(missing) = must.iter().find(|m| !holds(m)) {
+    // A chat's line is its title, which may change, and then `way`.
+    let end = format!(", {way}");
+    let named = on_card
+        .clone()
+        .any(|l| l.starts_with('"') && l.ends_with(&end));
+    let missing = says.iter().map(String::as_str).find(|m| !holds(m));
+    if let Some(missing) = missing.or((!named).then_some(way)) {
         bail!("card {card} does not say this, so propose anew with --propose:\n{missing}");
     }
     let chat = format!("take {} ", line.id);
@@ -405,9 +418,9 @@ pub(crate) async fn take(ctx: &Ctx, change: &FoundChange) -> Result<()> {
         folder,
     } = vet(ctx, &s, &chats, procs.as_ref(), session, &line)?;
     // The yes holds for the chat as the card said it: one that now asks for less is asked again.
-    let mut must = says(&ctx.cli.instance, &here).to_vec();
-    must.push(way(&name, chat.mode.as_deref()));
-    said_yes(&s, &card, &line, &must)?;
+    let says = says(&ctx.cli.instance, &here);
+    let way = way(&name, chat.mode.as_deref());
+    said_yes(&s, &card, &line, &says, &way)?;
     let entry = Taken {
         name: name.clone(),
         session,
