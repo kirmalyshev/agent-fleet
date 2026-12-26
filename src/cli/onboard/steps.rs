@@ -282,7 +282,19 @@ fn run_own(ctx: &Ctx, cwd: &Path, socket: Option<&Path>, args: &[&str]) -> Resul
 
 /// The `herdr` CLI for `session`, whatever pane this runs in.
 fn herdr_cli(session: &str) -> Command {
-    let mut c = Command::new("herdr");
+    herdr_cli_in(Vec::new(), session)
+}
+
+/// `herdr_cli`, run through `wrap`, a command that runs what follows it.
+fn herdr_cli_in(wrap: Vec<String>, session: &str) -> Command {
+    let mut c = match wrap.split_first() {
+        Some((first, rest)) => {
+            let mut c = Command::new(first);
+            c.args(rest).arg("herdr");
+            c
+        }
+        None => Command::new("herdr"),
+    };
     c.env_remove("HERDR_SOCKET_PATH")
         .env_remove("HERDR_SESSION")
         .stdin(Stdio::null());
@@ -344,7 +356,8 @@ async fn herdr_server(session: &str, made: &mut Made, data_dir: &Path) -> Result
         return Ok(socket);
     }
     use std::os::unix::process::CommandExt;
-    let child = herdr_cli(session)
+    // Outside the scope of a limited agent's command, when this is one (#2216).
+    let child = herdr_cli_in(crate::limits::start_outside(Some(data_dir)), session)
         .arg("server")
         .stdout(Stdio::null())
         .stderr(Stdio::null())

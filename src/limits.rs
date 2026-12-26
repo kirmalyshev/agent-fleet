@@ -16,6 +16,9 @@ use serde::Deserialize;
 
 use crate::platform::{GroupLimits, groups};
 
+mod outside;
+pub(crate) use outside::{DEV_SERVICE, leave, start_outside};
+
 const GB: u64 = 1 << 30;
 const MB: u64 = 1 << 20;
 /// Each the smaller of a size and a share of the machine's memory.
@@ -486,22 +489,27 @@ pub(crate) fn gate() -> Option<Gate> {
 /// `wrap` tried with `true` first: a wrap that cannot start would fail the gate as if its
 /// script had, which is a verdict on the code.
 fn wrapped(wrap: Vec<String>, ended: Box<dyn Fn() -> u64 + Send + Sync>) -> Option<Gate> {
+    match tries(&wrap) {
+        Ok(()) => Some(Gate { wrap, ended }),
+        Err(why) => {
+            eprintln!("agent-fleet: the merge gate runs with no limit: {why}");
+            None
+        }
+    }
+}
+
+/// `wrap` run with `true` behind it; `Err` says why it cannot start anything.
+fn tries(wrap: &[String]) -> Result<(), String> {
     let tried = std::process::Command::new("timeout")
         .arg("10")
-        .args(&wrap)
+        .args(wrap)
         .arg("true")
         .stdin(std::process::Stdio::null())
         .output();
     match tried {
-        Ok(out) if out.status.success() => Some(Gate { wrap, ended }),
-        other => {
-            let why = other.map_or_else(
-                |e| e.to_string(),
-                |o| String::from_utf8_lossy(&o.stderr).trim().to_string(),
-            );
-            eprintln!("agent-fleet: the merge gate runs with no limit: {why}");
-            None
-        }
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(String::from_utf8_lossy(&out.stderr).trim().to_string()),
+        Err(e) => Err(e.to_string()),
     }
 }
 

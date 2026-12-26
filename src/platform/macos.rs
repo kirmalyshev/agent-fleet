@@ -283,6 +283,18 @@ pub(crate) mod groups {
         bail!(NONE)
     }
 
+    pub(crate) fn in_command_scope() -> bool {
+        false
+    }
+
+    pub(crate) fn leave_command_scope(_scope: &str) -> Result<()> {
+        bail!(NONE)
+    }
+
+    pub(crate) fn scope_outside() -> Vec<String> {
+        Vec::new()
+    }
+
     pub(crate) fn scope_in(_group: &str) -> Vec<String> {
         Vec::new()
     }

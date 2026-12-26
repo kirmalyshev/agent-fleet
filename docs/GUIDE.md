@@ -910,8 +910,10 @@ no limit, and `setup` and `doctor` say so.
 What is not covered:
 
 - commands of programs other than Claude Code, and the agent's program itself;
-- a multiplexer, hub or host that an agent's command starts itself: it is in that command's scope,
-  under its cap, and ends with it (a later change moves these out);
+- a server an agent starts by hand (a plain `tmux`, `herdr server`, a web server of its own): it
+  is in that command's scope, under its cap, and ends with it. The fleet's own are moved out: a
+  hub, a host, and a herdr or tmux server `agent-fleet` starts. A scratch hub or host
+  (`agent-fleet dev up`, a data dir in `/tmp`) stays inside;
 - containers an agent starts, which the container daemon runs;
 - what a command leaves running (`setsid`, `&`) stays in its scope and ends when the service
   manager restarts;

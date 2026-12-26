@@ -350,7 +350,23 @@ impl Tmux {
     /// its last session). Started inside a tree, it would sit there as a stray the orphan scan
     /// could offer to kill, and every fleet pane with it. Each window gets its own `-c`.
     fn command(&self, args: &[&str]) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new("tmux");
+        // The first `new-session` starts the server: outside the scope of a limited agent's
+        // command, when this is one (#2216). A server that runs already stays where it is.
+        let wrap = match args.first() {
+            Some(&"new-session") => {
+                let tmp = std::env::var_os("TMUX_TMPDIR").map(std::path::PathBuf::from);
+                crate::limits::start_outside(tmp.as_deref())
+            }
+            _ => Vec::new(),
+        };
+        let mut cmd = match wrap.split_first() {
+            Some((first, rest)) => {
+                let mut c = tokio::process::Command::new(first);
+                c.args(rest).arg("tmux");
+                c
+            }
+            None => tokio::process::Command::new("tmux"),
+        };
         for k in scrubbed(std::env::vars_os().map(|(k, _)| k)) {
             cmd.env_remove(k);
         }
