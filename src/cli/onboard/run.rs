@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::lock;
 
+use super::shift::{self, At, Shift};
+
 /// What a person can say yes to (`setup --agreed`). The program knows it only from whoever passes
 /// the flag: it cannot prove that a person said it.
 #[derive(Clone, Copy, Debug, PartialEq, clap::ValueEnum)]
@@ -214,6 +216,9 @@ pub(crate) struct Record {
     pub settings: Vec<Wrote>,
     #[serde(default)]
     pub services: Services,
+    /// Where the move between panes and services stands; [`shift::unrecorded`] without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shift: Option<Shift>,
     /// What a later binary added: kept through a save.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
@@ -262,6 +267,67 @@ impl Record {
         self.run = run;
         true
     }
+}
+
+impl Record {
+    fn shift_now(&self) -> Shift {
+        // tmux's unit alone is what `--remove` leaves beside a fleet's windows: no services.
+        let has = self.services.units.iter().any(|w| {
+            let file = w.file.to_string_lossy();
+            file.ends_with("-hub.service") || file.ends_with("-host.service")
+        });
+        self.shift.unwrap_or_else(|| shift::unrecorded(has))
+    }
+}
+
+/// Where the move stands.
+pub(super) fn stands(data_dir: &Path) -> Result<At> {
+    Ok(Record::load(data_dir)?.shift_now().at)
+}
+
+/// The lock of the move, held by one `setup` from its first write to its last.
+pub(super) fn move_lock(data_dir: &Path) -> Result<lock::Held> {
+    let file = data_dir.join("setup-move.lock");
+    let Some(held) = lock::try_lock(&file)? else {
+        let who = std::fs::read_to_string(&file).unwrap_or_default();
+        anyhow::bail!(
+            "another `agent-fleet setup` (process {}) is at work on this fleet: wait for it",
+            who.trim()
+        );
+    };
+    std::fs::write(&file, std::process::id().to_string())
+        .with_context(|| format!("write {}", file.display()))?;
+    Ok(held)
+}
+
+/// Takes the move over for this run: its attempt, which every write of it names.
+pub(super) fn take_over(data_dir: &Path) -> Result<u32> {
+    Record::change(data_dir, |r| {
+        let now = r.shift_now();
+        let attempt = now.attempt.saturating_add(1);
+        r.shift = shift::next(now, shift::Event::Start { attempt });
+        attempt
+    })
+}
+
+/// Writes down the state whose work starts now; refused where the table does not list it.
+pub(super) fn enter(data_dir: &Path, attempt: u32, at: At) -> Result<()> {
+    Record::change(data_dir, |r| {
+        let now = r.shift_now();
+        let next = shift::next(now, shift::Event::Enter { attempt, at });
+        r.shift = next.or(r.shift);
+        next.map(drop).with_context(|| {
+            format!(
+                "the move stands at {:?} and takes no step to {at:?}",
+                now.at
+            )
+        })
+    })?
+}
+
+/// Ends a removal: nothing of a move is left on record.
+pub(super) fn forget_shift(data_dir: &Path) -> Result<()> {
+    Record::change(data_dir, |r| r.shift = None)
 }
 
 pub(super) fn services(data_dir: &Path) -> Result<Services> {
@@ -401,6 +467,46 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fleet set up with services from the start has no value: it stands at `Services`, so no
+    /// run starts a second hub. tmux's unit left by a `--remove` is no service of the fleet's.
+    #[test]
+    fn a_record_with_units_and_no_state_stands_at_services() {
+        for (units, at) in [
+            (
+                vec!["agent-fleet-hub.service", "agent-fleet-host.service"],
+                At::Services,
+            ),
+            (vec!["agent-fleet-tmux.service"], At::Panes),
+            (vec![], At::Panes),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let units: Vec<_> = units
+                .iter()
+                .map(|u| serde_json::json!({ "file": format!("/u/{u}"), "blake2s": "0" }))
+                .collect();
+            let record = serde_json::json!({ "services": { "units": units, "path": "/bin" } });
+            std::fs::write(file(dir.path()), record.to_string()).unwrap();
+            assert_eq!(stands(dir.path()).unwrap(), at);
+        }
+    }
+
+    #[test]
+    fn one_run_moves_at_a_time_and_an_older_one_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = move_lock(dir.path()).unwrap();
+        let why = move_lock(dir.path()).err().unwrap().to_string();
+        assert!(why.contains(&std::process::id().to_string()), "{why}");
+        drop(held);
+        let _held = move_lock(dir.path()).unwrap();
+        let old = take_over(dir.path()).unwrap();
+        let new = take_over(dir.path()).unwrap();
+        assert!(enter(dir.path(), old, At::Written).is_err());
+        enter(dir.path(), new, At::Removing).unwrap();
+        assert_eq!(stands(dir.path()).unwrap(), At::Removing);
+        forget_shift(dir.path()).unwrap();
+        assert_eq!(stands(dir.path()).unwrap(), At::Panes);
+    }
 
     const STEPS: [Step; 8] = [
         Step::Looking,

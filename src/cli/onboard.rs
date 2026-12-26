@@ -22,6 +22,9 @@ mod board;
 mod made;
 mod run;
 mod session;
+// Until the move is wired, on this branch: the states of its steps are made by tests only.
+#[cfg_attr(not(test), expect(dead_code))]
+mod shift;
 mod steps;
 mod stop;
 mod units;

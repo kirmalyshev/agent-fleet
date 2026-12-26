@@ -62,8 +62,13 @@ fn away(active: &str) -> Away {
 
 /// One value of the unit `name`, as `systemctl show` gives it; empty when it gives none.
 pub(crate) async fn property(name: &str, key: &str) -> String {
+    show(name, &["-p", key, "--value"]).await
+}
+
+async fn show(name: &str, what: &[&str]) -> String {
     let mut c = tokio::process::Command::new("systemctl");
-    c.args(["--user", "show", name, "-p", key, "--value"])
+    c.args(["--user", "show", name])
+        .args(what)
         .kill_on_drop(true);
     match tokio::time::timeout(Duration::from_secs(10), c.output()).await {
         Ok(Ok(o)) => String::from_utf8_lossy(&o.stdout).trim().to_string(),
@@ -71,8 +76,67 @@ pub(crate) async fn property(name: &str, key: &str) -> String {
     }
 }
 
-pub(crate) async fn ask(name: &str) -> Away {
-    away(&property(name, "ActiveState").await)
+/// What `systemctl show` says of a unit whose server does not answer.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Says {
+    pub active: String,
+    pub result: String,
+    pub enabled: String,
+}
+
+/// Starts in a row that brought no server, after which a skipped unit counts as down.
+pub(crate) const SKIPPED_STARTS: u32 = 3;
+
+/// Whether a start would bring the server: the unit's start condition refused the last one, as a
+/// server beside it answered then, and the unit is still to start with the computer. One that
+/// somebody stopped says `success` and stays stopped.
+pub(crate) fn due(says: &Says, starts: u32) -> bool {
+    says.active == "inactive"
+        && says.result == "exec-condition"
+        && says.enabled == "enabled"
+        && starts < SKIPPED_STARTS
+}
+
+/// What the unit says after the host started it `starts` times in a row.
+pub(crate) fn answer(says: &Says, starts: u32) -> Away {
+    match due(says, starts) {
+        true => Away::OnItsWay,
+        false => away(&says.active),
+    }
+}
+
+/// One call, so the three are of one moment; all empty when there is no answer.
+pub(crate) async fn ask(name: &str) -> Says {
+    read(&show(name, &["-p", "ActiveState,Result,UnitFileState"]).await)
+}
+
+/// `Key=value` lines, by name: `systemctl` does not keep the order it was asked in.
+fn read(shown: &str) -> Says {
+    let of = |key: &str| {
+        let line = shown
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='));
+        line.unwrap_or_default().to_string()
+    };
+    Says {
+        active: of("ActiveState"),
+        result: of("Result"),
+        enabled: of("UnitFileState"),
+    }
+}
+
+/// Starts the unit `name`; one that runs is left as it is.
+pub(crate) async fn start(name: &str) -> Result<()> {
+    let mut c = tokio::process::Command::new("systemctl");
+    c.args(["--user", "start", name]).kill_on_drop(true);
+    // Longer than the unit's own wait for its server, and no more: a host pass waits here.
+    let out = tokio::time::timeout(Duration::from_secs(15), c.output())
+        .await
+        .context("no answer")??;
+    if !out.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
 }
 
 /// Why no agent can be started while the unit `name` has no server, and what to do.
@@ -81,8 +145,8 @@ pub(crate) fn words(name: &str, away: Away) -> String {
         return format!("tmux's service {name} is starting its server: try again in a moment");
     }
     format!(
-        "tmux's service {name} is not running, so no agent can be started: `journalctl --user -u \
-         {name}` says why; then run `systemctl --user reset-failed {name}` and `systemctl --user \
+        "tmux's service {name} is not running (stopped, given up after faults, or refused by its \
+         start check), so no agent can be started: `journalctl --user -u {name}` says why; then run `systemctl --user reset-failed {name}` and `systemctl --user \
          start {name}`"
     )
 }
@@ -151,6 +215,59 @@ mod tests {
         for call in ["StopUnit", "RestartUnit", "KillUnit"] {
             assert!(!slices.contains(call), "{call}");
         }
+        let here = include_str!("service_unit.rs");
+        let here = here.split("#[cfg(test)]\nmod tests").next().unwrap();
+        for verb in [
+            "restart",
+            "try-restart",
+            "reload-or-restart",
+            "stop",
+            "kill",
+        ] {
+            assert!(!here.contains(&format!("\"{verb}\"")), "{verb}");
+        }
+    }
+
+    fn says(active: &str, result: &str, enabled: &str) -> Says {
+        Says {
+            active: active.into(),
+            result: result.into(),
+            enabled: enabled.into(),
+        }
+    }
+
+    /// Only a skipped start is taken up again, and not for ever.
+    #[test]
+    fn a_skipped_unit_is_started_a_few_times_and_then_is_down() {
+        let skipped = says("inactive", "exec-condition", "enabled");
+        for starts in 0..SKIPPED_STARTS {
+            assert!(due(&skipped, starts));
+            assert_eq!(answer(&skipped, starts), Away::OnItsWay);
+        }
+        assert!(!due(&skipped, SKIPPED_STARTS));
+        assert_eq!(answer(&skipped, SKIPPED_STARTS), Away::Down);
+    }
+
+    #[test]
+    fn a_unit_stopped_by_hand_or_switched_off_is_never_started() {
+        for left in [
+            says("inactive", "success", "enabled"),
+            says("inactive", "exec-condition", "disabled"),
+            says("inactive", "exec-condition", "masked"),
+            says("failed", "signal", "enabled"),
+        ] {
+            assert!(!due(&left, 0), "{left:?}");
+            assert_eq!(answer(&left, 0), Away::Down, "{left:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_unit_says_is_read_by_name_whatever_the_order() {
+        let got = read("ActiveState=inactive\nUnitFileState=enabled\nResult=exec-condition\n");
+        assert_eq!(got.active, "inactive");
+        assert_eq!(got.result, "exec-condition");
+        assert_eq!(got.enabled, "enabled");
+        assert_eq!(read("").active, "");
     }
 
     #[test]

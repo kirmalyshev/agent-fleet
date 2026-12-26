@@ -67,6 +67,10 @@ async fn requests_loop(host: Arc<Host>) {
             }
         };
         let (state, events) = (&view.state, &view.events);
+        // Ahead of spawning: a spawn waits while the unit is on its way.
+        if let Some(line) = host.cfg.mux.start_skipped_unit().await {
+            eprintln!("agent-fleet host: {line}");
+        }
         crate::spawn::serve(&host, state, events, &mut spawns_seen).await;
         crate::retire::serve(&host, &mut retire_served).await;
         crate::leftovers::serve_giveups(&host, &mut giveups_taken).await;

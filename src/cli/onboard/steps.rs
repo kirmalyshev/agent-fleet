@@ -10,8 +10,13 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::json;
 
+// Until the move is wired, on this branch: its decisions are asked by tests only.
+#[cfg_attr(not(test), expect(dead_code))]
+mod migrate;
+
 use super::made::{Made, MadePane, Proven, Role, Stands, close, read, reusable, stands};
 use super::run::{self, Agreed, Journal, Step};
+use super::shift::At;
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
 use super::{ASK_LIMIT, Found, Line, board, good, local, named, note, service, session};
@@ -1204,6 +1209,12 @@ async fn steps(
     // Before anything starts: the file may name another multiplexer than the usual one.
     let kind = multiplexer_of(dir)?;
     let before = Made::load(&ctx.paths.dir)?;
+    if run::stands(&ctx.paths.dir)? == At::Removing {
+        return Err(Halt::failed(
+            "`setup --remove` was begun and not finished; nothing was started",
+            "run `agent-fleet setup --remove` again",
+        ));
+    }
     if before.mux.is_some_and(|was| was != kind) && !before.panes.is_empty() {
         return Err(Halt::failed(
             "fleet.toml names another multiplexer than the one setup's panes are in",
@@ -1425,6 +1436,15 @@ async fn refuse_with_agents(ctx: &Ctx, ours: bool) -> Result<()> {
     Ok(())
 }
 
+/// Takes the lock of the move and writes down that everything is being taken away, so that a
+/// removal broken off is never finished as a running fleet.
+fn removing(data_dir: &Path) -> Result<crate::lock::Held> {
+    let held = run::move_lock(data_dir)?;
+    let attempt = run::take_over(data_dir)?;
+    run::enter(data_dir, attempt, At::Removing)?;
+    Ok(held)
+}
+
 /// `agent-fleet setup --remove`.
 pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     let mut made = Made::load(&ctx.paths.dir)?;
@@ -1440,7 +1460,9 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             println!("setup made no pane or server here: nothing to take away.");
         } else {
             refuse_with_agents(&ctx, false).await?;
+            let _moving = removing(&ctx.paths.dir)?;
             units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
+            run::forget_shift(&ctx.paths.dir)?;
         }
         stays();
         return Ok(());
@@ -1491,6 +1513,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
             std::process::exit(1);
         }
     }
+    let _moving = removing(&ctx.paths.dir)?;
     // The coordinator first and the hub last: each can still report its end.
     let mut panes = made.panes.clone();
     panes.sort_by_key(|p| match p.role {
@@ -1560,6 +1583,7 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
     }
     made.save(&ctx.paths.dir)?;
     units::remove(&ctx.paths.dir, &ctx.cli.instance, say)?;
+    run::forget_shift(&ctx.paths.dir)?;
     board::forget(&ctx.paths.dir);
     stays();
     Ok(())

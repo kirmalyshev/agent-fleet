@@ -296,6 +296,8 @@ pub struct Tmux {
     session: String,
     /// The fleet instance its panes' `agent-fleet` talks to (`spawn::pane_identity`).
     pub(crate) instance: String,
+    /// Starts of the skipped unit since its server last answered.
+    unit_starts: AtomicU32,
     /// The server's pid as the last listing gave it; 0 while there is none.
     server: AtomicU32,
     feed: OnceLock<watch::Sender<Shot>>,
@@ -325,6 +327,7 @@ impl Tmux {
             socket: format!("agent-fleet-{instance}"),
             session: session.to_string(),
             instance: instance.to_string(),
+            unit_starts: AtomicU32::new(0),
             server: AtomicU32::new(0),
             #[cfg(test)]
             after_rows: AtomicU64::new(0),
@@ -344,6 +347,12 @@ impl Tmux {
         self.unit = file.to_path_buf();
         self.unit_says = std::sync::Mutex::new(Some(says));
         self
+    }
+
+    /// This server as if there were no unit: none of its commands leaves the server to one, and
+    /// none is started.
+    pub(crate) fn leave_unit(&mut self) {
+        self.unit = std::path::PathBuf::new();
     }
 
     /// The name of its server, as `-L` takes it.
@@ -505,21 +514,51 @@ impl Tmux {
     /// The unit's name and word while its server does not answer; `None`: it answers, or there
     /// is no unit, and then a window starts a server.
     pub(crate) async fn away(&self) -> Option<(String, crate::service_unit::Away)> {
-        if !crate::service_unit::made(&self.unit) {
-            return None;
-        }
-        // Any other fault is the window's to report.
-        let none = self.server().await.err()?.is::<NotTaken>();
-        let name = self.unit.file_name()?.to_string_lossy().into_owned();
-        if !none {
-            return None;
-        }
+        let name = self.unit_without_server().await?;
         #[cfg(test)]
         if let Some(says) = *self.unit_says.lock().unwrap() {
             return Some((name, says));
         }
         let says = crate::service_unit::ask(&name).await;
-        Some((name, says))
+        let starts = self.unit_starts.load(Ordering::Relaxed);
+        Some((name, crate::service_unit::answer(&says, starts)))
+    }
+
+    /// The unit's name, while there is a unit and its server does not answer.
+    async fn unit_without_server(&self) -> Option<String> {
+        if !crate::service_unit::made(&self.unit) {
+            return None;
+        }
+        match self.server().await {
+            Ok(_) => {
+                self.unit_starts.store(0, Ordering::Relaxed);
+                return None;
+            }
+            // Any other fault is the window's to report.
+            Err(e) if !e.is::<NotTaken>() => return None,
+            Err(_) => {}
+        }
+        Some(self.unit.file_name()?.to_string_lossy().into_owned())
+    }
+
+    /// Starts the unit whose start was skipped, now that no server answers; says what it did.
+    /// The one place that does: [`Tmux::away`] only asks.
+    pub(crate) async fn start_skipped_unit(&self) -> Option<String> {
+        use crate::service_unit as unit;
+        let name = self.unit_without_server().await?;
+        let starts = self.unit_starts.load(Ordering::Relaxed);
+        if !unit::due(&unit::ask(&name).await, starts) {
+            return None;
+        }
+        self.unit_starts.store(starts + 1, Ordering::Relaxed);
+        let mut said = match unit::start(&name).await {
+            Ok(()) => format!("started {name}: its start was skipped, and its server is gone"),
+            Err(e) => format!("{name} could not be started: {e:#}"),
+        };
+        if starts + 1 == unit::SKIPPED_STARTS {
+            said.push_str("; no more tries until a server answers");
+        }
+        Some(said)
     }
 
     /// The pid of a server that answers beside its unit, which did not start it.
@@ -1394,6 +1433,26 @@ mod tests {
         assert!(!no_start(), "not setup's");
         std::fs::write(&file, format!("{}\n[Unit]\n", crate::service_unit::MARK)).unwrap();
         assert!(no_start());
+    }
+
+    /// A scratch host has the instance's name and a tmux of its own: the unit is not its own.
+    #[tokio::test]
+    async fn a_scratch_port_leaves_the_unit_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("unit");
+        std::fs::write(&file, crate::service_unit::MARK).unwrap();
+        let instance = format!("t{}-scratch", std::process::id());
+        let t = Tmux::new(&instance, "s").unwrap();
+        let t = t.under_unit(&file, crate::service_unit::Away::Down);
+        let port = crate::mux::Mux::Tmux(std::sync::Arc::new(t)).without_units();
+        let crate::mux::Mux::Tmux(t) = &port else {
+            panic!("tmux");
+        };
+        let cmd = t.command(&["new-session"]);
+        assert!(!cmd.as_std().get_args().any(|a| a == "-N"));
+        let port = port.with_seat(dir.path(), "s", "i");
+        assert_eq!(port.server_away().await, None);
+        assert_eq!(port.start_skipped_unit().await, None);
     }
 
     #[test]

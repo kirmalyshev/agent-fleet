@@ -722,22 +722,25 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 // Agents' scratch folders too: not beside a live agent's of the same name.
                 tmpdir::keep_inside(&ctx.paths.dir);
             }
+            let mut port = mux::for_host(
+                kind,
+                herdr_socket.clone(),
+                &ctx.cli.instance,
+                &session,
+                match (&config_dir, kind) {
+                    (Some(d), crate::fleet_config::MuxKind::T3Code) => {
+                        mux::t3_settings(d, &ctx.paths.dir)?
+                    }
+                    _ => None,
+                },
+            )?;
+            if scratch.is_some() {
+                port = port.without_units();
+            }
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
-                mux: mux::for_host(
-                    kind,
-                    herdr_socket.clone(),
-                    &ctx.cli.instance,
-                    &session,
-                    match (&config_dir, kind) {
-                        (Some(d), crate::fleet_config::MuxKind::T3Code) => {
-                            mux::t3_settings(d, &ctx.paths.dir)?
-                        }
-                        _ => None,
-                    },
-                )?
-                .with_seat(&ctx.paths.dir, &session, &ctx.cli.instance),
+                mux: port.with_seat(&ctx.paths.dir, &session, &ctx.cli.instance),
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos

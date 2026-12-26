@@ -200,6 +200,23 @@ user 'cd repo && agent-fleet setup --check </dev/null' >"$out" 2>&1 || true
 grep -q "runs outside agent-fleet-tmux.service" "$out" || { cat "$out"; fail "--check missed the server"; }
 user 'tmux -L agent-fleet-default kill-server && systemctl --user start agent-fleet-tmux'
 
+echo "== a start beside a server is skipped; with that server gone the host starts the unit"
+says() { user "systemctl --user show agent-fleet-tmux -p $1 --value"; }
+# The starts so far count against the unit's limit of five in five minutes.
+user 'systemctl --user reset-failed agent-fleet-tmux 2>/dev/null; systemctl --user stop agent-fleet-tmux'
+user 'tmux -L agent-fleet-default new-session -d -s fleet -n stray "sleep 600"'
+user 'systemctl --user start agent-fleet-tmux'
+[ "$(says ActiveState) $(says Result)" = "inactive exec-condition" ] ||
+  fail "not skipped: $(says ActiveState) $(says Result)"
+sleep 12
+[ "$(says ActiveState)" = inactive ] || fail "the unit was started beside a server"
+user 'tmux -L agent-fleet-default kill-server'
+for _ in $(seq 30); do [ "$(says ActiveState)" = active ] && break; sleep 1; done
+[ "$(says ActiveState)" = active ] || fail "the host did not start the skipped unit"
+[ "$(server)" = "$(main_pid agent-fleet-tmux)" ] || fail "the server is not the unit's"
+user 'journalctl --user -u agent-fleet-host --no-pager' | grep -q "started agent-fleet-tmux.service" ||
+  fail "the host did not say it started the unit"
+
 echo "== a restart of the whole system, nobody signed in"
 docker restart "$name" >/dev/null
 up

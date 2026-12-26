@@ -67,6 +67,12 @@ fn text(instance: &str, u: &Unit) -> Result<String> {
                          i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done";
             let mut post: Vec<String> = vec!["/bin/sh".into(), "-c".into(), ready.into()];
             post.extend(u.command.iter().take(3).cloned());
+            // Not started beside a server that answers: skipped, which is no failure, and the
+            // host starts it once that server is gone.
+            let none = "! \"$0\" \"$1\" \"$2\" list-sessions >/dev/null 2>&1";
+            let mut check: Vec<String> = vec!["/bin/sh".into(), "-c".into(), none.into()];
+            check.extend(u.command.iter().take(3).cloned());
+            service += &format!("ExecCondition={}\n", words(&check)?);
             service += &format!("ExecStartPost={}\n", words(&post)?);
             // Not the home folder, where a unit starts: every pane would keep it busy.
             service += "WorkingDirectory=/\n";
@@ -471,6 +477,13 @@ mod tests {
             .unwrap();
         assert!(post.contains("until \\\"$$0\\\""), "{post}");
         assert!(post.ends_with("\"/bin/tmux\" \"-L\" \"s\""), "{post}");
+        let check = tmux
+            .lines()
+            .find(|l| l.starts_with("ExecCondition="))
+            .unwrap();
+        assert!(check.contains("! \\\"$$0\\\""), "{check}");
+        assert!(check.ends_with("\"/bin/tmux\" \"-L\" \"s\""), "{check}");
+        assert!(!host.contains("ExecCondition="), "{host}");
         assert_eq!(service_unit::role_name(DEFAULT_INSTANCE, "hub"), "hub");
     }
 

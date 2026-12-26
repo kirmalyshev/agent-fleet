@@ -225,6 +225,26 @@ impl Mux {
         }
     }
 
+    /// The port of a scratch host (`crate::scratch_host`): its tmux server is its own, and the
+    /// unit on this machine is the live fleet's, which it neither waits for nor starts.
+    pub(crate) fn without_units(mut self) -> Mux {
+        if let Mux::Tmux(t) = &mut self {
+            // A scratch host left with the unit would start the live one: never silently.
+            Arc::get_mut(t)
+                .expect("a scratch host drops its unit before anything else holds its port")
+                .leave_unit();
+        }
+        self
+    }
+
+    /// [`Tmux::start_skipped_unit`].
+    pub(crate) async fn start_skipped_unit(&self) -> Option<String> {
+        match self.agents() {
+            Mux::Tmux(t) => t.start_skipped_unit().await,
+            _ => None,
+        }
+    }
+
     /// Whether a pane is a terminal with a shell the host can type setup lines into (env exports,
     /// a readiness probe). T3 Code's is a thread: such a line would reach the agent as a prompt.
     pub fn has_shell(&self) -> bool {
