@@ -1251,7 +1251,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             );
         }
         Cmd::Doctor { comeback: true, .. } => {
-            let state = ctx.state().await?;
+            let state = ctx.state_to_show().await?;
             let config = fleet_config::machine_dir(&ctx.cli.instance);
             let report = host::would_come_back_now(
                 &ctx.paths.dir,
