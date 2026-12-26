@@ -667,11 +667,10 @@ restart them by hand. In a service file name `$(brew --prefix)/opt/agent-fleet/b
 never a `Cellar` path. While `brew` swaps its link, for about a second, the `agent-fleet` command
 is not there: one run just then fails, and can be run again.
 
-Run one release on every machine. **Which first:** between two releases that follow each other
-either order is safe, for a release writes only what the one before it reads; one
-`brew upgrade agent-fleet` moves a machine's hub and host together. Further apart, upgrade the
-hub's machine first: a host older than the hub skips the events it cannot read, but a hub older than
-a host refuses them, and they are not in the log. The host's log says which.
+Run one release on every machine. **Which first:** the hub's machine. A host older than the hub
+skips the events it cannot read, and they stay in the log; a hub older than a host refuses them,
+and they are not in the log. The host's log says which. One `brew upgrade agent-fleet` moves a
+machine's hub and host together.
 
 `self-update` (and the host's own check every 5 minutes for a newer, binary-affecting
 `origin/main`) rebuilds the binary, and then the host **exits with status 75** so that its
