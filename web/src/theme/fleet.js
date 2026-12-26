@@ -764,7 +764,7 @@ export const fleetTheme = {
               }
             },
             "segmented-control-item": {
-              "size:sm": {
+              "base": {
                 "fontSize": "var(--text-label-size)",
                 "height": "44px"
               }
@@ -817,7 +817,7 @@ export const fleetTheme = {
               }
             },
             "segmented-control-item": {
-              "size:sm": {
+              "base": {
                 "fontSize": "var(--text-label-size)",
                 "height": "44px"
               }

@@ -54,7 +54,7 @@ test('the pen holds over parts, a cut sequence, a reset and a saved cursor', () 
 });
 
 test('the dark red, blue and magenta read on the dark ground, and white reads on them', () => {
-  const rgb = (hex: string) => [1, 3, 5].map(at => parseInt(hex.slice(at, at + 2), 16)) as Rgb;
+  const rgb = (hex: string) => [1, 3, 5].map(at => parseInt(hex.replace(/^#(.)(.)(.)$/, '#$1$1$2$2$3$3').slice(at, at + 2), 16)) as Rgb;
   for (const [name, colour] of Object.entries(DARK_ANSI)) {
     assert.ok(contrast(rgb(colour), rgb(DARK_BG)) >= 4.5, name);
     // The default foreground and bright white.

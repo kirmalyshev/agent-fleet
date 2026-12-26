@@ -4,7 +4,7 @@
 export const DARK_BG = '#110f18';
 /** xterm's red, blue and magenta, hues kept, light enough to read on the dark ground: agents write
  * errors and links in them. */
-export const DARK_ANSI = {red: '#ff0000', blue: '#4c82c6', magenta: '#9b70a2'};
+export const DARK_ANSI = {red: '#f00', blue: '#4c82c6', magenta: '#9b70a2'};
 export const LIGHT_BG_HEX = '#fdfcff';
 export const LIGHT_FG_HEX = '#1c1a24';
 export const SELECTION = '#cfc9e2';

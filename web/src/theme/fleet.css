@@ -1020,7 +1020,7 @@
     height: 1.75rem;
   }
 
-    .astryx-segmented-control-item[data-size="sm"] {
+    .astryx-segmented-control-item {
     font-size: var(--text-label-size);
     height: 44px;
   }
@@ -1062,7 +1062,7 @@
     height: 1.75rem;
   }
 
-    .astryx-segmented-control-item[data-size="sm"] {
+    .astryx-segmented-control-item {
     font-size: var(--text-label-size);
     height: 44px;
   }

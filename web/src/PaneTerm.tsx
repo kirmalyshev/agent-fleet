@@ -452,9 +452,9 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, is
           <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>Orca: the screen is read about once a second. No colors, cursor, history or resize.</Text>
         ) : hasViews ? (
           /* The library says nothing to `onChange` for the chosen one, and a second press reads again. */
-          <SegmentedControl label="View" size="sm" value={isRead ? 'read' : 'screen'} onChange={one => pick(one as 'read' | 'screen')}>
-            <SegmentedControlItem value="read" label="Read" onClick={isRead ? () => refresh.current() : undefined} />
-            <SegmentedControlItem value="screen" label="Screen" onClick={isRead ? undefined : () => pick('screen')} />
+          <SegmentedControl label="View" size="sm" value={isRead ? 'read' : 'screen'} onChange={pick as (one: string) => void}>
+            <SegmentedControlItem value="read" label="Read" onClick={() => isRead && refresh.current()} />
+            <SegmentedControlItem value="screen" label="Screen" onClick={() => isRead || pick('screen')} />
           </SegmentedControl>
         ) : (
           !isBack && <Button size="sm" variant="ghost" label="History" onMouseDown={event => event.preventDefault()} {...(split && {icon: <HistoryIcon size={16} />, isIconOnly: true, tooltip: 'History'})} isDisabled={link.state !== 'live'} onClick={() => refresh.current()} />
