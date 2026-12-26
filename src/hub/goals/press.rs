@@ -706,9 +706,12 @@ impl Hub {
         let Some(work) = self.state.given_work.get(given) else {
             return Err(Reject::BadRequest(format!("no sent text {given}")).into());
         };
-        let tasks: BTreeSet<&str> = (work.agents.values())
+        // Every task made of the text, and those of them still open: only an open one moves.
+        let all: BTreeSet<&str> = (work.agents.values())
             .flat_map(|linked| &linked.tasks)
             .map(String::as_str)
+            .collect();
+        let tasks: BTreeSet<&str> = (all.iter().copied())
             .filter(|t| (self.state.tasks.get(*t)).is_some_and(|t| !t.state().is_terminal()))
             .collect();
         let current = self.state.goal_of_given(given);
@@ -744,7 +747,11 @@ impl Hub {
             (None, None) => own.is_none(),
         };
         if tasks.is_empty() && lost {
-            return Err(conflict("No task has been made of it yet"));
+            return Err(conflict(if all.is_empty() {
+                "No task has been made of it yet"
+            } else {
+                "every task made of it has ended: there is nothing to move"
+            }));
         }
         let mut events = Vec::new();
         if let Some((goal, project)) = &made {
@@ -777,7 +784,8 @@ impl Hub {
             };
             let others: Vec<&str> = (self.state.tasks.iter())
                 .filter(|(id, t)| {
-                    self.state.goal_of(t) == Some(own) && !tasks.contains(id.as_str())
+                    // A finished task of the text stays under the dropped goal, as history.
+                    self.state.goal_of(t) == Some(own) && !all.contains(id.as_str())
                 })
                 .map(|(_, t)| t.title.as_str())
                 .collect();

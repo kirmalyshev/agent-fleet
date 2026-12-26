@@ -516,3 +516,63 @@ fn a_text_with_no_task_is_not_lost_when_it_is_moved() {
     assert_eq!(h.state.goals[goal].words.text, "A");
     press(&mut h, "p3", now(), moved(json!("none"))).unwrap();
 }
+
+/// `task` ends: its owner reports it done.
+fn finished(h: &mut Hub, task: &str) {
+    for body in [
+        json!({"type": "task.assigned", "data": {"agent": LEAD}}),
+        json!({"type": "task.state", "data": {"state": "completed"}}),
+    ] {
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: LEAD.into(),
+        };
+        let mut e = Envelope::new(actor, "project:p", serde_json::from_value(body).unwrap());
+        e.ts = now();
+        e.task = Some(task.into());
+        h.append_all(vec![checked(e).unwrap()]).unwrap();
+    }
+    assert!(h.state.tasks[task].state().is_terminal());
+}
+
+#[test]
+fn a_text_with_a_finished_task_still_moves() {
+    for done in [1, 2] {
+        let mut h = hub();
+        sent(&mut h, &["task:p/1", "task:p/2"]);
+        // A chat's text stays in the state when its tasks have ended; a board one, as long as
+        // its tell is held.
+        h.state.given_work.get_mut("given").unwrap().chat = Some("c".into());
+        lead_says(&mut h, created(false));
+        let other = Known::GoalCreated(GoalCreated {
+            goal: "goal:b".into(),
+            project: "project:p".into(),
+            text: "B".into(),
+            known: None,
+            proposed: false,
+        });
+        lead_says(&mut h, other);
+        h.state.goals.get_mut("goal:a").unwrap().start = Some("given".into());
+        for t in ["task:p/1", "task:p/2"] {
+            task(&mut h, t);
+            let put = json!({"do": "task", "task": t, "goal": "goal:a"});
+            press(&mut h, t, now(), put).unwrap();
+        }
+        for t in ["task:p/1", "task:p/2"].iter().take(done) {
+            finished(&mut h, t);
+        }
+        let to_b = press(&mut h, "p1", now(), moved(json!({"goal": "goal:b"})));
+        if done == 2 {
+            let why = why(to_b);
+            assert_eq!(
+                why,
+                "every task made of it has ended: there is nothing to move"
+            );
+            continue;
+        }
+        to_b.unwrap();
+        assert_eq!(under(&h, "task:p/2").as_deref(), Some("goal:b"));
+        assert_eq!(under(&h, "task:p/1").as_deref(), Some("goal:a"));
+        assert!(h.state.goals["goal:a"].phase().ended());
+    }
+}
