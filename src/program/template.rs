@@ -59,6 +59,7 @@ pub(super) const PROGRAM: Program = Program {
         resume_word: "--resume",
         // `Args` lets `agent-fleet coordinator <kind>` start it.
         coordinator: Coordinator::No,
+        strongest: &[],
         t3code: None,
     },
     account: Account {
@@ -167,6 +168,7 @@ fn the_template_answers_as_an_unknown_program_does() {
         resume,
         resume_word,
         coordinator,
+        strongest,
         t3code,
     } = start;
     assert!(setup == setup_of(none) && before == before_brief(none));
@@ -174,6 +176,7 @@ fn the_template_answers_as_an_unknown_program_does() {
     assert!(resume.is_none() && resume_args(none, "s", &[]).is_none());
     assert_eq!(resume_command(none, "s"), format!("{none} {resume_word} s"));
     assert!(matches!(coordinator, Coordinator::No));
+    assert!(strongest.is_empty());
 
     let Account {
         quota,

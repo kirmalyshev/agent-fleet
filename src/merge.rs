@@ -978,7 +978,7 @@ async fn carried(
 }
 
 /// `s` safe in a URL query value.
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
@@ -1746,10 +1746,16 @@ pub(crate) async fn gate_running(checkout: &Path) -> bool {
 /// How long a gate may run, and wait for another gate on this machine.
 pub(crate) const GATE_MAX: Duration = Duration::from_secs(60 * 60);
 
-/// While `base` is red only its fix merges (#1433); CI that cannot be read proves nothing.
+/// While `base` is red only its fix merges (#1433), and a PR that the red workflows cannot
+/// concern (#2254, `red_main::holding`); CI that cannot be read proves nothing.
 /// Asked only for a repository with a `[merge] gate`: there a merge goes ahead on the gate and
 /// CI it did not wait for runs on the base after.
-async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<()> {
+async fn main_gate(
+    a: &Ask<'_>,
+    base: &str,
+    head: &str,
+    say: &(dyn Fn(String) + Sync),
+) -> Result<()> {
     let n = a.pr;
     let ci = crate::red_main::read(a.gh, a.repo, base, &Default::default())
         .await
@@ -1758,7 +1764,14 @@ async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Re
         say(format!("#{n}: CI of {base}: {note}"));
     }
     let reds = ci.red;
-    let Some(red) = reds.first() else {
+    if reds.is_empty() {
+        return Ok(());
+    }
+    let (holds, past) = crate::red_main::holding(a.gh, a.repo, base, head, &reds).await;
+    for line in past {
+        say(format!("#{n}: {line}"));
+    }
+    let Some(red) = holds.first() else {
         return Ok(());
     };
     let pr = n.to_string();
@@ -1774,11 +1787,12 @@ async fn main_gate(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Re
         return Ok(());
     }
     bail!(
-        "#{n}: {base} is red: {}; only its fix merges: add a line `Fixes-main: {}` to that PR's body, or, for a flake, `gh run rerun {} --failed -R {}`",
+        "#{n}: {base} is red: {}; only its fix merges, or a PR its paths cannot reach: add a line `Fixes-main: {}` to the fix's body, or, for a flake, `gh run rerun {} --failed -R {}`{}",
         red.says(),
         short(&red.failed[0]),
         red.run,
-        a.repo
+        a.repo,
+        red.awaits()
     )
 }
 
@@ -2195,7 +2209,7 @@ pub(crate) async fn run_detaching(
     // Early, so that a red base costs no gate and no push. A batch read it for its stack; it is
     // asked here only before a push, and always again right before the merge.
     if gated && (covered.is_none() || pushed) {
-        main_gate(a, &pr.base, say).await?;
+        main_gate(a, &pr.base, &head, say).await?;
     }
     if pushed {
         head = rebuild_head(a, &pr.base, &head, say).await?;
@@ -2261,7 +2275,7 @@ pub(crate) async fn run_detaching(
         .await
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     if gated {
-        main_gate(a, &pr.base, say).await?;
+        main_gate(a, &pr.base, &head, say).await?;
     }
     if let Some(c) = covered {
         c.holds(a, &pr.base, &head).await?;
@@ -2607,6 +2621,9 @@ case "$*" in
   "api --paginate repos/o/r/issues/7/comments"*) cat $d/comment ;;
   "api --paginate repos/o/r/pulls/7/files"*) cat $d/files 2>/dev/null; true ;;
   "api repos/o/r/contents/sub?ref="*) cat $d/sub ;;
+  "api repos/o/r/compare/"*.files*) cat $d/changed 2>/dev/null; true ;;
+  "api repos/o/r/contents/.github/workflows?ref="*) echo ci.yml ;;
+  "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.github/workflows/ci.yml?ref="*) cat $d/workflow ;;
   "api repos/o/r/compare/"*) cat $d/base_compare 2>/dev/null || echo ahead ;;
   "api repos/o/sub/compare/"*) [ -f $d/compare ] && cat $d/compare || {{ echo "gh: No commit found (HTTP 404)" >&2; exit 1; }} ;;
   "pr checks 7 -R o/r --required --json name,bucket,link")
@@ -3226,6 +3243,19 @@ esac
             said.iter().any(|l| l.contains("merging as its fix")),
             "{said:?}"
         );
+        // #2254: a red whose workflow would not run on these files lets the PR past, and the
+        // line is in what `merge.result` carries (`merge/serve.rs`).
+        f.put("body", "no fix\n");
+        f.put("changed", "[\"src/a.rs\",null]\n");
+        f.put(
+            "workflow",
+            "name: ci\non:\n  push:\n    paths: &p\n    - 'app/**'\n  pull_request:\n    paths: *p\n",
+        );
+        let (out, said) = f.run(H, None).await;
+        let e = format!("{:#}", out.unwrap_err());
+        assert!(!e.contains("is red"), "{e}");
+        let text = crate::cmdline::tail(&said.join("\n"));
+        assert!(text.contains("goes past the red ci (run 9)"), "{text}");
     }
 
     #[tokio::test]

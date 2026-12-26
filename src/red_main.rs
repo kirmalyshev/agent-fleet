@@ -13,8 +13,10 @@ use serde_json::Value;
 
 use crate::event::{Level, MsgSent};
 
+mod filters;
+
 /// One workflow with a failure on the branch that no newer commit has passed.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Red {
     pub workflow: String,
     /// The newest green run's commit; `None` when none of the runs read is green.
@@ -26,6 +28,17 @@ pub struct Red {
     /// The jobs waited for. Empty: a run whose failed jobs are not known, so only a whole green
     /// run clears it.
     pub jobs: Vec<String>,
+    /// The newest unfinished run of a commit newer than the failed ones: it may clear this.
+    pub waiting: Option<Waiting>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Waiting {
+    pub run: u64,
+    pub sha: String,
+    /// GitHub's word: `queued`, `in_progress`.
+    pub status: String,
+    pub since: String,
 }
 
 fn short(sha: &str) -> &str {
@@ -46,6 +59,24 @@ impl Red {
             short(&self.failed[0]),
             self.first(),
             self.since()
+        )
+    }
+
+    /// What a refusal adds when a newer commit's run is not finished; else nothing.
+    pub fn awaits(&self) -> String {
+        let Some(w) = &self.waiting else {
+            return String::new();
+        };
+        let ends = match self.jobs.as_slice() {
+            [] => "its success ends".to_string(),
+            jobs => format!("job `{}` passing there ends", jobs.join("`, `")),
+        };
+        format!(
+            "; a repair may be merged already: run {} of {} is {} since {}; {ends} this red, a failure does not, so merge again then",
+            w.run,
+            short(&w.sha),
+            w.status,
+            w.since
         )
     }
 
@@ -206,6 +237,7 @@ pub fn judge(push: &Value, pulls: &Value, jobs: &BTreeMap<u64, Value>) -> Vec<Re
         let mut unknown = false;
         let mut stands = Vec::new();
         let mut run = 0;
+        let mut waiting = None;
         for r in newer {
             let found = jobs.get(&id_of(r));
             let all = found.and_then(listed);
@@ -224,6 +256,14 @@ pub fn judge(push: &Value, pulls: &Value, jobs: &BTreeMap<u64, Value>) -> Vec<Re
                     run = id_of(r);
                 }
                 stands.push(r["headSha"].as_str().unwrap_or_default().to_string());
+            } else if stands.is_empty() && waiting.is_none() && r["conclusion"] == "" {
+                let text = |key: &str| r[key].as_str().unwrap_or_default().to_string();
+                waiting = Some(Waiting {
+                    run: id_of(r),
+                    sha: text("headSha"),
+                    status: text("status"),
+                    since: text("createdAt"),
+                });
             }
             unknown |= dark;
             owed.extend(still.into_iter().cloned());
@@ -240,6 +280,7 @@ pub fn judge(push: &Value, pulls: &Value, jobs: &BTreeMap<u64, Value>) -> Vec<Re
                 green,
                 failed: stands,
                 run,
+                waiting,
                 jobs: if unknown {
                     Vec::new()
                 } else {
@@ -327,7 +368,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
             "--event",
             "push",
             "--json",
-            "workflowName,conclusion,status,attempt,headSha,databaseId",
+            "workflowName,conclusion,status,attempt,headSha,databaseId,createdAt",
         ],
         vec!["--branch".into(), branch.into()],
     )
@@ -448,6 +489,99 @@ pub fn fix_named(body: &str, reds: &[Red]) -> bool {
         })
 }
 
+/// GitHub lists at most this many files of a comparison, and reads a `paths` filter over as many.
+const FILES: usize = 300;
+
+/// What of `reds` holds the PR whose changes are `base...head` (#2254), and what to say: a line
+/// for each red it goes past. The merge and the queue ask only here. A red is gone past only when
+/// its workflow would not run on those files, before the merge or after it; all that is not known
+/// holds.
+pub async fn holding(
+    bin: &str,
+    repo: &str,
+    base: &str,
+    head: &str,
+    reds: &[Red],
+) -> (Vec<Red>, Vec<String>) {
+    match gone_past(bin, repo, base, head, reds).await {
+        Ok(past) => {
+            let holds = reds
+                .iter()
+                .filter(|r| !past.iter().any(|(w, _)| *w == r.workflow));
+            (
+                holds.cloned().collect(),
+                past.into_iter().map(|(_, line)| line).collect(),
+            )
+        }
+        Err(e) => (
+            reds.to_vec(),
+            vec![format!(
+                "cannot tell what a red {base} concerns, so it holds: {e:#}"
+            )],
+        ),
+    }
+}
+
+/// `(workflow, why)` for each red the changes `base...head` cannot reach.
+async fn gone_past(
+    bin: &str,
+    repo: &str,
+    base: &str,
+    head: &str,
+    reds: &[Red],
+) -> Result<Vec<(String, String)>> {
+    let base_ref = crate::merge::enc(base);
+    let compare = format!("repos/{repo}/compare/{base_ref}...{head}");
+    let jq = ".files[] | [.filename, .previous_filename] | @json";
+    let out = crate::forge::github::text(bin, &["api", &compare, "--jq", jq]).await?;
+    let mut files = Vec::new();
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let (name, before): (String, Option<String>) =
+            serde_json::from_str(line).context("gh api compare: bad JSON")?;
+        files.push(name);
+        files.extend(before);
+    }
+    let listed = out.lines().count();
+    // A PR runs its own copy of a workflow it changes, not the base's.
+    if listed == 0 || listed >= FILES || files.iter().any(|f| f.starts_with(".github/")) {
+        return Ok(Vec::new());
+    }
+    let folder = format!("repos/{repo}/contents/.github/workflows");
+    let at = format!("{folder}?ref={base_ref}");
+    let jq = ".[] | select(.type == \"file\") | .name";
+    let out = crate::forge::github::text(bin, &["api", &at, "--jq", jq]).await?;
+    let mut texts = Vec::new();
+    for name in out
+        .lines()
+        .filter(|n| n.ends_with(".yml") || n.ends_with(".yaml"))
+    {
+        let file = format!("{folder}/{}?ref={base_ref}", crate::merge::enc(name));
+        let accept = "Accept: application/vnd.github.raw+json";
+        texts.push(crate::forge::github::text(bin, &["api", "-H", accept, &file]).await?);
+    }
+    let workflows: Vec<_> = texts.iter().map(|t| filters::read(t)).collect();
+    Ok(reds
+        .iter()
+        .filter_map(|r| {
+            let mut named = workflows.iter().filter(|w| w.0 == Some(r.workflow.as_str()));
+            // Two files of one name: which one failed is not known.
+            let (Some((_, Some(patterns))), None) = (named.next(), named.next()) else {
+                return None;
+            };
+            let reached = files
+                .iter()
+                .any(|f| patterns.iter().any(|p| filters::names(p, f)));
+            (!reached).then(|| {
+                let line = format!(
+                    "goes past the red {} (run {}): its push and pull_request paths on {base} match none of the {listed} changed files",
+                    r.workflow, r.run
+                );
+                (r.workflow.clone(), line)
+            })
+        })
+        .collect())
+}
+
 /// Whether `to` has the `CHECKS` tell of `reference` with all of `marks`, in its mail or spooled.
 fn told(
     s: &crate::state::State,
@@ -537,7 +671,7 @@ pub fn rings(
     let mut out = Vec::new();
     for red in reds {
         let text = format!(
-            "{branch} is red: {}; `agent-fleet merge` takes only a PR whose body has `Fixes-main: {}`",
+            "{branch} is red: {}; `agent-fleet merge` takes only a PR whose body has `Fixes-main: {}` (or one the red workflow's paths cannot reach)",
             red.says(),
             short(&red.failed[0])
         );
@@ -586,6 +720,13 @@ mod tests {
                 failed: vec!["cccccccccc".into(), "bbbbbbbbbb".into()],
                 run: 3,
                 jobs: Vec::new(),
+                // The running one is the newest: it may clear this.
+                waiting: Some(Waiting {
+                    run: 5,
+                    sha: "eeeeeeeeee".into(),
+                    status: String::new(),
+                    since: String::new(),
+                }),
             }]
         );
         let cleared = json!([
@@ -607,7 +748,125 @@ mod tests {
             failed: vec!["cccccccccc".into()],
             run: 3,
             jobs: vec!["test".into()],
+            waiting: None,
         }]
+    }
+
+    #[test]
+    fn a_newer_unfinished_run_is_named_as_the_one_awaited() {
+        let mut going = run("ci", "", "dddddddddd", 4);
+        going["status"] = "queued".into();
+        going["createdAt"] = "2026-12-26T01:40:00Z".into();
+        let push = json!([going, run("ci", "failure", "cccccccccc", 3)]);
+        let said = judge(&push, &pulls(), &BTreeMap::new())[0].awaits();
+        assert!(
+            said.contains("run 4 of dddddddd is queued since 2026-12-26T01:40:00Z"),
+            "{said}"
+        );
+        assert_eq!(reds()[0].awaits(), "");
+    }
+
+    /// Today's workflows: only these two may be gone past, so none becomes passable unseen.
+    #[test]
+    fn only_the_apps_workflows_have_paths_for_a_push_and_a_pull_request() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/.github/workflows");
+        let mut passable: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|f| {
+                let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+                let (name, patterns) = filters::read(&text);
+                patterns.map(|_| name.expect("a name").to_string())
+            })
+            .collect();
+        passable.sort_unstable();
+        assert_eq!(passable, ["Desktop app", "Phone app"]);
+    }
+
+    const PHONE: &str = include_str!("../.github/workflows/mobile.yml");
+
+    #[test]
+    fn a_filter_that_is_not_known_gives_none() {
+        let on = |push: &str, pr: &str| {
+            format!("name: w\non:\n  push:\n{push}  pull_request:\n{pr}jobs:\n")
+        };
+        let a = "    paths:\n    - 'a/**'\n";
+        let (name, patterns) = filters::read(PHONE);
+        assert_eq!(name, Some("Phone app"));
+        assert!(patterns.unwrap().contains(&"mobile/**"));
+        // A push filter of its own is part of what is asked.
+        let both = on(a, "    paths:\n    - b.rs # why\n");
+        assert_eq!(filters::read(&both).1, Some(vec!["a/**", "b.rs"]));
+        for text in [
+            on("    branches: [main]\n", a),
+            on(a, "    branches: [main]\n"),
+            on(a, "    paths-ignore:\n    - a\n"),
+            on(a, "    paths: [a]\n"),
+            on(a, "    paths: *other\n"),
+            on(a, "    paths:\n"),
+            on(a, "    paths:\n    - '!a'\n"),
+            on(a, "    paths:\n    - 'src/*.rs'\n"),
+            "name: w\non: [push, pull_request]\n".into(),
+        ] {
+            assert_eq!(filters::read(&text).1, None, "{text}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_red_is_gone_past_only_when_its_workflow_would_not_run_on_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("mobile.yml"), PHONE).unwrap();
+        std::fs::write(
+            d.join("rust.yml"),
+            include_str!("../.github/workflows/rust.yml"),
+        )
+        .unwrap();
+        let gh = d.join("gh");
+        crate::write_script(
+            &gh,
+            &format!(
+                "#!/bin/sh\nd='{}'\ncase \"$*\" in\n*compare*) cat \"$d/files\" ;;\n\
+                 *workflows?ref=*) printf 'mobile.yml\\nrust.yml\\n' ;;\n\
+                 *mobile.yml*) cat \"$d/mobile.yml\" ;;\n*rust.yml*) cat \"$d/rust.yml\" ;;\n\
+                 *) exit 1 ;;\nesac\n",
+                d.display()
+            ),
+        );
+        let red = |workflow: &str| Red {
+            workflow: workflow.into(),
+            ..reds().remove(0)
+        };
+        let ask = async |files: &[(&str, Option<&str>)], workflow: &str| {
+            let lines: String = files
+                .iter()
+                .map(|f| json!([f.0, f.1]).to_string() + "\n")
+                .collect();
+            std::fs::write(d.join("files"), lines).unwrap();
+            holding(gh.to_str().unwrap(), "o/r", "main", "abc", &[red(workflow)]).await
+        };
+        let (holds, said) = ask(&[("src/merge.rs", None)], "Phone app").await;
+        assert!(holds.is_empty(), "{holds:?}");
+        assert!(
+            said[0].contains("goes past the red Phone app (run 3)"),
+            "{said:?}"
+        );
+        for files in [
+            &[("src/hub/phones.rs", None)][..],
+            &[("src/merge.rs", None), ("mobile/a.ts", None)],
+            &[("docs/a.ts", Some("mobile/a.ts"))],
+            &[(".github/workflows/rust.yml", None)],
+            &[],
+            &[("x", None); 300],
+        ] {
+            assert_eq!(ask(files, "Phone app").await.0.len(), 1, "{files:?}");
+        }
+        for workflow in ["Rust", "a workflow no file names"] {
+            assert_eq!(ask(&[("x", None)], workflow).await.0.len(), 1, "{workflow}");
+        }
+        let (holds, said) = holding("/nonexistent/gh", "o/r", "main", "abc", &reds()).await;
+        assert_eq!(holds, reds());
+        assert!(said[0].contains("so it holds"), "{said:?}");
     }
 
     #[test]
