@@ -537,6 +537,15 @@ fn a_codex_agent_whose_file_is_not_found_makes_its_task_partial_until_it_is() {
     let task = Some("task:p/1".to_string());
     let partial = vec![(task.clone(), A.to_string(), None, vec![TokenGap::Program])];
     assert_eq!(f.pass("11:00:00"), partial);
+    // The same name was a devin too: no Codex file takes that mark back.
+    f.ledger
+        .db
+        .execute(
+            "INSERT INTO answers (id, at, gap, agent, task, project)
+             VALUES ('program:d', ?1, 'program', ?2, 'task:p/2', 'p')",
+            rusqlite::params![at("09:30:00").timestamp_millis(), A],
+        )
+        .unwrap();
     // Found later: an answer of its own takes the gap back, on the day it was on.
     f.ledger
         .db
@@ -546,8 +555,12 @@ fn a_codex_agent_whose_file_is_not_found_makes_its_task_partial_until_it_is() {
             rusqlite::params![at("10:00:00").timestamp_millis(), A],
         )
         .unwrap();
+    let devin = Some("task:p/2".to_string());
     assert_eq!(
         f.pass("13:00:00"),
-        vec![(task, A.to_string(), Some(7), vec![])]
+        vec![
+            (devin, A.to_string(), None, vec![TokenGap::Program]),
+            (task, A.to_string(), Some(7), vec![]),
+        ]
     );
 }

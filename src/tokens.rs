@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS answers (
 CREATE INDEX IF NOT EXISTS answers_free ON answers (at) WHERE agent IS NULL;
 CREATE INDEX IF NOT EXISTS answers_key ON answers (agent, task, at);
 CREATE INDEX IF NOT EXISTS answers_unread ON answers (session) WHERE gap = 'unread';
+CREATE INDEX IF NOT EXISTS answers_unfound ON answers (agent) WHERE gap = 'unfound';
 CREATE TABLE IF NOT EXISTS sessions (session TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS holds (
     event TEXT PRIMARY KEY, agent TEXT NOT NULL, task TEXT NOT NULL, project TEXT NOT NULL,
@@ -667,24 +668,29 @@ impl Ledger {
             )?;
         }
         drop(held);
-        // Work the ledger may not have counted makes its task's total partial: of a program that
-        // tells no counts, or of one whose file is found by folder and was not. A transcript is
-        // found by the session the agent reported, so those programs are left out.
+        // Work the ledger may not have counted makes its task's total partial: `program`, of a
+        // program that tells no counts; `unfound`, of one whose file is found by folder and was
+        // not. A transcript is found by the session the agent reported, so those are left out.
         self.db.execute(
             "INSERT OR IGNORE INTO answers (id, at, gap, agent, task, project)
-             SELECT 'program:' || h.event, h.since, 'program', h.agent, h.task, h.project
+             SELECT 'program:' || h.event, h.since,
+               IIF(k.kind IN (SELECT value FROM json_each(?3)), 'unfound', 'program'),
+               h.agent, h.task, h.project
              FROM holds h JOIN kinds k ON k.agent = h.agent
              WHERE k.kind NOT IN (SELECT value FROM json_each(?2)) AND h.since >= ?1
-               AND NOT EXISTS (SELECT 1 FROM answers a WHERE a.agent = h.agent AND a.gap IS NULL)",
+               AND NOT (k.kind IN (SELECT value FROM json_each(?3)) AND EXISTS (
+                 SELECT 1 FROM answers a WHERE a.agent = h.agent AND a.id GLOB 'codex:*'))",
             params![
                 (now - chrono::Duration::days(KEEP_DAYS)).timestamp_millis(),
-                serde_json::to_string(&transcript_kinds())?
+                serde_json::to_string(&kinds_of(|l| matches!(l, TokenLog::Transcripts)))?,
+                serde_json::to_string(&kinds_of(|l| matches!(l, TokenLog::Rollouts(_))))?
             ],
         )?;
-        // Its file was found after all: the total is sent again without the gap.
+        // Its file was found after all: the total is sent again without the gap. Only a rollout's
+        // answer says so, as one name may have been two programs.
         self.db.execute(
-            "UPDATE answers SET gap = 'found' WHERE gap = 'program'
-             AND agent IN (SELECT agent FROM answers WHERE gap IS NULL)",
+            "UPDATE answers SET gap = 'found' WHERE gap = 'unfound' AND EXISTS (
+               SELECT 1 FROM answers a WHERE a.agent = answers.agent AND a.id GLOB 'codex:*')",
             [],
         )?;
         tx.commit()?;
@@ -781,7 +787,7 @@ impl Ledger {
         }
         // A session with an unread part makes every total it is in partial.
         let mut q = self.db.prepare_cached(&format!(
-            "SELECT gap FROM answers WHERE {KEY} AND gap IN ('program', 'unread')
+            "SELECT gap FROM answers WHERE {KEY} AND gap IN ('program', 'unfound', 'unread')
              UNION SELECT u.gap FROM answers u WHERE u.gap = 'unread' AND u.session IN
                  (SELECT session FROM answers WHERE {KEY})"
         ))?;
@@ -790,8 +796,8 @@ impl Ledger {
             .collect::<rusqlite::Result<Vec<_>>>()?
             .iter()
             .map(|g| match g.as_str() {
-                "program" => TokenGap::Program,
-                _ => TokenGap::Unread,
+                "unread" => TokenGap::Unread,
+                _ => TokenGap::Program,
             })
             .collect();
         // Nothing to count is still a report where a gap was taken back.
@@ -871,10 +877,9 @@ impl Ledger {
     }
 }
 
-/// The kinds whose sessions are found by the id the agent reports.
-fn transcript_kinds() -> Vec<&'static str> {
-    let read = |p: &&&Program| matches!(p.token_log, TokenLog::Transcripts);
-    let programs = crate::program::all().iter().filter(read);
+/// The kinds whose token log is one `of` takes.
+fn kinds_of(of: fn(TokenLog) -> bool) -> Vec<&'static str> {
+    let programs = crate::program::all().iter().filter(|p| of(p.token_log));
     programs.map(|p| p.kind).collect()
 }
 
