@@ -189,7 +189,7 @@ impl Mux {
 
     /// [`Tmux::away`]: only tmux has a server that a unit starts.
     pub(crate) async fn server_away(&self) -> Option<(String, crate::service_unit::Away)> {
-        match self {
+        match self.agents() {
             Mux::Tmux(t) => t.away().await,
             _ => None,
         }

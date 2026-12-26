@@ -9974,7 +9974,9 @@ profile = "devin"
         let instance = format!("t{}-{says:?}", std::process::id());
         let tmux = crate::mux::Tmux::new(&instance, "s").unwrap();
         let mut cfg = host_cfg(dir, dir.join("no"), true);
-        cfg.mux = crate::mux::Mux::Tmux(Arc::new(tmux.under_unit(&file, says)));
+        // As a host builds it: the agents' port inside the joined one.
+        let port = crate::mux::Mux::Tmux(Arc::new(tmux.under_unit(&file, says)));
+        cfg.mux = port.with_seat(dir, "s", "i");
         host_of(dir, cfg)
     }
 
