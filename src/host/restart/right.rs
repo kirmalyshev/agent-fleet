@@ -12,8 +12,8 @@ use super::*;
 use crate::fleet_config::FleetConfig;
 use crate::host::starts::{InPane, Silent};
 use crate::pane_setup::{
-    ProfileEnv, cargo_debuginfo_line, check_env_files, goes_first, pane_identity, pane_ready,
-    pane_run_confirmed, profile_env,
+    ProfileEnv, cargo_debuginfo_line, check_env_files, goes_first, lower, pane_identity,
+    pane_ready, pane_run_confirmed, profile_env,
 };
 use crate::pane_shell::{program_missing, shell_alone};
 use crate::right::{Move as Step, TRIES, start_args};
@@ -177,23 +177,10 @@ impl Host {
                 MayStart::Unreadable(why) => return cannot(why),
             },
             Source::Profile { profile, repo } => {
-                let prof = match self.profile_now(profile, repo) {
+                let prof = match self.profile_checked(&record.kind, profile, repo) {
                     Ok(p) => p,
-                    Err(e) => return cannot(format!("its profile cannot be read: {e:#}")),
+                    Err(why) => return cannot(why),
                 };
-                if prof.kind != record.kind {
-                    return cannot(format!(
-                        "profile {profile:?} now starts {}, not {}",
-                        prof.kind, record.kind
-                    ));
-                }
-                if !prof.env_file.is_empty()
-                    && let Err(e) = home()
-                        .context("no home directory")
-                        .and_then(|h| check_env_files(&prof.env_file, &h))
-                {
-                    return cannot(format!("{e:#}"));
-                }
                 theirs = prof.args;
                 start.profile = profile.clone();
                 start.unset_env = prof.unset_env;
@@ -287,6 +274,31 @@ impl Host {
             }
             Look::Ready(_) => Ok(self.right_due(agent, pane).map(Some)),
         }
+    }
+
+    /// The profile as it reads now, if a start of `kind` can be made from it.
+    pub(in crate::host) fn profile_checked(
+        &self,
+        kind: &str,
+        profile: &str,
+        repo: &str,
+    ) -> Result<crate::fleet_config::Profile, String> {
+        let prof = self
+            .profile_now(profile, repo)
+            .map_err(|e| format!("its profile cannot be read: {e:#}"))?;
+        if prof.kind != kind {
+            return Err(format!(
+                "profile {profile:?} now starts {}, not {kind}",
+                prof.kind
+            ));
+        }
+        if !prof.env_file.is_empty() {
+            home()
+                .context("no home directory")
+                .and_then(|h| check_env_files(&prof.env_file, &h))
+                .map_err(|e| format!("{e:#}"))?;
+        }
+        Ok(prof)
     }
 
     /// Starts a run for `agent`, unless it was given up. Says why its lead is to hear of it.
@@ -488,6 +500,11 @@ impl Host {
         let (mux, name) = (&self.cfg.mux, short(agent));
         let fail = |e: anyhow::Error| Stop::Fail(format!("its shell was not set up: {e:#}"));
         pane_ready(mux, pane, name).await.map_err(fail)?;
+        if self.cfg.lower
+            && let Err(e) = lower(mux, pane, name).await
+        {
+            eprintln!("agent-fleet host: restart of {agent}: lower class: {e:#}");
+        }
         profile_env(
             mux,
             pane,

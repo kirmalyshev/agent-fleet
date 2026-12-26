@@ -1,9 +1,10 @@
 //! macOS: `ps`, `lsof`, `launchctl` and the kernel's own calls.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use chrono::{DateTime, Utc};
 
@@ -25,7 +26,29 @@ pub(super) const FACTS: Facts = Facts {
     published_only: true,
     maxrss_unit: 1,
     oom_score: None,
+    lower_shell: Some(super::REPLACE_SHELL),
+    lower_replaces_shell: true,
+    // The priority of an unclamped shell is 31.
+    lower_check: "[ \"$(($(ps -o pri= -p $$)))\" -le 20 ] && echo low",
 };
+
+/// The QoS clamp every child inherits. `taskpolicy` becomes `program`, by the same pid. A
+/// program that is not there is started as it is, so that it fails as it always did.
+pub fn lower_command(program: &OsStr) -> Command {
+    let path = Path::new(program);
+    let found = if path.components().count() > 1 || path.is_absolute() {
+        path.is_file()
+    } else {
+        std::env::var_os("PATH")
+            .is_some_and(|dirs| std::env::split_paths(&dirs).any(|d| d.join(path).is_file()))
+    };
+    if !found {
+        return Command::new(program);
+    }
+    let mut c = Command::new("/usr/sbin/taskpolicy");
+    c.args(["-c", "utility"]).arg(program);
+    c
+}
 
 /// One `ps` call for the whole table; `comm` gives no cwd, so `cwd`/`deleted` stay empty.
 /// `launchctl list` names the launchd jobs their pids belong to.
@@ -275,13 +298,17 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
 pub(crate) mod groups {
     use anyhow::{Result, bail};
 
-    use crate::platform::GroupLimits;
+    use crate::platform::{GroupLimits, SliceMemory};
 
     const NONE: &str = "macOS has no limits for groups of processes";
 
     /// No groups here: the line is never written.
     pub(crate) fn shell_view() -> (&'static str, &'static str) {
         ("", "")
+    }
+
+    pub(crate) fn slice_memory(_slice: &str) -> Option<SliceMemory> {
+        None
     }
 
     pub(crate) fn unavailable() -> Option<String> {

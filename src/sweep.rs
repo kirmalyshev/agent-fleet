@@ -19,6 +19,7 @@ use crate::state::State;
 pub(crate) use keep::{Class, Keep};
 
 mod copies;
+pub(crate) mod deletions;
 mod keep;
 mod scratchpad;
 mod tmp;
@@ -1018,7 +1019,7 @@ async fn ask(dir: &Path, args: &[&str]) -> Result<String, Keep> {
 
 /// The newest mtime among the tree root, its `.git` file and its gitdir's HEAD, index and reflog:
 /// a commit, checkout or `git add` touches those, though not the root.
-fn newest_touch(tree: &Path) -> Option<SystemTime> {
+pub(crate) fn newest_touch(tree: &Path) -> Option<SystemTime> {
     let mut files = vec![tree.to_path_buf(), tree.join(".git")];
     if let Ok(t) = std::fs::read_to_string(tree.join(".git"))
         && let Some(dir) = t.trim().strip_prefix("gitdir:")
@@ -1168,7 +1169,7 @@ pub fn real_pr_head<'a>(
     tree: &'a Path,
     sha: &'a str,
 ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
-    let gh = crate::forge::github::bin();
+    let gh = crate::forge::program();
     Box::pin(async move { pr_head_with(&gh, tree, sha).await })
 }
 
@@ -1751,7 +1752,7 @@ fn keep_target_cache(
 /// The newest mtime anywhere in `dir` (symlinks not followed), cut short once an entry newer
 /// than `fresh` is seen: the cache is then too new, whatever else is in it. Any entry it cannot
 /// read makes the age unproven: `Err`.
-fn newest_under(dir: &Path, fresh: SystemTime) -> std::io::Result<SystemTime> {
+pub(crate) fn newest_under(dir: &Path, fresh: SystemTime) -> std::io::Result<SystemTime> {
     let mut newest = std::fs::symlink_metadata(dir)?.modified()?;
     for e in std::fs::read_dir(dir)? {
         if newest > fresh {

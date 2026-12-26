@@ -19,6 +19,7 @@ pub(super) const DEVIN: Program = Program {
     process: "devin",
     offered: Offer::Rules,
     queues_input: false,
+    takes_in: false,
     token_log: TokenLog::No,
     compaction: Compaction::After,
     cache_dir: Some("devin"),

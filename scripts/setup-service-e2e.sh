@@ -65,8 +65,6 @@ first() {
   /usr/local/bin/agent-fleet role me root-coordinator
   [ -e "$HOME/spawned" ] && return
   : >"$HOME/spawned"
-  f="$HOME/.config/agent-fleet/fleet.toml"
-  { echo 'max_load_per_core = 1000'; /usr/bin/cat "$f"; } >"$f.new" && /usr/bin/mv "$f.new" "$f"
   /usr/local/bin/agent-fleet spawn o/r --title "First agent"
 }
 box() { printf '%s\n' '──────────────────────────────' '❯ ' '──────────────────────────────'; }
@@ -99,7 +97,9 @@ user 'git config --global core.sshCommand /home/u/ssh-here && git config --globa
   git init -q --bare -b main origin.git && git init -q -b main repo &&
   git -C repo remote add origin git@github.com:o/r.git &&
   git -C repo commit -q --allow-empty -m one && git -C repo push -q -u origin main'
-user 'agent-fleet init >/dev/null && sed -i "1i mux = \"tmux\"" .config/agent-fleet/fleet.toml'
+# A busy machine under the container queues a spawn, the coordinator's own included.
+user 'agent-fleet init >/dev/null &&
+  sed -i "1i mux = \"tmux\"\nmax_load_per_core = 1000" .config/agent-fleet/fleet.toml'
 
 fail() { echo "setup-service-e2e: $1" >&2; exit 1; }
 units="agent-fleet-hub agent-fleet-host agent-fleet-tmux"

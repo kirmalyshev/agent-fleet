@@ -345,7 +345,10 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
     if !script.is_file() {
         bail!("ready script {ready:?} is not in {}", checkout.display());
     }
-    let mut cmd = tokio::process::Command::new(&script);
+    // A ready script builds: below the person's own programs, as a heavy job (#2367).
+    let lower = crate::fleet_config::lowers();
+    let mut cmd =
+        tokio::process::Command::from(crate::platform::class_command(script.as_os_str(), lower));
     cmd.args(args).arg(worktree).current_dir(worktree);
     let out = crate::kill::limited(cmd, Duration::from_secs(15 * 60))
         .await
@@ -879,6 +882,21 @@ async fn run_spawn(
             &r.name,
         )
         .await?;
+    }
+    // Best effort: a pane that refuses it costs the person's windows their lead, not the spawn.
+    if shell
+        && host.cfg.lower
+        && let Err(e) = lower(
+            &host.cfg.mux,
+            made.pane.as_deref().unwrap_or_default(),
+            &r.name,
+        )
+        .await
+    {
+        eprintln!(
+            "agent-fleet host: spawn {}: not at a lower class: {e:#}",
+            r.name
+        );
     }
     let identity = pane_identity(&host.cfg.mux, &r.agent);
     prof.env.extend(identity.clone());
@@ -3400,6 +3418,7 @@ pub(crate) mod tests {
             config_dir: None,
             locks: Vec::new(),
             heavy_root: None,
+            lower: false,
             stall_min: 15,
             waiting_min: 10,
             stuck_act,
@@ -5396,6 +5415,42 @@ profile = "devin"
                 && r.worktree.as_deref() == Some(real.as_str())
         );
         assert_eq!(r.branch, None, "the requested branch is not named");
+    }
+
+    /// #2367: the pane's shell is lowered before any setup line, over which a new shell's
+    /// startup files would otherwise go.
+    #[tokio::test]
+    async fn a_spawn_lowers_the_panes_shell_before_its_setup() {
+        let Some(line) = crate::platform::FACTS.lower_shell else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (mut host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        Arc::get_mut(&mut host).unwrap().cfg.lower = true;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        let calls = stub.calls.lock().unwrap().clone();
+        let sent: Vec<&str> = calls
+            .iter()
+            .filter_map(|(_, p)| p["text"].as_str())
+            .collect();
+        let at = |what: &str| sent.iter().position(|t| t.contains(what));
+        let lowered = at(line).expect("the lowering line");
+        assert!(lowered < at("export ").expect("the setup"), "{sent:?}");
     }
 
     #[tokio::test]
