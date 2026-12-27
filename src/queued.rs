@@ -550,8 +550,6 @@ mod tests {
         }
     }
 
-    /// Every (phase, move) pair next to the moves it makes: a move added to `next` by
-    /// accident fails here, and so does a legal move removed.
     #[test]
     fn a_try_is_stale_after_90_s_where_a_pass_is_2_min_apart() {
         assert_eq!(stale_after(EVERY), Duration::seconds(90));
@@ -562,6 +560,8 @@ mod tests {
         assert_eq!(stale_after(Duration::seconds(3)), Duration::seconds(2));
     }
 
+    /// Every (phase, move) pair next to the moves it makes: a move added to `next` by
+    /// accident fails here, and so does a legal move removed.
     #[test]
     fn a_queued_spawn_is_one_explicit_state_machine() {
         let t0 = "2026-12-14T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
