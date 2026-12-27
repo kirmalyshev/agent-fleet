@@ -635,7 +635,8 @@ pub(crate) enum Cmd {
         json: bool,
     },
     /// What was typed in agents' panes and answered, kept with passwords and tokens masked:
-    /// list it or forget it. An agent sees and forgets only its own pane's.
+    /// list it or forget it. An agent sees and forgets only its own pane's; a person at a
+    /// terminal of their own, all.
     Said {
         #[command(subcommand)]
         cmd: SaidCmd,
