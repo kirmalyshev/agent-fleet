@@ -121,6 +121,9 @@ pub struct Task {
     /// Who wrote its `task.created`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+    /// What the forge last said of its record (#2573); none yet is `open`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<crate::event::TaskRecord>,
 }
 
 /// The owner directly before the newest one (#1586), a release in between or not.
@@ -164,6 +167,9 @@ impl Serialize for Task {
         }
         if let Some(by) = &self.created_by {
             out.serialize_entry("created_by", by)?;
+        }
+        if let Some(record) = &self.record {
+            out.serialize_entry("record", record)?;
         }
         out.serialize_entry("state", &self.state())?;
         out.end()
@@ -265,6 +271,8 @@ struct TaskJson {
     goal: Option<super::goals::TaskGoal>,
     #[serde(default)]
     created_by: Option<String>,
+    #[serde(default)]
+    record: Option<crate::event::TaskRecord>,
 }
 
 impl<'de> Deserialize<'de> for Task {
@@ -291,6 +299,7 @@ impl<'de> Deserialize<'de> for Task {
             before: t.before,
             goal: t.goal,
             created_by: t.created_by,
+            record: t.record,
         })
     }
 }
@@ -470,6 +479,7 @@ pub(crate) fn task_for_test(
         before: None,
         goal: None,
         created_by: None,
+        record: None,
     }
 }
 
@@ -1250,6 +1260,7 @@ impl State {
             before: None,
             goal: None,
             created_by: None,
+            record: None,
         })
     }
 }
@@ -1338,6 +1349,14 @@ impl State {
             Known::DepAdded(d) => {
                 if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
                     t.blocked_by.insert(d.on.clone());
+                }
+            }
+            Known::TaskRecord(d) => {
+                // A record of a task nobody wrote of makes none.
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id))
+                    && d.may_follow(t.record.as_ref())
+                {
+                    t.record = Some(d.clone());
                 }
             }
             Known::DepRemoved(d) => {
@@ -1513,6 +1532,47 @@ mod tests {
             Some("agent:h/s/a"),
             "history kept"
         );
+    }
+
+    /// #2573: what the forge says of a task's record is one value, moved by the table: a repeat
+    /// and an older word change nothing, a reopening does, and a task nobody wrote of is not made.
+    #[test]
+    fn a_record_moves_only_as_the_table_lists() {
+        use RecordState::{Completed, NotPlanned, Open};
+        let t = "task:p/1";
+        let at = |day: u32| Some(format!("2026-03-{day:02}T00:00:00Z").parse().unwrap());
+        let said = |state, at| agent_ev(Known::TaskRecord(TaskRecord { state, at })).into_event();
+        let mut s = State::default();
+        s.apply(&said(Completed, at(2)));
+        assert!(s.tasks.is_empty(), "a record makes no task");
+        s.apply(
+            &agent_ev(Known::TaskCreated(TaskCreated {
+                title: "one".into(),
+                url: None,
+            }))
+            .into_event(),
+        );
+        for (state, when, then) in [
+            (Open, at(1), None),
+            (Completed, at(2), Some((Completed, at(2)))),
+            (Completed, at(3), Some((Completed, at(2)))),
+            (Open, at(1), Some((Completed, at(2)))),
+            (Open, None, Some((Open, None))),
+            (NotPlanned, at(4), Some((NotPlanned, at(4)))),
+            (Completed, at(5), Some((Completed, at(5)))),
+        ] {
+            s.apply(&said(state, when));
+            let got = s.tasks[t].record.as_ref().map(|r| (r.state, r.at));
+            assert_eq!(got, then, "{state:?} at {when:?}");
+        }
+        let kept = serde_json::to_value(&s.tasks[t]).unwrap();
+        let back: Task = serde_json::from_value(kept.clone()).unwrap();
+        assert_eq!(back, s.tasks[t]);
+        // A state file from before the field, or from a binary rolled back to.
+        let mut old = kept;
+        old.as_object_mut().unwrap().remove("record");
+        let old: Task = serde_json::from_value(old).unwrap();
+        assert_eq!(old.record, None);
     }
 
     #[test]

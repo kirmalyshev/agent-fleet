@@ -2484,7 +2484,8 @@ impl State {
             | Known::DepRemoved(_)
             | Known::BlockerRaised(_)
             | Known::BlockerResolved(_)
-            | Known::Handoff(_) => self.fold_tasks(e, k),
+            | Known::Handoff(_)
+            | Known::TaskRecord(_) => self.fold_tasks(e, k),
             Known::AskRaised(_)
             | Known::AskAnswered(_)
             | Known::AskWithdrawn(_)
