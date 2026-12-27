@@ -602,7 +602,9 @@ mod tests {
              esac\n",
         );
         let gh = gh.to_str().unwrap();
-        let limit = Duration::from_millis(300);
+        // Starting a script can take long on a loaded machine: only the one that hangs may run
+        // out of time.
+        let limit = Duration::from_secs(30);
         assert_eq!(
             check_link(gh, "https://github.com/o/r/pull/1", limit).await,
             super::super::LinkCheck::Exists
@@ -624,7 +626,12 @@ mod tests {
             super::super::LinkCheck::Offline
         );
         assert_eq!(
-            check_link(gh, "https://github.com/o/r/pull/504", limit).await,
+            check_link(
+                gh,
+                "https://github.com/o/r/pull/504",
+                Duration::from_millis(300)
+            )
+            .await,
             super::super::LinkCheck::Offline
         );
         assert_eq!(

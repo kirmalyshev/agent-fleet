@@ -1617,6 +1617,10 @@ async fn check_links(
     .await
 }
 
+/// The way out for a link that is right and that only this machine cannot reach.
+const LINKS_ONLY_OPERATOR: &str =
+    "Put a link only the operator can open in `backticks` and say where it opens.";
+
 async fn check_links_with<F, Fut>(
     urls: Vec<String>,
     probe: F,
@@ -1674,14 +1678,14 @@ where
     if !dead.is_empty() {
         if dead.len() == 1 {
             let (url, why) = &dead[0];
-            bail!("nothing was raised: link did not open: {url} ({why})");
+            bail!("nothing was raised: link did not open: {url} ({why})\n{LINKS_ONLY_OPERATOR}");
         }
         let list = dead
             .iter()
             .map(|(url, why)| format!("- {url} ({why})"))
             .collect::<Vec<_>>()
             .join("\n");
-        bail!("nothing was raised: links did not open:\n{list}");
+        bail!("nothing was raised: links did not open:\n{list}\n{LINKS_ONLY_OPERATOR}");
     }
     let mut notes = Vec::new();
     if no_network {
@@ -2006,9 +2010,6 @@ mod tests {
         hub_server.abort();
     }
 
-    /// #2351: when the asking host is offline (no route, macOS offline DNS failure, or every
-    /// remote link timing out), the card is still raised with a note; an online bad domain, a
-    /// timeout beside an answered remote link, or a dead link still refuses.
     #[tokio::test]
     async fn a_name_is_looked_up_and_the_probe_keeps_its_port() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2023,6 +2024,20 @@ mod tests {
         assert!(got.unwrap().status().is_success());
     }
 
+    #[tokio::test]
+    async fn a_link_only_the_operator_can_open_raises_the_card_in_backticks() {
+        // Nothing listens on port 1.
+        let link = "http://127.0.0.1:1/page";
+        let refused = super::check_links(&format!("See {link}"), None, &[]).await;
+        let why = refused.unwrap_err().to_string();
+        assert!(why.ends_with(super::LINKS_ONLY_OPERATOR), "{why}");
+        let quoted = format!("See `{link}`, on your own computer");
+        assert_eq!(super::check_links(&quoted, None, &[]).await.unwrap(), None);
+    }
+
+    /// #2351: when the asking host is offline (no route, macOS offline DNS failure, or every
+    /// remote link timing out), the card is still raised with a note; an online bad domain, a
+    /// timeout beside an answered remote link, or a dead link still refuses.
     #[tokio::test]
     async fn ask_with_no_network_raises_card_with_unchecked_note() {
         let dir = tempfile::tempdir().unwrap();
