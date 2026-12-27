@@ -153,8 +153,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `agent-name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `agent-name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken` and `ownerless` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -362,6 +362,32 @@ pub fn unknown_panes(
                     name.map_or(String::new(), |n| format!(" ({n})"))
                 ),
             )
+        })
+        .collect()
+}
+
+/// `agent-name`: an agent of `host` up under a name its multiplexer (`refuses`) will not start a
+/// program under, as the pane id the fleet gives a pane without a name: no restart and no return
+/// after a crash until it has one (#2512).
+pub fn unusable_names(
+    s: &State,
+    host: &str,
+    refuses: impl Fn(&str) -> Option<String>,
+) -> Vec<Finding> {
+    s.agents
+        .iter()
+        .filter(|(_, a)| a.host == host)
+        .filter(|(_, a)| !a.pane.as_deref().is_some_and(crate::mux::chat_pane))
+        .filter_map(|(id, _)| {
+            let why = refuses(crate::agent_id::short(id))?;
+            Some(finding(
+                "agent-name",
+                id.clone(),
+                format!(
+                    "{why}; until then it is not restarted and does not come back after a \
+                     crash: agent-fleet rename {id} <new-name>"
+                ),
+            ))
         })
         .collect()
 }
@@ -3343,6 +3369,38 @@ mod tests {
         assert_eq!(f.len(), 1, "{f:?}");
         assert_eq!(f[0].subject, "agent:h/s/coordinator");
         assert!(f[0].detail.contains("agent_pane_busy"), "{}", f[0].detail);
+    }
+
+    #[test]
+    fn an_agent_up_under_a_name_herdr_will_not_start_is_named_with_the_rename() {
+        let mut s = State::default();
+        for (id, host, pane) in [
+            ("agent:h/s/w1:p1", "h", "w1:p1"),
+            ("agent:h/s/fine", "h", "w2:p1"),
+            ("agent:other/s/w3:p1", "other", "w3:p1"),
+        ] {
+            s.agents.insert(
+                id.into(),
+                crate::state::Agent {
+                    bg_job: false,
+                    life: String::new(),
+                    host: host.into(),
+                    kind: None,
+                    pane: Some(pane.into()),
+                    state: crate::event::AgentState::Idle,
+                    since: Utc::now(),
+                    worked: None,
+                    finished: None,
+                    session: String::new(),
+                    usage: None,
+                },
+            );
+        }
+        let got = unusable_names(&s, "h", crate::mux::herdr_name_problem);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].subject, "agent:h/s/w1:p1");
+        let rename = "agent-fleet rename agent:h/s/w1:p1 <new-name>";
+        assert!(got[0].detail.ends_with(rename), "{}", got[0].detail);
     }
 
     #[test]

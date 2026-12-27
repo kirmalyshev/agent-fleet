@@ -88,6 +88,11 @@ impl PartialEq for Mux {
     }
 }
 
+/// Why herdr refuses to start or name an agent `name`. The other multiplexers take any.
+pub(crate) fn herdr_name_problem(name: &str) -> Option<String> {
+    crate::state::name_problem(name)
+}
+
 /// Whether `pane` is the id of a chat: a seat or a taken one.
 pub(crate) fn chat_pane(pane: &str) -> bool {
     pane == joined::SEAT_PANE || pane.starts_with(taken::PANE)
@@ -120,6 +125,12 @@ impl Mux {
             Mux::Joined(j) => j.chat_messages(pane).await,
             _ => None,
         }
+    }
+
+    /// Why this multiplexer would refuse to start or name an agent `name`: asked before
+    /// anything is closed for a start (#2512).
+    pub(crate) fn agent_name_problem(&self, name: &str) -> Option<String> {
+        self.is_herdr().then(|| herdr_name_problem(name)).flatten()
     }
 
     pub(crate) fn is_herdr(&self) -> bool {

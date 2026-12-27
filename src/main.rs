@@ -1279,6 +1279,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             ) else {
                 bail!("run adopt in a herdr pane: HERDR_SOCKET_PATH is unset");
             };
+            if let Some(why) = sock.agent_name_problem(name) {
+                bail!(why);
+            }
             let state = ctx.state().await?;
             let host_name = ctx.host_name();
             let plan = adopt::plan(&state, &host_name, &session, pane, name)
@@ -1465,10 +1468,16 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     crate::fleet_config::mux_kind(&dir),
                     Ok(crate::fleet_config::MuxKind::Herdr)
                 )
-                && let Some(config) = scan::herdr_config()
             {
-                let on = crate::fleet_config::comeback_start(&dir);
-                f.extend(doctor::herdr_resume_finding(on, &config));
+                if let Some(config) = scan::herdr_config() {
+                    let on = crate::fleet_config::comeback_start(&dir);
+                    f.extend(doctor::herdr_resume_finding(on, &config));
+                }
+                f.extend(doctor::unusable_names(
+                    &state,
+                    &ctx.host_name(),
+                    mux::herdr_name_problem,
+                ));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
             f.extend(doctor::host_program_findings(&state));
