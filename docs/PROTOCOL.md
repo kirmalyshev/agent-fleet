@@ -2958,7 +2958,7 @@ work, no new `/exit` is typed for 30 minutes.
 The host keeps in `<data dir>/mux-up.json` which run of the multiplexer's server listed who is up,
 and what each holds: its open tasks and their blockers, as at the last listing. When another server
 answers, it makes the list of those to come back, `<data dir>/return.json`, one state per agent
-(wanted, starting, held, back, left, given up; one table of moves, each naming its attempt), and
+(wanted, starting, held, unlisted, back, left, given up; one table of moves, each naming its attempt), and
 90 s later its log says in one block who of them would come back, in which order (coordinator, leads,
 those with open work, the rest), how (runs already, same pane, new pane) or why not. Whether one
 runs is read from its pane's processes: yes, no, or not known with why. One booked lost at its
@@ -2966,7 +2966,14 @@ shell is marked: a person may have ended it. Blockers are named by id in the log
 the file. Whether a session also runs outside its pane is not
 looked at for the list. For 10 min after, one said not to run that runs after all gets a line of
 its own; after that the entries still open are looked at once a minute, so one ends when its
-agent runs again, also when a person started it. An agent lost longer ago than the log keeps one
+agent runs again, also when a person started it.
+
+One proved back is `unlisted` (#2787; in the file `back` with `unlisted`, which an older build
+reads as back) until a listing of that list's own server names it: who is up is written from a
+listing only. `mux-up.json` is written first, then the entry is `back`. A crash before then takes
+it along as one still on its way, its starts still counted. It is `left` when it ends while the
+server lives (closed, or by the log, as a retire), and when it was booked at its shell and a later
+listing of that server does not name it. One merely not named yet stays `unlisted`. An agent lost longer ago than the log keeps one
 (`LOST_KEPT`) and not known to have ended is not brought back: it is said and held.
 
 With `[comeback] start = true` in the machine's fleet.toml (off without it) the host also starts
