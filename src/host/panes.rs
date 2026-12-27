@@ -444,6 +444,11 @@ async fn show(
     let mut check = tokio::time::interval(CHECK);
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = tokio::time::Instant::now();
+    // What the page was last told of a pane scrolled back in its multiplexer.
+    let mut said_back = false;
+    if let Some(word) = target.back_word(&mut said_back) {
+        send(socket, word).await?;
+    }
     loop {
         let Some(mut stream) = target.stream(size).await else {
             return Some(("cannot stream the pane".into(), true));
@@ -478,10 +483,16 @@ async fn show(
                     match target.size(remote_pane::tty_size).await {
                         Ok(now) if now != size => {
                             size = now;
+                            if let Some(word) = target.back_word(&mut said_back) {
+                                send(socket, word).await?;
+                            }
                             break;
                         }
                         Ok(_) => {}
                         Err(why) => return Some((why, true)),
+                    }
+                    if let Some(word) = target.back_word(&mut said_back) {
+                        send(socket, word).await?;
                     }
                 }
                 Some(said) = async { typing.as_mut()?.answers.recv().await } => {
@@ -577,6 +588,55 @@ mod tests {
             assert!(said.contains(r#""type":"refused""#), "{said}");
             assert!(said.contains(r#""n":3"#), "{said}");
         }
+    }
+
+    /// #2500: a pane scrolled back in herdr is said so to a page that only reads, and no more
+    /// is done to it; a write brings it to its end first.
+    #[tokio::test]
+    async fn a_scrolled_pane_is_said_to_a_reader_and_brought_down_only_by_a_write() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("herdr.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let (conn, _) = listener.accept().await.unwrap();
+                let (read, mut write) = conn.into_split();
+                let mut line = String::new();
+                BufReader::new(read).read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                let method = request["method"].as_str().unwrap().to_string();
+                let result = match method.as_str() {
+                    "pane.get" => json!({"pane": {"scroll": {"offset_from_bottom": 7}}}),
+                    _ => json!({}),
+                };
+                seen.lock().unwrap().push(method);
+                let answer = format!("{}\n", json!({"result": result}));
+                write.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let view = View::herdr("herdr", &sock, "s", "w1:p1");
+        // No process to read a size off: the scroll is asked all the same.
+        let _ = view.size(|_| None).await;
+        let mut said = false;
+        let word = view.back_word(&mut said).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&word).unwrap(),
+            json!({"type": "scrolled", "back": true})
+        );
+        assert_eq!(view.back_word(&mut said), None, "said once");
+        assert!(!calls.lock().unwrap().iter().any(|m| m == "pane.scroll"));
+        // The typing task writes through a clone.
+        view.clone().text("x").await.unwrap();
+        let calls = calls.lock().unwrap();
+        let at = |m: &str| calls.iter().position(|c| c == m);
+        assert!(
+            at("pane.scroll").unwrap() < calls.len() - 1,
+            "scrolled first: {calls:?}"
+        );
+        assert!(!view.scrolled_back());
     }
 
     #[test]

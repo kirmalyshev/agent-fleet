@@ -804,7 +804,8 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
         let mut v = view(&fleet).await;
         assert_eq!(message(&mut v, "machine").await["typing"], false);
         assert_eq!(message(&mut v, "machine").await["typing"], true);
-        screen(&mut v, "ready-to-be-read").await;
+        // Any frame: what was typed has written over the pane's first words.
+        message(&mut v, "terminal.frame").await;
         v
     };
     let got = || std::fs::read_to_string(fleet.path("got-coordinator")).unwrap_or_default();

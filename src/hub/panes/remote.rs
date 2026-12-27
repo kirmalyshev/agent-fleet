@@ -297,6 +297,7 @@ fn probed(text: &str) -> Option<String> {
 #[derive(Debug, PartialEq)]
 enum Passed {
     Typed,
+    Scrolled,
     Frame,
     Refused,
     Gone,
@@ -310,6 +311,8 @@ fn passed(text: &str, types: bool) -> Option<Passed> {
     }
     match serde_json::from_str::<Kind>(text).ok()?.r#type {
         "typed" if types => Some(Passed::Typed),
+        // Said to a reader too: what it sees is then not the pane's newest.
+        "scrolled" => Some(Passed::Scrolled),
         "terminal.frame" => Some(Passed::Frame),
         "refused" => Some(Passed::Refused),
         "gone" => Some(Passed::Gone),
@@ -705,6 +708,10 @@ mod tests {
         let typed = r#"{"type":"typed","n":1}"#;
         assert_eq!(passed(typed, false), None);
         assert_eq!(passed(typed, true), Some(Passed::Typed));
+        let scrolled = r#"{"type":"scrolled","back":true}"#;
+        for types in [false, true] {
+            assert_eq!(passed(scrolled, types), Some(Passed::Scrolled));
+        }
         assert_eq!(
             passed(r#"{"type":"gone","reason":"x"}"#, false),
             Some(Passed::Gone)

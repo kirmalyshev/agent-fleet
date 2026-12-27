@@ -1603,7 +1603,7 @@ shows its question; a row or Alt+1…9 puts that agent in it, or moves to the pa
 a divider, or focus it and use the arrows. A split only watches: it changes no pane's size on the
 machine. Narrower, the focused pane is shown alone and these chords reach the program.
 
-**A pane on another machine** (#2500) can be read, not typed into. A machine whose host is not
+**A pane on another machine** (#2500) can be read, and typed into if its owner says so. A machine whose host is not
 the hub's shows no terminal until its owner turns that on, per machine:
 
 ```sh
@@ -1629,6 +1629,25 @@ an `https` hub address with the public certificate authorities only, and these t
 proxy from the environment. Where a machine runs several hosts, one of them shows its panes.
 `panes.toml` there holds what was turned on. A `remote = "type"` in it only reads: typing will
 have a command of its own.
+
+**Typing** is turned on apart, on the same machine, once reading is on:
+
+```sh
+agent-fleet panes typing on     # says who can then type, and asks for a yes
+agent-fleet panes typing off
+```
+
+What is typed there can run any command on that machine, as you. Whoever holds the hub's shared
+token or a paired phone can then type, every agent on the hub's machine among them, and so can
+whoever controls the hub's machine. Whoever holds that machine's pane token can pose as it and read
+what is typed. Over plain HTTP it crosses the network readable. Text, paste, the arrow keys and the
+composer's message can be typed; no file can be sent, and there is no history or *Fit to this
+screen*. `panes off` ends typing with reading.
+
+`panes on` and `panes typing on` are a person's: they refuse when an agent of the fleet runs them,
+and `typing on` wants a terminal and a `yes`. That stops a mistake and an agent that follows its
+rules. It does not stop one that clears its environment and leaves its process tree, or writes
+`panes.toml` itself: do not count it as a guard. Turning off is open to anyone.
 
 **The composer** is the box under the focused pane, beside the terminal: typing into the terminal
 works as before. On a computer Enter sends and Shift+Enter is a new line; on a phone Enter is a new
@@ -2206,6 +2225,38 @@ it refuses agents, panes, the fleet's own daemons and your own ancestors, and si
 agent's process only when the watch reported it hung and a sample confirms it is idle. So an
 agent cannot kill itself or a neighbour's work. A process a live `keep` covers is not reported
 `HUNG`, and no hung report lets anyone but the keep's owner stop it.
+
+## After the multiplexer's server ends
+
+When the server of the multiplexer ends, the agents in it end with it. The host lists those that
+were up and says in its log who of them can be resumed, and `agent-fleet doctor --comeback` says
+the same before anything happens. By default it starts none of them. To have it start them:
+
+```toml
+# the machine's fleet.toml
+[comeback]
+start = true
+```
+
+herdr resumes sessions by itself too unless its own config says otherwise, and starts them without
+the fleet's settings. Turn that off where the switch is on; `agent-fleet doctor` says when it is
+not:
+
+```toml
+# herdr's config.toml
+[session]
+resume_agents_on_restore = false
+```
+
+A program you started yourself, outside the fleet, then does not come back by itself either.
+
+It then resumes them one after the other, the coordinator first, then leads, then those with open
+work, in the folder and with the arguments they had. It waits while the machine is short of memory
+or too loaded, and it does not start an agent whose session may still run somewhere. Those it
+does not bring back are named to their leads, and on a card if no lead is up.
+
+Before a rollback to a build older than the one that reads `[comeback]`, remove the section: an
+older build refuses a fleet.toml with a key it does not know.
 
 ## Restarting agents after an update
 

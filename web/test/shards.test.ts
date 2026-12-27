@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
-import {declared, filesOf, short, SHARDS, testFiles, WEBKIT, WEBKIT_TOO} from './shards.ts';
+import {declared, filesOf, short, SHARDS, testFiles, WEBKIT, WEBKIT_SECONDS, WEBKIT_TOO} from './shards.ts';
 
 test('the shards run every test file on disk, each once', () => {
   assert.deepEqual([...SHARDS.filter(shard => shard !== 'webkit').flatMap(filesOf), ...WEBKIT].sort(), testFiles());
@@ -14,9 +14,13 @@ test("WebKit's job runs its own file, and again the ones Safari must do too", ()
     // Else the job would run it in Chromium once more.
     const source = readFileSync(new URL(name, import.meta.url), 'utf8');
     // Or through the harness, which launches it.
-    const launcher = /from '\.\/harness\.ts'/.test(source) ? readFileSync(new URL('harness.ts', import.meta.url), 'utf8') : source;
+    const launcher = /from '\.\/(harness|goalsHub)\.ts'/.test(source) ? readFileSync(new URL('harness.ts', import.meta.url), 'utf8') : source;
     assert.match(launcher, /await engine\.launch\(\)/, name);
   }
+});
+
+test("WebKit's times name only files its job runs", () => {
+  assert.deepEqual(Object.keys(WEBKIT_SECONDS).filter(name => !filesOf('webkit').includes(name)), []);
 });
 
 test('the workflow runs every shard', () => {
