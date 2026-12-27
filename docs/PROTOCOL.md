@@ -11,6 +11,17 @@ Three rules carry the design:
 2. **Messages are doorbells; events are the truth.** A prompt typed into an agent's terminal can
    be lost. So the message is an event first (`msg.sent`), and delivery is a second event
    (`msg.delivered`). A lost doorbell is visible as sent and not delivered, and it is retried.
+   Two things typed into a pane at once are one line, so a look at a pane and what is then typed
+   there are one step (#2714). The host does both under a lock in its memory and under
+   `typing.flock` in the data dir, which a coordinator's rotation, another process, takes over its
+   look and its Enter and over its look and `/exit`; the kernel frees it with its holder, and
+   neither holds it over a turn. The host waits 3 s for it: then a ring stays pending with no try
+   counted, a nudge is held back, a restart is refused and a move's `/exit` waits for the next
+   pass. A rotation waits 30 s and then fails as for unsent text. A lock file that cannot be opened
+   is said once in the log and typed past. A doorbell that waits for the agent to start working
+   keeps the file 2 s, by when it is typed. While a spawn briefs an agent, from before it can be
+   rung until the brief was taken or failed, no doorbell and no nudge goes to its pane; the mark
+   is in the host's memory, so a host restarted mid-brief has none.
 3. **Humans are authenticated, agents do not speak for them.** An event whose actor is a human
    may only enter through a human-only channel. The one channel is the board's routes,
    `POST /board/answer`, `POST /board/undo` and `POST /board/task`, behind the shared hub token; `POST /events` refuses `actor.kind = human` outright.

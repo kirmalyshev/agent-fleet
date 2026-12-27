@@ -811,8 +811,10 @@ async fn typed_step(
     method: &str,
     mut params: serde_json::Value,
 ) -> Step {
-    let _typing = host.typing_lock().await;
-    if host.restart_holds(pane) {
+    let Some(_typing) = host.typing_lock().await else {
+        return Step::Held;
+    };
+    if host.restart_holds(pane) || host.being_briefed(pane) {
         return Step::Held;
     }
     let look = crate::stuck::in_box(&host.cfg.mux, pane, kind);
