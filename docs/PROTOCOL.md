@@ -1827,7 +1827,19 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   has not shown in either figure yet, so it counts as 3 more of load and 5 GB less of memory
   until then, and the next starts while both still hold with those counted; two admissions are
   3 s apart at the least (#2224). Beside other jobs memory has to hold for the one about to start
-  too, at the same 5 GB; the first on an empty queue goes by the floor alone. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
+  too, at the same 5 GB; the first on an empty queue goes by the floor alone. On battery under `[heavy] min_battery_percent` (default 30; 0: off) no job starts, the merge
+  gate's, a self-update's build and a ticket 15 minutes old included (#2472); a return after a crash does not wait, a
+  running job is left
+  to end, and a waiter's line names the charge and the key. On AC at any charge, with no battery of
+  its own, or where the power cannot be read, nothing waits for it. On macOS `pmset -g batt` is
+  asked (5 s limit); on Linux `/sys/class/power_supply`, where a supply of `scope` `Device` is none
+  of the machine's and an online charger counts as AC. The answer serves every waiter of the
+  machine for 30 s (`agent-fleet/power.json` under the user's cache dir). A binary from before the
+  key refuses a fleet.toml that sets it. Each host also looks once a minute, whether or not it has
+  `[heavy]`, and tells the root coordinator once when on battery at 20% or less, once at 10% or
+  less (`BLOCKED`, with the charge and how many wait in the queue, no command line), and, only after such a tell, once
+  that AC is back (`INFO`). What was told is kept in `battery.json` in the host's data dir, so a
+  restart says nothing twice. A dead ticket or mark — its pid gone, or the recorded process start (the boot id and ticks on Linux, which a stepped clock leaves alone, #1225) no longer
   matching — is pruned by whichever process next takes the lock, and the lock dir goes with the
   last job. `owner` names the oldest running job alone, so `--holders heavy` shows it, though
   every running mark is a live seat. A stopped waiter (SIGSTOP) stays a live ticket and holds

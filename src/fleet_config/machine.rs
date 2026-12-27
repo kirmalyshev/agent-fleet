@@ -807,6 +807,10 @@ pub struct HeavyConfig {
     /// the pattern syntax). A binary from before this key refuses the whole file.
     #[serde(default)]
     pub commands: Vec<String>,
+    /// On battery under this charge, in percent, no job of the queue starts (#2472); 0: never
+    /// held. Default 30. A binary from before this key refuses the whole file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_battery_percent: Option<u8>,
     /// A self-update waits behind every job and gives way when memory runs short, as on a
     /// machine with no load ceiling. A binary from before this key refuses the whole file.
     #[serde(default)]
@@ -818,6 +822,8 @@ pub struct HeavyConfig {
 /// ceiling of 1.0 admitted two more jobs a minute apart and the load peaked at 16.9 (#847).
 pub const DEFAULT_HEAVY_LOAD_PER_CORE: f64 = 0.0;
 
+pub const DEFAULT_MIN_BATTERY: u8 = 30;
+
 fn default_heavy_load_per_core() -> f64 {
     DEFAULT_HEAVY_LOAD_PER_CORE
 }
@@ -826,6 +832,9 @@ impl HeavyConfig {
     pub fn check(&self) -> Result<()> {
         if !self.max_load_per_core.is_finite() || self.max_load_per_core < 0.0 {
             bail!("heavy.max_load_per_core must be 0 or more");
+        }
+        if self.min_battery_percent.is_some_and(|p| p > 100) {
+            bail!("heavy.min_battery_percent must be 100 or less");
         }
         Ok(())
     }
@@ -842,6 +851,7 @@ pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
             Ok(crate::heavy::Rule {
                 update_last: h.update_last,
                 max_load_per_core: h.max_load_per_core,
+                min_battery: h.min_battery_percent.unwrap_or(DEFAULT_MIN_BATTERY),
                 min_memory_free: crate::state::Limits::default().min_memory_free,
             })
         })
