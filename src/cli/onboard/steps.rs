@@ -3084,8 +3084,6 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    /// A choice of `setup` that the next command would lose is one the person's agent does not
-    /// know it made (#2227).
     #[test]
     fn a_yes_is_taken_out_of_a_command_and_every_other_choice_stays() {
         let mut args: Vec<String> = [
@@ -3108,6 +3106,8 @@ mod tests {
         );
     }
 
+    /// A choice of `setup` that the next command would lose is one the person's agent does not
+    /// know it made (#2227).
     #[test]
     fn the_next_command_keeps_every_choice_setup_takes() {
         // These are other commands: none of them comes to the stop.
