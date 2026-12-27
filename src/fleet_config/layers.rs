@@ -39,6 +39,8 @@ pub struct Difference {
     pub from: Source,
     /// Why `after` is not taken and `before` stays.
     pub held: Option<&'static str>,
+    /// What is wrong with taking it, for a value that is taken.
+    pub note: Option<&'static str>,
 }
 
 impl std::fmt::Display for Difference {
@@ -46,7 +48,13 @@ impl std::fmt::Display for Difference {
         let before = self.before.as_deref().unwrap_or("unset (built in)");
         let (key, after, from) = (&self.key, &self.after, self.from.words());
         match self.held {
-            None => write!(f, "{key}: before {before}, after {after}, from {from}"),
+            None => {
+                write!(f, "{key}: before {before}, after {after}, from {from}")?;
+                match self.note {
+                    Some(note) => write!(f, "; {note}"),
+                    None => Ok(()),
+                }
+            }
             Some(why) => write!(
                 f,
                 "{key}: stays {before}; {after} from {from} is not taken: {why}"
@@ -86,9 +94,38 @@ fn number(v: &Value) -> Option<f64> {
     v.as_float().or_else(|| v.as_integer().map(|i| i as f64))
 }
 
+/// Whether `value` of `key` is what is built in: a file that writes it says nothing new.
+fn is_built_in(key: &str, value: &Value) -> bool {
+    let is_number = |n: f64| number(value) == Some(n);
+    match key {
+        "max_load_per_core" => is_number(DEFAULT_MAX_LOAD_PER_CORE),
+        "min_disk_free_gb" => is_number(DEFAULT_MIN_DISK_FREE_GB),
+        "min_memory_free_gb" => is_number(DEFAULT_MIN_MEMORY_FREE_GB),
+        "base" => value.as_str() == Some(super::default_base().as_str()),
+        "retire.transcripts" | "review.release" => value.as_str() == Some("keep"),
+        "idle.auto_retire" => value.as_bool() == Some(true),
+        "idle.stale_min" => is_number(super::IdleConfig::default().stale_min as f64),
+        "orphan_pr.apply" => value.as_bool() == Some(false),
+        "orphan_pr.days" => is_number(super::default_days().into()),
+        "orphan_pr.guarded" => list(Some(value)) == guarded_built_in(),
+        _ => false,
+    }
+}
+
+fn guarded_built_in() -> Vec<Value> {
+    super::default_guarded()
+        .into_iter()
+        .map(Value::String)
+        .collect()
+}
+
+fn list(v: Option<&Value>) -> Vec<Value> {
+    v.and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
 /// Why the machine's `value` of `key` would loosen a protection the repository's file has today
-/// by leaving `key` out.
-fn loosens(key: &str, value: &Value, has_ready_sh: bool) -> Option<&'static str> {
+/// by leaving `key` out. `applies`: that file has `[orphan_pr] apply = true`.
+fn loosens(key: &str, value: &Value, has_ready_sh: bool, applies: bool) -> Option<&'static str> {
     let looser = |limit: f64, higher_is_looser: bool| {
         number(value).is_some_and(|n| match higher_is_looser {
             true => n > limit,
@@ -113,8 +150,18 @@ fn loosens(key: &str, value: &Value, has_ready_sh: bool) -> Option<&'static str>
         "review.release" if value.as_str() == Some("ready") => {
             Some("it closes panes that stay open today")
         }
-        "idle.auto_retire" if value.as_bool() == Some(true) => Some("it retires agents"),
         "orphan_pr.apply" if value.as_bool() == Some(true) => Some("it closes pull requests"),
+        "orphan_pr.days" if applies && looser(super::default_days().into(), false) => {
+            Some("it closes pull requests sooner")
+        }
+        "orphan_pr.guarded"
+            if applies
+                && !guarded_built_in()
+                    .iter()
+                    .all(|g| list(Some(value)).contains(g)) =>
+        {
+            Some("a pull request that waits for a person today would be closed")
+        }
         "chores" => Some("it starts commands and spawns for this repository"),
         _ => None,
     }
@@ -144,21 +191,30 @@ pub(crate) fn over_machine(
 ) -> (Table, Vec<Difference>) {
     let mut out = repo.clone();
     let mut found = Vec::new();
-    let mut note = |key: String, before: Option<&Value>, after: &Value, held| {
+    let applies = repo
+        .get("orphan_pr")
+        .and_then(|t| t.get("apply"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    let mut note = |key: String, after: &Value, held| {
         found.push(Difference {
             key,
-            before: before.map(shown),
+            before: None,
             after: shown(after),
             from: Source::Machine,
             held,
+            note: None,
         });
     };
     for key in SCALARS {
         let Some(value) = machine.get(key).filter(|_| !repo.contains_key(key)) else {
             continue;
         };
-        let held = loosens(key, value, has_ready_sh);
-        note(key.into(), None, value, held);
+        if is_built_in(key, value) {
+            continue;
+        }
+        let held = loosens(key, value, has_ready_sh, applies);
+        note(key.into(), value, held);
         if held.is_none() {
             let value = match (key, value.as_str()) {
                 ("brief" | "review_brief", Some(file)) => {
@@ -184,14 +240,17 @@ pub(crate) fn over_machine(
                 continue;
             }
             let key = format!("{table}.{name}");
-            let mut held = loosens(&key, value, has_ready_sh);
+            if is_built_in(&key, value) {
+                continue;
+            }
+            let mut held = loosens(&key, value, has_ready_sh, applies);
             if table == "profiles"
                 && !prefix(value).is_empty()
                 && ours.values().any(|p| prefix(p) == prefix(value))
             {
                 held = Some("its prefix is another profile's here");
             }
-            note(key, None, value, held);
+            note(key, value, held);
             if held.is_none() {
                 ours.insert(name.clone(), value.clone());
             }
@@ -207,8 +266,11 @@ pub(crate) fn over_machine(
             continue;
         }
         let key = format!("retire.{name}");
-        let held = loosens(&key, value, has_ready_sh);
-        note(key, None, value, held);
+        if is_built_in(&key, value) {
+            continue;
+        }
+        let held = loosens(&key, value, has_ready_sh, applies);
+        note(key, value, held);
         if held.is_none() {
             ours.insert(name.clone(), value.clone());
         }
@@ -219,12 +281,8 @@ pub(crate) fn over_machine(
     if let Some(chores) = machine.get("chores")
         && !repo.contains_key("chores")
     {
-        note(
-            "chores".into(),
-            None,
-            chores,
-            loosens("chores", chores, false),
-        );
+        let held = loosens("chores", chores, false, applies);
+        note("chores".into(), chores, held);
     }
     // What the machine's rules name in `repos` is checked against its `[repos]`.
     if let Some(repos) = machine.get("repos")
@@ -283,6 +341,7 @@ pub(crate) fn merge_layers(
                     after: shown_checks(value),
                     from,
                     held,
+                    note: None,
                 });
                 if held.is_some() {
                     take = before;
@@ -314,7 +373,6 @@ fn shown_checks(v: &Value) -> String {
 }
 
 fn merge_loosens(key: &str, before: Option<&Value>, after: &Value) -> Option<&'static str> {
-    let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
     match key {
         "gate" if before.is_some() && before != Some(after) => Some("it replaces the gate"),
         "up_to_date"
@@ -442,6 +500,28 @@ mod tests {
         let (got, found) = over_machine(&repo, &machine, Path::new("/m"), true);
         assert_eq!(got, repo);
         assert_eq!(held(&found).len(), found.len(), "{found:?}");
-        assert_eq!(found.len(), 10, "{found:?}");
+        // `idle.auto_retire = true` is what is built in, so it is no finding.
+        assert_eq!(found.len(), 9, "{found:?}");
+    }
+
+    #[test]
+    fn a_value_that_is_built_in_differs_in_nothing() {
+        let machine = table(
+            "max_load_per_core = 2\nmin_disk_free_gb = 5.0\nbase = \"origin/main\"\nretire = { transcripts = \"keep\" }\n[review]\nrelease = \"keep\"\n[idle]\nauto_retire = true\nstale_min = 20\n[orphan_pr]\napply = false\ndays = 3\n",
+        );
+        let (got, found) = over_machine(&Table::new(), &machine, Path::new("/m"), false);
+        assert_eq!((got, found), (Table::new(), Vec::new()));
+    }
+
+    #[test]
+    fn a_repository_that_closes_pull_requests_keeps_how_soon_and_which() {
+        let machine = table("[orphan_pr]\ndays = 1\nguarded = [\"docs/\"]\n");
+        let applies = table("[orphan_pr]\napply = true\n");
+        let (got, found) = over_machine(&applies, &machine, Path::new("/m"), false);
+        assert_eq!(got, applies);
+        assert_eq!(held(&found), ["orphan_pr.days", "orphan_pr.guarded"]);
+        let (got, found) = over_machine(&Table::new(), &machine, Path::new("/m"), false);
+        assert_eq!(got["orphan_pr"]["days"].as_integer(), Some(1));
+        assert!(held(&found).is_empty());
     }
 }

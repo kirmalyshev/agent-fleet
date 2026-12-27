@@ -674,8 +674,9 @@ async fn candidate(
     match checks(&listed) {
         Ok(None) => {}
         Ok(Some(running)) => waits = Some(format!("checks still run: {}", running.join(", "))),
-        // No required check at all: the gate is what proves it.
-        Err(failed) if failed.is_empty() => {}
+        // No required check at all: a gate of the repository's own is what proves it.
+        Err(failed) if failed.is_empty() && admitted.cfg.merge.gate_proves() => {}
+        Err(failed) if failed.is_empty() => bail!("{}", super::NO_PROOF_BY_AN_INHERITED_GATE),
         Err(failed) => bail!("required check failed: {}", failed.join(", ")),
     }
     let files = crate::forge::changed_paths(super::forge_of(s.gh), s.repo, n).await?;
@@ -1231,6 +1232,8 @@ mod tests {
         dir: tempfile::TempDir,
         /// The configured gate: `merge-gate.sh` is the one that replays for a reducer PR.
         gate: &'static str,
+        /// The gate is the machine-wide one the repository did not have.
+        inherited: bool,
         /// `[merge] ends_older_runs` of the machine.
         ends: &'static [&'static str],
         gh: String,
@@ -1358,14 +1361,14 @@ case "$*" in
     for arg; do case $arg in body=*) echo "\"${arg#body=}\"" >> $d/comments${n%/comments} ;; esac; done ;;
   "api --paginate repos/o/r/issues/"*) n=${3#repos/o/r/issues/}; cat $d/comments${n%/comments} 2>/dev/null; true ;;
   "pr view "*" --json body") echo "{\"body\":\"$(cat $d/body$3 2>/dev/null)\"}" ;;
-  "pr checks "*) echo '[{"name":"build","bucket":"pass"}]' ;;
+  "pr checks "*) cat $d/checks 2>/dev/null || echo '[{"name":"build","bucket":"pass"}]' ;;
   "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/fleet.toml"*)
     echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
   "api --paginate repos/o/r/pulls/"*previous_filename*) n=${3#repos/o/r/pulls/}; cat $d/files${n%/files} 2>/dev/null; true ;;
   "api --paginate repos/o/r/pulls/"*) cat $d/files 2>/dev/null; true ;;
   "api -H Accept: application/vnd.github.raw+json repos/o/r/contents/.agent-fleet/rebuild.sh"*)
     $g show main:.agent-fleet/rebuild.sh 2>/dev/null || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; } ;;
-  "api repos/o/r/branches/main") echo '{"protection":{"required_status_checks":{"enforcement_level":"everyone","contexts":["build"]}}}' ;;
+  "api repos/o/r/branches/main") cat $d/branch 2>/dev/null || echo '{"protection":{"required_status_checks":{"enforcement_level":"everyone","contexts":["build"]}}}' ;;
   "api repos/o/r/rules/branches/main") echo '[]' ;;
   "run list -R o/r --limit 50 --event push "*) cat $d/push 2>/dev/null || echo '[]' ;;
   "api repos/o/r/actions/runs/9/jobs"*) echo '{"total_count":1,"jobs":[{"name":"build","conclusion":"failure"}]}' ;;
@@ -1408,6 +1411,7 @@ esac
             Self {
                 gh: gh.display().to_string(),
                 gate: "gate.sh",
+                inherited: false,
                 ends: &["Rust"],
                 dir,
                 work,
@@ -1418,6 +1422,7 @@ esac
         async fn run(&self) -> (Result<Ran>, Vec<String>) {
             let machine = Config {
                 gate: Some(self.gate.into()),
+                gate_inherited: self.inherited,
                 ends_older_runs: self.ends.iter().map(|n| n.to_string()).collect(),
                 ..Config::default()
             };
@@ -1491,6 +1496,31 @@ esac
         // Main's CI: once to gather, then only right before each merge.
         let calls = std::fs::read_to_string(f.dir.path().join("calls")).unwrap();
         assert_eq!(calls.matches("--event push ").count(), 4, "{calls}");
+    }
+
+    /// #2823: in a batch too, an inherited gate proves nothing where no check is required.
+    #[tokio::test]
+    async fn a_batch_under_an_inherited_gate_wants_a_required_check() {
+        for (inherited, required, merges) in [
+            (true, true, true),
+            (true, false, false),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            let mut f = Fleet::new(&[(1, "a")]);
+            f.inherited = inherited;
+            if !required {
+                std::fs::write(f.dir.path().join("checks"), "[]").unwrap();
+                let none = r#"{"protection":{"required_status_checks":{"contexts":[]}}}"#;
+                std::fs::write(f.dir.path().join("branch"), none).unwrap();
+            }
+            let (ran, said) = f.run().await;
+            let merged = ran.map(|r| r.merged).unwrap_or_default();
+            let case = format!("inherited={inherited} required={required}: {said:?}");
+            assert_eq!(!merged.is_empty(), merges, "{case}");
+            let told = said.iter().any(|l| l.contains("only the machine-wide one"));
+            assert_eq!(told, !merges, "{case}");
+        }
     }
 
     /// Two PRs that change the reducer, under a gate that replays, its script beside `gate.sh`.

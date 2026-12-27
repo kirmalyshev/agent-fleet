@@ -384,8 +384,9 @@ fn machine_config_of(src: &str, repo: &str) -> Result<Config> {
         _ => None,
     };
     let under = Under { section, wide };
-    let (keys, _) = layers::merge_layers(under.section.as_ref(), None, &under.wide);
+    let (keys, found) = layers::merge_layers(under.section.as_ref(), None, &under.wide);
     let mut c: Config = keys.try_into()?;
+    c.gate_inherited = inherits_the_gate(&found);
     c.under = under;
     Ok(c)
 }
@@ -403,12 +404,22 @@ pub(crate) fn merge_table(src: &str) -> Result<toml::Table> {
 pub(crate) fn of_base(src: &str, machine: &Config) -> Result<Config> {
     config_of(src)?;
     let under = &machine.under;
-    let (keys, _) = layers::merge_layers(
+    let (keys, found) = layers::merge_layers(
         under.section.as_ref(),
         Some(&merge_table(src)?),
         &under.wide,
     );
-    Ok(keys.try_into()?)
+    let mut c: Config = keys.try_into()?;
+    c.gate_inherited = inherits_the_gate(&found);
+    Ok(c)
+}
+
+/// Whether the gate is one the repository did not have: the machine-wide one, over a
+/// `[merge.repos]` section or a repository's file that sets none. One the section names counts.
+fn inherits_the_gate(found: &[layers::Difference]) -> bool {
+    found
+        .iter()
+        .any(|d| d.key == "merge.gate" && d.from == layers::Source::Machine && d.held.is_none())
 }
 
 /// fleet.toml's `[merge]` on the PR's base branch over `machine`'s, per key; `machine`'s alone
@@ -1800,7 +1811,13 @@ async fn main_gate(
 /// The required checks, waited on while they run. All that `base` requires must be listed:
 /// GitHub lists a check once its job exists, and one that needs other jobs comes late.
 ///
-/// `gated`: a `[merge] gate` already proved the merge result, so a repository with no required
+/// Why the machine-wide gate alone merges nothing in a repository that had no gate (#2823).
+pub(crate) const NO_PROOF_BY_AN_INHERITED_GATE: &str = "no required checks, and the [merge] gate \
+    is only the machine-wide one: nothing proves the head. To merge by the gate alone, write `gate` \
+    into [merge.repos.\"owner/repo\"] of the machine's fleet.toml, or into [merge] of the \
+    repository's";
+
+/// `merge`: whether a `[merge] gate` of the repository's own already proved the merge result, so a repository with no required
 /// checks merges on the gate alone; without a gate, none refuses.
 ///
 /// `pushed`: this run just pushed the head (#1459). Its checks take a moment to appear and run
@@ -1808,7 +1825,7 @@ async fn main_gate(
 async fn required_checks(
     a: &Ask<'_>,
     base: &str,
-    gated: bool,
+    merge: &Config,
     pushed: bool,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
@@ -1842,7 +1859,10 @@ async fn required_checks(
             Ok(None) => passed = true,
             Ok(Some(_)) => {}
             Err(f) if f.is_empty() && pushed && poll < 9 => {}
-            Err(f) if f.is_empty() && gated => passed = true,
+            Err(f) if f.is_empty() && merge.gate_proves() => passed = true,
+            Err(f) if f.is_empty() && merge.gate_inherited => {
+                bail!("#{}: {NO_PROOF_BY_AN_INHERITED_GATE}", a.pr)
+            }
             Err(f) if f.is_empty() => bail!(
                 "#{}: no [merge] gate and no required checks: nothing proves the head",
                 a.pr
@@ -2245,7 +2265,7 @@ pub(crate) async fn run_detaching(
         }
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     }
-    required_checks(a, &pr.base, cfg.merge.gate.is_some(), pushed, say)
+    required_checks(a, &pr.base, &cfg.merge, pushed, say)
         .await
         .map_err(|e| with_retry(e, a, pushed, &head))?;
     // The head's CI proved the head, not its merge with the base as it is now: two PRs green on
@@ -5142,6 +5162,63 @@ prefix = \"s-\"
         let f = rewind();
         f.put("compare", "identical\n");
         assert!(f.run(H, None).await.0.is_ok(), "a forward pin merges");
+    }
+
+    /// #2823: a machine-wide gate the repository did not have adds to the checks and proves
+    /// nothing alone; one its section names does.
+    #[tokio::test]
+    async fn an_inherited_gate_does_not_stand_for_required_checks() {
+        const WIDE: &str = "[merge]\ngate = \"gate.sh\"\n";
+        let listed = format!("{WIDE}[merge.repos.\"o/r\"]\nup_to_date = false\n");
+        let named = "[merge.repos.\"o/r\"]\ngate = \"gate.sh\"\n";
+        for (machine, own_file, proves) in [
+            (listed.as_str(), false, false),
+            (WIDE, true, false),
+            (WIDE, false, true),
+            (named, true, true),
+        ] {
+            for required in [true, false] {
+                let mut f = Fake::new();
+                f.machine = machine_config_of(machine, "o/r").unwrap();
+                // The fake's own fleet.toml on the base goes, or is one without a gate.
+                if own_file {
+                    f.put("fleet.toml", "[merge]\nup_to_date = false\n");
+                } else {
+                    let _ = std::fs::remove_file(f.dir.path().join("fleet.toml"));
+                }
+                if !required {
+                    f.put("checks", "[]");
+                    f.put("branch", "{}");
+                }
+                let co = f.dir.path().join("checkout");
+                std::fs::create_dir(&co).unwrap();
+                crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 0\n");
+                for args in [
+                    vec!["init", "-q", "-b", "main"],
+                    vec!["add", "gate.sh"],
+                    vec!["commit", "-qm", "gate"],
+                    vec!["remote", "add", "origin", co.to_str().unwrap()],
+                ] {
+                    let ok = std::process::Command::new("git")
+                        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                        .arg(&co)
+                        .args(&args)
+                        .status()
+                        .unwrap()
+                        .success();
+                    assert!(ok, "git {args:?}");
+                }
+                let r = f.run(H, None).await.0;
+                let case = format!("{machine:?} own_file={own_file} required={required}");
+                if required || proves {
+                    assert!(r.is_ok(), "{case}: {r:?}");
+                } else {
+                    let e = format!("{:#}", r.unwrap_err());
+                    assert!(e.contains("only the machine-wide one"), "{case}: {e}");
+                    assert!(!f.calls().contains("pr merge"), "{case}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

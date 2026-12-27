@@ -1266,14 +1266,17 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
     let adds = at_base
         .as_deref()
         .is_some_and(crate::fleet_config::is_addition);
+    // Whether `review_brief` is the machine's, and so is there and not on the base.
+    let mut brief_is_the_machines = false;
     let (mut cfg, cfg_dir, mut note) = match at_base.filter(|_| !adds) {
-        Some(src) => (
-            parse_over(&src, machine, dir)
-                .with_context(|| format!("{base}:.agent-fleet/fleet.toml"))?
-                .0,
-            None,
-            None,
-        ),
+        Some(src) => {
+            let (cfg, differ, _) = parse_over(&src, machine, dir)
+                .with_context(|| format!("{base}:.agent-fleet/fleet.toml"))?;
+            brief_is_the_machines = differ
+                .iter()
+                .any(|d| d.key == "review_brief" && d.held.is_none());
+            (cfg, None, None)
+        }
         None => {
             let (cfg, cfg_dir) = load_in(dir, machine)?;
             let note = (!adds && dir.join(".agent-fleet/fleet.toml").exists()).then(|| {
@@ -1305,8 +1308,7 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
     let brief = match (&cfg.review_brief, &cfg_dir) {
         _ if cfg.profiles.values().all(|p| p.review.is_empty()) => None,
         (None, _) => None,
-        // Inherited from the machine's file, so it is there and not on the base.
-        (Some(f), None) if machine.is_some_and(|m| Path::new(f).starts_with(m)) => {
+        (Some(f), None) if brief_is_the_machines => {
             Some(std::fs::read_to_string(f).with_context(|| format!("read review_brief {f:?}"))?)
         }
         (Some(f), None) => {
@@ -4388,6 +4390,29 @@ mod tests {
             "the working tree's"
         );
         assert!(note.is_some_and(|n| n.contains("working tree")));
+    }
+
+    /// #2823: only a `review_brief` that came from the machine's file is read from this machine.
+    #[test]
+    fn a_base_file_cannot_name_a_file_of_this_machine_as_its_review_brief() {
+        let d = tempfile::tempdir().unwrap();
+        let (co, machine) = (d.path().join("co"), d.path().join("machine"));
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("fleet.toml"), "").unwrap();
+        std::fs::write(machine.join("secret"), "not for a reviewer").unwrap();
+        sh(d.path(), &["init", "-q", "--bare", "origin"]);
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        let named = machine.join("secret");
+        let toml = format!("review_brief = \"{}\"\n{TOML}", named.display());
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), toml).unwrap();
+        sh(&co, &["add", "."]);
+        sh(&co, &["commit", "-q", "-m", "review"]);
+        sh(&co, &["push", "-q", "origin", "main"]);
+        sh(&co, &["fetch", "-q", "origin"]);
+        let e = format!("{:#}", load(&co, Some(&machine)).err().unwrap());
+        assert!(e.contains("review_brief: git show"), "{e}");
     }
 
     #[test]

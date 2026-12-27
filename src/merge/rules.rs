@@ -37,8 +37,26 @@ pub fn report(
         .map(|src| super::merge_table(&src))
         .transpose()?;
     let under = super::machine_config(Some(machine), repo)?.under;
-    found.extend(layers::merge_layers(under.section.as_ref(), theirs.as_ref(), &under.wide).1);
+    let (keys, mut merge) =
+        layers::merge_layers(under.section.as_ref(), theirs.as_ref(), &under.wide);
+    let gate = keys.get("gate").and_then(toml::Value::as_str);
+    for d in &mut merge {
+        if d.key == "merge.gate" && d.held.is_none() && gate.is_some_and(|g| !has_file(checkout, g))
+        {
+            d.note = Some("the repository has no such script, so every merge there is refused");
+        }
+    }
+    found.extend(merge);
     Ok((found, why))
+}
+
+/// Whether the default branch has `path`; the checkout, where there is no `origin/HEAD`.
+fn has_file(checkout: &Path, path: &str) -> bool {
+    let git = |args: &[&str]| crate::worktree::git(checkout, args);
+    match git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]) {
+        Some(base) => git(&["cat-file", "-t", &format!("{base}:{path}")]).is_some(),
+        None => checkout.join(path).is_file(),
+    }
 }
 
 /// `fleet-rules`: a value the per-key reading of `fleet.toml` found and does not take, as it
@@ -58,13 +76,18 @@ pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path)
                 format!("its fleet.toml is read alone, without the machine's: {why}"),
             ));
         }
-        out.extend(found.iter().filter(|d| d.held.is_some()).map(|d| {
-            finding(
-                "fleet-rules",
-                repo,
-                format!("{d}; write the key into the repository's fleet.toml to settle it"),
-            )
-        }));
+        out.extend(
+            found
+                .iter()
+                .filter(|d| d.held.is_some() || d.note.is_some())
+                .map(|d| {
+                    let settle = match d.held {
+                        Some(_) => "; write the key into the repository's fleet.toml to settle it",
+                        None => "",
+                    };
+                    finding("fleet-rules", repo, format!("{d}{settle}"))
+                }),
+        );
     }
     out
 }
@@ -99,5 +122,24 @@ mod tests {
                 "merge.host: before unset (built in), after \"box\", from the machine's section for the repository",
             ]
         );
+    }
+
+    #[test]
+    fn an_inherited_gate_the_repository_lacks_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let (machine, co) = (dir.path().join("m"), dir.path().join("co"));
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::create_dir_all(&co).unwrap();
+        std::fs::write(
+            machine.join("fleet.toml"),
+            "[merge]\ngate = \"wide.sh\"\n[merge.repos.\"o/r\"]\nhost = \"box\"\n",
+        )
+        .unwrap();
+        let repos = BTreeMap::from([("o/r".to_string(), co.clone())]);
+        let named = held_rule_findings(&repos, &machine);
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(format!("{named:?}").contains("no such script"), "{named:?}");
+        std::fs::write(co.join("wide.sh"), "").unwrap();
+        assert!(held_rule_findings(&repos, &machine).is_empty());
     }
 }

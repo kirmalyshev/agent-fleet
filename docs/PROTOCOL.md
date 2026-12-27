@@ -2327,7 +2327,8 @@ only key. For the spawn repo of an agent, the first of these decides:
 
 1. the machine's `[idle.repos]` entry, over the repository's own `.agent-fleet/fleet.toml` too;
 2. the `[idle] auto_retire` of the file the repository is read from: its own fleet.toml when it
-   has the key, else the machine's (a machine's `true` is never taken into a repository's whole file);
+   has the key, else the machine's (so a repository's file that says nothing takes a machine's
+   `false`);
 3. `true`.
 
 An entry never turns on the retire for a repository whose fleet.toml does not load. A bad value,
@@ -4657,7 +4658,9 @@ once (#2823):
 The fleet's own kinds, a kind not known and a person's words ring as without the switch. The one
 ring stands for all that wait: `agent-fleet read` brings them. For its 15 minutes such a tell is
 not `lost` (`stats`), not `undelivered` (`doctor`) and not `unread` (the sender is not told), and
-it gives no sample to the ring times.
+it gives no sample to the ring times. `quiet_to_leads` is a new key of `[tells]`, so set it on a
+machine only once every agent-fleet there runs a build that knows it (an older one refuses the
+whole file), and take it out before a rollback.
 
 ### fleet.toml per key
 
@@ -4679,8 +4682,16 @@ A value that would loosen a gate or a protection is not taken, and `doctor` name
 - into a repository's whole file, from the machine's: a `max_load_per_core`, `min_disk_free_gb`
   or `min_memory_free_gb` looser than built in; `ready` where the checkout has its own
   `.agent-fleet/ready.sh`; `retire` scripts; `transcripts = "delete"`; `[review]
-  release = "ready"`; `[idle] auto_retire = true`; `[orphan_pr] apply = true`; `[chores]`; a
+  release = "ready"`; `[orphan_pr] apply = true`, and where the repository's file has it, fewer
+  `days` or a `guarded` entry gone; `[chores]`; a
   profile whose `prefix` another one of the repository's file has.
+
+A value equal to what is built in differs in nothing and is not named.
+
+A machine-wide `gate` over a repository's file or `[merge.repos]` section that sets none is taken:
+it runs and adds to the required checks. It does not stand for them: where no check is required,
+nothing is merged, as before, and the refusal says where to write `gate` so that it does. `repo
+rules` and `doctor` also name such a gate whose script the repository does not have.
 
 Where the two files cannot be read together, the repository's file is read alone and `doctor`
 says why. `agent-fleet repo rules` prints, for every connected repository, each value the two

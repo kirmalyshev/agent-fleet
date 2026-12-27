@@ -292,7 +292,20 @@ pub struct MergeConfig {
     pub repos: BTreeMap<String, MergeConfig>,
     /// What the machine's file says under a repository's own, set by `merge::machine_config`.
     #[serde(skip)]
+    // lint-allow(wire): never read from a file and never written.
     pub under: layers::Under,
+    /// The gate comes from the machine-wide keys over a repository's own that set none, set
+    /// where the two are read together (#2823): it adds to the checks and does not stand for them.
+    #[serde(skip)]
+    // lint-allow(wire): never read from a file and never written.
+    pub gate_inherited: bool,
+}
+
+impl MergeConfig {
+    /// Whether the gate alone proves a head of a repository that requires no check.
+    pub(crate) fn gate_proves(&self) -> bool {
+        self.gate.is_some() && !self.gate_inherited
+    }
 }
 
 /// A PR with `label` merges only when the newest run, at the head that merges, of `check` succeeded.

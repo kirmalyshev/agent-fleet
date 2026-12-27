@@ -4435,8 +4435,8 @@ mod tests {
             ("", None, 1),
             (OFF, None, 0),
             ("", Some(""), 1),
-            // With no entry the project's file stands, whatever the machine's `[idle]` says.
-            ("", Some(OFF), 1),
+            // Per key (#2823): a project that says nothing takes the machine's `[idle]` 'off'.
+            ("", Some(OFF), 0),
             (OFF, Some(OTHER), 0),
             ("", Some(OTHER), 1),
             (OFF, Some(ENTRY_ON), 1),
