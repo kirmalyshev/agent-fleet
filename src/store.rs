@@ -11,6 +11,31 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::event::{Body, Event};
 
+/// Which journal lines are asked for; what is `None` asks for any.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct JournalSought<'a> {
+    /// The day in UTC.
+    pub day: Option<chrono::NaiveDate>,
+    pub author: Option<&'a str>,
+    pub task: Option<&'a str>,
+    pub goal: Option<&'a str>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl JournalSought<'_> {
+    fn holds(&self, e: &Event) -> bool {
+        let goal = match &e.body {
+            Body::Known(k) => k.goal(),
+            Body::Unknown(_) => return false,
+        };
+        self.day.is_none_or(|d| e.ts.date_naive() == d)
+            && self.author.is_none_or(|a| e.actor.id == a)
+            && self.task.is_none_or(|t| e.task.as_deref() == Some(t))
+            && self.goal.is_none_or(|g| goal == Some(g))
+    }
+}
+
 /// A write that waits for the common commit (#2649).
 #[derive(Clone)]
 pub enum Held {
@@ -792,6 +817,27 @@ impl Store {
         .collect()
     }
 
+    /// The journal's lines (#2656) that `sought` asks for, the newest first, at most `limit`.
+    // Its command comes with the writers, a release after this reader.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn journal(&self, sought: &JournalSought, limit: usize) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT json FROM events WHERE type = 'journal.noted' ORDER BY seq DESC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for json in rows {
+            if out.len() >= limit {
+                break;
+            }
+            let e: Event = serde_json::from_str(&json?)?;
+            if sought.holds(&e) {
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+
     /// The position of the event `id`, for `of_types`; `None` for no cursor.
     pub fn position(&self, id: Option<&str>) -> Result<i64> {
         match id {
@@ -1174,5 +1220,42 @@ mod tests {
         s.set_meta("cursor", "a").unwrap();
         s.set_meta("cursor", "b").unwrap();
         assert_eq!(s.meta("cursor").unwrap().as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn the_journal_is_read_newest_first_by_day_author_task_and_goal() {
+        let s = Store::memory().unwrap();
+        let ev = |n: u32, day: &str, who: &str, task: &str, goal: &str| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("01J0000000000000000000000{n}"), "v": 1,
+                "ts": format!("{day}T23:00:00Z"), "actor": {"kind": "agent", "id": who},
+                "project": "p", "task": task, "type": "journal.noted",
+                "data": {"text": format!("line {n}"), "goal": goal}
+            }))
+            .unwrap()
+        };
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        for e in [
+            ev(1, "2026-03-01", a, "task:p/1", "goal:x"),
+            ev(2, "2026-03-02", b, "task:p/1", "goal:y"),
+            ev(3, "2026-03-02", a, "task:p/2", "goal:x"),
+        ] {
+            s.append(&e).unwrap();
+        }
+        let read = |sought: JournalSought, limit| -> Vec<String> {
+            let got = s.journal(&sought, limit).unwrap();
+            got.iter().map(|e| e.id[25..].to_string()).collect()
+        };
+        let any = JournalSought::default;
+        assert_eq!(read(any(), 10), ["3", "2", "1"]);
+        assert_eq!(read(any(), 2), ["3", "2"]);
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 2);
+        assert_eq!(read(JournalSought { day, ..any() }, 10), ["3", "2"]);
+        let author = Some(a);
+        assert_eq!(read(JournalSought { author, ..any() }, 10), ["3", "1"]);
+        let task = Some("task:p/1");
+        assert_eq!(read(JournalSought { task, ..any() }, 10), ["2", "1"]);
+        let goal = Some("goal:x");
+        assert_eq!(read(JournalSought { goal, ..any() }, 10), ["3", "1"]);
     }
 }

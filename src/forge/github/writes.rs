@@ -32,6 +32,15 @@ pub(in crate::forge) async fn squash_merge(
 
 /// Whether a comment of `<repo>#<pr>` reads `body`.
 async fn holds(via: Via<'_>, repo: &str, pr: u64, body: &str) -> Result<bool> {
+    any_comment(via, repo, pr, |b| b == body).await
+}
+
+pub(in crate::forge) async fn any_comment(
+    via: Via<'_>,
+    repo: &str,
+    pr: u64,
+    is: impl Fn(&str) -> bool,
+) -> Result<bool> {
     let path = format!("repos/{repo}/issues/{pr}/comments");
     let out = ask(
         via,
@@ -40,7 +49,7 @@ async fn holds(via: Via<'_>, repo: &str, pr: u64, body: &str) -> Result<bool> {
     .await?;
     Ok(out
         .lines()
-        .any(|l| serde_json::from_str::<String>(l).is_ok_and(|b| b == body)))
+        .any(|l| serde_json::from_str::<String>(l).is_ok_and(|b| is(&b))))
 }
 
 pub(in crate::forge) async fn post_comment(

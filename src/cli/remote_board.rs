@@ -166,7 +166,7 @@ pub(crate) async fn link(ctx: &Ctx, hub: &str) -> Result<()> {
 
 /// Whether this command runs for an agent of the fleet that is not the coordinator. With no
 /// `--as` or `AGENT_FLEET_AGENT` and outside herdr, it is no agent the fleet knows.
-async fn fleet_agent_here(ctx: &Ctx) -> Result<bool> {
+pub(crate) async fn fleet_agent_here(ctx: &Ctx) -> Result<bool> {
     // #2193: a taken chat is the fleet's, and a chat with a pane's mark is nobody, not a person.
     let dir = &ctx.paths.dir;
     if crate::seat::marked()

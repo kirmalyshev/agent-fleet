@@ -316,7 +316,7 @@ fn forge_of(gh: &str) -> Via<'_> {
 }
 
 /// A merged PR.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Merged {
     pub head: String,
     /// The merge commit; `None` when `gh pr merge` answered but the PR was not seen `MERGED`
@@ -874,7 +874,19 @@ async fn carried(
             let ct = git(&co, &["rev-parse", &format!("{c}^{{tree}}")])
                 .await
                 .map_err(|e| no(format!("rev-parse {c}: {e}")))?;
-            if t != ct {
+            // Where git merges clean, the built files may also be what the build gives (#2006).
+            if t != ct
+                && !rebuild::is_rebuild(
+                    a,
+                    &co,
+                    base,
+                    (p1.as_str(), p2.as_str()),
+                    (t.as_str(), ct.as_str()),
+                    say,
+                )
+                .await
+                .map_err(|e| no(format!("{} cannot be built: {e}", short(&c))))?
+            {
                 return Err(no(format!(
                     "{} is not the clean auto-merge (its tree is not merge-tree's answer)",
                     short(&c)
@@ -937,31 +949,18 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
     Ok(())
 }
 
-/// Where a gate runs: the connected checkout when it is on the base branch and at
-/// `origin/<base>`, else a scratch worktree detached at `origin/<base>`. The scratch tree is what
-/// makes the gate independent of what the connected checkout happens to hold.
-enum GateTree {
-    Checkout,
-    Scratch(PathBuf),
-}
+/// Where a gate and a rebuild run: a scratch worktree detached at the commit they judge, never
+/// the connected checkout, which an update or a person may move under them (#2374).
+struct GateTree(PathBuf);
 
 impl GateTree {
-    fn path<'a>(&'a self, checkout: &'a Path) -> &'a Path {
-        match self {
-            Self::Checkout => checkout,
-            Self::Scratch(path) => path,
-        }
-    }
-
     /// Remove the scratch tree and, when git cannot, its administrative entry too. The entry is
     /// unique to this run, so deleting it directly is safe; `worktree prune` would keep one fresh
     /// entry for months. Err names what is left, because a leftover base tree must never be silent.
     /// A directory left is noted in `GATE_LEFT`: without its entry no listing names it. The caller
     /// holds `GATE_LOCK`.
     async fn cleanup(self, checkout: &Path) -> Result<(), String> {
-        let Self::Scratch(path) = self else {
-            return Ok(());
-        };
+        let Self(path) = self;
         let name = path.display().to_string();
         if git(checkout, &["worktree", "remove", "--force", &name])
             .await
@@ -1087,7 +1086,7 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.starts_with("merge-gate.base."));
         if scratch {
-            GateTree::Scratch(path.clone())
+            GateTree(path.clone())
                 .cleanup(checkout)
                 .await
                 .map_err(|e| anyhow!("a previous merge gate's {} is left: {e}", path.display()))?;
@@ -1109,8 +1108,7 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The gate tree for `base`: the checkout when its own branch is `base` and it is at
-/// `origin/<base>` as just fetched; otherwise a fresh detached worktree of `origin/<base>`, clean
+/// The gate tree for `base`: a fresh detached worktree of `origin/<base>` as just fetched, clean
 /// by construction. A checkout on `base` that is ahead or aside, or has local changes of the
 /// gate, is refused. Ok is the tree and the short commit the gate script comes from.
 async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree, String)> {
@@ -1147,11 +1145,6 @@ async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree,
                 checkout.display()
             );
         }
-        // Behind by any commit, the gate or a script it calls may be an old one (#2552).
-        let current = ["merge-base", "--is-ancestor", &remote, "HEAD"];
-        if git(checkout, &current).await.is_ok() {
-            return Ok((GateTree::Checkout, at));
-        }
     }
 
     let parent = checkout.parent().unwrap_or_else(|| Path::new("/"));
@@ -1168,14 +1161,14 @@ async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree,
     let at = match git(&path, &["rev-parse", "--short", "HEAD"]).await {
         Ok(at) => at,
         Err(e) => {
-            let cleanup = GateTree::Scratch(path).cleanup(checkout).await;
+            let cleanup = GateTree(path).cleanup(checkout).await;
             if let Err(c) = cleanup {
                 bail!("the detached base worktree has no HEAD: {e}; cleanup: {c}");
             }
             bail!("the detached base worktree has no HEAD: {e}");
         }
     };
-    Ok((GateTree::Scratch(path), at))
+    Ok((GateTree(path), at))
 }
 
 /// The gate process itself, in its own process group. The caller owns any worktree cleanup,
@@ -1498,7 +1491,7 @@ async fn run_gate(
             left.display()
         ));
     }
-    let gate_root = tree.path(&checkout).to_path_buf();
+    let gate_root = tree.0.clone();
     let script = gate_root.join(gate);
     if !script.is_file() {
         let missing = format!(
@@ -2017,12 +2010,30 @@ pub async fn post_verdict(
 }
 
 /// `run`'s refusal when the PR's lifecycle already ended — `CLOSED`, or `MERGED` at another
-/// head — so there is nothing to merge. The caller writes `merge.done` for it, spending the
-/// PR's kept verdict and implementer binding.
+/// head — so there is nothing to merge. The caller writes `merge.done` for it (`done`),
+/// spending the PR's kept verdict and implementer binding.
 #[derive(Debug)]
 pub struct NotOpen {
     pub pr: u64,
     pub state: String,
+    /// What was merged, of a `MERGED` one.
+    pub merged: Option<Merged>,
+}
+
+impl NotOpen {
+    /// The `merge.done` of this end: of a merged PR at its own head, else of a close.
+    pub(crate) fn done(&self, repo: &str, asked: &str) -> crate::event::MergeDone {
+        match &self.merged {
+            Some(m) => done(repo, self.pr, m.clone(), None),
+            None => crate::event::MergeDone {
+                repo: repo.into(),
+                pr: self.pr,
+                sha: asked.into(),
+                commit: None,
+                skip_review: None,
+            },
+        }
+    }
 }
 
 impl std::fmt::Display for NotOpen {
@@ -2146,9 +2157,15 @@ pub(crate) async fn run_detaching(
         });
     }
     if pr.state != "OPEN" {
+        let merged = (pr.state == "MERGED").then_some(Merged {
+            head: pr.head,
+            commit: pr.commit,
+            already: true,
+        });
         return Err(NotOpen {
             pr: n,
             state: pr.state,
+            merged,
         }
         .into());
     }
@@ -2168,12 +2185,9 @@ pub(crate) async fn run_detaching(
         tokio::time::sleep(a.tick * 6).await;
         mergeable = pr_view(a).await?.mergeable;
     }
-    // GitHub may still answer for the base as it was before the batch's last merge.
-    let conflicts = match covered {
-        Some(c) => c.conflicts(a, &pr.base, &head).await?,
-        None => false,
-    };
-    let pushed = conflicts || mergeable == "CONFLICTING";
+    // A batch never rebuilds here: what it merges was checked against its base, GitHub may still
+    // answer for the base as it was before the batch's last merge, and `holds` refuses a conflict.
+    let pushed = covered.is_none() && mergeable == "CONFLICTING";
     let mut told = std::collections::BTreeSet::new();
     let ci = covered.map(|c| c.ci.clone()).unwrap_or_default();
     // Early, so that a red base costs no gate and no push. A batch read it for its stack; it is
@@ -2313,7 +2327,7 @@ async fn rebuild_head(
     head: &str,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<String> {
-    let new = rebuild::push(a, base, head, say)
+    let new = rebuild::push(a, base, head, false, say)
         .await
         // One line: the last line of a refusal is what reaches the implementer.
         .map_err(|e| anyhow!("#{} CONFLICTS with {base}: {}", a.pr, e.replace('\n', " ")))?;
@@ -2381,13 +2395,14 @@ pub(crate) fn queued_note(repo: &str, pr: u64, sha: &str) -> String {
     )
 }
 
-/// The `merge.done` of a merged PR.
+/// The `merge.done` of a merged PR. It always names a commit: readers take one without for a
+/// close (#2714). Where the server names no merge commit, the head.
 pub fn done(repo: &str, pr: u64, m: Merged, skip_review: Option<&str>) -> crate::event::MergeDone {
     crate::event::MergeDone {
         repo: repo.into(),
         pr,
+        commit: m.commit.or_else(|| Some(m.head.clone())),
         sha: m.head,
-        commit: m.commit,
         skip_review: skip_review.map(str::to_string),
     }
 }
@@ -5097,8 +5112,7 @@ prefix = \"s-\"
     }
 
     #[tokio::test]
-    async fn the_base_branchs_gate_runs_in_the_checkout_and_a_red_gate_or_a_push_during_it_refuses()
-    {
+    async fn only_the_base_branchs_gate_judges_and_a_red_gate_or_a_push_during_it_refuses() {
         let git = |dir: &Path, args: &[&str]| {
             let ok = std::process::Command::new("git")
                 .arg("-C")
@@ -5429,7 +5443,7 @@ prefix = \"s-\"
         sh(&co, &["init", "-q", "-b", "main"]);
         sh(&co, &["remote", "add", "origin", "../origin"]);
         let gate = format!(
-            "#!/bin/sh\npwd > {d}/gate-pwd\n[ ! -f {d}/gate-stays ] || {{ touch {d}/started; exec sleep 60; }}\nexec ./step.sh\n"
+            "#!/bin/sh\npwd > {d}/gate-pwd\n[ ! -f {d}/gate-stays ] || {{ touch {d}/started; exec sleep 60; }}\n[ ! -f {d}/update-moves ] || git -C {d}/checkout merge -q --ff-only origin/next\nexec ./step.sh\n"
         );
         let step =
             |name: &str| format!("#!/bin/sh\necho {name} > {d}/step\n[ ! -f {d}/gate-red ]\n");
@@ -5502,12 +5516,22 @@ prefix = \"s-\"
         assert!(format!("{:#}", r.unwrap_err()).contains("local changes"));
         sh(&co, &["checkout", "-q", "gate.sh"]);
 
-        // At the base tip: the checkout itself.
+        // At the base tip, a tree of its own too: an update that moves the checkout during the
+        // gate changes no script the gate still has to call (#2374).
         sh(&co, &["merge", "-q", "--ff-only", "origin/main"]);
+        crate::write_script(&co.join("step.sh"), &step("newer"));
+        sh(&co, &["commit", "-qam", "newer"]);
+        sh(&co, &["push", "-q", "origin", "HEAD:next"]);
+        sh(&co, &["reset", "-q", "--hard", "HEAD~1"]);
+        f.put("update-moves", "");
         let (r, said) = merge().await;
         assert!(r.is_ok(), "{r:?}; said {said:?}");
-        assert_eq!(read("gate-pwd"), format!("{}\n", co.display()));
+        assert!(sh(&co, &["show", "HEAD:step.sh"]).contains("newer"));
+        assert_eq!(read("step"), "new\n");
+        assert!(read("gate-pwd").contains("merge-gate.base."));
         assert!(!left());
+        std::fs::remove_file(dir.join("update-moves")).unwrap();
+        sh(&co, &["reset", "-q", "--hard", "HEAD~1"]);
 
         // Ahead, then aside: refused, and no gate runs.
         for back in ["HEAD", "HEAD~1"] {
@@ -5759,6 +5783,31 @@ prefix = \"s-\"
             terminal_done("o/r", 7, merged(None, false), None).is_none(),
             "a merge merely issued to a queue is not terminal: its verdict is not spent"
         );
+    }
+
+    #[test]
+    fn a_merged_pr_is_never_written_as_a_close() {
+        let gone = |merged| NotOpen {
+            pr: 7,
+            state: "MERGED".into(),
+            merged,
+        };
+        let merged = |commit| {
+            Some(Merged {
+                head: "h2".into(),
+                commit,
+                already: true,
+            })
+        };
+        let other_head = gone(merged(Some("m1".into()))).done("o/r", H);
+        assert_eq!(
+            (other_head.sha.as_str(), other_head.commit.as_deref()),
+            ("h2", Some("m1"))
+        );
+        let unnamed = gone(merged(None)).done("o/r", H);
+        assert_eq!(unnamed.commit.as_deref(), Some("h2"));
+        let closed = gone(None).done("o/r", H);
+        assert_eq!((closed.sha.as_str(), closed.commit), (H, None));
     }
 
     /// No host watches a merge the CLI only queued (#509): the note says how its lifecycle ends.

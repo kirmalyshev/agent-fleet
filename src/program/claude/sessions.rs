@@ -14,6 +14,8 @@ pub(super) const DETACHING: Detaching = Detaching {
     folder,
     held,
     records,
+    has_background,
+    background,
     folder_var: "CLAUDE_CONFIG_DIR",
     stop: "stop",
     remove: "rm",
@@ -68,6 +70,15 @@ fn held(folder: &Path, pid: u32) -> Result<Option<(String, i64)>> {
         bail!("{} lacks its session or start", file.display());
     };
     Ok(Some((session.to_string(), since_ms)))
+}
+
+fn has_background(folder: &Path) -> bool {
+    !matches!(found(&folder.join("daemon/roster.json")), Ok(false))
+}
+
+fn background(folder: &Path, pid: u32) -> bool {
+    let record = read(&folder.join(format!("sessions/{pid}.json")));
+    record.ok().flatten().is_some_and(|r| r["kind"] == "bg")
 }
 
 fn records(folder: &Path) -> Result<Records> {
@@ -125,6 +136,9 @@ fn records(folder: &Path) -> Result<Records> {
                 if source == "spare" && !found(&folder.join("jobs").join(job).join("state.json"))? {
                     out.live.retain(|l| l.session != session);
                     continue;
+                }
+                if source == "shell" || source == "spare" {
+                    out.born.insert(session.to_string());
                 }
                 // `slash` is the program moving a session; `shell` is a person's own `--bg`. A
                 // move names the old transcript; `/fork` names a copy of its own.
