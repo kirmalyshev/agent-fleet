@@ -2,6 +2,7 @@
 // gets, and what a failed, repeated or double one does.
 import assert from 'node:assert/strict';
 import {beforeEach, test} from 'node:test';
+import type {Page} from 'playwright';
 import type {Board} from '../src/board.ts';
 import {change, CHECKOUT, closing, GIFT, GIFT_ID, goalPage, proposedPage, withGoals, WORDS} from './goalsFixture.ts';
 import {COMPUTER, PHONE, fits, goal, goalsHub, until, without} from './goalsHub.ts';
@@ -278,5 +279,87 @@ test('a goal whose lead is gone promises the lead nothing, and says the coordina
     answer(200, {now: new Date().toISOString(), said: 'coordinator'});
     await tab.getByRole('button', {name: 'Save'}).click();
     await tab.getByText('The coordinator was told').first().waitFor();
+  });
+});
+
+// Words typed beside a goal or a note are kept as a card's draft is (#2724).
+const reword = async (tab: Page) => {
+  await tab.getByRole('button', {name: 'Change', exact: true}).click();
+  await tab.getByRole('menuitem', {name: 'Reword'}).click();
+};
+const holds = async (tab: Page, label: string) => tab.getByLabel(label).inputValue();
+
+test('the words of a reword are there after a reload, until Cancel or a save the hub took (#2724)', () =>
+  at(goal, COMPUTER, async (tab, sent) => {
+    await reword(tab);
+    await tab.getByLabel('What should be true in the end').fill('Pay by invoice too.');
+    await tab.getByLabel('How we will know it').fill('In under a minute.');
+    await tab.getByLabel('Why (you can leave it empty)').fill('Faster');
+    await tab.reload();
+    await reword(tab);
+    assert.equal(await holds(tab, 'What should be true in the end'), 'Pay by invoice too.');
+    assert.equal(await holds(tab, 'How we will know it'), 'In under a minute.');
+    assert.equal(await holds(tab, 'Why (you can leave it empty)'), 'Faster');
+    assert.equal(sent.length, 0, 'nothing is sent by itself');
+    await tab.getByRole('button', {name: 'Cancel'}).click();
+    await reword(tab);
+    assert.equal(await holds(tab, 'What should be true in the end'), WORDS);
+    await tab.getByLabel('How we will know it').fill('At once.');
+    await tab.getByRole('button', {name: 'Save'}).click();
+    await tab.getByRole('dialog').waitFor({state: 'detached'});
+    await reword(tab);
+    assert.notEqual(await holds(tab, 'How we will know it'), 'At once.');
+  }));
+
+test('a reword kept from an older version says that the goal has moved on (#2724)', () =>
+  at(goal, COMPUTER, async (tab, sent) => {
+    await reword(tab);
+    await tab.getByLabel('What should be true in the end').fill('Pay by invoice too.');
+    page = {...page, words: {...page.words, version: 4, text: 'Somebody else’s words.'}};
+    await tab.reload();
+    await reword(tab);
+    await tab.getByText('New words came while you wrote: version 4').waitFor();
+    assert.equal(await holds(tab, 'What should be true in the end'), 'Pay by invoice too.');
+    await tab.getByRole('button', {name: 'Save'}).click();
+    await until(tab, () => sent.length === 1);
+    assert.equal(sent[0].on, 3);
+  }));
+
+for (const [open, label, send] of [
+  ['No, keep it…', 'Why not?', 'change-no'],
+  ['Not yet…', 'What is missing?', 'not-yet'],
+] as const) {
+  test(`the words of “${label}” are there after a reload, and gone once the hub took them (#2724)`, () => {
+    page = {...page, change: change(), closing: closing()};
+    return at(goal, COMPUTER, async (tab, sent) => {
+      await tab.getByRole('button', {name: open}).click();
+      await tab.getByLabel(label).fill('Both stores.');
+      await tab.reload();
+      assert.equal(await holds(tab, label), 'Both stores.');
+      assert.equal(sent.length, 0, 'nothing is sent by itself');
+      await tab.getByRole('button', {name: 'Send to the lead'}).click();
+      await until(tab, () => sent.length === 1);
+      assert.equal(sent[0].do, send);
+      await tab.reload();
+      await tab.getByRole('button', {name: open}).click();
+      assert.equal(await holds(tab, label), '');
+    });
+  });
+}
+
+test('what is right, typed under a withdrawn note, is there after a reload (#2724)', () => {
+  const struck = {id: 'n-one', words: 'words one', project: 'storefront', by: 'agent:studio/acme/checkout-lead', said: 'chat' as const, at: new Date().toISOString(), struck: 's1', canUndo: false};
+  board = {...board, goals: {...board.goals!, noted: [struck], notedAll: 1}};
+  const label = 'Tell checkout-lead what is right (if you like)';
+  return at('goals', COMPUTER, async (tab, sent) => {
+    await tab.getByRole('button', {name: 'Say what is right'}).click();
+    await tab.getByLabel(label).fill('Only for firms.');
+    await tab.reload();
+    assert.equal(await holds(tab, label), 'Only for firms.');
+    assert.deepEqual(sent.filter(s => s.do === 'tell'), []);
+    await tab.getByRole('button', {name: 'Tell', exact: true}).click();
+    await until(tab, () => sent.some(s => s.do === 'tell'));
+    await tab.reload();
+    await tab.getByRole('button', {name: 'Say what is right'}).waitFor();
   });
 });
