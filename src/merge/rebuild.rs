@@ -288,29 +288,15 @@ pub(super) async fn push(
     head: &str,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<String, String> {
-    let n = a.pr.to_string();
-    let out = a
-        .run_gh(
-            &[
-                "pr",
-                "view",
-                &n,
-                "-R",
-                a.repo,
-                "--json",
-                "headRefName,isCrossRepository",
-            ],
-            &[],
-        )
+    let n = a.pr;
+    let of = crate::forge::head_branch(a.via(), a.repo, a.pr)
         .await
         .map_err(|e| format!("{e:#}"))?;
-    let v: serde_json::Value =
-        serde_json::from_str(&out).map_err(|e| format!("gh pr view: bad JSON: {e}"))?;
-    let branch = match v["headRefName"].as_str() {
+    let branch = match of.name {
         Some(b) if !b.is_empty() && b != base => format!("refs/heads/{b}"),
         _ => return Err("the PR names no branch of its own".into()),
     };
-    if v["isCrossRepository"].as_bool() != Some(false) {
+    if of.elsewhere != Some(false) {
         return Err("the PR's branch is in another repository".into());
     }
     let co = (a.checkout)().map_err(|e| format!("no checkout to rebuild in: {e:#}"))?;

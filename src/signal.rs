@@ -102,7 +102,10 @@ pub(crate) async fn who(host: &str) -> Option<(String, String)> {
 /// `who`, with the environment `var` reads.
 async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
     if var("HERDR_ENV").as_deref() != Some("1") {
-        return None;
+        // The coordinator in its chat has no pane (#2227).
+        let chat = crate::seat::noted_chat()?;
+        let id = format!("agent:{host}/{}/{}", chat.session, crate::seat::COORDINATOR);
+        return Some((id, chat.program.clone()));
     }
     let (Some(pane), Some(sock)) = (var("HERDR_PANE_ID"), var("HERDR_SOCKET_PATH")) else {
         return None;
@@ -574,8 +577,30 @@ pub async fn unread_hook(
     if input.get("agent_id").is_some() {
         return None;
     }
-    let stamp = unread_stamp(paths, &var("HERDR_PANE_ID")?);
-    if fresh(&stamp) {
+    // A tmux or Orca pane is told who it is. No tells come by this hook there: only the word of
+    // a command ended for memory. The pane decides: a herdr pane may carry a
+    // `AGENT_FLEET_AGENT` its server inherited from a person's shell.
+    let chat = crate::seat::noted_chat();
+    let herdr_pane = var("HERDR_PANE_ID").filter(|p| !p.is_empty());
+    if chat.is_none()
+        && herdr_pane.is_none()
+        && let Some(agent) = var("AGENT_FLEET_AGENT").filter(|a| !a.is_empty())
+    {
+        let word = crate::limits::word(&paths.dir, &agent)?;
+        let out = with_context(None, &word.text);
+        word.told();
+        let event = input["hook_event_name"].as_str().unwrap_or_default();
+        return Some(match event {
+            FAILURE_EVENT => named(&out, FAILURE_EVENT),
+            _ => out,
+        });
+    }
+    let pane = herdr_pane.or_else(|| chat.map(|_| crate::mux::SEAT_PANE.into()))?;
+    let stamp = unread_stamp(paths, &pane);
+    // After a failed tool call Claude Code runs this hook as `PostToolUseFailure`, and takes
+    // only an answer that says so. A failure is looked at at once.
+    let failed = input["hook_event_name"] == FAILURE_EVENT;
+    if !failed && fresh(&stamp) {
         return None;
     }
     let (agent, program) = tokio::time::timeout(HOOK_BUDGET, who_with(host, var))
@@ -584,26 +609,47 @@ pub async fn unread_hook(
     if program != "claude" {
         return None;
     }
-    let token = cli_token(paths, token_file)?;
-    let client = crate::client::Client::new(
-        hub.map(str::to_string)
-            .unwrap_or_else(|| paths.hub_url())
-            .as_str(),
-        token,
-        paths.spool(),
-    );
+    // Read on this machine: a hub that does not answer keeps it from nobody.
+    let ended = crate::limits::word(&paths.dir, &agent);
     let me = Actor {
         kind: ActorKind::Agent,
         id: agent,
     };
-    let lock = unread_lock(paths, &me.id);
-    let handed = handed_file(paths, &me.id);
-    let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
-    let out = unread_with(&client, &me, project, &lock, &handed, transcript).await;
+    let tells = async {
+        let token = cli_token(paths, token_file)?;
+        let client = crate::client::Client::new(
+            hub.map(str::to_string)
+                .unwrap_or_else(|| paths.hub_url())
+                .as_str(),
+            token,
+            paths.spool(),
+        );
+        let lock = unread_lock(paths, &me.id);
+        let handed = handed_file(paths, &me.id);
+        let transcript = Path::new(input["transcript_path"].as_str().unwrap_or_default());
+        unread_with(&client, &me, project, &lock, &handed, transcript).await
+    };
+    let mut out = tells.await;
     if out.is_none() {
         let _ = std::fs::write(&stamp, "");
     }
-    out
+    if let Some(word) = ended {
+        out = Some(with_context(out, &word.text));
+        word.told();
+    }
+    match failed {
+        true => out.map(|o| named(&o, FAILURE_EVENT)),
+        false => out,
+    }
+}
+
+const FAILURE_EVENT: &str = "PostToolUseFailure";
+
+/// The hook's answer `out` as one of `event`.
+fn named(out: &str, event: &str) -> String {
+    let mut v: Value = serde_json::from_str(out).unwrap_or_default();
+    v["hookSpecificOutput"]["hookEventName"] = event.into();
+    v.to_string()
 }
 
 /// The statusline's own signal: `context_window.used_percentage` at CONTEXT_FULL_PCT or more,
@@ -969,6 +1015,17 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_after_a_failed_call_names_that_event_and_keeps_its_text() {
+        let out = with_context(None, "word");
+        let v: Value = serde_json::from_str(&named(&out, FAILURE_EVENT)).unwrap();
+        assert_eq!(
+            v["hookSpecificOutput"]["hookEventName"],
+            "PostToolUseFailure"
+        );
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], "word");
+    }
+
+    #[test]
     fn unread_output_is_post_tool_use_additional_context_with_the_acks() {
         let (_, b, es) = tell_to_b("push gated: wait for review");
         let s = fold(&es);
@@ -1252,6 +1309,35 @@ mod tests {
             .set_modified(old)
             .unwrap();
         assert!(!fresh(&a), "expired");
+    }
+
+    #[tokio::test]
+    async fn a_herdr_pane_is_asked_of_herdr_whatever_agent_fleet_agent_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            dir: dir.path().into(),
+        };
+        let sock = dir.path().join("herdr.sock").to_string_lossy().into_owned();
+        let herdr = tokio::net::UnixListener::bind(&sock).unwrap();
+        let env = |pane: &'static str| {
+            let sock = sock.clone();
+            move |k: &str| match k {
+                "CLAUDECODE" | "HERDR_ENV" => Some("1".into()),
+                "HERDR_PANE_ID" => Some(pane.into()),
+                "HERDR_SOCKET_PATH" => Some(sock.clone()),
+                "AGENT_FLEET_AGENT" => Some("agent:h/s/a-person".into()),
+                _ => None,
+            }
+        };
+        let asked = || tokio::time::timeout(Duration::from_millis(200), herdr.accept());
+        let (_, got) = tokio::join!(
+            unread_hook(&paths, None, None, "p", "h", "{}", env("w:1")),
+            asked()
+        );
+        assert!(got.is_ok(), "a herdr pane was not asked of herdr");
+        // With no pane the word alone: nothing to say here, and herdr is left alone.
+        let out = unread_hook(&paths, None, None, "p", "h", "{}", env("")).await;
+        assert!(out.is_none() && asked().await.is_err());
     }
 
     #[tokio::test]

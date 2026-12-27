@@ -68,9 +68,119 @@ fn total(runs: &[CiRun]) -> Option<u64> {
 pub struct Slower<'a> {
     pub now: u64,
     pub before: u64,
-    /// The job whose median grew most, and by how many seconds.
-    pub job: Option<(&'a str, u64)>,
+    pub why: Option<Why<'a>>,
     pub slow: &'a CiSlow,
+}
+
+/// Where the growth is, as far as the runs say. Only a job on more than half of the ten heads and
+/// of those before counts: a rare one has no median to compare. Its run counts where it is no
+/// longer than the head's checks, as a longer one is nothing they waited for. A required job is
+/// not marked, so an optional one on most heads and shorter than the checks counts too.
+///
+/// A job explains the growth only if it takes longer now than the longest job of a head did
+/// before: a shorter one ends before the checks of before would have, whatever it grew by. One
+/// that runs on some heads and is skipped on others jumps between two times and is such a one.
+#[derive(Debug, PartialEq)]
+pub enum Why<'a> {
+    /// The job whose median grew most, by half of the growth or more.
+    Job { name: &'a str, more: u64, on: usize },
+    /// On more than half of the ten and not of those before (new, or renamed), and its time is
+    /// half of the growth or more.
+    New { name: &'a str, secs: u64, on: usize },
+    /// No job does: what the longest of those from before grew by. The rest is waiting, unless
+    /// there is a `new` job, the longest one: then nothing says where the rest is.
+    Other {
+        jobs_more: u64,
+        new: Option<(&'a str, u64, usize)>,
+    },
+}
+
+impl std::fmt::Display for Why<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Why::Job { name, more, on } => {
+                write!(f, "{name} grew most (+{more} s, on {on} of {RECENT})")
+            }
+            Why::New { name, secs, on } => {
+                write!(f, "{name} is new, {secs} s, on {on} of {RECENT}")
+            }
+            Why::Other { jobs_more, new } => {
+                write!(f, "the jobs themselves +{jobs_more} s; ")?;
+                match new {
+                    Some((name, secs, on)) => {
+                        write!(f, "{name} is new, {secs} s, on {on} of {RECENT}")
+                    }
+                    None => f.write_str("the rest is waiting, for a machine or for another job"),
+                }
+            }
+        }
+    }
+}
+
+/// The runs of `job` that the checks of their head waited for, at most.
+fn inside(runs: &[CiRun], job: &str) -> Vec<u64> {
+    runs.iter()
+        .filter_map(|r| r.times.jobs.get(job).filter(|s| **s <= r.times.secs))
+        .copied()
+        .collect()
+}
+
+fn why<'a>(recent: &'a [CiRun], base: &[CiRun], growth: u64) -> Option<Why<'a>> {
+    let usual = |runs: &[CiRun], job: &str| {
+        let on = inside(runs, job);
+        (on.len() * 2 > runs.len()).then_some(on)
+    };
+    let (jobs, new): (std::collections::BTreeSet<&'a str>, _) = recent
+        .iter()
+        .flat_map(|r| r.times.jobs.keys().map(|j| &**j))
+        .filter(|j| usual(recent, j).is_some())
+        .partition(|j| usual(base, j).is_some());
+    let new: std::collections::BTreeSet<&'a str> = new;
+    // The median of the longest run each head waited for, of the jobs `counts` takes.
+    let longest = |runs: &[CiRun], counts: &dyn Fn(&str) -> bool| {
+        median(
+            runs.iter()
+                .filter_map(|r| {
+                    let taken = r.times.jobs.iter().filter(|(j, _)| counts(j.as_str()));
+                    taken.map(|(_, s)| *s).filter(|s| *s <= r.times.secs).max()
+                })
+                .collect(),
+        )
+    };
+    // Any name: a longest job since renamed or removed still says how long the checks ran.
+    let ends = longest(base, &|_| true)?;
+    let grew = jobs
+        .iter()
+        .filter_map(|j| {
+            let now = usual(recent, j)?;
+            let on = now.len();
+            let now = median(now)?;
+            let more = now.checked_sub(median(usual(base, j)?)?)?;
+            (now > ends).then_some((*j, more, on))
+        })
+        .max_by_key(|(_, more, _)| *more);
+    let new = new
+        .iter()
+        .filter_map(|j| {
+            let now = usual(recent, j)?;
+            let on = now.len();
+            Some((*j, median(now)?, on))
+        })
+        .max_by_key(|(_, secs, _)| *secs);
+    let explains = |more: u64| more * 2 >= growth;
+    let grew = grew.filter(|(_, more, _)| explains(*more));
+    match (grew, new) {
+        (grew, Some((name, secs, on)))
+            if explains(secs) && secs > ends && grew.is_none_or(|(_, more, _)| secs > more) =>
+        {
+            return Some(Why::New { name, secs, on });
+        }
+        (Some((name, more, on)), _) => return Some(Why::Job { name, more, on }),
+        _ => {}
+    }
+    let common = |j: &str| jobs.contains(j);
+    let jobs_more = longest(recent, &common)?.saturating_sub(longest(base, &common)?);
+    Some(Why::Other { jobs_more, new })
 }
 
 impl Slower<'_> {
@@ -151,26 +261,11 @@ impl CiHistory {
     /// While the checks are slow at `at`. A slow time nobody observed for `SLOW_FOR` says nothing.
     pub fn slower(&self, at: DateTime<Utc>) -> Option<Slower<'_>> {
         let slow = self.slow.as_ref().filter(|s| at - s.since <= SLOW_FOR)?;
-        let of = |runs: &[CiRun], job: &str| {
-            median(
-                runs.iter()
-                    .filter_map(|r| r.times.jobs.get(job).copied())
-                    .collect(),
-            )
-        };
-        let job = self
-            .recent
-            .iter()
-            .flat_map(|r| r.times.jobs.keys())
-            .filter_map(|j| {
-                let grew = of(&self.recent, j)?.checked_sub(of(&self.base, j)?)?;
-                (grew > 0).then_some((&**j, grew))
-            })
-            .max_by_key(|(_, grew)| *grew);
+        let (now, before) = (total(&self.recent)?, total(&self.base)?);
         Some(Slower {
-            now: total(&self.recent)?,
-            before: total(&self.base)?,
-            job,
+            now,
+            before,
+            why: why(&self.recent, &self.base, now.saturating_sub(before)),
             slow,
         })
     }
@@ -243,7 +338,12 @@ mod tests {
         feed(&mut h, 200, 10, 150);
         let said = h.slower(at(210)).unwrap();
         assert_eq!((said.now, said.before), (150, 100));
-        assert_eq!(said.job, Some(("test", 50)));
+        let test = Why::Job {
+            name: "test",
+            more: 50,
+            on: 10,
+        };
+        assert_eq!(said.why, Some(test));
         assert_eq!(said.slow.head, "200", "the first slow one");
         // Between 1.2 and 1.5 times it is still slow: no flapping.
         feed(&mut h, 300, 20, 125);
@@ -298,6 +398,103 @@ mod tests {
         h.seen.clear();
         assert!(h.counted("0") && h.counted("19"));
         assert!(!h.counted("20"));
+    }
+
+    /// `n` heads of `secs` from `from`, each with `jobs`.
+    fn feed_jobs(h: &mut CiHistory, from: i64, n: i64, secs: u64, jobs: &[(&str, u64)]) {
+        for i in from..from + n {
+            let jobs = jobs.iter().map(|(j, s)| (j.to_string(), *s)).collect();
+            let times = CiTimes { secs, jobs };
+            let head = i.to_string();
+            h.observe(CiRun { head, times }, at(i));
+        }
+    }
+
+    fn said(h: &CiHistory) -> String {
+        h.slower(at(200)).unwrap().why.unwrap().to_string()
+    }
+
+    /// The first tell this repository's checks rang: a job on one head of the ten was named for
+    /// waits for a machine.
+    #[test]
+    fn growth_no_job_explains_is_said_to_be_waiting() {
+        let mut h = CiHistory::default();
+        let before = [("test", 161), ("clippy", 84)];
+        feed_jobs(&mut h, 0, 60, 196, &before);
+        feed_jobs(&mut h, 100, 9, 301, &[("test", 175), ("clippy", 122)]);
+        let rare = [("test", 175), ("clippy", 122), ("services", 300)];
+        feed_jobs(&mut h, 109, 1, 301, &rare);
+        assert_eq!(
+            said(&h),
+            "the jobs themselves +14 s; the rest is waiting, for a machine or for another job"
+        );
+    }
+
+    /// The second tell: a job that is skipped or runs in full, by what a PR touches, grew most
+    /// by its median and still ended well before `test`.
+    #[test]
+    fn a_job_shorter_than_the_longest_was_is_not_why_the_checks_end_later() {
+        let mut h = CiHistory::default();
+        let skipped = [("test", 164), ("clippy", 86), ("web", 6)];
+        feed_jobs(&mut h, 0, 60, 193, &skipped);
+        let full = [("test", 153), ("clippy", 94), ("web", 102)];
+        feed_jobs(&mut h, 100, 9, 297, &full);
+        feed_jobs(&mut h, 109, 1, 297, &skipped);
+        assert_eq!(
+            said(&h),
+            "the jobs themselves +0 s; the rest is waiting, for a machine or for another job"
+        );
+    }
+
+    #[test]
+    fn a_renamed_longest_job_leaves_the_time_to_beat_as_it_was() {
+        let mut h = CiHistory::default();
+        feed_jobs(&mut h, 0, 60, 196, &[("test", 161), ("clippy", 87)]);
+        feed_jobs(&mut h, 100, 10, 297, &[("unit", 150), ("clippy", 140)]);
+        assert_eq!(
+            said(&h),
+            "the jobs themselves +53 s; unit is new, 150 s, on 10 of 10"
+        );
+    }
+
+    #[test]
+    fn a_job_that_grew_the_checks_is_named_with_the_heads_it_ran_on() {
+        let mut h = CiHistory::default();
+        feed_jobs(&mut h, 0, 60, 100, &[("test", 90)]);
+        feed_jobs(&mut h, 100, 8, 200, &[("test", 190)]);
+        // It ran past the end of two heads' checks, so those did not wait for it.
+        feed_jobs(&mut h, 108, 2, 200, &[("test", 900)]);
+        assert_eq!(said(&h), "test grew most (+100 s, on 8 of 10)");
+    }
+
+    #[test]
+    fn a_job_on_one_head_of_the_ten_is_never_named() {
+        let mut h = CiHistory::default();
+        feed_jobs(&mut h, 0, 60, 100, &[("test", 90), ("services", 10)]);
+        feed_jobs(&mut h, 100, 9, 200, &[("test", 95)]);
+        feed_jobs(&mut h, 109, 1, 200, &[("test", 95), ("services", 200)]);
+        assert!(
+            said(&h).starts_with("the jobs themselves +5 s"),
+            "{}",
+            said(&h)
+        );
+    }
+
+    #[test]
+    fn a_new_job_is_named_and_the_rest_is_not_called_waiting() {
+        let mut h = CiHistory::default();
+        feed_jobs(&mut h, 0, 60, 100, &[("test", 90)]);
+        feed_jobs(&mut h, 100, 10, 200, &[("test", 90), ("e2e", 180)]);
+        assert_eq!(said(&h), "e2e is new, 180 s, on 10 of 10");
+
+        // Too short to be the growth: said, and nothing about the rest.
+        let mut h = CiHistory::default();
+        feed_jobs(&mut h, 0, 60, 100, &[("test", 90)]);
+        feed_jobs(&mut h, 100, 10, 200, &[("test", 90), ("lint", 20)]);
+        assert_eq!(
+            said(&h),
+            "the jobs themselves +0 s; lint is new, 20 s, on 10 of 10"
+        );
     }
 
     #[test]

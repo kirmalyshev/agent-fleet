@@ -2,19 +2,11 @@
 
 mod common;
 
-use common::HubSocket;
+use common::{HubSocket, Watch};
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
-use std::process::{Child, Command, Output};
-
-struct Kill(Child);
-impl Drop for Kill {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
+use std::process::{Command, Output};
 
 /// herdr's `agent.read`: pane `w:1` shows a screen with control bytes; any other is gone.
 fn herdr(sock: &Path) {
@@ -50,6 +42,8 @@ fn events(db: &Path) -> i64 {
 fn peek_prints_the_screen_and_the_hub_gets_no_event() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
+    let watch = Watch::new();
+    watch.folder(h);
     let db = h.join("hub.db");
     let token = h.join("token");
     let sock = h.join("herdr.sock");
@@ -71,15 +65,18 @@ fn peek_prints_the_screen_and_the_hub_gets_no_event() {
     };
     let hub = HubSocket::new();
     let addr = hub.addr.clone();
-    let _hub = Kill(hub.spawn(&mut command(&[
-        "--token-file",
-        token.to_str().unwrap(),
-        "hub",
-        "--listen",
-        &addr,
-        "--db",
-        db.to_str().unwrap(),
-    ])));
+    watch.keep(hub.spawn(
+        &mut command(&[
+            "--token-file",
+            token.to_str().unwrap(),
+            "hub",
+            "--listen",
+            &addr,
+            "--db",
+            db.to_str().unwrap(),
+        ]),
+        &watch,
+    ));
     let url = format!("http://{addr}");
     let shared = std::fs::read_to_string(&token).unwrap();
     let now = chrono::Utc::now().to_rfc3339();

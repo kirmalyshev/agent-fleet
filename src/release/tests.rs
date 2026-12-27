@@ -67,7 +67,8 @@ impl Fleet {
         self.git(&["rev-parse", "HEAD"])
     }
 
-    /// `rust` and `desktop` are `(commit, conclusion)` of their runs.
+    /// `rust` is `(commit, how its run ended)`: `success`, `failure` (of a Linux job),
+    /// `mac failure`, or `mac cancelled`. `desktop` is `(commit, conclusion)`.
     async fn plan(
         &self,
         rust: &[(&str, &str)],
@@ -76,15 +77,40 @@ impl Fleet {
         let runs = |r: &[(&str, &str)]| {
             serde_json::Value::from_iter(
                 r.iter()
-                    .map(|(c, x)| json!({"headSha": c, "conclusion": x})),
+                    .enumerate()
+                    .map(|(i, (c, x))| json!({"headSha": c, "conclusion": x, "databaseId": i})),
             )
         };
+        let views: String = rust
+            .iter()
+            .enumerate()
+            .map(|(i, (_, how))| {
+                let jobs = serde_json::Value::from_iter(LINUX.iter().chain(&MAC).map(|name| {
+                    let ended = match (*how, MAC.contains(name)) {
+                        ("mac failure", true) => "failure",
+                        ("mac cancelled", true) => "cancelled",
+                        ("failure", false) if *name == "web-shard" => "failure",
+                        _ => "success",
+                    };
+                    let name = if *name == "binary" {
+                        "binary (x)"
+                    } else {
+                        name
+                    };
+                    json!({"name": name, "conclusion": ended})
+                }));
+                format!(
+                    "\"run view {i} \"*) echo '{}' ;;\n",
+                    json!({ "jobs": jobs })
+                )
+            })
+            .collect();
         let gh = self.dir.path().join(".git/gh");
         crate::write_script(
             &gh,
             &format!(
-                "#!/bin/sh\ncase \"$*\" in\n*rust.yml*) echo '{}' ;;\n*desktop.yml*) echo '{}' ;;\n\
-                 *) echo '[]' ;;\nesac\n",
+                "#!/bin/sh\ncase \"$*\" in\n{views}*rust.yml*) echo '{}' ;;\n\
+                 *desktop.yml*) echo '{}' ;;\n*) echo '[]' ;;\nesac\n",
                 runs(rust),
                 runs(desktop)
             ),
@@ -93,6 +119,23 @@ impl Fleet {
             .await
             .unwrap()
     }
+}
+
+/// A job of rust.yml that `pick` neither asks for nor is said to pass over fails here.
+#[test]
+fn every_job_of_the_rust_workflow_is_judged_or_said_not_to_be() {
+    let text = include_str!("../../.github/workflows/rust.yml");
+    let (_, jobs) = text.split_once("\njobs:\n").unwrap();
+    let mut said: Vec<&str> = jobs
+        .lines()
+        .filter_map(|l| l.strip_prefix("  ")?.strip_suffix(':'))
+        .filter(|l| !l.starts_with([' ', '#']))
+        .collect();
+    // Neither is a check of the commit: `publish` needs the Mac, `prune-caches` cleans up.
+    let mut judged = [&LINUX[..], &MAC, &["publish", "prune-caches"]].concat();
+    said.sort_unstable();
+    judged.sort_unstable();
+    assert_eq!(said, judged);
 }
 
 #[tokio::test]
@@ -109,8 +152,10 @@ async fn the_newest_green_commit_with_mains_workflows_is_released() {
     f.commit(".github/workflows/a.yml", "2");
     let green = f.commit("src/a.rs", "2");
     let red = f.commit("src/a.rs", "3");
+    let red_mac = f.commit("src/a.rs", "4");
 
     let rust = [
+        (red_mac.as_str(), "mac failure"),
         (red.as_str(), "failure"),
         (green.as_str(), "success"),
         (old_workflow.as_str(), "success"),
@@ -120,6 +165,9 @@ async fn the_newest_green_commit_with_mains_workflows_is_released() {
         (r.commit.as_str(), r.version.as_str()),
         (green.as_str(), "0.1.2")
     );
+    // A Mac job that was thrown out says nothing about the commit: the release tests it.
+    let thrown_out = [(red_mac.as_str(), "mac cancelled")];
+    assert_eq!(f.plan(&thrown_out, &[]).await.unwrap().commit, red_mac);
     // A red desktop run of it, or a run still going, keeps a commit out.
     for conclusion in ["failure", ""] {
         let why = f.plan(&rust, &[(&green, conclusion)]).await.unwrap_err();

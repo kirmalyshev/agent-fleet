@@ -37,6 +37,27 @@ pub struct Goal {
     /// The open waits, by the id of their `goal.wait_added`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub waits: BTreeMap<String, GoalWait>,
+    /// One for each version of the words, the first first. The words of the old ones stay in the
+    /// log, under the event each names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<Version>,
+    /// The Start new text it was written from (the `re` of its `goal.created`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+}
+
+/// What a version of a goal's words keeps once a newer one stands.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Version {
+    /// The event that holds its words: `goal.created`, `goal.changed` or `goal.change_proposed`.
+    pub from: String,
+    pub by: String,
+    pub at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The person said yes to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepted: bool,
 }
 
 /// The current version of a goal's words.
@@ -421,6 +442,17 @@ fn again_stands(again: Option<u32>, text: Option<&str>, current: u32) -> bool {
 }
 
 impl Goal {
+    /// What a give to the holder says: it changes nothing.
+    pub fn has_already(&self, id: &str, lead: &str) -> String {
+        let asks = match self.phase {
+            GoalPhase::Closing(_) => {
+                " and asks to close it; tell it what is missing, or the person presses Not yet"
+            }
+            _ => "",
+        };
+        format!("{lead} has {id} already{asks}")
+    }
+
     // The three below are for the commands and the board (#2130).
     #[allow(dead_code)]
     pub fn phase(&self) -> &GoalPhase {
@@ -437,7 +469,14 @@ impl Goal {
         &self.asked
     }
 
-    fn set_words(&mut self, text: String, known: Option<String>, words: GoalWords) {
+    fn set_words(&mut self, from: &str, text: String, known: Option<String>, words: GoalWords) {
+        self.versions.push(Version {
+            from: from.into(),
+            by: words.by.clone(),
+            at: words.at,
+            why: words.why.clone(),
+            accepted: false,
+        });
         self.words = GoalWords {
             version: self.words.version + 1,
             text,
@@ -486,7 +525,7 @@ impl Goal {
             ..now.clone()
         };
         let own = !self.words.persons && by.lead;
-        self.set_words(text, known, words);
+        self.set_words(&e.id, text, known, words);
         self.phase = phase;
         self.fall();
         let wrote = AnswersEvent::Wrote {
@@ -541,7 +580,10 @@ impl Goal {
             persons: true,
             ..self.words.clone()
         };
-        self.set_words(p.text, p.known, words);
+        self.set_words(&p.id, p.text, p.known, words);
+        if let Some(v) = self.versions.last_mut() {
+            v.accepted = true;
+        }
         self.asked = asked;
         self.phase = phase;
     }
@@ -787,6 +829,14 @@ impl State {
                 asked: Asked::None,
                 said: None,
                 waits: BTreeMap::new(),
+                versions: vec![Version {
+                    from: e.id.clone(),
+                    by: e.actor.id.clone(),
+                    at: e.ts,
+                    why: None,
+                    accepted: false,
+                }],
+                start: e.re.clone(),
             },
         );
     }
@@ -839,6 +889,9 @@ impl State {
                 {
                     g.phase = next;
                     g.words.persons = true;
+                    if let Some(v) = g.versions.last_mut() {
+                        v.accepted = true;
+                    }
                 }
             }
             Known::GoalGiven(d) => {
@@ -956,6 +1009,101 @@ impl State {
         }
     }
 
+    /// What the hub refuses of a goal event before it is logged; the fold takes it, so that a
+    /// log reads the same everywhere.
+    pub(crate) fn refuses_goal(&self, k: &Known) -> Option<String> {
+        match k {
+            Known::GoalCreated(d) if d.project.trim().is_empty() => {
+                Some("goal.created needs a project".into())
+            }
+            Known::GoalGiven(d)
+                if !(self.roles.get(self.current(&d.lead)))
+                    .is_some_and(|r| is_lead_level(r.level)) =>
+            {
+                Some(format!("{} is no lead: a goal is given to a lead", d.lead))
+            }
+            Known::GoalWaitAdded(d)
+                if (self.goals.get(&d.goal)).is_some_and(|g| g.waits.len() >= MAX_WAITS) =>
+            {
+                Some(format!("{} has {MAX_WAITS} open waits already", d.goal))
+            }
+            Known::GoalWaitAdded(d) => self.refuses_wait_pr(d.pr.as_deref()?),
+            _ => None,
+        }
+    }
+
+    /// The wait ends with its PR, so the PR has to be one that can still end.
+    fn refuses_wait_pr(&self, pr: &str) -> Option<String> {
+        let number = |(repo, n): (&str, &str)| {
+            let n = n.strip_prefix("pr").unwrap_or(n);
+            let (owner, name) = repo.split_once('/')?;
+            let named = !owner.is_empty() && !name.is_empty() && !name.contains('/');
+            n.parse()
+                .ok()
+                .filter(|_| named)
+                .map(|n| (repo.to_string(), n))
+        };
+        let Some((repo, n)) = pr.split_once('#').and_then(number) else {
+            return Some(format!("{pr:?} is no pull request: write owner/repo#n"));
+        };
+        let seen = self.pr_states.get(&Self::verdict_key(&repo, n))?;
+        match seen.state.state {
+            PrPhase::Merged => Some(format!("{pr} is merged already")),
+            PrPhase::Closed => Some(format!("{pr} is closed already")),
+            _ => None,
+        }
+    }
+
+    /// The open waits that `d` ends, each as (the wait, its goal's project): the PR was merged or
+    /// closed. Empty for an observation the fold refuses as late.
+    pub fn waits_ended_by(&self, d: &PrState, at: DateTime<Utc>) -> Vec<(String, String)> {
+        // The field names a pull request, so either form of it does (#2141).
+        let keys = [
+            Self::verdict_key(&d.repo, d.pr),
+            format!("{}#pr{}", d.repo, d.pr),
+        ];
+        if !matches!(d.state, PrPhase::Merged | PrPhase::Closed) || !self.takes_pr_state(d, at) {
+            return Vec::new();
+        }
+        let on_it = |w: &&GoalWait| {
+            (w.pr.as_deref()).is_some_and(|pr| keys.iter().any(|k| pr.eq_ignore_ascii_case(k)))
+        };
+        self.goals
+            .values()
+            .flat_map(|g| {
+                let ids = g.waits.iter().filter(|(_, w)| on_it(w));
+                ids.map(|(id, _)| (id.clone(), g.project.clone()))
+            })
+            .collect()
+    }
+
+    /// The goal a Start new text stands under: the one written from it, else that of a task
+    /// given for it. `true`: it was written from it.
+    pub fn goal_of_given(&self, given: &str) -> Option<(&str, bool)> {
+        let own = self.goals.iter().find(|(_, g)| {
+            g.start.as_deref() == Some(given) && !matches!(g.phase, GoalPhase::Dropped { .. })
+        });
+        if let Some((id, _)) = own {
+            return Some((id, true));
+        }
+        let linked = self.given_work.get(given)?.agents.values();
+        let tasks = || {
+            let ids = linked.clone().flat_map(|l| &l.tasks);
+            ids.filter_map(|t| self.tasks.get(t))
+        };
+        // Where the text has open tasks, only they say it: a finished one stays behind as
+        // history, under a goal the text may have left.
+        let open = tasks().any(|t| !t.state().is_terminal());
+        let kept = |goal: &&str| {
+            (self.goals.get(*goal)).is_some_and(|g| !matches!(g.phase, GoalPhase::Dropped { .. }))
+        };
+        tasks()
+            .filter(|t| !open || !t.state().is_terminal())
+            .filter_map(|t| self.goal_of(t))
+            .find(kept)
+            .map(|goal| (goal, false))
+    }
+
     fn set_task_goal(&mut self, e: &Event, goal: Option<&str>) {
         let Some(id) = e.task.as_deref() else { return };
         if !(self.tasks.get(id)).is_some_and(|t| self.may_set_goal(&e.actor, t)) {
@@ -1004,6 +1152,9 @@ impl State {
         }
     }
 }
+
+/// The most open waits of one goal.
+const MAX_WAITS: usize = 20;
 
 /// The roles that answer for goals below the coordinator.
 pub(crate) fn is_lead_level(level: Level) -> bool {

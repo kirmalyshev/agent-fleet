@@ -3,15 +3,28 @@
 
 use crate::{forge::github, git, update, version};
 use anyhow::{Context, Result, bail};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
 
 type Number = (u64, u64, u64);
 
-/// The runs of `main`'s pushes read for green commits, and the merged PRs for the notes.
+/// The runs of `main`'s pushes read for a releasable commit, and the merged PRs for the notes.
 const SEEN: &str = "200";
 const MERGED: &str = "500";
+/// The jobs of rust.yml that must have passed, and the Mac ones that must not have failed. A test
+/// reads the file, so that a new job is put here or said to be unjudged.
+const LINUX: [&str; 8] = [
+    "clippy",
+    "test",
+    "web-shard",
+    "web",
+    "web-webkit",
+    "host-install",
+    "setup-e2e",
+    "binary",
+];
+const MAC: [&str; 1] = ["build-macos"];
 
 #[derive(Debug)]
 pub(crate) struct Release {
@@ -34,9 +47,18 @@ pub(crate) async fn plan(dir: &Path, gh: &str) -> Result<std::result::Result<Rel
         None => "origin/main".into(),
     };
     let newest_first = git::text(dir, &["rev-list", "--first-parent", &range]).await?;
-    let passed = green(gh).await?;
+    let rust = runs(gh, "rust.yml").await?;
+    let desktop = runs(gh, "desktop.yml").await?;
     let mut chosen = None;
-    for c in newest_first.lines().filter(|c| passed.contains(*c)) {
+    for c in newest_first.lines() {
+        let ran: Vec<&str> = rust
+            .iter()
+            .filter(|r| r.commit == c)
+            .map(|r| &*r.id)
+            .collect();
+        if ran.is_empty() || desktop.iter().any(|r| r.commit == c && !r.passed) {
+            continue;
+        }
         if let Some((_, tag)) = last
             && !holds(dir, &["merge-base", "--is-ancestor", tag, c]).await
         {
@@ -51,15 +73,15 @@ pub(crate) async fn plan(dir: &Path, gh: &str) -> Result<std::result::Result<Rel
             "--",
             ".github/workflows",
         ];
-        if holds(dir, &same).await {
+        if holds(dir, &same).await && releasable(gh, &ran).await? {
             chosen = Some(c.to_string());
             break;
         }
     }
     let Some(commit) = chosen else {
         return Ok(Err(
-            "no commit of main after the last release has all its checks passed with main's \
-             workflow files"
+            "no commit of main after the last release has its Linux checks passed, no Mac check \
+             failed and main's workflow files"
                 .into(),
         ));
     };
@@ -94,50 +116,84 @@ async fn holds(dir: &Path, args: &[&str]) -> bool {
     git::answer(dir, args).await.is_ok()
 }
 
-async fn json(gh: &str, args: &[&str]) -> Result<Vec<serde_json::Value>> {
+async fn json<T: serde::de::DeserializeOwned>(gh: &str, args: &[&str]) -> Result<T> {
     serde_json::from_str(&github::text(gh, args).await?)
-        .with_context(|| format!("gh {}: not a list", args.join(" ")))
+        .with_context(|| format!("gh {}: not the JSON asked for", args.join(" ")))
 }
 
-/// The commits of `main` whose push runs all passed: `Rust`, and `Desktop app` where it ran. A
-/// run a newer push replaced ended `cancelled`, so its commit is not one.
-async fn green(gh: &str) -> Result<HashSet<String>> {
-    let mut passed: HashMap<&str, HashMap<String, bool>> = HashMap::new();
-    for workflow in ["rust.yml", "desktop.yml"] {
-        let args = [
-            "run",
-            "list",
-            "--workflow",
-            workflow,
-            "--branch",
-            "main",
-            "--event",
-            "push",
-            "--limit",
-            SEEN,
-            "--json",
-            "headSha,conclusion",
-        ];
-        for run in json(gh, &args).await? {
-            let Some(sha) = run["headSha"].as_str() else {
-                bail!("gh run list: a run without headSha")
+/// A push run of `main`.
+struct Run {
+    commit: String,
+    id: String,
+    passed: bool,
+}
+
+async fn runs(gh: &str, workflow: &str) -> Result<Vec<Run>> {
+    let args = [
+        "run",
+        "list",
+        "--workflow",
+        workflow,
+        "--branch",
+        "main",
+        "--event",
+        "push",
+        "--limit",
+        SEEN,
+        "--json",
+        "headSha,conclusion,databaseId",
+    ];
+    json::<Vec<serde_json::Value>>(gh, &args)
+        .await?
+        .iter()
+        .map(|run| {
+            let (Some(commit), Some(id)) = (run["headSha"].as_str(), run["databaseId"].as_u64())
+            else {
+                bail!("gh run list: a run without headSha or databaseId")
             };
-            let ok = run["conclusion"] == "success";
-            *passed
-                .entry(workflow)
-                .or_default()
-                .entry(sha.to_string())
-                .or_insert(true) &= ok;
+            Ok(Run {
+                commit: commit.to_string(),
+                id: id.to_string(),
+                passed: run["conclusion"] == "success",
+            })
+        })
+        .collect()
+}
+
+/// Whether the jobs of the `rust.yml` runs `ids` let their commit be released: every Linux job
+/// passed, and no Mac job failed. A Mac job that was cancelled, waits or runs says nothing: the
+/// release tests the Mac itself (`release-build.yml`).
+async fn releasable(gh: &str, ids: &[&str]) -> Result<bool> {
+    for id in ids {
+        let run: serde_json::Value = json(gh, &["run", "view", id, "--json", "jobs"]).await?;
+        let Some(jobs) = run["jobs"].as_array() else {
+            bail!("gh run view {id}: no jobs")
+        };
+        let linux = LINUX.iter().all(|name| {
+            let ended = ended(jobs, name);
+            !ended.is_empty() && ended.iter().all(|c| *c == "success")
+        });
+        let mac_failed = MAC
+            .iter()
+            .flat_map(|name| ended(jobs, name))
+            .any(|c| c == "failure" || c == "timed_out");
+        if !linux || mac_failed {
+            return Ok(false);
         }
     }
-    let desktop = passed.remove("desktop.yml").unwrap_or_default();
-    Ok(passed
-        .remove("rust.yml")
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(sha, ok)| *ok && desktop.get(sha) != Some(&false))
-        .map(|(sha, _)| sha)
-        .collect())
+    Ok(true)
+}
+
+/// How the jobs `name` of a run ended; a job of a matrix is `name (value)`.
+fn ended<'a>(jobs: &'a [serde_json::Value], name: &str) -> Vec<&'a str> {
+    jobs.iter()
+        .filter(|j| {
+            j["name"]
+                .as_str()
+                .is_some_and(|n| n.split(" (").next() == Some(name))
+        })
+        .map(|j| j["conclusion"].as_str().unwrap_or_default())
+        .collect()
 }
 
 /// The number after the releases `tags`: major and minor of `manifest` (`Cargo.toml`), and the
