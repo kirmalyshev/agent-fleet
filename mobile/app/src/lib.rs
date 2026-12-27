@@ -736,25 +736,71 @@ static PRESSED: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 fn strip_pressed() {
     use std::sync::atomic::Ordering;
 
-    let Some(app) = PRESSED.get() else { return };
-    if ASKING.swap(true, Ordering::SeqCst) {
-        return;
+    /// Lets the next press be heard, however this one ends.
+    struct Asking;
+    impl Drop for Asking {
+        fn drop(&mut self) {
+            ASKING.store(false, Ordering::SeqCst);
+        }
     }
+
+    told("strip: pressed");
+    let Some(app) = PRESSED.get() else {
+        return told("strip: no app yet");
+    };
+    if ASKING.swap(true, Ordering::SeqCst) {
+        return told("strip: an earlier press is still being looked into");
+    }
+    let asking = Asking;
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let _asking = asking;
         if let Some(window) = app.get_webview_window(WINDOW) {
             // Both asked at once: a page that hangs holds the press for `SAYS`, not twice that.
             let until = tokio::time::Instant::now() + SAYS;
             let (all, memory) = (asks(&window, UNSENT), asks(&window, IN_MEMORY));
             *lock(&app.state::<App>().unsent) = answered(all, until).await;
             match answered(memory, until).await {
-                Some(false) => go_home(&app, "hubs"),
-                Some(true) => ask_before_leaving(&window, LOSES),
-                None => ask_before_leaving(&window, MAY_LOSE),
+                Some(false) => {
+                    told("strip: to the list");
+                    go_home(&app, "hubs");
+                    told("strip: went");
+                }
+                Some(true) => {
+                    told("strip: asking, words will be lost");
+                    ask_before_leaving(&window, LOSES);
+                }
+                None => {
+                    told("strip: asking, the page did not say");
+                    ask_before_leaving(&window, MAY_LOSE);
+                }
             }
+        } else {
+            told("strip: no window");
         }
-        ASKING.store(false, Ordering::SeqCst);
     });
+}
+
+/// For the device tests, in a debug build: a line in the system's log.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn told(line: &str) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    // Android's log takes what is written to stderr.
+    #[cfg(target_os = "android")]
+    eprintln!("{line}");
+    // iOS's does not.
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn syslog(priority: std::ffi::c_int, format: *const std::ffi::c_char, ...);
+        }
+        if let Ok(line) = std::ffi::CString::new(line) {
+            // SAFETY: the format takes one string, and `line` is one.
+            unsafe { syslog(3, c"%s".as_ptr(), line.as_ptr()) };
+        }
+    }
 }
 
 /// Puts `script` to the page; its answer comes later.
@@ -853,6 +899,7 @@ fn ask_before_leaving<R: Runtime>(window: &WebviewWindow<R>, words: &'static str
             // One question at a time.
             let over: *mut AnyObject = msg_send![root, presentedViewController];
             if !over.is_null() {
+                told("strip: not asked, something is presented already");
                 return;
             }
             let _: () = msg_send![
@@ -929,14 +976,10 @@ fn go_home_if<R: Runtime>(
     }
     show_hub(&window, None);
     let home = lock(&state.home).clone();
-    if let Some(mut home) = home {
-        // Never the page the web view may still be on: with only the part after `#` changed it
-        // would stay on that page, and a board still loading would then arrive over it.
+    if let Some(home) = home {
         static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let trip = TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        home.set_query(Some(&format!("n={trip}")));
-        home.set_fragment(Some(then));
-        let _ = window.navigate(home);
+        let _ = window.navigate(nav::home_for(&home, trip, then));
     }
     true
 }

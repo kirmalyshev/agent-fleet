@@ -79,6 +79,13 @@ async function pair(which, over = link => link) {
   await onBoard();
 }
 
+const restart = async () => {
+  await driver.switchContext('NATIVE_APP');
+  const id = isIos ? {bundleId: appId} : {appId};
+  await driver.execute('mobile: terminateApp', id);
+  await driver.execute('mobile: activateApp', id);
+  await inWeb();
+};
 const results = [];
 async function step(name, run) {
   try {
@@ -89,6 +96,8 @@ async function step(name, run) {
   console.log(JSON.stringify(results.at(-1)));
   writeFileSync(`${out}/results.json`, JSON.stringify(results, null, 2));
   await driver.saveScreenshot(`${out}/${name}.png`).catch(() => {});
+  // The next step begins clean, not on what this one left up.
+  if (!results.at(-1).ok) await restart().catch(() => {});
 }
 
 await inWeb();
@@ -227,13 +236,6 @@ await step('04-a-second-hub-is-a-second-write-to-the-key-store', async () => {
   assert.equal((await listed()).length, 2);
 });
 // The app anew: it opens the hub that was open last.
-const restart = async () => {
-  await driver.switchContext('NATIVE_APP');
-  const id = isIos ? {bundleId: appId} : {appId};
-  await driver.execute('mobile: terminateApp', id);
-  await driver.execute('mobile: activateApp', id);
-  await inWeb();
-};
 await step('05-both-are-there-after-a-restart', async () => {
   await restart();
   await onBoard('the hub open last did not open');
@@ -387,8 +389,10 @@ await step('08-a-removed-phone-is-told', async () => {
 });
 await step('09-a-lost-port-comes-back-after-the-background', async () => {
   // Step 08 left the app waiting for the hub that refused it.
-  await click('#cancel-wait');
-  await onScreen('home');
+  if (await page(`return document.getElementById('wait')?.hidden === false`)) {
+    await click('#cancel-wait');
+    await onScreen('home');
+  } else await toHubs();
   await openHub('demo-b');
   await onBoard();
   const before = await page('return location.origin');

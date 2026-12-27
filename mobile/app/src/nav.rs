@@ -18,6 +18,16 @@ pub fn is_app_page(url: &Url) -> bool {
     }
 }
 
+/// The app's page at `#then`, for the trip number `trip`. Each trip has an address of its own
+/// before the `#`: with only the part after it changed, a web view still on the app's page stays
+/// on that document, and a board still loading then arrives over it.
+pub fn home_for(home: &Url, trip: u64, then: &str) -> Url {
+    let mut home = home.clone();
+    home.set_query(Some(&format!("n={trip}")));
+    home.set_fragment(Some(then));
+    home
+}
+
 /// `wants_app_page`: the app itself is on its way to its page. `hub`: the origin of the one
 /// forwarder that is open.
 pub fn judge(url: &Url, wants_app_page: bool, hub: Option<&str>) -> Nav {
@@ -38,6 +48,21 @@ mod tests {
 
     fn to(url: &str, wants_app_page: bool) -> Nav {
         judge(&Url::parse(url).unwrap(), wants_app_page, Some(HUB))
+    }
+
+    // A hub may refuse, or be found away, before its board's page is there.
+    #[test]
+    fn every_trip_home_is_a_load_of_its_own() {
+        for app in ["tauri://localhost/", "http://tauri.localhost/"] {
+            let first = home_for(&Url::parse(app).unwrap(), 0, "hubs");
+            let next = home_for(&first, 1, "hubs");
+            let document = |mut url: Url| {
+                url.set_fragment(None);
+                url
+            };
+            assert!(is_app_page(&next), "{next}");
+            assert_ne!(document(first), document(next));
+        }
     }
 
     #[test]
