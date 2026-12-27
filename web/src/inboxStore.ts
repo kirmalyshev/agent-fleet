@@ -162,16 +162,21 @@ const parsed = (value: string | null): Record<string, Card> => {
     return {};
   }
 };
-/** Takes in the cards another tab changed, and no other. */
+/** Takes in the cards another tab changed, and no other: as they are stored now, so that two tabs
+ *  writing at once end the same. What that tab has on its way stays its own: only it hears the end,
+ *  and it may close before it does. */
 globalThis.window?.addEventListener('storage', event => {
   if (event.key !== DRAFTS) return;
   const was = parsed(event.oldValue);
   const now = parsed(event.newValue);
+  const stored = read<Card>(DRAFTS);
   const cards = {...kept.cards};
   for (const id of Object.keys({...was, ...now})) {
     if (JSON.stringify(was[id]) === JSON.stringify(now[id])) continue;
-    if (id in now) {
-      cards[id] = now[id];
+    if (id in stored) {
+      const {send, ...card} = stored[id];
+      const own = cards[id]?.send;
+      cards[id] = {...card, send: own?.at === 'sending' ? own : send?.at === 'sending' ? undefined : send};
       theirs.add(id);
     } else delete cards[id];
   }

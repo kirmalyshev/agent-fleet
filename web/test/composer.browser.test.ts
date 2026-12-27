@@ -546,6 +546,21 @@ test1440('a kept message with a file is not pasted again while one part is on it
   }
 });
 
+test1440('a message another tab has on its way does not hold this field (#2714)', async page => {
+  await open(page);
+  await field(page).fill('mine');
+  await page.evaluate(() => {
+    const key = 'agent-fleet-inbox-cards';
+    const was = localStorage.getItem(key)!;
+    const cards = JSON.parse(was) as Record<string, object>;
+    for (const id of Object.keys(cards)) cards[id] = {draft: 'from the other tab', send: {at: 'sending'}};
+    localStorage.setItem(key, JSON.stringify(cards));
+    window.dispatchEvent(new StorageEvent('storage', {key, oldValue: was, newValue: JSON.stringify(cards)}));
+  });
+  assert.equal(await field(page).inputValue(), 'from the other tab');
+  assert.ok(await send(page).isEnabled());
+});
+
 test1440('a kept message can be thrown away, and nothing of it goes to the pane', async page => {
   await open(page);
   await field(page).fill('never mind');
