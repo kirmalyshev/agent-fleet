@@ -436,14 +436,17 @@ fn a_port_in_use_is_not_left_where_a_host_still_runs_on_it() {
         .status()
         .unwrap();
     assert!(closed.success());
-    let _held = soon("the port free again", || {
+    let held = soon("the port free again", || {
         std::net::TcpListener::bind(("127.0.0.1", home.port)).ok()
     });
+    // It hangs up at once: one that says nothing keeps every ask of the hub waiting out its limit.
+    std::thread::spawn(move || held.incoming().for_each(drop));
     let out = home.setup(&[]);
     let said = String::from_utf8_lossy(&out.stdout);
     println!("{said}");
     let end = format!("uses port {}. End that program.", home.port);
-    for part in [&end, "Then run the same command again:"] {
+    let other = "something else answers at http://127.0.0.1";
+    for part in [other, &end, "Then run the same command again:"] {
         assert!(said.contains(part), "no {part:?} in:\n{said}");
     }
     assert!(!said.contains("Use another port"), "{said}");
