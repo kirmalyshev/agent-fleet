@@ -117,7 +117,6 @@ pub async fn default_branch(gh: &str, repo: &str) -> Result<String> {
 }
 
 /// Whether the forge answers for `repo` at all.
-
 pub async fn answers_for(gh: &str, repo: &str) -> Result<()> {
     github::answers_for(gh, repo).await
 }
