@@ -3426,15 +3426,9 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(bin.join("devin"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
-        let db = rusqlite::Connection::open(cli.join("sessions.db")).unwrap();
-        db.execute_batch(
-            "drop table if exists sessions;
-             create table sessions (id text primary key, working_directory text not null,
-               created_at integer not null);",
-        )
-        .unwrap();
+        let db = crate::devin::tests::test_db(&cli);
         db.execute(
-            "insert into sessions values ('cord-bistro', ?1, ?2)",
+            "insert or replace into sessions values ('cord-bistro', ?1, ?2, ?2)",
             rusqlite::params![wt.to_string_lossy(), old.timestamp() + 60],
         )
         .unwrap();

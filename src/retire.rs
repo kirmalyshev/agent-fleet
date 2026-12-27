@@ -11660,6 +11660,12 @@ profile = "p"
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(bin.join("devin"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
+        let db = crate::devin::tests::test_db(&crate::devin::cli_dir().unwrap());
+        db.execute(
+            "insert or replace into sessions values ('bright-cockroach', '/wt', 1, 2)",
+            [],
+        )
+        .unwrap();
         let ids = ["bright-cockroach".to_string()];
         let plan = Plan {
             devin: &ids,
