@@ -464,6 +464,8 @@ pub enum Known {
     DecisionStruck(DecisionStruck),
     #[serde(rename = "decision.restored")]
     DecisionRestored(DecisionRestored),
+    #[serde(rename = "said.kept")]
+    SaidKept(SaidKept),
 }
 
 // The limits of the texts of goal events, in characters. What they say stays in the state: a lead
@@ -796,6 +798,29 @@ pub struct DecisionStruck {}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionRestored {}
+
+/// Who spoke the words of a `said.kept`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Speaker {
+    /// What a person typed in the agent's pane.
+    Person,
+    /// The agent's answer to it.
+    Agent,
+}
+
+/// Words said in the pane of the agent that writes this (#2509), passwords and tokens masked
+/// before they leave the machine. The hub keeps `text` in a table of its own, so that it can be
+/// forgotten, and stores the event without it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaidKept {
+    pub speaker: Speaker,
+    /// The length of the masked text, in characters.
+    pub chars: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
 
 /// A release gate run began (#1167). Its event id names the run: every `gate.lane` and the
 /// `gate.finished` of that run carry it as `re`.
@@ -1413,6 +1438,16 @@ pub struct MachineStats {
     pub swap_used: u64,
     #[serde(default)]
     pub swap_total: u64,
+    /// The battery of a host that has one (#2472). No writer sends it yet (wire phase 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power: Option<PowerStats>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PowerStats {
+    pub on_battery: bool,
+    pub percent: u8,
 }
 
 /// One large directory in a host's cached disk-use breakdown.
@@ -1898,7 +1933,7 @@ pub struct TaskStateChanged {
 
 /// `task.record`: what the forge says of the issue or pull request that is the task's record
 /// (#2573). A `task.state` says what an agent or a host made of the task; this says how the record
-/// ended, which an agent's own close does not. No writer yet (wire rule, step 1).
+/// ended, which an agent's own close does not. The host's record pass writes it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskRecord {
@@ -3366,6 +3401,7 @@ impl Known {
             Self::DecisionNoted(_) => "decision.noted",
             Self::DecisionStruck(_) => "decision.struck",
             Self::RedDismissed(_) => "red.dismissed",
+            Self::SaidKept(_) => "said.kept",
             Self::DecisionRestored(_) => "decision.restored",
             Self::AgentUp(_) => "agent.up",
             Self::AgentState(_) => "agent.state",
@@ -3566,7 +3602,7 @@ impl Known {
             // What the forge says: only the host asks it.
             Self::TaskRecord(_) => &[Host],
             // A note is an agent's, striking it out the person's: no page shows one as pressed.
-            Self::DecisionNoted(_) | Self::RedDismissed(_) => &[Agent],
+            Self::DecisionNoted(_) | Self::RedDismissed(_) | Self::SaidKept(_) => &[Agent],
             Self::DecisionStruck(_) | Self::DecisionRestored(_) => &[Human],
             Self::AnswerMarked(_) => &[Agent, Human],
             Self::TaskAssessed(_) => &[Agent, Human],

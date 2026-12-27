@@ -150,11 +150,50 @@ const SHARED_BY_ALL: &[&str] = &[
     "uv.lock",
 ];
 
+/// A file this many worked worktrees change is one every change touches, as a code map or a
+/// spec is: sharing it says nothing about duplicate work (#2581).
+const MANY_BRANCHES: usize = 10;
+
+/// Each file that two or more of `busy` change, with how many do, the most shared first. Lock
+/// files and those `MANY_BRANCHES` change are left out.
+fn shared_among<'s>(busy: &[(&String, &'s Worktree)]) -> Vec<(&'s str, usize)> {
+    let mut by: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, w) in busy {
+        for f in &w.state.files {
+            if !SHARED_BY_ALL.iter().any(|l| f.ends_with(l)) {
+                *by.entry(f).or_default() += 1;
+            }
+        }
+    }
+    let mut out: Vec<(&str, usize)> = by
+        .into_iter()
+        .filter(|(_, n)| (2..MANY_BRANCHES).contains(n))
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    out
+}
+
+/// `shared_among` the worktrees live agents work in, for the line that folds the pairs.
+pub fn shared_files(s: &State) -> Vec<(String, usize)> {
+    let keys: BTreeSet<&String> = s
+        .agents
+        .values()
+        .filter_map(|a| worktree_of(s, a).map(|(k, _)| k))
+        .collect();
+    let busy: Vec<(&String, &Worktree)> = keys
+        .into_iter()
+        .filter_map(|k| s.worktrees.get_key_value(k))
+        .collect();
+    shared_among(&busy)
+        .into_iter()
+        .map(|(f, n)| (f.to_string(), n))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
-    /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `agent-name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `free-lead`, `old-tasks`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `agent-name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `ownerless`, `free-lead` and `old-tasks` are added by `main`; `bug` by `self_check`.
+    /// The kinds, and who handles each, are in `web/src/findings.ts`, held by the test
+    /// `every_finding_kind_says_who_handles_it_and_only_a_persons_job_is_red`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -177,9 +216,57 @@ pub fn missing_findings(missing: Vec<(&str, String)>) -> Vec<Finding> {
         .collect()
 }
 
-/// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for it.
-pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
-    match crate::seat::read(data_dir) {
+/// How long a move of the coordinator may stand in one state before it is said.
+const MOVE_STUCK: std::time::Duration = std::time::Duration::from_secs(45 * 60);
+
+/// A seated chat that the fleet does not list this long gets no tells and no cards.
+const CHAT_UNLISTED: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+
+/// #2227: the coordinator's seat file cannot be read, so the fleet starts and ends nothing for
+/// it; or a move has stood still.
+pub fn coordinator_seat_findings(data_dir: &std::path::Path, listed: bool) -> Vec<Finding> {
+    let since = || {
+        std::fs::metadata(crate::seat::path(data_dir))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+    };
+    // Said beside what the seat says: nothing starts one while this stands (#2409).
+    let unproved = crate::ended::unproved::refusal(data_dir).map(|why| {
+        let file = crate::ended::unproved::path(data_dir);
+        finding(
+            "coordinator-unproved",
+            "coordinator",
+            format!("{why}. The record is in {}", file.display()),
+        )
+    });
+    let seat = match crate::seat::read(data_dir) {
+        crate::seat::Read::Seat(s)
+            if !matches!(s.at, crate::seat::At::Seated { .. })
+                && since().is_some_and(|age| age > MOVE_STUCK) =>
+        {
+            vec![finding(
+                "coordinator-move",
+                "coordinator",
+                "a move of the coordinator stands still: see coordinator-move.log in the data \
+                 folder. `agent-fleet coordinator move --to herdr` takes it back"
+                    .to_string(),
+            )]
+        }
+        crate::seat::Read::Seat(s)
+            if matches!(s.at, crate::seat::At::Seated { .. })
+                && !listed
+                && since().is_some_and(|age| age > CHAT_UNLISTED) =>
+        {
+            vec![finding(
+                "coordinator-unlisted",
+                "coordinator",
+                "the coordinator sits in a chat in T3 Code, and the fleet does not list it: it \
+                 gets no tells and no cards. Look that T3 Code is open and the chat is not \
+                 archived; `agent-fleet coordinator move --to herdr` brings it back"
+                    .to_string(),
+            )]
+        }
         crate::seat::Read::Unreadable(why) => vec![finding(
             "coordinator-seat",
             "coordinator",
@@ -189,7 +276,8 @@ pub fn coordinator_seat_findings(data_dir: &std::path::Path) -> Vec<Finding> {
             ),
         )],
         _ => Vec::new(),
-    }
+    };
+    seat.into_iter().chain(unproved).collect()
 }
 
 /// `comeback`: the return after a crash waits for room (#2215).
@@ -682,7 +770,7 @@ impl SeatIdle {
         );
         if self.retirable {
             t += &format!(
-                "; nothing is left in it: `agent-fleet retire {}` frees the seat",
+                "; nothing is left in it: close its task and the cleanup frees the seat; by hand, the person's yes: `agent-fleet ask retire {} '<why>'`",
                 self.agent
             );
         }
@@ -2346,8 +2434,32 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     findings_with(s, now, HeavyLimits::default())
 }
 
+/// A hub restarts itself onto a replaced program; one that still differs from its machine's host
+/// after an hour did not, and serves nothing newer until a person restarts it (#2507).
+pub fn hub_finding(h: &crate::state::HubRuns, now: DateTime<Utc>) -> Option<Finding> {
+    if now - h.since < Duration::hours(1) {
+        return None;
+    }
+    let which = if h.older {
+        "an older program"
+    } else {
+        "another program"
+    };
+    Some(finding(
+        "behind",
+        &h.host,
+        format!(
+            "the hub on {} runs {which}, {}; its host runs {}: restart the hub",
+            h.host,
+            short(Some(&h.commit)),
+            short(Some(&h.host_commit))
+        ),
+    ))
+}
+
 pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<Finding> {
     let mut out = Vec::new();
+    out.extend(s.hub.as_ref().and_then(|h| hub_finding(h, now)));
     for (name, h) in &s.hosts {
         if !host_live(h.ts, now) {
             continue;
@@ -2492,7 +2604,8 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 out.push(finding("role", id, format!("its lead {lead} is down")));
             }
             if let Some(l) = s.roles.get(lead)
-                && l.level <= r.level
+                // A domain lead may lead other domain leads (#2581).
+                && (l.level < r.level || (l.level == r.level && l.level != Level::DomainLead))
             {
                 out.push(finding(
                     "role",
@@ -2567,15 +2680,14 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         .keys()
         .filter_map(|k| s.worktrees.get_key_value(*k))
         .collect();
+    let shared_at_all: BTreeSet<&str> = shared_among(&busy).into_iter().map(|x| x.0).collect();
     for (i, (ka, a)) in busy.iter().enumerate() {
         for (kb, b) in &busy[i + 1..] {
             let shared: Vec<&String> = a
                 .state
                 .files
                 .iter()
-                .filter(|f| {
-                    b.state.files.contains(f) && !SHARED_BY_ALL.iter().any(|l| f.ends_with(l))
-                })
+                .filter(|f| b.state.files.contains(f) && shared_at_all.contains(f.as_str()))
                 .collect();
             if !shared.is_empty() {
                 out.push(finding(
@@ -2779,8 +2891,11 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
             // such tries, unanswered ones among them, have gone on for `UPDATE_NO_SEAT`.
             let no_seat = |u: &crate::state::Update| {
                 u.results.get(host).is_none_or(|r| {
-                    r.error()
-                        .is_some_and(|e| e.starts_with(crate::update::NO_SEAT))
+                    r.error().is_some_and(|e| {
+                        e.starts_with(crate::update::NO_SEAT)
+                            || e.starts_with(crate::update::NOT_FETCHED)
+                            || e.starts_with(crate::update::HELD)
+                    })
                 })
             };
             let mut asked = u.since;
@@ -3090,6 +3205,9 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         if let Some(why) = &h.away {
             out.push(finding("away", name, why.clone()));
         }
+        if let Some(why) = &h.no_check {
+            out.push(finding("update", format!("host:{name}"), why.clone()));
+        }
     }
     // Hosts that reported lately and missed an update they could take. That they run different
     // builds says nothing by itself: a macOS host follows only published ones (#1751), and
@@ -3269,6 +3387,7 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4404,6 +4523,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -4449,6 +4569,30 @@ mod tests {
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
         assert!(f[0].detail.contains("held by load"), "{f:#?}");
         assert!(f[0].detail.contains("asked 1h"), "{f:#?}");
+        // A check that was not made reads the same way, in `gh`'s own words.
+        let unchecked = format!(
+            "{}: gh could not check: mkdir /h/.cache: permission denied",
+            crate::update::NOT_FETCHED
+        );
+        let unmade = |mins| up(mins, Some("mac"), vec![ans(false, Some(&unchecked))]);
+        s.updates.clear();
+        s.updates.insert("new".into(), unmade(5));
+        assert!(findings(&s, now).is_empty(), "once");
+        s.updates.insert("old".into(), unmade(65));
+        let f = findings(&s, now);
+        assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
+        assert!(f[0].detail.contains("permission denied"), "{f:#?}");
+        // So does a host with nothing proved to take.
+        let held = format!(
+            "{} abc has passed the Linux checks yet",
+            crate::update::HELD
+        );
+        let waits = |mins| up(mins, Some("mac"), vec![ans(false, Some(&held))]);
+        s.updates.clear();
+        s.updates.insert("new".into(), waits(5));
+        assert!(findings(&s, now).is_empty(), "once");
+        s.updates.insert("old".into(), waits(65));
+        assert_eq!(kinds(&findings(&s, now)), vec![("update", "host:mac")]);
         // Behind every job by design: said only after half a day without a quiet moment.
         let quiet = format!("{} in 20 min: a job ran", crate::update::NO_QUIET);
         let waited = |mins| up(mins, Some("mac"), vec![ans(false, Some(&quiet))]);
@@ -4493,6 +4637,7 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4576,6 +4721,7 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
@@ -4643,6 +4789,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -4727,6 +4874,7 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: Some("aaa".into()),
             behind_since: None,
@@ -4792,6 +4940,7 @@ mod tests {
             repos: Vec::new(),
             mux_down: None,
             away: None,
+            no_check: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
@@ -4822,6 +4971,30 @@ mod tests {
         s.hosts.insert("mac".into(), host(130));
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
+    }
+
+    #[test]
+    fn a_file_that_many_worktrees_change_makes_no_pair() {
+        let now = Utc::now();
+        let mut s = State::default();
+        for i in 0..MANY_BRANCHES {
+            let own: &str = if i < 2 { "src/x.rs" } else { "src/y.rs" };
+            let cwd = format!("/w/{i}");
+            let files: &[&str] = if i < 3 { &["MAP.md", own] } else { &["MAP.md"] };
+            let w = tree(&cwd, files, 0, 0, now);
+            s.worktrees.insert(worktree_key("h", &w.state.path), w);
+            s.agents.insert(
+                format!("agent:h/s/{i}"),
+                agent(AgentState::Working, now, &cwd, 0, 1),
+            );
+        }
+        let pairs: Vec<_> = findings(&s, now)
+            .into_iter()
+            .filter(|f| f.kind == "duplicate")
+            .map(|f| f.subject)
+            .collect();
+        assert_eq!(pairs, ["h:/w/0 + h:/w/1"]);
+        assert_eq!(shared_files(&s), [("src/x.rs".to_string(), 2)]);
     }
 
     #[test]
@@ -5412,6 +5585,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: since.map(|m| now - Duration::minutes(m)),
@@ -5494,6 +5668,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: commit.map(str::to_string),
                 behind_since: None,
@@ -5582,6 +5757,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: Some("1111111aaaa".into()),
                 behind_since: behind_min.map(|m| now - Duration::minutes(m)),
@@ -6640,21 +6816,26 @@ mod tests {
             s.agents
                 .insert(id.into(), agent(AgentState::Working, now, "/w/a", 50, 1));
         }
-        let role = |lead: Option<&str>| Role {
-            level: Level::DomainLead,
+        let role = |level, lead: Option<&str>| Role {
+            level,
             lead: lead.map(str::to_string),
             domain: None,
             by: "agent:h/s/root".into(),
             since: now,
         };
-        s.roles
-            .insert("agent:h/s/worker".into(), role(Some("agent:h/s/lead")));
-        s.roles.insert("agent:h/s/lead".into(), role(None));
+        let two = |s: &mut State, level| {
+            let lead = Some("agent:h/s/lead");
+            s.roles.insert("agent:h/s/worker".into(), role(level, lead));
+            s.roles.insert("agent:h/s/lead".into(), role(level, None));
+        };
+        two(&mut s, Level::DomainLead);
+        assert_eq!(kinds(&findings(&s, now)), vec![]);
+        two(&mut s, Level::ImplementationLead);
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("role", "agent:h/s/worker")]);
         assert_eq!(
             f[0].detail,
-            "reports to agent:h/s/lead, a domain-lead, but is a domain-lead"
+            "reports to agent:h/s/lead, a implementation-lead, but is a implementation-lead"
         );
     }
 
@@ -7278,6 +7459,7 @@ mod tests {
                 repos: Vec::new(),
                 mux_down: None,
                 away: None,
+                no_check: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -7591,7 +7773,7 @@ profile = "devin"
             "devin",
             "waits on nothing",
             "task:r/9",
-            "agent-fleet retire",
+            "agent-fleet ask retire",
         ] {
             assert!(f[0].detail.contains(want), "{want}: {}", f[0].detail);
         }
@@ -7882,5 +8064,37 @@ profile = "devin"
             "{}",
             said.detail
         );
+    }
+
+    #[test]
+    fn a_seated_chat_that_stays_unlisted_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let seat = crate::seat::Seat {
+            version: 1,
+            attempt: "one".into(),
+            at: crate::seat::At::Seated {
+                place: crate::seat::Place {
+                    session: "s".into(),
+                    program: "claude".into(),
+                    url: "u".into(),
+                    token_file: "t".into(),
+                },
+                thread: "th".into(),
+            },
+        };
+        crate::seat::write(dir.path(), &seat).unwrap();
+        assert!(
+            coordinator_seat_findings(dir.path(), false).is_empty(),
+            "too soon"
+        );
+        let then = std::time::SystemTime::now() - CHAT_UNLISTED * 2;
+        std::fs::File::options()
+            .write(true)
+            .open(crate::seat::path(dir.path()))
+            .and_then(|f| f.set_modified(then))
+            .unwrap();
+        let said = coordinator_seat_findings(dir.path(), false);
+        assert_eq!(said.len(), 1);
+        assert!(coordinator_seat_findings(dir.path(), true).is_empty());
     }
 }

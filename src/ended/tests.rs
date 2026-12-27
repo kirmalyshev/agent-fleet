@@ -1,6 +1,7 @@
 //! Records and screens as Claude Code 2.1.358 writes them (#2409), and processes of this test
 //! in place of its own.
 
+use super::unproved;
 use super::*;
 use serde_json::Value;
 use std::process::{Child, Command};
@@ -167,6 +168,22 @@ fn a_stranger_under_the_pane_s_name_is_still_there_and_not_to_be_ended() {
     assert!(elsewhere[0].stranger);
     let why = may_end(&elsewhere, &[], SystemTime::now()).unwrap_err();
     assert!(why.to_string().contains("claude stop 7503a6f0"), "{why}");
+}
+
+/// `claude stop` takes no session without a job (a plain `claude` from the pane's shell).
+#[test]
+fn a_stranger_without_a_job_is_named_by_its_process() {
+    let f = Folder::new();
+    f.session(1003, PERSON, "interactive", "idle");
+    let held = f.held(1000);
+    let answer = judge(&held, false, &f.records().unwrap(), |_| true, |_| true);
+    let Answer::Still { elsewhere, .. } = answer else {
+        panic!("{answer:?}");
+    };
+    let why = may_end(&elsewhere, &[], SystemTime::now()).unwrap_err();
+    let why = why.to_string();
+    assert!(why.contains("process 1003"), "{why}");
+    assert!(!why.contains("claude stop 7503"), "{why}");
 }
 
 /// A spare worker that waits for work is no conversation; one that took work stays `spare`.
@@ -346,6 +363,18 @@ async fn end_stops_and_removes_a_session_moved_to_the_background() {
     assert_eq!(asked(&f), "stop b7dcd047\nrm b7dcd047\n");
 }
 
+/// An update may have removed the old process's executable.
+#[tokio::test]
+async fn end_says_why_stop_could_not_be_started() {
+    let (f, _worker) = moved(S, "none", "idle");
+    std::fs::remove_file(f.0.path().join("claude")).unwrap();
+    let why = end(&f.held(1)).await.unwrap_err().to_string();
+    assert!(
+        why.contains("did not end: `stop` could not be started"),
+        "{why}"
+    );
+}
+
 /// `rm` would delete its worktree.
 #[tokio::test]
 async fn end_only_stops_a_session_that_may_have_a_worktree() {
@@ -462,4 +491,104 @@ async fn end_names_the_quiet_shells() {
             "{note}"
         );
     }
+}
+
+/// (a) ended, (b) in its own pane and nowhere else, (c) running outside it: what the gates of a
+/// start get from the list of unproved ends.
+#[test]
+fn the_list_of_unproved_ends_refuses_only_what_may_run_outside_its_pane() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    // Ended, as after a restart of the computer: the pid is another process's or nobody's.
+    unproved::add(data, &f.held(1000)).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+    assert!(!unproved::path(data).exists(), "the entry is taken off");
+
+    // In its own pane: the gate says nothing and leaves the note, whoever gave up on ending it.
+    let mut sits = f.held(std::process::id());
+    sits.started = crate::platform::started_exact(sits.pid).unwrap();
+    unproved::add(data, &sits).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+    assert!(unproved::path(data).exists(), "the gate leaves the entry");
+
+    // Then "Move to background" in the dialog that was left up: the same note refuses.
+    let mut moved = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    f.session(moved.id(), A, "bg", "idle");
+    f.roster(&[(A, moved.id(), "slash", transcript(S))]);
+    f.job(A, Some(S), "none");
+    let why = unproved::refusal(data).unwrap();
+    assert!(why.contains("`claude stop b7dcd047`"), "{why}");
+    moved.kill().unwrap();
+    moved.wait().unwrap();
+    std::fs::remove_file(f.0.path().join(format!("sessions/{}.json", moved.id()))).unwrap();
+    std::fs::remove_file(f.0.path().join("daemon/roster.json")).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+    unproved::forget(data).unwrap();
+
+    // Moved to the background, and a second end that is proved: the first is not overwritten.
+    f.session(std::process::id(), A, "bg", "idle");
+    f.roster(&[(A, std::process::id(), "slash", transcript(S))]);
+    f.job(A, Some(S), "none");
+    unproved::add(data, &f.held(1000)).unwrap();
+    let mut other = f.held(1001);
+    other.session = PERSON.into();
+    unproved::add(data, &other).unwrap();
+    let why = unproved::refusal(data).unwrap();
+    assert!(why.contains("`claude stop b7dcd047`"), "{why}");
+    assert!(why.contains("look first with"), "{why}");
+    assert!(why.contains(unproved::FORGET), "{why}");
+    // `claude stop` was done: the next look takes it off, and no file is deleted by hand.
+    std::fs::remove_file(
+        f.0.path()
+            .join(format!("sessions/{}.json", std::process::id())),
+    )
+    .unwrap();
+    std::fs::remove_file(f.0.path().join("daemon/roster.json")).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+}
+
+#[test]
+fn a_list_that_cannot_be_read_refuses_is_not_written_over_and_a_person_takes_it_off() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    std::fs::write(unproved::path(data), "{").unwrap();
+    let why = unproved::refusal(data).unwrap();
+    assert!(why.contains("unproved-coordinators.json"), "{why}");
+    assert!(unproved::add(data, &f.held(1000)).is_err());
+    assert_eq!(std::fs::read_to_string(unproved::path(data)).unwrap(), "{");
+    assert_eq!(unproved::forget(data).unwrap(), 1);
+    assert_eq!(unproved::refusal(data), None);
+}
+
+#[test]
+fn a_rotation_passes_only_a_note_of_its_own_session_and_what_that_was_moved_to() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    let mut moved = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    f.session(moved.id(), A, "bg", "idle");
+    f.roster(&[(A, moved.id(), "slash", transcript(S))]);
+    f.job(A, Some(S), "none");
+    unproved::add(data, &f.held(1000)).unwrap();
+    // The pane holds the noted session, or the one it was moved to.
+    for session in [S, A] {
+        let mut ours = f.held(1001);
+        ours.session = session.into();
+        assert_eq!(
+            unproved::refusal_beside(data, Some(&ours)),
+            None,
+            "{session}"
+        );
+    }
+    let mut ours = f.held(1001);
+    ours.session = PERSON.into();
+    assert!(unproved::refusal_beside(data, Some(&ours)).is_some());
+    assert!(unproved::refusal_beside(data, None).is_some());
+    moved.kill().unwrap();
+    moved.wait().unwrap();
 }

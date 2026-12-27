@@ -68,6 +68,7 @@ export function goalsBoard(): GoalsBoard {
     waiting: [],
     fresh: [],
     noted: [],
+    notedAll: 0,
   };
 }
 

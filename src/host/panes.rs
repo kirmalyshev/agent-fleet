@@ -22,7 +22,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use super::Host;
 use crate::event::AgentState;
 use crate::mux::view::{Output, View, sessions};
-use crate::pane_input::{self, Gate, Input, Sent, Timely, Took, Typist, refused, wall_ms};
+use crate::pane_input::{self, Gate, Input, Sent, Timely, Took, Typist, beat, refused, wall_ms};
 use crate::remote_pane::{
     self, CONNECTED, LINK, MAX_MESSAGE, MAX_VIEWS, Muxes, Open, OrcaPanes, gone,
 };
@@ -266,11 +266,6 @@ async fn prove(offer: &Offer, open: &Open) -> Result<(View, String), String> {
     Ok((target, name.to_string()))
 }
 
-/// What a view that types is told each second, and every input comes back with.
-fn beat() -> String {
-    json!({ "type": "beat", "at": wall_ms() }).to_string()
-}
-
 async fn send(socket: &mut Socket, text: String) -> Option<()> {
     tokio::time::timeout(STALLED, socket.send(Message::Text(text.into())))
         .await
@@ -385,6 +380,7 @@ impl Typist for Pane {
         let timely = Timely {
             gate: self,
             beat,
+            may_lack: false,
             clock: wall_ms,
         };
         pane_input::write(&timely, &self.target, input).await

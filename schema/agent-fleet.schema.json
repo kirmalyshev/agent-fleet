@@ -2487,6 +2487,17 @@
               "minimum": 0,
               "type": "integer"
             },
+            "power": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PowerStats"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The battery of a host that has one (#2472). No writer sends it yet (wire phase 1)."
+            },
             "swap_total": {
               "default": 0,
               "format": "uint64",
@@ -2873,6 +2884,25 @@
             "pane",
             "agent",
             "command"
+          ],
+          "type": "object"
+        },
+        "PowerStats": {
+          "additionalProperties": false,
+          "properties": {
+            "on_battery": {
+              "type": "boolean"
+            },
+            "percent": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "on_battery",
+            "percent"
           ],
           "type": "object"
         },
@@ -3975,6 +4005,32 @@
           ],
           "type": "object"
         },
+        "SaidKept": {
+          "additionalProperties": false,
+          "description": "Words said in the pane of the agent that writes this (#2509), passwords and tokens masked\nbefore they leave the machine. The hub keeps `text` in a table of its own, so that it can be\nforgotten, and stores the event without it.",
+          "properties": {
+            "chars": {
+              "description": "The length of the masked text, in characters.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "speaker": {
+              "$ref": "#/$defs/Speaker"
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "speaker",
+            "chars"
+          ],
+          "type": "object"
+        },
         "SpawnQueued": {
           "additionalProperties": false,
           "description": "A spawn refused because its host is over its load, disk, memory or swap limit, kept for the\nhost it was asked on to start once the limits allow (`queued::serve`). The actor is the\nrequester: the start is written as it, and its lead hears of one that cannot start.",
@@ -4237,6 +4293,21 @@
             "outcome"
           ],
           "type": "object"
+        },
+        "Speaker": {
+          "description": "Who spoke the words of a `said.kept`.",
+          "oneOf": [
+            {
+              "const": "person",
+              "description": "What a person typed in the agent's pane.",
+              "type": "string"
+            },
+            {
+              "const": "agent",
+              "description": "The agent's answer to it.",
+              "type": "string"
+            }
+          ]
         },
         "StuckCause": {
           "description": "Why an agent is stuck, as its host reads it off the screen.",
@@ -4536,7 +4607,7 @@
         },
         "TaskRecord": {
           "additionalProperties": false,
-          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. No writer yet (wire rule, step 1).",
+          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. The host's record pass writes it.",
           "properties": {
             "at": {
               "description": "When the forge says the record came to this state; where it gives none (a reopening),\nwhen the writer asked. Required: an undated word would let an older one in behind it.",
@@ -7281,6 +7352,22 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/SaidKept"
+            },
+            "type": {
+              "const": "said.kept",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -9647,6 +9734,13 @@
                 "null"
               ]
             },
+            "no_check": {
+              "description": "What stands in that host's update, as it says it: nothing proved to take (#2696), or it\nbuilds where it would download (#2374).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "programs": {
               "description": "The agent programs it knows, as the last `host.health` that listed them said; empty for a\nhost that does not say.",
               "items": {
@@ -9706,6 +9800,37 @@
             "disk_total",
             "agents",
             "ts"
+          ],
+          "type": "object"
+        },
+        "HubRuns": {
+          "description": "The hub runs another program than the host of its own machine (#2507).",
+          "properties": {
+            "commit": {
+              "type": "string"
+            },
+            "host": {
+              "description": "The host that has the hub's node name.",
+              "type": "string"
+            },
+            "host_commit": {
+              "type": "string"
+            },
+            "older": {
+              "description": "The hub's clone shows `host_commit` built on `commit`; else only that they differ.",
+              "type": "boolean"
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "commit",
+            "host_commit",
+            "older",
+            "since"
           ],
           "type": "object"
         },
@@ -10540,6 +10665,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "power": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PowerStats"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The battery of a host that has one (#2472). No writer sends it yet (wire phase 1)."
             },
             "swap_total": {
               "default": 0,
@@ -11881,6 +12017,25 @@
           ],
           "type": "object"
         },
+        "PowerStats": {
+          "additionalProperties": false,
+          "properties": {
+            "on_battery": {
+              "type": "boolean"
+            },
+            "percent": {
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "on_battery",
+            "percent"
+          ],
+          "type": "object"
+        },
         "PrChecks": {
           "enum": [
             "pending",
@@ -13134,6 +13289,13 @@
           "properties": {
             "by": {
               "type": "string"
+            },
+            "card": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "phase": {
               "anyOf": [
@@ -14806,7 +14968,7 @@
         },
         "TaskRecord": {
           "additionalProperties": false,
-          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. No writer yet (wire rule, step 1).",
+          "description": "`task.record`: what the forge says of the issue or pull request that is the task's record\n(#2573). A `task.state` says what an agent or a host made of the task; this says how the record\nended, which an agent's own close does not. The host's record pass writes it.",
           "properties": {
             "at": {
               "description": "When the forge says the record came to this state; where it gives none (a reopening),\nwhen the writer asked. Required: an undated word would let an older one in behind it.",
@@ -16068,6 +16230,17 @@
             "$ref": "#/$defs/Host"
           },
           "type": "object"
+        },
+        "hub": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HubRuns"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Put beside the state by the hub that answers it; no event carries it, no fold reads it."
         },
         "hung": {
           "additionalProperties": {

@@ -867,6 +867,7 @@ mod tests {
             "decision.noted",
             "decision.struck",
             "decision.restored",
+            "said.kept",
         ];
         let source = include_str!("../event.rs");
         let body = &source[source.find("pub fn type_name(&self)").unwrap()..];
