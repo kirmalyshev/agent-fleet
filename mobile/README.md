@@ -36,6 +36,9 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
   under a strip with the hub's name, which is the app's own view and which a press turns into the
   list of hubs. A hub that is away is tried again by itself. A start opens the hub that was open
   last, which the key store remembers.
+- **Unsent words**: before another hub takes a board's place the app asks, if that board was left
+  with words not sent or did not say; before leaving a board whose page alone holds some, the
+  system asks over it. A page's answer is read as yes, no or nothing (`web/unsent*.js`).
 - **The hub's page gets nothing.** The one capability (`capabilities/local.json`) is for the app's
   own page, so Tauri refuses a remote page every command (`src/tests.rs`). The web view stays on
   the forwarder's origin and reaches the app's page only when the app asks (`src/nav.rs`).

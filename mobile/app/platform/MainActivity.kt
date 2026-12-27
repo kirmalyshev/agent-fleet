@@ -1,5 +1,6 @@
 package io.github.kirmalyshev.agentfleet.phone
 
+import android.app.AlertDialog
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
@@ -60,6 +61,16 @@ class MainActivity : TauriActivity() {
   /** The app's Rust calls this: the hub whose board is up, or `null` for the app's own pages. */
   // In the app's library: to the list of hubs.
   private external fun stripPressed()
+  private external fun leaveBoard()
+
+  // Before a board is left whose page alone holds typed words.
+  fun askBeforeLeaving(words: String) {
+    AlertDialog.Builder(this)
+      .setMessage(words)
+      .setNegativeButton("Stay", null)
+      .setPositiveButton("Go") { _, _ -> leaveBoard() }
+      .show()
+  }
 
   fun showHub(name: String?) {
     hub = name

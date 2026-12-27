@@ -19,6 +19,7 @@ fn ask(from: &str, command: &str) -> Result<(), String> {
             open,
             check,
             back,
+            unsent,
             cancel,
             launch_cookies
         ])
@@ -52,6 +53,7 @@ fn a_hub_page_is_refused_every_command() {
         "open",
         "check",
         "back",
+        "unsent",
         "cancel",
         "launch_cookies",
         "plugin:barcode-scanner|scan",

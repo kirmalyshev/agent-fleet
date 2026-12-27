@@ -15,6 +15,8 @@ let retry;
 let known = [];
 /** Whether the list offers to forget. */
 let editing = false;
+/** The hub the person said to switch to, unsent words or not. */
+let agreed = null;
 /** What each hub answered on this visit of the list, or is being asked. */
 let answers = new Map();
 
@@ -70,7 +72,12 @@ function list() {
       const remove = element('button', 'Forget', 'forget');
       remove.hidden = !editing;
       remove.onclick = async () => {
-        if (remove.textContent === 'Forget') return void (remove.textContent = 'Forget: sure?');
+        if (remove.textContent === 'Forget') {
+          remove.textContent = 'Forget: sure?';
+          // One question, which also says it when the open hub's words go with it.
+          if (hub.open && (await invoke('unsent').catch(() => 'maybe')) !== 'no') remove.textContent = 'Forget: unsent words are lost';
+          return;
+        }
         await invoke('forget', {id: hub.id}).then(home, failed);
       };
       item.append(go, remove);
@@ -91,12 +98,35 @@ async function home() {
   }
   editing = false;
   answers = new Map();
+  agreed = null;
   // With no hub yet, pairing is all there is to do.
   $('form').hidden = known.length > 0;
   list();
 }
 
 const AWAY = 'The hub could not be reached. Trying again.';
+
+/**
+ * Another hub takes the kept board's place, and with it what that board kept: asked first, when
+ * there are unsent words or the board did not say. `false`: the question is on the screen.
+ */
+async function mayLeave(hub) {
+  const left = known.find(other => other.open);
+  if (!left || left.id === hub.id || agreed === hub.id) return true;
+  const words = await invoke('unsent').catch(() => 'maybe');
+  if (words === 'no') return true;
+  const name = left.name ?? left.address;
+  waiting = null;
+  clearTimeout(retry);
+  show('ask');
+  $('ask-words').textContent = words === 'yes' ? `Unsent words on ${name} will be lost.` : `${name} did not answer. Unsent words there may be lost.`;
+  $('stay').onclick = home;
+  $('switch').onclick = () => {
+    agreed = hub.id;
+    open(hub);
+  };
+  return false;
+}
 
 /** The waiting screen for `hub`, with the other hubs to go to. */
 function waitFor(hub) {
@@ -117,6 +147,7 @@ function waitFor(hub) {
 
 /** Opens the board; a hub that is away is tried again, less and less often. */
 async function open(hub, delay = 1000) {
+  if (!(await mayLeave(hub))) return;
   const name = hub.name ?? hub.address;
   // A retry keeps the words of the failure before it on the screen.
   const another = waiting?.id !== hub.id;

@@ -318,6 +318,10 @@ await step('09-a-lost-port-comes-back-after-the-background', async () => {
   await click('#cancel-wait');
   await onScreen('home');
   await openHub('demo-b');
+  // Hub a's kept board holds words: asked before they go.
+  await onScreen('ask');
+  assert.match(await page(`return document.getElementById('ask-words').textContent`), /^Unsent words on demo-a will be lost/);
+  await click('#switch');
   await onBoard();
   const before = await page('return location.origin');
   await page(`location.assign('/__app/debug/lose-port')`);

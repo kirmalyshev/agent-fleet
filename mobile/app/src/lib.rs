@@ -24,6 +24,17 @@ use way::{Way, lock, switch, unless_left};
 
 const HUB_PAGE: &str = include_str!("hub_page.js");
 const WINDOW: &str = "main";
+/// Whether the board holds unsent words, and whether it holds some in the page alone. A hub's page
+/// is a stranger: of the answer only `true` and `false` are read, and anything else is "maybe".
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const UNSENT: &str = include_str!("../../../web/unsent.js");
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const IN_MEMORY: &str = include_str!("../../../web/unsent-memory.js");
+/// How long a page is given to answer.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const SAYS: Duration = Duration::from_secs(1);
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const LOSES: &str = "Unsent words on this page will be lost.";
 /// How long a row of the list waits for its hub.
 const ANSWERS: Duration = Duration::from_secs(3);
 /// How long the way back waits to hear that the hub is away or no longer lets the phone in.
@@ -43,6 +54,8 @@ struct App {
     way: Mutex<Way>,
     /// The hub whose board was last shown, for the list to mark.
     shown: Mutex<Option<String>>,
+    /// Whether the kept board was left with unsent words; `None`: it did not say.
+    unsent: Mutex<Option<bool>>,
     /// The app's page as the web view first had it.
     home: Mutex<Option<Url>>,
 }
@@ -226,6 +239,19 @@ async fn back<R: Runtime>(
     }
     show_hub(&window, name.as_deref());
     Ok("went")
+}
+
+/// Before another hub takes the kept board's place: `no`, `yes`, or `maybe`.
+#[tauri::command]
+fn unsent(app: State<'_, App>) -> &'static str {
+    if !lock(&app.way).kept() {
+        return "no";
+    }
+    match *lock(&app.unsent) {
+        Some(false) => "no",
+        Some(true) => "yes",
+        None => "maybe",
+    }
 }
 
 /// The person went elsewhere: a board still being opened does not appear.
@@ -647,13 +673,133 @@ fn keep_inside_safe_area<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result
 #[cfg(any(target_os = "android", target_os = "ios"))]
 static PRESSED: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 
-/// The press on the strip: to the list of hubs, with the board kept.
+/// The press on the strip: to the list of hubs, with the board kept. Words the board would not
+/// have again after it is loaded anew are asked about first, on the board.
 #[cfg(any(target_os = "android", target_os = "ios"))]
 fn strip_pressed() {
+    let Some(app) = PRESSED.get() else { return };
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(window) = app.get_webview_window(WINDOW) else {
+            return;
+        };
+        let all = asked(&window, UNSENT).await;
+        *lock(&app.state::<App>().unsent) = all;
+        if asked(&window, IN_MEMORY).await == Some(false) {
+            go_home(&app, "hubs");
+        } else {
+            ask_before_leaving(&window);
+        }
+    });
+}
+
+/// What the page says to `script`, if it says `true` or `false` in time.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+async fn asked<R: Runtime>(window: &WebviewWindow<R>, script: &str) -> Option<bool> {
+    let (say, said) = tokio::sync::oneshot::channel();
+    let say = Mutex::new(Some(say));
+    window
+        .eval_with_callback(script, move |answer| {
+            if let Some(say) = lock(&say).take() {
+                let _ = say.send(answer);
+            }
+        })
+        .ok()?;
+    match tokio::time::timeout(SAYS, said).await.ok()?.ok()?.as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+/// The system's own question over the board, which no page answers: "Stay", or "Go".
+#[cfg(target_os = "android")]
+fn ask_before_leaving<R: Runtime>(window: &WebviewWindow<R>) {
+    let _ = window.with_webview(|webview| {
+        webview.jni_handle().exec(|env, activity, _| {
+            let asked = (|| -> jni::errors::Result<()> {
+                let words = jni::objects::JObject::from(env.new_string(LOSES)?);
+                env.call_method(
+                    activity,
+                    "askBeforeLeaving",
+                    "(Ljava/lang/String;)V",
+                    &[(&words).into()],
+                )?;
+                Ok(())
+            })();
+            if asked.is_err() {
+                let _ = env.exception_clear();
+            }
+        });
+    });
+}
+
+#[cfg(target_os = "ios")]
+fn ask_before_leaving<R: Runtime>(window: &WebviewWindow<R>) {
+    use block2::{Block, RcBlock};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    let words = std::ffi::CString::new(LOSES).expect("no nul in the words");
+    let _ = window.with_webview(move |webview| {
+        // SAFETY: `inner` is the live WKWebView, and this runs on the main thread; every message
+        // is one of UIView, UIWindow, UIViewController, UIAlertController or UIAlertAction.
+        unsafe {
+            let text = |c: &std::ffi::CStr| -> *mut AnyObject {
+                msg_send![class!(NSString), stringWithUTF8String: c.as_ptr()]
+            };
+            // UIAlertControllerStyleAlert.
+            let alert: *mut AnyObject = msg_send![
+                class!(UIAlertController),
+                alertControllerWithTitle: std::ptr::null_mut::<AnyObject>(),
+                message: text(&words),
+                preferredStyle: 1isize
+            ];
+            // UIAlertActionStyleCancel.
+            let stay: *mut AnyObject = msg_send![
+                class!(UIAlertAction),
+                actionWithTitle: text(c"Stay"),
+                style: 1isize,
+                handler: std::ptr::null::<Block<dyn Fn(*mut AnyObject)>>()
+            ];
+            let leave = RcBlock::new(|_: *mut AnyObject| leave_board());
+            let go: *mut AnyObject = msg_send![
+                class!(UIAlertAction),
+                actionWithTitle: text(c"Go"),
+                style: 0isize,
+                handler: &*leave
+            ];
+            let _: () = msg_send![alert, addAction: stay];
+            let _: () = msg_send![alert, addAction: go];
+            let view = webview.inner().cast::<AnyObject>();
+            let shown: *mut AnyObject = msg_send![view, window];
+            let root: *mut AnyObject = msg_send![shown, rootViewController];
+            let _: () = msg_send![
+                root,
+                presentViewController: alert,
+                animated: true,
+                completion: std::ptr::null::<Block<dyn Fn()>>()
+            ];
+        }
+    });
+}
+
+/// "Go", on the system's question.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn leave_board() {
     if let Some(app) = PRESSED.get() {
         let app = app.clone();
         tauri::async_runtime::spawn(async move { go_home(&app, "hubs") });
     }
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_kirmalyshev_agentfleet_phone_MainActivity_leaveBoard(
+    _env: *mut std::ffi::c_void,
+    _activity: *mut std::ffi::c_void,
+) {
+    leave_board();
 }
 
 /// `MainActivity.stripPressed`, which the strip's click listener calls.
@@ -691,6 +837,7 @@ async fn resumed<R: Runtime>(app: AppHandle<R>) {
     let Some(open) = &*open else { return };
     let on_board = lock(&state.way).board().is_some();
     if on_board && !open.forwarder.alive().await {
+        *lock(&state.unsent) = None;
         go_home(&app, &format!("open={}", open.id));
     }
 }
@@ -743,6 +890,7 @@ pub fn run() {
             open,
             check,
             back,
+            unsent,
             cancel,
             launch_cookies
         ])
@@ -759,6 +907,7 @@ pub fn run() {
                         if load.event() == PageLoadEvent::Started && nav::is_app_page(load.url()) {
                             if lock(&state.way).board().is_some() {
                                 lock(&state.way).leave(None);
+                                *lock(&state.unsent) = None;
                             }
                             show_hub(&window, None);
                         }
