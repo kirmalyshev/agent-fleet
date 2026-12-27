@@ -935,9 +935,9 @@ async fn pins(a: &Ask<'_>, base: &str, say: &(dyn Fn(String) + Sync)) -> Result<
     Ok(())
 }
 
-/// Where a gate runs: the connected checkout when it is itself on the base branch, else a
-/// scratch worktree detached at `origin/<base>`. The scratch tree is what makes a non-main base
-/// independent of what the connected checkout happens to hold.
+/// Where a gate runs: the connected checkout when it is on the base branch and at
+/// `origin/<base>`, else a scratch worktree detached at `origin/<base>`. The scratch tree is what
+/// makes the gate independent of what the connected checkout happens to hold.
 enum GateTree {
     Checkout,
     Scratch(PathBuf),
@@ -1050,9 +1050,10 @@ async fn reap_scratch(checkout: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The gate tree for `base`: the checkout when its own branch is `base`, with the same
-/// provenance checks as before; otherwise a fresh detached worktree of `origin/<base>`, clean
-/// by construction. Ok is the tree and the short commit the gate script comes from.
+/// The gate tree for `base`: the checkout when its own branch is `base` and it is at
+/// `origin/<base>` as just fetched; otherwise a fresh detached worktree of `origin/<base>`, clean
+/// by construction. A checkout on `base` that is ahead or aside, or has local changes of the
+/// gate, is refused. Ok is the tree and the short commit the gate script comes from.
 async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree, String)> {
     let remote = format!("refs/remotes/origin/{base}");
     let refspec = format!("+refs/heads/{base}:{remote}");
@@ -1065,52 +1066,56 @@ async fn gate_tree(checkout: &Path, base: &str, gate: &str) -> Result<(GateTree,
         .await
         .ok()
         .filter(|b| !b.is_empty());
-    if branch.as_deref() != Some(base) {
-        let parent = checkout.parent().unwrap_or_else(|| Path::new("/"));
-        let path = parent.join(format!(
-            "merge-gate.base.{}",
-            ulid::Ulid::new().to_string().to_lowercase()
-        ));
-        let name = path.display().to_string();
-        if let Err(e) = git(checkout, &["worktree", "add", "--detach", &name, &remote]).await {
-            let _ = tokio::fs::remove_dir_all(&path).await;
-            bail!("git worktree add {remote} in {}: {e}", checkout.display());
+    if branch.as_deref() == Some(base) {
+        let at = git(checkout, &["rev-parse", "--short", "HEAD"])
+            .await
+            .map_err(|e| anyhow!("{} has no HEAD: {e}", checkout.display()))?;
+        if git(checkout, &["merge-base", "--is-ancestor", "HEAD", &remote])
+            .await
+            .is_err()
+        {
+            bail!(
+                "{} is at {at}, which is not on origin/{base} (a PR's branch?): its {gate} is not the base branch's, so it does not judge this PR",
+                checkout.display()
+            );
         }
-        let at = match git(&path, &["rev-parse", "--short", "HEAD"]).await {
-            Ok(at) => at,
-            Err(e) => {
-                let cleanup = GateTree::Scratch(path).cleanup(checkout).await;
-                if let Err(c) = cleanup {
-                    bail!("the detached base worktree has no HEAD: {e}; cleanup: {c}");
-                }
-                bail!("the detached base worktree has no HEAD: {e}");
-            }
-        };
-        return Ok((GateTree::Scratch(path), at));
+        let dirty = git(checkout, &["status", "--porcelain", "--", gate])
+            .await
+            .map_err(|e| anyhow!("git status in {}: {e}", checkout.display()))?;
+        if !dirty.is_empty() {
+            bail!(
+                "{gate} has local changes in {}: {dirty}",
+                checkout.display()
+            );
+        }
+        // Behind by any commit, the gate or a script it calls may be an old one (#2552).
+        let current = ["merge-base", "--is-ancestor", &remote, "HEAD"];
+        if git(checkout, &current).await.is_ok() {
+            return Ok((GateTree::Checkout, at));
+        }
     }
 
-    let at = git(checkout, &["rev-parse", "--short", "HEAD"])
-        .await
-        .map_err(|e| anyhow!("{} has no HEAD: {e}", checkout.display()))?;
-    if git(checkout, &["merge-base", "--is-ancestor", "HEAD", &remote])
-        .await
-        .is_err()
-    {
-        bail!(
-            "{} is at {at}, which is not on origin/{base} (a PR's branch?): its {gate} is not the base branch's, so it does not judge this PR",
-            checkout.display()
-        );
+    let parent = checkout.parent().unwrap_or_else(|| Path::new("/"));
+    let path = parent.join(format!(
+        "merge-gate.base.{}",
+        ulid::Ulid::new().to_string().to_lowercase()
+    ));
+    let name = path.display().to_string();
+    if let Err(e) = git(checkout, &["worktree", "add", "--detach", &name, &remote]).await {
+        let _ = tokio::fs::remove_dir_all(&path).await;
+        bail!("git worktree add {remote} in {}: {e}", checkout.display());
     }
-    let dirty = git(checkout, &["status", "--porcelain", "--", gate])
-        .await
-        .map_err(|e| anyhow!("git status in {}: {e}", checkout.display()))?;
-    if !dirty.is_empty() {
-        bail!(
-            "{gate} has local changes in {}: {dirty}",
-            checkout.display()
-        );
-    }
-    Ok((GateTree::Checkout, at))
+    let at = match git(&path, &["rev-parse", "--short", "HEAD"]).await {
+        Ok(at) => at,
+        Err(e) => {
+            let cleanup = GateTree::Scratch(path).cleanup(checkout).await;
+            if let Err(c) = cleanup {
+                bail!("the detached base worktree has no HEAD: {e}; cleanup: {c}");
+            }
+            bail!("the detached base worktree has no HEAD: {e}");
+        }
+    };
+    Ok((GateTree::Scratch(path), at))
 }
 
 /// The gate process itself, in its own process group. The caller owns any worktree cleanup,
@@ -5232,6 +5237,110 @@ prefix = \"s-\"
             config_of(src).is_err(),
             "a repository file refuses [merge.repos]"
         );
+    }
+
+    /// #2552: the gate or a script it calls must be the base branch's as it is now.
+    #[tokio::test]
+    async fn a_checkout_behind_its_base_is_judged_from_a_detached_base_worktree() {
+        let f = Fake::new();
+        f.put("fleet.toml", "[merge]\ngate = \"gate.sh\"\n");
+        let dir = &f.dir.path().canonicalize().unwrap();
+        let d = dir.display();
+        let co = dir.join("checkout");
+        std::fs::create_dir(&co).unwrap();
+        sh(dir, &["init", "-q", "--bare", "origin"]);
+        sh(&co, &["init", "-q", "-b", "main"]);
+        sh(&co, &["remote", "add", "origin", "../origin"]);
+        let gate = format!(
+            "#!/bin/sh\npwd > {d}/gate-pwd\n[ ! -f {d}/gate-stays ] || {{ touch {d}/started; exec sleep 60; }}\nexec ./step.sh\n"
+        );
+        let step =
+            |name: &str| format!("#!/bin/sh\necho {name} > {d}/step\n[ ! -f {d}/gate-red ]\n");
+        crate::write_script(&co.join("gate.sh"), &gate);
+        crate::write_script(&co.join("step.sh"), &step("old"));
+        sh(&co, &["add", "gate.sh", "step.sh"]);
+        sh(&co, &["commit", "-qm", "gate"]);
+        crate::write_script(&co.join("step.sh"), &step("new"));
+        sh(&co, &["commit", "-qam", "only the script the gate calls"]);
+        sh(&co, &["push", "-q", "origin", "main"]);
+        sh(&co, &["reset", "-q", "--hard", "HEAD~1"]);
+
+        let merge = async || {
+            for name in ["merged", "step", "gate-pwd"] {
+                let _ = std::fs::remove_file(dir.join(name));
+            }
+            f.run(H, None).await
+        };
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let left = || {
+            let listed = sh(&co, &["worktree", "list", "--porcelain"]);
+            let there = std::fs::read_dir(dir).unwrap().any(|e| {
+                let name = e.unwrap().file_name();
+                name.to_string_lossy().starts_with("merge-gate.base.")
+            });
+            there || listed.contains("merge-gate.base.")
+        };
+
+        // Behind: passing and failing, the base tip's script judges, and no tree is left.
+        let tip = sh(&co, &["rev-parse", "--short", "origin/main"]);
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        assert_eq!(read("step"), "new\n");
+        assert!(read("gate-pwd").contains("merge-gate.base."));
+        assert!(
+            said.iter()
+                .any(|l| l.contains(&format!("at {})", tip.trim()))),
+            "{said:?}"
+        );
+        assert!(!left());
+        f.put("gate-red", "");
+        let (r, _) = merge().await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("MERGE GATE FAILED"));
+        assert!(!left());
+        std::fs::remove_file(dir.join("gate-red")).unwrap();
+
+        // Stopped with its gate running: the next gate removes the tree.
+        f.put("gate-stays", "");
+        let started = async {
+            while !dir.join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! {
+            out = merge() => panic!("the gate ended: {out:?}"),
+            () = started => {}
+        }
+        assert!(left());
+        std::fs::remove_file(dir.join("gate-stays")).unwrap();
+        while ownerless(&co.join(".git").join(GATE_NOTE)).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        assert!(!left());
+
+        // Behind with the gate changed here: refused, not judged from another tree.
+        crate::write_script(&co.join("gate.sh"), "#!/bin/sh\nexit 0\n");
+        let (r, _) = merge().await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("local changes"));
+        sh(&co, &["checkout", "-q", "gate.sh"]);
+
+        // At the base tip: the checkout itself.
+        sh(&co, &["merge", "-q", "--ff-only", "origin/main"]);
+        let (r, said) = merge().await;
+        assert!(r.is_ok(), "{r:?}; said {said:?}");
+        assert_eq!(read("gate-pwd"), format!("{}\n", co.display()));
+        assert!(!left());
+
+        // Ahead, then aside: refused, and no gate runs.
+        for back in ["HEAD", "HEAD~1"] {
+            sh(&co, &["reset", "-q", "--hard", back]);
+            sh(&co, &["commit", "-q", "--allow-empty", "-m", "own"]);
+            let (r, _) = merge().await;
+            assert!(format!("{:#}", r.unwrap_err()).contains("is not on origin/main"));
+            assert_eq!(read("gate-pwd"), "");
+            assert!(!left());
+        }
     }
 
     #[tokio::test]
