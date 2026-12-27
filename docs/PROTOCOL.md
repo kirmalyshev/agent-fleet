@@ -3407,8 +3407,10 @@ hub's state; with the hub away it is refused. A good card asks the question `ask
 writes, `Retire <agent>?` (`, a standing lead` before the `?` for one; a lead takes no other), with
 the options `yes` and `no`: the fleet writes both, and the question is the card's mark. It was raised since that agent's present
 life began, answered `yes` by a press, and named by no retire that is open or retired the agent: one
-that was refused, kept or expired leaves the card good. The retire keeps it (`retire.card`). Even
-then `--decide delete` is refused, and a standing lead still needs `--replace-lead`. `retire
+that was refused, kept or expired leaves the card good. The retire keeps it (`retire.card`). A
+standing lead still needs `--replace-lead`. Deleting unsaved work is a person's own command: an
+agent's `--decide=delete` is refused, of an agent or of a tree, with a card or `by_agents` or not;
+it has `stash`, which loses nothing. `retire
 --worktree` of the tree an agent is up or away in is refused too. A person's command is one whose
 standard input is a terminal and whose parents can be read up to the first one with no agent
 program among them; whatever cannot be read counts as an agent, so a person in a pane whose
