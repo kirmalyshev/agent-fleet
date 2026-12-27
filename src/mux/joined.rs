@@ -560,6 +560,14 @@ impl SeatSide {
                 _ => None,
             };
         }
+        // A queued message's time ends here: no tell may be due, and then nothing else asks
+        // again. A chat at work runs what is queued.
+        let held = self.queued.lock().unwrap().is_some();
+        if matches!(status, Ok(Some("working"))) {
+            *self.queued.lock().unwrap() = None;
+        } else if held {
+            self.question().await;
+        }
         let status = match status {
             Ok(Some(status)) => status,
             // Archived, or not found: proof that the chat is over.
@@ -747,7 +755,7 @@ async fn send_into(
     send_line(t3, server, thread, text, before, looked).await
 }
 
-/// The most the look before a send may take: it is two calls, and nothing is listed with it.
+/// The most the look before a send may take: it is three calls, and nothing is listed with it.
 const LOOK_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 4 });
 
 pub(super) async fn within_limit<T>(asked: impl Future<Output = Result<T>>) -> Result<T> {

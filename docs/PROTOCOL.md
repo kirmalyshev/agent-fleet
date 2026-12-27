@@ -2656,8 +2656,8 @@ coordinator` is refused with the same words. `setup`'s last test says it too.
 
 **A line T3 Code queued.** A send into a chat with an open request answers `Queued.`; the line
 runs when the turn ends. After a restart of the app it stays queued while the chat is at rest, and
-runs beside whatever is sent next (seen on 0.1.17). So a chat with a `queued` run in
-`recentRuns` of `t3_thread_read` is not proved idle: nothing is sent, the line is found in the
+runs beside whatever is sent next (seen on 0.1.17). So a chat whose `t3_queue` `list` holds
+anything is not proved idle (`recentRuns` of a read holds the newest run alone): nothing is sent, the line is found in the
 messages once it runs, and after ten minutes the report asks the person to send or delete it. The
 host does not touch the queue: its token reads only.
 

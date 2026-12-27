@@ -193,6 +193,10 @@ mod tests {
             let (listed, mut read) = now.lock().unwrap().clone();
             let text = std::fs::read_to_string(&lines).unwrap_or_default();
             Some(match tool {
+                // The stub's read carries what is queued; T3 Code says it here alone.
+                "t3_queue" => {
+                    json!({"items": read["queue"].as_array().cloned().unwrap_or_default()})
+                }
                 "t3_thread_list" => {
                     let mut t = listed;
                     t["threadId"] = "mcp:chat".into();
@@ -437,7 +441,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rest = json!({"status": "cancelled", "waitingForInput": false});
         let read = json!({"status": "cancelled", "pendingRequestCount": 0,
-            "recentRuns": [{"ordinal": 7, "status": "queued"}]});
+            "queue": [{"text": "x"}],
+            "recentRuns": [{"ordinal": 8, "status": "cancelled"}]});
         let (host, says) = seated(dir.path(), (rest, read), "").await;
         send_tells(&host, &["OK"]);
         let id = host
@@ -462,6 +467,34 @@ mod tests {
         assert!(until(|| delivered(&host) == 1).await, "{:?}", types(&host));
         assert_eq!(sent(dir.path()).len(), 1);
         looping.abort();
+    }
+
+    /// The warning of a queued message ends when the person sends it or the chat is at work,
+    /// also with no tell due, so that nothing asks whether the chat takes a line.
+    #[tokio::test]
+    async fn what_is_said_of_a_queued_message_ends_without_a_tell_that_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let queued = |status: &str| {
+            (
+                json!({"status": status, "waitingForInput": false}),
+                json!({"status": status, "pendingRequestCount": 0,
+                    "queue": [{"text": "x"}]}),
+            )
+        };
+        let (host, says) = seated(dir.path(), queued("cancelled"), "").await;
+        host.cfg.mux.set_away_after(Duration::ZERO);
+        for after in [idle(), queued("running")] {
+            *says.lock().unwrap() = queued("cancelled");
+            host.cfg.mux.question(crate::mux::SEAT_PANE).await;
+            host.inventory().await.unwrap();
+            assert_eq!(
+                host.cfg.mux.coordinator_away(),
+                Some(crate::mux::Away::Queued)
+            );
+            *says.lock().unwrap() = after;
+            host.inventory().await.unwrap();
+            assert_eq!(host.cfg.mux.coordinator_away(), None);
+        }
     }
 
     /// A send that ends in an error may have arrived: the chat's messages say, before anything
