@@ -9,6 +9,7 @@ pub(crate) mod ctx;
 pub(crate) mod found;
 pub(crate) mod gate;
 pub(crate) mod goals;
+pub(crate) mod handover;
 pub(crate) mod kill;
 pub(crate) mod leads;
 pub(crate) mod merges;
@@ -514,6 +515,16 @@ pub(crate) enum Cmd {
         /// domain-lead or the root-coordinator may name another agent.
         #[arg(long = "for")]
         for_agent: Option<String>,
+    },
+    /// Hand a folder of your own scratch to the fleet: this computer's host removes it, build
+    /// output you are done with. It goes only when the folder is inside the scratch of the agent
+    /// whose pane you run in (its folder of the fleet's, or the scratchpad of the Claude session
+    /// that runs there), is a cargo target or Xcode derived data by what is in it, holds no git
+    /// repository and no file of a secret's name, and no process has it open or works in it.
+    /// Otherwise it stays, and the answer says why.
+    HandOver {
+        /// The folder.
+        folder: PathBuf,
     },
     /// Run a command detached, in its own process group, recorded as this agent's job: the
     /// `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the
