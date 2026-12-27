@@ -1065,7 +1065,11 @@ pub struct PrState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiTimes>,
     /// #2573: the PR's title. No writer sets it yet (wire rule, step 1).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_title",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub title: Option<ForgeTitle>,
 }
 
@@ -1076,7 +1080,7 @@ const TITLE_MOST: usize = 200;
 /// cut where it is read, and it has no `Display`: the board's page is the one reader, so it can
 /// reach no ring, brief or prompt by being formatted into one.
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(from = "String", into = "String")]
+#[serde(from = "String")]
 pub struct ForgeTitle(String);
 
 impl ForgeTitle {
@@ -1098,10 +1102,10 @@ impl From<String> for ForgeTitle {
     }
 }
 
-impl From<ForgeTitle> for String {
-    fn from(title: ForgeTitle) -> Self {
-        title.0
-    }
+/// A title with nothing left after cleaning is none.
+fn some_title<'de, D: Deserializer<'de>>(said: D) -> Result<Option<ForgeTitle>, D::Error> {
+    let title = Option::<ForgeTitle>::deserialize(said)?;
+    Ok(title.filter(|t| !t.0.trim().is_empty()))
 }
 
 impl std::fmt::Debug for ForgeTitle {

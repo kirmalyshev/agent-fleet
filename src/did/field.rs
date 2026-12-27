@@ -587,8 +587,13 @@ mod tests {
                 json!({"repo": "o/r", "pr": 1, "state": "open", "title": "add\nsearch\u{202e}"}),
             ),
             seen(2, old),
+            seen(
+                3,
+                json!({"repo": "o/r", "pr": 2, "state": "merged", "title": " \u{202e}\n"}),
+            ),
         ]);
         assert_eq!(got.changes[0].title.as_deref(), Some("add search"));
+        assert_eq!(got.changes[1].title, None);
     }
 
     #[test]
