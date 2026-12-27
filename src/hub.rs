@@ -47,7 +47,7 @@ mod panes;
 mod phones;
 mod wait;
 
-/// How many recent `POST /events` timings the hub keeps for its percentiles.
+/// How many recent timings of a posted event the hub keeps for its percentiles.
 const TIMINGS: usize = 1000;
 
 pub struct Hub {
@@ -2734,6 +2734,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
     let links = Arc::new(link::Links::default());
     let api = Router::new()
         .route("/events", post(post_event).get(get_events))
+        .route("/events/batch", post(post_batch))
         .route("/events/stream", get(stream))
         .route("/state", get(get_state))
         .route("/decisions", get(get_decisions))
@@ -3575,24 +3576,79 @@ async fn post_event(
     let started = Instant::now();
     let gh = crate::forge::program();
     let result = take(&hub, &gh, raw, &scope).await;
-    let mut h = hub.lock().unwrap();
-    let outcome = match &result {
-        Ok(a) if a.duplicate => "duplicate",
-        Ok(_) => "accepted",
-        Err(Reject::BadRequest(_)) => "400",
-        Err(Reject::Forbidden(_)) => "403",
-        Err(Reject::Conflict(_)) => "409",
-        Err(Reject::Internal(_)) => "500",
+    let (status, outcome, body) = verdict(result);
+    hub.lock().unwrap().record(outcome, started);
+    (status, Json(body)).into_response()
+}
+
+/// What the hub says of one event it was sent: the status, its name in the counters, the body.
+fn verdict(result: Result<Accepted, Reject>) -> (StatusCode, &'static str, Value) {
+    let (status, outcome, why) = match result {
+        Ok(a) => {
+            let outcome = if a.duplicate { "duplicate" } else { "accepted" };
+            let body = json!({ "id": a.id, "duplicate": a.duplicate });
+            return (StatusCode::OK, outcome, body);
+        }
+        Err(Reject::BadRequest(m)) => (StatusCode::BAD_REQUEST, "400", m),
+        Err(Reject::Forbidden(m)) => (StatusCode::FORBIDDEN, "403", m),
+        Err(Reject::Conflict(m)) => (StatusCode::CONFLICT, "409", m),
+        Err(Reject::Internal(m)) => (StatusCode::INTERNAL_SERVER_ERROR, "500", m),
     };
-    h.record(outcome, started);
-    drop(h);
-    match result {
-        Ok(a) => Json(json!({ "id": a.id, "duplicate": a.duplicate })).into_response(),
-        Err(Reject::BadRequest(m)) => error(StatusCode::BAD_REQUEST, &m),
-        Err(Reject::Forbidden(m)) => error(StatusCode::FORBIDDEN, &m),
-        Err(Reject::Conflict(m)) => error(StatusCode::CONFLICT, &m),
-        Err(Reject::Internal(m)) => error(StatusCode::INTERNAL_SERVER_ERROR, &m),
+    (status, outcome, json!({ "error": why }))
+}
+
+/// The most lines of one `POST /events/batch` the hub takes.
+const BATCH_LINES: usize = 100;
+
+/// After this long a batch begins no further line: its sender waits `client::post_timeout`.
+const BATCH_BEGINS: Duration = Duration::from_secs(3);
+
+/// `POST /events/batch` (#2676): many events in one request, so that a replayed spool waits for
+/// one commit and not for one per line.
+async fn post_batch(
+    AxState(hub): AxState<Shared>,
+    Extension(scope): Extension<Scope>,
+    EventJson(mut body): EventJson,
+) -> Response {
+    let Some(Value::Array(lines)) = body.get_mut("events").map(Value::take) else {
+        return error(StatusCode::BAD_REQUEST, "no `events` list");
+    };
+    let gh = crate::forge::program();
+    let results = take_batch(&hub, &gh, lines, &scope, BATCH_BEGINS).await;
+    Json(json!({ "results": results })).into_response()
+}
+
+/// Takes `lines` in order, each as `take` takes a single post, and answers them from the first:
+/// `status`, and what `POST /events` would have said, with the id that was sent on a refusal
+/// too. The answer is shorter than the request where the hub stopped: before a line that would
+/// answer 500, after `BATCH_LINES`, or once `begins` has passed. The first line is always begun.
+async fn take_batch(
+    hub: &Shared,
+    gh: &str,
+    lines: Vec<Value>,
+    scope: &Scope,
+    begins: Duration,
+) -> Vec<Value> {
+    let began = Instant::now();
+    let mut results = Vec::new();
+    for raw in lines.into_iter().take(BATCH_LINES) {
+        if !results.is_empty() && began.elapsed() >= begins {
+            break;
+        }
+        let started = Instant::now();
+        let id = raw["id"].clone();
+        let (status, outcome, mut body) = verdict(take(hub, gh, raw, scope).await);
+        hub.lock().unwrap().record(outcome, started);
+        if status.is_server_error() {
+            break;
+        }
+        body["status"] = status.as_u16().into();
+        if !status.is_success() {
+            body["id"] = id;
+        }
+        results.push(body);
     }
+    results
 }
 
 #[derive(Deserialize)]
