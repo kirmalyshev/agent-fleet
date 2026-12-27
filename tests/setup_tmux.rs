@@ -52,12 +52,6 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     let (ok, checked) = home.agent_fleet(&["setup", "--check"]);
     assert!(ok && !checked.contains("its lead"), "{checked}");
 
-    let id = said
-        .split("the coordinator is up (")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
-        .unwrap_or_else(|| panic!("{said}"))
-        .to_string();
     // #2151: with no yes there is no test; with it, a coordinator that does nothing is said.
     let (ok, said) = home.agent_fleet(&["setup", "--program", "claude", "--test"]);
     assert!(ok && said.contains("not tested:"), "{said}");
@@ -90,7 +84,27 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
         );
     }
 
-    // With no terminal `--remove` says which coordinator it would close, and closes nothing.
+    let said = home.remove_in_a_terminal();
+    assert!(!said.contains("left "), "{said}");
+    soon("the server's end", || {
+        home.sessions().is_none().then_some(())
+    });
+}
+
+/// #2151: with no terminal `--remove` says which coordinator it would close, and closes
+/// nothing: one that `setup` started, and one a person started by hand as `/me`.
+#[test]
+fn remove_says_which_coordinator_it_would_close() {
+    let Some(home) = tmux_machine() else { return };
+    let out = home.setup(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stdout);
+    let id = said
+        .split("the coordinator is up (")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap_or_else(|| panic!("{said}"))
+        .to_string();
     let which = || {
         let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
         assert!(!ok && said.contains("nothing"), "{said}");
@@ -142,12 +156,6 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
         "{other}"
     );
     assert!(!other.contains("setup started it"), "{other}");
-
-    let said = home.remove_in_a_terminal();
-    assert!(!said.contains("left "), "{said}");
-    soon("the server's end", || {
-        home.sessions().is_none().then_some(())
-    });
 }
 
 /// The host's last report is a moment old, of this very build, and its lock is free: it is
