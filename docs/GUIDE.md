@@ -566,8 +566,9 @@ A connected repository can hand the fleet its own scripts by their place, with n
 
 Before these, the host fast-forwards a connected checkout that is only behind its default
 branch, so a script merged since runs. It does so only on the default branch, with nothing
-uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect stopped, and no
-process working in it. Else it leaves the checkout and tells the repository's lead once a head.
+uncommitted or untracked, no stash but one whose words name another branch (git keeps one stash
+list for all worktrees of a repository), no commit ahead, no rebase, merge or bisect stopped, and
+no process working in it. Else it leaves the checkout and tells the repository's lead once a head.
 
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
