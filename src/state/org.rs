@@ -545,8 +545,9 @@ impl State {
         Some(format!(
             "another coordinator {how}: {id}, on the computer {other}. If you were just started \
              as the coordinator: stop here and do nothing. To have the new one instead: on \
-             {other}, run `agent-fleet{inst} role {id} --clear --as {id}`, then start the new one \
-             again. If {other} is gone for good: start the new one again {} minutes after its \
+             {other}, type /exit in the old one's window, wait until `agent-fleet{inst} ps` no \
+             longer lists it, then start the new one again. Only if it is listed and has no window \
+             left: on {other}, run `agent-fleet{inst} role {id} --clear --as {id}`. If {other} is gone for good: start the new one again {} minutes after its \
              last report",
             crate::state::HOST_DOWN_AFTER.num_minutes()
         ))

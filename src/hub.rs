@@ -4525,6 +4525,8 @@ mod tests {
             for part in [
                 "stop here and do nothing",
                 "agent:a/s/coordinator, on the computer a",
+                "type /exit in the old one's window",
+                "`agent-fleet --instance work ps` no longer lists it",
                 "`agent-fleet --instance work role agent:a/s/coordinator --clear --as agent:a/s/coordinator`",
                 "3 minutes after its last report",
             ] {
