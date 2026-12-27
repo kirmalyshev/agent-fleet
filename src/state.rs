@@ -211,7 +211,7 @@ pub struct State {
     /// most `MAX_REFUSED`.
     #[serde(default)]
     pub refused_panes: Vec<RefusedPane>,
-    /// Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.
+    /// Each host's latest `watch.reported` per watched thing, by `<host>:<repo>:<name>`.
     #[serde(default)]
     pub watches: BTreeMap<String, Watch>,
     /// The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case:
@@ -1165,6 +1165,9 @@ pub struct RefusedPane {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Watch {
     pub host: String,
+    /// The repository whose `[chores.watch]` names it: the report's `project`.
+    #[serde(default)]
+    pub repo: String,
     pub name: String,
     pub ok: bool,
     pub line: String,
@@ -2241,9 +2244,10 @@ impl State {
             // Only the named host's own report counts: another host cannot clear or forge it.
             Known::WatchReported(d) if e.actor.id == format!("host:{}", d.host) => {
                 self.watches.insert(
-                    format!("{}:{}", d.host, d.name),
+                    format!("{}:{}:{}", d.host, e.project, d.name),
                     Watch {
                         host: d.host.clone(),
+                        repo: e.project.clone(),
                         name: d.name.clone(),
                         ok: d.ok,
                         line: d.line.clone(),
@@ -6290,9 +6294,25 @@ mod tests {
         let evs = vec![report("h", false), report("g", true), report("g", false)];
         let s = State::fold(&evs);
         assert_eq!(s.watches.len(), 1, "{:?}", s.watches);
-        assert!(!s.watches["h:n"].ok);
+        assert!(s.watches.values().all(|w| !w.ok));
         let s = State::fold(&[report("h", false), report("h", true)]);
-        assert!(s.watches["h:n"].ok, "the latest own report wins");
+        assert!(
+            s.watches.values().all(|w| w.ok),
+            "the latest own report wins"
+        );
+        // #2714: one name in two repositories is two watches.
+        let in_repo = |repo: &str, ok: bool| {
+            let mut e = report("h", ok);
+            e.project = repo.into();
+            e
+        };
+        let s = State::fold(&[in_repo("o/a", false), in_repo("o/b", true)]);
+        let seen: Vec<_> = s
+            .watches
+            .values()
+            .map(|w| (w.repo.as_str(), w.ok))
+            .collect();
+        assert_eq!(seen, [("o/a", false), ("o/b", true)]);
     }
 
     #[test]

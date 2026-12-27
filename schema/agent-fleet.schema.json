@@ -15559,6 +15559,11 @@
             "ok": {
               "type": "boolean"
             },
+            "repo": {
+              "default": "",
+              "description": "The repository whose `[chores.watch]` names it: the report's `project`.",
+              "type": "string"
+            },
             "ts": {
               "format": "date-time",
               "type": "string"
@@ -16547,7 +16552,7 @@
             "$ref": "#/$defs/Watch"
           },
           "default": {},
-          "description": "Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.",
+          "description": "Each host's latest `watch.reported` per watched thing, by `<host>:<repo>:<name>`.",
           "type": "object"
         },
         "withdrawn": {
