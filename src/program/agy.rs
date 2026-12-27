@@ -32,6 +32,7 @@ pub(super) const AGY: Program = Program {
         input_box,
         typed: Some(typed),
         box_closed: true,
+        box_hints: true,
         lines: &USUAL,
     },
     start: Start {

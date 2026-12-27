@@ -33,6 +33,7 @@ pub(super) const CLAUDE: Program = Program {
         input_box: claude_ready,
         typed: Some(typed),
         box_closed: true,
+        box_hints: false,
         lines: &LINES,
     },
     start: Start {

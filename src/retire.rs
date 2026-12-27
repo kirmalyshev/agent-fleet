@@ -3392,6 +3392,82 @@ fn retire_points_back(
     )
 }
 
+/// #2437: the pane of a borrowed reviewer that is older than its failed request. The newest
+/// earlier spawn of its id that was answered ok names it, nothing ended that incarnation since,
+/// no other agent reports that pane, and the multiplexer shows it there now, in the author's
+/// tree. `None`: not proved. `Err`: proved, but the pane is not one to close now.
+async fn earlier_pane(
+    h: &Here<'_>,
+    sp: &crate::state::Spawn,
+    mux: &Mux,
+) -> Option<std::result::Result<String, &'static str>> {
+    let id = &sp.request.agent;
+    let up = h.state.agents.get(id)?;
+    let pane = up.pane.as_deref()?;
+    let tree = sp.request.worktree.as_deref()?;
+    let was = h
+        .state
+        .spawns
+        .values()
+        .filter(|s| s.request.agent == *id && s.since < sp.since)
+        .filter(|s| s.result().is_some_and(|r| r.ok))
+        .max_by_key(|s| s.since)?;
+    let ended = !matches!(was.handoff, crate::handoff::Handoff::None)
+        || h.state.retires_of(id).any(|r| {
+            r.since >= was.since && r.closed().is_some_and(|(outcome, _)| outcome.removed())
+        });
+    let shared = h
+        .state
+        .agents
+        .iter()
+        .any(|(a, x)| a != id && x.host == h.host && x.pane.as_deref() == Some(pane));
+    if was.request.host != h.host
+        || was.result()?.pane.as_deref() != Some(pane)
+        || was.request.worktree.as_deref() != Some(tree)
+        || ended
+        || shared
+    {
+        return None;
+    }
+    let seen = Some((up.life.as_str(), Some(pane)));
+    crate::mux::proven_pane(mux, &sp.request.name, Some(tree), was.since, seen)
+        .await
+        .ok()?;
+    Some(pane_quiet(mux, up, pane).await.map(|()| pane.to_string()))
+}
+
+/// Restart's checks before it types into a pane, here before one is closed: nothing typed and
+/// unsent, nothing running, and a screen that can be read.
+async fn pane_quiet(
+    mux: &Mux,
+    up: &crate::state::Agent,
+    pane: &str,
+) -> std::result::Result<(), &'static str> {
+    if up.state == crate::event::AgentState::Working {
+        return Err("it is working");
+    }
+    let params = serde_json::json!({ "target": pane, "source": "visible", "format": "ansi",
+        "strip_ansi": false });
+    let got = crate::mux::herdr_call(mux, "agent.read", params).await;
+    let Ok(Some(ansi)) = got.map(|v| v["read"]["text"].as_str().map(str::to_string)) else {
+        return Err("its screen cannot be read");
+    };
+    let kind = up.kind.as_deref().unwrap_or_default();
+    match crate::program::screen::typed(kind, &ansi) {
+        Some(false) => {}
+        Some(true) => return Err("its prompt line holds an unsent draft"),
+        None => return Err("its prompt line is not on the screen (a dialog?)"),
+    }
+    let plain = crate::program::screen::plain(&ansi);
+    if crate::program::screen::session_list(Some(kind), &plain) {
+        return Err("its pane shows the program's list of sessions");
+    }
+    if crate::stuck::background_shell(&plain) {
+        return Err("a background shell of it still runs");
+    }
+    Ok(())
+}
+
 async fn try_here(h: &Here<'_>) -> Result<Done> {
     let sp = h.sp;
     let agent = crate::agent_id::short(&sp.request.agent);
@@ -3447,12 +3523,28 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 match proof {
                     Ok(p) => Some(p),
                     Err(missing) => {
-                        return Ok(done(
-                            RetireOutcome::Refused,
-                            format!(
-                                "{agent}: its spawn has no pane on record, and {missing}; nothing closed"
-                            ),
-                        ));
+                        let earlier = match h.sock.as_ref() {
+                            Some(s) => earlier_pane(h, sp, s).await,
+                            None => None,
+                        };
+                        let why = match earlier {
+                            Some(Ok(p)) => Ok(p),
+                            Some(Err(busy)) => Err(format!("its pane is proved, and {busy}")),
+                            None => Err(format!("its spawn has no pane on record, and {missing}")),
+                        };
+                        match why {
+                            Ok(p) => Some(p),
+                            Err(why) => {
+                                return Ok(done(
+                                    RetireOutcome::Refused,
+                                    format!(
+                                        "{agent}: {why}; nothing closed. A person looks at its pane \
+                                         and, with no half-written text and no running command \
+                                         in it, closes it; the cleanup does the rest"
+                                    ),
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -5936,6 +6028,196 @@ mod tests {
                 assert_eq!(*calls.lock().unwrap(), ["agent.get"]);
             }
             assert!(f.wt.exists(), "the tree is the author's");
+        }
+    }
+
+    const REVIEWER: &str = "agent:h/s/s-rv1-01234567";
+    const IDLE_BOX: &str = "────────────────────\n❯ \n────────────────────\n";
+
+    /// The state of #2437: a borrowed reviewer whose first spawn was answered ok in pane `p9`,
+    /// up since then, and a later request for it that was answered failed.
+    fn older_reviewer(f: &Fx) -> (crate::state::State, crate::state::Spawn) {
+        let author = "agent:h/s/t-1";
+        f.mark(author);
+        let (mut s, _) = spawned_in(f, author);
+        let mut request = s.spawns["e1"].request.clone();
+        request.agent = REVIEWER.into();
+        request.name = "s-rv1-01234567".into();
+        request.worktree = Some(f.wt().into());
+        request.why = format!("{author} READY o/r#1 at 01234567; profile p has review = \"s\"");
+        let now = chrono::Utc::now();
+        let answered = |minutes: i64, ok: bool| {
+            let at = now - chrono::Duration::minutes(minutes);
+            let result = crate::event::SpawnResult {
+                branch: None,
+                agent: REVIEWER.into(),
+                ok,
+                pane: ok.then(|| "p9".into()),
+                worktree: ok.then(|| f.wt().into()),
+                error: (!ok).then(|| "no host recorded a start of this request".into()),
+            };
+            crate::state::Spawn::requested(request.clone(), "host:h".into(), "p".into(), at)
+                .with_answer_for_test(Some(result), Some(at))
+        };
+        s.spawns.insert("rv0".into(), answered(120, true));
+        let failed = answered(30, false);
+        s.spawns.insert("rv1".into(), failed.clone());
+        let mut up = crate::spawn::tests::live_agent();
+        let born = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 60);
+        up.life = ulid::Ulid::from_datetime(born).to_string();
+        up.kind = Some("claude".into());
+        up.pane = Some("p9".into());
+        s.agents.insert(REVIEWER.into(), up);
+        (s, failed)
+    }
+
+    /// A multiplexer that shows the reviewer in pane `p9`, in `cwd`, with `screen`.
+    fn reviewer_herdr(dir: &Path, cwd: &str, screen: &str) -> (Mux, Calls) {
+        let got = serde_json::json!({ "id": "fleet", "result": { "agent": {
+            "agent": "claude", "name": "s-rv1-01234567", "pane_id": "p9", "cwd": cwd } } });
+        let read = serde_json::json!({ "id": "fleet", "result": { "read": { "text": screen } } });
+        herdr_script(
+            dir,
+            &[
+                ("agent.get", got.to_string().leak()),
+                ("agent.read", read.to_string().leak()),
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn an_older_reviewer_is_closed_on_its_earlier_answer_and_its_author_retires_next() {
+        let f = fx();
+        let (mut s, rv) = older_reviewer(&f);
+        let author = s.spawns["e1"].clone();
+        let url = "https://github.com/o/r.git";
+        sh(&f.co, &["remote", "add", "origin", url]);
+        // As pushed: the author's tree holds nothing no remote has.
+        sh(&f.co, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        crate::spawn::tests::fleet_toml(&f.co);
+        let (sock, calls) = reviewer_herdr(f.co.parent().unwrap(), f.wt(), IDLE_BOX);
+        let d = run_here(&here_with(&f, &s, &rv, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            ["agent.get", "agent.read", "pane.close"]
+        );
+        assert!(f.wt.exists(), "the tree is the author's");
+
+        s.agents.remove(REVIEWER);
+        s.agents.insert_away(REVIEWER.into(), chrono::Utc::now());
+        let dir = tempfile::tempdir().unwrap();
+        let (sock, _) = herdr(dir.path());
+        let d = run_here(&here_with(&f, &s, &author, sock, &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert!(!f.wt.exists(), "{}", d.text);
+    }
+
+    #[tokio::test]
+    async fn an_older_reviewer_stays_without_the_proof_or_with_something_in_its_pane() {
+        type Change = fn(&mut crate::state::State);
+        let as_it_is: Change = |_| {};
+        let cases: [(&str, Change, bool, &str); 10] = [
+            (
+                "no earlier answer",
+                |s| {
+                    s.spawns.remove("rv0");
+                },
+                true,
+                IDLE_BOX,
+            ),
+            (
+                "the newest answer names another pane",
+                |s| {
+                    let mut newer = s.spawns["rv0"].clone();
+                    newer.since += chrono::Duration::minutes(5);
+                    let mut result = newer.result().unwrap().clone();
+                    result.pane = Some("p7".into());
+                    let newer = newer.with_answer_for_test(Some(result), None);
+                    s.spawns.insert("rv05".into(), newer);
+                },
+                true,
+                IDLE_BOX,
+            ),
+            (
+                "ended by a handoff",
+                |s| {
+                    s.spawns.get_mut("rv0").unwrap().handoff = crate::handoff::Handoff::Replaced {
+                        by: "agent:h/s/s-9".into(),
+                        old_closed: false,
+                        name: Default::default(),
+                    };
+                },
+                true,
+                IDLE_BOX,
+            ),
+            (
+                "the author reports the same pane",
+                |s| {
+                    s.agents.get_mut("agent:h/s/t-1").unwrap().pane = Some("p9".into());
+                },
+                true,
+                IDLE_BOX,
+            ),
+            (
+                "ended by a retire",
+                |s| {
+                    let ended = serde_json::json!({
+                        "request": { "agent": REVIEWER, "host": "h" }, "by": "human:p",
+                        "project": "p", "since": chrono::Utc::now(),
+                        "result": { "agent": REVIEWER, "ok": true, "outcome": "retired",
+                            "text": "t" } });
+                    s.retires
+                        .insert("r1".into(), serde_json::from_value(ended).unwrap());
+                },
+                true,
+                IDLE_BOX,
+            ),
+            (
+                "it is working",
+                |s| {
+                    s.agents.get_mut(REVIEWER).unwrap().state = crate::event::AgentState::Working;
+                },
+                true,
+                IDLE_BOX,
+            ),
+            ("the pane is elsewhere", as_it_is, false, IDLE_BOX),
+            (
+                "typed text",
+                as_it_is,
+                true,
+                "────────────────────\n❯ half a thought\n────────────────────\n",
+            ),
+            ("no prompt line", as_it_is, true, "a dialog"),
+            (
+                "a background shell",
+                as_it_is,
+                true,
+                "────────────────────\n❯ \n────────────────────\n  ⏵⏵ auto mode on · 1 shell still running\n",
+            ),
+        ];
+        for (name, change, inside, screen) in cases {
+            let why = match name {
+                "it is working" => "it is working",
+                "typed text" => "unsent draft",
+                "no prompt line" => "not on the screen",
+                "a background shell" => "background shell",
+                _ => "no pane on record",
+            };
+            let f = fx();
+            let (mut s, rv) = older_reviewer(&f);
+            change(&mut s);
+            let cwd = if inside { f.wt() } else { "/" };
+            let (sock, calls) = reviewer_herdr(f.co.parent().unwrap(), cwd, screen);
+            let d = run_here(&here_with(&f, &s, &rv, sock, &|| None)).await;
+            assert_eq!(d.outcome, RetireOutcome::Refused, "{name}: {}", d.text);
+            assert!(d.text.contains(why), "{name}: {}", d.text);
+            assert!(d.text.contains("A person looks"), "{name}: {}", d.text);
+            assert!(
+                !calls.lock().unwrap().iter().any(|c| c == "pane.close"),
+                "{name}"
+            );
+            assert!(f.wt.exists(), "{name}");
         }
     }
 
