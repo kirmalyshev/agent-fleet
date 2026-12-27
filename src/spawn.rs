@@ -2212,6 +2212,17 @@ fn replaced_pane<'a>(host: &Host, state: &'a State, r: &SpawnRequested) -> Optio
 /// How long a handoff waits for a session the program moved out of the old pane to end its turn.
 const MOVED_TURN: Duration = Duration::from_secs(60);
 
+// A test whose old session never ends shortens the wait, as `SHORT_DOWN_POLL` does.
+#[cfg(test)]
+thread_local!(pub(crate) static SHORT_MOVED_TURN: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) });
+fn moved_turn() -> Duration {
+    #[cfg(test)]
+    if let Some(short) = SHORT_MOVED_TURN.get() {
+        return short;
+    }
+    MOVED_TURN
+}
+
 /// What a handoff's report says when the old agent's pane was left up: [`crate::ended`] could
 /// not prove that nothing of it runs on.
 fn may_run_on(why: &str) -> String {
@@ -2542,7 +2553,7 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     if let Some((v, pane)) = view
                         .as_ref()
                         .and_then(|v| Some((v, replaced_pane(host, &v.state, r)?)))
-                        && let Err(no) = host.end_noted(old_agent, pane, MOVED_TURN).await
+                        && let Err(no) = host.end_noted(old_agent, pane, moved_turn()).await
                     {
                         match no {
                             NotProved::Unread(why) if !name_goes_over(&v.state, r) => {
@@ -7979,6 +7990,7 @@ profile = "devin"
         if crate::platform::environ(std::process::id()).is_none() {
             return;
         }
+        SHORT_MOVED_TURN.set(Some(Duration::from_millis(100)));
         let dir = tempfile::tempdir().unwrap();
         let _co = checkout(dir.path());
         let records = Records::new(dir.path());
@@ -8012,6 +8024,7 @@ profile = "devin"
         if crate::platform::environ(std::process::id()).is_none() {
             return;
         }
+        SHORT_MOVED_TURN.set(Some(Duration::from_millis(100)));
         let dir = tempfile::tempdir().unwrap();
         let _co = checkout(dir.path());
         let records = Records::new(dir.path());
