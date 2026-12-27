@@ -470,6 +470,10 @@ pub(crate) enum Cmd {
         #[arg(required_unless_present = "list", trailing_var_arg = true)]
         cmd: Vec<String>,
     },
+    /// What a lowered pane's shell asks of itself on macOS (#2481): `low`, `not low` or
+    /// `cannot read`. It reads no config and asks no hub.
+    #[command(hide = true)]
+    LowerCheck { pid: u32 },
     /// Hooks for agent harnesses.
     Hook {
         #[command(subcommand)]
@@ -638,6 +642,9 @@ pub(crate) enum Cmd {
         /// How long the task is expected to stay open (`30m`, `2h`, `1d`) before `SLOW` rings.
         #[arg(long, value_parser = parse_expect)]
         expect: Option<i64>,
+        /// The kind of work, as you know it; kept beside what `assess` says of the title.
+        #[arg(long, value_parser = crate::assess::KINDS)]
+        kind: Option<String>,
         /// An extra brief token, `KEY=VALUE`. Repeatable.
         #[arg(long = "set", value_parser = parse_set)]
         set: Vec<(String, String)>,
