@@ -1139,11 +1139,15 @@ pub fn caller_script(
 ) -> std::result::Result<Option<String>, String> {
     use std::os::unix::fs::PermissionsExt;
     // Only a file that names a script, or cannot be read, is loaded: the machine's may list
-    // repositories and nothing else.
+    // repositories and settings and nothing else.
+    let names = |t: toml::Table| match t.get("retire") {
+        Some(toml::Value::String(_)) => true,
+        Some(toml::Value::Table(t)) => t.contains_key("script"),
+        Some(_) => true,
+        None => false,
+    };
     let may_name = |dir: &Path| match std::fs::read_to_string(dir.join("fleet.toml")) {
-        Ok(src) => src
-            .parse::<toml::Table>()
-            .map_or(true, |t| t.contains_key("retire")),
+        Ok(src) => src.parse::<toml::Table>().map_or(true, names),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     };
     let configured = may_name(&checkout.join(".agent-fleet")) || machine.is_some_and(may_name);
@@ -5382,6 +5386,29 @@ mod tests {
             .err()
             .unwrap();
         assert!(why.contains("commits on no branch"), "{why}");
+    }
+
+    /// #2034: a machine file that names no script needs to be no whole config; one that cannot
+    /// be read keeps the trees.
+    #[test]
+    fn a_callers_script_is_asked_only_of_a_file_that_names_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, machine) = (dir.path().join("repo"), dir.path().join("machine"));
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&machine).unwrap();
+        let file = machine.join("fleet.toml");
+        for src in [
+            "[repos]\n",
+            "[repos]\n[retire]\nby_agents = true\n",
+            "[retire]\ntranscripts = \"delete\"\n",
+        ] {
+            std::fs::write(&file, src).unwrap();
+            assert_eq!(caller_script(&repo, Some(&machine)), Ok(None), "{src}");
+        }
+        // A folder under the name: no file to read.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(caller_script(&repo, Some(&machine)).is_err());
     }
 
     /// #2631: what a retire takes from memory is no freed disk, to this hub or an older one,
