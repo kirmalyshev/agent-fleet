@@ -504,13 +504,29 @@ fn the_list_of_unproved_ends_refuses_only_what_may_run_outside_its_pane() {
     assert_eq!(unproved::refusal(data), None);
     assert!(!unproved::path(data).exists(), "the entry is taken off");
 
+    // In its own pane: the gate says nothing and leaves the note, whoever gave up on ending it.
     let mut sits = f.held(std::process::id());
     sits.started = crate::platform::started_exact(sits.pid).unwrap();
     unproved::add(data, &sits).unwrap();
     assert_eq!(unproved::refusal(data), None);
     assert!(unproved::path(data).exists(), "the gate leaves the entry");
-    unproved::settle(data).unwrap();
-    assert!(!unproved::path(data).exists(), "its writer gives up");
+
+    // Then "Move to background" in the dialog that was left up: the same note refuses.
+    let mut moved = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    f.session(moved.id(), A, "bg", "idle");
+    f.roster(&[(A, moved.id(), "slash", transcript(S))]);
+    f.job(A, Some(S), "none");
+    let why = unproved::refusal(data).unwrap();
+    assert!(why.contains("`claude stop b7dcd047`"), "{why}");
+    moved.kill().unwrap();
+    moved.wait().unwrap();
+    std::fs::remove_file(f.0.path().join(format!("sessions/{}.json", moved.id()))).unwrap();
+    std::fs::remove_file(f.0.path().join("daemon/roster.json")).unwrap();
+    assert_eq!(unproved::refusal(data), None);
+    unproved::forget(data).unwrap();
 
     // Moved to the background, and a second end that is proved: the first is not overwritten.
     f.session(std::process::id(), A, "bg", "idle");
@@ -524,8 +540,6 @@ fn the_list_of_unproved_ends_refuses_only_what_may_run_outside_its_pane() {
     assert!(why.contains("`claude stop b7dcd047`"), "{why}");
     assert!(why.contains("look first with"), "{why}");
     assert!(why.contains(unproved::FORGET), "{why}");
-    unproved::settle(data).unwrap();
-    assert!(unproved::refusal(data).is_some(), "giving up keeps it");
     // `claude stop` was done: the next look takes it off, and no file is deleted by hand.
     std::fs::remove_file(
         f.0.path()

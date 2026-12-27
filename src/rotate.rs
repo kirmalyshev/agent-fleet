@@ -1014,12 +1014,6 @@ pub async fn finish_watched(
     watch: FinishWatch<'_>,
 ) -> Result<Option<String>> {
     let done = swap(sock, pane, name, start, w, watch).await;
-    // Given up: an old session still in its pane, or ended, is noted no longer.
-    if let (Err(_), Some(data)) = (&done, watch.data)
-        && let Err(e) = ended::unproved::settle(data)
-    {
-        eprintln!("agent-fleet: rotate: {e:#}");
-    }
     match &done {
         Ok(_) if backup.exists() => {
             let back = backup.with_extension("used");

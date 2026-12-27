@@ -409,7 +409,6 @@ impl super::Host {
         let old = seat_move::noted(data).filter(|n| n.attempt == seat.attempt);
         if let Some(held) = old.and_then(|n| n.old)
             && let Err(e) = crate::ended::unproved::add(data, &held)
-                .and_then(|()| crate::ended::unproved::settle(data))
         {
             say(data, &format!("{e:#}"));
         }

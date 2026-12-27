@@ -523,8 +523,9 @@ fn refuse_unstartable(current: &rotate::Rotation, me: &str, session: &str) -> Re
 fn refuse_while_moved(data_dir: &std::path::Path) -> Result<()> {
     use crate::seat::MayStart;
     match crate::seat::may_start_coordinator(data_dir) {
-        MayStart::Yes => Ok(()),
-        MayStart::Unproved(why) => bail!("{why}: not rotating"),
+        // A rotation replaces the coordinator and ends the old one with its own proof: it is how
+        // one that went to the background is ended, so a note of it does not stop it (#2409).
+        MayStart::Yes | MayStart::Unproved(_) => Ok(()),
         MayStart::No | MayStart::Unreadable(_) => {
             bail!("the coordinator is being moved, or sits in a chat: not rotating")
         }

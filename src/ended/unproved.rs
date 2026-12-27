@@ -87,16 +87,6 @@ fn in_its_pane(answer: &Answer) -> bool {
     matches!(answer, Answer::Still { pane: true, elsewhere } if elsewhere.is_empty())
 }
 
-/// For a writer that gives up: takes off what ended, and what is still in its pane alone.
-pub(crate) fn settle(data_dir: &Path) -> Result<()> {
-    change(data_dir, |list| {
-        list.retain(|h| {
-            let answer = ask(h, false);
-            answer != Answer::Ended && !in_its_pane(&answer)
-        })
-    })
-}
-
 /// Why no coordinator may be started, `None` where nothing stands in the way. What ended is
 /// taken off; what sits in its own pane stays and says nothing.
 pub(crate) fn refusal(data_dir: &Path) -> Option<String> {
