@@ -1296,10 +1296,7 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
     let to = prof.on_quota.as_deref()?;
     let target = cfg.profiles.get(to)?;
     if crate::fleet_config::quota_kind(target) == crate::fleet_config::quota_kind(prof)
-        || target
-            .host
-            .as_ref()
-            .is_some_and(|pin| pin != &host.cfg.host)
+        || crate::handoff::pinned_away(&cfg, &sp.request.profile, to, &host.cfg.host).is_some()
         || crate::spawn::quota_block_reason(
             s,
             &host.cfg.host,
@@ -2379,9 +2376,20 @@ pub(crate) async fn stuck(
             &|id| crate::rotate::lead_limit(state, id, machine, &checkouts),
             now,
         );
-        if let Some(ask) = due {
-            let m = rotate_tell(state, &ask);
-            host.publish(host.presence(Known::MsgSent(m))).await;
+        // #2791: never a ring whose command the fleet would refuse; `doctor` says why. One
+        // lead that cannot be handed over does not hold back the next.
+        for ask in due {
+            let Some(sp) = state.spawn_of(&ask.agent) else {
+                continue;
+            };
+            if host_handoff_request(host, state, sp, &sp.request.profile, "")
+                .await
+                .is_ok()
+            {
+                let m = rotate_tell(state, &ask);
+                host.publish(host.presence(Known::MsgSent(m))).await;
+                break;
+            }
         }
     }
     for (id, a) in &state.agents {
@@ -2515,6 +2523,70 @@ pub(crate) mod tests {
     use std::path::Path;
 
     const DEVIN_LOG_LIMIT: &str = "2026-12-19T08:42:03.123456Z  WARN chisel_core::translator: ACP: agent error (Unavailable): Reached free model rate limit. Upgrade to Max for higher limits. Your limit will reset in 19 minutes (at 09:01 UTC).";
+
+    /// #2791: a ring names only a handover the fleet would take. A lead it would refuse is said
+    /// by `doctor` and holds back no other; a lead on its own profile is not refused by that
+    /// profile's pin, also where only its repository's file sets the pin.
+    #[tokio::test]
+    async fn a_lead_that_cannot_be_handed_over_is_not_rung_and_the_next_one_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let file = co.join(".agent-fleet/fleet.toml");
+        let own = std::fs::read_to_string(&file).unwrap();
+        let pinned = own.replace("[profiles.sonnet]", "[profiles.sonnet]\nhost = \"other\"");
+        assert_ne!(own, pinned);
+        std::fs::write(&file, pinned).unwrap();
+        // The brief a handover's request is built from.
+        std::fs::write(co.join(".agent-fleet/b.md"), "go").unwrap();
+        let machine = dir.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        let repos = format!("[repos]\n\"o/r\" = {:?}\n", co.display().to_string());
+        std::fs::write(machine.join("fleet.toml"), repos).unwrap();
+        let (mut host, _stub) = run(dir.path(), &[]).await;
+        Arc::get_mut(&mut host).unwrap().cfg.config_dir = Some(machine.clone());
+        let mut s = State::default();
+        for (name, profile, tree) in [("a", "gone", None), ("b", "sonnet", Some(&co))] {
+            let id = format!("agent:h/s/{name}");
+            let mut r = req(tree.map(|t| t.to_string_lossy().into_owned()));
+            r.agent = id.clone();
+            r.name = name.into();
+            r.profile = profile.into();
+            r.issue = None;
+            let asked = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r)));
+            s.apply(&asked.into_event());
+            s.agents
+                .insert(id.clone(), crate::spawn::tests::live_agent());
+            s.roles.insert(
+                id.clone(),
+                crate::state::Role {
+                    level: crate::event::Level::DomainLead,
+                    lead: None,
+                    domain: None,
+                    by: "x".into(),
+                    since: Utc::now(),
+                },
+            );
+            let size = crate::state::ContextSize {
+                tokens: 600_000,
+                session: Some("cs".into()),
+                at: Utc::now(),
+            };
+            s.context.insert(id, size);
+        }
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let rung: Vec<String> = crate::spawn::tests::msgs(&host)
+            .into_iter()
+            .filter(|m| m.kind == "ROTATE")
+            .map(|m| m.to)
+            .collect();
+        assert_eq!(rung, ["agent:h/s/b"]);
+        let said = crate::rotate::refused_rotations(&s, "h", dir.path(), &machine, Utc::now());
+        let [(lead, why)] = said.as_slice() else {
+            panic!("one line, of the refused lead alone: {said:?}");
+        };
+        assert_eq!(lead, "agent:h/s/a");
+        assert!(why.contains("no profile \"gone\""), "{why}");
+    }
 
     #[tokio::test]
     async fn the_coordinator_hears_of_a_held_profile_once_per_outage() {

@@ -245,6 +245,17 @@ pub fn canonicalize_worktree_at_writer(r: &mut SpawnRequested, writer_host: &str
     }
 }
 
+/// The host `to` is pinned to, where that keeps an agent of profile `own` on `host` from being
+/// handed over to it. A profile's `host` says where a new agent of it starts; a handoff to the
+/// agent's own profile moves nothing, so it does not ask (#2791).
+pub fn pinned_away<'a>(cfg: &'a FleetConfig, own: &str, to: &str, host: &str) -> Option<&'a str> {
+    if own == to {
+        return None;
+    }
+    let pin = cfg.profiles.get(to)?.host.as_deref()?;
+    (pin != host).then_some(pin)
+}
+
 /// The `spawn.requested` a handoff writes: the agent's repo, issue, branch and EXISTING
 /// worktree to a new agent of `to`, with `replaces` naming the agent to close.
 #[allow(clippy::too_many_arguments)] // ponytail: bundle into a struct if it grows again
@@ -262,9 +273,7 @@ pub fn handoff_request(
     let Some(p) = cfg.profiles.get(to) else {
         bail!("no profile {to:?} in fleet.toml");
     };
-    if let Some(pin) = p.host.as_ref()
-        && pin != &old.host
-    {
+    if let Some(pin) = pinned_away(cfg, &old.profile, to, &old.host) {
         bail!(
             "profile {to:?} is pinned to host {pin}; a handoff cannot move {}'s worktree from {}",
             old.name,
@@ -711,34 +720,55 @@ pub async fn host_handoff_request(
     to: &str,
     extra: &str,
 ) -> Result<SpawnRequested> {
-    let checkout = host
-        .cfg
-        .checkouts_now()?
-        .remove(&sp.request.repo)
-        .ok_or_else(|| no_checkout(&sp.request.repo))?;
-    let (mut cfg, cfg_dir) = load_in(&checkout, host.cfg.config_dir.as_deref())?;
-    // A host told its session by flag has none in its environment for fleet.toml to take.
-    if cfg.session.is_empty() {
-        cfg.session.clone_from(&host.cfg.session);
+    let here = Here {
+        host: &host.cfg.host,
+        session: &host.cfg.session,
+        checkouts: &host.cfg.checkouts_now()?,
+        config_dir: host.cfg.config_dir.as_deref(),
+    };
+    here.request(state, sp, to, extra, &task_title(state, sp).await)
+}
+
+/// What a machine answers a handoff request with: its checkouts and its own config.
+pub(crate) struct Here<'a> {
+    pub host: &'a str,
+    /// For a fleet.toml that takes its session from the environment.
+    pub session: &'a str,
+    pub checkouts: &'a std::collections::BTreeMap<String, std::path::PathBuf>,
+    pub config_dir: Option<&'a Path>,
+}
+
+impl Here<'_> {
+    /// The request of a handoff of `sp` to `to` made on this machine, or why it is refused.
+    /// `title` only goes into the brief.
+    pub(crate) fn request(
+        &self,
+        state: &State,
+        sp: &Spawn,
+        to: &str,
+        extra: &str,
+        title: &str,
+    ) -> Result<SpawnRequested> {
+        let checkout = self
+            .checkouts
+            .get(&sp.request.repo)
+            .ok_or_else(|| no_checkout(&sp.request.repo))?;
+        let (mut cfg, cfg_dir) = load_in(checkout, self.config_dir)?;
+        // A host told its session by flag has none in its environment for fleet.toml to take.
+        if cfg.session.is_empty() {
+            self.session.clone_into(&mut cfg.session);
+        }
+        let mut req =
+            handoff_request(state, &cfg, &cfg_dir, sp, to, extra, title, self.config_dir)?;
+        canonicalize_worktree_at_writer(&mut req, self.host);
+        // This host holds the tree: a gone one fails here, so the HANDOFF? ring names the way
+        // through instead of a plain `handoff` that would fail (#779).
+        handoff_tree(state, sp, &mut req, &Tree::Recorded, true)?;
+        if state.agents.contains_key(&req.agent) {
+            bail!("{} is already up", req.agent);
+        }
+        Ok(req)
     }
-    let mut req = handoff_request(
-        state,
-        &cfg,
-        &cfg_dir,
-        sp,
-        to,
-        extra,
-        &task_title(state, sp).await,
-        host.cfg.config_dir.as_deref(),
-    )?;
-    canonicalize_worktree_at_writer(&mut req, &host.cfg.host);
-    // This host holds the tree: a gone one fails here, so the HANDOFF? ring names the way
-    // through instead of a plain `handoff` that would fail (#779).
-    handoff_tree(state, sp, &mut req, &Tree::Recorded, true)?;
-    if state.agents.contains_key(&req.agent) {
-        bail!("{} is already up", req.agent);
-    }
-    Ok(req)
 }
 
 /// The `spawn.requested` handing `sp`'s agent over to profile `to`: the agent's repo, issue,
@@ -795,6 +825,16 @@ mod tests {
         CFG, OLD_SPAWN, actor, cfg, checkout, fold_replacement_success, gone_tree, handed,
         host_actor, replacement_answered, req, run_act, scanned, spawn_of, spawned_old, up_in,
     };
+
+    /// #2791: a profile's pin says where a new agent of it starts.
+    #[test]
+    fn a_pin_keeps_only_another_profile_from_a_handover() {
+        let pinned =
+            cfg(&CFG.replace("[profiles.sonnet]", "[profiles.sonnet]\nhost = \"other\"")).unwrap();
+        assert_eq!(pinned_away(&pinned, "sonnet", "sonnet", "h"), None);
+        assert_eq!(pinned_away(&pinned, "devin", "sonnet", "h"), Some("other"));
+        assert_eq!(pinned_away(&pinned, "devin", "sonnet", "other"), None);
+    }
 
     /// #545: the replacement still inherits open work the replaced agent owned when its own
     /// `agent.down` folded first: the release makes it an orphan of that owner, not free work.
