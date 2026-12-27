@@ -3601,7 +3601,7 @@ impl Known {
             | Self::TaskLooked(_) => &[Agent],
             Self::GoalChangeAccepted(_) | Self::GoalAccepted(_) | Self::GoalReopened(_) => &[Human],
             Self::GoalWaitEnded(_) => &[Agent, Human, Hub],
-            Self::TaskDue(_) | Self::JournalNoted(_) => &[Agent],
+            Self::TaskDue(_) | Self::JournalNoted(_) => &[Agent, Human],
             // What the forge says: only the host asks it.
             Self::TaskRecord(_) => &[Host],
             // A note is an agent's, striking it out the person's: no page shows one as pressed.
@@ -3938,7 +3938,9 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         // Refused, not rewritten: the writer checks before it spools, so it reaches no disk.
         if crate::mask::mask(&j.text) != j.text {
             return Err(Reject::BadRequest(
-                "journal.noted: `text` looks like it holds a password or a token".into(),
+                "journal.noted: `text` looks like it holds a password or a token: say it in \
+                 other words"
+                    .into(),
             ));
         }
     }

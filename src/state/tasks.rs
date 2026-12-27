@@ -127,13 +127,28 @@ pub struct Task {
     /// When it is due (#2656). It outlives the task's end: a reopened one is due as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<Due>,
+    /// Its owner gave it up by a `task.unassigned`, and nobody has owned it since. An agent
+    /// that only went down has not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub let_go: bool,
 }
 
-/// A due time, and the `task.due` that set it.
+/// A due time, the `task.due` that set it, and whom it has rung.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Due {
     pub at: DateTime<Utc>,
     pub set: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rung: Option<Rung>,
+}
+
+/// The newest day past due that was rung for, and who heard it then.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Rung {
+    /// Whole days of 24 hours past the due time.
+    pub day: i64,
+    /// `<recipient> <assignment>` of each ring of that day.
+    pub heard: BTreeSet<String>,
 }
 
 /// One ring a due task asks for.
@@ -143,10 +158,14 @@ pub struct DueRing {
     pub project: String,
     pub to: String,
     pub text: String,
-    /// The start of the day past due it is for: the ring's id carries it.
-    pub day: DateTime<Utc>,
-    /// Equal for one ring however often it is asked: task, due time, attempt and recipient.
-    pub seed: String,
+}
+
+/// Whether a due task's ring can go to an agent.
+enum Hears {
+    Yes(String),
+    /// Away for a moment: a restart, a comeback, a start not answered yet.
+    Wait,
+    No,
 }
 
 /// The owner directly before the newest one (#1586), a release in between or not.
@@ -196,6 +215,9 @@ impl Serialize for Task {
         }
         if let Some(due) = &self.due {
             out.serialize_entry("due", due)?;
+        }
+        if self.let_go {
+            out.serialize_entry("let_go", &true)?;
         }
         out.serialize_entry("state", &self.state())?;
         out.end()
@@ -301,6 +323,8 @@ struct TaskJson {
     record: Option<crate::event::TaskRecord>,
     #[serde(default)]
     due: Option<Due>,
+    #[serde(default)]
+    let_go: bool,
 }
 
 impl<'de> Deserialize<'de> for Task {
@@ -329,6 +353,7 @@ impl<'de> Deserialize<'de> for Task {
             created_by: t.created_by,
             record: t.record,
             due: t.due,
+            let_go: t.let_go,
         })
     }
 }
@@ -528,6 +553,7 @@ pub(crate) fn task_for_test(
         created_by: None,
         record: None,
         due: None,
+        let_go: false,
     }
 }
 
@@ -1372,6 +1398,7 @@ impl State {
             created_by: None,
             record: None,
             due: None,
+            let_go: false,
         })
     }
 }
