@@ -1832,8 +1832,9 @@ pub fn handoff_suggestion(s: &State, id: &str, cmd: Option<&str>, why: &str) -> 
 /// #458: the tell that asks domain lead `agent` to hand itself over.
 fn rotate_tell(s: &State, ask: &crate::rotate::LeadAsk) -> MsgSent {
     let agent = ask.agent.as_str();
+    // The id's name, not the record's: after a rename only that one finds the spawn.
+    let name = crate::agent_id::short(agent);
     let spawn = s.spawn_of(agent);
-    let name = spawn.map_or(agent, |sp| sp.request.name.as_str());
     // Its own profile, named: a rotation changes the session, not what runs it.
     let to = spawn.map_or_else(String::new, |sp| format!(" --to {}", sp.request.profile));
     MsgSent {
@@ -2315,7 +2316,12 @@ pub(crate) async fn stuck(
                     let to = &sp.request.profile;
                     host_handoff_request(host, state, sp, to, "")
                         .await
-                        .map(|_| format!("agent-fleet handoff {} --to {to}", sp.request.name))
+                        .map(|_| {
+                            format!(
+                                "agent-fleet handoff {} --to {to}",
+                                crate::agent_id::short(id)
+                            )
+                        })
                         .map_err(|e| format!("{e:#}"))
                 }
             };
@@ -4605,6 +4611,12 @@ profile = "work"
                 assert!(handed.is_empty(), "{handed:?}");
                 assert_eq!(asked.len(), 1);
                 assert_eq!(asked[0].to, "agent:h/s/lead");
+                // #2506: the record says `cl-a`, the id `a`: the command names what finds it.
+                assert!(
+                    adopted || asked[0].text.contains("agent-fleet handoff a --to cl"),
+                    "{}",
+                    asked[0].text
+                );
                 assert_eq!(
                     asked[0].text.contains("started by hand"),
                     adopted,
@@ -4632,10 +4644,68 @@ profile = "work"
         for part in [
             "compacted 3 times",
             "promised in words",
-            "agent-fleet handoff cl-a --to ",
+            "agent-fleet handoff a --to ",
         ] {
             assert!(m.text.contains(part), "{}", m.text);
         }
+    }
+
+    /// #2506: the command a renamed lead is told finds its spawn, its role and its tree.
+    #[test]
+    fn a_renamed_leads_rotate_tell_names_what_finds_it() {
+        let (old, new) = ("agent:h/s/a", "agent:h/s/b");
+        let mut s = stalled_state(None);
+        let mut r = req(None);
+        r.agent = old.into();
+        r.name = "a".into();
+        s.apply(&Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event());
+        for sp in s.spawns.values_mut() {
+            sp.set_result_for_test(Some(crate::event::SpawnResult {
+                agent: old.into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/tree".into()),
+                branch: None,
+                error: None,
+            }));
+        }
+        let role = crate::state::Role {
+            level: crate::event::Level::DomainLead,
+            lead: None,
+            domain: None,
+            by: old.into(),
+            since: Utc::now(),
+        };
+        s.roles.insert(old.into(), role);
+        let renamed = crate::event::AgentRenamed {
+            agent: new.into(),
+            pane: "w:1".into(),
+            from: Some(old.into()),
+            rule: "rename".into(),
+            prev: None,
+        };
+        // What the fold asks of a rename: up in that pane, on a host that follows renames, by
+        // one who may.
+        s.agents.get_mut(old).unwrap().pane = Some("w:1".into());
+        s.follows_renames("h");
+        let by = crate::event::Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: old.into(),
+        };
+        let renamed = Envelope::new(by, "p", Known::AgentRenamed(renamed)).into_event();
+        assert_eq!(s.refuses_rename(&renamed), None);
+        s.apply(&renamed);
+        let ask = crate::rotate::LeadAsk {
+            agent: new.into(),
+            why: "w".into(),
+            session: "cs1".into(),
+        };
+        let m = rotate_tell(&s, &ask);
+        assert!(m.text.contains("agent-fleet handoff b --to "), "{}", m.text);
+        let sp = crate::state::find_spawn(&s, "b").expect("the named one has its record");
+        assert_eq!(sp.request.name, "a", "the record keeps the old name");
+        assert_eq!(s.roles[new].level, crate::event::Level::DomainLead);
+        assert_eq!(s.tree_path(new), Some("/tree"));
     }
 
     #[tokio::test]

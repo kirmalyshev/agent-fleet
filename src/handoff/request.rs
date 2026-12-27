@@ -360,6 +360,8 @@ pub fn handoff_request(
         .and_then(|r| r.worktree.clone())
         .or_else(|| old.worktree.clone())
         .context("the agent has no worktree to hand over")?;
+    // The id's name: after a rename the record still has the old one.
+    let known_as = crate::agent_id::short(&old.agent);
     // A linked worktree has a `.git` file; a main checkout has the folder.
     let checkout = std::path::Path::new(&worktree)
         .join(".git")
@@ -405,7 +407,7 @@ pub fn handoff_request(
                 .as_deref()
                 .map_or(String::new(), |l| lead_name(state, l)),
         ),
-        ("HANDOFF", &handoff_note(&old.name, &note, checkout)),
+        ("HANDOFF", &handoff_note(known_as, &note, checkout)),
     ] {
         vals.insert(k.into(), v.to_string());
     }
@@ -415,7 +417,7 @@ pub fn handoff_request(
         // A replacement coordinator is briefed as one: the handoff note, then the coordinator prompt.
         brief = format!(
             "{}\n\n{}",
-            handoff_note(&old.name, &note, checkout),
+            handoff_note(known_as, &note, checkout),
             crate::setup::coordinator_prompt(m)?
         );
     }
@@ -1772,6 +1774,21 @@ mod tests {
         );
         assert!(told.contains(&main), "{told}");
         assert!(!told.contains("this worktree already holds"), "{told}");
+        // #2506: a renamed agent is named by its id, not by its record.
+        let mut r = req(Some(tree.path().to_str().unwrap().to_string()));
+        r.agent = "agent:h/s/renamed".into();
+        let out = handoff_request(
+            &State::default(),
+            &c,
+            dir.path(),
+            &spawn_of(r),
+            "sonnet",
+            "",
+            "",
+            None,
+        )
+        .unwrap();
+        assert!(out.brief.contains("HANDOFF from renamed:"), "{}", out.brief);
     }
 
     /// #2506: the ask a lead gets leads nowhere if a handoff without `--to` refuses it.
