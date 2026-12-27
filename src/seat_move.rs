@@ -81,8 +81,13 @@ pub(crate) use crate::ended::unproved::LOOK_FIRST;
 
 /// A line of what the host did, for the person who waits at the command and for later.
 pub(crate) fn say(data_dir: &Path, line: &str) {
-    use std::io::Write;
     eprintln!("agent-fleet host: coordinator move: {line}");
+    log(data_dir, line);
+}
+
+/// [`say`] for a command, which prints its own words.
+pub(crate) fn log(data_dir: &Path, line: &str) {
+    use std::io::Write;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -96,6 +101,9 @@ pub(crate) fn say(data_dir: &Path, line: &str) {
 pub(crate) fn said(data_dir: &Path) -> String {
     std::fs::read_to_string(data_dir.join(LOG)).unwrap_or_default()
 }
+
+/// The line of the log that says a person called the coordinator back to herdr.
+pub(crate) const CALLED_BACK: &str = "the coordinator is called back to herdr";
 
 /// How long the old coordinator may take to come to rest before the move is given up.
 pub(crate) const REST_LIMIT: Duration = Duration::from_secs(30 * 60);

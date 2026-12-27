@@ -1884,6 +1884,12 @@ async fn coordinator(
     let (session, socket) = (panes.session.clone(), panes.socket.clone());
     let socket = socket.as_deref();
     let up = async || state(ctx).await?.coordinator().map(str::to_string);
+    // Its chat said no: nothing is started beside it, and the run says what to do.
+    let here = ctx.host_name();
+    let refused = |s| crate::cli::coordinator_move::refused_here(&ctx.paths.dir, &s, &here);
+    if state(ctx).await.is_some_and(refused) {
+        return Err(chat::refused());
+    }
     // The seat before the list: a seated chat that is not listed is still the coordinator.
     if seat_holds_it(&ctx.paths.dir)? {
         let open = crate::seat::app_open();
