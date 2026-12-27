@@ -2618,7 +2618,8 @@ that same file first; never through a relative entry of `PATH`) followed by exac
 `ask show <id> --json`, in letters, digits, spaces and `-_./:@` alone. `read` is the one that
 writes: `msg.read` for the chat's own tells. Nothing is allowed with the sandbox turned off, in
 another chat, or in a shell with a pane's mark. The person's deny and ask rules win over the
-hook. What a shell alias or function named `agent-fleet` does is not seen.
+hook. The `PATH` searched for the bare name is the one the hook was given: the chat's shell may have
+another after the person's shell settings. What a shell alias or function named `agent-fleet` does is not seen.
 
 `/exit` is typed only to the agent `coordinator` in the noted pane, at rest with an empty prompt
 line. The host notes the multiplexer's server beside each pane: a pane is closed or an agent
