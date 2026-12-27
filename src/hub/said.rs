@@ -20,8 +20,37 @@ const REPLY_KEPT: usize = 4 * 1024;
 /// The most records one read answers with.
 const MOST: usize = 500;
 
+/// Cuts and masks the text of a posted `said.kept`, before the hub's lock is taken: the work
+/// grows with the text, and nobody waits on the lock for it.
+pub(super) fn prepare(raw: &mut Value) {
+    if raw["type"] != "said.kept" {
+        return;
+    }
+    let speaker = serde_json::from_value(raw["data"]["speaker"].clone());
+    if let (Ok(speaker), Some(text)) = (speaker, raw["data"]["text"].as_str()) {
+        let text = kept(text, speaker);
+        raw["data"]["text"] = text.into();
+    }
+}
+
+/// What of `text` is kept: cut to twice the limit, masked, then cut to the limit. A secret the
+/// first cut split stands past what the second keeps.
+fn kept(text: &str, speaker: Speaker) -> String {
+    let most = limit(speaker);
+    let first = &text[..text.floor_char_boundary(2 * most)];
+    cut(mask(first), most)
+}
+
+fn limit(speaker: Speaker) -> usize {
+    match speaker {
+        Speaker::Person => PROMPT_KEPT,
+        Speaker::Agent => REPLY_KEPT,
+    }
+}
+
 impl Hub {
-    /// Stores a `said.kept`: the text masked again, cut, and kept apart from the event.
+    /// Stores a `said.kept`: the text masked and cut, as [`prepare`] did for a posted one, and
+    /// kept apart from the event.
     pub(super) fn keep_said(&mut self, mut e: event::Envelope<Known>) -> Result<Accepted, Reject> {
         let Known::SaidKept(said) = &mut e.body else {
             return Err(Reject::Internal("not a said.kept".into()));
@@ -29,7 +58,7 @@ impl Hub {
         let Some(text) = said.text.take() else {
             return Err(Reject::BadRequest("a said.kept carries its text".into()));
         };
-        let text = cut(mask(&text), said.speaker);
+        let text = kept(&text, said.speaker);
         said.chars = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
         let e = e.into_event();
         if self
@@ -43,12 +72,8 @@ impl Hub {
     }
 }
 
-/// `text`, cut at the last whole character its speaker's limit leaves room for.
-fn cut(mut text: String, speaker: Speaker) -> String {
-    let most = match speaker {
-        Speaker::Person => PROMPT_KEPT,
-        Speaker::Agent => REPLY_KEPT,
-    };
+/// `text`, cut at the last whole character `most` leaves room for.
+fn cut(mut text: String, most: usize) -> String {
     if text.len() > most {
         text.truncate(text.floor_char_boundary(most));
         text.push('…');
@@ -115,12 +140,31 @@ pub(super) async fn get_said(
     }
 }
 
+/// How often a busy write-ahead file is tried again, and how long apart.
+const CLEARS: usize = 5;
+const APART: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Empties the write-ahead file of the pages from before a delete; `false` when a reader stood
+/// in the way every time. The hub's lock is free between the tries.
+async fn clear_wal(hub: &Shared) -> Result<bool, Reject> {
+    for again in 0..CLEARS {
+        if again > 0 {
+            tokio::time::sleep(APART).await;
+        }
+        let cleared = hub.lock().unwrap().store.clear_wal();
+        if cleared.map_err(|e| Reject::Internal(e.to_string()))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(super) async fn post_forget(
     AxState(hub): AxState<Shared>,
     Extension(scope): Extension<Scope>,
     Json(which): Json<Which>,
 ) -> Response {
-    let done = operator_only(&scope).and_then(|()| {
+    let gone = operator_only(&scope).and_then(|()| {
         if which.id.is_none() && which.agent.is_none() && which.day.is_none() {
             return Err(Reject::BadRequest(
                 "name what to forget: an id, a day or an agent".into(),
@@ -132,8 +176,14 @@ pub(super) async fn post_forget(
             .forget_said(&which.into())
             .map_err(|e| Reject::Internal(e.to_string()))
     });
+    let done = match gone {
+        Ok(forgotten) => clear_wal(&hub).await.map(|cleared| (forgotten, cleared)),
+        Err(r) => Err(r),
+    };
     match done {
-        Ok(forgotten) => Json(json!({ "forgotten": forgotten })).into_response(),
+        Ok((forgotten, cleared)) => {
+            Json(json!({ "forgotten": forgotten, "cleared": cleared })).into_response()
+        }
         Err(r) => reject(r),
     }
 }

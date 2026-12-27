@@ -3510,6 +3510,7 @@ async fn stamp_at_head(gh: &str, raw: &mut Value) -> Result<(), String> {
 
 /// Stamp, then sequence. The stamp runs before the lock: `gh` is a network call.
 async fn take(hub: &Shared, gh: &str, mut raw: Value, scope: &Scope) -> Result<Accepted, Reject> {
+    said::prepare(&mut raw);
     let stamped = stamp_at_head(gh, &mut raw).await;
     let search = hub.lock().unwrap().to_search(&raw);
     let seen = match search {

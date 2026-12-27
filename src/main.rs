@@ -59,10 +59,8 @@ mod lead_watch;
 mod lean;
 mod leftovers;
 mod limits;
-// Nothing calls it yet: the writer of the kept text does, once every host reads it (#2509).
 mod load_watch;
 mod lock;
-#[allow(dead_code)]
 mod mask;
 mod merge;
 mod mux;

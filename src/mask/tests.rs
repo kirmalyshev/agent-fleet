@@ -26,6 +26,39 @@ fn secrets() -> Vec<(&'static str, &'static str)> {
         ("key: hunter2", "hunter2"),
         ("--password hunter2", "hunter2"),
         ("пароль: хантер2", "хантер2"),
+        ("DB_PASS=hunter2", "hunter2"),
+        ("SMTP-pass: hunter2", "hunter2"),
+        ("pass: hunter2", "hunter2"),
+        ("pw: hunter2", "hunter2"),
+        ("PIN: 90210", "90210"),
+        ("curl -u deploy:hunter2 https://db.example", "hunter2"),
+        ("curl --user 'deploy:hunter2'", "hunter2"),
+        ("sshpass -p hunter2 ssh box", "hunter2"),
+        ("docker login -u ci -p hunter2", "hunter2"),
+        ("mysql -u root -phunter2 db", "hunter2"),
+        ("CREATE USER a IDENTIFIED BY 'hunter2';", "hunter2"),
+        ("the password of the server: hunter2", "hunter2"),
+        ("пароль от базы: хантер2", "хантер2"),
+        ("password hunter2", "hunter2"),
+        ("password is hunter2", "hunter2"),
+        ("пароль - хантер2", "хантер2"),
+        ("пароль это хантер2", "хантер2"),
+        ("пароль хантер2", "хантер2"),
+        ("password qwerty!", "qwerty"),
+        ("passphrase: correct horse battery staple", "horse"),
+        ("passphrase: correct horse battery staple", "battery staple"),
+        (
+            concat!("0123456789abcdef", "0123456789abcdef"),
+            "89abcdef0123",
+        ),
+        (
+            concat!(
+                "0123456789abcdef0123456789abcdef",
+                "0123456789abcdef0123456789abcdef"
+            ),
+            "89abcdef0123",
+        ),
+        (r#"password: "ab\"cdef""#, "cdef"),
         ("postgres://app:hunter2@db.example/x", "hunter2"),
         (concat!("aB3dE6gH9j", "K2mN5pQ8sT1v"), "K2mN5pQ8"),
     ]
@@ -102,5 +135,51 @@ fn what_is_no_secret_stands() {
         "-----BEGIN CERTIFICATE-----",
     ] {
         assert_eq!(mask(text), text);
+    }
+}
+
+/// What the mask leaves on purpose: it knows forms, and these have none. A change that masks
+/// one of them moves it out of this table.
+#[test]
+fn what_stays_unmasked_on_purpose() {
+    for text in [
+        // A password of plain words with no `=` or `:`.
+        "password sunshine",
+        "the password is correcthorse",
+        "пароль солнышко",
+        // No name at all.
+        "try hunter2 on the box",
+        // More than four words between the name and the colon.
+        "the password of the old staging box here: hunter2",
+        // `pass` and `key` without a colon: too common as words.
+        "pass 7",
+        "key 7",
+        // A commit id, and a name in the sentence before.
+        "0123456789abcdef0123456789abcdef01234567",
+        "I reset the password. Next: deploy",
+    ] {
+        assert_eq!(mask(text), text);
+    }
+}
+
+/// A text of one shape repeated, far longer than what the hub ever masks: a rule whose cost
+/// grew with the square of the length would run for minutes here.
+#[test]
+fn a_long_text_of_one_shape_is_masked_in_time() {
+    for shape in [
+        "=token ",
+        "password=a1B\n",
+        "token=",
+        "=",
+        "eyJ-",
+        "password ",
+        "a: ",
+        "-u a:b ",
+    ] {
+        let text = shape.repeat(200_000 / shape.len());
+        let started = std::time::Instant::now();
+        mask(&text);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 20, "{shape:?} took {took:?}");
     }
 }

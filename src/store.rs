@@ -95,6 +95,26 @@ const SAID: &str = "e.type = 'said.kept'
     AND (?2 IS NULL OR json_extract(e.json, '$.actor.id') = ?2)
     AND (?3 IS NULL OR substr(json_extract(e.json, '$.ts'), 1, 10) = ?3)";
 
+/// How long a write waits for another one's lock: SQLite's binding sets this at open.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Takes the log at `path`, and what SQLite keeps beside it, from everyone but its owner.
+fn owner_only(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for end in ["", "-wal", "-shm"] {
+        let mut file = path.as_os_str().to_os_string();
+        file.push(end);
+        let file = Path::new(&file);
+        match std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("make {} private", file.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_as(path, cfg!(test))
@@ -105,6 +125,9 @@ impl Store {
             std::fs::create_dir_all(dir)?;
         }
         let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        // It holds what people typed (#2509): before SQLite makes the files beside it, which
+        // take its mode.
+        owner_only(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // An fsync per event is most of the time of a test that writes thousands (#1563), and
         // no test cuts the power. Every other pragma and the WAL stay as shipped.
@@ -135,6 +158,8 @@ impl Store {
     pub fn snapshot_into(&self, dest: &Path) -> Result<()> {
         self.conn
             .execute("VACUUM INTO ?1", params![dest.to_string_lossy()])?;
+        // The copy holds what the log holds.
+        owner_only(dest)?;
         Ok(())
     }
 
@@ -236,17 +261,27 @@ impl Store {
     }
 
     /// Deletes the texts of what `which` picks, and overwrites them in the file; the events
-    /// stay. Returns how many. A copy of the log made before still has them.
+    /// stay. Returns how many. The pages from before are still in the write-ahead file until
+    /// [`Store::clear_wal`] says so, and a copy of the log made before keeps them.
     pub fn forget_said(&self, which: &Said) -> Result<usize> {
         self.conn.execute_batch("PRAGMA secure_delete = ON")?;
         let sql = format!("DELETE FROM said WHERE id IN (SELECT e.id FROM events e WHERE {SAID})");
-        let gone = self
+        Ok(self
             .conn
-            .execute(&sql, params![which.id, which.agent, which.day])?;
-        // The pages before the delete are still in the write-ahead log.
-        self.conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        Ok(gone)
+            .execute(&sql, params![which.id, which.agent, which.day])?)
+    }
+
+    /// Writes the write-ahead file into the log and empties it; `false` when a reader or a
+    /// writer stood in the way. It does not wait for them: the caller holds the hub's lock.
+    pub fn clear_wal(&self) -> Result<bool> {
+        self.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let busy = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i64>(0)
+            });
+        self.conn.busy_timeout(BUSY_WAIT)?;
+        Ok(busy? == 0)
     }
 
     /// `append` for a write that only reached the spool.

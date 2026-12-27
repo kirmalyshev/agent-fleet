@@ -47,6 +47,11 @@ pub(crate) async fn said(ctx: &Ctx) -> Result<()> {
             let which = json!({ "id": id, "day": day, "agent": agent });
             let done = ctx.client()?.post_json("/said/forget", &which).await?;
             println!("forgotten: {}", done["forgotten"]);
+            if done["cleared"] == false {
+                println!(
+                    "A reader stood in the way: the old pages may still be in the hub's write-ahead file. Run the same command again."
+                );
+            }
         }
     }
     Ok(())

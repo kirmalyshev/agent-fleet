@@ -79,6 +79,62 @@ fn forgetting_takes_one_record_a_day_or_an_agent_and_leaves_the_event() {
 }
 
 #[test]
+fn a_posted_text_is_cut_and_masked_before_the_lock() {
+    let long = format!("password=hunter2 {}", "é".repeat(3 * PROMPT_KEPT));
+    let mut raw = serde_json::json!({
+        "type": "said.kept",
+        "data": { "speaker": "person", "chars": 0, "text": long },
+    });
+    prepare(&mut raw);
+    let once = raw["data"]["text"].as_str().unwrap().to_string();
+    assert!(once.starts_with("password=[masked] "), "{}", &once[..40]);
+    assert!(once.ends_with('…') && once.len() <= PROMPT_KEPT + '…'.len_utf8());
+    prepare(&mut raw);
+    assert_eq!(raw["data"]["text"].as_str(), Some(once.as_str()));
+    let mut other = serde_json::json!({ "type": "msg.sent", "data": { "text": "password=x" } });
+    prepare(&mut other);
+    assert_eq!(other["data"]["text"], "password=x");
+}
+
+#[test]
+fn the_log_and_the_files_beside_it_are_their_owners_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("hub.db");
+    std::fs::write(&db, "").unwrap();
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let store = Store::open(&db).unwrap();
+    let mut h = Hub::new(store).unwrap();
+    say(&mut h, A, Speaker::Person, "hello");
+    for name in ["hub.db", "hub.db-wal"] {
+        let mode = std::fs::metadata(dir.path().join(name)).unwrap();
+        assert_eq!(mode.permissions().mode() & 0o777, 0o600, "{name}");
+    }
+}
+
+#[test]
+fn a_reader_in_the_way_of_the_write_ahead_file_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("hub.db");
+    let mut h = Hub::new(Store::open(&db).unwrap()).unwrap();
+    say(&mut h, A, Speaker::Person, "one");
+    let reader = rusqlite::Connection::open(&db).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    reader
+        .query_row("SELECT COUNT(*) FROM said", [], |_| Ok(()))
+        .unwrap();
+    say(&mut h, A, Speaker::Person, "two");
+    let all = store::Said {
+        agent: Some(A.into()),
+        ..Default::default()
+    };
+    assert_eq!(h.store.forget_said(&all).unwrap(), 2);
+    assert!(!h.store.clear_wal().unwrap());
+    reader.execute_batch("COMMIT").unwrap();
+    assert!(h.store.clear_wal().unwrap());
+}
+
+#[test]
 fn a_hosts_token_reads_only_an_agent_of_that_host() {
     let host = Scope::Host("h".into());
     assert!(may_read(&host, Some(A)).is_ok());
