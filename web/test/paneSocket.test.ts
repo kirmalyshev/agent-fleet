@@ -73,6 +73,45 @@ test('another computer’s pane types nothing before its first beat, and a key s
   assert.deepEqual(said(), []);
 });
 
+/** A far pane with one input under way, and a later one the hub refused as stalled. */
+function stalled(first: 'message' | 'key') {
+  const v = view(undefined, true);
+  v.up();
+  v.last().hub({type: 'beat', at: 100});
+  const ends: unknown[] = [];
+  v.socket.send(text('a'), undefined, first === 'message' ? end => void ends.push(end) : undefined);
+  v.socket.send(text('b'));
+  const [early, late] = v.said().map(m => m.n!);
+  v.last().hub({type: 'refused', reason: 'stalled', n: late});
+  return {...v, ends, early};
+}
+
+test('a later input refused on another computer’s pane leaves the message before it its own end', () => {
+  const {ends, early, last} = stalled('message');
+  assert.deepEqual(ends, []);
+  last().hub({type: 'refused', reason: 'it came too late', n: early});
+  assert.deepEqual(ends, [{how: 'refused', why: 'it came too late', isBlocked: false}]);
+});
+
+test('a socket that ends leaves such a message unconfirmed, and such a key unsent', () => {
+  const message = stalled('message');
+  message.last().end();
+  assert.deepEqual(message.ends, [{how: 'unconfirmed'}]);
+  const key = stalled('key');
+  key.last().end();
+  assert.deepEqual(key.unsent.map(t => (t.input as {text: string}).text), ['a']);
+});
+
+test('what stays pending does not end a line that answers its probes', () => {
+  const {sockets, last, said} = stalled('key');
+  for (let i = 0; i < 40; i++) {
+    pass(T / 4);
+    const probe = said().findLast(m => m.type === 'probe');
+    if (probe) last().hub({type: 'probed', n: probe.n});
+  }
+  assert.equal(sockets.length, 1);
+});
+
 test('this computer’s pane takes keys with no beat, and says none', () => {
   const {socket, up, said} = view();
   up();

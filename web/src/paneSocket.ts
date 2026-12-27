@@ -157,7 +157,9 @@ export function paneSocket({open, answerMs, isFar, isHidden, onLink, onHeard, on
       if (message.type === 'refused' && message.n !== undefined) {
         const upTo = message.n;
         const own = pending.find(p => p.n === upTo)?.settle;
-        pending = pending.filter(p => p.n > upTo);
+        // Not all up to it on another computer's pane: the hub itself refuses a later one as
+        // `stalled` while an earlier one is still under way. That one keeps its own end.
+        pending = pending.filter(p => (isFar ? p.n !== upTo : p.n > upTo));
         // The composer says it where the message is.
         if (own) return own({how: 'refused', why: message.why, isBlocked: !!message.blocked});
       }
