@@ -625,6 +625,17 @@ caches while a simulator is booted or Xcode runs, the ModuleCache while Xcode ru
 when it cannot tell. It takes no browser, model or simulator device. A script has no need to ask a person to free these by hand. What is still
 kept goes to the coordinator, unique work first.
 
+With `[sweep] docker_untagged = true` in the machine's `fleet.toml` (off unless set), every due
+sweep on a host with a local Docker daemon also removes untagged images that
+BuildKit built, that no container, running or stopped, uses, and that the host has seen untagged
+for 24 hours. An image's own creation time does not count alone: a build wholly from the cache
+makes a new image with an old one. It never forces a removal, never
+takes an image's parents with it, and touches no tagged image and no volume. Any other old
+untagged image (one from `docker commit` or the classic builder) stays and is reported with its
+size. Without the key nothing is removed, the 24 hours are counted all the same, and at most
+once a day the report says in one line how many would go, their size at most and the key; and
+what cannot be read or written is then not reported.
+
 Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is said as
 memory in the sweep's report, the floor card, `doctor` and a retire's answer, and what goes from
 it is summed apart, not as freed disk.
