@@ -4770,6 +4770,11 @@ dir).
   voids the proof. Each merge asks for the base's runs anew, the jobs of a run that ended only
   once a batch (a re-run is read anew), and waits for no `UNKNOWN` of GitHub's `mergeable`:
   conflicts are worked out from the trees.
+- **The base's runs of a lot:** after each merge the batch cancels the unfinished push runs of the
+  merge before it (#2696), never of its first or its newest merge: the gate passed the tip. A run
+  stays when a job of it failed (its red stays readable), or when the newer commit did not start
+  its workflow (a `paths` filter). What GitHub does not list or refuses is said, and the batch goes
+  on. A cancelled commit gets no tag from CI. It needs a token that may write Actions.
 - **Red:** every red is run a second time. The stack is halved until one PR is left of it, green
   parts merging at once. If the last red stack held more than that PR, the gate first runs on it
   alone on the base as it is: the gate also compares with the base and asks things of single PRs
