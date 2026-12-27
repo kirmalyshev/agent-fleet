@@ -247,7 +247,8 @@ with its new token, the old one is refused; open the board again with `agent-fle
 ### A phone
 
 **A paired phone is as good as a shell on the hub's machine**: it types into your agents' panes.
-The phone app is not released yet (#1853); this is the hub's side of it.
+The phone app, **Agent Fleet** on the phone, is not released yet (#1853); this is the hub's side
+of it.
 
 1. In the `fleet.toml` of the hub's machine, name the one address the phone will reach: that of
    your own network or VPN.
