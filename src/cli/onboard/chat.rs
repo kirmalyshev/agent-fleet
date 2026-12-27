@@ -230,6 +230,15 @@ fn home(data: &Path) -> bool {
     )
 }
 
+/// A move that has not ended either way: the person may still be asked for their yes.
+fn still_moving(why: &str) -> String {
+    format!(
+        "  ! the coordinator is still on its way into T3 Code: {why}\n\n\
+         If the chat `coordinator` in T3 Code asks for your yes, give it there.\n\
+         `agent-fleet doctor` says where the coordinator is."
+    )
+}
+
 /// Moves the coordinator into the chat, where the person said yes to it and no run has tried
 /// yet. A move that fails leaves a fleet that works: it is said, and the run goes on.
 /// Answers whether it said that the move did not work.
@@ -248,13 +257,7 @@ pub(super) async fn move_in(ctx: &Ctx) -> Result<bool> {
         }
         // Still on its way, or a seat nobody can read: where it is, is not said here.
         Err(e) => {
-            println!(
-                "{}",
-                super::named(&format!(
-                    "  ! the coordinator's move into T3 Code is not over: {e:#}\n\n\
-                     `agent-fleet doctor` says where it is."
-                ))
-            );
+            println!("{}", super::named(&still_moving(&format!("{e:#}"))));
             Ok(true)
         }
     }
