@@ -483,6 +483,56 @@ fn a_test_that_runs_for_over_a_minute_fails_the_test_script() {
         assert!(ok && said.contains("::warning::the tests left"), "{said}");
         assert!(said.contains("left-by-a-test"), "{said}");
     }
+    // Each is listed with when it changed and, 3 deep, what it holds: names and sizes.
+    let deep = "mkdir -p \"$TMPDIR/a/b/c/d/e\" \"$TMPDIR/z\" && printf secret >\"$TMPDIR/a/b/f\"";
+    let (_, said) = run(deep, fine);
+    let listed: Vec<Vec<&str>> = said
+        .lines()
+        .skip_while(|l| !l.starts_with("::error::the tests left"))
+        .skip(1)
+        .map(|l| l.split(' ').collect())
+        .collect();
+    let paths: Vec<&str> = listed.iter().map(|l| l[2]).collect();
+    assert_eq!(
+        paths,
+        ["a", "z", "a/b", "a/b/c", "a/b/c/d", "a/b/f"],
+        "{said}"
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|l| l[0].len() == 20 && l[0].ends_with('Z')),
+        "{said}"
+    );
+    assert_eq!(listed[5][1], "6", "{said}");
+    assert!(!said.contains("secret"), "{said}");
+    // A folder full of files hides no other leftover, and the list is bounded.
+    let many =
+        "mkdir \"$TMPDIR/a\" \"$TMPDIR/z\" && for i in $(seq 100); do : >\"$TMPDIR/a/$i\"; done";
+    let (_, said) = run(many, fine);
+    assert!(said.lines().any(|l| l.ends_with(" z")), "{said}");
+    // A leftover's line starts with its date; a line of the run of tests/ with the time alone.
+    assert_eq!(
+        said.lines().filter(|l| l.starts_with("20")).count(),
+        40,
+        "{said}"
+    );
+    // A line of the run of tests/ says when it was written, not when it was printed.
+    let two = "echo 'test a::one ... ok'; sleep 2; echo 'test a::two ... ok'";
+    let (_, said) = run("sleep 3", two);
+    let at = |test: &str| {
+        let line = said
+            .lines()
+            .find(|l| l.ends_with(&format!("test {test} ... ok")));
+        let time = line.and_then(|l| l.split(' ').next()).unwrap_or_default();
+        assert!(time.len() == 9 && time.ends_with('Z'), "{said}");
+        time.to_string()
+    };
+    assert_ne!(at("a::one"), at("a::two"), "{said}");
+    // A process a test leaves holds no part of the script.
+    let from = std::time::Instant::now();
+    assert!(run(fine, "sleep 30 & echo done").0);
+    assert!(from.elapsed().as_secs() < 20, "{:?}", from.elapsed());
     // What runs in `setup-e2e` is under the same checks.
     for red in ["exit 101", slow, leaves] {
         let (ok, said) = run_with("pull_request", fine, red, None, "elsewhere");
@@ -823,7 +873,7 @@ fn the_test_browser_is_cached_and_installed_in_two_bounded_tries() {
     let (_, install) = webkit.split_once("- name: Install WebKit\n").unwrap();
     let step = minutes(install);
     assert!(step * 60 >= 4 * (150 + 10) + 60, "{step}");
-    assert!(minutes(webkit) >= step + 3 + 2);
+    assert!(minutes(webkit) >= step + 6 + 2);
 }
 
 /// The install script with a `bun` that runs `body`, where `$n` is the try. Returns the exit
