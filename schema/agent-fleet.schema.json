@@ -7170,7 +7170,7 @@
           "type": "object"
         },
         {
-          "description": "One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.",
+          "description": "One failed run's red notice, dismissed by hand (#2586), written by `dismiss-red`.",
           "properties": {
             "data": {
               "$ref": "#/$defs/RedDismissed"

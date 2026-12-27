@@ -688,10 +688,7 @@ pub async fn read_gated(
     machine: &crate::fleet_config::MergeConfig,
     cache: &Cache,
 ) -> Result<Option<(String, Ci)>> {
-    let path = format!("repos/{repo}");
-    let branch =
-        crate::forge::github::text(bin, &["api", &path, "--jq", ".default_branch"]).await?;
-    let branch = branch.trim().to_string();
+    let branch = crate::forge::default_branch(bin, repo).await?;
     let mut ci = read(bin, repo, &branch, cache).await?;
     // #2254: a red night holds nothing, so only this reads them, not a merge.
     match night::read(bin, repo, &branch, cache).await {

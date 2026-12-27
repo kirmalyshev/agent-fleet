@@ -105,11 +105,17 @@ pub async fn workflow(gh: &str, repo: &str, id: u64) -> Result<(String, String)>
     github::workflow(gh, repo, id).await
 }
 
-/// Whether the forge answers for `repo` at all.
-/// The workflow's name, the conclusion and the event of run `id`.
+/// The workflow's name, the conclusion, the event and the branch of run `id`.
 pub async fn run_of(gh: &str, repo: &str, id: u64) -> Result<serde_json::Value> {
     github::run_of(gh, repo, id).await
 }
+
+/// The name of `repo`'s default branch.
+pub async fn default_branch(gh: &str, repo: &str) -> Result<String> {
+    github::default_branch(gh, repo).await
+}
+
+/// Whether the forge answers for `repo` at all.
 
 pub async fn answers_for(gh: &str, repo: &str) -> Result<()> {
     github::answers_for(gh, repo).await

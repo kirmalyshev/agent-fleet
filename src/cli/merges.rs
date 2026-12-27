@@ -128,8 +128,6 @@ fn review_post_outcome(
     ))
 }
 
-/// The state a merge checks its caller's unread tells against. With none it is refused: a brake
-/// told to the caller would go unseen.
 /// A reason is one line of a tell that every lead may get.
 const REASON_MAX: usize = 300;
 
@@ -161,8 +159,10 @@ pub(crate) async fn dismiss_red(ctx: &Ctx) -> Result<()> {
     {
         bail!("--reason takes one line of 1 to {REASON_MAX} characters");
     }
-    let found = forge::run_of(&forge::program(), repo, *run).await?;
-    dismissable(&found, workflow, *run)?;
+    let gh = forge::program();
+    let branch = forge::default_branch(&gh, repo).await?;
+    let found = forge::run_of(&gh, repo, *run).await?;
+    dismissable(&found, workflow, &branch, *run)?;
     let body = Known::RedDismissed(event::RedDismissed {
         repo: repo.clone(),
         workflow: workflow.clone(),
@@ -179,12 +179,19 @@ pub(crate) async fn dismiss_red(ctx: &Ctx) -> Result<()> {
 }
 
 /// Whether `found`, GitHub's answer for `run`, is a failed run the watch reads of `workflow`.
-fn dismissable(found: &serde_json::Value, workflow: &str, run: u64) -> Result<()> {
+fn dismissable(found: &serde_json::Value, workflow: &str, branch: &str, run: u64) -> Result<()> {
     let word = |key: &str| found[key].as_str().unwrap_or_default();
     if word("workflowName") != workflow {
         bail!(
             "run {run} is of the workflow {:?}, not {workflow:?}",
             word("workflowName")
+        );
+    }
+    // A side branch's run has a higher number than the red it would silence.
+    if word("headBranch") != branch {
+        bail!(
+            "run {run} is of the branch {:?}: the watch reads {branch:?}",
+            word("headBranch")
         );
     }
     if !red_main::failed(found) {
@@ -199,6 +206,8 @@ fn dismissable(found: &serde_json::Value, workflow: &str, run: u64) -> Result<()
     Ok(())
 }
 
+/// The state a merge checks its caller's unread tells against. With none it is refused: a brake
+/// told to the caller would go unseen.
 pub(crate) async fn brake_state(ctx: &Ctx) -> Result<State> {
     ctx.state().await.context(
         "merge refused: no state of the fleet, so nothing shows whether you have unread tells; run it again when the hub answers",
@@ -1105,17 +1114,22 @@ mod dismiss_tests {
 
     #[test]
     fn only_a_failed_run_of_that_workflow_from_a_push_or_a_schedule_is_dismissed() {
-        let run = |workflow: &str, conclusion: &str, event: &str| json!({"workflowName": workflow, "conclusion": conclusion, "event": event});
+        let run = |workflow: &str, conclusion: &str, event: &str| json!({"workflowName": workflow, "conclusion": conclusion, "event": event, "headBranch": "main"});
+        let mut side = run("ci", "failure", "push");
+        side["headBranch"] = "topic".into();
         for event in ["push", "schedule"] {
-            dismissable(&run("ci", "failure", event), "ci", 3).unwrap();
+            dismissable(&run("ci", "failure", event), "ci", "main", 3).unwrap();
         }
         for (found, says) in [
             (run("docs", "failure", "push"), "of the workflow \"docs\""),
             (run("ci", "success", "push"), "has not failed"),
             (run("ci", "", "push"), "has not failed"),
             (run("ci", "failure", "pull_request"), "started by"),
+            (side, "of the branch \"topic\""),
         ] {
-            let e = dismissable(&found, "ci", 3).unwrap_err().to_string();
+            let e = dismissable(&found, "ci", "main", 3)
+                .unwrap_err()
+                .to_string();
             assert!(e.contains(says), "{e}");
         }
     }
