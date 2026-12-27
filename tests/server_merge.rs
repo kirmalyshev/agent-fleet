@@ -510,3 +510,24 @@ fn a_commit_that_came_after_the_last_look_is_said_not_to_have_landed() {
         "{said}"
     );
 }
+
+/// GitLab builds the head, so its merge has to hold the head's files.
+#[test]
+fn a_merge_of_another_tree_is_not_pushed() {
+    let fleet = Fleet::on("gitlab");
+    let app = fleet.at().join("app");
+    let wrong = sh(
+        &app,
+        &format!(
+            "git commit-tree -p origin/base -p {} -m m 'origin/base^{{tree}}'",
+            fleet.head
+        ),
+    );
+    sh(
+        &app,
+        &format!("git push -qf origin {wrong}:refs/merge-requests/2/merge"),
+    );
+    let (ok, said) = fleet.merge();
+    assert!(!ok && said.contains("is not the head's"), "{said}");
+    assert!(!fleet.pushed(), "{said}");
+}

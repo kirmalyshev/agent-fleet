@@ -112,9 +112,16 @@ async fn preview(
             }
             // A squash, a rebase or a fast-forward: no wait changes that.
             if let [_] = parents[..] {
+                let set = match server {
+                    Server::OneDev(_) => {
+                        " Set the strategy to Create Merge Commit (for new pull requests: the project's settings, Pull Request, Default Merge Strategy), or"
+                    }
+                    Server::GitLab(_) => " Or",
+                };
                 bail!(
-                    "#{n}: the server's preview of the merge is one commit with one parent: the pull request's merge strategy is {}, and on OneDev the fleet merges only with a merge commit. Set the strategy to Create Merge Commit (for new pull requests: the project's settings, Pull Request, Default Merge Strategy), or a person merges it at {}",
+                    "#{n}: the server's preview of the merge is one commit with one parent: its merge strategy is {}, and on {} the fleet merges only with a merge commit.{set} a person merges it at {}",
                     found.strategy,
+                    server.forge(),
                     crate::forge::pr_url(a.repo, n)
                 );
             }
@@ -203,6 +210,26 @@ fn refspec(commit: &str, branch: &str) -> Result<String> {
         bail!("{branch:?} is no branch name, so nothing is pushed");
     }
     Ok(format!("{commit}:refs/heads/{branch}"))
+}
+
+/// Whether `head` holds the commit `base`. Git says no with exit code 1; anything else is a
+/// failure, said in its words.
+async fn holds(co: &Path, base: &str, head: &str) -> Result<bool> {
+    let mut cmd = tokio::process::Command::new("git");
+    scrub_git_env(&mut cmd);
+    cmd.arg("-C")
+        .arg(co)
+        .args(["merge-base", "--is-ancestor", base, head]);
+    let out = cmd.output().await.context("git merge-base")?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => bail!(
+            "git merge-base in {}: {}",
+            co.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
 }
 
 /// `git push` of that one refspec. It runs in a person's checkout, with the token in its
@@ -294,17 +321,26 @@ pub(super) async fn run(
     fetch(&co, &found.base, &[&server.pr_ref(n)]).await?;
     let tip = server.tip(found.project, &found.base).await?;
     // Where only the head is built, it has to hold the base: then its tree is what lands.
-    if !server.builds_the_preview()
-        && git(&co, &["merge-base", "--is-ancestor", &tip, &found.head])
-            .await
-            .is_err()
-    {
+    if !server.builds_the_preview() && !holds(&co, &tip, &found.head).await? {
         bail!(
             "#{n}: the branch is behind {}: its pipeline did not build what would land. Bring the base into the branch and run it again",
             found.base
         );
     }
     let merge = preview(a, server, &co, &found, &tip).await?;
+    // The head's builds stand for what lands only if the server's merge has the head's tree.
+    if !server.builds_the_preview() {
+        let tree = async |commit: &str| {
+            git(&co, &["rev-parse", &format!("{commit}^{{tree}}")])
+                .await
+                .map_err(|e| anyhow!("git rev-parse {commit}: {e}"))
+        };
+        if tree(&merge).await? != tree(&found.head).await? {
+            bail!(
+                "#{n}: the tree of the server's merge is not the head's, so its pipeline did not build what would land"
+            );
+        }
+    }
     let (head, base, source) = (found.head, found.base, found.source);
     let built = match server.builds_the_preview() {
         true => merge.clone(),
