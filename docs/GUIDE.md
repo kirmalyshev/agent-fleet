@@ -592,6 +592,14 @@ argv only, no shell, 15-minute limit — and reports each exit status and the GB
 `sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging
 command is one deduplicated BLOCKED tell, not retried inside the sweep.
 
+Below the disk floor the host does not wait for a script: it deletes build output, compiler
+caches and retired agents' scratch, and on a Mac, while still short, these caches of tools,
+which fill again by themselves: CocoaPods, Homebrew downloads, Yarn, Go build, node-gyp,
+SwiftPM, pip, pnpm, pre-commit, npm, the Simulator's caches and Xcode's ModuleCache. Each only
+at its default place, and only while nothing has a file in it open. It takes no browser, model
+or simulator device. A script has no need to ask a person to free these by hand. What is still
+kept goes to the coordinator, unique work first.
+
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
 there.

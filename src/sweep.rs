@@ -3037,6 +3037,8 @@ pub enum Regen {
     Build,
     /// A retired agent's scratch dir; the processes it leaked there are stopped first.
     Retired,
+    /// A tool's cache (`Facts::tool_caches`), taken last: it costs a download to fill again.
+    Download,
 }
 
 /// One floor-pass candidate; candidates sort by class, then oldest first.
@@ -3152,6 +3154,44 @@ pub fn build_caches() -> Vec<PathBuf> {
             h.join(".ccache"),
             h.join("Library/Developer/Xcode/DerivedData"),
         ])
+        .collect()
+}
+
+/// This machine's tool caches the floor pass may delete (#2473), where they are by default.
+pub fn tool_caches() -> Vec<PathBuf> {
+    // A test's sweep never empties the real caches.
+    if cfg!(test) {
+        return Vec::new();
+    }
+    let Some(b) = directories::BaseDirs::new() else {
+        return Vec::new();
+    };
+    crate::platform::FACTS
+        .tool_caches
+        .iter()
+        .map(|c| b.home_dir().join(c))
+        .collect()
+}
+
+/// The floor pass's candidates among `caches`: each that is a real directory (a link to another
+/// disk is a person's arrangement), and what a removal of it that failed half way left.
+pub fn cache_candidates(caches: &[PathBuf]) -> Vec<Regenerable> {
+    let aside = |p: &PathBuf| {
+        let name = p.file_name()?.to_str()?;
+        Some(p.with_file_name(format!(".{name}.agent-fleet-removing")))
+    };
+    caches
+        .iter()
+        .flat_map(|p| [Some(p.clone()), aside(p)])
+        .flatten()
+        .filter_map(|path| {
+            let m = std::fs::symlink_metadata(&path).ok()?;
+            m.is_dir().then(|| Regenerable {
+                class: Regen::Download,
+                mtime: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                path,
+            })
+        })
         .collect()
 }
 
@@ -3304,6 +3344,7 @@ pub async fn relieve(
                 let kind = match c.class {
                     Regen::Build => crate::cleared::BUILD_OUTPUT,
                     Regen::Retired => crate::cleared::TEMPORARY,
+                    Regen::Download => crate::cleared::CACHES,
                 };
                 rep.cleared.add(None, kind, f.bytes);
                 rep.removed
@@ -3317,8 +3358,9 @@ pub async fn relieve(
 }
 
 /// The one decision card (#577) a host sends when it is still under the floor once every
-/// regenerable thing is gone: what is left, largest first, with sizes, for one ask. `None`
-/// when nothing is short.
+/// regenerable thing is gone: what is left, with sizes, for one ask: unique work, which only a
+/// person may decide on, before the rest (#2473), each largest first. `None` when nothing is
+/// short.
 pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<String> {
     if short.is_empty() {
         return None;
@@ -3331,15 +3373,25 @@ pub fn floor_card(short: &[String], kept: &[(String, u64, Keep)]) -> Option<Stri
             short.join("; ")
         ));
     }
+    let other = |w: &Keep| w.class() != Class::Work;
     let mut k: Vec<_> = kept.iter().collect();
-    k.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    k.sort_by(|a, b| (other(&a.2), b.1, &a.0).cmp(&(other(&b.2), a.1, &b.0)));
     let mut t = format!(
         "DECIDE disk floor: still short after every regenerable thing was removed ({}). \
-         What is left holds work that exists nowhere else, or is in use; raise ONE ask with \
-         these sizes where measured:",
+         Raise ONE ask with these sizes where measured; only the unique work is a person's \
+         to decide:",
         short.join("; ")
     );
+    let mut section = None;
     for (p, b, w) in k {
+        if section != Some(other(w)) {
+            section = Some(other(w));
+            t.push_str(if other(w) {
+                "\nKept for another reason (in use, or not proved safe):"
+            } else {
+                "\nUnique work (not pushed, not merged or not committed):"
+            });
+        }
         if *b == 0 {
             t.push_str(&format!("\n{p} (size not measured): {w}"));
         } else {
@@ -7079,12 +7131,59 @@ mod tests {
         assert!(c.contains("/home: 1.2 GB free"), "{c}");
         let b = c.find("/w/b (3.0 GB)").unwrap();
         let a = c.find("/w/a (1.0 GB): 2 commits on no remote").unwrap();
-        assert!(b < a, "{c}");
+        // #2473: the smaller unique work comes before what is kept for another reason.
+        let unique = c.find("Unique work (").unwrap();
+        let other = c.find("Kept for another reason").unwrap();
+        assert!(unique < a && a < other && other < b, "{c}");
         assert!(
             c.contains("/w/c (size not measured): down only 4m"),
             "an unmeasured quiet keep is not a false 0.0 GB: {c}"
         );
         assert!(!c.contains("/w/c (0.0 GB)"), "{c}");
+    }
+
+    /// #2473: the tool caches go after build output and retired scratch, each whole.
+    #[tokio::test]
+    async fn the_floor_takes_tool_caches_last_and_no_link_to_one() {
+        let root = tmp("t2473");
+        let (pip, npm) = (root.join("pip"), root.join("npm/_cacache"));
+        std::fs::create_dir_all(&pip).unwrap();
+        std::fs::write(pip.join("wheel"), [1; 10]).unwrap();
+        ancient(&pip);
+        std::fs::create_dir_all(root.join("npm/._cacache.agent-fleet-removing")).unwrap();
+        std::fs::create_dir_all(&npm).unwrap();
+        let moved = root.join("elsewhere");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::os::unix::fs::symlink(&moved, root.join("go-build")).unwrap();
+        let build = root.join("cache/a-target");
+        std::fs::create_dir_all(&build).unwrap();
+
+        let caches = [
+            pip.clone(),
+            npm.clone(),
+            root.join("go-build"),
+            root.join("no"),
+        ];
+        let mut cands = cache_candidates(&caches);
+        assert_eq!(cands.len(), 3, "{cands:?}");
+        cands.extend(floor_candidates(Some(&root.join("cache")), None, &[], &[]));
+        cands.sort();
+        assert_eq!(cands[0].path, build, "a cache is taken after build output");
+
+        let mut rep = Report::default();
+        let probe: Prober = |_| {
+            Box::pin(async {
+                Ok(Probe {
+                    holders: vec![],
+                    unseen: vec![],
+                })
+            })
+        };
+        relieve(cands, 1, |_| Some(0), probe, |_| {}, |_| None, &mut rep).await;
+        assert!(!pip.exists() && !npm.exists(), "{rep:?}");
+        assert!(!root.join("npm/._cacache.agent-fleet-removing").exists());
+        assert!(moved.exists() && root.join("go-build").exists(), "{rep:?}");
+        assert!(rep.kept.is_empty(), "{rep:?}");
     }
 
     /// #614: a holder that started after its agent went away is a person's, not a leak.

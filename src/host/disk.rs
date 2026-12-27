@@ -1248,12 +1248,13 @@ impl Host {
             let floor = !job.floor_short.is_empty();
             if floor {
                 let base = crate::tmpdir::base();
-                let cands = crate::sweep::floor_candidates(
+                let mut cands = crate::sweep::floor_candidates(
                     cache.as_deref(),
                     base.as_deref(),
                     &job.retired_tmp,
                     &crate::sweep::build_caches(),
                 );
+                cands.extend(crate::sweep::cache_candidates(&crate::sweep::tool_caches()));
                 // A filesystem under twice the line is never short (`short_filesystems`): no
                 // sweep could lift it, so nothing on it goes.
                 let fs = |p: &Path| {

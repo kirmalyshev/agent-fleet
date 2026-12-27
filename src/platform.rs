@@ -116,6 +116,10 @@ pub(crate) struct Facts {
     pub opener: &'static str,
     /// The user's cache folder, under the home directory.
     pub caches: &'static str,
+    /// Caches under the home directory that the disk floor may delete whole (#2473): each tool
+    /// fetches or builds its own again with no command run for it. Not browsers, models or
+    /// anything a person installs by hand.
+    pub tool_caches: &'static [&'static str],
     /// Every path `/tmp` may go by.
     pub tmp: &'static [&'static str],
     /// Whether `$TMPDIR` is a folder that other apps keep files in for days (macOS's
