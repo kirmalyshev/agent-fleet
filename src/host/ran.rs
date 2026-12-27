@@ -97,6 +97,12 @@ impl Host {
             tick.tick().await;
             self.note_who_runs(Instant::now()).await;
             self.comeback_due(chrono::Utc::now()).await;
+            // A start takes minutes: the looks go on beside it.
+            let host = self.clone();
+            tokio::spawn(async move {
+                host.comeback_step(crate::heavy::measure, chrono::Utc::now())
+                    .await;
+            });
         }
     }
 
