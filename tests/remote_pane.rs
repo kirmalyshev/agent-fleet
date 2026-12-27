@@ -412,6 +412,34 @@ async fn view(fleet: &Fleet) -> Socket {
     tokio_tungstenite::connect_async(request).await.unwrap().0
 }
 
+/// A view of the far pane up to the first message `wanted`, and what came until then. Opened
+/// again as the page does while the far host dials in again (#2688): `gone` without `final`.
+async fn view_until(fleet: &Fleet, wanted: impl Fn(&Value) -> bool) -> (Socket, Vec<Value>) {
+    const TRIES: u32 = 120;
+    let mut last = Value::Null;
+    for _ in 0..TRIES {
+        let mut v = view(fleet).await;
+        let mut said = Vec::new();
+        while let Some(message) = next(&mut v).await {
+            if message["type"] == "gone" {
+                assert!(message["final"].is_null(), "{message}");
+                last = message;
+                break;
+            }
+            let is = wanted(&message);
+            said.push(message);
+            if is {
+                return (v, said);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!(
+        "no view in {TRIES} tries, the last end: {last}{}",
+        fleet.logs()
+    );
+}
+
 /// The next message of the hub's; `None` once it closed.
 async fn next(socket: &mut Socket) -> Option<Value> {
     loop {
@@ -815,9 +843,10 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     };
     // A view that types: the second `machine`, before the first frame.
     let typed_view = async || {
-        let mut v = view(&fleet).await;
-        assert_eq!(message(&mut v, "machine").await["typing"], false);
-        assert_eq!(message(&mut v, "machine").await["typing"], true);
+        let types = |m: &Value| m["type"] == "machine" && m["typing"] == true;
+        let (mut v, said) = view_until(&fleet, types).await;
+        let first = said.iter().find(|m| m["type"] == "machine").unwrap();
+        assert_eq!(first["typing"], false);
         // Any frame: what was typed has written over the pane's first words.
         beaten(&mut v).await;
         v
@@ -907,10 +936,14 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     // The host looks each second; a loaded machine takes its time over the rest.
     eprintln!("the view ended {:?} after the word went", asked.elapsed());
     assert!(asked.elapsed() < Duration::from_secs(20), "{end}");
-    let mut read = view(&fleet).await;
-    message(&mut read, "answers").await;
-    let first = next(&mut read).await.unwrap();
-    assert_eq!(first["type"], "terminal.frame", "{first}");
+    let framed = |m: &Value| m["type"] == "terminal.frame";
+    let (mut read, said) = view_until(&fleet, framed).await;
+    let kinds: Vec<_> = said.iter().map(|m| m["type"].clone()).collect();
+    assert_eq!(
+        kinds[kinds.len() - 2..],
+        ["answers", "terminal.frame"],
+        "{kinds:?}"
+    );
     say(
         &mut read,
         json!({"type": "text", "text": "while-reading\r", "n": 7}),
