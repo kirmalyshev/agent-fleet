@@ -1115,8 +1115,8 @@ fn want(
     } else {
         brief
     };
-    let brief = match crate::forge::onedev_of(slug) {
-        Some(_) => format!("{brief}\n\n{}", crate::brief::onedev(slug)),
+    let brief = match crate::forge::remote_of(slug) {
+        Some(server) => format!("{brief}\n\n{}", crate::brief::server(slug, &server)),
         None => brief,
     };
     // The evidence command is protocol, not house style: even a repository's custom
