@@ -1795,16 +1795,27 @@ async fn write_reject(
 
 /// The unanswered spawns of this host and session whose agent is up, which `select` passes
 /// over: one an earlier run started (its answer was lost), and one no run recorded a start of,
-/// which is otherwise nobody's for ever (#2437).
-fn adoptable(state: &State, host: &str, session: &str, run: &str) -> Vec<String> {
+/// which is otherwise nobody's for ever (#2437). One this process ran (`seen`, or started by
+/// `run`) may still have its start and answer unfolded, or lost: it is taken only once older
+/// than `REQUEST_MAX_AGE`. `serve` awaits each spawn it runs, so none is then on its way.
+fn adoptable(
+    state: &State,
+    host: &str,
+    session: &str,
+    run: &str,
+    seen: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> Vec<String> {
     state
         .spawns
         .iter()
-        .filter(|(_, sp)| {
+        .filter(|(id, sp)| {
+            let own = seen.contains(*id) || sp.start().is_some_and(|started| started.run == run);
+            let since = sp.start().map_or(sp.since, |started| started.at);
             sp.request.host == host
                 && sp.request.session == session
                 && sp.result().is_none()
-                && sp.start().is_none_or(|started| started.run != run)
+                && (!own || now - since > REQUEST_MAX_AGE)
                 && state.agents.contains_key(&sp.request.agent)
         })
         .map(|(id, _)| id.clone())
@@ -1940,7 +1951,9 @@ async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events:
     let over = Utc::now() - since > REQUEST_MAX_AGE;
     let unproven = |missing: &str| match start {
         Some(_) => {
-            "host restarted: the agent is up, but its brief, pane or worktree is unproven".into()
+            "the start was never answered: the agent is up, but its brief, pane or worktree is \
+             unproven"
+                .into()
         }
         None => format!("no host recorded a start of this request: {missing}"),
     };
@@ -2837,7 +2850,8 @@ pub(crate) async fn serve(host: &Arc<Host>, state: &State, events: &[Event], see
             reject(host, &id, sp, SPAWN_EXPIRED, state).await;
         }
     }
-    for id in adoptable(state, &host.cfg.host, &host.cfg.session, &seen.run) {
+    let (me, session) = (&host.cfg.host, &host.cfg.session);
+    for id in adoptable(state, me, session, &seen.run, &seen.ids, Utc::now()) {
         if let Some(sp) = state.spawns.get(&id) {
             adopt_started(host, &id, sp, state, events).await;
         }
@@ -10041,22 +10055,19 @@ profile = "devin"
         let mut up = live_agent();
         up.pane = Some("w:9".into());
         s.agents.insert("agent:h/s/dv-7".into(), up);
-        assert_eq!(
-            adoptable(&s, "h", "s", "new-run"),
-            std::slice::from_ref(&ev.id)
-        );
+        assert_eq!(taken(&s, "h", "s", "new-run"), std::slice::from_ref(&ev.id));
         assert!(
-            adoptable(&s, "h", "s", "old-run").is_empty(),
+            taken(&s, "h", "s", "old-run").is_empty(),
             "this process's own start is still executing: adoption must not answer it early"
         );
-        assert!(adoptable(&s, "other", "s", "new-run").is_empty());
-        assert!(adoptable(&s, "h", "other", "new-run").is_empty());
+        assert!(taken(&s, "other", "s", "new-run").is_empty());
+        assert!(taken(&s, "h", "other", "new-run").is_empty());
         let mut seen = HashSet::new();
         let rejects = Rejects::default();
         let (_, _, lost, _) = select(&s, "h", "s", "new-run", &mut seen, &rejects, Utc::now());
         assert!(lost.is_empty(), "an up agent is proof the start finished");
         s.agents.remove("agent:h/s/dv-7");
-        assert!(adoptable(&s, "h", "s", "new-run").is_empty());
+        assert!(taken(&s, "h", "s", "new-run").is_empty());
     }
 
     /// `spawn_of(r)` started by an old run `ago` minutes back, and the log that shows its agent
@@ -10181,6 +10192,28 @@ profile = "devin"
         }
     }
 
+    /// What a process that ran none of the spawns takes, now.
+    fn taken(state: &State, host: &str, session: &str, run: &str) -> Vec<String> {
+        adoptable(state, host, session, run, &HashSet::new(), Utc::now())
+    }
+
+    /// With the hub away its own start and answer lie in the spool, and an answer may be lost:
+    /// what this process ran is taken only once nothing of it can be on its way.
+    #[test]
+    fn a_spawn_this_process_ran_is_adopted_only_once_it_is_old() {
+        let (sp, mut state, _) = unstarted("/t", 0, 0);
+        let ran: HashSet<String> = ["req1".to_string()].into();
+        let after = |m| sp.since + chrono::Duration::minutes(m);
+        let take = |state: &State, seen, now| adoptable(state, "h", "s", "run", seen, now);
+        assert!(take(&state, &ran, after(5)).is_empty());
+        assert_eq!(take(&state, &ran, after(16)), ["req1"]);
+        let started = state.spawns.get_mut("req1").unwrap();
+        started.set_start_for_test("run", sp.since);
+        let none = HashSet::new();
+        assert!(take(&state, &none, after(5)).is_empty());
+        assert_eq!(take(&state, &none, after(16)), ["req1"]);
+    }
+
     /// A borrowed request `ago` minutes old that no run recorded a start of, the agent of its
     /// name up in `pane` since now, or since `born` minutes ago, and seen working.
     fn unstarted(tree: &str, ago: i64, born: i64) -> (Spawn, State, Vec<Event>) {
@@ -10212,7 +10245,7 @@ profile = "devin"
         std::fs::create_dir(&wt).unwrap();
         let wt = crate::scan::real(wt.to_str().unwrap());
         let (sp, state, events) = unstarted(&wt, 210, 200);
-        assert_eq!(adoptable(&state, "h", "s", "run"), ["req1"]);
+        assert_eq!(taken(&state, "h", "s", "run"), ["req1"]);
         let (host, _stub) = run_hubbed(dir.path(), &[("agent.get", vec![in_pane(&wt)])]).await;
         assert!(adopt_started(&host, "req1", &sp, &state, &events).await);
         let got = result(&host).unwrap();

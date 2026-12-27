@@ -3411,7 +3411,6 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
             }
             pane => pane,
         };
-        let up = h.state.agents.contains_key(&sp.request.agent);
         let step = pane_step(up, pane.as_deref(), h.sock.as_ref())
             .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
         let mut stopped = Vec::new();
