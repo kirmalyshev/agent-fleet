@@ -284,6 +284,9 @@ pub struct Tmux {
     /// Test: how much longer a read of the process table takes.
     #[cfg(test)]
     pub(crate) slow_table: AtomicU64,
+    /// How many processes of the last list had their arguments read.
+    #[cfg(test)]
+    args_read: AtomicU64,
     /// The server's name (`tmux -L`).
     socket: String,
     /// Where `setup --service` puts the unit of that server. With one there, only it starts
@@ -330,6 +333,8 @@ impl Tmux {
             after_rows: AtomicU64::new(0),
             #[cfg(test)]
             slow_table: AtomicU64::new(0),
+            #[cfg(test)]
+            args_read: AtomicU64::new(0),
             feed: OnceLock::new(),
         })
     }
@@ -551,9 +556,16 @@ impl Tmux {
             self.after_rows.load(Ordering::Relaxed),
         ))
         .await;
-        let t = tokio::task::spawn_blocking(crate::kill::table)
+        // Only who runs under whom, by name: `kill::table` also reads arguments and services,
+        // one `ps` for each `agent-fleet` process, at every list (#2529).
+        let t = tokio::task::spawn_blocking(crate::kill::names)
             .await
             .context("ps")??;
+        #[cfg(test)]
+        self.args_read.store(
+            t.values().filter(|p| p.args.is_some()).count() as u64,
+            Ordering::Relaxed,
+        );
         #[cfg(test)]
         tokio::time::sleep(Duration::from_millis(
             self.slow_table.load(Ordering::Relaxed),
@@ -1545,6 +1557,27 @@ mod tests {
         let fake = dir.join("claude");
         std::fs::copy(sh, &fake).unwrap();
         fake.to_string_lossy().into_owned()
+    }
+
+    /// A list asks for the arguments of no process, also with an `agent-fleet` one running.
+    #[tokio::test]
+    async fn a_list_of_panes_reads_no_process_arguments() {
+        let Some(srv) = Server::start() else { return };
+        srv.tmux(&["new-session", "-d", "-s", "fleet", "sleep 600"]);
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("agent-fleet");
+        std::os::unix::fs::symlink("/bin/sleep", &named).unwrap();
+        let mut child = std::process::Command::new(&named)
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let seen = crate::kill::names().unwrap();
+        let listed = srv.tmux.panes().await;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(seen[&child.id()].name, "agent-fleet");
+        assert!(!listed.unwrap().is_empty());
+        assert_eq!(srv.tmux.args_read.load(Ordering::Relaxed), 0);
     }
 
     /// A pane that ends between the list and the process table is not one its agent left: that
