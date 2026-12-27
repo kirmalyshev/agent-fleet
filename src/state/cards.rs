@@ -227,6 +227,7 @@ mod tests {
             s.apply(&up_ev(a));
         }
         s.apply(&role(ROOT, Level::RootCoordinator));
+        s.apply(&role(DEV, Level::ImplementationLead));
         (s, Utc::now() + chrono::Duration::minutes(1))
     }
 
@@ -267,6 +268,7 @@ mod tests {
         let mut close = agent_ev(Known::AskWithdrawn(AskWithdrawn {
             reason: "stale".into(),
             answer: None,
+            standing: None,
         }));
         close.actor.id = DEV.into();
         close.re = Some(id.clone());

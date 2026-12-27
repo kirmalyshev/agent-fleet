@@ -328,7 +328,7 @@ fn open_cards(s: &State, me: &str) -> Option<String> {
         .iter()
         .filter_map(|(id, a)| match a {
             crate::state::AskState::Open(a)
-                if a.addressee.is_none() && s.current(&a.by) == s.current(me) =>
+                if s.asked_of(a).is_none() && s.current(&a.by) == s.current(me) =>
             {
                 Some(format!("{id} \"{}\"", a.question))
             }

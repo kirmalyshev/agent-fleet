@@ -147,6 +147,7 @@ fn chat_answer(answer: &str) -> Known {
     Known::AskWithdrawn(AskWithdrawn {
         reason: "said in chat".into(),
         answer: Some(answer.into()),
+        standing: None,
     })
 }
 
@@ -158,6 +159,7 @@ fn note(words: &str) -> DecisionNoted {
         said: "chat".into(),
         corrects: None,
         changes: None,
+        standing: None,
     }
 }
 

@@ -2008,10 +2008,7 @@ pub fn holds_of<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = AgentHold
         .filter(move |(_, t)| t.owner() == Some(id) && !t.state().is_terminal());
     tasks
         .flat_map(move |(tid, t)| {
-            let blockers = s
-                .blockers
-                .iter()
-                .filter(move |(_, b)| b.task.as_deref() == Some(tid) && !s.blocker_answered(id, b));
+            let blockers = s.holding(tid);
             let deps = t
                 .blocked_by
                 .iter()

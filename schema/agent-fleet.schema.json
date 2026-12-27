@@ -739,6 +739,13 @@
             "reason": {
               "description": "Why the ask no longer needs an answer.",
               "type": "string"
+            },
+            "standing": {
+              "description": "Whether `answer` holds from now on, or answered one case (#2584); absent: not said. Read now,\nwritten once every host reads it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1111,6 +1118,13 @@
             "said": {
               "description": "`chat`, or the id of the Start new text.",
               "type": "string"
+            },
+            "standing": {
+              "description": "Whether it holds from now on, or answered one case (#2584); absent: not said. Read now,\nwritten once every host reads it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "words": {
               "type": "string"
@@ -2359,6 +2373,25 @@
           ],
           "type": "object"
         },
+        "JournalNoted": {
+          "additionalProperties": false,
+          "description": "One line of the journal (#2656): read off the log, never folded, and it rings nobody.",
+          "properties": {
+            "goal": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "type": "object"
+        },
         "KillRefused": {
           "additionalProperties": false,
           "description": "`agent-fleet kill` refused to signal `pid` on `host`.",
@@ -3024,7 +3057,7 @@
                   "type": "null"
                 }
               ],
-              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
+              "title": "2573: the PR's title, from the listing the writer reads."
             }
           },
           "required": [
@@ -4588,6 +4621,20 @@
           "required": [
             "title"
           ],
+          "type": "object"
+        },
+        "TaskDue": {
+          "additionalProperties": false,
+          "description": "When the envelope's task is due (#2656); none: no longer. Written with a zone, any one, and\nkept in UTC.",
+          "properties": {
+            "due": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           "type": "object"
         },
         "TaskGoalSet": {
@@ -7309,6 +7356,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/TaskDue"
+            },
+            "type": {
+              "const": "task.due",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/JournalNoted"
+            },
+            "type": {
+              "const": "journal.noted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/AnswerMarked"
             },
             "type": {
@@ -7339,7 +7418,7 @@
           "type": "object"
         },
         {
-          "description": "One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.",
+          "description": "One failed run's red notice, dismissed by hand (#2586), written by `dismiss-red`.",
           "properties": {
             "data": {
               "$ref": "#/$defs/RedDismissed"
@@ -8677,6 +8756,33 @@
             "run",
             "by",
             "reason"
+          ],
+          "type": "object"
+        },
+        "Due": {
+          "description": "A due time, the `task.due` that set it, and whom it has rung.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "rung": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Rung"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "set": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "at",
+            "set"
           ],
           "type": "object"
         },
@@ -12278,7 +12384,7 @@
                   "type": "null"
                 }
               ],
-              "title": "2573: the PR's title. No writer sets it yet (wire rule, step 1)."
+              "title": "2573: the PR's title, from the listing the writer reads."
             }
           },
           "required": [
@@ -14005,6 +14111,29 @@
             }
           ]
         },
+        "Rung": {
+          "description": "The newest day past due that was rung for, and who heard it then.",
+          "properties": {
+            "day": {
+              "description": "Whole days of 24 hours past the due time.",
+              "format": "int64",
+              "type": "integer"
+            },
+            "heard": {
+              "description": "`<recipient> <assignment>` of each ring of that day.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array",
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "day",
+            "heard"
+          ],
+          "type": "object"
+        },
         "Said": {
           "properties": {
             "at": {
@@ -14781,6 +14910,17 @@
                 "null"
               ]
             },
+            "due": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Due"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "When it is due (#2656). It outlives the task's end: a reopened one is due as before."
+            },
             "expect": {
               "anyOf": [
                 {
@@ -14811,6 +14951,13 @@
               "type": "array"
             },
             "lead": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "let_go": {
+              "description": "The assignment a `task.unassigned` ended, for as long as it is the newest: an owner\nthat gave the task up, not one that only went down.",
               "type": [
                 "string",
                 "null"
@@ -16389,6 +16536,14 @@
             "waits": []
           },
           "description": "What waits on each lead, and where its reports' trees change files (#2009)."
+        },
+        "lead_told": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "description": "The part of `told` from the agent's own lead chain, or the coordinator where it has no\nlead: what answers a question it put to its lead (#2714).",
+          "type": "object"
         },
         "left_pane": {
           "additionalProperties": {

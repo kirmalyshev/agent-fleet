@@ -101,6 +101,9 @@ at="setting up a fleet with $old"
 git init -q "$dir/repo"
 git -C "$dir/repo" -c user.name=a -c user.email=a@example.invalid commit -q --allow-empty -m one
 git -C "$dir/repo" remote add origin https://github.com/o/r.git
+# The person's yes to claude about this folder, as claude writes it down: without it `setup` stops
+# for the person (#2495).
+printf '{"projects":{"%s":{"hasTrustDialogAccepted":true}}}' "$dir/repo" >"$dir/home/.claude.json"
 run agent-fleet setup --repo o/r --checkout "$dir/repo" --program claude --port 7719
 hub=$(pgrep -f 'agent-fleet hub --listen 127.0.0.1:7719')
 host=$(pgrep -f 'agent-fleet host --session default')

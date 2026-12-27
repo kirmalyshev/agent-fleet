@@ -128,6 +128,99 @@ fn review_post_outcome(
     ))
 }
 
+/// A reason is one line of a tell that every lead may get.
+const REASON_MAX: usize = 300;
+
+/// `dismiss-red`: what the fold would drop in silence is refused here, and GitHub is asked that
+/// the run is a failed one of that workflow, since a number typed too high would keep the
+/// workflow quiet for good.
+pub(crate) async fn dismiss_red(ctx: &Ctx) -> Result<()> {
+    let Cmd::DismissRed {
+        repo,
+        workflow,
+        run,
+        reason,
+    } = &ctx.cli.cmd
+    else {
+        unreachable!()
+    };
+    let me = ctx.me().await?;
+    let state = ctx.client()?.state().await.map_err(|e| {
+        anyhow::anyhow!("hub unreachable ({e}); a dismissal is refused, not spooled")
+    })?;
+    if !state.may_dismiss(&me.id, repo) {
+        bail!(
+            "{} may not dismiss a red of {repo}: ask its lead or the coordinator",
+            me.id
+        );
+    }
+    let reason = reason.trim();
+    if reason.is_empty() || reason.chars().count() > REASON_MAX || reason.contains(char::is_control)
+    {
+        bail!("--reason takes one line of 1 to {REASON_MAX} characters");
+    }
+    let gh = forge::program();
+    let branch = forge::default_branch(&gh, repo).await?;
+    let found = forge::run_of(&gh, repo, *run).await?;
+    dismissable(&found, workflow, &branch, *run)?;
+    let body = Known::RedDismissed(event::RedDismissed {
+        repo: repo.clone(),
+        workflow: workflow.clone(),
+        run: *run,
+        reason: reason.to_string(),
+    });
+    let id = ctx
+        .write_unspooled(&Envelope::new(me, &ctx.cli.project, body))
+        .await?;
+    println!(
+        "red.dismissed {id}: the next tick drops the notice of {workflow} up to run {run}; a newer failure is told again"
+    );
+    Ok(())
+}
+
+/// Whether `found`, GitHub's answer for `run`, is a failed run the watch reads of `workflow`.
+fn dismissable(found: &serde_json::Value, workflow: &str, branch: &str, run: u64) -> Result<()> {
+    let word = |key: &str| found[key].as_str().unwrap_or_default();
+    if word("workflowName") != workflow {
+        bail!(
+            "run {run} is of the workflow {:?}, not {workflow:?}",
+            word("workflowName")
+        );
+    }
+    // A side branch's run has a higher number than the red it would silence.
+    if word("headBranch") != branch {
+        bail!(
+            "run {run} is of the branch {:?}: the watch reads {branch:?}",
+            word("headBranch")
+        );
+    }
+    if !red_main::failed(found) {
+        bail!("run {run} has not failed ({:?})", word("conclusion"));
+    }
+    if !matches!(word("event"), "push" | "schedule") {
+        bail!(
+            "run {run} was started by {:?}: the watch reads pushes and scheduled runs",
+            word("event")
+        );
+    }
+    Ok(())
+}
+
+/// The batch's rebuild of a PR left behind. A hub that does not answer is said and no more: what
+/// has merged stays a merge that went through.
+async fn rebuild(
+    setup: &merge::stack::Setup<'_>,
+    next: &[merge::stack::Candidate],
+    say: &(dyn Fn(String) + Sync),
+) {
+    // The hub's own answer, never the local replica: a READY taken back or a STOP since must be
+    // seen.
+    match (setup.hub_now)().await {
+        Some(state) => merge::stack::rebuild_next(setup, &state, next, say).await,
+        None => say("nothing rebuilt: the hub did not answer".into()),
+    }
+}
+
 /// The state a merge checks its caller's unread tells against. With none it is refused: a brake
 /// told to the caller would go unseen.
 pub(crate) async fn brake_state(ctx: &Ctx) -> Result<State> {
@@ -403,6 +496,25 @@ pub(crate) async fn review_posted(ctx: &Ctx) -> Result<()> {
 
 const HUB_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// `merge::Ask::hub_now` of a merge or batch run here: the hub's own state, waited for while it
+/// restarts, as it does when an update is installed beside the gate (#2374).
+fn hub_now(
+    client: Option<client::Client>,
+) -> impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>> + Send + Sync
+{
+    move || {
+        let client = client.clone();
+        Box::pin(async move {
+            let client = client?;
+            let say = |l: String| eprintln!("{l}");
+            let read = || client.state();
+            merge::stack::when_up(merge::stack::HUB_WAIT, HUB_PAUSE, &say, read)
+                .await
+                .ok()
+        })
+    }
+}
+
 /// The hub as a batch's runner reads and writes it.
 struct BatchHub<'a>(&'a Ctx);
 
@@ -440,21 +552,7 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
     let checkout = crate::retire::checkout_for(repo, served.remove(repo), None)?;
     let co = || Ok(checkout.clone());
     let caller = ctx.me().await?.id;
-    let hub_now = {
-        let client = ctx.client().ok();
-        move || {
-            let client = client.clone();
-            Box::pin(async move {
-                let client = client?;
-                let say = |l: String| eprintln!("{l}");
-                let read = || client.state();
-                merge::stack::when_up(merge::stack::HUB_WAIT, HUB_PAUSE, &say, read)
-                    .await
-                    .ok()
-            })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>>
-        }
-    };
+    let hub_now = hub_now(ctx.client().ok());
     let setup = merge::stack::Setup {
         gh: &gh,
         repo,
@@ -468,7 +566,11 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
     };
     let say = |l: String| eprintln!("{l}");
     let state = brake_state(ctx).await?;
-    let members = merge::stack::gather(&setup, &state, only, max, &say).await?;
+    let merge::stack::Gathered {
+        members,
+        next,
+        after,
+    } = merge::stack::gather(&setup, &state, only, max, &say).await?;
     let listed: Vec<String> = members
         .iter()
         .map(|m| format!("#{} {}", m.pr, m.sha))
@@ -477,10 +579,19 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
     if dry_run {
         return Ok(());
     }
+    if after.is_none() && !next.is_empty() {
+        rebuild(&setup, &next, &say).await;
+    }
     match members.as_slice() {
         [] => Ok(()),
         // One approved PR is the plain merge, at the same cost.
-        [one] => merge_one(ctx, repo, one.pr, &one.sha, None, None).await,
+        [one] => {
+            merge_one(ctx, repo, one.pr, &one.sha, None, None).await?;
+            if after == Some(one.pr) && !next.is_empty() {
+                rebuild(&setup, &next, &say).await;
+            }
+            Ok(())
+        }
         _ => {
             let ran = merge::stack::run(&setup, &BatchHub(ctx), &members, &say).await?;
             println!(
@@ -489,6 +600,11 @@ async fn merge_batch(ctx: &Ctx, repo: &str, only: &[u64], max: usize, dry_run: b
             );
             for flake in &ran.flakes {
                 println!("flake: the stack of {flake:?} was red once and green on the same tree");
+            }
+            if let Some(first) = after
+                && ran.merged.contains(&first)
+            {
+                rebuild(&setup, &next, &say).await;
             }
             if !ran.broke.is_empty() {
                 std::process::exit(1);
@@ -589,19 +705,7 @@ async fn merge_one(
     let co = || merge::checkout(&repo, machine.as_deref(), here.clone());
     let hub = brake_state(ctx).await?;
     let caller = ctx.me().await?.id;
-    let hub_now = {
-        let client = ctx.client().ok();
-        move || {
-            let client = client.clone();
-            Box::pin(async move {
-                match client {
-                    Some(c) => c.state().await.ok(),
-                    None => None,
-                }
-            })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = Option<State>> + Send>>
-        }
-    };
+    let hub_now = hub_now(ctx.client().ok());
     let ask = merge::Ask {
         gh: &gh,
         repo: &repo,
@@ -681,6 +785,33 @@ fn tick() -> std::time::Duration {
 
 #[cfg(test)]
 mod tests {
+    /// #2374: an install restarts the hub while a gate runs, and the look right before the merge
+    /// must not fail over that.
+    #[tokio::test]
+    async fn the_state_before_a_merge_is_waited_for_while_the_hub_restarts() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = free.local_addr().unwrap();
+        drop(free);
+        let dir = tempfile::tempdir().unwrap();
+        let client = crate::client::Client::new(
+            &format!("http://{at}"),
+            "t".into(),
+            dir.path().join("spool.jsonl"),
+        );
+        let back = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let listener = tokio::net::TcpListener::bind(at).await.unwrap();
+            let state = || async { axum::Json(crate::state::State::default()) };
+            let app = axum::Router::new().route("/state", axum::routing::get(state));
+            axum::serve(listener, app).await.unwrap();
+        };
+        let now = super::hub_now(Some(client));
+        tokio::select! {
+            () = back => panic!("the hub ended"),
+            got = now() => assert!(got.is_some()),
+        }
+    }
+
     use super::*;
 
     /// #509: a post kept pending because the reviewer's spawn result has not landed is not a
@@ -1003,5 +1134,33 @@ mod tests {
         assert!(e.contains("the sha moved"), "{e}");
         assert!(e.contains(&current[..8]), "{e}");
         assert!(!e.contains("not the reviewer"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod dismiss_tests {
+    use super::dismissable;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_failed_run_of_that_workflow_from_a_push_or_a_schedule_is_dismissed() {
+        let run = |workflow: &str, conclusion: &str, event: &str| json!({"workflowName": workflow, "conclusion": conclusion, "event": event, "headBranch": "main"});
+        let mut side = run("ci", "failure", "push");
+        side["headBranch"] = "topic".into();
+        for event in ["push", "schedule"] {
+            dismissable(&run("ci", "failure", event), "ci", "main", 3).unwrap();
+        }
+        for (found, says) in [
+            (run("docs", "failure", "push"), "of the workflow \"docs\""),
+            (run("ci", "success", "push"), "has not failed"),
+            (run("ci", "", "push"), "has not failed"),
+            (run("ci", "failure", "pull_request"), "started by"),
+            (side, "of the branch \"topic\""),
+        ] {
+            let e = dismissable(&found, "ci", "main", 3)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(says), "{e}");
+        }
     }
 }
