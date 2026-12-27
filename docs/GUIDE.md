@@ -148,6 +148,12 @@ diff -u "$dir/brief.md" "$new/brief.md"
 diff -u "$dir/coordinator.md" "$new/coordinator.md"
 ```
 
+A passage you leave out on purpose is named until you say so:
+`agent-fleet doctor --left-out coordinator.md --why "…"` (or `brief.md`) lists each passage your
+copy lacks now and records it in `shipped-left-out.json` beside the copy, with who, when and why.
+`doctor` and the tick then skip those; a passage the shipped text adds or words anew is named
+again. Only a person or the coordinator runs it; deleting the file undoes it.
+
 Copy the new lines into your files (a file you never edited can simply be replaced with the new
 one), then delete the `$new` directory.
 Agents started from then on get the new text; a running coordinator gets it when you restart or
@@ -247,7 +253,8 @@ with its new token, the old one is refused; open the board again with `agent-fle
 ### A phone
 
 **A paired phone is as good as a shell on the hub's machine**: it types into your agents' panes.
-The phone app is not released yet (#1853); this is the hub's side of it.
+The phone app, **Agent Fleet** on the phone, is not released yet (#1853); this is the hub's side
+of it.
 
 1. In the `fleet.toml` of the hub's machine, name the one address the phone will reach: that of
    your own network or VPN.
@@ -361,6 +368,23 @@ checkout of it asks GitHub for everything that deletes nothing, so give that mac
 too. A build from before this setting refuses a fleet.toml with this table: use `--no-forge` only once
 the hub and every host run one that knows it, and remove the table before you roll a machine back.
 
+### Connect a repository on a server of its own
+
+```
+agent-fleet repo add team/app ~/code/app --forge gitlab --url https://git.example.com/team/app --required-job check
+```
+
+`--forge` is `gitlab`, `onedev` or `none`. On a terminal what you leave out is asked, for an
+`origin` that is not on GitHub. It writes `[forge."team/app"]`, names a token's file of its own
+under the config folder, and asks the server at once, as `doctor` does. The token is never typed
+into the fleet: it prints the command that writes the file, for your own terminal and not an
+agent's chat. An entry that is there is not written over.
+
+A Developer's token on GitLab merges only if the main branch lets Developers push, which opens it to
+every Developer of the project; a Maintainer's works with the usual protection, and can also change
+the project's settings. The workers' own `git push` of their branches uses your git credentials, not
+this token.
+
 ### A repository on OneDev
 
 The fleet lists its pull requests (`dev prs`, with their conflicts and builds, each parameter set
@@ -407,7 +431,9 @@ last moment does not land, and the merge says so. Before that:
 
 - every job of `required_jobs` has a green build of that commit, each parameter set of it, and every
   other build of the commit is green too; a build not run, running or cancelled refuses;
-- the `[merge] gate` of the base branch's fleet.toml runs on that commit;
+- the `[merge] gate` of the base branch's fleet.toml runs on that commit. A repository's own file
+  that holds `[merge]` is a whole fleet.toml, not an addition to the machine's: it needs `brief`,
+  else `spawn` refuses it;
 - a submodule pin the merge moves needs `--allow-pin-rewind=<reason>`; `[merge] label_checks` refuse.
 
 `required_jobs` is your word: OneDev keeps the required jobs in its branch protection, which only an
@@ -517,10 +543,15 @@ agent program runs, a herdr pane and your own shell are never stopped: one of th
 keeps it; when the working directories of processes cannot be read (no `/proc`, no `lsof`), every
 worktree is kept. It never unlocks a worktree: a lock whose pid is gone is called stale, with its
 `git worktree unlock` command. `ls` also shows each worktree's dev slot, ports and running
-services, and `clean` runs `dev down --release` for a worktree before it retires it. A worktree is
-retired as the TUI's `x` does it:
-`.agent-fleet/hook retire <path>`, else `git worktree remove`, forced only for a tree with
-submodules that are clean and pushed. `gh` (`AGENT_FLEET_GH`) reads the
+services. A worktree goes as the TUI's `x` removes it: by the repository's retire script, the one
+`agent-fleet retire` runs (the `retire` key, else `.agent-fleet/retire.sh`); with neither, by
+`.agent-fleet/hook retire <path>`; with none, by `git worktree remove`, forced only for a tree
+with submodules that are clean and pushed. A script runs for at most 5 minutes and gets no
+`--decide`; only it removes the tree, and one that fails, runs too long, may not run or leaves the
+tree keeps it and its branch, and one line says why (#2034); after one that ran too long the
+repository's other trees wait for the next run. Without a script `clean` runs
+`dev down --release` for a worktree before it removes it; with one the slot is freed once the
+tree is gone. An idle tree (below) goes the same way, in the disk sweep too. `gh` (`AGENT_FLEET_GH`) reads the
 PRs, two `gh pr list` per repository: yours, and the open ones of anyone.
 
 While an agent is up or held, its linked worktree carries a git lock, `agent-fleet: <agent> is up`,
@@ -566,8 +597,9 @@ A connected repository can hand the fleet its own scripts by their place, with n
 
 Before these, the host fast-forwards a connected checkout that is only behind its default
 branch, so a script merged since runs. It does so only on the default branch, with nothing
-uncommitted, untracked or stashed, no commit ahead, no rebase, merge or bisect stopped, and no
-process working in it. Else it leaves the checkout and tells the repository's lead once a head.
+uncommitted or untracked, no stash but one whose words name another branch (git keeps one stash
+list for all worktrees of a repository), no commit ahead, no rebase, merge or bisect stopped, and
+no process working in it. Else it leaves the checkout and tells the repository's lead once a head.
 
 `agent-fleet repo check [owner/repo]` says for each script whether it works, why it is not
 usable, or what the fleet does without it, and `repo ls` says it in a word. It runs none of them.
@@ -673,6 +705,10 @@ keeps a finished tree for files it cannot read (`missing`). Two daily runs in a 
 on the Inbox, "Have an agent analyse the cleanup" or "No"; on a yes the coordinator starts that
 agent with `repo sample`. A repository has one card open at a time, a "No" is not asked again while
 it stays so, and seven good days take an open card back and let a later break be asked again.
+
+A saved patch begins with a line naming the tree it came from (`git apply` skips it). A retire
+that finds the tree already gone names the patches with its line, written since the spawn, and a
+commits patch under the tree's or branch's name.
 
 A due sweep also retires a dead agent's own worktree (`[sweep] dead_tree_after`, default
 `"6h"`, in the machine's `fleet.toml`): one the fleet made, whose agent has been down that
@@ -899,6 +935,22 @@ It then takes the newest release after the commit it runs, a merge alone changes
 it never goes back to an older one. It downloads the release's program instead of building it, when
 `gh` can check who made it ([details](PROTOCOL.md#self-update)). Remove the table before
 rolling the machine back to a binary from before this setting: that one refuses the file.
+
+**A release is broken.** At once, with no build: rename `agent-fleet.prev` over `agent-fleet` (both
+are beside each other where it is installed) and restart the service. That alone does not stay: a
+`self-update` still waiting, or the next check, may build the newer program over it. So go on at
+once: to go back to an earlier release and stay there, add the release, the full commit its tag
+names and the time to the machine's `fleet.toml`:
+
+```toml
+[update]
+hold = { release = "0.1.5", commit = "<40 hex characters>", since = "2026-12-27T10:00:00Z" }
+```
+
+The host looks within 5 minutes, then takes that release (0.1.6 and later as its ready program; an older one is built, which takes as long as a build does),
+and takes nothing newer until you remove the
+line ([details](PROTOCOL.md#self-update)). `doctor` there says the machine is held, and for how
+long.
 A host started by hand stays down after an update.
 (A host whose data dir is in a temp directory is a test run that updates and sweeps nothing:
 [scratch hosts](PROTOCOL.md#scratch-hosts).) The hub follows a replaced binary by itself
@@ -1682,7 +1734,7 @@ others.
 | Tab | Shows | Keys |
 |---|---|---|
 | 1 Agents | State, time in it, role, CPU, memory, task, branch | `t` send a message (`tell`), `f` focus its herdr pane, `R` set or clear its role, `H` hand it off (`handoff --to`) |
-| 2 Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill the processes left in it |
+| 2 Worktrees | Branch, agent, unpushed commits, uncommitted files, what runs in it | `x` remove a worktree no agent or spawn holds (checked as `dev clean` checks it, again after `y`), `K` kill what a removed worktree left running (`kill`, with its own checks; a folder that is still there is left alone) |
 | 3 Tasks | State, time in it, owner, open blockers, title | `n` new (`task add`), `a` assign, `d` done, `u` release, `x` cancel, `b` block, `B` unblock, `p` / `P` add / remove a dependency |
 | 4 Findings | What `doctor` found: hung, orphaned, stuck or blocked work, and what `proc` says of each process | `Enter` go to the agent, worktree or resource, `K` kill a hung or orphaned process (`kill`, with its own checks) |
 | 5 Resources | Locks the hosts report, who holds and who waits, capacity rules, quotas | `L` add a capacity rule, `U` remove the selected one |
@@ -2348,8 +2400,10 @@ branch, so a PR cannot change the rules that route it).
 5. **Check and merge.** `agent-fleet merge` runs the repository's gate, then squash-merges. A
    red gate makes `merge` refuse and print the gate's output; the lead sends the agent back to
    step 3.
-6. **Retire.** `agent-fleet retire` closes the pane and removes the worktree. Uncommitted work
-   is shown to the lead and kept until someone decides; it is never deleted silently.
+6. **Retire.** Closing an agent's task lets the cleanup close its pane and remove its worktree.
+   By hand it is `agent-fleet retire`, a person's command; an agent runs it only with the person's
+   yes. Uncommitted work is shown to the lead and kept: an agent can stash or keep it, only a
+   person deletes it.
 
 ## When an agent stops
 
@@ -2571,12 +2625,12 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `follow` | Wait for the next news of a task handed in with `hand-in`: a question, or the report. Ends by itself after 110 minutes without any, and prints the command that waits on |
 | `ask` | Raise a question (`ask <task> <question>`); answered elsewhere? `ask withdraw <id>` it |
 | `decisions` | Search what was decided: answered cards, what was written down from a chat, notes. Every word has to match; only what still holds is shown. Look here before you ask |
-| `said` | What was typed in agents' panes and answered, kept with passwords and tokens masked: list it or forget it. An agent sees and forgets only its own pane's |
+| `said` | What was typed in agents' panes and answered, kept with passwords and tokens masked: list it or forget it. An agent sees and forgets only its own pane's; a person at a terminal of their own, all |
 | `role` | Declare an agent's level of responsibility (root-coordinator, domain-lead, implementation-lead, implementer), or with no level show its role, its chain of leads and its direct reports |
 | `spawn` | Spawn an agent on an issue, or with `--title` on work that has none: the machine's fleet.toml (`agent-fleet init`), or the project's own `.agent-fleet/fleet.toml`, picks the profile and host, the host agent runs it (worktree, env scrub, agent start, the brief) and answers `spawn.result`. Follows the hub until the result arrives (10 min). A refusal for the host's load or disk is queued, not lost: this host starts it once the limits allow. `--reviews <owner/repo>#<pr>` starts that PR's reviewer and names it, by a lead or the root only |
 | `unqueue` | Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester |
 | `handoff` | Hand an agent's issue, branch and existing worktree to a new agent of `--to` (default: its profile's fallback), then close the replaced agent's pane and workspace |
-| `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says delete, keep, or stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>` |
+| `retire` | Close an agent and retire its worktree, locked: real uncommitted changes stop the retire and are shown to you and the agent's lead until `--decide` says stash (a patch first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove` (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host through the hub, so the request and the host's result are in the log. An agent whose spawn record is gone still retires: the pane closes and it is down, and the answer names the tree it left and why. `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's record, the marker spawn left in its git dir, or a `worktree.state` record headed at a sha a fleet PR ended on proves the fleet made. A live pane the hub has no agent for must be closed by hand first. A domain-lead or root-coordinator is a standing lead and is refused unless `--replace-lead <reason>` replaces it. `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover the handoff could not close; the worktree is the replacement's. For an agent on another host the retire is queued and the command returns at once: read the answer with `--result <event id>` (an agent that asked is also sent it). An agent needs the person's yes: `ask retire <agent>`, then `--card <id>` |
 | `restart` | Restart an agent's program (to apply an update) and resume the same session in the same pane, with the arguments it ran with; the pane's shell keeps its environment. The agent's host does it, once the agent's turn has ended (it waits 10 min at most, and never interrupts). Refused, with the reason, over an unsent draft, a missing directory, no known session, a running background shell or a program other than claude and codex, on herdr only. An agent that does not come back: its lead gets the command that recovers it. The agent itself, its lead chain, the root coordinator or a person at a shell may. Restarting yourself returns at once and happens when your turn ends |
 | `worktree` | Say whose a worktree is, when the fleet has no record of it (`claim`) |
 | `adopt` | Re-register a live herdr pane as the named agent the hub lost (its name was dropped when it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another agent holds and a name already up in another pane. `doctor` lists herdr agents the hub does not know (`unknown-pane`) with the command to run |

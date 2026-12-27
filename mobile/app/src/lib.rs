@@ -20,7 +20,7 @@ use tauri::{AppHandle, Manager, Runtime, State, WebviewUrl, WebviewWindow, Webvi
 use url::Url;
 
 use nav::Nav;
-use way::{Way, lock, switch};
+use way::{Way, lock, switch, unless_left};
 
 const HUB_PAGE: &str = include_str!("hub_page.js");
 const WINDOW: &str = "main";
@@ -135,7 +135,11 @@ fn read_link(link: String) -> Result<HubView, Trouble> {
 #[tauri::command]
 async fn pair(app: State<'_, App>, link: String, device: String) -> Result<HubView, Trouble> {
     let link = read(&link)?;
-    let paired = hubs_of(&app)?.pair(&link, &device).await;
+    let hubs = hubs_of(&app)?;
+    // "Cancel" leaves the pairing to run on: the hub is then in the list, and no board opens.
+    let paired = unless_left(&app.way, hubs.pair(&link, &device))
+        .await
+        .ok_or_else(|| Trouble::new("stale", "the person left"))?;
     paired.map(HubView::from).map_err(|e| match e {
         PairError::Hub(why) => why.into(),
         PairError::Vault(why) => why.into(),

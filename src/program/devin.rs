@@ -32,6 +32,7 @@ pub(super) const DEVIN: Program = Program {
         input_box,
         typed: Some(typed),
         box_closed: true,
+        box_hints: false,
         lines: &LINES,
     },
     start: Start {

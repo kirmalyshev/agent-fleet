@@ -1532,6 +1532,8 @@ impl Host {
     ) {
         use crate::worktree::Idle;
         let mut seen = HashSet::new();
+        // Repositories whose script ran past its limit: their other trees wait for the next pass.
+        let mut hung: HashSet<PathBuf> = HashSet::new();
         for (tree, repo) in made {
             let path = tree.display().to_string();
             // A tree the passes above removed or reported is done with.
@@ -1549,25 +1551,31 @@ impl Host {
             let got = crate::worktree::idle_tree(repo, at, &own, host, Utc::now(), probe, pr_head);
             let (got, size) = match got.await {
                 Idle::Owned(_) => continue,
+                Idle::Ready { .. } if hung.contains(Path::new(repo)) => continue,
                 Idle::Ready { .. } => {
                     let size = crate::sweep::measured_sizes(tree).await;
                     let Some(own) = self.ownership(seen_here).await else {
                         return;
                     };
                     let now = Utc::now();
-                    let reaped =
-                        crate::worktree::reap_idle(repo, at, &own, host, now, probe, pr_head);
+                    let machine = self.cfg.config_dir.as_deref();
+                    let reaped = crate::worktree::reap_idle(
+                        repo, at, &own, host, now, probe, pr_head, machine,
+                    );
                     (reaped.await, size)
                 }
                 kept => (Err(kept), crate::sweep::measured_sizes(tree).await),
             };
             let why = match got {
-                Ok(unseen) => {
-                    let unseen = if unseen.is_empty() {
+                Ok((unseen, note)) => {
+                    let mut unseen = if unseen.is_empty() {
                         String::new()
                     } else {
                         format!("; processes nothing could be read of: {unseen:?}")
                     };
+                    if let Some(note) = note {
+                        unseen += &format!("; {note}");
+                    }
                     let bytes = size.disk;
                     eprintln!("agent-fleet host: removed idle tree {path} ({bytes} bytes){unseen}");
                     if rep.took(Path::new(&path), bytes) {
@@ -1586,6 +1594,10 @@ impl Host {
                     until.format("%Y-%m-%d %H:%M UTC")
                 )),
                 Err(Idle::Keep(why)) => why,
+                Err(Idle::RanPast(why)) => {
+                    hung.insert(repo.to_path_buf());
+                    why.then("; this repository's other trees wait for the next pass")
+                }
             };
             rep.keep(path, size.held, why);
         }
@@ -1816,6 +1828,7 @@ impl Host {
                             let body = Known::AskWithdrawn(crate::event::AskWithdrawn {
                                 answer: None,
                                 reason: "the repository's cleanup has been good for a week".into(),
+                                standing: None,
                             });
                             is_all &= self.publish(self.presence(body).re(id)).await;
                         }
@@ -2038,6 +2051,52 @@ mod tests {
         };
         assert_eq!(path, &new.display().to_string());
         assert!(why.class() == crate::sweep::Class::Quiet, "{why}");
+    }
+
+    /// #2034: a hook past its limit is not met again on the next tree of its repository.
+    #[tokio::test]
+    async fn the_idle_pass_leaves_a_repositorys_other_trees_after_a_hook_that_hung() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let root = dir.path().canonicalize().unwrap();
+        let (co, first) = repo_tree(&root, "r");
+        let second = root.join("second");
+        let added = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&co)
+            .args(["worktree", "add", "-q", "--detach"])
+            .arg(&second)
+            .status()
+            .unwrap();
+        assert!(added.success());
+        let then = std::time::SystemTime::now() - Duration::from_secs(10 * 86400);
+        for tree in [&first, &second] {
+            let gitdir = crate::scan::worktree_gitdir(&tree.to_string_lossy()).unwrap();
+            std::fs::create_dir_all(gitdir.join("logs")).unwrap();
+            std::fs::write(gitdir.join("logs/HEAD"), "").unwrap();
+            for file in [gitdir.join("commondir"), gitdir.join("HEAD"), tree.clone()] {
+                let file = std::fs::File::open(file).unwrap();
+                file.set_modified(then).unwrap();
+            }
+        }
+        let log = root.join("ran");
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        crate::write_script(
+            &co.join(".agent-fleet/hook"),
+            &format!("#!/bin/sh\necho x >> '{}'\nexec sleep 300\n", log.display()),
+        );
+        let made: Vec<(PathBuf, String)> = [&first, &second]
+            .map(|t| (t.clone(), co.display().to_string()))
+            .into();
+        let mut rep = crate::sweep::Report::default();
+        crate::retire::SCRIPT_LIMIT_HERE.set(Some(Duration::from_secs(3)));
+        host.reap_idle_trees(&made, &HashSet::new(), &Default::default(), &mut rep)
+            .await;
+        crate::retire::SCRIPT_LIMIT_HERE.set(None);
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "x\n", "{rep:?}");
+        assert!(first.exists() && second.exists(), "{rep:?}");
+        assert_eq!(rep.kept.len(), 1, "{rep:?}");
+        assert!(rep.kept[0].2.contains("wait for the next pass"), "{rep:?}");
     }
 
     #[tokio::test]

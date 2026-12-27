@@ -1356,6 +1356,7 @@ mod tests {
                 Known::AskWithdrawn(AskWithdrawn {
                     answer: None,
                     reason: "r".into(),
+                    standing: None,
                 }),
             );
             e.re = Some(re.into());
@@ -1947,6 +1948,7 @@ mod tests {
             Known::AskWithdrawn(AskWithdrawn {
                 answer: None,
                 reason: "merged already".into(),
+                standing: None,
             }),
         )
         .re(&aid);
@@ -2151,6 +2153,7 @@ mod tests {
                 Known::AskWithdrawn(AskWithdrawn {
                     answer: None,
                     reason: "x".into(),
+                    standing: None,
                 }),
             )
             .re(&aid)
@@ -2174,6 +2177,7 @@ mod tests {
                 Known::AskWithdrawn(AskWithdrawn {
                     answer: None,
                     reason: "x".into(),
+                    standing: None,
                 }),
             )
             .re(&ask2.id)
@@ -2596,6 +2600,7 @@ mod tests {
                 Known::AskWithdrawn(AskWithdrawn {
                     reason: "answered in chat".into(),
                     answer: Some("yes, merge".into()),
+                    standing: None,
                 }),
             )
             .re(&chat.id)

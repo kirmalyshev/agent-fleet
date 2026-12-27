@@ -340,9 +340,15 @@ pub(super) async fn run(
         });
     }
     if found.state != "OPEN" {
+        let merged = (found.state == "MERGED").then_some(Merged {
+            head: found.head,
+            commit: None,
+            already: true,
+        });
         return Err(NotOpen {
             pr: n,
             state: found.state.into(),
+            merged,
         }
         .into());
     }

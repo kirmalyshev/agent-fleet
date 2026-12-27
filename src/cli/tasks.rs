@@ -145,8 +145,15 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
 /// disconnect always stands; the cancels need the hub and an agent identity the task writer
 /// rules accept, and are skipped when another live host still serves the repository.
 async fn repo_rm(ctx: &Ctx, dir: &std::path::Path, repo: &str) -> Result<()> {
+    let token = setup::server_entry(dir, repo)
+        .ok()
+        .flatten()
+        .and_then(|e| e.token_file);
     setup::rm(dir, repo)?;
     println!("disconnected {repo}");
+    if let Some(file) = token {
+        println!("its token's file {file} is still there");
+    }
     let client = match ctx.client() {
         Ok(client) => client,
         Err(err) => {
@@ -1065,6 +1072,7 @@ where
                 Known::AskWithdrawn(AskWithdrawn {
                     answer,
                     reason: reason.clone(),
+                    standing: None,
                 }),
             );
             if let Err(err) = ctx.write(e.re(&id)).await {
@@ -3285,6 +3293,7 @@ mod tests {
                 disk: None,
                 repos: vec!["o/p".into()],
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,
@@ -3414,6 +3423,7 @@ mod tests {
                 disk: None,
                 repos: vec!["o/p".into()],
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,

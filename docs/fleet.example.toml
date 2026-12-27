@@ -388,8 +388,9 @@ profile = ["devin", "sonnet", "haiku"]
 # branch, so a PR cannot change its own gate. The machine fleet.toml's [merge] applies to a
 # repository with no .agent-fleet/fleet.toml on its base branch (a repository file wins).
 # [merge]
-# gate = "scripts/merge-gate.sh"  # run in the base branch's tree (a detached origin/<base> worktree when the checkout is not on it) with the head sha as $1; absent = the required CI checks
+# gate = "scripts/merge-gate.sh"  # run in a detached worktree of origin/<base> with the head sha as $1; absent = the required CI checks
 # host = "laptop"                # the fleet host that runs the merge and its gate; absent = where the CLI runs
+# ends_older_runs = ["Rust"]     # `merge --batch` cancels these workflows' push runs of a merge it has merged over (never the first or newest); absent = none. Set it on a host only once that host runs a version that knows it: an older one refuses the table.
 # The machine file can name [merge] per repository (a listed repository gets only its own table; an
 # unlisted one gets the machine-wide keys above). Set it on a host only once that host runs a
 # binary that knows it: an older one refuses the table.

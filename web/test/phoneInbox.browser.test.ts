@@ -402,7 +402,8 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
       // between two looks (#2128). The installed clock runs by itself too.
       await page.getByText('You find it at the bottom of the Inbox.').first().waitFor();
       const {gone, said} = await page.evaluate(() => (window as unknown as {at: {gone: number; said: number}}).at);
-      assert.ok(said - gone >= 300, `${said - gone} ms after the window went`);
+      // Clearly later, not the page's whole 400 ms: the fake clock starts a timer from its last tick, up to 100 ms ago or more.
+      assert.ok(said - gone >= 200, `${said - gone} ms after the window went`);
     }));
 
 });

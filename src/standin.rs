@@ -118,36 +118,6 @@ pub struct Tree {
     pub trial: bool,
 }
 
-/// The paths of the unix sockets `pid` listens on.
-#[cfg(target_os = "linux")]
-fn listening(pid: u32) -> Option<Vec<String>> {
-    let held: std::collections::HashSet<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
-        .ok()?
-        .filter_map(|fd| {
-            let to = std::fs::read_link(fd.ok()?.path()).ok()?;
-            let inode = to.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
-            Some(inode.to_string())
-        })
-        .collect();
-    let table = std::fs::read_to_string("/proc/net/unix").ok()?;
-    Some(
-        table
-            .lines()
-            .filter_map(|l| {
-                // `Num RefCount Protocol Flags Type St Inode Path`; `00010000` listens.
-                let f: Vec<&str> = l.split_whitespace().collect();
-                (f.len() >= 8 && f[3] == "00010000" && held.contains(f[6]))
-                    .then(|| real(&f[7..].join(" ")))
-            })
-            .collect(),
-    )
-}
-
-#[cfg(not(target_os = "linux"))]
-fn listening(_: u32) -> Option<Vec<String>> {
-    None
-}
-
 fn is_tmux(pid: u32) -> bool {
     crate::scan::exe_of(pid)
         .is_some_and(|(exe, _)| std::path::Path::new(&exe).file_name() == Some("tmux".as_ref()))
@@ -240,7 +210,11 @@ fn prove(
     if !is_tmux(server) {
         return Err("its multiplexer is not tmux".into());
     }
-    let sockets = listening(server).ok_or("the server's sockets cannot be read")?;
+    let sockets: Vec<String> = crate::platform::listening(server)
+        .ok_or("the server's sockets cannot be read")?
+        .iter()
+        .map(|s| real(&s.path))
+        .collect();
     if sockets.is_empty() || !sockets.iter().all(|s| own(s)) {
         return Err("the server listens on a socket outside your scratch folder".into());
     }

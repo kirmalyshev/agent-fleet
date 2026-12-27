@@ -366,7 +366,7 @@ async fn lift(look: &Look<'_>, branch: &str, mut red: Vec<Red>) -> (Vec<Red>, Ve
     (red, lifted)
 }
 
-fn failed(run: &Value) -> bool {
+pub(crate) fn failed(run: &Value) -> bool {
     matches!(
         run["conclusion"].as_str(),
         Some("failure" | "timed_out" | "startup_failure")
