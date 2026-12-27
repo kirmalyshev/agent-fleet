@@ -925,6 +925,32 @@ down) is refused; a session changed in place (`/clear`) opens a new `agent.up`. 
 a digest does not take it. `read`, `dead-lettered` and `dropped`
 are final and kept 24 h.
 
+### Tells across hubs
+
+An address on another hub is `peer:<peer>/<name>` (#2570). This section is what readers accept;
+**nothing writes it yet**. The hub refuses a posted `msg.sent` to such an address (400). No token
+can post a `peer:` actor: a posted actor's id starts with its kind, and these are written under
+kind `hub`, which posts none of these types; the receiving hub appends them itself.
+
+- A `msg.sent` to `peer:<peer>/<name>` from an agent or a person is no mail here: no host rings,
+  digests, reroutes or dead-letters it.
+- A `msg.sent` whose actor is `{kind: hub, id: peer:<peer>/<name>}` is another hub's tell to an
+  agent here: mail like any other.
+- Both are kept in the state's `peer_tells`, by the id of the `msg.sent`, with one phase:
+
+| Phase | On | Becomes |
+|---|---|---|
+| `sent` | the far hub's `msg.delivered` or `msg.read` | `delivered`, `read`, or `failed` (`attempts` 0) |
+| `delivered` | the far hub's `msg.read`, or `msg.delivered` with `attempts` 0 | `read`, `failed` |
+| `sent`, `delivered`, `read`, `failed` | an `ACK` or `ANSWER` the other way, same ref, same agent here and same peer | `answered` |
+
+The far hub's receipts are `msg.delivered` / `msg.read` with `re` = the send, by
+`{kind: hub, id: peer:<peer>}`; from any other actor they change nothing. For a tell that came
+from there, the phase follows the mail's own state. A `STILL-WAITING` by a hub with `re` = the send
+marks `reminded`. Finished records (answered, failed, or read when no answer is asked: every kind
+but `ASK`, `QUESTION`, `BLOCKED`) are kept 24 h, the rest 7 days from the send; 500 at most.
+`agent-fleet sent` shows the caller's, `sent --across` and `ps` show all of them.
+
 ## Doorbells
 
 `agent-fleet tell <agent> <TYPE> <ref> <text>` writes `msg.sent`. `<agent>` is an agent that is
