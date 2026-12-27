@@ -4673,7 +4673,9 @@ dir).
 - **Merging** goes through the single merge's rules again for each PR. Before `gh pr merge` the
   base must have the tree of the stack under the PR and the merge must give the tree with it;
   after it the base must have that tree. Else the batch stops: a merge that is not the batch's
-  voids the proof.
+  voids the proof. Each merge asks for the base's runs anew, the jobs of a run that ended only
+  once a batch (a re-run is read anew), and waits for no `UNKNOWN` of GitHub's `mergeable`:
+  conflicts are worked out from the trees.
 - **Red:** every red is run a second time. The stack is halved until one PR is left of it, green
   parts merging at once. If the last red stack held more than that PR, the gate first runs on it
   alone on the base as it is: the gate also compares with the base and asks things of single PRs
