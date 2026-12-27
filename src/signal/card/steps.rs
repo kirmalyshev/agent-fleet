@@ -35,7 +35,9 @@ pub(super) fn steps(message: &str) -> Vec<String> {
                 steps.push(head);
             }
         }
-        let asks = block.command || block.prose.iter().any(|l| question(l) || instructs(l));
+        // A command is typed only if what introduces it holds.
+        let command = block.command && !block.prose.last().is_some_and(|l| ends_hanging(l));
+        let asks = command || block.prose.iter().any(|l| question(l) || instructs(l));
         let is_heading = waits
             && block.prose.last().is_some_and(|l| {
                 let l = l.trim_end_matches(['*', '_', ' ']);
@@ -203,6 +205,38 @@ fn find(sentence: &str, phrase: &str) -> Option<usize> {
     })
 }
 
+/// Each sentence, and whether it hangs on an "if": such a step asks nothing yet. "Then …" after
+/// one hangs with it.
+fn conditioned(words: &str) -> impl Iterator<Item = (String, bool)> {
+    let mut before = false;
+    // Whole sentences: a dash or a bracket inside one does not end its "if".
+    let whole = words.split_inclusive(['.', ';', '!', '?', '…']);
+    whole.flat_map(move |sentence| {
+        let parts: Vec<String> = plain(sentence).collect();
+        let starts = |w: &[&str]| {
+            parts
+                .first()
+                .is_some_and(|s| w.iter().any(|w| s.starts_with(w)))
+        };
+        // "If you have a minute" asks now, politely.
+        let polite = starts(&[
+            "if you can",
+            "if you have",
+            "если можете",
+            "если будет минута",
+        ]);
+        before = !polite
+            && (starts(&["if ", "and if ", "but if ", "если ", "а если ", "но если "])
+                || before && starts(&["then ", "тогда "]));
+        let hangs = before;
+        parts.into_iter().map(move |s| (s, hangs))
+    })
+}
+
+fn ends_hanging(words: &str) -> bool {
+    conditioned(words).last().is_some_and(|(_, hangs)| hangs)
+}
+
 /// What titles a list of what waits for the operator. In running text these words mostly
 /// describe something ("you see what waits for you"), so they count only as a title.
 const WAITS: [&str; 9] = [
@@ -303,32 +337,36 @@ fn instructs(words: &str) -> bool {
     if words.starts_with('|') {
         return false;
     }
-    plain(words).any(|s| {
-        let first = |verb: &str| {
-            let rest = s.strip_prefix(verb)?;
-            rest.strip_prefix(' ')
-        };
-        let ordered = VERBS.iter().any(|v| {
-            let order = first(v).is_some_and(|rest| {
-                matches!(*v, "sign in" | "log in")
-                    || OBJECTS.iter().any(|o| find(rest, o) == Some(0))
-            });
-            // "you need to …" opens the sentence; after a noun it describes ("the one command you
-            // need to run").
-            let told = ["you need to", "you have to", "you must", "you'll need to"]
-                .iter()
-                .any(|p| {
-                    find(&s, &format!("{p} {v}"))
-                        .is_some_and(|at| s[..at].split_whitespace().count() < 2)
+    conditioned(words)
+        .filter(|(_, hangs)| !hangs)
+        .any(|(s, _)| {
+            let first = |verb: &str| {
+                let rest = s.strip_prefix(verb)?;
+                rest.strip_prefix(' ')
+            };
+            let ordered = VERBS.iter().any(|v| {
+                let order = first(v).is_some_and(|rest| {
+                    matches!(*v, "sign in" | "log in")
+                        || OBJECTS.iter().any(|o| find(rest, o) == Some(0))
                 });
-            order
-                || told
-                || find(&s, &format!("please {v}")).is_some()
-                || find(&s, v).is_some()
-                    && ["when you are at", "when you're at", "when you wake"]
-                        .iter()
-                        .any(|when| find(&s, when).is_some())
-        });
-        ordered || find(&s, "paste this").is_some() || RUSSIAN.iter().any(|w| find(&s, w).is_some())
-    })
+                // "you need to …" opens the sentence; after a noun it describes ("the one command you
+                // need to run").
+                let told = ["you need to", "you have to", "you must", "you'll need to"]
+                    .iter()
+                    .any(|p| {
+                        find(&s, &format!("{p} {v}"))
+                            .is_some_and(|at| s[..at].split_whitespace().count() < 2)
+                    });
+                order
+                    || told
+                    || find(&s, &format!("please {v}")).is_some()
+                    || find(&s, v).is_some()
+                        && ["when you are at", "when you're at", "when you wake"]
+                            .iter()
+                            .any(|when| find(&s, when).is_some())
+            });
+            ordered
+                || find(&s, "paste this").is_some()
+                || RUSSIAN.iter().any(|w| find(&s, w).is_some())
+        })
 }

@@ -21,6 +21,7 @@ pub(super) const FACTS: Facts = Facts {
     expr: "/usr/bin/expr",
     opener: "xdg-open",
     caches: ".cache",
+    tool_caches: &[],
     tmp: &["/tmp"],
     tmpdir_is_apps: false,
     apple_devices: false,
@@ -700,9 +701,7 @@ pub fn power() -> Option<Power> {
 /// The machine's own battery under `dir`: a mouse's or a headset's says `scope` `Device`. On
 /// battery while one discharges; the lowest charge counts where there are two.
 fn power_in(dir: &Path) -> Option<Power> {
-    let read = |p: &Path, f: &str| {
-        std::fs::read_to_string(p.join(f)).map(|s| s.trim().to_string())
-    };
+    let read = |p: &Path, f: &str| std::fs::read_to_string(p.join(f)).map(|s| s.trim().to_string());
     let batteries: Vec<(bool, u8)> = std::fs::read_dir(dir)
         .ok()?
         .flatten()

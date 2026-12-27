@@ -86,6 +86,8 @@ pub const UPDATE_UNANSWERED: Duration = Duration::seconds(
 );
 /// How long a host's updates may keep getting no seat in the heavy queue before it is a finding.
 pub const UPDATE_NO_SEAT: Duration = Duration::hours(1);
+/// The same where the update waits behind every job (`update::NO_QUIET`): that wait is meant.
+pub const UPDATE_NO_QUIET: Duration = Duration::hours(12);
 /// A `proc.hung` report confirmed this recently is kill proof: three watch ticks.
 pub const HUNG_FRESH: Duration = Duration::minutes(6);
 /// A hot-group report this old is stale: the host scans every five minutes.
@@ -811,6 +813,14 @@ pub fn leftover_finding(sums: String) -> Finding {
     finding("tmp", "leftover-scratch", sums)
 }
 
+/// `tmp`: each scratch folder kept from a closed agent, with what keeps it (#2567).
+pub fn held_findings(host: &str, base: &std::path::Path) -> Vec<Finding> {
+    crate::sweep::proof::held_records(base, host)
+        .into_iter()
+        .map(|(_, agent, words)| finding("tmp", agent, words))
+        .collect()
+}
+
 /// `tmp`: each scratch dir on this machine's disk (`base/<session>/<name>`, see `tmpdir`), in a
 /// session `host`'s agents or spawns use, that holds files, with its size, named as `host`'s
 /// agent. One whose agent is not up says so: nothing removed it (a pane closed while no host ran,
@@ -951,11 +961,17 @@ pub async fn scratchpad_findings(
             ),
             Err(e) => format!("owner unproven: {e}"),
         };
+        // #2567: by name alone.
+        let secrets = crate::sweep::proof::secret_names(&pad);
+        let secrets = match secrets.is_empty() {
+            true => String::new(),
+            false => format!("holds env or secret files: {}; ", secrets.join(", ")),
+        };
         out.push(finding(
             "scratchpad",
             pad.display().to_string(),
             format!(
-                "{}{}; {owner}",
+                "{secrets}{}{}; {owner}",
                 if exact { "" } else { "at least " },
                 mb(b / 1024)
             ),
@@ -2671,7 +2687,15 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                     .take_while(|o| no_seat(o))
                     .last()
                     .map_or(u.since, |o| o.since);
-                if now - first < UPDATE_NO_SEAT {
+                let quiet = r
+                    .and_then(|r| r.error())
+                    .is_some_and(|e| e.starts_with(crate::update::NO_QUIET));
+                let limit = if quiet {
+                    UPDATE_NO_QUIET
+                } else {
+                    UPDATE_NO_SEAT
+                };
+                if now - first < limit {
                     break;
                 }
                 asked = first;
@@ -4286,6 +4310,18 @@ mod tests {
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
         assert!(f[0].detail.contains("held by load"), "{f:#?}");
         assert!(f[0].detail.contains("asked 1h"), "{f:#?}");
+        // Behind every job by design: said only after half a day without a quiet moment.
+        let quiet = format!("{} in 20 min: a job ran", crate::update::NO_QUIET);
+        let waited = |mins| up(mins, Some("mac"), vec![ans(false, Some(&quiet))]);
+        s.updates.clear();
+        for mins in (5..=11 * 60).step_by(25) {
+            s.updates.insert(format!("t{mins:04}"), waited(mins));
+        }
+        assert!(findings(&s, now).is_empty(), "eleven hours");
+        for mins in (11 * 60..=13 * 60).step_by(25) {
+            s.updates.insert(format!("t{mins:04}"), waited(mins));
+        }
+        assert_eq!(kinds(&findings(&s, now)), vec![("update", "host:mac")]);
         // Never answered by a live host: a finding once old enough, not before.
         s.updates.clear();
         s.updates.insert("c".into(), up(3, Some("mac"), vec![]));

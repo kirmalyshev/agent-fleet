@@ -2727,6 +2727,7 @@ mod tests {
                     a,
                     Known::TaskState(TaskStateChanged {
                         state: crate::event::TaskState::Completed,
+                        reason: None,
                     }),
                     Some("task:p/1"),
                 ),
@@ -3215,7 +3216,10 @@ mod tests {
             dep("task:p/1"),
         ];
         for (n, to) in ends.iter().enumerate() {
-            let body = Known::TaskState(TaskStateChanged { state: *to });
+            let body = Known::TaskState(TaskStateChanged {
+                state: *to,
+                reason: None,
+            });
             events.push(ev("agent:h/s/b", body).task(format!("task:p/{n}")));
         }
         let events: Vec<_> = events.into_iter().map(Envelope::into_event).collect();

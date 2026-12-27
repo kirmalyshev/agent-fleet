@@ -1033,11 +1033,20 @@ impl Host {
                 return;
             }
         };
+        let checkouts: Vec<PathBuf> = match self.cfg.checkouts_now() {
+            Ok(c) => c.into_values().collect(),
+            Err(e) => {
+                eprintln!("agent-fleet host: leftover scratch not looked at: {e:#}");
+                return;
+            }
+        };
         let ground = leftover::Ground {
             host: &self.cfg.host,
             session: &self.cfg.session,
             data_dir: &self.cfg.data_dir,
             history: &history,
+            checkouts: &checkouts,
+            pr_head: crate::sweep::real_pr_head,
             probe,
             clock: std::time::SystemTime::now,
             // Two sweeps apart at most, and no less than a day.
@@ -1141,6 +1150,7 @@ impl Host {
                 }
                 Err(e) => pads.keep("scratchpads", 0, Keep::problem(format!("unproven: {e}"))),
             }
+            self.settle_held(true, &mut pads).await;
             // A tree removed by whatever road leaves its dev slot claimed; one with a service
             // still up is kept and named.
             match crate::dev::prune_gone() {
@@ -1280,6 +1290,18 @@ impl Host {
                 };
                 crate::sweep::relieve(
                     cands,
+                    crate::sweep::floor_line(),
+                    fs,
+                    probe,
+                    stop,
+                    retired_since,
+                    &mut trep,
+                )
+                .await;
+                // Tool caches after all that, so what runs now is asked just before they go.
+                let apple = crate::platform::apple_running(&crate::platform::processes());
+                crate::sweep::relieve(
+                    crate::sweep::cache_candidates(&crate::sweep::tool_caches(), apple),
                     crate::sweep::floor_line(),
                     fs,
                     probe,

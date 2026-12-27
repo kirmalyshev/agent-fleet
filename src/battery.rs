@@ -36,7 +36,10 @@ impl Told {
         use Told::*;
         matches!(
             (self, to),
-            (Nothing, Low) | (Nothing, Critical) | (Low, Critical) | (Low, Nothing)
+            (Nothing, Low)
+                | (Nothing, Critical)
+                | (Low, Critical)
+                | (Low, Nothing)
                 | (Critical, Nothing)
         )
     }
@@ -45,7 +48,9 @@ impl Told {
     /// while still on battery moves nothing.
     pub(crate) fn next(self, power: Power) -> Option<Told> {
         let to = match power {
-            Power { on_battery: false, .. } => Told::Nothing,
+            Power {
+                on_battery: false, ..
+            } => Told::Nothing,
             Power { percent, .. } if percent <= CRITICAL => Told::Critical,
             Power { percent, .. } if percent <= LOW => Told::Low,
             _ => return None,
@@ -59,7 +64,11 @@ fn said(host: &str, to: Told, power: Power, waiting: &[String]) -> (&'static str
     let held = match waiting.len() {
         0 => "nothing waits in the heavy queue".to_string(),
         n => {
-            let named: Vec<String> = waiting.iter().take(NAMED).map(|w| format!("`{w}`")).collect();
+            let named: Vec<String> = waiting
+                .iter()
+                .take(NAMED)
+                .map(|w| format!("`{w}`"))
+                .collect();
             format!("{n} heavy jobs wait: {}", named.join(", "))
         }
     };
@@ -118,7 +127,10 @@ pub(crate) async fn watch_loop(host: Arc<Host>) {
             .unwrap_or_default();
         let (kind, text) = said(&host.cfg.host, to, power, &waiting);
         // Not sent: said again at the next look.
-        if host.tell(crate::event::COORDINATOR.into(), kind, text).await {
+        if host
+            .tell(crate::event::COORDINATOR.into(), kind, text)
+            .await
+        {
             told = to;
             save(&dir, told);
         }
@@ -151,7 +163,10 @@ mod tests {
             }
         }
         use Told::*;
-        assert_eq!(moves, [(20, Low), (10, Critical), (3, Nothing), (8, Critical)]);
+        assert_eq!(
+            moves,
+            [(20, Low), (10, Critical), (3, Nothing), (8, Critical)]
+        );
     }
 
     #[test]
@@ -169,6 +184,9 @@ mod tests {
         let waiting = ["cargo test".to_string()];
         let (kind, text) = said("h", Told::Low, on(20), &waiting);
         assert_eq!(kind, "BLOCKED");
-        assert!(text.contains("at 20%") && text.contains("1 heavy jobs wait: `cargo test`"), "{text}");
+        assert!(
+            text.contains("at 20%") && text.contains("1 heavy jobs wait: `cargo test`"),
+            "{text}"
+        );
     }
 }
