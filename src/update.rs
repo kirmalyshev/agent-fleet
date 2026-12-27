@@ -17,13 +17,13 @@ use crate::event::{Known, MsgSent, UpdateOutcome, UpdateRequested, UpdateResult}
 use crate::fleet_config::Follows;
 use crate::follow::Refusal;
 use crate::heavy;
-mod download;
-
-use download::{Download, Got, Source};
-
 use crate::host::Host;
 use crate::run_mode::{HOLD_MAX, OrderEvent};
 use crate::state::{HostUpdate, State};
+
+mod download;
+
+use download::{Download, Got, Source};
 
 /// The file beside the program that names its clone, for a program not built on this machine
 /// (#2374): written before a downloaded one takes its place.
@@ -1130,7 +1130,6 @@ trait Io {
     fn queue(&self) -> Option<Queue>;
     /// Whether this machine can check a downloaded program; said for `doctor` when it cannot.
     fn can_check(&self, _can: bool) {}
-
     /// Why the machine is too loaded to build and restart now: `None` when it is not (#1245).
     fn overloaded(&self) -> Option<String>;
     /// Tells the root coordinator.

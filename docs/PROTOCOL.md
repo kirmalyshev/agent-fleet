@@ -4627,7 +4627,8 @@ With no file the host builds; a host of `main` first waits for it 20 minutes fro
 commit to take. With no `gh` that can check, it builds, and `doctor` says so. When GitHub does not
 answer, nothing is installed or built and the next look tries again. **A check that fails** removes
 the file, answers `failed` with "the downloaded program failed its check", tells the root
-coordinator, and that commit is neither asked for again nor built. `[update] download = false` makes
+coordinator, and nothing is built in its place: the host asks again only when there is something
+newer to take. `[update] download = false` makes
 the host build; write it only once every host runs a release that knows the key.
 
 **Releases** (#2003). With `[update] follow = "releases"` in the machine's own fleet.toml (read
