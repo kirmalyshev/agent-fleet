@@ -625,6 +625,10 @@ caches while a simulator is booted or Xcode runs, the ModuleCache while Xcode ru
 when it cannot tell. It takes no browser, model or simulator device. A script has no need to ask a person to free these by hand. What is still
 kept goes to the coordinator, unique work first.
 
+Where a folder lies in memory (a `/tmp` that is a tmpfs, on Linux), its size is said as
+memory in the sweep's report, the floor card and `doctor`, and what goes from it is summed apart,
+not as freed disk.
+
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
 there.
