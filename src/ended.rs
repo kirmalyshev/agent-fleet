@@ -185,13 +185,6 @@ fn held_under(shell: u32, procs: &HashMap<u32, platform::Proc>) -> Result<Option
     Ok(None)
 }
 
-/// Whether `screen` is a program's list of its sessions.
-pub(crate) fn shows_list(screen: &str) -> bool {
-    let all = program::all().iter();
-    all.filter_map(|p| p.detaching.as_ref())
-        .any(|d| (d.lists)(screen))
-}
-
 /// Whether the conversation of `held` runs outside its pane now; `Err` when that is not known.
 pub(crate) fn elsewhere(held: &Held) -> Result<bool> {
     match ask(held, false) {

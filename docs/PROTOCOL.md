@@ -1153,9 +1153,10 @@ rotation, which first sends a doorbell left unsent and waits out its turn.
 
 **Claude Code's list of sessions (#2617).** A line typed into it starts another session. While a
 pane shows it (its three headings, each a line of its own, with no prompt or reply of a conversation
-above them; the program's own reader in `src/program/claude.rs`), no tell is typed, held as a box
+above the first; or, at the bottom of the screen, the list's own input box, empty, over a footer
+ending `? for shortcuts`, or any box over a footer beginning `enter to create`), no tell is typed, held as a box
 with text is; the nudge, the rotation's `/exit` and `restart`'s leave the pane alone. No key is
-pressed to leave the list. A list whose headings are off the screen is not recognised.
+pressed to leave the list. A screen that shows neither is not recognised.
 
 A `CARD` tell that expires is closed unrung (`msg.delivered`, `attempts` 0), never dead-lettered;
 if it was never typed, the fold takes its marks back and its cards come with the next one. The
@@ -2840,7 +2841,8 @@ and only then gives the start command. Not yet asked by the move to another mult
 
 Before anything is begun, rotate looks at what the pane shows. Claude Code's list of its sessions
 has no input box, and words typed there start a session of its own (#2617): nothing is typed
-there, and rotate refuses, saying so. Else the input box must hold no unsent words (#2566), then
+there. Rotate refuses, saying so, unless the records prove that the pane's session moved to the
+background: then that session is ended and the list closed, without `/exit`. Else the input box must hold no unsent words (#2566), then
 the record of the old session is kept, then `/exit` is typed.
 
 `[coordinator] cwd` in the machine's fleet.toml (#1828), absolute, is the folder both

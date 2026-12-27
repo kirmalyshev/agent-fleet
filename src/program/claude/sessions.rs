@@ -14,7 +14,6 @@ pub(super) const DETACHING: Detaching = Detaching {
     folder,
     held,
     records,
-    lists,
     folder_var: "CLAUDE_CONFIG_DIR",
     stop: "stop",
     remove: "rm",
@@ -177,17 +176,4 @@ fn records(folder: &Path) -> Result<Records> {
         }
     }
     Ok(out)
-}
-
-/// The list's own input line at the bottom, with its key hints under it.
-fn lists(screen: &str) -> bool {
-    let bottom: Vec<&str> = screen
-        .lines()
-        .rev()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .take(4)
-        .collect();
-    bottom.contains(&"❯ describe a task for a new session")
-        && bottom.iter().any(|l| l.contains("? for shortcuts"))
 }

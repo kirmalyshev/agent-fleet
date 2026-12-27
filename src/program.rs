@@ -84,8 +84,6 @@ pub(crate) struct Detaching {
     pub held: HeldBy,
     /// All it wrote of its sessions. `Err`: a record is there and cannot be read.
     pub records: fn(&std::path::Path) -> anyhow::Result<Records>,
-    /// Whether the screen shows its list of sessions, not one of them.
-    pub lists: fn(&str) -> bool,
     /// The variable that names its folder, when a person set one.
     pub folder_var: &'static str,
     /// Its commands that end a session, and that also take what the session left.

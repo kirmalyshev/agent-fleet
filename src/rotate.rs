@@ -4,6 +4,7 @@
 
 use crate::mux::Mux;
 pub(crate) use crate::platform::started_exact as process_started;
+use crate::program::screen::session_list;
 use crate::program::start::rotates;
 use crate::stuck::InBox;
 use std::collections::BTreeMap;
@@ -1081,6 +1082,7 @@ async fn tell_step_proved(
 async fn leave(
     sock: &Mux,
     pane: &str,
+    kind: &str,
     held: Option<&Held>,
     w: &Waits,
     late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
@@ -1123,7 +1125,7 @@ async fn leave(
         if !closed
             && screen(sock, pane)
                 .await
-                .is_ok_and(|t| ended::shows_list(&t))
+                .is_ok_and(|t| session_list(Some(kind), &t))
         {
             let Some(held) = held else {
                 bail!(
@@ -1284,21 +1286,16 @@ async fn swap(
             .await
             .context("the old session was not told to exit; it is still the coordinator")?;
     }
-    // A list of sessions has no input box: what is typed there starts a session of its own.
-    if screen(sock, pane)
+    // A list of sessions has no input box: nothing is typed there, so there is none to clear.
+    let listed = screen(sock, pane)
         .await
-        .is_ok_and(|t| ended::shows_list(&t))
-    {
-        bail!(
-            "{pane} shows the program's list of its sessions, not an input box; nothing was \
-             typed there and the old session was not told to exit. Open the coordinator's \
-             session there (enter), or close the list, then rotate again"
-        );
-    }
+        .is_ok_and(|t| session_list(Some(&kind), &t));
     // A person's unsent words hold everything: nothing is begun yet, so nothing to undo.
-    clear_box(sock, pane, &kind, tells)
-        .await
-        .context("the old session was not told to exit; it is still the coordinator")?;
+    if !listed {
+        clear_box(sock, pane, &kind, tells)
+            .await
+            .context("the old session was not told to exit; it is still the coordinator")?;
+    }
     // What tells this session apart, while the pane still holds it (#2409).
     let held = ended::capture(sock, pane).await.context(
         "tell the old session apart before /exit; it was not told to exit and is still the \
@@ -1317,6 +1314,14 @@ async fn swap(
         )?,
         None => false,
     };
+    // Only a session proved moved to the background is closed with the list on the screen.
+    if listed && !moved {
+        bail!(
+            "{pane} shows the program's list of its sessions, not an input box; nothing was \
+             typed there and the old session was not told to exit. Open the coordinator's \
+             session there (enter), or close the list, then rotate again"
+        );
+    }
     match held.as_ref().filter(|_| moved) {
         Some(held) => {
             left = ended::finish_off(held, false, w.exit, w.retry)
@@ -1340,7 +1345,7 @@ async fn swap(
             dialog_answered: false,
         },
     );
-    let ended_in_leave = leave(sock, pane, held.as_ref(), w, late, steps).await;
+    let ended_in_leave = leave(sock, pane, &kind, held.as_ref(), w, late, steps).await;
     if let Err(e) = ended_in_leave.map(|more| left.extend(more)) {
         // The old session is proved gone: this one goes to the standing leads as it is.
         if e.is::<AtShell>() {
@@ -3108,7 +3113,9 @@ mod tests {
             let rule = "─".repeat(20);
             let boxed = self.boxed.lock().unwrap().clone();
             if self.list {
-                let list = "❯ describe a task for a new session\n  ? for shortcuts\n";
+                let list = format!(
+                    "{rule}\n❯ describe a task for a new session\n{rule}\n  ? for shortcuts\n"
+                );
                 return json!({ "read": { "text": list } });
             }
             let text = match self.dialog_up() {
@@ -3888,7 +3895,7 @@ mod tests {
         };
         let err = format!(
             "{:#}",
-            leave(&sock, "w:1", None, &waits, None, None)
+            leave(&sock, "w:1", "claude", None, &waits, None, None)
                 .await
                 .unwrap_err()
         );
@@ -3910,7 +3917,7 @@ mod tests {
         };
         let err = tokio::time::timeout(
             Duration::from_secs(5),
-            leave(&sock, "w:1", None, &waits, None, None),
+            leave(&sock, "w:1", "claude", None, &waits, None, None),
         )
         .await
         .expect("no wait on a closed pane")

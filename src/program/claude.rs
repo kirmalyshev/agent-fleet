@@ -116,11 +116,17 @@ fn state(screen: &str) -> Option<AgentState> {
     }
 }
 
-/// Claude Code's list of sessions (`←` in an empty box, `claude agents`): its three headings, each
-/// a line of its own. Its box takes "a task for a new session", so a line typed there starts
-/// another one (#2617). A conversation that quotes the headings has a prompt or a reply above
-/// them, which the list has not.
+/// Claude Code's list of sessions (`←` in an empty box, `claude agents`). Its box takes "a task
+/// for a new session", so a line typed there starts another one (#2617). Known by its headings,
+/// or by what stands at the bottom: a long list in a short pane draws not all of them. A long list
+/// with text in its box is known by its footer alone.
 fn session_list(screen: &str) -> bool {
+    list_headings(screen) || list_box(screen)
+}
+
+/// Its three headings, each a line of its own. A conversation that quotes them has a prompt or a
+/// reply above them, which the list has not.
+fn list_headings(screen: &str) -> bool {
     let mut headings = ["  Needs input", "  Working", "  Completed"].into_iter();
     let mut next = headings.next();
     let first = next;
@@ -132,6 +138,31 @@ fn session_list(screen: &str) -> bool {
         }
     }
     next.is_none()
+}
+
+/// The last lines of the screen: the list's own input box, its rules around it, one footer below.
+/// What a conversation quotes stands higher up.
+fn list_box(screen: &str) -> bool {
+    let rule = |l: &str| l.starts_with(&"─".repeat(10)) && l.ends_with('─');
+    let mut up = screen
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    let (Some(footer), Some(below)) = (up.next(), up.next()) else {
+        return false;
+    };
+    if !rule(below) {
+        return false;
+    }
+    // With text typed there the footer says what `enter` does.
+    footer.starts_with("enter to create")
+        || footer.ends_with("? for shortcuts")
+            && up
+                .next()
+                .and_then(|l| l.strip_prefix('❯'))
+                .is_some_and(|l| l.trim() == "describe a task for a new session")
+            && up.next().is_some_and(rule)
 }
 
 /// Its box: a rule, the prompt glyph, a rule below.
@@ -491,6 +522,44 @@ mod session_list_tests {
         }
     }
 
+    /// Real 2.1.358, 120x14 with 12 sessions: only one heading is drawn.
+    const SHORT: &str = r"
+12 working
+
+  Working
+❯ ✻ a name        ok, done.      14s
+  ✻ a name        ok, done.      18s
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ describe a task for a new session
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter to open · space to reply · ctrl+x to remove · ? for shortcuts
+";
+    /// The same, with words typed into the box.
+    const SHORT_TYPED: &str = r"
+12 working
+
+  Working
+  ✻ a name        ok, done.      26s
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ half a thought
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  enter to create · esc twice to clear · ctrl+f to find
+";
+
+    #[test]
+    fn a_list_without_its_headings_is_known_by_its_box() {
+        let busy = SHORT.replace(
+            "enter to open · space to reply · ctrl+x to remove",
+            "session still running · ctrl+x to stop · enter to return",
+        );
+        for screen in [SHORT, SHORT_TYPED, &busy] {
+            assert!(!list_headings(screen), "{screen}");
+            assert!(session_list(screen), "{screen}");
+        }
+    }
+
     #[test]
     fn a_conversation_that_quotes_the_list_is_none() {
         let boxed = "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n❯ \n───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n  ? for shortcuts\n";
@@ -504,6 +573,10 @@ mod session_list_tests {
             "❯ describe a task for a new session\n",
         ] {
             assert!(!session_list(&format!("{part}{boxed}")), "{part}");
+        }
+        // The box and the footer of a list, quoted above a conversation's own empty box.
+        for screen in [SHORT, SHORT_TYPED] {
+            assert!(!session_list(&format!("{screen}\n{boxed}")), "{screen}");
         }
     }
 }

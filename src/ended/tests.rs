@@ -463,24 +463,3 @@ async fn end_names_the_quiet_shells() {
         );
     }
 }
-
-#[test]
-fn the_list_of_sessions_is_known_by_its_own_lines() {
-    let list = "  Your session moved to the background · enter to open · esc to return\n\
-                \n❯ ✻ hello         ok, done.\n\
-                ────────────────\n\
-                ❯ describe a task for a new session\n\
-                ────────────────\n\
-                \x20 ⏵⏵ auto mode · enter to return · space to reply · ctrl+x to remove · ? for shortcuts\n";
-    assert!(shows_list(list));
-    assert!(shows_list(&list.replace(
-        "⏵⏵ auto mode · enter to return · space to reply · ctrl+x to remove",
-        "session still running · ctrl+x to stop · enter to return"
-    )));
-    let session =
-        "● ok, done.\n────\n❯ \n────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents\n";
-    assert!(!shows_list(session));
-    assert!(!shows_list(&format!(
-        "{list}a line quoted above\n{session}"
-    )));
-}
