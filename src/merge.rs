@@ -874,7 +874,19 @@ async fn carried(
             let ct = git(&co, &["rev-parse", &format!("{c}^{{tree}}")])
                 .await
                 .map_err(|e| no(format!("rev-parse {c}: {e}")))?;
-            if t != ct {
+            // Where git merges clean, the built files may also be what the build gives (#2006).
+            if t != ct
+                && !rebuild::is_rebuild(
+                    a,
+                    &co,
+                    base,
+                    (p1.as_str(), p2.as_str()),
+                    (t.as_str(), ct.as_str()),
+                    say,
+                )
+                .await
+                .map_err(|e| no(format!("{} cannot be built: {e}", short(&c))))?
+            {
                 return Err(no(format!(
                     "{} is not the clean auto-merge (its tree is not merge-tree's answer)",
                     short(&c)
@@ -2192,12 +2204,9 @@ pub(crate) async fn run_detaching(
         tokio::time::sleep(a.tick * 6).await;
         mergeable = pr_view(a).await?.mergeable;
     }
-    // GitHub may still answer for the base as it was before the batch's last merge.
-    let conflicts = match covered {
-        Some(c) => c.conflicts(a, &pr.base, &head).await?,
-        None => false,
-    };
-    let pushed = conflicts || mergeable == "CONFLICTING";
+    // A batch never rebuilds here: what it merges was checked against its base, GitHub may still
+    // answer for the base as it was before the batch's last merge, and `holds` refuses a conflict.
+    let pushed = covered.is_none() && mergeable == "CONFLICTING";
     let mut told = std::collections::BTreeSet::new();
     let ci = covered.map(|c| c.ci.clone()).unwrap_or_default();
     // Early, so that a red base costs no gate and no push. A batch read it for its stack; it is
@@ -2337,7 +2346,7 @@ async fn rebuild_head(
     head: &str,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<String> {
-    let new = rebuild::push(a, base, head, say)
+    let new = rebuild::push(a, base, head, false, say)
         .await
         // One line: the last line of a refusal is what reaches the implementer.
         .map_err(|e| anyhow!("#{} CONFLICTS with {base}: {}", a.pr, e.replace('\n', " ")))?;

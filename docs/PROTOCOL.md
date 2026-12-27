@@ -4577,7 +4577,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    it is "carried" — when every commit on the head's first-parent chain down to that sha is a
    two-parent merge with nothing hand-edited in: the other parent an ancestor of `origin/<base>`
    and the merge's tree equal to `git merge-tree --write-tree`'s own answer, or to the rebuilt
-   merge of step 7 (built again to prove it), so the verdict covered exactly this content. Up to
+   merge of step 7 (built again to prove it), so the verdict covered exactly this content. Where
+   git merges clean, the built files of step 7 may also be exactly what the build gives from the
+   merged sources (#2006), and nothing else may differ. Up to
    50 merges, proved in this machine's checkout (step 8's); anything else
    refuses.
 5. When the worker's profile names `review`, the independent review at the READY's sha must be
@@ -4751,21 +4753,32 @@ dir).
   batch at this head. Each PR left out is printed with why. It needs a `[merge] gate` and no
   `up_to_date`. With `--only`, the PRs it names and no other, under the same rules.
 - **Order:** `Fixes-main` first, then as `--only` names them, else the oldest READY. While the base
-  is red, one fix of it and the PRs no red workflow concerns (#2254). The one PR that changes a built file goes last, under `--only` too
-  (the command says so): rebuilt, it waits for its new head's checks with nothing behind it. A
-  batch's merge reads the base's CI right before `gh pr merge`, and earlier only before a push.
+  is red, one fix of it and the PRs no red workflow concerns (#2254). A batch's merge reads the
+  base's CI right before `gh pr merge`.
   A PR that changes `.github/`, `scripts/merge-gate*`, `scripts/lint-agents.sh` or
   `.agent-fleet/rebuild.sh` goes alone: the PRs on top of it would be checked by the old copy.
 - **One owner:** at most one PR of a batch changes a file the base's `rebuild.sh --list` names
-  (two built files that merge without a conflict may match no source, and the stack builds only
-  on a conflict). The others are said and wait. Under `merge-gate.sh` any number change the
-  reducer's paths, and are named: the gate replays once over the stack, and a difference no body
-  names halves the stack until its owner is found, as any red does. One whose body has a
-  `replay: expected` line is the only such PR of its batch, since the gate joins those lines and
-  one could hide another PR's difference.
+  (two built files that merge without a conflict may match no source). The others are said and
+  wait. The one taken is a `Fixes-main` one, else one whose head is already past its READY by
+  merges of the base, else the first in order; under `--only`, the first in order. Under
+  `merge-gate.sh` any number change the reducer's paths, and are named: the gate replays once over
+  the stack, and a difference no body names halves the stack until its owner is found, as any red
+  does. One whose body has a `replay: expected` line is the only such PR of its batch, since the
+  gate joins those lines and one could hide another PR's difference.
+- **Built files (#2006):** a PR that changes one is taken only when its head holds the base's last
+  commit that changed one. A batch never rebuilds one and waits for it: the first that is behind,
+  in order, is built on the base, also where git merges them clean, pushed as step 7 does, told
+  in a comment, and left to a later batch, once its checks pass; the READY carries over the push
+  (step 4). One that cannot be built (a conflict in a source, a broken build) is told why in a
+  comment, once a head, and the next one behind is tried, until one is pushed or none is left. That is done at once, or, when the batch takes another PR with built files, once that
+  one has merged. While a PR with built files whose head is past its
+  READY has required checks running or not yet listed, no other is taken or rebuilt, but a
+  `Fixes-main` one; one whose checks failed holds nothing back. A push of its implementer's in
+  between refuses the runner's (a plain push), and then needs a new READY as any push does.
+  Nothing that goes wrong in a rebuild fails the batch: it is said.
 - **One PR** is the plain merge, with no batch.
-- **The stack:** one commit per PR, the tree its squash merge would give (`git merge-tree`, built
-  files rebuilt). A PR that conflicts is left out. The gate gets the tip and
+- **The stack:** one commit per PR, the tree its squash merge would give (`git merge-tree`; nothing is
+  built here). A PR that conflicts is left out. The gate gets the tip and
   `AGENT_FLEET_MERGE_STACK="<pr>:<head> ..."`, and must print `passed tree <tree>` of that tip,
   so a gate that does not know stacks merges nothing.
 - **Merging** goes through the single merge's rules again for each PR. Before `gh pr merge` the
@@ -4791,7 +4804,8 @@ dir).
   `AGENT_FLEET_REPLAY_DB` is unset says `REPLAY SKIPPED`, and passes.
 - **A dead runner:** it holds a lock on `agent-fleet-batch.lock` in the checkout's git common dir
   while it lives. Its host ends an open batch of its own runners whose lock is free
-  (`stopped`), and so does the next batch of the repository. A batch leaves nothing else on disk:
+  (`stopped`), and so does the next batch of the repository on that host; an open batch of
+  another host is left to its own. A batch leaves nothing else on disk:
   the stack's commits are loose objects for `git gc`.
 
 ## Self-update
