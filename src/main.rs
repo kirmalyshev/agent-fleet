@@ -1534,6 +1534,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 ));
             }
             f.extend(doctor::grok_findings(setup::grok_here(&path)));
+            f.extend(doctor::session_record_findings(&|k| std::env::var(k).ok()));
             f.extend(doctor::host_program_findings(&state));
             f.extend(doctor::program_findings(
                 program::local(),

@@ -1558,6 +1558,45 @@ pub fn context_findings(s: &State, threshold: u64) -> Vec<Finding> {
         .collect()
 }
 
+// A record read while the program writes it is half there: only what both looks could not read.
+fn twice(mut look: impl FnMut() -> Vec<String>, wait: std::time::Duration) -> Vec<String> {
+    let first = look();
+    if first.is_empty() {
+        return first;
+    }
+    std::thread::sleep(wait);
+    // What comes before the reason names the file.
+    let file = |why: &String| why.split(": ").next().map(str::to_string);
+    let mut second = look();
+    second.retain(|w| first.iter().any(|f| file(f) == file(w)));
+    second
+}
+
+/// `session-records`: records of a program's sessions that cannot be read, so no handoff or
+/// rotation can prove an old session ended. `var` is this process's environment: an agent
+/// started with another config folder is not looked at.
+pub fn session_record_findings(var: &dyn Fn(&str) -> Option<String>) -> Vec<Finding> {
+    let detaching = crate::program::all()
+        .iter()
+        .filter_map(|p| p.detaching.as_ref());
+    detaching
+        .filter_map(|d| {
+            let folder = (d.folder)(var)?;
+            let moment = std::time::Duration::from_millis(500);
+            let why = twice(|| (d.unreadable)(&folder), moment);
+            let first = why.first()?;
+            Some(finding(
+                "session-records",
+                folder.display().to_string(),
+                format!(
+                    "{} of its session records cannot be read, first: {first}. Until they can, a handoff or rotation may not prove that the old session ended",
+                    why.len()
+                ),
+            ))
+        })
+        .collect()
+}
+
 pub fn target_findings(s: &State, host: &str, max: u64) -> Vec<Finding> {
     let mut trees: Vec<&str> = s
         .worktrees
@@ -7259,6 +7298,44 @@ mod tests {
         // A local edit is the operator's own.
         put(&co, "a = 3\n");
         assert!(stale_fleet_toml_findings(&repos).is_empty());
+    }
+
+    #[test]
+    fn session_records_that_cannot_be_read_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_str().unwrap().to_string();
+        let found =
+            || session_record_findings(&|k| (k == "CLAUDE_CONFIG_DIR").then(|| folder.clone()));
+        assert!(found().is_empty(), "no records at all is not unreadable");
+        std::fs::create_dir_all(dir.path().join("sessions")).unwrap();
+        std::fs::create_dir_all(dir.path().join("jobs/a")).unwrap();
+        std::fs::write(dir.path().join("sessions/1.json"), "{}").unwrap();
+        // Only the whole reader sees a record without its fields.
+        assert!(
+            found()[0].detail.starts_with("1 of its"),
+            "{:?}",
+            found()[0].detail
+        );
+        std::fs::write(dir.path().join("sessions/2.json"), "{").unwrap();
+        std::fs::write(dir.path().join("jobs/a/state.json"), "{").unwrap();
+        let two = found();
+        assert_eq!((two.len(), two[0].kind), (1, "session-records"));
+        assert!(two[0].detail.starts_with("2 of its"), "{}", two[0].detail);
+    }
+
+    #[test]
+    fn a_record_one_look_alone_cannot_read_is_no_finding() {
+        let looks = |mut all: Vec<Vec<&str>>| {
+            let look = || all.remove(0).into_iter().map(String::from).collect();
+            twice(look, std::time::Duration::ZERO)
+        };
+        assert!(looks(vec![vec!["read a: half"], vec![]]).is_empty());
+        assert!(looks(vec![vec!["read a: half"], vec!["read b: half"]]).is_empty());
+        let both = looks(vec![
+            vec!["read a: at 1", "read b: x"],
+            vec!["read a: at 9"],
+        ]);
+        assert_eq!(both, ["read a: at 9"]);
     }
 
     #[test]

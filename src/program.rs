@@ -87,6 +87,8 @@ pub(crate) struct Detaching {
     pub held: HeldBy,
     /// All it wrote of its sessions. `Err`: a record is there and cannot be read.
     pub records: fn(&std::path::Path) -> anyhow::Result<Records>,
+    /// Why each record that cannot be read cannot; empty when `records` reads them all.
+    pub unreadable: fn(&std::path::Path) -> Vec<String>,
     /// Whether it ever ran a session in the background: where not, no other record is read.
     pub has_background: fn(&std::path::Path) -> bool,
     /// Whether its record of the process `pid` says a background session.
