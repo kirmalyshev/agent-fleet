@@ -3660,6 +3660,19 @@ deliberately starts outside its own parents, such as through `systemd-run`. `--p
 the host's own retires and `setup` retiring the agent of its own test need no card.
 `[retire] by_agents = true` in the machine's `fleet.toml` turns the rule off.
 
+**With no card, a lead asks for the cleanup now.** A `retire <agent>` with no `--decide`, no
+`--replace-lead` and no card, run by an agent above `<agent>` in its chain, goes through when
+`<agent>` lacks nothing the `task.ended` cleanup asks: it is up, idle or done for 5 min, started by
+the fleet, has a task that ended, and nothing of `idle::ended_keeps` holds it. The command names
+what is missing. A refused lead is told to clear it and run it again, or to leave it to the
+cleanup, and a peer to ask the agent's lead; only the root coordinator is told of the card. When
+the hub took the write and holds no retire of it (the agent worked meanwhile, or one is open), the
+command says so at once. It writes `retire.requested` with `rule: idle.task_ended`, so the host treats it
+as its own rule's ask (new work, open PRs, the tree, commits on no remote), and before it runs it
+the host also asks its settings (`auto_retire`, `exempt`, a program read from a file) and the pane
+(an empty input box, no list of sessions, no background shell). A host older than this rule skips
+those last two. A refusal there does not stop the cleanup's own ask later.
+
 `agent-fleet retire` of an agent on another host (#1390) prints the `retire.requested` id and
 returns once the hub took the request: the host runs it when it gets there. `retire --result <id>`
 prints its answer and the other hosts' tree lines, and fails while there is none; a request is
@@ -4086,7 +4099,8 @@ machine with no snapshot takes what it sees as its baseline, but for PRs that fa
 change line of a `TICK` that another machine told within two intervals is taken into the snapshot
 and not told again), `[profiles]` —
 a `kind` (the `agent.start` program), `args`, `unset_env`, `env` and `env_file`, a `prefix` for agent
-names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional profile-level
+names, an optional per-repo `cap` (the live and pending agents of the profile; a reviewer at rest with
+its review recorded and nothing new waiting for it is not counted, #2437), a `fallback`, `handoff_min`, an optional profile-level
 `host` pin, an optional `review` profile (see Reviewer at READY) with its `review_ready`
 opt-in, and `browser` (see Browser
 tools) — and `[[rules]]`, first
