@@ -1574,14 +1574,8 @@ impl Host {
     /// behind is told to the repository's lead once a head.
     async fn catch_up(&self, repo: &str, dir: &Path) {
         let root = scan::real(&dir.to_string_lossy());
-        // Both asked right before the merge, after the fetches. A gate runs its scripts out of
-        // the checkout from programs that may stand elsewhere, which the table does not show.
-        let busy = || async {
-            if crate::merge::gate_running(dir).await {
-                return Some("a merge gate runs from it".to_string());
-            }
-            busy_in(scan::table_wait().await.as_ref(), &root)
-        };
+        // Read when asked, right before the merge: an agent may start during the fetches.
+        let busy = || async { busy_in(scan::table_wait().await.as_ref(), &root) };
         let (head, why) = match crate::git::catch_up(dir, busy).await {
             crate::git::CaughtUp::Not => return,
             crate::git::CaughtUp::Moved { from, to } => {
@@ -1908,7 +1902,7 @@ mod tests {
         let held = || std::fs::read_to_string(host.cfg.data_dir.join("checkouts-held.json"));
         let moved = || co.join(".agent-fleet/clean.sh").exists();
 
-        let gate = crate::lock::try_lock(&co.join(".git").join(crate::merge::GATE_LOCK))
+        let gate = crate::lock::try_lock(&co.join(".git").join(crate::git::GATE_LOCK))
             .unwrap()
             .unwrap();
         host.catch_up("o/r", &co).await;

@@ -151,6 +151,19 @@ pub(crate) fn repo_script(root: &Path, rel: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The lock a gate run holds, in its checkout's git common dir.
+pub(crate) const GATE_LOCK: &str = "agent-fleet-merge.lock";
+
+/// Whether a merge gate runs from `checkout` on this machine now, whoever started it (#1285).
+pub(crate) async fn gate_running(checkout: &Path) -> bool {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let Ok(common) = answer(checkout, &args).await else {
+        return false;
+    };
+    // Only a held lock is a running gate: one that cannot be opened names none (#1413).
+    crate::lock::is_held(&Path::new(&common).join(GATE_LOCK))
+}
+
 /// How long `catch_up` gives a fetch.
 const CATCH_UP_FETCH: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -305,6 +318,11 @@ where
             }
             Err(why) => return held(format!("the submodule {path} cannot be read: {why}")),
         }
+    }
+    // A gate runs its scripts out of the checkout from programs that may stand elsewhere, which
+    // `busy` does not see.
+    if gate_running(dir).await {
+        return held("a merge gate runs from it".into());
     }
     if let Some(why) = busy().await {
         return held(why);
