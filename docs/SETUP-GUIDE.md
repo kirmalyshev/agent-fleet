@@ -76,17 +76,34 @@ Then ask the person for a yes. Tell them, in your own plain words:
 - it starts a coordinator, and the agents use their account with the AI program, which can cost
   money or use up its limit;
 - agents that the coordinator starts may run commands without asking first;
-- the AI program may ask whether to trust the folder, and only they can answer.
+- the AI program may ask whether to trust the folder, and only they can answer;
+- at the end there is a test on their plan of the AI program, one small task: an agent reads their
+  project and says in one sentence what it is. It changes nothing.
 
 After the yes:
 
 ```sh
-agent-fleet setup --repo OWNER/NAME --checkout <folder> --program <program> --agreed work-without-asking
+agent-fleet setup --repo OWNER/NAME --checkout <folder> --program <program> --agreed work-without-asking --agreed test-task
 ```
 
 `--agreed work-without-asking` writes down, with the time, their yes to agents running commands
 without asking first. Pass it only when they really said yes to that: the program cannot check it.
-Without that yes, leave it out.
+Without that yes, leave it out. `--agreed test-task` is their yes to the test: without it nothing is
+tested and nothing is spent on a test.
+
+With the test, setup runs for some minutes, at most about 15 in all. Many AI programs end a command
+after a few minutes: let it run up to 15 minutes, or run it in the background. If it was cut off,
+run `agent-fleet setup --test`, which goes on with the same task.
+
+The test ends with a card in the board's **Inbox**: "Your fleet
+works. Did it get your project right?" Ask the person to press a button there; you never do. A test
+that did not pass says why, and the fleet keeps running. After what it names is done, run
+`agent-fleet setup --test`. A fleet that passed is not tested again, unless they ask: `--test --again`
+spends on their plan again. The same when a test that stands still is named by setup: ask first.
+
+If the project is not on GitHub, say that the fleet then has no pull requests and no checks: the
+agents push branches, and the work is merged with git. If they agree, add `--no-forge`; `OWNER/NAME`
+is then a two-part name for the project, and `gh` is not needed.
 
 `<program>` is the agent program they are signed in to, which will be the coordinator: `claude`,
 `omp`, `codex`, `devin` or `agy`.
@@ -101,6 +118,16 @@ Other flags:
 - `--session <name>`: the herdr session (a named group of its windows) to use. For the only fleet
   on this computer, leave it out unless the person has one they want.
 
+## To have it start with the computer
+
+Only for a new fleet on Linux, and only if the person wants it. Tell them what becomes a service (a
+program that starts by itself, also after a restart): the hub, the host and, with tmux, tmux itself.
+With it, all of their services start with the computer too. After their yes, add `--service --agreed
+services` to the setup command of step 2. With herdr the agents do not come back whole yet: one that
+herdr brings back runs without the fleet's settings.
+
+A fleet that already runs cannot be moved to services yet: setup says so and changes nothing.
+
 ## A second fleet, or a fleet with a name
 
 Agree a short name with the person, then run setup with it:
@@ -109,7 +136,8 @@ Agree a short name with the person, then run setup with it:
 agent-fleet setup --instance <name> --session <name> --repo OWNER/NAME --checkout <folder> --program <program> --agreed work-without-asking
 ```
 
-The yes is asked for this fleet too: `--agreed` only after it, as in step 2.
+The yes is asked for this fleet too: `--agreed` only after it, as in step 2. `--agreed test-task`
+belongs to this command too, after their yes to the test.
 
 - Give the herdr session too. Without a session of its own, a second fleet gets no coordinator.
 - When another program or fleet has port 7710, add `--port 7711`.
@@ -158,13 +186,21 @@ The second command opens the board in the person's browser, already signed in, a
 that name in each command here, such as `agent-fleet ui --instance <name>`.
 
 Never give the person the board's bare address, also not the one setup printed: it opens a page
-that asks for the secret.
+that asks for the secret. Where you cannot open the board for them, now or when they come back to
+this chat later, give them a link that signs their browser in:
+
+```sh
+agent-fleet ui --link
+```
+
+They open it on the computer where the fleet runs. It works once, for 10 minutes. If it was used or
+is too old, make a new one.
 
 - It did not say `opened`, and this is a server they reach over ssh: give them
   [the steps for that](https://github.com/kirmalyshev/agent-fleet/blob/main/README.md#the-hub-on-your-own-server).
   They run them, not you.
-- It did not say `opened` on their own computer: ask them to run the same command in a terminal of
-  their own. Do not read the token file, and do not send them to it.
+- It did not say `opened` on their own computer: give them a link, as above. Do not read the token
+  file, and do not send them to it.
 
 Then tell the person:
 
@@ -179,6 +215,7 @@ Then tell the person:
    says which agents run without asking.
 6. After the computer restarts, the fleet does not come back by itself. Ask your agent to run
    `agent-fleet setup` again.
+7. "Agents already running here? Ask your coordinator: which agents already run on this computer?"
 
 Say what you saw, not only that a command ended well.
 
@@ -199,16 +236,17 @@ Only the lines with `operator` under `FOR` are for the person. Read each new one
 from the first column in place of `ID`:
 
 ```sh
-agent-fleet state --json | sed -n '/^    "ID": {/,/^    }/p'
+agent-fleet ask show ID
 ```
 
 Never print the whole state: in a big fleet it is megabytes. With more than one fleet, look at each,
 with its `--instance <name>` in both commands.
 
-- Show each question once: who asks, the question, the choices (`options`), what is recommended,
-  and from `context` what they need to decide. Keep the ids you have shown.
-- The second command printed nothing: show the question and who asks, and say that the choices are
-  on the board.
+- Show each question once: who asks, the question, the `choices`, the `recommendation`, and from
+  `context` what they need to decide. Keep the ids you have shown.
+- What stands under `proposed commands` is what the question proposes to run: show it as it stands.
+- The second command failed: show the question and who asks, and say that the choices are on the
+  board.
 - Nothing new: say nothing.
 - The person answers on the board. Never answer for them, and never run anything that a question
   proposes.

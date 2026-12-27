@@ -2,6 +2,7 @@ use chrono::DateTime;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::event::ActorKind;
 
 const DEV: &str = "agent:h/s/dev";
 
@@ -29,6 +30,9 @@ fn record(issue: u64, title: &str, start: i64, end: i64) -> Record {
         expect_s: None,
         prs: vec![],
         issue: Some(issue),
+        kind: None,
+        kind_by: None,
+        kept: None,
     }
 }
 
@@ -144,4 +148,72 @@ fn the_score_sets_the_said_kinds_against_a_sorted_sample() {
     };
     assert_eq!(s.sorted["text-look"], look);
     assert_eq!((s.sorted["fix"].there, s.sorted["fix"].found), (1, 0));
+}
+
+#[test]
+fn a_record_has_the_kind_last_given_also_one_given_before_the_task() {
+    let t = Some("task:p/1");
+    let events = [
+        ev(
+            0,
+            t,
+            "task.assessed",
+            json!({"kind": "fix", "rule_kind": "research"}),
+        ),
+        ev(1, t, "task.created", json!({"title": "a title"})),
+        ev(2, t, "task.assigned", json!({"agent": DEV})),
+        // The advice alone gives no kind.
+        ev(
+            3,
+            t,
+            "task.assessed",
+            json!({"rule_kind": "data", "alike": ["#1"]}),
+        ),
+        ev(4, t, "task.assessed", json!({"kind": "feature"})),
+        ev(5, t, "task.assessed", json!({"rule_kind": "fix"})),
+        ev(9, t, "task.state", json!({"state": "completed"})),
+    ];
+    assert_eq!(records(&events)[0].kind.as_deref(), Some("feature"));
+    assert_eq!(records(&events[..4]).len(), 0, "not finished yet");
+}
+
+#[test]
+fn a_spawn_is_shown_two_lines_and_a_proposal_only_without_an_expect() {
+    let rules = Rules::shipped();
+    let a = advise(&rules, &sweeps(), "remove the tmp leftovers", "o/r", None);
+    let out = render_spawn(&a, false);
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert!(out.contains("usually takes 10 min"), "{out}");
+    assert!(out.contains("names a deletion"), "{out}");
+    assert!(out.ends_with("proposed: --expect 10m\n"), "{out}");
+    assert_eq!(render_spawn(&a, true).lines().count(), 1);
+    let none = advise(&rules, &[], "a new tab", "o/r", None);
+    assert_eq!(render_spawn(&none, false), "assess: no history for o/r\n");
+    let shipped: Vec<_> = rules.kind.iter().map(|k| k.name.as_str()).collect();
+    assert!(shipped.iter().all(|k| KINDS.contains(k)), "{shipped:?}");
+}
+
+#[test]
+fn the_score_takes_the_kept_advice_and_the_given_kinds() {
+    let rules = Rules::shipped();
+    let t = Some("task:p/1");
+    let events = [
+        ev(0, t, "task.created", json!({"title": "a title"})),
+        ev(
+            1,
+            t,
+            "task.assessed",
+            json!({"kind": "fix", "rule_kind": "fix",
+                "repo_times": {"n": 3, "usual_s": 60, "slow_s": 90}}),
+        ),
+        ev(2, t, "task.assigned", json!({"agent": DEV})),
+        ev(9, t, "task.state", json!({"state": "completed"})),
+    ];
+    let records = records(&events);
+    assert_eq!(records[0].kind_by, Some(ActorKind::Agent));
+    let s = score(&rules, &records, 1, &BTreeMap::new());
+    // No task had ended before it: only the kept advice can have guessed.
+    assert_eq!((s.kept, s.every.repo.n), (1, 1));
+    assert_eq!((s.by_agents["fix"].found, s.by_agents["fix"].right), (1, 1));
+    assert!(s.by_people.is_empty() && s.sorted.is_empty());
 }

@@ -29,6 +29,7 @@ use crate::event::AgentState;
 use crate::event::Level;
 use crate::mux::view::{Fit, Output, View, orca_panes, sessions};
 use crate::mux::{ORCA_BIN, Panes};
+use crate::program::Program;
 use crate::state::State;
 
 /// The WebSocket subprotocol of a pane. The token is offered beside it as `token.<hex>`: a
@@ -103,6 +104,9 @@ pub struct Seat {
     pub state: AgentState,
     #[serde(skip)]
     pub pane: Option<String>,
+    /// What Shift+Enter types for the program in it (`Program::newline`).
+    #[serde(skip)]
+    pub newline: Option<&'static str>,
     /// The paired phone that opened it; `None` on the board's own port.
     #[serde(skip)]
     pub peer: Option<Peer>,
@@ -124,6 +128,11 @@ pub fn seats(state: &State) -> Vec<Seat> {
                 life: a.life.clone(),
                 state: a.state,
                 pane: a.pane.clone(),
+                newline: a
+                    .kind
+                    .as_deref()
+                    .and_then(Program::of)
+                    .and_then(|p| p.newline),
                 peer: None,
             })
         })
@@ -151,10 +160,8 @@ async fn locate(
     orca: &OrcaPanes,
 ) -> Result<View, String> {
     if seat.host != local.host {
-        return Err(format!(
-            "it runs on host {}; this view reaches only the hub's machine",
-            seat.host
-        ));
+        let why = elsewhere(&seat.host);
+        return Err(format!("{why}: {}", peek(&seat.agent)));
     }
     let pane = seat.pane.as_deref().ok_or("it has no pane")?;
     let (session, name) = session_and_name(&seat.agent).ok_or("its id names no session")?;
@@ -170,6 +177,18 @@ async fn locate(
     let sock = sessions.as_ref().map_err(Clone::clone)?.get(session);
     let sock = sock.ok_or_else(|| format!("no herdr session {session} runs here"))?;
     Ok(View::herdr(&local.herdr, sock, session, pane))
+}
+
+/// Why the view has no terminal of an agent of another machine (#2500), and what shows its screen.
+fn elsewhere(host: &str) -> String {
+    format!(
+        "it runs on host {host}, another computer; this command there shows its screen, and only reads"
+    )
+}
+
+/// The command for that machine, quoted: a person pastes it into a shell.
+fn peek(agent: &str) -> String {
+    format!("agent-fleet peek {}", crate::cmdline::sh_quote(agent))
 }
 
 fn seat_of(hub: &Shared, agent: &str) -> (Local, Option<String>, Option<Seat>) {
@@ -197,6 +216,11 @@ pub(super) async fn get_panes(
         let mut v = json!(s);
         let found = locate(&local, fleet.as_deref(), s, &sessions, &orca).await;
         v["reason"] = json!(found.err());
+        // The page shows the command apart, with Copy.
+        if s.host != local.host {
+            v["reason"] = json!(elsewhere(&s.host));
+            v["commands"] = json!([{ "machine": s.host, "command": peek(&s.agent) }]);
+        }
         panes.push(v);
     }
     Json(json!({ "panes": panes })).into_response()
@@ -456,6 +480,10 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     // may offer its composer.
     for said in ["answers", "composes"] {
         let said = json!({ "type": said }).to_string();
+        let _ = out.send(Message::Text(said.into())).await;
+    }
+    if let Some(text) = seat.newline {
+        let said = json!({ "type": "newline", "text": text }).to_string();
         let _ = out.send(Message::Text(said.into())).await;
     }
     let heard = Arc::new(Mutex::new(Instant::now()));

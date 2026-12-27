@@ -25,3 +25,4 @@ if ! grep -q 'android:networkSecurityConfig' "$manifest"; then
 fi
 grep -q 'android:networkSecurityConfig="@xml/network_security_config"' "$manifest"
 if grep -q 'usesCleartextTraffic' "$manifest"; then exit 1; fi
+"$here/icons.sh" android

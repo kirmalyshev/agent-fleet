@@ -70,12 +70,29 @@ async function step(name, run) {
 await inWeb();
 if (!isIos)
   await step('00-keyboard-is-told-no-suggestions', async () => {
+    const adb = (...args) => execFileSync('adb', ['shell', ...args], {encoding: 'utf8'});
+    // A slow emulator puts "Application Not Responding" windows of its own over the app, and
+    // they take the input focus (#2236).
+    adb('settings', 'put', 'global', 'hide_error_dialogs', '1');
     await onScreen('home');
-    await (await driver.$('#link')).click();
-    await sleep(3000);
-    const types = execFileSync('adb', ['shell', 'dumpsys', 'input_method'], {encoding: 'utf8'}).match(/inputType=0x[0-9a-f]+/g) ?? [];
+    const link = await driver.$('#link');
     // TEXT, VARIATION_VISIBLE_PASSWORD, FLAG_NO_SUGGESTIONS.
-    assert.ok(types.includes('inputType=0x80091'), `the keyboard was told ${types.join(' ')}`);
+    const wanted = 'inputType=0x80091';
+    const end = Date.now() + 20000;
+    let types = [];
+    let focus;
+    do {
+      focus = adb('dumpsys', 'window').match(/mCurrentFocus=.*/)?.[0] ?? 'no mCurrentFocus';
+      // One that was up already stays until its program is gone.
+      const stuck = focus.match(/Application (?:Not Responding|Error): ([\w.]+)/)?.[1];
+      if (stuck && stuck !== appId) adb('am', 'force-stop', stuck);
+      else if (focus.includes(`${appId}/`)) await link.click();
+      // Another program's window is over ours.
+      else await driver.activateApp(appId);
+      await sleep(1000);
+      types = adb('dumpsys', 'input_method').match(/inputType=0x[0-9a-f]+/g) ?? [];
+    } while (!types.includes(wanted) && Date.now() < end);
+    assert.ok(types.includes(wanted), `the keyboard was told ${types.join(' ')}; ${focus}`);
   });
 await step('01-pairs-and-shows-the-board', async () => {
   await onScreen('home');

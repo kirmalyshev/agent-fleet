@@ -29,6 +29,10 @@ pub(crate) struct Start {
     /// The word before a session's id that resumes it, in a command shown to a person.
     pub resume_word: &'static str,
     pub coordinator: Coordinator,
+    /// The variable that names a file this program's shell runs before each command, so the
+    /// fleet can act on the command alone, not the program (`spawn::pane::goes_first`).
+    /// `None`: it has no such thing, and its commands rank as the program does.
+    pub command_env: Option<&'static str>,
     /// Its models' names, the strongest first; empty where nothing needs to choose one.
     pub strongest: &'static [&'static str],
     /// The provider T3 Code runs it as. `None`: T3 Code does not start it.
@@ -154,6 +158,17 @@ pub(crate) fn resume_args(kind: &str, session: &str, args: &[String]) -> Option<
 pub(crate) fn resume_command(kind: &str, session: &str) -> String {
     let word = Program::of(kind).map_or("--resume", |p| p.start.resume_word);
     format!("{kind} {word} {session}")
+}
+
+pub(crate) fn can_resume(kind: &str) -> bool {
+    Program::of(kind).is_some_and(|p| p.start.resume.is_some())
+}
+
+/// The session `args` resume, as the program's own line says it.
+pub(crate) fn resumed<'a>(kind: &str, args: &'a [String]) -> Option<&'a str> {
+    let word = Program::of(kind)?.start.resume_word;
+    let pair = args.windows(2).find(|w| w[0] == word)?;
+    Some(&pair[1])
 }
 
 /// Whether the program can hand the coordinator's role to a fresh session of itself.

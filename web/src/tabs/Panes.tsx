@@ -17,9 +17,11 @@ import {ChevronLeft, CircleCheck, Columns2, Info, MessageCircleQuestion, Rows2, 
 import {folded} from '../answers.ts';
 import {age, type Board} from '../board.ts';
 import {offerTalk, openPanel} from '../BoardKeys.tsx';
+import {CommandBlock} from '../CommandBlock.tsx';
 import {inboxItems, inboxOrder, type Item} from '../inbox.ts';
 import {cardOf, setCard, useAnswers, useKept} from '../inboxStore.ts';
 import {plain} from '../attach.ts';
+import {hasMessageField} from '../composing.ts';
 import {spoken} from '../keys.ts';
 import {PaneTerm} from '../PaneTerm.tsx';
 import {PlainWords} from '../PlainWords.tsx';
@@ -122,7 +124,7 @@ function AgentRow({row, isSelected}: {row: Row; isSelected: boolean}) {
 }
 
 /** One agent's terminal, or why there is none. */
-function Shown({slot, token, split, about, below, isPhone, stateAt, composerSlot}: {slot: Slot; token: string} & Pick<ComponentProps<typeof PaneTerm>, 'split' | 'about' | 'below' | 'isPhone' | 'stateAt' | 'composerSlot'>) {
+function Shown({slot, token, split, about, below, isPhone, hasField, stateAt, composerSlot}: {slot: Slot; token: string} & Pick<ComponentProps<typeof PaneTerm>, 'split' | 'about' | 'below' | 'isPhone' | 'hasField' | 'stateAt' | 'composerSlot'>) {
   const {seat, isGone, replaced} = slot;
   const why = isGone ? 'It is down or no longer a lead.' : seat.reason;
   return (
@@ -142,11 +144,12 @@ function Shown({slot, token, split, about, below, isPhone, stateAt, composerSlot
           )}
           {about}
           <Text color="secondary">{`No terminal: ${why}`}</Text>
+          {!isGone && seat.commands?.map(of => <CommandBlock key={of.command} of={of} />)}
           {below}
         </>
       ) : (
         <div style={{flex: 1, minHeight: 0}}>
-          <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} split={split} about={about} below={below} isPhone={isPhone} isBlocked={seat.state === 'blocked'} stateAt={stateAt} composerSlot={composerSlot} />
+          <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} split={split} about={about} below={below} isPhone={isPhone} hasField={hasField} isBlocked={seat.state === 'blocked'} stateAt={stateAt} composerSlot={composerSlot} />
         </div>
       )}
     </VStack>
@@ -483,7 +486,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
                 }}>
                 {isPhone && header(r)}
                 <div style={{flex: 1, minHeight: 0, paddingInline: isSplit ? 'var(--spacing-1)' : 'var(--spacing-2)', ...(isHidden && {display: 'none'})}}>
-                  <Shown slot={r.slot} token={token} split={isSplit ? {name: named(r), tools: tools(r), isFocused} : undefined} about={isPhone || isSplit ? undefined : about(r)} below={isSplit ? undefined : line} isPhone={isPhone} stateAt={stateAt} composerSlot={!isPhone && isFocused ? composerSlot : undefined} />
+                  <Shown slot={r.slot} token={token} split={isSplit ? {name: named(r), tools: tools(r), isFocused} : undefined} about={isPhone || isSplit ? undefined : about(r)} below={isSplit ? undefined : line} isPhone={isPhone} hasField={isPhone || hasMessageField(!!board.pane_message_field)} stateAt={stateAt} composerSlot={!isPhone && isFocused ? composerSlot : undefined} />
                 </div>
               </div>
             </Fragment>
@@ -507,7 +510,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
       <div
         data-talk=""
         onFocus={event => setAnswering(!!question.current?.contains(event.target))}
-        style={room ? {position: 'fixed', insetInline: 0, top: room.top, height: room.height, zIndex: 1, background: 'var(--color-background-body)'} : {height: '100dvh'}}>
+        style={room ? {position: 'fixed', insetInline: 0, top: room.top, height: room.height, zIndex: 1, background: 'var(--color-background-body)'} : {height: '100%'}}>
         {main}
       </div>
     );

@@ -18,12 +18,18 @@ use crate::lock;
 pub(crate) enum Agreed {
     /// The fleet's agents work without a question before each step.
     WorkWithoutAsking,
+    /// The hub, the host and tmux's server are services that start with the computer.
+    Services,
+    /// The test at the end: one small task, on the person's plan.
+    TestTask,
 }
 
 impl Agreed {
     fn word(self) -> &'static str {
         match self {
             Agreed::WorkWithoutAsking => "work-without-asking",
+            Agreed::Services => "services",
+            Agreed::TestTask => "test-task",
         }
     }
 }
@@ -173,6 +179,42 @@ pub(crate) struct Wrote {
     pub blake2s: String,
 }
 
+impl Wrote {
+    pub(super) fn of(file: &Path) -> Result<Self> {
+        let blake2s = sum(file).with_context(|| format!("read {}", file.display()))?;
+        Ok(Wrote {
+            file: file.to_path_buf(),
+            blake2s,
+        })
+    }
+
+    /// Whether the file is as `setup` left it.
+    pub(super) fn unchanged(&self) -> bool {
+        sum(&self.file).is_some_and(|s| s == self.blake2s)
+    }
+}
+
+/// The services `setup` made (#1901).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Services {
+    #[serde(default)]
+    pub units: Vec<Wrote>,
+    /// The `PATH` written into them.
+    #[serde(default)]
+    pub path: String,
+    /// `setup` turned on that the user's services start with the computer.
+    #[serde(default)]
+    pub linger: bool,
+}
+
+/// The test that passed: its task, when, and by which version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Proof {
+    pub task: String,
+    pub at: DateTime<Utc>,
+    pub version: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Record {
     #[serde(default)]
@@ -181,6 +223,14 @@ pub(crate) struct Record {
     pub yes: Vec<Yes>,
     #[serde(default)]
     pub settings: Vec<Wrote>,
+    /// The skill files `setup` wrote into the person's own folders (#2192).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<Wrote>,
+    #[serde(default)]
+    pub services: Services,
+    /// The test of the fleet that passed (#2151 1c).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<Proof>,
     /// What a later binary added: kept through a save.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
@@ -231,10 +281,72 @@ impl Record {
     }
 }
 
+pub(super) fn services(data_dir: &Path) -> Result<Services> {
+    Ok(Record::load(data_dir)?.services)
+}
+
+pub(super) fn change_services(data_dir: &Path, with: impl FnOnce(&mut Services)) -> Result<()> {
+    Record::change(data_dir, |r| with(&mut r.services))
+}
+
+/// Whether the person said yes to `what` in a run before.
+pub(super) fn said_yes(data_dir: &Path, what: Agreed) -> Result<bool> {
+    Ok(Record::load(data_dir)?
+        .yes
+        .iter()
+        .any(|y| y.what == what.word()))
+}
+
+pub(super) fn proof(data_dir: &Path) -> Result<Option<Proof>> {
+    Ok(Record::load(data_dir)?.proof)
+}
+
+pub(super) fn note_proof(data_dir: &Path, task: &str) -> Result<()> {
+    Record::change(data_dir, |r| {
+        r.proof = Some(Proof {
+            task: task.into(),
+            at: Utc::now(),
+            version: env!("AGENT_FLEET_VERSION").into(),
+        });
+    })
+}
+
 fn sum(file: &Path) -> Option<String> {
     let bytes = std::fs::read(file).ok()?;
     let sum = Blake2s256::digest(bytes);
     Some(sum.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Writes down each yes that is not there yet, with when and which version.
+pub(super) fn note_yes(data_dir: &Path, words: &[&str]) -> Result<()> {
+    Record::change(data_dir, |r| {
+        for &what in words {
+            if !r.yes.iter().any(|y| y.what == what) {
+                r.yes.push(Yes {
+                    what: what.into(),
+                    at: Utc::now(),
+                    version: env!("AGENT_FLEET_VERSION").into(),
+                });
+            }
+        }
+    })
+}
+
+pub(super) fn skill_files(data_dir: &Path) -> Result<Vec<Wrote>> {
+    Ok(Record::load(data_dir)?.skills)
+}
+
+pub(super) fn note_skill(data_dir: &Path, file: &Path) -> Result<()> {
+    let blake2s = sum(file).with_context(|| format!("read {}", file.display()))?;
+    Record::change(data_dir, |r| {
+        r.skills.retain(|w| w.file != file);
+        let file = file.to_path_buf();
+        r.skills.push(Wrote { file, blake2s });
+    })
+}
+
+pub(super) fn drop_skill(data_dir: &Path, file: &Path) -> Result<()> {
+    Record::change(data_dir, |r| r.skills.retain(|w| w.file != file))
 }
 
 /// This process's run, as it writes it down.
@@ -307,27 +419,17 @@ impl Journal {
         if yes.is_empty() {
             return Ok(());
         }
-        Record::change(&self.data_dir, |r| {
-            for what in yes.iter().map(|y| y.word()) {
-                if !r.yes.iter().any(|y| y.what == what) {
-                    r.yes.push(Yes {
-                        what: what.into(),
-                        at: Utc::now(),
-                        version: env!("AGENT_FLEET_VERSION").into(),
-                    });
-                }
-            }
-        })
+        let words: Vec<&str> = yes.iter().map(|y| y.word()).collect();
+        note_yes(&self.data_dir, &words)
     }
 
     /// The listed settings files that are still as `setup` left them.
     pub(crate) fn unchanged(&self) -> Result<Vec<PathBuf>> {
         let record = Record::load(&self.data_dir)?;
-        let same = |w: &Wrote| sum(&w.file).is_some_and(|s| s == w.blake2s);
         Ok(record
             .settings
             .into_iter()
-            .filter(same)
+            .filter(Wrote::unchanged)
             .map(|w| w.file)
             .collect())
     }
@@ -353,6 +455,29 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2151: a release before the test reads a record that holds its yes and its proof, and
+    /// keeps both through a save.
+    #[test]
+    fn a_release_before_the_test_keeps_its_yes_and_its_proof() {
+        /// The record as 0.1.3 declares it.
+        #[derive(Serialize, Deserialize)]
+        struct Before {
+            run: Run,
+            yes: Vec<Yes>,
+            settings: Vec<Wrote>,
+            #[serde(flatten)]
+            rest: serde_json::Map<String, serde_json::Value>,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        note_yes(dir.path(), &[Agreed::TestTask.word()]).unwrap();
+        note_proof(dir.path(), "01TASK").unwrap();
+        let new = std::fs::read(file(dir.path())).unwrap();
+        let before: Before = serde_json::from_slice(&new).unwrap();
+        std::fs::write(file(dir.path()), serde_json::to_vec(&before).unwrap()).unwrap();
+        assert!(said_yes(dir.path(), Agreed::TestTask).unwrap());
+        assert_eq!(proof(dir.path()).unwrap().unwrap().task, "01TASK");
+    }
 
     const STEPS: [Step; 8] = [
         Step::Looking,

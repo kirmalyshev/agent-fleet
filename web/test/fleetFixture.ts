@@ -62,7 +62,8 @@ export function rest(): Rest {
     m2: {from: 'agent:mini/unplaced/export-helper', to: scope, kind: 'FYI', text: 'The sandbox key arrived.', since: at(30), mail: {state: 'delivered', at: at(25), rings: 3}},
   };
   data.state.hosts = {
-    studio: {agents: 2, ts: at(0), disk_total: 994e9, disk_free: 3.2e9, machine: {cores: 8, load1: 21, load5: 19, load15: 12, memory_used: 41e9, memory_total: 64e9}, disk: {breakdown: [{path: '~/code/storefront/.worktrees', bytes: 88e9}]}},
+    studio: {agents: 2, ts: at(0), disk_total: 994e9, disk_free: 3.2e9, machine: {cores: 8, load1: 21, load5: 19, load15: 12, memory_used: 41e9, memory_total: 64e9}, disk: {breakdown: [{path: '~/code/storefront/.worktrees', bytes: 88e9}]},
+      programs: [{kind: 'claude', source: 'built-in'}, {kind: 'codex', source: 'built-in'}, {kind: 'opencode', source: 'shipped'}, {kind: 'house-reviewer', source: 'local'}]},
     mini: {agents: 1, ts: at(11), disk_total: 500e9, disk_free: 210e9, machine: null},
   };
   return data;

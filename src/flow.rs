@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::event::{ActorKind, AgentState, Body, Event, Known, PrPhase};
-use crate::pr_lifecycle::{OpenPr, PrLifecycle, Ready, ReviewState, VerdictState, same_sha};
+use crate::pr_lifecycle::{OpenPr, PrLifecycle, ReviewState, VerdictState, lead_ready, same_sha};
 use crate::state::State;
 use crate::stats::Dist;
 
@@ -105,12 +105,19 @@ enum Stands<'a> {
 /// The rule of both lists (#2126), at the newest READY sha. A verdict counts as approval when it
 /// is the one `merge` reads: a kept `VerdictState::Ready`. GitHub's draft mark and review
 /// decision count only when its `pr.state` is of that sha: an older one is about other code.
-fn stands<'a>(state: &'a State, key: &str, o: &'a OpenPr, ready: &Ready) -> Option<Stands<'a>> {
+fn stands<'a>(
+    state: &'a State,
+    key: &str,
+    o: &'a OpenPr,
+    (sha_of_ready, since): (&str, DateTime<Utc>),
+) -> Option<Stands<'a>> {
     let github = state
         .pr_states
         .get(key)
-        .filter(|g| (g.state.head.as_deref()).is_some_and(|h| same_sha(h, &ready.sha)));
-    if github.is_some_and(|g| g.state.state == PrPhase::Draft) || o.changes_stand() {
+        .filter(|g| (g.state.head.as_deref()).is_some_and(|h| same_sha(h, sha_of_ready)));
+    if github.is_some_and(|g| g.state.state == PrPhase::Draft)
+        || o.changes_stand_at(Some((sha_of_ready, since)))
+    {
         return None;
     }
     let decision = github.and_then(|g| g.state.review.as_deref());
@@ -126,7 +133,7 @@ fn stands<'a>(state: &'a State, key: &str, o: &'a OpenPr, ready: &Ready) -> Opti
         at,
         at_head,
     } = &o.verdict
-        && (same_sha(sha, &ready.sha) || (*at > ready.at && *at_head == Some(true)))
+        && (same_sha(sha, sha_of_ready) || (*at > since && *at_head == Some(true)))
     {
         return Some(Stands::Merge { at: *at, by });
     }
@@ -139,7 +146,7 @@ fn stands<'a>(state: &'a State, key: &str, o: &'a OpenPr, ready: &Ready) -> Opti
         });
     }
     match &o.review {
-        ReviewState::Reviewed { sha, .. } if same_sha(sha, &ready.sha) => None,
+        ReviewState::Reviewed { sha, .. } if same_sha(sha, sha_of_ready) => None,
         _ => Some(Stands::Review),
     }
 }
@@ -171,11 +178,15 @@ fn queues(state: &State, now: DateTime<Utc>) -> BTreeMap<String, Queues> {
     let mut out: BTreeMap<String, Queues> = BTreeMap::new();
     for (key, life) in &state.prs {
         let PrLifecycle::Open(o) = life else { continue };
-        let (Some(r), Some((repo, pr))) = (&o.ready, key.rsplit_once('#')) else {
+        // The bound implementer's READY; with none bound, a lead's or the root's (#2139).
+        let ready = (o.ready.as_ref())
+            .map(|r| (r.sha.as_str(), r.at, r.worker.as_str()))
+            .or_else(|| lead_ready(o));
+        let (Some((sha, told, worker)), Some((repo, pr))) = (ready, key.rsplit_once('#')) else {
             continue;
         };
         let Ok(pr) = pr.parse() else { continue };
-        let Some(at_which) = stands(state, key, o, r) else {
+        let Some(at_which) = stands(state, key, o, (sha, told)) else {
             continue;
         };
         let row = |word: &str, since: DateTime<Utc>| Waiting {
@@ -183,8 +194,8 @@ fn queues(state: &State, now: DateTime<Utc>) -> BTreeMap<String, Queues> {
             state: word.into(),
             age_s: (now - since).num_seconds().max(0),
             why: None,
-            title: title(state, &r.worker),
-            author: Some(r.worker.clone()),
+            title: title(state, worker),
+            author: Some(worker.into()),
             reviewer: None,
         };
         let q = out.entry(repo.to_ascii_lowercase()).or_default();
@@ -206,7 +217,7 @@ fn queues(state: &State, now: DateTime<Utc>) -> BTreeMap<String, Queues> {
                 q.review.push(Waiting {
                     why,
                     reviewer,
-                    ..row(word, r.at)
+                    ..row(word, told)
                 });
             }
         }
@@ -763,6 +774,96 @@ mod tests {
         // GitHub still says `changes_requested` at the new head: the new READY answered.
         events.push(github(21, "open", SHA2, Some("changes_requested")));
         is(events, REVIEW);
+    }
+
+    /// #2139: no implementer is bound, so the lead's READY is what is judged.
+    #[test]
+    fn a_leads_own_ready_is_listed_and_judged_the_same() {
+        const OTHER_LEAD: &str = "agent:h/s/l2";
+        let role = ev(
+            "role2",
+            -9,
+            "human:x",
+            "agent.role",
+            json!({"agent": OTHER_LEAD, "level": "domain-lead"}),
+        );
+        let told = |id: &str, mins: i64, text: &str| {
+            ev(
+                id,
+                mins,
+                LEAD,
+                "msg.sent",
+                json!({"to": "coordinator", "kind": "READY", "ref": "o/r#5", "text": text}),
+            )
+        };
+        let says = |mins: i64, word: &str, sha: &str| {
+            ev(
+                &format!("o{mins}"),
+                mins,
+                OTHER_LEAD,
+                "review.verdict",
+                json!({"repo": "o/r", "pr": 5, "sha": sha, "verdict": word, "at_head": true}),
+            )
+        };
+        let mut events = vec![role, told("1", 0, SHA1)];
+        is(events.clone(), REVIEW);
+        let w = waiting(&folded(events.clone()), at(60))["o/r"][0].clone();
+        assert_eq!(
+            (w.state.as_str(), w.author.as_deref()),
+            ("Ready", Some(LEAD))
+        );
+        events.push(says(10, "changes", SHA1));
+        is(events.clone(), NEITHER);
+        events.push(told("2", 20, SHA2));
+        is(events.clone(), REVIEW);
+        events.push(says(30, "ready", SHA2));
+        is(events, MERGE);
+        // No sha, nothing to judge at.
+        is(vec![told("1", 0, "please look")], NEITHER);
+        // A named reviewer: the row says who, and its post at the sha ends the wait.
+        const NAMED: &str = "agent:h/s/n";
+        let mut events = vec![
+            ev(
+                "role2",
+                -9,
+                "human:x",
+                "agent.role",
+                json!({"agent": OTHER_LEAD, "level": "domain-lead"}),
+            ),
+            told("1", 0, SHA1),
+            ev(
+                "n",
+                1,
+                OTHER_LEAD,
+                "review.named",
+                json!({"repo": "o/r", "pr": 5, "reviewer": NAMED}),
+            ),
+        ];
+        let w = waiting(&folded(events.clone()), at(60))["o/r"][0].clone();
+        assert_eq!(w.reviewer.as_deref(), Some(NAMED));
+        events.push(ev(
+            "p",
+            2,
+            NAMED,
+            "review.posted",
+            json!({"repo": "o/r", "pr": 5, "sha": SHA1, "findings": 0}),
+        ));
+        is(events, NEITHER);
+    }
+
+    #[test]
+    fn a_lead_passing_an_implementers_ready_on_adds_no_row() {
+        let passed = ev(
+            "2",
+            5,
+            LEAD,
+            "msg.sent",
+            json!({"to": "coordinator", "kind": "READY", "ref": "o/r#5", "text": SHA1}),
+        );
+        let events = vec![ready("1", 0, 5, SHA1), passed];
+        is(events.clone(), REVIEW);
+        let w = waiting(&folded(events), at(60))["o/r"][0].clone();
+        assert_eq!(w.author.as_deref(), Some("agent:h/s/w"));
     }
 
     #[test]

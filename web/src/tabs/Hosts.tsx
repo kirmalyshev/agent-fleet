@@ -1,4 +1,5 @@
 import {HStack, VStack} from '@astryxdesign/core/Layout';
+import {Heading} from '@astryxdesign/core/Text';
 import {Tooltip} from '@astryxdesign/core/Tooltip';
 import {ago} from '../fleet.ts';
 import {Page} from '../Page.tsx';
@@ -83,6 +84,18 @@ export function HostsTab({title, board, filter, onFilter, token}: TabProps) {
         {/* A sentence with a command in it: a line of its own, not a narrow column's. */}
         {rows.filter(h => h.cannotStart).map(h => <Dim key={h.key}><PlainWords text={`${h.key}: ${h.cannotStart}`} /></Dim>)}
         <Sheet rows={rows} columns={COLUMNS} filter={filter} empty={['No host has reported', 'Start agent-fleet host on each machine; it reports every minute.']} />
+        {!!rows.length && (
+          <VStack gap={2} hAlign="start">
+            <Heading level={4} accessibilityLevel={2}>Agent programs</Heading>
+            <Dim>What the fleet knows how to run on each machine. Whether it is installed there is not shown.</Dim>
+            {rows.map(h => (
+              <VStack key={h.key} gap={0.5} hAlign="start">
+                <Words>{h.key}</Words>
+                <Dim>{h.programs || 'sent no list'}</Dim>
+              </VStack>
+            ))}
+          </VStack>
+        )}
         <Repositories given={fleet.given} filter={filter} />
       </VStack>
     </Page>

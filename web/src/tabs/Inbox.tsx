@@ -1,4 +1,5 @@
 import {createContext, Fragment, useContext, useEffect, useMemo, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode} from 'react';
+import {ChatAnswered} from '../FromChats.tsx';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Banner} from '@astryxdesign/core/Banner';
 import {Button} from '@astryxdesign/core/Button';
@@ -24,16 +25,16 @@ import {AnswerCard} from '../AnswerCard.tsx';
 import {Composer, SentFiles} from '../Attach.tsx';
 import {isUploading, plain} from '../attach.ts';
 import {folded, pressId, type Answer} from '../answers.ts';
-import {age, type Board} from '../board.ts';
+import {age, hasHosts, type Board} from '../board.ts';
 import {formatted} from '../command.ts';
 import {CommandBlock} from '../CommandBlock.tsx';
 import {ExtLink} from '../ExtLink.tsx';
-import {GiveTask} from '../GiveTask.tsx';
+import {GiveTask, SentTasks} from '../GiveTask.tsx';
 import {
   currentIndex, deurl, headingOf, inboxItems, inboxOrder, isEmptyInbox, isShort, layout, linkify, linksIn, listItem, namesManyRepos, needsNote, optParts, paragraphs, pickNext, recommendedIndex, refLabel, settling, shortText, shortUrl, takesTick, tickOf, urlsIn, webUrl, whyYou,
   type Ask, type Item,
 } from '../inbox.ts';
-import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept} from '../inboxStore.ts';
+import {answers, draftOf, cardOf, prune, setCard, setFilter, useAnswers, useKept, type Card as Kept, retakeAsk} from '../inboxStore.ts';
 import {codeParts} from '../findings.ts';
 import {named} from '../keys.ts';
 import {keepPictures, usePicture} from '../pictures.ts';
@@ -47,6 +48,8 @@ import {useGrowing} from '../useGrowing.ts';
 import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
 import {Caps} from '../KeyHint.tsx';
+import {useInboxGoals} from '../Late.tsx';
+import {plural} from '../goalsView.ts';
 
 const short = (id: string) => id.split('/').pop() ?? id;
 const cardElements = () => [...document.querySelectorAll<HTMLElement>('[data-card]')];
@@ -429,7 +432,7 @@ export function Tick({item, kept}: {item: Item; kept: Kept}) {
 }
 
 /** The time left to Undo, by the hub's clock. It shows the deadline; the hub acts on it. */
-function TimeLeft({until, skew}: {until: string; skew: number}) {
+export function TimeLeft({until, skew}: {until: string; skew: number}) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 250);
@@ -755,6 +758,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   const mine = useAnswers();
   useAnchor();
   const paneOf = usePanes(token, all.length > 0);
+  const onGoals = useInboxGoals(board, token, skew);
 
   useBoardTruth(board, askedAt);
 
@@ -783,7 +787,7 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
   const {live, sent} = inboxItems(all, kept.filter, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const {now, later, gone} = inboxOrder(live);
   // With nothing in it the prompt is the page; a hub without the prompt has the empty state.
-  const isEmpty = !!board.given && isEmptyInbox(all, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
+  const isEmpty = !!board.given && !onGoals.count && isEmptyInbox(all, Date.now() + skew, id => mine[id] !== undefined || kept.cards[id]?.isChanging === true);
   const waiting = live.filter(i => !folded(i, mine[i.id])).length;
   // A card is long: a few now, the rest after the paint. A link to one has them all at once.
   let left = useGrowing(live.length + sent.length, 4, address.card !== null);
@@ -804,6 +808,18 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       </>
     );
 
+  const chats = board.given?.chats;
+  const chatAnswers = chats?.answered ?? [];
+  const answered = (items: Item[]) =>
+    items.length + chatAnswers.length > 0 && (
+      <>
+        <Heading level={4} accessibilityLevel={2} color="secondary">Answered</Heading>
+        {cards(items)}
+        {chatAnswers.map(a => <ChatAnswered key={a.ask} answer={a} onNotMe={retakeAsk} />)}
+      </>
+    );
+  const hasNone = !live.length && !sent.length && !chatAnswers.length;
+
   return (
     <VStack gap={6}>
       <HStack gap={3} vAlign="start" wrap="wrap">
@@ -812,7 +828,9 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
             <Heading level={1}>Inbox</Heading>
             {!isEmpty && (
               <Text color="secondary">
-                {waiting === 1 ? '1 question waits' : `${waiting} questions wait`}, blockers first.
+                {onGoals.waiting
+                  ? `${waiting ? `${plural(waiting, 'question')} and ` : ''}${plural(onGoals.waiting, 'thing')} on goals ${waiting + onGoals.waiting === 1 ? 'waits' : 'wait'} for you.`
+                  : `${waiting === 1 ? '1 question waits' : `${waiting} questions wait`}, blockers first.`}
               </Text>
             )}
           </VStack>
@@ -823,15 +841,15 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
       {/* One element, empty or not, so a question that arrives takes nothing from under the person typing. */}
       {board.given && (
         <div style={{width: '100%', maxWidth: isEmpty ? 680 : 'none', marginInline: 'auto', marginTop: isEmpty ? '16vh' : 0}}>
-          <GiveTask given={board.given} skew={skew} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
+          <GiveTask given={board.given} isPrompt={isEmpty} isAboveSteps={firstSteps(board, isEmpty).length > 0} />
         </div>
       )}
       <FirstSteps board={board} hasField={isEmpty} />
-      {isEmpty ? (
+      {isEmpty && hasNone ? (
         <Text type="supporting" color="secondary" display="block" justify="center">
           No questions for you right now.
         </Text>
-      ) : !live.length && !sent.length ? (
+      ) : hasNone && !onGoals.count ? (
         kept.filter.trim() ? (
           <EmptyState headingLevel={2} title="Nothing matches the filter" />
         ) : (
@@ -842,9 +860,15 @@ function Cards({board, token, skew, askedAt, address}: TabProps) {
           {live.length > 0 && waiting === 0 && <Text color="secondary">Nothing else is waiting for you.</Text>}
           {cards(take(now))}
           {section('Not urgent', take(later))}
-          {section('Answered', take(sent))}
+          {onGoals.sections}
+          {answered(take(sent))}
           {section('The agent that asked is gone', take(gone))}
         </VStack>
+      )}
+      {board.given && (
+        <div style={{width: '100%', maxWidth: isEmpty && hasNone ? 680 : 'none', marginInline: 'auto'}}>
+          <SentTasks given={board.given} hasHosts={hasHosts(board)} skew={skew} under={onGoals.under} />
+        </div>
       )}
     </VStack>
   );

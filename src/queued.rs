@@ -188,6 +188,13 @@ pub const MAX_WAIT: Duration = Duration::hours(2);
 /// How often the host retries its queue.
 const EVERY: Duration = Duration::minutes(2);
 
+/// [`EVERY`], or the shorter interval a test sets, so that it need not sit through one.
+fn every() -> Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_QUEUE_S").ok();
+    let set = set.and_then(|s| s.parse().ok());
+    set.map_or(EVERY, Duration::seconds)
+}
+
 /// A `Trying` this old has lost its child (the 60 s limit kills its group, and any
 /// `spawn.requested` it wrote would have folded): the pass retries it as a newer attempt.
 const TRY_STALE: Duration = Duration::seconds(90);
@@ -414,7 +421,7 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 
 pub(crate) async fn serve_with(host: &Arc<Host>, s: &State, seen: &mut Seen, exe: &Path) {
     let now = Utc::now();
-    if seen.last.is_some_and(|t| now - t < EVERY) {
+    if seen.last.is_some_and(|t| now - t < every()) {
         return;
     }
     seen.last = Some(now);
@@ -838,6 +845,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -921,6 +929,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 mux_down: None,
+                away: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,

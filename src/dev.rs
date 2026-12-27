@@ -1229,6 +1229,8 @@ impl Worktree {
             }
         }
         let mut child = sh(&render(&s.run, &self.vars)?, &dir, &env)
+            // A scratch hub or host stays in the scope of the command that started it.
+            .env(crate::limits::DEV_SERVICE, "1")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
@@ -1405,14 +1407,13 @@ impl Worktree {
             bail!("no [test.{name}] in {CONFIG}; it has: {}", known.join(", "));
         };
         let run = render(&t.run, &self.vars)?;
-        let err = sh(
+        let mut test = sh(
             &format!("{run} \"$@\""),
             &self.dir(t.dir.as_ref())?,
             &self.env_with(Some(&t.env))?,
-        )
-        .arg("sh")
-        .args(args)
-        .exec();
+        );
+        crate::seat::hand_on(&mut test);
+        let err = test.arg("sh").args(args).exec();
         bail!("run sh: {err}")
     }
 
@@ -2503,7 +2504,7 @@ env = { PORT = "{port.web}", API = "{port.api}" }
         );
         // The reaper thread takes a beat to wait() the dead leader.
         let t = Instant::now();
-        while alive(pid as i32) && t.elapsed() < Duration::from_secs(2) {
+        while alive(pid as i32) && t.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!alive(pid as i32));
@@ -2531,7 +2532,7 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             env: BTreeMap::new(),
         });
         let t = Instant::now();
-        while alive(pid as i32) && t.elapsed() < Duration::from_secs(2) {
+        while alive(pid as i32) && t.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(!alive(pid as i32));

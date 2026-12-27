@@ -65,6 +65,12 @@ pub fn disposable(dir: &Path) -> Option<PathBuf> {
     root_in(dir, &roots())
 }
 
+/// Whether `dir` is a disposable directory of its own. `/tmp` itself is none: it is also where
+/// tmux keeps the sockets of the live server.
+pub(crate) fn disposable_of_its_own(dir: &Path) -> bool {
+    disposable(dir).is_some_and(|root| dir.canonicalize().is_ok_and(|dir| dir != root))
+}
+
 /// Why a scratch host may not start on this multiplexer. `socket_flag`: `--herdr-socket` was on
 /// the command line, not taken from `HERDR_SOCKET_PATH`.
 pub fn refuse_mux(
@@ -79,11 +85,7 @@ pub fn refuse_mux(
              or name the socket with --herdr-socket"
         }
         // A tmux server of its own: the server's name comes from the instance alone.
-        MuxKind::Tmux
-            if !tmux_tmpdir.is_some_and(|d| {
-                disposable(d).is_some_and(|root| d.canonicalize().is_ok_and(|d| d != root))
-            }) =>
-        {
+        MuxKind::Tmux if !tmux_tmpdir.is_some_and(disposable_of_its_own) => {
             "TMUX_TMPDIR names no disposable directory of its own, so the tmux server may be the \
              live one: set TMUX_TMPDIR=$(mktemp -d); no flag allows it"
         }

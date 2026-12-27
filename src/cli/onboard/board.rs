@@ -26,15 +26,15 @@ pub(super) fn forget(data_dir: &Path) {
 
 /// What `setup` says. `open` runs the browser, only when there is a `screen` and it did not run
 /// before, and says whether that worked.
-pub(super) fn open_once(
+pub(super) async fn open_once(
     data_dir: &Path,
     screen: bool,
-    open: impl FnOnce() -> bool,
+    open: impl AsyncFnOnce() -> bool,
 ) -> &'static str {
     if record(data_dir).exists() {
         return BEFORE;
     }
-    if screen && open() {
+    if screen && open().await {
         remember(data_dir);
         return OPENED;
     }
@@ -45,24 +45,27 @@ pub(super) fn open_once(
 mod tests {
     use super::*;
 
-    #[test]
-    fn it_opens_once_in_each_fleet() {
+    #[tokio::test]
+    async fn it_opens_once_in_each_fleet() {
         let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         for fleet in [a.path(), b.path()] {
-            assert_eq!(open_once(fleet, true, || true), OPENED);
-            assert_eq!(open_once(fleet, true, || panic!("twice")), BEFORE);
+            assert_eq!(open_once(fleet, true, async || true).await, OPENED);
+            assert_eq!(
+                open_once(fleet, true, async || panic!("twice")).await,
+                BEFORE
+            );
         }
         forget(a.path());
-        assert_eq!(open_once(a.path(), true, || true), OPENED);
+        assert_eq!(open_once(a.path(), true, async || true).await, OPENED);
     }
 
-    #[test]
-    fn without_a_screen_or_a_working_browser_it_gives_the_command_and_tries_again() {
+    #[tokio::test]
+    async fn without_a_screen_or_a_working_browser_it_gives_the_command_and_tries_again() {
         let dir = tempfile::tempdir().unwrap();
-        let none = open_once(dir.path(), false, || panic!("no screen"));
+        let none = open_once(dir.path(), false, async || panic!("no screen")).await;
         assert_eq!(none, BY_HAND);
-        assert_eq!(open_once(dir.path(), true, || false), BY_HAND);
-        assert_eq!(open_once(dir.path(), true, || true), OPENED);
+        assert_eq!(open_once(dir.path(), true, async || false).await, BY_HAND);
+        assert_eq!(open_once(dir.path(), true, async || true).await, OPENED);
     }
 
     #[test]
