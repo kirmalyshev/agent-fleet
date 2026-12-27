@@ -3297,7 +3297,6 @@ pub(crate) mod tests {
             repos: vec!["o/r".into()],
             mux_down: None,
             away: None,
-            no_check: None,
             claude_untrusted: None,
             commit: None,
             behind_since: None,
