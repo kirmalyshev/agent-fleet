@@ -324,6 +324,10 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(Path::new(&home).join("Library/Application Support/agent-fleet"))
 }
 
+pub fn has_network_route() -> Option<bool> {
+    output("netstat", &["-rn"]).map(|s| super::tools::has_default_route(&s))
+}
+
 pub(crate) mod groups {
     use anyhow::{Result, bail};
 
