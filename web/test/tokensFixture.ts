@@ -1,6 +1,5 @@
 // Made-up token counts for the board and the Stats card (#1721).
-import {didOfDays} from './didFixture.ts';
-import {diskOf, TODAY} from './diskFixture.ts';
+import {TODAY} from './fieldFixture.ts';
 import {BOARD} from './fixture.ts';
 
 const A = (name: string) => `agent:studio/shop/${name}`;
@@ -49,7 +48,7 @@ export const card = {
   tasks: TASKS.slice(0, 5).map(([n, title, used]) => ({id: `task:recipes-app/${n}`, name: `recipes-app/${n} ${title}`, ...used})),
 };
 
-export const answers = (served: unknown, tokens?: unknown): Record<string, unknown> => ({'/board': served, '/did': didOfDays(), '/disk': diskOf(), ...(tokens ? {'/tokens': tokens} : {})});
+export const answers = (served: unknown, tokens?: unknown): Record<string, unknown> => ({'/board': served, ...(tokens ? {'/tokens': tokens} : {})});
 
 /** The same counts once a price can be said of them: one at list price, one with a part off it, one unknown. */
 const OFF = {tokens: 2_100_000, why: ['fast']};

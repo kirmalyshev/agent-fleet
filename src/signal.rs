@@ -804,7 +804,7 @@ pub async fn context_full(
             host,
             "context_full",
             Some(format!("context {:.0}% used", pct)),
-            Path::new(""),
+            &Value::Null,
             &spooled,
         ),
     )

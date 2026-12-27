@@ -11,6 +11,7 @@ d=$(mktemp -d)
 cp "$1" "$d/agent-fleet-x86_64-unknown-linux-gnu"
 cp "$1" "$d/agent-fleet-aarch64-apple-darwin"
 (cd "$d" && shasum -a 256 agent-fleet-* >SHA256SUMS)
+# A build that is no release says `X.Y.Z+main`; the formula and its test take that as the version.
 version=$("$1" --version | awk '{print $2}')
 brew tap-new --no-git local/fleet
 "$here/homebrew-formula.sh" "$version" "$d/SHA256SUMS" "file://$d" \

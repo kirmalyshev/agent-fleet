@@ -4,6 +4,7 @@
 pub(crate) mod assess;
 pub(crate) mod chat;
 pub(crate) mod coordinator;
+pub(crate) mod coordinator_move;
 pub(crate) mod ctx;
 pub(crate) mod found;
 pub(crate) mod gate;
@@ -783,7 +784,8 @@ pub(crate) enum Cmd {
     /// `--pane-only` instead closes only the pane of an agent a handoff replaced — the leftover
     /// the handoff could not close; the worktree is the replacement's. For an agent on another
     /// host the retire is queued and the command returns at once: read the answer with
-    /// `--result <event id>` (an agent that asked is also sent it).
+    /// `--result <event id>` (an agent that asked is also sent it). An agent needs the
+    /// person's yes: `ask retire <agent>`, then `--card <id>`.
     Retire {
         /// The agent: a name or full id.
         #[arg(required_unless_present_any = ["worktree", "result"], conflicts_with = "worktree")]
@@ -819,6 +821,10 @@ pub(crate) enum Cmd {
         /// lead could not close — and nothing else; the worktree is the replacement's.
         #[arg(long, conflicts_with_all = ["worktree", "decide", "replace_lead"])]
         pane_only: bool,
+        /// The person's yes, which an agent needs: the card `ask retire` raised about this
+        /// agent, answered yes by a press. It serves one retire.
+        #[arg(long, value_name = "CARD", conflicts_with_all = ["worktree", "result", "pane_only"])]
+        card: Option<String>,
     },
     /// Restart an agent's program (to apply an update) and resume the same session in the same
     /// pane, with the arguments it ran with; the pane's shell keeps its environment. The
@@ -1253,6 +1259,9 @@ pub(crate) enum CoordinatorCmd {
         #[arg(long, hide = true, value_name = "PANE")]
         finish: Option<String>,
     },
+    /// Take off the record of an earlier coordinator that may still run, where it can never be
+    /// read as ended. A person types it at a terminal; until then no coordinator is started.
+    Forget,
     /// Snapshot host pressure, quota exhaustion, probes and open PRs; tell the coordinator only
     /// when the snapshot changed. This is the cheap script a scheduler runs instead of a model turn.
     Tick {
@@ -1263,6 +1272,17 @@ pub(crate) enum CoordinatorCmd {
         #[arg(long, conflicts_with = "dry_run")]
         baseline: bool,
     },
+    /// Move the coordinator into a T3 Code chat, or back. A person types it at a terminal: the
+    /// chat asks them before it runs a command or changes a file. The other agents stay where
+    /// they are.
+    Move {
+        /// Where to: `t3code`, or `herdr` to come back.
+        #[arg(long, value_parser = ["t3code", "herdr"])]
+        to: String,
+    },
+    /// What the new coordinator chat runs first.
+    #[command(hide = true)]
+    Claim { word: String },
 }
 
 #[derive(Subcommand)]
@@ -1603,6 +1623,14 @@ pub(crate) enum AskCmd {
     /// Answer a question that is for you: an implementer's to its lead, or any such question as
     /// the root coordinator. The asker is told it is yours, not the operator's.
     Answer { ask: String, text: String },
+    /// Ask the person to let you retire an agent: a card with `yes` and `no` that serves one
+    /// `retire <agent> --card <id>`. Prefer closing the agent's task: the cleanup takes it.
+    Retire {
+        /// The agent: a name or full id.
+        agent: String,
+        /// Why it has to go by hand.
+        why: String,
+    },
     /// Say whether an answer is a decision, or only a question or a comment: the asker, a lead
     /// above it or the coordinator, until the operator has said. <ask> is the `ask.raised` id.
     #[command(group = clap::ArgGroup::new("as").required(true))]

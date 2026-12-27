@@ -8,7 +8,6 @@
 
 use std::collections::HashSet;
 use std::fmt::Arguments;
-use std::io::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -34,11 +33,6 @@ pub(super) struct Progress {
 /// What runs before each commit: nothing, or a test's hold or failure. `true`: a commit of
 /// waiting writes; `false`: the committer's own try.
 pub(super) type Before = Box<dyn Fn(bool) -> Result<()> + Send + Sync>;
-
-/// `eprintln!` panics when stderr cannot be written, and that may be on the disk that is full.
-fn say(line: Arguments) {
-    let _ = writeln!(std::io::stderr(), "agent-fleet hub: {line}");
-}
 
 /// The wait before the first try, the longest one, and how long the list has to stay open for
 /// the next failure to count as a new one.
@@ -141,7 +135,7 @@ const READ_PAUSE: Duration = Duration::from_millis(2500);
 /// The hub cannot go on. A service manager starts it again (exit 75); in a bare pane a person
 /// does.
 fn end(why: &str) -> ! {
-    say(format_args!("{why}; ending"));
+    eprintln!("agent-fleet hub: {why}; ending");
     std::process::exit(75);
 }
 
@@ -170,7 +164,7 @@ fn run(committer: &Committer, hub: &Weak<Mutex<Hub>>, db: &Path) {
                 committer.waiting.open();
                 pause.opened = Some(Instant::now());
                 wait = None;
-                say(format_args!("the log takes writes again"));
+                eprintln!("agent-fleet hub: the log takes writes again");
             }
             continue;
         }
@@ -200,7 +194,7 @@ impl Hub {
     /// closed, which was said once and would be met on every pass.
     pub(super) fn complain(&self, line: Arguments) {
         if self.store.closed_since().is_none() {
-            say(line);
+            eprintln!("agent-fleet hub: {line}");
         }
     }
 
@@ -230,10 +224,10 @@ impl Hub {
             return false;
         };
         committer.waiting.close();
-        say(format_args!(
-            "COMMIT FAILED, the writes that waited are refused, no write is taken until one \
+        eprintln!(
+            "agent-fleet hub: COMMIT FAILED, the writes that waited are refused, no write is taken until one \
              goes through, and the state is read from the log again: {why:#}"
-        ));
+        );
         let read = || {
             let state = crate::checkpoint::state_of(&self.store)?;
             Ok::<_, anyhow::Error>((state, self.store.len()?))
@@ -243,7 +237,7 @@ impl Hub {
             match read() {
                 Ok(read) => break read,
                 Err(e) if tries < READ_TRIES => {
-                    say(format_args!("the log cannot be read yet: {e:#}"));
+                    eprintln!("agent-fleet hub: the log cannot be read yet: {e:#}");
                     tries += 1;
                     std::thread::sleep(READ_PAUSE);
                 }
@@ -519,8 +513,8 @@ pub(super) mod tests {
         let bed = bed();
         bed.closed.store(true, Ordering::SeqCst);
         let mut hub = bed.hub.lock().unwrap();
-        hub.clear_note("one").unwrap();
-        hub.clear_note("two").unwrap();
+        hub.clear_notes(&["one".into()]).unwrap();
+        hub.clear_notes(&["two".into()]).unwrap();
         assert_eq!(hub.cleared_notes().len(), 2);
         // A board press twice, with a coordinator to take it.
         let actor = Actor {
@@ -618,7 +612,7 @@ pub(super) mod tests {
             let mut hub = bed.hub.lock().unwrap();
             hub.drain();
             assert_eq!(hub.progress.borrow().failed, 1, "one read of the state");
-            assert!(hub.clear_note("x").is_err());
+            assert!(hub.clear_notes(&["x".into()]).is_err());
             assert!(hub.stats_hub().unwrap()["cannot_write_since"].is_string());
         }
         bed.fail.store(false, Ordering::SeqCst);
@@ -704,5 +698,110 @@ pub(super) mod tests {
         // The one held, and the rest together.
         assert_eq!(bed.commits.load(Ordering::SeqCst), 2);
         assert_eq!(logged(&bed), 50);
+    }
+
+    async fn batch(base: &str, body: Value) -> (StatusCode, Value) {
+        let sent = reqwest::Client::new()
+            .post(format!("{base}/events/batch"))
+            .bearer_auth("tok")
+            .json(&body);
+        let got = sent.send().await.unwrap();
+        let status = got.status();
+        (status, got.json().await.unwrap())
+    }
+
+    fn statuses(results: &[Value]) -> Vec<u64> {
+        results
+            .iter()
+            .map(|r| r["status"].as_u64().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_batch_answers_each_line_in_order_after_one_commit_and_a_refused_one_stops_nothing() {
+        let bed = bed();
+        let base = served(&bed).await;
+        let first = assign("agent:h/s/a", "task:p/1");
+        // Refused only because the line before it was taken.
+        let claimed = assign("agent:h/s/b", "task:p/1");
+        let lines = [
+            first.clone(),
+            claimed.clone(),
+            "no event".into(),
+            first.clone(),
+            assign("agent:h/s/b", "task:p/2"),
+        ];
+        bed.closed.store(true, Ordering::SeqCst);
+        let held = tokio::spawn({
+            let (base, body) = (base.clone(), serde_json::json!({ "events": lines }));
+            async move { batch(&base, body).await }
+        });
+        while bed.hub.lock().unwrap().events < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!held.is_finished(), "answered before the commit");
+        bed.closed.store(false, Ordering::SeqCst);
+        let (status, answer) = held.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let results = answer["results"].as_array().unwrap();
+        assert_eq!(statuses(results), [200, 409, 400, 200, 200]);
+        assert_eq!(results[0]["id"], first["id"]);
+        assert_eq!(results[0]["duplicate"], false);
+        assert_eq!(results[1]["id"], claimed["id"]);
+        assert!(results[1]["error"].is_string());
+        assert_eq!(results[2]["id"], Value::Null);
+        assert_eq!(results[3]["duplicate"], true);
+        assert_eq!(logged(&bed), 2);
+        assert!(bed.commits.load(Ordering::SeqCst) <= 2);
+        let hub = bed.hub.lock().unwrap();
+        assert_eq!(hub.post_us.len(), 5);
+        assert_eq!(
+            (hub.outcomes["accepted"], hub.outcomes["duplicate"]),
+            (2, 1)
+        );
+        assert_eq!((hub.outcomes["409"], hub.outcomes["400"]), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_batch_stops_before_a_line_the_hub_cannot_write_and_a_failed_commit_refuses_it_all() {
+        let bed = bed();
+        let base = served(&bed).await;
+        let kept = assign("agent:h/s/k", "task:p/k");
+        assert_eq!(post(&base, &kept).await.unwrap(), StatusCode::OK);
+        let new = [1, 2].map(|n| assign(&format!("agent:h/s/a{n}"), &format!("task:p/{n}")));
+        bed.fail.store(true, Ordering::SeqCst);
+        let refused = batch(&base, serde_json::json!({ "events": new })).await;
+        assert_eq!(refused.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(refused.1["error"].is_string());
+        // With the list closed: what the log has is answered, and the hub stops at the rest.
+        let lines = [&kept, &new[0], &kept];
+        let (status, answer) = batch(&base, serde_json::json!({ "events": lines })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(statuses(answer["results"].as_array().unwrap()), [200]);
+        assert_eq!(logged(&bed), 1);
+        bed.fail.store(false, Ordering::SeqCst);
+        until_open(&bed).await;
+        let (_, answer) = batch(&base, serde_json::json!({ "events": new })).await;
+        assert_eq!(statuses(answer["results"].as_array().unwrap()), [200, 200]);
+        assert_eq!(logged(&bed), 3);
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_answered_short_after_its_time_or_its_lines_and_needs_a_list() {
+        let bed = bed();
+        let base = served(&bed).await;
+        let scope = Scope::Shared(Arc::default());
+        let lines: Vec<_> = (0..101)
+            .map(|n| assign(&format!("agent:h/s/a{n}"), &format!("task:p/{n}")))
+            .collect();
+        let none = Duration::ZERO;
+        let short = crate::hub::take_batch(&bed.hub, "gh", lines.clone(), &scope, none).await;
+        assert_eq!(statuses(&short), [200]);
+        let (_, answer) = batch(&base, serde_json::json!({ "events": lines })).await;
+        assert_eq!(answer["results"].as_array().unwrap().len(), 100);
+        assert_eq!(bed.hub.lock().unwrap().events, 100);
+        let (status, answer) = batch(&base, serde_json::json!({ "events": 1 })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(answer["error"].is_string());
     }
 }
