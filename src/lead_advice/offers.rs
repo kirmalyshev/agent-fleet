@@ -1,7 +1,8 @@
 //! Work nobody holds, for a lead that has been free for `FREE_FOR` (#2576): which task each such
 //! lead could be given, and why that one. Pure; it gives nothing and orders nothing.
 
-use std::collections::BTreeSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -26,20 +27,25 @@ pub struct Offer {
     pub title: String,
     /// Why this task, in words: its goal, what of the lead's it matches.
     pub why: String,
+    /// The number of its goal in the order of goals (#2576), when it is next there.
+    pub goal_no: Option<usize>,
 }
 
 impl Offer {
     pub fn text(&self) -> String {
-        format!(
-            "{} has been free for {}, and nobody holds {} \"{}\" ({}). Will you give it? \
-             `agent-fleet task add {} --to {}`",
+        let free = format!(
+            "{} has been free for {}",
             name(&self.lead),
-            super::span(self.free_for),
-            self.task,
-            self.title,
-            self.why,
-            self.task,
-            self.lead,
+            super::span(self.free_for)
+        );
+        let (task, title, why) = (&self.task, &self.title, &self.why);
+        let what = match self.goal_no {
+            Some(n) => format!(". Next in the order: {task} \"{title}\", goal {n} ({why})"),
+            None => format!(", and nobody holds {task} \"{title}\" ({why})"),
+        };
+        format!(
+            "{free}{what}. Will you give it? `agent-fleet task add {task} --to {}`",
+            self.lead
         )
     }
 }
@@ -94,7 +100,7 @@ fn unheld(s: &State, now: DateTime<Utc>) -> Vec<(&str, &Task)> {
             };
             free && now - moved(t) >= GIVING
                 && !spawning.contains(*id)
-                && !s.blockers.values().any(|b| b.task.as_deref() == Some(*id))
+                && s.holding(id).next().is_none()
                 && !t
                     .blocked_by
                     .iter()
@@ -141,9 +147,28 @@ fn takes(s: &State, l: &Lead, now: DateTime<Utc>) -> bool {
         })
 }
 
-/// The work of `l`'s repositories among `tasks`, the one to give first: on an open goal, then
-/// what matches the lead's domain or areas, then the newest.
-fn best(s: &State, l: &Lead, tasks: &[(&str, &Task)]) -> Option<(String, String, String)> {
+/// Where a task of a goal stands in the one order: its place over the whole hub, and its goal's
+/// number there.
+type Places<'a> = BTreeMap<&'a str, (usize, usize)>;
+
+fn places(s: &State) -> Places<'_> {
+    let goals = s.in_order().into_iter().enumerate();
+    goals
+        .flat_map(|(n, (_, tasks))| tasks.into_iter().map(move |t| (n + 1, t)))
+        .enumerate()
+        .map(|(at, (n, t))| (t, (at, n)))
+        .collect()
+}
+
+/// The work of `l`'s repositories among `tasks`, the one to give first: on an open goal, its own
+/// goals before others', each in the order of goals and tasks (#2576); then work on no goal, what
+/// matches the lead's domain or areas first, then the newest.
+fn best(
+    s: &State,
+    l: &Lead,
+    tasks: &[(&str, &Task)],
+    places: &Places<'_>,
+) -> Option<(String, String, String, Option<usize>)> {
     let in_repos = |id: &str, t: &Task| {
         let linked = t.url.as_deref().unwrap_or_default().to_lowercase();
         l.repos.iter().any(|r| {
@@ -165,7 +190,17 @@ fn best(s: &State, l: &Lead, tasks: &[(&str, &Task)]) -> Option<(String, String,
             let fit = for_work(s, std::slice::from_ref(l), None, &t.title)
                 .pop()
                 .map(|m| (m.domain, m.score, m.why.join("; ")));
-            let key = (goal.is_some(), fit.as_ref().map(|f| (f.0, f.1)), moved(t));
+            let place = goal.and(places.get(id));
+            let own = goal
+                .and_then(|g| g.answers().lead())
+                .is_some_and(|lead| s.current(lead) == l.id);
+            let key = (
+                goal.is_some(),
+                own,
+                place.map(|p| Reverse(p.0)),
+                fit.as_ref().map(|f| (f.0, f.1)),
+                moved(t),
+            );
             let mut why: Vec<String> = goal
                 .map(|g| format!("on goal \"{}\"", g.words.text))
                 .into_iter()
@@ -174,10 +209,11 @@ fn best(s: &State, l: &Lead, tasks: &[(&str, &Task)]) -> Option<(String, String,
             if why.is_empty() {
                 why.push("the newest in its repositories".into());
             }
-            (key, id.to_string(), t.title.clone(), why.join("; "))
+            let what = (id.to_string(), t.title.clone(), why.join("; "));
+            (key, what, place.map(|p| p.1))
         })
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)))
-        .map(|(_, id, title, why)| (id, title, why))
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.0.cmp(&a.1.0)))
+        .map(|(_, (id, title, why), goal_no)| (id, title, why, goal_no))
 }
 
 /// What to offer now. A lead in `told` was offered something in this free stretch, and a task in
@@ -198,9 +234,10 @@ pub fn offers(
         .filter(|l| !told.contains(&l.id) && takes(s, l, now))
         .collect();
     free.sort_by_key(|l| free_since(s, &l.id, now));
+    let places = places(s);
     let mut offers = Vec::new();
     for l in free {
-        let Some((task, title, why)) = best(s, &l, &tasks) else {
+        let Some((task, title, why, goal_no)) = best(s, &l, &tasks, &places) else {
             continue;
         };
         tasks.retain(|(id, _)| *id != task);
@@ -210,6 +247,7 @@ pub fn offers(
             task,
             title,
             why,
+            goal_no,
         });
     }
     Offers {

@@ -111,11 +111,11 @@ fn ring(
     room: bool,
     now: DateTime<Utc>,
 ) -> (Vec<Offer>, Rung) {
-    // Work nobody can start: nothing is said and nothing counts as said.
+    let mut rung = still_free(rung, s, now);
+    // Work nobody can start: nothing is said and nothing new counts as said.
     if !room {
         return (Vec::new(), rung);
     }
-    let mut rung = still_free(rung, s, now);
     let told: BTreeSet<String> = rung.keys().cloned().collect();
     let taken: BTreeSet<String> = rung.values().map(|t| t.task.clone()).collect();
     let say = crate::lead_advice::offers(s, limits, &told, &taken, now).offers;
@@ -348,6 +348,19 @@ mod tests {
         assert_eq!(say.len(), 1, "room again");
         let (say, _) = ring(&s, &limits, rung, true, now);
         assert!(say.is_empty(), "said once");
+    }
+
+    #[test]
+    fn with_no_room_a_stretch_that_is_over_still_ends() {
+        let now = DateTime::<Utc>::UNIX_EPOCH + Duration::days(20_000);
+        let told = Told {
+            task: "task:r/1".into(),
+            at: now,
+        };
+        let rung = Rung::from([("agent:h/s/gone".to_string(), told)]);
+        let limits = |_: Option<&str>| LeadLimits::default();
+        let (say, rung) = ring(&State::default(), &limits, rung, false, now);
+        assert_eq!((say.len(), rung.len()), (0, 0));
     }
 
     #[test]

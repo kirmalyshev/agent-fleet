@@ -48,7 +48,7 @@ export type Note = {
   said: 'chat' | 'start';
   at: string;
   question?: string;
-  task?: {id: string; title?: string};
+  task?: {id: string; title?: string; url?: string};
   /** The strike that stands, which "Undo" names. */
   struck?: string;
   canUndo: boolean;

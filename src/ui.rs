@@ -1,12 +1,13 @@
 //! Text views. Each is a pure function of the state and the current time.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use chrono::{DateTime, Utc};
 
 use crate::agent_id::short;
-use crate::broadcast::agent_at;
+use crate::batch::{Batch, BatchPhase, MemberState, Next};
+use crate::broadcast::{QueueJob, heavy_place, queues};
 use crate::event::AgentState;
 use crate::state::{Hold, State};
 use crate::stats::{Dist, LogStats};
@@ -73,89 +74,48 @@ pub fn outbox(s: &State, me: &str, now: DateTime<Utc>) -> String {
     out
 }
 
-/// The best place (1 first) a job of `agent`'s has in its machine's heavy queue, and how many
-/// wait there (#2598). A job is an agent's by the folder it was started in.
-pub(crate) fn heavy_place(s: &State, agent: &str) -> Option<(usize, usize)> {
-    let queues = s.resources.values();
-    queues
-        .filter(|r| r.resource == crate::heavy::HEAVY)
-        .find_map(|r| {
-            let at = r.waiting.iter().position(|w| {
-                let cwd = w.cwd.as_deref();
-                cwd.and_then(|c| agent_at(s, &r.host, c))
-                    .is_some_and(|a| a == agent)
-            })?;
-            Some((at + 1, r.waiting.len()))
-        })
-}
-
 /// Each machine's heavy queue (#2598): how many run and wait, each by its agent, and what holds
 /// the next one. Empty when nothing runs or waits.
 pub fn heavy(s: &State, now: DateTime<Utc>) -> String {
     let mut out = String::new();
-    let hosts: BTreeSet<&str> = (s.hosts.keys().map(String::as_str))
-        .chain(s.resources.values().map(|r| r.host.as_str()))
-        .collect();
-    for host in hosts {
-        let said = s.hosts.get(host);
-        let queue =
-            (s.resources.values()).find(|r| r.host == host && r.resource == crate::heavy::HEAVY);
-        let jobs = said.and_then(|h| h.heavy.as_ref());
-        let oldest = queue.and_then(|r| r.holder.as_ref());
-        let waiting = queue.map_or(&[][..], |r| &r.waiting);
-        let running = match jobs {
-            Some(q) => q.running.len(),
-            // An older host counts them and names only the oldest.
-            None => said
-                .and_then(|h| h.heavy_running)
-                .map_or(usize::from(oldest.is_some()), |n| n as usize),
-        };
-        if running == 0 && waiting.is_empty() {
-            continue;
-        }
+    for q in queues(s) {
+        let of = q.waiting.len();
         let _ = writeln!(
             out,
-            "\nHEAVY {host}: {running} run, {} wait for the machine",
-            waiting.len()
+            "\nHEAVY {}: {} run, {of} wait for the machine",
+            q.host, q.count
         );
-        let mut line = |what: &str, since, pid: u32, cwd: Option<&str>, scope: Option<&str>| {
-            let who = cwd
-                .and_then(|c| agent_at(s, host, c))
-                .map_or_else(|| format!("pid {pid}"), |a| short(a).to_string());
+        let mut line = |what: &str, j: &QueueJob| {
+            let who = j.agent.map_or_else(
+                || format!("no agent (process {})", j.pid),
+                |a| short(a).to_string(),
+            );
             let _ = writeln!(
                 out,
-                "  {what:<14} {:>7}  {who:<20} {}",
-                ago(now, since),
-                scope.unwrap_or("?")
+                "  {what:<14} {:>7}  {who:<24} {}",
+                ago(now, j.since),
+                j.scope.as_ref().map_or("?", |s| s.as_str())
             );
         };
-        match jobs {
-            Some(q) => {
-                for j in &q.running {
-                    line("runs", j.since, j.pid, j.cwd.as_deref(), j.scope.as_deref());
-                }
-            }
-            None => {
-                if let Some(h) = oldest {
-                    line(
-                        "runs (oldest)",
-                        h.since,
-                        h.pid,
-                        h.cwd.as_deref(),
-                        h.scope.as_deref(),
-                    );
-                }
-            }
+        let runs = if q.oldest_only {
+            "runs (oldest)"
+        } else {
+            "runs"
+        };
+        for j in &q.running {
+            line(runs, j);
         }
-        for (i, w) in waiting.iter().enumerate() {
-            let place = format!("waits {}/{}", i + 1, waiting.len());
-            line(&place, w.since, w.pid, w.cwd.as_deref(), w.scope.as_deref());
+        for (i, w) in q.waiting.iter().enumerate() {
+            line(&format!("waits {}/{of}", i + 1), w);
         }
-        if jobs.is_none() && running > usize::from(oldest.is_some()) {
+        let unnamed = q.count.saturating_sub(q.running.len());
+        if q.oldest_only && unnamed > 0 {
             let _ = writeln!(out, "  this host names only the oldest running job");
+        } else if unnamed > 0 {
+            let _ = writeln!(out, "  and {unnamed} more run");
         }
-        if let Some(next) = jobs.and_then(|q| q.next.as_deref()) {
-            let _ = writeln!(out, "  next: {next}");
+        if let Some(next) = q.next {
+            let _ = writeln!(out, "  {next}");
         }
     }
     out
@@ -580,6 +540,7 @@ HOSTS
             );
         }
     }
+    out.push_str(&batches(s, now));
     across_section(&mut out, s, now);
     if s.queued.values().any(|q| q.phase.open()) {
         let _ = writeln!(
@@ -601,6 +562,99 @@ HOSTS
         }
     }
     out
+}
+
+/// A line for each open batch merge (#2006), and for a repository with none its last one.
+fn batches(s: &State, now: DateTime<Utc>) -> String {
+    let mut repos: BTreeMap<String, Vec<&Batch>> = BTreeMap::new();
+    for b in s.batches.values() {
+        repos.entry(b.repo.to_lowercase()).or_default().push(b);
+    }
+    let mut out = String::new();
+    for of in repos.values() {
+        let mut shown: Vec<&Batch> = of.iter().copied().filter(|b| !b.ended()).collect();
+        if shown.is_empty() {
+            shown.extend(of.iter().copied().max_by_key(|b| b.last));
+        }
+        for b in shown {
+            let _ = writeln!(
+                out,
+                "\nbatch {} {}: {}, {} ago",
+                b.repo,
+                numbers(b.members.iter().map(|m| m.pr)),
+                batch_step(b),
+                ago(now, b.last)
+            );
+        }
+    }
+    out
+}
+
+fn numbers(prs: impl IntoIterator<Item = u64>) -> String {
+    let prs: Vec<String> = prs.into_iter().map(|n| format!("#{n}")).collect();
+    prs.join(" ")
+}
+
+/// Where `b` is, or how it ended.
+fn batch_step(b: &Batch) -> String {
+    let queued = b.queued();
+    // `red` is how long a stack of the queued PRs was red twice; it is then halved.
+    let halving = |prs: usize| match b.red {
+        Some(red) => format!("halving, the first {prs} of {red} red: "),
+        None => String::new(),
+    };
+    let of = |want: fn(&MemberState) -> bool| {
+        numbers(b.members.iter().filter(|m| want(&m.state)).map(|m| m.pr))
+    };
+    let outcome = || {
+        let mut said = String::new();
+        for (word, prs) in [
+            ("merged", of(|s| matches!(s, MemberState::Merged { .. }))),
+            ("broke", of(|s| matches!(s, MemberState::Broke { .. }))),
+            ("left out", of(|s| matches!(s, MemberState::LeftOut { .. }))),
+        ] {
+            if !prs.is_empty() {
+                let _ = write!(said, "; {word} {prs}");
+            }
+        }
+        said
+    };
+    match &b.phase {
+        BatchPhase::Done => format!("done{}", outcome()),
+        BatchPhase::Stopped { why } => {
+            // Another program's words: no control character of theirs reaches the terminal.
+            let why = why.lines().next().unwrap_or("");
+            let why = why.chars().map(|c| if c.is_control() { ' ' } else { c });
+            let why: String = why.take(120).collect();
+            format!("stopped: {why}{}", outcome())
+        }
+        BatchPhase::Checking { prs, again, .. } => format!(
+            "{}checking round {}{}: {}",
+            halving(prs.len()),
+            b.round,
+            if *again { ", a second time" } else { "" },
+            numbers(prs.iter().copied())
+        ),
+        BatchPhase::Red { prs, .. } => format!(
+            "round {} red once, to be checked again: {}",
+            b.round,
+            numbers(prs.iter().copied())
+        ),
+        BatchPhase::Open => match b.next() {
+            Some(Next::Merge(pr)) => {
+                let merged = b.members.iter();
+                let merged = merged.filter(|m| matches!(m.state, MemberState::Merged { .. }));
+                let merged = merged.count();
+                format!("merging #{pr}, {} of {}", merged + 1, merged + queued.len())
+            }
+            Some(Next::Check(n)) => {
+                let next = numbers(queued.iter().copied().take(n));
+                format!("{}next check: {next}", halving(n))
+            }
+            Some(Next::Blame(pr)) => format!("#{pr} breaks the check"),
+            Some(Next::Done) | None => "ending".into(),
+        },
+    }
 }
 
 /// `agent-fleet role <agent>` and the TUI's agent detail: the level and domain, the chain of
@@ -1102,7 +1156,15 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
 /// their keys and `--json` are whole. A kind this does not know keeps a line of its own, on top.
 /// `shared` is `doctor::shared_files`.
 pub fn doctor(f: &[crate::doctor::Finding], shared: &[(String, usize)]) -> String {
-    let mut out = format!("== findings ({})\n", f.len());
+    let mut out = format!("== findings ({}", f.len());
+    let programs = f.iter().filter(|x| x.kind == "program").count();
+    if programs > 0 {
+        let _ = write!(
+            out,
+            ", {programs} `program` not printed: `doctor --json` has them"
+        );
+    }
+    out.push_str(")\n");
     let (mut skipped, mut top, mut later) = (Vec::new(), Vec::new(), Vec::new());
     let mut folded: BTreeMap<(&str, &str), Vec<&crate::doctor::Finding>> = BTreeMap::new();
     for x in f {
@@ -1212,7 +1274,7 @@ fn fold(
         }
         "orphan-pr" => format!("{n} open PRs no agent holds, {by}: {}", subjects()),
         "unmanaged" => format!("{n} sessions on {by} run outside the fleet"),
-        "held" => format!("{n} agents wait on something outside the fleet, each lead told"),
+        "held" => format!("{n} agents are held, each lead told"),
         "kept" => format!("{n} processes kept on purpose"),
         "forgotten" => format!(
             "{n} worktrees with no agent and nothing unsaved: {}",
@@ -1426,7 +1488,10 @@ mod tests {
         ];
         let text = doctor(&all, &[("f.rs".into(), 3)]);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "== findings (17)");
+        assert_eq!(
+            lines[0],
+            "== findings (17, 1 `program` not printed: `doctor --json` has them)"
+        );
         assert!(lines[1].starts_with("skipped"), "{text}");
         for top in [
             "2 agents in one worktree",
@@ -1549,6 +1614,7 @@ mod tests {
         let withdrawn = Known::AskWithdrawn(AskWithdrawn {
             reason: "moot".into(),
             answer: Some("drop it".into()),
+            standing: None,
         });
         s.apply(&event(now, asker, Some(&second), withdrawn));
         let text = Card::of(&s, &second, now).unwrap().text();
@@ -1748,6 +1814,95 @@ mod tests {
         );
     }
 
+    /// #2006: the batch, its check and the halving, folded from its events.
+    #[test]
+    fn ps_says_where_a_batch_is_and_how_the_last_one_ended() {
+        use crate::event::{Actor, ActorKind, BatchMember, BatchStep, Envelope, Known};
+        let by = |step| {
+            let me = Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            };
+            Envelope::new(me, "p", Known::MergeBatch(step))
+        };
+        let mut s = State::default();
+        let start = |s: &mut State, prs: &[u64]| {
+            let members = prs
+                .iter()
+                .map(|&pr| BatchMember {
+                    pr,
+                    sha: "a".repeat(40),
+                })
+                .collect();
+            let repo = "o/r".into();
+            let step = BatchStep::Started { repo, members };
+            let e = by(step).into_event();
+            s.apply(&e);
+            e.id
+        };
+        let take = |s: &mut State, id: &str, step: BatchStep| {
+            s.apply(&by(step).re(id).into_event());
+            let out = ps(s, Utc::now(), &Default::default());
+            let mut lines = out.lines().filter(|l| l.starts_with("batch o/r "));
+            let line = lines.next().unwrap_or_else(|| panic!("{out}")).to_string();
+            assert_eq!(lines.next(), None, "{out}");
+            line
+        };
+        let check = |round, prs: &[u64]| BatchStep::Checking {
+            round,
+            prs: prs.to_vec(),
+            tree: format!("tree{}", prs.len()),
+        };
+        let checked = |round, ok| BatchStep::Checked { round, ok };
+        let merged = |pr| BatchStep::Merged { pr, commit: None };
+        let says = |line: String, want: &str| {
+            let head = format!("batch o/r #7 #8 #9: {want}, ");
+            assert!(line.starts_with(&head), "{line}\nwants {head}");
+        };
+        let id = start(&mut s, &[7, 8, 9]);
+        let mut to = |step| take(&mut s, &id, step);
+        says(to(check(1, &[7, 8, 9])), "checking round 1: #7 #8 #9");
+        says(
+            to(checked(1, false)),
+            "round 1 red once, to be checked again: #7 #8 #9",
+        );
+        says(
+            to(check(2, &[7, 8, 9])),
+            "checking round 2, a second time: #7 #8 #9",
+        );
+        says(
+            to(checked(2, false)),
+            "halving, the first 1 of 3 red: next check: #7",
+        );
+        says(
+            to(check(3, &[7])),
+            "halving, the first 1 of 3 red: checking round 3: #7",
+        );
+        says(to(checked(3, true)), "merging #7, 1 of 3");
+        says(
+            to(merged(7)),
+            "halving, the first 1 of 2 red: next check: #8",
+        );
+        to(check(4, &[8]));
+        says(to(checked(4, true)), "merging #8, 2 of 3");
+        says(to(merged(8)), "#9 breaks the check");
+        let broke = BatchStep::Broke {
+            pr: 9,
+            report: "red".into(),
+        };
+        says(to(broke), "ending");
+        says(to(BatchStep::Done {}), "done; merged #7 #8; broke #9");
+
+        // A newer one stands for the repository; one line, open or ended.
+        let id = start(&mut s, &[10, 11]);
+        let why = "main\u{1b}moved\nand more".to_string();
+        let line = take(&mut s, &id, BatchStep::Stopped { why });
+        assert!(
+            line.starts_with("batch o/r #10 #11: stopped: main moved, "),
+            "{line}"
+        );
+    }
+
     #[test]
     fn ps_lists_queued_spawns_with_their_place_age_requester_and_reason() {
         let now = Utc::now();
@@ -1806,6 +1961,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,
@@ -2309,6 +2465,7 @@ mod tests {
         );
 
         let mut whole = health.clone();
+        whole["heavy_running"] = json!(3);
         whole["heavy"] = json!({"running": [
             {"pid": 1, "since": now, "cwd": "/w/b", "scope": "cargo test"},
             {"pid": 90, "since": now, "cwd": "/w/a", "scope": "bun test"},
@@ -2320,13 +2477,24 @@ mod tests {
         for (who, scope) in [
             (" b ", "cargo test"),
             (" a ", "bun test"),
-            ("pid 91", "cargo build"),
+            ("(process 91)", "cargo build"),
         ] {
             let found = |l: &str| l.contains("runs ") && l.contains(who) && l.contains(scope);
             assert!(out.lines().any(found), "{who}: {out}");
         }
-        assert!(out.contains("next: next is held by memory"), "{out}");
+        assert!(out.contains("  next is held by memory"), "{out}");
         assert!(!out.contains("names only the oldest"), "{out}");
+
+        // A report names at most twenty running jobs and counts them all.
+        let mut capped = health.clone();
+        capped["heavy_running"] = json!(21);
+        capped["heavy"] = json!({"running": (1..=20)
+            .map(|pid| json!({"pid": pid, "since": now, "scope": "cargo test"}))
+            .collect::<Vec<_>>()});
+        say(&mut s, host, "host.health", capped);
+        let out = heavy(&s, now);
+        assert!(out.contains("HEAVY h: 21 run, 12 wait"), "{out}");
+        assert!(out.contains("  and 1 more run\n"), "{out}");
 
         // A later report without it clears it.
         say(&mut s, host, "host.health", health);

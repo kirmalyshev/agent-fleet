@@ -23,6 +23,17 @@ function read<T>(key: string): Record<string, T> {
   }
 }
 const write = (key: string, value: object) => save(key, Object.keys(value).length ? JSON.stringify(value) : null);
+/** Writes what this tab changed from `was` to `now` into what is stored: another tab's stays. */
+function writeChanged<T>(key: string, was: Readonly<Record<string, T>>, now: Readonly<Record<string, T>>) {
+  const changed = Object.keys({...was, ...now}).filter(id => was[id] !== now[id]);
+  if (!changed.length) return;
+  const stored = read<T>(key);
+  for (const id of changed) {
+    if (id in now) stored[id] = now[id];
+    else delete stored[id];
+  }
+  write(key, stored);
+}
 
 type Said = {error?: string; held?: string; until?: string; answer?: string; pending?: {answer: string; held: string; until: string}};
 
@@ -81,13 +92,28 @@ async function undo(ask: string, held: string): Promise<Undone> {
   return {kind: 'undone'};
 }
 
-export const answers = answerStore({post, undo, kept: read<Answer>(UNSAVED), keep: unsaved => write(UNSAVED, unsaved)});
+let unsavedWas: Readonly<Record<string, Answer>> = read<Answer>(UNSAVED);
+export const answers = answerStore({
+  post,
+  undo,
+  kept: unsavedWas,
+  keep: unsaved => {
+    writeChanged(UNSAVED, unsavedWas, unsaved);
+    unsavedWas = unsaved;
+  },
+});
 
 /** One card's unsent state. `note` is the option waiting for its note. */
-export type Card = {draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]};
+export type Card = {draft?: string; files?: Attached[]; note?: string; isChanging?: boolean; avoidable?: boolean; send?: Sending; sent?: string[]; known?: string; why?: string; base?: {version: number; text: string; known?: string}; at?: number};
 /** A pane composer's message (#1465): on its way, or not known to have arrived, and why. */
 /** `since`: when it was refused at a prompt, for a state read after it to lift the note. */
 export type Sending = {at: 'sending'} | {at: 'failed'; why: string; isBlocked?: boolean; since?: number};
+
+/** The place of words typed beside a goal or a note among the drafts (#2724): `draft`, and for a
+ *  goal's reword `known`, `why` and the version they were written on. */
+export const wordsPlace = (field: 'reword' | 'no' | 'missing' | 'note', ...ids: string[]) => ['words', field, ...ids].join(':');
+/** The oldest go: a proposal somebody else answered leaves its words with nothing to show them. */
+const MOST_WORDS = 20;
 
 /** A pane composer's place among the drafts; an ask's id never starts so. */
 export const paneField = (agent: string) => `pane:${agent}`;
@@ -118,8 +144,8 @@ function view(): Pick<Kept, 'filter' | 'open'> {
 let kept: Kept = {...view(), cards: reread(read<Card>(DRAFTS))};
 const listeners = new Set<() => void>();
 const set = (next: Kept) => {
+  writeChanged(DRAFTS, kept.cards, next.cards);
   kept = next;
-  write(DRAFTS, kept.cards);
   try {
     sessionStorage.setItem(VIEW, JSON.stringify({filter: kept.filter, open: kept.open}));
   } catch {
@@ -132,10 +158,56 @@ const subscribe = (listener: () => void) => {
   return () => void listeners.delete(listener);
 };
 
+/** Cards written in another tab that this tab's board has not listed: it may be an older board,
+ *  so it does not drop them. */
+const theirs = new Set<string>();
+const parsed = (value: string | null): Record<string, Card> => {
+  try {
+    return JSON.parse(value ?? '{}') as Record<string, Card>;
+  } catch {
+    return {};
+  }
+};
+/** Takes in the cards another tab changed, and no other: as they are stored now, so that two tabs
+ *  writing at once end the same. What that tab has on its way stays its own: only it hears the end,
+ *  and it may close before it does. */
+globalThis.window?.addEventListener('storage', event => {
+  if (event.key !== DRAFTS) return;
+  const was = parsed(event.oldValue);
+  const now = parsed(event.newValue);
+  const stored = read<Card>(DRAFTS);
+  const cards = {...kept.cards};
+  for (const id of Object.keys({...was, ...now})) {
+    if (JSON.stringify(was[id]) === JSON.stringify(now[id])) continue;
+    if (id in stored) {
+      const {send, ...card} = stored[id];
+      const own = cards[id]?.send;
+      cards[id] = {...card, send: own?.at === 'sending' ? own : send?.at === 'sending' ? undefined : send};
+      theirs.add(id);
+    } else delete cards[id];
+  }
+  kept = {...kept, cards};
+  listeners.forEach(tell => tell());
+});
+
 export const setFilter = (filter: string) => set({...kept, filter});
 export const setOpen = (key: string, isOpen: boolean) => set({...kept, open: {...kept.open, [key]: isOpen}});
 export const setCard = (ask: string, change: Card) => set({...kept, cards: {...kept.cards, [ask]: {...kept.cards[ask], ...change}}});
 export const cardOf = (ask: string): Card => kept.cards[ask] ?? {};
+
+/** Keeps the words of one place, or with `null` forgets them. Nothing sends them but a press. */
+export function keepWords(place: string, words: Card | null) {
+  const cards = {...kept.cards};
+  delete cards[place];
+  if (words) cards[place] = {...words, at: Date.now()};
+  const all = Object.keys(cards).filter(id => id.startsWith('words:'));
+  all.sort((a, b) => (cards[b].at ?? 0) - (cards[a].at ?? 0)).slice(MOST_WORDS).forEach(id => delete cards[id]);
+  set({...kept, cards});
+}
+/** Forgets the words the hub now has: not those typed since `sent` was read. */
+export function wordsArrived(place: string, sent: Card) {
+  if (kept.cards[place] && cardOf(place) === sent) keepWords(place, null);
+}
 
 /** What the card's field would send now. */
 export const draftOf = (ask: string) => composed(cardOf(ask).draft ?? '', cardOf(ask).files);
@@ -175,7 +247,8 @@ export function prune(inbox: {id: string; answer?: unknown}[]) {
   const open = new Set(inbox.filter(i => !i.answer).map(i => i.id));
   const listed = new Set(inbox.map(i => i.id));
   // A press on its way keeps the note: Undo of a change brings it back.
-  const stays = ([ask, card]: [string, Card]) => ask === NEW_TASK || ask.startsWith('pane:') || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
+  listed.forEach(ask => theirs.delete(ask));
+  const stays = ([ask, card]: [string, Card]) => theirs.has(ask) || ask === NEW_TASK || ask.startsWith('pane:') || ask.startsWith('words:') || open.has(ask) || (listed.has(ask) && (card.isChanging || answers.get()[ask] !== undefined));
   const cards = Object.entries(kept.cards);
   if (cards.every(stays)) return;
   cards.filter(entry => !stays(entry)).forEach(([, card]) => card.files?.forEach(file => forgetFile(file.key)));
@@ -188,6 +261,9 @@ export function forget() {
   answers.clear();
   save(TEAMS, null);
   set({filter: '', cards: {}, open: {}});
+  // All of it, also what another tab wrote.
+  save(DRAFTS, null);
+  save(UNSAVED, null);
 }
 
 /** Every card as it is now, for what is no component. */

@@ -654,6 +654,19 @@ pub(crate) enum Cmd {
         #[arg(long = "ref", value_name = "OWNER/REPO#N", value_parser = parse_reference)]
         reference: Option<String>,
     },
+    /// Drop the notice of a red workflow by hand: for the run it named and every older one. For
+    /// the coordinator and the repository's leads. A newer failure is told again.
+    DismissRed {
+        /// `<owner/repo>`
+        repo: String,
+        /// The workflow's name, as the notice gives it.
+        workflow: String,
+        /// The failed run the notice named.
+        run: u64,
+        /// Why; whoever heard of the red is told it.
+        #[arg(long)]
+        reason: String,
+    },
     /// Search what was decided: answered cards, what was written down from a chat, notes. Every
     /// word has to match; only what still holds is shown. Look here before you ask.
     Decisions {
@@ -664,7 +677,8 @@ pub(crate) enum Cmd {
         json: bool,
     },
     /// What was typed in agents' panes and answered, kept with passwords and tokens masked:
-    /// list it or forget it. An agent sees and forgets only its own pane's.
+    /// list it or forget it. An agent sees and forgets only its own pane's; a person at a
+    /// terminal of their own, all.
     Said {
         #[command(subcommand)]
         cmd: SaidCmd,
@@ -799,8 +813,8 @@ pub(crate) enum Cmd {
         fresh: bool,
     },
     /// Close an agent and retire its worktree, locked: real uncommitted changes stop the
-    /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
-    /// stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove`
+    /// retire and are shown to you and the agent's lead until `--decide` says stash (a patch
+    /// first) or keep, or delete, which is a person's alone. fleet.toml's `retire` hook removes the tree, else `git worktree remove`
     /// (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host
     /// through the hub, so the request and the host's result are in the log. An agent whose
     /// spawn record is gone still retires: the pane closes and it is down, and the answer
@@ -1142,6 +1156,14 @@ pub(crate) enum Cmd {
         /// server ended now, and why not. Reads this machine's files and the log; changes nothing.
         #[arg(long, conflicts_with_all = ["json", "apply"])]
         comeback: bool,
+        /// Say that the passages this machine's `brief.md` or `coordinator.md` lacks now are
+        /// left out on purpose: they are not named again, one the shipped text adds or words anew
+        /// is. Lists what it marks. A person, or the coordinator.
+        #[arg(long, value_name = "FILE", value_parser = ["brief.md", "coordinator.md"], requires = "why", conflicts_with_all = ["json", "apply", "comeback"])]
+        left_out: Option<String>,
+        /// Why they are left out, kept beside them with who said so and when.
+        #[arg(long, requires = "left_out")]
+        why: Option<String>,
     },
     /// One-shot #785 migration: end every open task the record already decided — one whose
     /// GitHub record closed, a bare task whose owner is gone, or a task of a repository no
@@ -1359,8 +1381,18 @@ pub(crate) enum RepoCmd {
         dir: Option<PathBuf>,
         /// The `origin` is on no forge: connect it with none, only git (no pull requests,
         /// issues or checks). Written to `[forge]` of fleet.toml.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "forge")]
         no_forge: bool,
+        /// The server of its own the repository is on [asked on a terminal when `origin` is not
+        /// on GitHub].
+        #[arg(long, value_parser = ["gitlab", "onedev", "none"])]
+        forge: Option<String>,
+        /// The project's address there, `https://<server>/<project path>`.
+        #[arg(long, requires = "forge")]
+        url: Option<String>,
+        /// A job a merge wants a green build of; repeatable. With none, nothing is merged there.
+        #[arg(long = "required-job", requires = "forge")]
+        required_jobs: Vec<String>,
     },
     /// The connected repositories, their checkouts and a word on their scripts.
     Ls,
@@ -1537,6 +1569,12 @@ pub(crate) enum GoalCmd {
     },
     /// The wait is over (`agent-fleet goals` shows each one's id).
     Waited { wait: String },
+    /// Put a goal before another one in the order work is offered by; with no other, last of the
+    /// placed ones. The coordinator. What the person placed, only the person moves.
+    Before {
+        goal: String,
+        before: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1573,6 +1611,12 @@ pub(crate) enum TaskCmd {
     /// a lead above either, the coordinator or the person.
     OffGoal {
         task: String,
+    },
+    /// Put a task before another one of its goal in the order work is offered by; with no other,
+    /// last of the placed ones. The coordinator. What the person placed, only the person moves.
+    Before {
+        task: String,
+        before: Option<String>,
     },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {

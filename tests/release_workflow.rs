@@ -372,7 +372,7 @@ fn a_pushed_tag_releases_nothing_and_the_installers_carry_the_releases_number() 
 fn the_taps_key_reaches_only_the_step_that_pushes_on_a_tag() {
     let text = workflow("homebrew");
     let homebrew = job(&text, "homebrew");
-    assert!(homebrew.contains("if: startsWith(github.ref, 'refs/tags/')"));
+    assert!(homebrew.contains("if: startsWith(github.ref, 'refs/tags/') && !inputs.version"));
     // `current`, which the proof waits for: the address the formula script writes.
     assert!(homebrew.contains("/releases/download/$version/"));
     assert!(homebrew.contains("\n    environment: homebrew-tap\n"));
@@ -408,6 +408,26 @@ fn every_action_of_the_release_is_githubs_own_at_a_full_commit() {
             );
         }
     }
+}
+
+/// No machine for the Mac's proof: the other Mac is asked, once. A proof that ran is not tried again.
+#[test]
+fn the_homebrew_proof_that_no_mac_took_is_tried_on_the_other_one() {
+    let homebrew = workflow("homebrew");
+    let (first, again) = (
+        job(&homebrew, "homebrew-proof-mac"),
+        job(&homebrew, "homebrew-proof-mac-again"),
+    );
+    assert!(first.contains("runs-on: macos-26\n"));
+    assert!(again.contains("runs-on: macos-15\n"));
+    assert!(again.contains("needs.homebrew-proof-mac.outputs.started != 'true'"));
+    assert!(again.contains("needs.homebrew.outputs.current == 'true'"));
+    let steps = |job: &str| {
+        let (_, steps) = job.split_once("    steps:\n").expect("steps");
+        let steps = steps.split("\n  #").next().unwrap();
+        steps.trim_end().to_string()
+    };
+    assert_eq!(steps(first), steps(again));
 }
 
 /// The call comes from a run dispatched on the tag: the text read is `main`'s all the same (#2221).

@@ -55,6 +55,10 @@ pub fn started_exact(_: u32) -> Option<DateTime<Utc>> {
     None
 }
 
+pub fn started_beside_files(_: u32) -> Option<DateTime<Utc>> {
+    None
+}
+
 pub fn memory_pressed() -> bool {
     false
 }
@@ -90,6 +94,18 @@ pub fn terminal_input(_: u32) -> Option<std::time::SystemTime> {
 }
 
 pub fn terminal_of(_: u32) -> Option<PathBuf> {
+    None
+}
+
+pub fn owner(_: u32) -> Option<u32> {
+    None
+}
+
+pub(crate) fn listening(_: u32) -> Option<Vec<super::Listening>> {
+    None
+}
+
+pub(crate) fn mount_namespace(_: u32) -> Option<String> {
     None
 }
 

@@ -198,7 +198,7 @@ fn replace(file: &Path, text: &str) -> std::io::Result<()> {
 /// `to`, name the new place, so what was one repository before is one still. Done twice it
 /// changes nothing.
 fn relocate(from: &[PathBuf], to: &Path, repos: &[PathBuf]) -> std::io::Result<()> {
-    let rewrite = |file: &Path| -> std::io::Result<()> {
+    let rewrite_one = |file: &Path| -> std::io::Result<()> {
         let text = match std::fs::read_to_string(file) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -220,6 +220,7 @@ fn relocate(from: &[PathBuf], to: &Path, repos: &[PathBuf]) -> std::io::Result<(
             false => replace(file, &new),
         }
     };
+    let rewrite = |file: &Path| rewrite_one(file).map_err(|e| named(file, e));
     for repo in repos {
         let dot = repo.join(".git");
         if dot.is_file() {
@@ -245,6 +246,11 @@ fn relocate(from: &[PathBuf], to: &Path, repos: &[PathBuf]) -> std::io::Result<(
     Ok(())
 }
 
+/// `e`, naming the file it happened on.
+fn named(file: &Path, e: std::io::Error) -> std::io::Error {
+    std::io::Error::new(e.kind(), format!("{}: {e}", file.display()))
+}
+
 /// Beside a dir moved aside, until git's paths in it are rewritten: where it was.
 pub fn moved_from(held: &Path) -> PathBuf {
     let mut name = held.file_name().unwrap_or_default().to_os_string();
@@ -254,16 +260,32 @@ pub fn moved_from(held: &Path) -> PathBuf {
 
 /// Finishes the move of `held`: rewrites what still names the old place. Nothing in it may be
 /// judged before this says `Ok`.
+///
+/// Two runs may meet on one folder, the retire's and the host's look. The note goes only after
+/// a whole pass, and a run that finds it makes its own, so no note means a rewritten folder.
+/// The slower run may still write while the faster one's look empties the folder: its temp
+/// file then fails an `rmdir`, which keeps the folder for a later pass, or its write finds the
+/// folder gone, which is a line in the log.
 pub fn finish_move(held: &Path) -> std::io::Result<()> {
+    finish_move_then(held, || {})
+}
+
+/// `finish_move`, with `rewritten` run between the rewrite and the removal of the note.
+fn finish_move_then(held: &Path, rewritten: impl FnOnce()) -> std::io::Result<()> {
     let note = moved_from(held);
     let text = match std::fs::read_to_string(&note) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+        Err(e) => return Err(named(&note, e)),
     };
     let was: Vec<PathBuf> = text.lines().map(PathBuf::from).collect();
     relocate(&was, held, &find(held).found)?;
-    std::fs::remove_file(note)
+    rewritten();
+    match std::fs::remove_file(&note) {
+        // Another run finished the same rewrite.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done.map_err(|e| named(&note, e)),
+    }
 }
 
 /// `dir`, a scratch dir (`<base>/<session>/<name>`), moved under `<base>/.held` when a
@@ -311,4 +333,39 @@ pub fn set_aside(dir: &Path, temp: &[PathBuf]) -> std::io::Result<Option<PathBuf
         eprintln!("agent-fleet: {}: {e}", to.display());
     }
     Ok(Some(to))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder moved aside from `/old/s/a`, with one repository and the note beside it.
+    fn moved() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let held = dir.path().join("a@1");
+        std::fs::create_dir_all(held.join("r/.git")).unwrap();
+        let config = held.join("r/.git/config");
+        std::fs::write(&config, "url = /old/s/a/up\n").unwrap();
+        std::fs::write(moved_from(&held), "/old/s/a\n").unwrap();
+        (dir, held, config)
+    }
+
+    #[test]
+    fn a_second_run_that_finishes_first_is_no_error() {
+        let (_dir, held, config) = moved();
+        finish_move_then(&held, || finish_move(&held).unwrap()).unwrap();
+        let text = std::fs::read_to_string(config).unwrap();
+        assert_eq!(text, format!("url = {}/up\n", held.display()));
+        assert!(!moved_from(&held).exists());
+    }
+
+    #[test]
+    fn a_rewrite_that_fails_names_its_file_and_keeps_the_note() {
+        let (_dir, held, config) = moved();
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        let err = finish_move(&held).unwrap_err().to_string();
+        assert!(err.starts_with(&format!("{}: ", config.display())), "{err}");
+        assert!(moved_from(&held).exists());
+    }
 }

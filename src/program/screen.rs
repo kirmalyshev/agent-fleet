@@ -25,6 +25,8 @@ pub(crate) struct ProgramScreen {
     pub typed: Option<fn(&str) -> Option<String>>,
     /// Whether a rule closes the input box: a status line that ticks below it is not input.
     pub box_closed: bool,
+    /// `typed` cannot tell a placeholder from typed text, so it may read text in an empty box.
+    pub box_hints: bool,
     pub lines: &'static Lines,
 }
 
@@ -277,6 +279,18 @@ pub(super) fn prompt_glyph_shows(screen: &str) -> bool {
 pub(super) fn last_said(screen: &str) -> Vec<&str> {
     let said = screen.lines().rev().filter(|l| !l.trim().is_empty());
     said.take(5).collect()
+}
+
+/// Whether the fleet has a reader of `kind`'s input box: without one, "nothing typed" says
+/// nothing.
+pub(crate) fn box_reader(kind: &str) -> bool {
+    Program::of(kind).is_some_and(|p| p.screen.typed.is_some())
+}
+
+/// Whether text `kind`'s reader finds in its box was typed: not so for one that reads a
+/// placeholder too.
+pub(crate) fn box_tells_text(kind: &str) -> bool {
+    box_reader(kind) && Program::of(kind).is_some_and(|p| !p.screen.box_hints)
 }
 
 /// Whether `kind`'s input box on `ansi` holds typed, unsent text. `None`: no box found, or a

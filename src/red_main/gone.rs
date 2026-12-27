@@ -79,15 +79,21 @@ pub(super) async fn look(bin: &str, repo: &str, branch: &str, ci: &mut super::Ci
 /// Takes out of `ci` the notices dismissed by hand, and notes those that failed again since.
 pub fn dismiss(s: &crate::state::State, repo: &str, ci: &mut super::Ci) {
     let dismissed = |workflow: &str| s.dismissal(repo, workflow);
-    let red = ci.red.iter().map(|r| (&r.workflow, r.run, true));
-    let nights = ci.nights.iter().map(|n| (&n.workflow, n.run, false));
-    for (workflow, run, holds) in red.chain(nights) {
+    let red = ci
+        .red
+        .iter()
+        .map(|r| (&r.workflow, r.run, r.first_run, true));
+    let nights = ci.nights.iter();
+    let nights = nights.map(|n| (&n.workflow, n.run, n.first_run, false));
+    for (workflow, run, first_run, holds) in red.chain(nights) {
         let what = match dismissed(workflow) {
             None => continue,
             Some(d) if run <= d.run => What::Dismissed {
                 by: d.by.clone(),
                 reason: d.reason.clone(),
             },
+            // A streak that began after the dismissed run is told as any new one is.
+            Some(d) if first_run > d.run => continue,
             Some(d) => What::Again { dismissed: d.run },
         };
         ci.gone.push(Finding {
@@ -439,9 +445,12 @@ esac
             green: None,
             failed: vec!["abcdef0123".into()],
             run: 5,
+            first_run: 5,
             jobs: Vec::new(),
             waiting: None,
             unsure: None,
+            mac: false,
+            state: Default::default(),
         };
         let (holds, said) = super::super::holding(&gh, "o/r", "main", "fff", &[red]).await;
         (holds.len(), said)
@@ -533,6 +542,11 @@ esac
         newer.gone.clear();
         dismiss(&s, "o/r", &mut newer);
         assert_eq!(rings(&s, "o/r", "main", &newer.gone, &told), []);
+        // Green since the dismissed run: a new streak, told as any new one and not a second time.
+        newer.nights[0].first_run = 6;
+        newer.gone.clear();
+        dismiss(&s, "o/r", &mut newer);
+        assert!(newer.gone.is_empty() && newer.nights.len() == 1);
         // An older run's dismissal, late, changes nothing.
         s.apply(&event("agent:h/s/root", 4));
         assert_eq!(s.dismissed["o/r weekly"].run, 5);
@@ -549,9 +563,12 @@ esac
                 green: None,
                 failed: vec!["abcdef0123".into()],
                 run: 5,
+                first_run: 5,
                 jobs: Vec::new(),
                 waiting: None,
                 unsure: None,
+                mac: false,
+                state: Default::default(),
             }],
             ..Default::default()
         };
@@ -589,6 +606,7 @@ esac
                 workflow: "weekly".into(),
                 workflow_id: 7,
                 run: 5,
+                first_run: 5,
                 sha: "abcdef0123".into(),
                 green: None,
                 failed: true,

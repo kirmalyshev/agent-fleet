@@ -1367,12 +1367,13 @@ async fn swap(
             .context("the old session was not told to exit; it is still the coordinator")?;
     }
     // A list of sessions has no input box: nothing is typed there, so there is none to clear.
-    let listed = screen(sock, pane)
-        .await
-        .is_ok_and(|t| session_list(Some(&kind), &t));
+    let shown = screen(sock, pane).await.with_context(|| {
+        format!("read {pane} before /exit; the old session was not told to exit and is still the coordinator")
+    })?;
+    let listed = session_list(Some(&kind), &shown);
     // A person's unsent words hold everything: nothing is begun yet, so nothing to undo.
     if !listed {
-        clear_box(sock, pane, &kind, tells)
+        clear_box(sock, pane, &kind, tells, data)
             .await
             .context("the old session was not told to exit; it is still the coordinator")?;
     }
@@ -1421,6 +1422,16 @@ async fn swap(
             close_list(sock, pane, w).await?;
         }
         None => {
+            // Looked at again under the lock: a doorbell may have landed meanwhile (#2714).
+            let _typing = typing(data)
+                .await
+                .context("the old session was not told to exit; it is still the coordinator")?;
+            if crate::stuck::in_box(sock, pane, &kind).await?.is_some() {
+                bail!(
+                    "its input box holds unsent text in {pane}; the old session was not told \
+                     to exit and is still the coordinator"
+                );
+            }
             herdr_call(
                 sock,
                 "agent.prompt",
@@ -1844,6 +1855,25 @@ async fn close_list(sock: &Mux, pane: &str, w: &Waits) -> Result<()> {
     .into())
 }
 
+/// The lock the host types under, taken by this process. `None` with no data folder or a lock
+/// file that cannot be used; an error when the host keeps it past the wait.
+async fn typing(data: Option<&Path>) -> Result<Option<crate::lock::Held>> {
+    let Some(data) = data else { return Ok(None) };
+    let wait = match cfg!(test) {
+        true => Duration::from_millis(300),
+        false => Duration::from_secs(30),
+    };
+    let path = data.join(crate::lock::TYPING);
+    match crate::lock::lock_within(&path, wait, Duration::from_millis(50)).await {
+        Ok(Some(held)) => Ok(Some(held)),
+        Ok(None) => bail!("the fleet's host is typing into a pane"),
+        Err(e) => {
+            eprintln!("agent-fleet: rotate: typing without the lock file: {e:#}");
+            Ok(None)
+        }
+    }
+}
+
 /// Makes sure nothing stands in the input box before `/exit` is typed there: a doorbell of the
 /// fleet whose Enter did not land is sent and its turn waited out, anything else is refused.
 async fn clear_box(
@@ -1851,7 +1881,10 @@ async fn clear_box(
     pane: &str,
     kind: &str,
     tells: Option<&std::collections::BTreeSet<String>>,
+    data: Option<&Path>,
 ) -> Result<()> {
+    // Held over the look and the Enter, never over the turn that follows.
+    let lock = typing(data).await?;
     let text = match crate::stuck::in_box(sock, pane, kind).await? {
         None => return Ok(()),
         Some(InBox::SessionList) => bail!("{pane} shows the program's list of sessions"),
@@ -1861,6 +1894,7 @@ async fn clear_box(
         bail!("its input box holds unsent text in {pane}");
     }
     keys(sock, pane, &["enter"]).await?;
+    drop(lock);
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     herdr_call(
         sock,
@@ -3103,6 +3137,8 @@ mod tests {
         answered: Mutex<bool>,
         /// The program's list of sessions is on the screen.
         list: bool,
+        /// Screen reads that fail before herdr answers one.
+        unreadable: Mutex<usize>,
         /// What stands unsent in the input box until an `enter`.
         boxed: Mutex<Option<String>>,
         /// `agent.send_keys`, in order.
@@ -3209,6 +3245,11 @@ mod tests {
 
         /// `agent.read`: the dialog verbatim while it is up.
         fn read(&self) -> serde_json::Value {
+            let mut unreadable = self.unreadable.lock().unwrap();
+            if *unreadable > 0 {
+                *unreadable -= 1;
+                return json!({ "error": { "code": "busy", "message": "try again" } });
+            }
             let rule = "─".repeat(20);
             let boxed = self.boxed.lock().unwrap().clone();
             if self.list {
@@ -3233,6 +3274,31 @@ mod tests {
             };
             json!({ "read": { "text": text } })
         }
+    }
+
+    /// #2714: nothing is typed while the host types, and the rotation says so.
+    #[tokio::test]
+    async fn exit_is_not_typed_while_the_host_types() {
+        let (d, fake, sock, start) = rig(Pane::default(), 0).await;
+        let backup = rotating_path(d.path());
+        let host = crate::lock::try_lock(&d.path().join(crate::lock::TYPING)).unwrap();
+        let watch = FinishWatch {
+            data: Some(d.path()),
+            ..FinishWatch::default()
+        };
+        let done = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+        let why = format!("{:#}", done.unwrap_err());
+        assert!(why.contains("the fleet's host is typing"), "{why}");
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        drop(host);
+        let watch = FinishWatch {
+            data: Some(d.path()),
+            ..FinishWatch::default()
+        };
+        finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch)
+            .await
+            .unwrap();
+        assert_eq!(*fake.prompts.lock().unwrap(), ["/exit"]);
     }
 
     /// #2566: `/exit` is never typed after a person's text; a doorbell of the fleet left
@@ -3279,6 +3345,26 @@ mod tests {
             format!("{why:#}").contains("list of its sessions"),
             "{why:#}"
         );
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert!(fake.keys.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
+    }
+
+    /// Nothing can be said of a screen that was not read, the list least of all.
+    #[tokio::test]
+    async fn nothing_is_typed_while_the_screen_cannot_be_read() {
+        let pane = Pane {
+            unreadable: Mutex::new(1),
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig(pane, 0).await;
+        let backup = rotating_path(d.path());
+
+        let why = finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+            .await
+            .unwrap_err();
+
+        assert!(format!("{why:#}").contains("before /exit"), "{why:#}");
         assert!(fake.prompts.lock().unwrap().is_empty());
         assert!(fake.keys.lock().unwrap().is_empty());
         assert_eq!(starts(d.path()), 0);
@@ -4007,7 +4093,7 @@ mod tests {
         let rest = ["agent.wait", "agent.get"];
         // The box is read right before `/exit`, so it is never typed over a person's text.
         assert_eq!(
-            calls[..8],
+            calls[..9],
             [
                 rest[0],
                 rest[1],
@@ -4016,6 +4102,8 @@ mod tests {
                 "agent.read",
                 "agent.read",
                 "pane.process_info",
+                // Looked at again under the typing lock (#2714).
+                "agent.read",
                 "agent.prompt"
             ],
             "{calls:?}"
