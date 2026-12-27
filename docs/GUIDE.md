@@ -414,6 +414,26 @@ account that manages the project may read, so the two are not compared. The serv
 still hold at the push, and its refusal is shown as it words it; a branch that requires a review
 is merged by a person. A fleet older than this one ignores `required_jobs` and merges nothing there.
 
+### A repository on GitLab
+
+So far the fleet only reads it: `dev prs` lists its open merge requests with their conflicts and
+jobs. Agents do not open, review or merge them yet.
+
+```toml
+[forge."group/app"]
+kind = "gitlab"
+url = "https://gitlab.example.org/group/app"   # the server and the project's path
+token_file = "~/.config/agent-fleet/gitlab-token"
+```
+
+The token needs the scope `read_api` and at least the role Reporter. `token_file` is read as for
+OneDev above, `agent-fleet doctor` checks it, and it names what a merge by the fleet will not do as
+the project is set: required squash, fast-forward only, merge trains. A job that failed reads as
+red even where its pipeline passes without it (`allow_failure`); a manual job nobody started, and
+that the pipeline does not wait for, is left out. A merge request from a fork shows no checks. A
+GitLab served under a sub-path (`https://host/gitlab/...`) is not supported: the whole path of the
+`url` is read as the project's.
+
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:
 
@@ -591,6 +611,15 @@ short —
 argv only, no shell, 15-minute limit — and reports each exit status and the GB freed in
 `sweep-last.json`; the one-line notice carries the total freed. A skipped, failing or hanging
 command is one deduplicated BLOCKED tell, not retried inside the sweep.
+
+Below the disk floor the host does not wait for a script: it deletes build output, compiler
+caches and retired agents' scratch, and on a Mac, while still short, these caches of tools,
+which fill again by themselves: CocoaPods, Homebrew downloads, Yarn, Go build, node-gyp,
+SwiftPM, pip, pnpm, pre-commit, npm, the Simulator's caches and Xcode's ModuleCache. Each only
+at its default place, and only while nothing has a file in it open. It leaves the Simulator's
+caches while a simulator is booted or Xcode runs, the ModuleCache while Xcode runs, and both
+when it cannot tell. It takes no browser, model or simulator device. A script has no need to ask a person to free these by hand. What is still
+kept goes to the coordinator, unique work first.
 
 A clean runs while agents work, so it must refuse for itself what is not rubbish: a tree an agent
 or a person is in, uncommitted or unpushed work, and whatever belongs to a worktree that is still
@@ -2210,6 +2239,38 @@ it refuses agents, panes, the fleet's own daemons and your own ancestors, and si
 agent's process only when the watch reported it hung and a sample confirms it is idle. So an
 agent cannot kill itself or a neighbour's work. A process a live `keep` covers is not reported
 `HUNG`, and no hung report lets anyone but the keep's owner stop it.
+
+## After the multiplexer's server ends
+
+When the server of the multiplexer ends, the agents in it end with it. The host lists those that
+were up and says in its log who of them can be resumed, and `agent-fleet doctor --comeback` says
+the same before anything happens. By default it starts none of them. To have it start them:
+
+```toml
+# the machine's fleet.toml
+[comeback]
+start = true
+```
+
+herdr resumes sessions by itself too unless its own config says otherwise, and starts them without
+the fleet's settings. Turn that off where the switch is on; `agent-fleet doctor` says when it is
+not:
+
+```toml
+# herdr's config.toml
+[session]
+resume_agents_on_restore = false
+```
+
+A program you started yourself, outside the fleet, then does not come back by itself either.
+
+It then resumes them one after the other, the coordinator first, then leads, then those with open
+work, in the folder and with the arguments they had. It waits while the machine is short of memory
+or too loaded, and it does not start an agent whose session may still run somewhere. Those it
+does not bring back are named to their leads, and on a card if no lead is up.
+
+Before a rollback to a build older than the one that reads `[comeback]`, remove the section: an
+older build refuses a fleet.toml with a key it does not know.
 
 ## Restarting agents after an update
 

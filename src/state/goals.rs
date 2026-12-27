@@ -771,7 +771,7 @@ impl State {
 
     /// Who may say which goal a task hangs on: its owner, the agent that made it, the leads above
     /// either, the coordinator and the person.
-    fn may_set_goal(&self, actor: &Actor, task: &Task) -> bool {
+    pub(crate) fn may_set_goal(&self, actor: &Actor, task: &Task) -> bool {
         let by = self.goal_by(actor, None);
         by.person
             || by.root

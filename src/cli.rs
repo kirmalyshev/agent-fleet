@@ -674,6 +674,10 @@ pub(crate) enum Cmd {
         /// the agent is up, so a queued spawn does not carry it.
         #[arg(long, conflicts_with = "no_wait")]
         goal: Option<String>,
+        /// The work belongs to no goal: none is inherited, and a task that hangs on one is
+        /// taken off it.
+        #[arg(long, conflicts_with = "goal")]
+        no_goal: bool,
         /// Write `spawn.requested` and return without waiting for the result.
         #[arg(long)]
         no_wait: bool,
@@ -1460,6 +1464,15 @@ pub(crate) enum TaskCmd {
         /// The goal the task is for [default: the one goal of your own open tasks].
         #[arg(long)]
         goal: Option<String>,
+        /// The task belongs to no goal: none is inherited, and one that hangs on a goal is
+        /// taken off it.
+        #[arg(long, conflicts_with = "goal")]
+        no_goal: bool,
+    },
+    /// Take an open task off the goal it hangs on; it is not cancelled. Its owner, who made it,
+    /// a lead above either, the coordinator or the person.
+    OffGoal {
+        task: String,
     },
     /// Finish a task: completed, or with --failed failed. Frees it for a new claim.
     Done {

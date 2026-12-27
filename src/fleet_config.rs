@@ -140,8 +140,8 @@ pub struct FleetConfig {
     #[allow(dead_code)]
     // lint-allow(wire): an old key; only the path of its type changed.
     pub heavy: Option<HeavyConfig>,
-    /// `[comeback]`: the switch of the return after a crash (#2215), in the machine's fleet.toml.
-    /// Nothing reads it yet: the reader goes first, so that a rollback does not refuse the file.
+    /// `[comeback]`: the switch of the return after a crash (#2215), in the machine's fleet.toml
+    /// (`fleet_config::comeback_start`). Untyped: a later key in it must not refuse the file.
     #[serde(default)]
     #[allow(dead_code)]
     // lint-allow(wire): a table a person writes into the machine's file, read before it is used.

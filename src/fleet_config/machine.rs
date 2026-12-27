@@ -459,6 +459,9 @@ impl TickConfig {
 
 #[derive(Deserialize)]
 struct Machine {
+    /// Raw, as in `FleetConfig` (`comeback_start`).
+    #[serde(default)]
+    comeback: Option<toml::Value>,
     /// Raw for the same reason as `watch_prs` (`prices_override`).
     #[serde(default)]
     prices: Option<toml::Value>,
@@ -678,7 +681,7 @@ pub fn prices_override(dir: &Path) -> Result<Option<toml::Value>> {
 }
 
 /// The `kind` of each `[forge."owner/repo"]` of the machine's file. A key of one kind alone is read
-/// by [`onedev_entries`], so that a wrong one does not take the other entries with it.
+/// by [`forge_entries`], so that a wrong one does not take the other entries with it.
 pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
     #[derive(Deserialize)]
     struct Entry {
@@ -704,8 +707,8 @@ pub struct ForgeServer {
     pub required_jobs: Option<Vec<String>>,
 }
 
-/// The `[forge."owner/repo"]` entries of kind `onedev`.
-pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
+/// The `[forge."owner/repo"]` entries of `kind`, a kind of server.
+pub fn forge_entries(dir: &Path, kind: &str) -> Result<BTreeMap<String, ForgeServer>> {
     let Some(v) = machine(dir)?.and_then(|m| m.forge) else {
         return Ok(Default::default());
     };
@@ -714,7 +717,7 @@ pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
         .with_context(|| file(dir).display().to_string())?;
     Ok(entries
         .into_iter()
-        .filter(|(_, e)| e.kind == "onedev")
+        .filter(|(_, e)| e.kind == kind)
         .collect())
 }
 
@@ -828,6 +831,13 @@ pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
             })
         })
         .transpose()
+}
+
+/// `[comeback] start`: whether the host starts the agents of the list itself after a crash
+/// (#2215). Off unless the machine's file says `true`.
+pub fn comeback_start(dir: &Path) -> bool {
+    let table = machine(dir).ok().flatten().and_then(|m| m.comeback);
+    table.and_then(|t| t.get("start")?.as_bool()) == Some(true)
 }
 
 /// The machine's `[heavy] commands`: none without the section or with a file that does not load.

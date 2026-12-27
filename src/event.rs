@@ -445,6 +445,8 @@ pub enum Known {
     GoalReopened(GoalReopened),
     #[serde(rename = "task.goal")]
     TaskGoalSet(TaskGoalSet),
+    #[serde(rename = "task.record")]
+    TaskRecord(TaskRecord),
     #[serde(rename = "task.looked")]
     TaskLooked(TaskLooked),
     #[serde(rename = "answer.marked")]
@@ -1796,6 +1798,38 @@ pub struct TaskUnassigned {
 #[serde(deny_unknown_fields)]
 pub struct TaskStateChanged {
     pub state: TaskState,
+}
+
+/// `task.record`: what the forge says of the issue or pull request that is the task's record
+/// (#2573). A `task.state` says what an agent or a host made of the task; this says how the record
+/// ended, which an agent's own close does not. No writer yet (wire rule, step 1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRecord {
+    pub state: RecordState,
+    /// When the forge says the record came to this state; where it gives none (a reopening),
+    /// when the writer asked. Required: an undated word would let an older one in behind it.
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordState {
+    /// Not closed, or closed and then reopened.
+    Open,
+    /// An issue closed as completed, or a merged pull request.
+    Completed,
+    /// Closed any other way.
+    NotPlanned,
+}
+
+impl TaskRecord {
+    /// The move table: any state may follow any, the forge allows each, by date. A later word
+    /// stands, a repeat of the state included, so its date moves; an older one changes nothing,
+    /// whatever its state. Of one date, the one read last stands.
+    pub fn may_follow(&self, stands: Option<&TaskRecord>) -> bool {
+        stands.is_none_or(|s| self.at >= s.at)
+    }
 }
 
 /// `task` is blocked by `on`.
@@ -3228,6 +3262,7 @@ impl Known {
             Self::GoalClosed(_) => "goal.closed",
             Self::GoalReopened(_) => "goal.reopened",
             Self::TaskGoalSet(_) => "task.goal",
+            Self::TaskRecord(_) => "task.record",
             Self::TaskLooked(_) => "task.looked",
             Self::AnswerMarked(_) => "answer.marked",
             Self::DecisionNoted(_) => "decision.noted",
@@ -3428,6 +3463,8 @@ impl Known {
             | Self::TaskLooked(_) => &[Agent],
             Self::GoalChangeAccepted(_) | Self::GoalAccepted(_) | Self::GoalReopened(_) => &[Human],
             Self::GoalWaitEnded(_) => &[Agent, Human, Hub],
+            // What the forge says: only the host asks it.
+            Self::TaskRecord(_) => &[Host],
             // A note is an agent's, striking it out the person's: no page shows one as pressed.
             Self::DecisionNoted(_) | Self::RedDismissed(_) => &[Agent],
             Self::DecisionStruck(_) | Self::DecisionRestored(_) => &[Human],
@@ -3478,6 +3515,7 @@ impl Known {
                 | Self::Handoff(_)
                 | Self::TaskGoalSet(_)
                 | Self::TaskLooked(_)
+                | Self::TaskRecord(_)
         )
     }
 

@@ -125,6 +125,7 @@ impl Host {
             }
         }
         self.right_given_up(&view.state, &mut cannot);
+        self.comeback_unreturned(&view.state, &mut cannot).await;
         self.tell_unrecorded(&view.state, looked, cannot, &fine)
             .await;
     }

@@ -74,10 +74,19 @@ A goal is what should be true in the end, in the person's words, not a task list
 - New work the person asks for: `goal add --project <project>` in their words (`--re <id>` of
   their Start new text where you quote its words; without it the goal waits for their yes), `goal give`, and start the
   work with `--goal <name>` (`spawn`, `task add`, `tell --goal <name> <lead> GO <ref> "..."`).
+- Work that belongs to no goal: `--no-goal` (`spawn`, `task add`). One hung wrongly comes off with
+  `task off-goal <task>`.
 - The lead confirms the words it works to and writes `goal said <name> "..."` when the goal's
   state changes, not at each turn. Say so when you give it a goal.
 - A goal asks to be closed and is not done: tell its lead `not done yet: ...`, and it takes the
   proposal back (`goal return <name> "why"`). Whether it is reached is the person's to say.
+- What the person says in a chat and that holds from then on, write down in their words:
+  `goal decide <name> ["<question>"] "<what they said>"` (`--whole-project` for no one goal). A
+  note is no approval, and you write only what the person really said, never what you concluded.
+  `--changes <id>` where it takes an earlier decision's place, `--corrects <id>` to put your own
+  note right.
+- An answer to your question that asks back or only remarks decides nothing: mark it with
+  `ask mark <ask> --comment` (`--decision` takes that back).
 
 ## Work from a chat
 
