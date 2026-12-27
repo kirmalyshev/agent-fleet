@@ -58,6 +58,9 @@ pub struct Retire {
     /// Absent from an older hub's state: the whole state must still parse.
     #[serde(default)]
     phase: Phase,
+    /// The card an agent asked with (#2674); it is not used twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
 }
 
 /// `Retire` as an older hub wrote it: the answer in `result`, with no `phase` (#579).
@@ -71,11 +74,14 @@ struct RetireWire {
     phase: Option<Phase>,
     #[serde(default)]
     result: Option<RetireResult>,
+    #[serde(default)]
+    card: Option<String>,
 }
 
 impl From<RetireWire> for Retire {
     fn from(w: RetireWire) -> Self {
         let mut r = Retire::requested(w.request, w.by, w.project, w.since, None);
+        r.card = w.card;
         match (w.phase, w.result) {
             (Some(phase), _) => r.phase = phase,
             // The same move the host's answer makes, so a legacy `ok` for a keep reads as kept.
@@ -107,6 +113,7 @@ impl Retire {
             project,
             since,
             phase,
+            card: None,
         }
     }
 

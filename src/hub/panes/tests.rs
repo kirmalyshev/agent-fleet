@@ -176,6 +176,7 @@ esac
     let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
     hub.local = Local {
         host: "h".into(),
+        data: Some(dir.path().join("data")),
         herdr: herdr.display().to_string(),
         orca: dir.path().join("orca").display().to_string(),
         size: |cols| Some((u16::try_from(cols).ok()?, 24)),
@@ -271,8 +272,18 @@ async fn hello(socket: &mut Socket) {
     assert_eq!(next(socket).await, json!({"type": "newline", "text": "\n"}));
 }
 
-/// The next message; `Null` once the hub closed the socket.
+/// The next message but the hub's own beats, which come each second; `Null` once the hub
+/// closed the socket. A stand-in host's beat, whose clock reads next to nothing, is a message.
 async fn next(socket: &mut Socket) -> Value {
+    loop {
+        let v = raw(socket).await;
+        if v["type"] != "beat" || v["at"].as_u64().is_some_and(|at| at < 1_000_000) {
+            return v;
+        }
+    }
+}
+
+async fn raw(socket: &mut Socket) -> Value {
     loop {
         let wait = tokio::time::timeout(Duration::from_secs(20), socket.next());
         match wait.await.expect("the hub said nothing") {
@@ -1174,4 +1185,148 @@ async fn a_pane_that_herdr_does_not_scroll_down_is_not_typed_into_unseen() {
         "{:?}",
         methods(&rig)
     );
+}
+
+/// A browser's way to the hub whose bytes can be held and let go later: a line that stalls, or
+/// a phone that sleeps.
+async fn stalling(
+    to: std::net::SocketAddr,
+) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let held = Arc::new(AtomicBool::new(false));
+    let holds = held.clone();
+    tokio::spawn(async move {
+        while let Ok((near, _)) = listener.accept().await {
+            let far = tokio::net::TcpStream::connect(to).await.unwrap();
+            let (mut near_in, mut near_out) = near.into_split();
+            let (mut far_in, mut far_out) = far.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut far_in, &mut near_out).await });
+            let holds = holds.clone();
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                while let Ok(n @ 1..) = near_in.read(&mut buf).await {
+                    while holds.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    if far_out.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (addr, held)
+}
+
+/// The hub's beat on a view of its own pane, past what else comes.
+async fn hubs_beat(socket: &mut Socket) -> u64 {
+    loop {
+        let v = raw(socket).await;
+        if v["type"] == "beat" {
+            return v["at"].as_u64().unwrap();
+        }
+    }
+}
+
+/// #2632: what a stalled browser leg hands over later is not typed.
+#[tokio::test]
+async fn a_key_held_on_the_way_is_not_typed_late() {
+    let mut rig = rig().await;
+    let (near, held) = stalling(rig.addr).await;
+    rig.addr = near;
+    let mut socket = rig.open(LEAD, Some("shared"), None).await.unwrap();
+    hello(&mut socket).await;
+    let holds = |on| held.store(on, std::sync::atomic::Ordering::SeqCst);
+    // A tab from before the beats sends none and is typed, stalled or not.
+    say(
+        &mut socket,
+        json!({"type": "text", "text": "old-tab", "n": 1}),
+    )
+    .await;
+    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 1}));
+    let beat = hubs_beat(&mut socket).await;
+    holds(true);
+    say(
+        &mut socket,
+        json!({"type": "text", "text": "late", "n": 2, "beat": beat}),
+    )
+    .await;
+    let send = json!({"type": "send", "text": "late message", "files": [], "n": 3, "beat": beat});
+    say(&mut socket, send).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    holds(false);
+    for n in [2, 3] {
+        let no = next(&mut socket).await;
+        assert_eq!(
+            (&no["type"], &no["n"], &no["reason"]),
+            (&json!("refused"), &json!(n), &json!("it came too late"))
+        );
+    }
+    // With the newest beat it is typed again.
+    let beat = loop {
+        let at = hubs_beat(&mut socket).await;
+        if crate::pane_input::wall_ms() - at < 2_000 {
+            break at;
+        }
+    };
+    say(
+        &mut socket,
+        json!({"type": "text", "text": "again", "n": 4, "beat": beat}),
+    )
+    .await;
+    assert_eq!(next(&mut socket).await, json!({"type": "typed", "n": 4}));
+    let typed: Vec<_> = rig
+        .calls()
+        .into_iter()
+        .map(|(_, v)| v["text"].clone())
+        .collect();
+    assert_eq!(typed, [json!("old-tab"), json!("again")]);
+}
+
+/// #2500: a host of this computer under another name. Its seats follow this machine's own
+/// rules, typing with no switch included, and no longer than that host runs.
+#[tokio::test]
+async fn a_host_of_this_computer_under_another_name_opens_here_while_it_runs() {
+    let rig = rig().await;
+    let data = rig.dir.path().join("data");
+    let far = async || {
+        let panes = rig.hub.lock().unwrap().local.clone();
+        super::is_here(&panes, "elsewhere")
+    };
+    let flags = Default::default();
+    let soon = Duration::from_millis(20);
+    crate::fleet_config::hold_flags(&data, &flags, "another", soon).await;
+    assert!(!far().await, "another name than the one said stays far");
+
+    // Its own lock: the one above is held for as long as this process runs.
+    let data = rig.dir.path().join("data2");
+    rig.hub.lock().unwrap().local.data = Some(data.clone());
+    let lock = crate::fleet_config::note_flags(&data, &flags)
+        .await
+        .unwrap();
+    crate::fleet_config::note_here(&data, "elsewhere").unwrap();
+    let mut socket = rig.open(FAR, Some("shared"), None).await.unwrap();
+    hello(&mut socket).await;
+    say(&mut socket, json!({"type": "text", "text": "hi", "n": 1})).await;
+    loop {
+        let said = next(&mut socket).await;
+        if said == json!({"type": "typed", "n": 1}) {
+            break;
+        }
+        assert_eq!(said["type"], "terminal.frame", "{said}");
+    }
+    assert!(!rig.calls().is_empty());
+
+    drop(lock);
+    loop {
+        let said = next(&mut socket).await;
+        if said["type"] == "gone" {
+            let why = said["reason"].as_str().unwrap();
+            assert!(why.contains("another computer"), "{why}");
+            break;
+        }
+    }
 }
