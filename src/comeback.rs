@@ -117,7 +117,7 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
         Source::Coordinator => match &f.seat {
             MayStart::Yes => {}
             MayStart::No => return Stays("the coordinator sits in a chat".into()),
-            MayStart::Unreadable(why) => return Cannot(why.clone()),
+            MayStart::Unreadable(why) | MayStart::Unproved(why) => return Cannot(why.clone()),
         },
         Source::Profile { .. } => {}
     }
@@ -365,6 +365,12 @@ mod tests {
             ..facts(&coordinator)
         };
         assert_eq!(decide(&unread), Verdict::Cannot("bad seat".into()));
+        // #2409: held with the reason, which the report says once.
+        let unproved = Facts {
+            seat: MayStart::Unproved("may still run".into()),
+            ..facts(&coordinator)
+        };
+        assert_eq!(decide(&unproved), Verdict::Cannot("may still run".into()));
     }
 
     #[test]

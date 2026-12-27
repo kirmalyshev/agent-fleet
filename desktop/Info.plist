@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Finder and the Dock read the localized name (`InfoPlist.strings`, build.rs) over the file name
+       `agent-fleet.app`. That needs `CFBundleDisplayName` to equal the file name, as Tauri
+       writes it. -->
+  <key>LSHasLocalizedDisplayName</key>
+  <true/>
+</dict>
+</plist>
