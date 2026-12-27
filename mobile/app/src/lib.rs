@@ -220,13 +220,23 @@ async fn back<R: Runtime>(
     if !open.forwarder.alive().await {
         return Ok("no");
     }
-    // A hub that is slow to answer is not waited for: its board says so itself. A phone removed
-    // on the hub is told so by `open`.
+    // A hub that is slow to answer is not waited for. Its answer is still listened for: a phone
+    // removed on the hub is told so on the app's own page, by `open`, soon or late.
     let hubs = hubs_of(&app)?;
-    match tokio::time::timeout(REFUSES, hubs.probe(&id)).await {
-        Ok(Ok(Some(Err(agent_fleet_phone::Failure::Refused)))) => return Ok("no"),
-        Ok(Ok(Some(Err(agent_fleet_phone::Failure::Unreachable)))) => return Ok("away"),
-        _ => {}
+    let mut asked = tauri::async_runtime::spawn({
+        let (hubs, id) = (hubs.clone(), id.clone());
+        async move { refusal(hubs.probe(&id).await) }
+    });
+    let mut slow = false;
+    match tokio::time::timeout(REFUSES, &mut asked).await {
+        Ok(Ok(Some(agent_fleet_phone::Failure::Refused))) => {
+            // Its words cannot be sent any more: nothing to keep, or to ask about.
+            lock(&app.way).release();
+            return Ok("no");
+        }
+        Ok(Ok(Some(agent_fleet_phone::Failure::Unreachable))) => return Ok("away"),
+        Ok(_) => {}
+        Err(_) => slow = true,
     }
     let Some(at) = lock(&app.way).back(turn) else {
         return Ok("no");
@@ -243,7 +253,35 @@ async fn back<R: Runtime>(
         return Err(Trouble::new("other", "the board did not open"));
     }
     show_hub(&window, name.as_deref());
+    if slow {
+        let app = window.app_handle().clone();
+        tauri::async_runtime::spawn(async move {
+            if let Ok(Some(agent_fleet_phone::Failure::Refused)) = asked.await {
+                refused_late(&app, &id).await;
+            }
+        });
+    }
     Ok("went")
+}
+
+/// Why the hub did not let the phone in, if it did not.
+fn refusal(
+    probed: Result<Option<Result<(), agent_fleet_phone::Failure>>, VaultError>,
+) -> Option<agent_fleet_phone::Failure> {
+    probed.ok().flatten().and_then(Result::err)
+}
+
+/// The hub `id` refused after its board was shown again: off that board, whose every request is
+/// refused, to the app's page, which says it.
+async fn refused_late<R: Runtime>(app: &AppHandle<R>, id: &str) {
+    let state = app.state::<App>();
+    let open = state.open.lock().await;
+    let shown = open.as_ref().is_some_and(|open| open.id == id);
+    if !shown || lock(&state.way).board().is_none() {
+        return;
+    }
+    go_home(app, &format!("open={id}"));
+    lock(&state.way).release();
 }
 
 /// Before another hub takes the kept board's place: `no`, `yes`, or `maybe`.

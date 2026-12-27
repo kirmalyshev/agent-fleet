@@ -236,6 +236,14 @@ await step('05-both-are-there-after-a-restart', async () => {
   const names = await listed();
   assert.deepEqual(names.map(n => n.split(' ')[0]), ['demo-a', 'demo-b']);
 });
+// From the press to the board drawn with its rows: an upper bound, by the time one look takes.
+const drawn = async press => {
+  const from = await page(`const at = Date.now(); ${press}; return at`);
+  const seen = `location.hostname === '127.0.0.1' && document.body.innerText.includes('First steps') && !!document.querySelector('textarea')`;
+  return Number(await driver.waitUntil(() => page(`return ${seen} ? Date.now() : 0`).catch(() => 0), {timeout: 60000, interval: 30, timeoutMsg: 'the board was not drawn'})) - from;
+};
+// The element of the page that scrolls; how far it can differs from screen to screen.
+const SCROLLER = `[...document.querySelectorAll('*')].find(e => e.scrollHeight > e.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(e).overflowY))`;
 await step('05b-the-way-back-keeps-words-files-and-the-place', async () => {
   try {
     const first = await drawn(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith('demo-a')).click()`);
@@ -346,10 +354,20 @@ await step('07-after-the-background', async () => {
   const status = await awaited(`return (await fetch('/board')).status;`);
   assert.equal(status, 200);
 });
-await step('08-a-removed-phone-is-told', async () => {
-  // Words for step 09 to be asked about, kept by the board.
+await step('07b-unsent-words-are-asked-about-before-another-hub', async () => {
   await (await driver.$('textarea')).setValue('Not sent yet');
   await page('document.activeElement.blur()');
+  await toHubs();
+  await openHub('demo-b');
+  await onScreen('ask');
+  assert.match(await page(`return document.getElementById('ask-words').textContent`), /^Unsent words on demo-a will be lost/);
+  await picture('question-before-another-hub');
+  await click('#stay');
+  await onScreen('home');
+  await click('#back');
+  await onBoard();
+});
+await step('08-a-removed-phone-is-told', async () => {
   hubs('remove', 'a', 'e2e');
   await toHubs();
   await openHub('demo-a');
@@ -360,11 +378,6 @@ await step('09-a-lost-port-comes-back-after-the-background', async () => {
   await click('#cancel-wait');
   await onScreen('home');
   await openHub('demo-b');
-  // Hub a's kept board holds words: asked before they go.
-  await onScreen('ask');
-  assert.match(await page(`return document.getElementById('ask-words').textContent`), /^Unsent words on demo-a will be lost/);
-  await picture('question-before-another-hub');
-  await click('#switch');
   await onBoard();
   const before = await page('return location.origin');
   await page(`location.assign('/__app/debug/lose-port')`);
