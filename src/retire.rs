@@ -253,6 +253,11 @@ pub(crate) fn repos_pushed_in_pass(tree: &Path) -> Result<(), Keep> {
     repos_pushed_by(tree, false, &|t| merged_heads(t, ONE_PASS))
 }
 
+/// `merged_heads` for one tree of a pass.
+pub(crate) fn merged_pr_heads(tree: &Path) -> Result<Vec<String>, String> {
+    merged_heads(tree, ONE_PASS)
+}
+
 /// The merged PR heads of a tree's repository, or why they are unknown.
 type MergedHeads<'a> = &'a dyn Fn(&Path) -> Result<Vec<String>, String>;
 
@@ -4147,11 +4152,7 @@ pub fn request(
 /// handoff-replaced incarnation is not it — the role moved with the work (#699). The CLI's
 /// early answer and the host's `try_here` both ask this.
 pub fn standing_lead(state: &crate::state::State, agent: &str) -> bool {
-    state.superseded(agent).is_none()
-        && matches!(
-            state.roles.get(agent).map(|r| r.level),
-            Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
-        )
+    state.standing_lead(agent)
 }
 
 /// Why `retire <name>` must not ask `host` now: only its host agent can answer, and it has sent

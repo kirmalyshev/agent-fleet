@@ -172,13 +172,31 @@ pub async fn closed_prs_headed(
     github::closed_prs_headed(gh, repo, sha, limit).await
 }
 
-/// What `repo`'s records (issues or pull requests) ended as. Only those closed are in the
-/// answer, and a read that failed is an `Err`.
-pub async fn record_states(
-    gh: &str,
-    repo: &str,
-    recs: &[u64],
-) -> Result<BTreeMap<u64, crate::event::TaskState>> {
+/// Where the forge says a record stands, and since when. A reopening has no date of the forge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Told {
+    pub state: crate::event::RecordState,
+    pub at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Told {
+    /// The end it gives a task: none while the record is open.
+    pub fn task_end(&self) -> Option<crate::event::TaskState> {
+        use crate::event::{RecordState, TaskState};
+        match self.state {
+            RecordState::Open => None,
+            RecordState::Completed => Some(TaskState::Completed),
+            RecordState::NotPlanned => Some(TaskState::Canceled),
+        }
+    }
+}
+
+/// How many records one query of [`record_states`] asks about.
+pub const RECORDS_A_QUERY: usize = 50;
+
+/// Where `repo`'s records (issues or pull requests) stand. One the forge did not answer for is
+/// not in the map, and a read that failed is an `Err`.
+pub async fn record_states(gh: &str, repo: &str, recs: &[u64]) -> Result<BTreeMap<u64, Told>> {
     github::states::record_states(gh, repo, recs).await
 }
 

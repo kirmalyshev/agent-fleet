@@ -141,6 +141,9 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
                 print!("{prompt}");
                 return Ok(());
             };
+            let attempt = std::env::var(crate::seat::ATTEMPT_ENV).ok();
+            let data = crate::client::Paths::resolve(instance)?.dir;
+            crate::seat::refuse_start_by_command(&data, attempt.as_deref())?;
             if let Some(why) = root_elsewhere(cli).await {
                 bail!("{why}");
             }
@@ -536,6 +539,43 @@ fn refuse_unstartable(current: &rotate::Rotation, me: &str, session: &str) -> Re
     }
 }
 
+/// A coordinator that is moved, or on its way, is not rotated: the pane would be taken from
+/// under the move.
+fn refuse_while_moved(data_dir: &std::path::Path) -> Result<()> {
+    use crate::seat::MayStart;
+    match crate::seat::may_start_coordinator(data_dir) {
+        // A rotation replaces the coordinator and ends the old one with its own proof: it is how
+        // one that went to the background is ended, so a note of it does not stop it (#2409).
+        MayStart::Yes | MayStart::Unproved(_) => Ok(()),
+        MayStart::No | MayStart::Unreadable(_) => {
+            bail!("the coordinator is being moved, or sits in a chat: not rotating")
+        }
+    }
+}
+
+/// `coordinator forget`: a person's word that no earlier coordinator runs (#2409). An agent
+/// could start a second one with it, so it takes a terminal and a typed yes.
+pub(crate) fn forget(data_dir: &std::path::Path) -> Result<()> {
+    crate::cli::coordinator_move::person_at_a_terminal()?;
+    let Some(why) = crate::ended::unproved::refusal(data_dir) else {
+        println!("nothing stands in the way of a coordinator: nothing was taken off");
+        return Ok(());
+    };
+    println!("{why}");
+    println!(
+        "\nTake the record off only where no earlier coordinator runs: a second one beside it \
+         would answer for the fleet twice. Type yes:"
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    if line.trim() != "yes" {
+        bail!("nothing was taken off");
+    }
+    crate::ended::unproved::forget(data_dir)?;
+    println!("taken off: a coordinator may be started again");
+    Ok(())
+}
+
 /// The checks and the first state-write of the detached finish child. Everything here happens
 /// before the attempt exists in the rotation file, so a failure has no `rotate.failed` shape:
 /// the caller reports it as a tell instead.
@@ -594,6 +634,10 @@ async fn rotation_start(
         handover: handover.clone(),
         pane: pane.to_string(),
     };
+    // Under the seat's lock: a move's first write reads the rotation under it too, so that
+    // one of the two is always seen by the other.
+    let _held = crate::seat::lock(&ctx.paths.dir)?;
+    refuse_while_moved(&ctx.paths.dir)?;
     if let Err(e) = rotate::update_rotation(dir, &start).await {
         bail!("the rotation state refused this attempt: {e:#}");
     }
@@ -1243,6 +1287,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             None => std::env::current_dir().unwrap_or_default(),
         };
         let start_args = argv.clone();
+        let data = ctx.paths.dir.clone();
         let swap = async move {
             let done = rotate::finish_watched(
                 &sock,
@@ -1255,6 +1300,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     late: Some(&late_tx),
                     steps: Some(&step_tx),
                     tells: Some(&tells),
+                    data: Some(&data),
                     folder: folder
                         .as_ref()
                         .map(|(path, prompt)| rotate::Folder { path, prompt }),
@@ -1388,6 +1434,7 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         report(reason, to, true, at_shell).await;
         return Err(e);
     }
+    refuse_while_moved(&ctx.paths.dir)?;
     let state = ctx.state().await?;
     rotate::refuse_unless_coordinator(&state, &me.id)?;
     rotate::name_of(&me.id, &pane)?;
@@ -1607,6 +1654,31 @@ mod tests {
             id: c.into(),
         };
         (ctx, me, seed, server, session)
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_that_is_moved_is_not_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, me, _seed, _server, _) = rotation_rig(&dir).await;
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
+        std::fs::create_dir_all(&ctx.paths.dir).unwrap();
+        let seat = crate::seat::Seat::begin(crate::seat::Place {
+            session: "s".into(),
+            program: "claude".into(),
+            url: "http://127.0.0.1:1".into(),
+            token_file: "t".into(),
+        });
+        crate::seat::write(&ctx.paths.dir, &seat).unwrap();
+        let refused = rotation_start(&ctx, &me, &cfg, "w:1", &mux::Mux::herdr("/missing")).await;
+        let Err(e) = refused else {
+            panic!("refused");
+        };
+        let said = format!("{e:#}");
+        assert!(said.contains("being moved"), "{said}");
+        let now = rotate::read_rotation(&cfg).await.unwrap();
+        assert_eq!(now.last_attempt(), 0, "no rotation was recorded");
     }
 
     /// A rotation reader that recovers a dead finish child puts that failure on the fleet

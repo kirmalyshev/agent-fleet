@@ -35,6 +35,7 @@ mod delivery;
 mod disk;
 mod failures;
 mod files;
+pub(crate) mod orphans;
 mod panes;
 pub(crate) use panes::serve as panes_loop;
 mod presence;
@@ -42,6 +43,7 @@ mod quota;
 mod ran;
 mod restart;
 mod retire;
+mod seat_move;
 mod starts;
 mod succession;
 mod tokens;
@@ -231,6 +233,8 @@ pub(crate) struct Host {
     /// The retires this process runs now, by `<host>:<path>` and attempt: one not here is
     /// nobody's (`LiveRetire`).
     retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
+    /// The step of a coordinator's move that runs (#2227).
+    moving: seat_move::Moving,
     /// Blockers whose job's end is being asked about, so that none is resolved twice.
     asking_jobs: Mutex<HashSet<String>>,
     /// When the last worktree scan that every repository answered began, set once that scan's
@@ -687,6 +691,7 @@ impl Host {
             replica: Mutex::new(replica),
             view: Mutex::default(),
             retiring_live: Mutex::default(),
+            moving: Default::default(),
             asking_jobs: Mutex::default(),
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
@@ -4340,6 +4345,8 @@ pub(crate) mod tests {
         pub(super) left: Mutex<bool>,
         /// `agent.get` fails, as when herdr cannot read the pane.
         pub(super) blind: Mutex<bool>,
+        /// `agent.get` finds no agent: a shell that names none.
+        pub(super) no_agent: Mutex<bool>,
         /// `pane.process_info` fails, as when herdr cannot list the pane's processes.
         pub(super) info_fails: Mutex<bool>,
         /// Panes with no agent: `pane.list` names them and `agent.list` does not, as herdr.
@@ -4393,6 +4400,18 @@ pub(crate) mod tests {
                                     "{}\n",
                                     json!({ "id": "fleet", "error": {
                                         "code": "unreadable", "message": "the pane cannot be read" } })
+                                )
+                                .as_bytes(),
+                            )
+                            .await
+                            .unwrap();
+                        }
+                        "agent.get" if *fake.no_agent.lock().unwrap() => {
+                            wr.write_all(
+                                format!(
+                                    "{}\n",
+                                    json!({ "id": "fleet", "error": {
+                                        "code": "agent_not_found", "message": "no agent" } })
                                 )
                                 .as_bytes(),
                             )
