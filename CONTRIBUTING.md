@@ -207,6 +207,7 @@ installers goes there.
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
 | `src/forge/onedev.rs` | A OneDev server over its REST API: the reads (`onedev/pulls.rs`: one pull request), and in `onedev/writes.rs` a pull request and a comment; the token from its file, to that server alone. Its tests answer as a real server did. |
 | `src/forge/gitlab.rs` | A GitLab server over its REST API: the list, one merge request (`gitlab/pulls.rs`) and in `gitlab/writes.rs` a merge request and a comment; the token from its file, to that server alone. |
+| `src/merge/server.rs` | The merge on a server of the settings: the preview commit, its checks, the one push. |
 | `src/forge/remote.rs` | The server a repository's entry names, of either kind: what a caller asks of either. |
 | `src/forge/server.rs` | What the servers asked over REST share: where the `url` may point, how the token is read and sent. |
 | `src/forge/open.rs` | Pull requests and their checks, as every forge's answer is read into. |
@@ -310,7 +311,8 @@ installers goes there.
 | `src/repo_scripts.rs` | The scripts a repository hands the fleet by their place (#1902): `repo check`'s states, the word in `repo ls`, the samples in `src/samples/` and the brief for an agent that fills them in. Runs none of them. |
 | `src/recommend.rs` | RETIRE/KEEP per agent with reasons, and the profile seat an idle agent holds while a spawn queues behind its cap; `doctor`'s `stale` finding shows it. Pure; it only recommends. |
 | `src/lead_advice.rs` | `leads` (#2009): each lead's load and status by the `[lead_limits]`, which lead new work goes to, which is not needed, and the advice on one over its limits. Pure; it starts nobody. |
-| `src/lead_watch.rs` | The host's pass that tells the coordinator and an overloaded lead each new advice on it, once until it has been inside its limits for 6 h, from the root coordinator's host; `lead_advice.json` in the data dir says what was said. |
+| `src/lead_advice/offers.rs` | #2576: which task nobody holds each lead that was free for 30 min could be given, and why; how many are too old to offer. Pure. |
+| `src/lead_watch.rs` | The host's pass that tells the coordinator and an overloaded lead each new advice on it, once until it has been inside its limits for 6 h, from the root coordinator's host; `lead_advice.json` in the data dir says what was said. It also tells the coordinator of work for a free lead, once per free stretch (`lead_offers.json`). |
 | `src/load_watch.rs` | The host's pass for the HIGH LOAD warning (#2367): while a heavy job runs, a minute of high load with memory short (or of very high load) is told to the job's owner and the root coordinator, once per job, with its processes. |
 | `src/worktree.rs` | `dev ls` and `dev clean`: every connected repo's worktrees and finished branches. Also `idle_tree`, the one rule for removing a linked tree nobody owns (#1229), which the host's disk sweep shares. |
 | `src/prs.rs` | `dev agents` and `dev prs`: open PRs, their health, and the agents on them. |

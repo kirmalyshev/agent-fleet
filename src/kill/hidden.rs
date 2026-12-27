@@ -21,6 +21,10 @@ const SEARCH: Duration = Duration::from_secs(10);
 /// at a time and resumes by position, so a lock taken or released between two pages moves the
 /// lines after it past the reader: a held lock can be missing from one read, or be in it twice.
 const READS: usize = 5;
+/// Between two reads of the live table. A held lock was missing from four reads in a row in one
+/// CI run, so reads back to back are not independent. Not proved to help: the run of misses has
+/// not been made again.
+const APART: Duration = Duration::from_millis(40);
 
 /// A file as the kernel names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,9 +110,13 @@ pub fn own_hidden_host(
             .is_some_and(|locks| holds_own_replica(pid, &locks, registered, grounds, others))
 }
 
-/// The lock table, one read a call.
+/// The lock table, one read a call, each [`APART`] from the one before.
 fn table(_pid: u32) -> impl FnMut() -> Option<String> {
+    let mut again = false;
     move || {
+        if std::mem::replace(&mut again, true) {
+            std::thread::sleep(APART);
+        }
         let body = std::fs::read_to_string("/proc/locks").ok();
         #[cfg(test)]
         why_read(_pid, body.as_deref());
@@ -123,15 +131,19 @@ fn why_read(pid: u32, body: Option<&str>) {
     let Some(body) = body else {
         return eprintln!("why {pid}: the table did not read");
     };
-    let inodes: Vec<u64> = body
-        .lines()
-        .filter_map(parse)
-        .flatten()
-        .filter(|h| h.pid == i64::from(pid))
-        .map(|h| h.file.inode)
-        .collect();
+    // `last` is the byte its last line starts at: where the kernel cut the table may matter.
+    let (mut inodes, mut at, mut last) = (Vec::new(), 0, None);
+    for line in body.split_inclusive('\n') {
+        for h in parse(line).into_iter().flatten() {
+            if h.pid == i64::from(pid) {
+                inodes.push(h.file.inode);
+                last = Some(at);
+            }
+        }
+        at += line.len();
+    }
     eprintln!(
-        "why {pid}: a read of {} lines has its locks on {inodes:?}",
+        "why {pid}: a read of {} lines, {at} bytes has its locks on {inodes:?}, the last at byte {last:?}",
         body.lines().count()
     );
     for line in body.lines().filter(|l| parse(l).is_none()) {
@@ -596,6 +608,13 @@ mod tests {
             let unnamed = own.replace(" 42 ", " -1 ");
             assert!(!judged([&[o], &[o], &[o], &[o, &unnamed], &[o]]));
             assert!(!judged([&[o], &[o], &[o], &[o], &["1: POSIX\n"]]));
+        }
+
+        #[test]
+        fn the_reads_of_the_live_table_are_apart() {
+            let started = Instant::now();
+            seen(table(std::process::id())).unwrap();
+            assert!(started.elapsed() >= APART * (READS as u32 - 1));
         }
 
         #[test]

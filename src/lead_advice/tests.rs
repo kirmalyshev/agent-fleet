@@ -433,3 +433,147 @@ fn the_output_says_which_leads_have_no_domain() {
         "{out}"
     );
 }
+
+fn task(s: &mut State, min: i64, id: &str, title: &str) {
+    task_ev(s, min, LEAD, id, "task.created", json!({"title": title}));
+}
+
+fn task_ev(s: &mut State, min: i64, by: &str, task: &str, kind: &str, data: Value) -> String {
+    let id = crate::event::new_id();
+    let actor = by.split(':').next().unwrap();
+    let e = json!({"id": id, "v": 1, "ts": at(min), "actor": {"kind": actor, "id": by},
+        "project": "r", "task": task, "type": kind, "data": data});
+    s.apply(&serde_json::from_value(e).unwrap());
+    id
+}
+
+const OTHER: &str = "agent:h/s/other";
+
+/// Two domain leads with trees in `o/r`; something waited on `OTHER` until minute 10.
+fn two_leads() -> State {
+    let mut s = team();
+    up(&mut s, 0, OTHER, "domain-lead", None);
+    for (name, lead) in [("dv", LEAD), ("dw", OTHER)] {
+        let agent = format!("agent:h/s/{name}");
+        let data = json!({"name": name, "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": name, "profile": "claude", "brief": "b", "lead": lead, "why": "w"});
+        put(&mut s, 0, lead, "spawn.requested", data);
+    }
+    up(&mut s, 0, "agent:h/s/dw", "implementer", Some(OTHER));
+    tell(&mut s, 5, "agent:h/s/dw", OTHER, "READY");
+    tell(&mut s, 10, OTHER, "agent:h/s/dw", "GO");
+    s
+}
+
+fn offered(s: &State, min: i64) -> Offers {
+    let none = BTreeSet::new();
+    offers(s, &|_| LeadLimits::default(), &none, &none, at(min))
+}
+
+fn given(o: &Offers) -> Vec<(&str, &str)> {
+    o.offers
+        .iter()
+        .map(|o| (o.lead.as_str(), o.task.as_str()))
+        .collect()
+}
+
+#[test]
+fn a_lead_free_for_half_an_hour_is_offered_the_newest_task_nobody_holds() {
+    let mut s = two_leads();
+    for (min, n) in [(1, 1), (3, 3), (2, 2)] {
+        task(&mut s, min, &format!("task:r/{n}"), "do it");
+    }
+    assert!(offered(&s, 29).offers.is_empty(), "not yet free for long");
+    let at31 = offered(&s, 31);
+    assert_eq!(
+        given(&at31),
+        [(LEAD, "task:r/3")],
+        "OTHER is free for 21 min"
+    );
+    assert_eq!(at31.offers[0].free_for, Duration::minutes(31));
+    // Both free: the longest free first, and each its own task.
+    assert_eq!(
+        given(&offered(&s, 45)),
+        [(LEAD, "task:r/3"), (OTHER, "task:r/2")]
+    );
+}
+
+#[test]
+fn a_task_on_a_goal_comes_before_a_newer_one() {
+    let mut s = two_leads();
+    let words = json!({"goal": "goal:g1", "project": "r", "text": "ship it"});
+    put(&mut s, 0, crate::event::BOARD_ACTOR, "goal.created", words);
+    task(&mut s, 1, "task:r/1", "on the goal");
+    task(&mut s, 3, "task:r/2", "newer");
+    task_ev(
+        &mut s,
+        4,
+        LEAD,
+        "task:r/1",
+        "task.goal",
+        json!({"goal": "goal:g1"}),
+    );
+    let o = offered(&s, 31);
+    assert_eq!(given(&o), [(LEAD, "task:r/1")]);
+    assert_eq!(o.offers[0].why, "on goal \"ship it\"");
+}
+
+#[test]
+fn what_is_held_waits_or_is_old_is_not_offered() {
+    let mut s = two_leads();
+    let gone = "agent:h/s/gone";
+    up(&mut s, 0, gone, "implementer", Some(LEAD));
+    let held = |s: &mut State, n: u32| {
+        let id = format!("task:r/{n}");
+        task(s, 1, &id, "t");
+        id
+    };
+    // An owner that is up, a blocker, an open question, an unfinished dependency.
+    let owned = held(&mut s, 1);
+    task_ev(&mut s, 2, DV, &owned, "task.assigned", json!({"agent": DV}));
+    let blocked = held(&mut s, 2);
+    task_ev(
+        &mut s,
+        2,
+        LEAD,
+        &blocked,
+        "blocker.raised",
+        json!({"what": "parked"}),
+    );
+    let asked = held(&mut s, 3);
+    let ask = json!({"question": "q?", "options": ["a", "b"]});
+    task_ev(&mut s, 2, LEAD, &asked, "ask.raised", ask);
+    let dependent = held(&mut s, 4);
+    task_ev(
+        &mut s,
+        2,
+        LEAD,
+        &dependent,
+        "task.dep.added",
+        json!({"on": blocked}),
+    );
+    // Owned by an agent that goes down: offered an hour later, not before.
+    let left = held(&mut s, 5);
+    task_ev(
+        &mut s,
+        2,
+        gone,
+        &left,
+        "task.assigned",
+        json!({"agent": gone}),
+    );
+    put(&mut s, 5, "host:h", "agent.down", json!({"agent": gone}));
+    assert!(offered(&s, 45).offers.is_empty(), "{:?}", offered(&s, 45));
+    assert_eq!(given(&offered(&s, 66))[0], (LEAD, left.as_str()));
+    let later = offered(&s, 15 * 24 * 60);
+    assert!(later.offers.is_empty(), "{later:?}");
+    assert_eq!(later.old, 1);
+}
+
+#[test]
+fn a_lead_something_waits_on_is_offered_nothing() {
+    let mut s = two_leads();
+    task(&mut s, 1, "task:r/1", "t");
+    tell(&mut s, 20, DV, LEAD, "READY");
+    assert!(offered(&s, 31).offers.is_empty());
+}

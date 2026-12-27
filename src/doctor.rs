@@ -1317,6 +1317,35 @@ pub fn lead_findings(
         .collect()
 }
 
+/// `free-lead`: work a free lead could be given (#2576). `old-tasks`: tasks nobody holds that
+/// are too old to be offered.
+pub fn free_lead_findings(found: &crate::lead_advice::Offers) -> Vec<Finding> {
+    let mut out: Vec<Finding> = found
+        .offers
+        .iter()
+        .map(|o| {
+            let mut text = o.text();
+            if found.no_room {
+                text += " (no host has room now: the coordinator is not asked)";
+            }
+            finding("free-lead", &o.lead, text)
+        })
+        .collect();
+    if found.old > 0 {
+        out.push(finding(
+            "old-tasks",
+            "tasks",
+            format!(
+                "{} task(s) with no owner that nobody moved for {} days: give or close each \
+                 (`agent-fleet task ls`; `task add <task> --to <agent>`, `task rm <task>`)",
+                found.old,
+                crate::lead_advice::OLD.num_days()
+            ),
+        ));
+    }
+    out
+}
+
 /// `watch`: the machine's `[idle]` in `dir` does not load, so this host retires no agent for
 /// an ended task (#1422).
 pub fn idle_findings(dir: &std::path::Path) -> Option<Finding> {

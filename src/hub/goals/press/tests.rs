@@ -873,7 +873,7 @@ async fn a_press_whose_commit_failed_is_taken_again() {
         press(&mut h, "p1", now(), not_a_goal()).unwrap();
         assert_eq!(h.goal_presses.taken.len(), 1);
         // Something for the commit that fails: a held close writes nothing yet.
-        h.clear_note("x").unwrap();
+        h.clear_notes(&["x".into()]).unwrap();
     }
     bed.closed.store(false, Ordering::SeqCst);
     while bed.hub.lock().unwrap().progress.borrow().failed == 0 {
