@@ -761,8 +761,8 @@ the 90 days kept; under a lead's row on the Agents tab, the lead and its team ov
 days; and on the Stats tab the view **Tokens**, over the last 7 days. `unknown` stands where nothing
 could be counted, never 0.
 
-Once anything has a price, the board shows it in the same three places, with a line that says the
-day of the list prices and that it is not a bill; the tokens not at list price are said in the task's
+Once anything has a price, the board shows it in the same three places, with a line that says it is
+not a bill (under the tasks also the day of the list prices); the tokens not at list price are said in the task's
 details. A change of `[prices]` takes a restart of the hub.
 
 ### What the cleanups freed

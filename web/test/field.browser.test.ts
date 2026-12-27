@@ -22,9 +22,11 @@ for (const width of [390, 1440]) {
         await tab.locator('[data-square]').first().waitFor();
         assert.deepEqual(await overflow(tab), []);
       }
-      for (const tile of [/^Your attention/, /^Time/, /^Tokens/]) {
-        await tab.getByRole('button', {name: tile}).click();
-        await tab.getByRole('list', {name: /examples$/}).waitFor();
+      for (const title of ['Your attention', 'Time', 'Tokens']) {
+        // One tile is open at a time, so the first link to show is the next closed one.
+        const at = ['Your attention', 'Time', 'Tokens'].indexOf(title);
+        await tab.getByRole('link', {name: /the examples$/}).nth(at).click();
+        await tab.getByRole('list', {name: `${title}: examples`}).waitFor();
         assert.deepEqual(await overflow(tab), []);
       }
     }));
@@ -53,6 +55,17 @@ test('Stats: a day before the disk was measured is not shown as nothing cleared'
     assert.equal(await tab.getByText('0 GB').count(), 0);
   }));
 
+for (const width of [390, 1440]) {
+  test(`Stats: a team's price is in its hover alone, at ${width} px`, () =>
+    hub.open('#tab=stats&token=good', {viewport: {width, height: 900}, hasTouch: width < 640, isMobile: width < 640}, async tab => {
+      await tab.getByRole('radio', {name: 'Tokens'}).click();
+      const chip = tab.getByRole('button', {name: /^app-lead/});
+      assert.doesNotMatch(await chip.innerText(), /\$/);
+      await (width < 640 ? chip.tap() : chip.hover());
+      await tab.getByRole('status').filter({hasText: /In all.*\$/s}).waitFor();
+    }));
+}
+
 test('Stats: a tap on a phone says what the square is, with a link', () =>
   hub.open('#tab=stats&token=good', {viewport: {width: 390, height: 844}, hasTouch: true, isMobile: true}, async tab => {
     await tab.locator('[data-square]').first().tap();
@@ -62,7 +75,13 @@ test('Stats: a tap on a phone says what the square is, with a link', () =>
     assert.equal(await panel.count(), 0);
   }));
 
-test('Stats: a hub with no /did/field is said so', () =>
-  older.open('#tab=stats&token=good', {}, async tab => {
-    await tab.getByText('This hub does not say what the fleet did.').waitFor();
-  }, /status of 404/));
+test('Stats: a hub with no /did/field is older, one that fails is not', async () => {
+  await older.open('#tab=stats&token=good', {}, async tab => {
+    await tab.getByText('This hub is older than this page. Update it to see what the fleet did.').waitFor();
+  }, /status of 404/);
+  await older.open('#tab=board&token=good', {}, async tab => {
+    await tab.route('**/did/field', route => route.fulfill({status: 500, json: {error: 'the log cannot be read'}}));
+    await tab.goto(tab.url().replace(/#.*/, '#stats'));
+    await tab.getByText('The hub says: the log cannot be read. Asking again.').waitFor();
+  }, /status of 500/);
+});

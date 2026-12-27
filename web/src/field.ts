@@ -58,6 +58,8 @@ export const total = (items: Item[]) => items.reduce((n, i) => n + i.n, 0);
 /** A view's amount in its unit, as short as a day's label. */
 export function show(view: View, n: number): string {
   if (view === 'tokens') return count(n);
+  // Something cleared, however little, never reads as nothing.
+  if (view === 'disk' && n > 0 && n < 5e7) return '<0.1 GB';
   if (view === 'disk') return `${n >= 1e10 ? Math.round(n / 1e9) : (n / 1e9).toFixed(1).replace(/\.0$/, '')} GB`;
   return n.toLocaleString('en');
 }
@@ -80,10 +82,23 @@ function largest(items: Item[], by: By): string[] {
   return [...all].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, NAMED).map(([name]) => name);
 }
 
-/** One colour a name, the same in every view. */
+/**
+ * One colour a name, the same in every view, and no two names drawn in one view alike. There are
+ * more names than colours, so names of different views may share one: the name with the most
+ * colours already taken beside it is coloured next, with the least used of the rest.
+ */
 export function colorsOf(all: Record<View, Item[]>, by: By): Map<string, string> {
-  const names = new Set(VIEWS.flatMap(v => largest(all[v.view], by)));
-  return new Map([...names].map((name, i) => [name, COLORS[i % COLORS.length]]));
+  const views = VIEWS.map(v => largest(all[v.view], by));
+  const beside = new Map(views.flat().map(name => [name, new Set(views.filter(v => v.includes(name)).flat())]));
+  const colors = new Map<string, string>();
+  const taken = (name: string) => new Set([...beside.get(name)!].flatMap(other => colors.get(other) ?? []));
+  const uses = (color: string) => [...colors.values()].filter(c => c === color).length;
+  while (colors.size < beside.size) {
+    const [name] = [...beside.keys()].filter(n => !colors.has(n)).sort((a, b) => taken(b).size - taken(a).size || beside.get(b)!.size - beside.get(a)!.size);
+    const not = taken(name);
+    colors.set(name, COLORS.filter(c => !not.has(c)).sort((a, b) => uses(a) - uses(b))[0] ?? COLORS[0]);
+  }
+  return colors;
 }
 
 export type Group = {name: string; color: string; total: number; items: Item[]; key?: string};
@@ -175,7 +190,7 @@ export function tilesOf(field: Field): Tile[] {
     const least = teams.filter(t => t.name !== undefined).sort((a, b) => b.output * (1 - cheaper.share(b)) - a.output * (1 - cheaper.share(a)))[0];
     tiles.push({
       title: 'Tokens', big: inTen(cheaper.all),
-      said: 'tokens written came from a model that lists below the dearest one used.',
+      said: 'tokens were written by a cheaper model than the dearest one used.',
       better: least && `${least.name} wrote the most with the dearest model: ${count(Math.round(least.output * (1 - cheaper.share(least))))} tokens.`,
       examples: teams.map(t => ({name: t.name ?? 'team not recorded', note: `${percent(cheaper.share(t))} from a cheaper model, of ${count(t.output)}`})),
     });

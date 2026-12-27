@@ -10,7 +10,7 @@ import {SegmentedControl, SegmentedControlItem} from '@astryxdesign/core/Segment
 import {Text} from '@astryxdesign/core/Text';
 import {VisuallyHidden} from '@astryxdesign/core/VisuallyHidden';
 import {useLayoutEffect, useRef, useState, type KeyboardEvent} from 'react';
-import {colorsOf, daysOf, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Tile, type View} from '../field.ts';
+import {colorsOf, daysOf, groupsOf, itemsOf, marksOf, said, shapeOf, show, tilesOf, total, VIEWS, type By, type Field, type Group, type Mark, type Spent, type Tile, type View} from '../field.ts';
 import {dayName, type Told} from '../freed.ts';
 import {count} from '../tokens.ts';
 import {BARE, RAIL, Swatch, TipBox, useTip, type Point} from './chart.tsx';
@@ -71,8 +71,8 @@ function move(event: KeyboardEvent<HTMLDivElement>) {
 
 type Frame = {groups: Group[]; narrow: boolean; point: Point; dim: (group: number) => number; pick: (mark: Mark) => void};
 
-// Our own marks, buttons and table: the library has no square that small, no legend chip that dims
-// the field and no tile that is one button.
+// Our own marks, buttons and table: the library has no square that small and no legend chip that
+// dims the field.
 function Square({mark, side, first, frame}: {mark: Mark; side: number; first: boolean; frame: Frame}) {
   const {groups, narrow, point, dim, pick} = frame;
   const group = groups[mark.group];
@@ -148,14 +148,12 @@ function TileCard({tile, isOpen, toggle}: {tile: Tile; isOpen: boolean; toggle: 
   return (
     <Card padding={4}>
       <VStack gap={1}>
-        <button type="button" aria-expanded={isOpen} onClick={toggle} style={{...BARE, textAlign: 'left', cursor: 'pointer'}}>
-          <VStack gap={1}>
-            <Text color="secondary">{tile.title}</Text>
-            <span style={{fontSize: 40, fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums'}}>{tile.big}</span>
-            <Text>{tile.said}</Text>
-            <Text type="supporting" color="secondary">{isOpen ? 'Hide the examples' : 'Show the examples'}</Text>
-          </VStack>
-        </button>
+        <Text color="secondary">{tile.title}</Text>
+        <span style={{fontSize: 40, fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums'}}>{tile.big}</span>
+        <Text>{tile.said}</Text>
+        <HStack>
+          <Link type="supporting" hasUnderline href="#stats" aria-expanded={isOpen} onClick={event => (event.preventDefault(), toggle())}>{isOpen ? 'Hide the examples' : 'Show the examples'}</Link>
+        </HStack>
         {tile.better && <Text type="supporting">{tile.better}</Text>}
         {isOpen && (
           <ul aria-label={`${tile.title}: examples`} style={{margin: 0, padding: 0, listStyle: 'none'}}>
@@ -191,8 +189,7 @@ export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
   const by: By = view === 'disk' ? 'project' : split;
   const views = VIEWS.filter(v => v.view !== 'disk' || all.disk.length > 0);
   const items = all[view];
-  // An amount too small to show as more than nothing is no group.
-  const groups = groupsOf(items, by, colorsOf(all, by)).filter(g => show(view, g.total) !== '0 GB');
+  const groups = groupsOf(items, by, colorsOf(all, by));
   const pointed = tip?.group ?? only;
   const dim = (group: number) => (pointed === null || pointed === group ? 1 : 0.22);
   const reset = () => { setTip(null); setOnly(null); pick(null); };
@@ -241,13 +238,15 @@ export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
           <HStack gap={4} vAlign="center" wrap="wrap">
             {groups.map((group, g) => {
               const spent = view === 'tokens' ? splitOf(group) : undefined;
-              const facts = (spent?.models ?? []).map(m => [m.model, `${count(m.output)}${m.price ? ` · ${m.price}` : ''}`] as [string, string]);
+              // A team's or a project's price stands here alone, beside its models.
+              const priced = (s: Spent) => `${count(s.output)}${s.price ? ` · ${s.price}` : ''}`;
+              const facts: [string, string][] = spent ? [...spent.models.map(m => [m.model, priced(m)] as [string, string]), ['In all', priced(spent)]] : [];
               return (
                 <button key={group.name} type="button" style={{...BARE, display: 'flex', alignItems: 'center', gap: 8, opacity: dim(g), background: only === g ? RAIL : 'none', cursor: 'pointer'}}
                   {...(facts.length ? point(group.name, facts, g) : {onPointerEnter: () => setOnly(g), onPointerLeave: () => setOnly(null), onClick: () => setOnly(only === g ? null : g)})}>
                   <Swatch color={group.color} />
                   <Text>{group.name}</Text>
-                  <Text color="secondary" hasTabularNumbers>{spent?.price ? `${show(view, group.total)} · ${spent.price}` : show(view, group.total)}</Text>
+                  <Text color="secondary" hasTabularNumbers>{show(view, group.total)}</Text>
                 </button>
               );
             })}
@@ -273,7 +272,7 @@ export function FieldCard({field, disk}: {field: Field; disk: Told | null}) {
           {tiles.map(tile => <TileCard key={tile.title} tile={tile} isOpen={opened === tile.title} toggle={() => setOpened(opened === tile.title ? null : tile.title)} />)}
         </div>
       )}
-      {tip && !narrow && <TipBox tip={tip} />}
+      {tip && <TipBox tip={tip} />}
       {picked && narrow && <Panel mark={picked} group={groups[picked.group]?.name ?? ''} close={() => pick(null)} />}
     </VStack>
   );

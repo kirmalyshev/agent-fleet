@@ -31,6 +31,8 @@ test('a token square is 100,000, a disk square 1 GB', () => {
   const disk = groupsOf(all.disk, 'project', colorsOf(all, 'project'));
   assert.equal(marksOf('disk', DAYS[0], disk).length, 15);
   assert.equal(show('disk', 15e9), '15 GB');
+  assert.equal(show('disk', 0), '0 GB');
+  assert.equal(show('disk', 3e6), '<0.1 GB');
   assert.equal(show('tokens', 15_100_000), '15M');
 });
 
@@ -40,4 +42,19 @@ test('a tile is there only with examples to open', () => {
   assert.deepEqual(tilesOf({...field, changes: [], firsts: [], tokens: {...field.tokens, rates: undefined}}), []);
   const time = tilesOf(field)[1];
   assert.equal(time.examples[0].name, 'Offline recipes, part 24');
+});
+
+test('no two names drawn in one view share a colour, with more names than colours', () => {
+  // A made-up shuffle, the same every run: each view names five of twenty teams.
+  let seed = 1;
+  const next = () => (seed = (seed * 48_271) % 2_147_483_647);
+  for (let run = 0; run < 2000; run++) {
+    const items = () => Array.from({length: 5}, () => ({day: DAYS[0], team: `lead-${next() % (run % 2 ? 20 : 12)}`, n: 1 + (next() % 9), title: ''}));
+    const all = {work: items(), questions: items(), tokens: items(), disk: items()};
+    const colors = colorsOf(all, 'team');
+    for (const view of Object.values(all)) {
+      const named = groupsOf(view, 'team', colors).filter(g => g.key !== undefined);
+      assert.equal(new Set(named.map(g => g.color)).size, named.length, `run ${run}`);
+    }
+  }
 });

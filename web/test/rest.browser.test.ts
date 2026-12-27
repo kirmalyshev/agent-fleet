@@ -222,9 +222,12 @@ test('a kept answer that this page cannot draw breaks one load, not the next', (
   open('#tab=stats&token=good', {}, async tab => {
     await field(tab).waitFor();
     await tab.evaluate(() => localStorage.setItem('agent-fleet-answer /disk', '{"data":{"measured":{"cuts":{}}},"at":1}'));
+    // The hub's answer comes after the kept one was drawn, as on a slow hub.
+    await tab.route('**/disk', () => {});
     const broke = tab.waitForEvent('pageerror');
     await tab.reload();
     await broke;
+    await tab.unroute('**/disk');
     await tab.reload();
     await field(tab).waitFor();
   }, /./));
