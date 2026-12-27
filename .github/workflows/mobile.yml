@@ -182,7 +182,17 @@ jobs:
 
   ios:
     needs: proven
-    if: ${{ !cancelled() && needs.proven.outputs.here != 'true' }}
+    # A PR runs it only with the label `mac`, and nobody waits for it (#1563). No `labeled` in
+    # `types`: the run a label starts would skip the other jobs on the same head, and the merge queue
+    # counts the newest, skipped check as passed. So the label is set before the push, or this
+    # workflow is started by hand on the branch.
+    if: >-
+      !cancelled() && needs.proven.outputs.here != 'true' &&
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'mac'))
+    # On `main` one runs and one waits, as `build-macos`; a newer push replaces the waiting one.
+    concurrency:
+      group: mobile-ios-${{ github.event.pull_request.number || github.event_name == 'push' && github.ref || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
