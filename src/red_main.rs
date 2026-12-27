@@ -16,6 +16,7 @@ use crate::event::{Level, MsgSent};
 
 mod filters;
 pub mod gone;
+pub mod lost;
 pub mod night;
 
 /// One workflow with a failure on the branch that no newer commit has passed.
@@ -148,6 +149,8 @@ pub struct Ci {
     pub nights: Vec<night::Night>,
     /// Notices whose workflow cannot turn green; only [`read_gated`] looks.
     pub gone: Vec<gone::Finding>,
+    /// Jobs of a newest run whose machine GitHub lost or never gave: no red, one re-run.
+    pub lost: Vec<lost::Lost>,
 }
 
 /// How many push runs are listed; older ones are not looked at.
@@ -205,6 +208,19 @@ impl Cache {
         if finished && listed(&found).is_some() {
             self.used.lock().unwrap().insert(key, found.clone());
         }
+        Some(found)
+    }
+
+    /// GitHub's annotations of the job `id`, which never change once it ended; `None`, and
+    /// nothing kept, when it did not give them.
+    async fn annotations(&self, bin: &str, repo: &str, id: u64) -> Option<Value> {
+        let key = format!("{repo} job {id} annotations");
+        let kept = self.used.lock().unwrap().get(&key).cloned();
+        let found = match kept.or_else(|| self.old.get(&key).cloned()) {
+            Some(v) => v,
+            None => crate::forge::annotations(bin, repo, id).await.ok()?,
+        };
+        self.used.lock().unwrap().insert(key, found.clone());
         Some(found)
     }
 }
@@ -393,7 +409,7 @@ fn no_job_failed(v: &Value) -> bool {
         .peekable();
     v["total_count"].as_u64() == Some(jobs.len() as u64)
         && bad.peek().is_some()
-        && bad.all(crate::merge::never_ran)
+        && bad.all(|j| crate::merge::never_ran(j) || lost::is(j))
 }
 
 /// The jobs of one run, when all of them are listed.
@@ -461,7 +477,7 @@ fn judge_with(
             let bad: Vec<String> = all
                 .into_iter()
                 .flatten()
-                .filter(|j| failed(j) && !crate::merge::never_ran(j))
+                .filter(|j| failed(j) && !crate::merge::never_ran(j) && !lost::is(j))
                 .map(name)
                 .collect();
             let hand = by_hand.get(&id_of(r));
@@ -628,6 +644,14 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         .collect();
     let mut asked: BTreeMap<u64, Option<Value>> =
         stream::iter(asks).buffered(AT_ONCE).collect().await;
+    // #2713: before anything is judged, the jobs GitHub lost are marked.
+    let mut read: BTreeMap<u64, Value> = asked
+        .iter()
+        .filter_map(|(run, found)| Some((*run, found.clone()?)))
+        .collect();
+    lost::mark(bin, repo, cache, runs_of, &mut read).await;
+    let lost = lost::found(runs_of, &checks_prs, &read);
+    asked.extend(read.into_iter().map(|(run, found)| (run, Some(found))));
     let mut dropped = Vec::new();
     let mut jobs = BTreeMap::new();
     let mut unread = Vec::new();
@@ -655,8 +679,10 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
                 match found.as_ref().filter(|j| no_job_failed(j)) {
                     // A re-run would help a cancelled job, not a refused one: only it is told.
                     Some(j) => {
-                        let cancelled =
-                            |a: &Vec<Value>| a.iter().any(crate::merge::cancelled_unrun);
+                        let cancelled = |a: &Vec<Value>| {
+                            a.iter()
+                                .any(|j| crate::merge::cancelled_unrun(j) && !lost::is(j))
+                        };
                         if j["jobs"].as_array().is_some_and(cancelled) {
                             dropped.push(Dropped {
                                 workflow: workflow.to_string(),
@@ -694,6 +720,7 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         unread,
         nights: Vec::new(),
         gone: Vec::new(),
+        lost,
     })
 }
 

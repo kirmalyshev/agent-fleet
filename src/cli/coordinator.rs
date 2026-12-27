@@ -870,6 +870,11 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                     rings.extend(night(&state, slug, &branch, &ci.nights, &spooled));
                     let gone = red_main::gone::rings;
                     rings.extend(gone(&state, slug, &branch, &ci.gone, &spooled));
+                    // It writes to GitHub, so not on a dry run or a replica.
+                    if !*dry_run && replica.is_none() {
+                        let act = red_main::lost::act;
+                        rings.extend(act(&gh, &state, slug, &branch, &ci.lost, &spooled).await);
+                    }
                     let dropped = &ci.dropped;
                     rings.extend(red_main::dropped_rings(
                         &state, slug, &branch, dropped, &spooled,

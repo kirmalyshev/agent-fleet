@@ -166,6 +166,11 @@ pub(super) async fn workflow(bin: &str, repo: &str, id: u64) -> Result<(String, 
     Ok((state.to_string(), path.to_string()))
 }
 
+pub(super) async fn annotations(bin: &str, repo: &str, job: u64) -> Result<Value> {
+    let path = format!("repos/{repo}/check-runs/{job}/annotations?per_page=100");
+    serde_json::from_str(&text(bin, &["api", &path]).await?).context("gh api: bad JSON")
+}
+
 pub(super) async fn run_of(bin: &str, repo: &str, id: u64) -> Result<Value> {
     let id = id.to_string();
     let fields = "workflowName,conclusion,event,headBranch";

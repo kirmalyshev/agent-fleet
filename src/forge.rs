@@ -107,6 +107,11 @@ pub async fn workflow(gh: &str, repo: &str, id: u64) -> Result<(String, String)>
     github::workflow(gh, repo, id).await
 }
 
+/// The annotations of the CI job `job`, as GitHub lists them.
+pub async fn annotations(gh: &str, repo: &str, job: u64) -> Result<serde_json::Value> {
+    github::annotations(gh, repo, job).await
+}
+
 /// The workflow's name, the conclusion, the event and the branch of run `id`.
 pub async fn run_of(gh: &str, repo: &str, id: u64) -> Result<serde_json::Value> {
     github::run_of(gh, repo, id).await

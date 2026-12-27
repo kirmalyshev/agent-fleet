@@ -4649,7 +4649,16 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    green run still stands (`gh run list`; only the last 50 runs are read). A failed run says nothing when every job of it that did not pass was cancelled before
    any step of its own ran (#320), or failed with no runner and no step (Actions billing refused
    it); jobs that cannot be read leave it failed. The tick names each run with such a cancelled
-   job to the root in one `CHECKS`, to re-run. A failed job, by name, stands until the job of that
+   job to the root in one `CHECKS`, to re-run.
+   A job does not count either when GitHub lost its machine or never gave it one (#2713): its one failure annotation
+   (`check-runs/<job>/annotations`) is, whole, "The hosted runner lost communication with the server. ..." or "The
+   job was not acquired by Runner of type hosted even after multiple attempts". Another or a second failure
+   annotation, or no answer, leaves it failed; an answer not given is asked again. When such a job is in a
+   workflow's newest run and no job of that run failed for another reason, the tick (never on a dry run or a
+   replica, never the merge) re-runs it if the run is on its first attempt and it is the only lost one, and tells
+   the root and the leads once. On a later attempt it is said as never tested; with several lost, or a refused
+   re-run, with the command. GitHub's attempt number keeps a restart or a second host from re-running it again.
+   A failed job, by name, stands until the job of that
    name passes in a newer push run, which may still be going; cancelled, skipped or still running
    proves nothing, so every failed job must pass, and a later job that fails is red from that run on.
    A failed run whose failed jobs are not known stands, as does any failure, until a whole newer
