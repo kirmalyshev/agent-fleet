@@ -1,0 +1,351 @@
+//! `agent-fleet merge` on OneDev refuses, and pushes nothing (#2141). The server is a stand-in
+//! that answers from a bare repository and notes every attempt to push to it.
+
+#![cfg(unix)]
+
+#[allow(dead_code)]
+mod common;
+
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use common::{HubSocket, Watch, write_script};
+
+fn sh(dir: &Path, script: &str) -> String {
+    let mut c = Command::new("sh");
+    c.args(["-c", &format!("set -e; {script}")])
+        .current_dir(dir);
+    for (k, v) in [
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_AUTHOR_NAME", "t"),
+        ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
+        ("GIT_COMMITTER_NAME", "t"),
+        ("GIT_COMMITTER_EMAIL", "t@example.invalid"),
+    ] {
+        c.env(k, v);
+    }
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{script}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The stand-in: what it was asked, one request line each.
+fn server(t: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let asked: Arc<Mutex<Vec<String>>> = Default::default();
+    let (seen, t) = (asked.clone(), t.to_path_buf());
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let mut lines = BufReader::new(c.try_clone().unwrap()).lines();
+            let first = lines.next().and_then(Result::ok).unwrap_or_default();
+            while lines
+                .next()
+                .and_then(Result::ok)
+                .is_some_and(|l| !l.is_empty())
+            {}
+            seen.lock().unwrap().push(first.clone());
+            let at = first.split(' ').nth(1).unwrap_or_default();
+            let tip = |branch: &str| {
+                sh(
+                    &t,
+                    &format!("git -C origin.git rev-parse refs/heads/{branch}"),
+                )
+            };
+            let (status, body) = if at.contains("git-receive-pack") {
+                ("401 Unauthorized", String::new())
+            } else if at == "/~api/users/me" {
+                ("200 OK", r#"{"id":1,"name":"robot"}"#.into())
+            } else if at.starts_with("/~api/pulls?") {
+                (
+                    "200 OK",
+                    r#"[{"id":7,"number":2,"status":"OPEN","sourceProjectId":2,"targetProjectId":2,"sourceBranch":"feat","targetBranch":"base","mergeStrategy":"CREATE_MERGE_COMMIT"}]"#.into(),
+                )
+            } else if at.starts_with("/~api/builds?") {
+                (
+                    "200 OK",
+                    r#"[{"id":1,"number":1,"jobName":"check","status":"SUCCESSFUL"}]"#.into(),
+                )
+            } else if let Some(branch) = at.strip_prefix("/~api/repositories/2/branches/") {
+                ("200 OK", format!(r#"{{"commitHash":"{}"}}"#, tip(branch)))
+            } else if at.ends_with("/comments") {
+                ("200 OK", "[]".into())
+            } else {
+                ("200 OK", "5".into())
+            };
+            let _ = write!(
+                c,
+                "HTTP/1.1 {status}\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, asked)
+}
+
+/// One event to the hub, as a host sends it.
+fn post(addr: &str, token: &str, event: &str) {
+    use std::io::Read as _;
+    let mut c = std::net::TcpStream::connect(addr).unwrap();
+    write!(
+        c,
+        "POST /events HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {token}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{event}",
+        event.len()
+    )
+    .unwrap();
+    let mut said = String::new();
+    c.read_to_string(&mut said).unwrap();
+    assert!(
+        said.lines().next().unwrap_or_default().contains("200"),
+        "{said}"
+    );
+}
+
+struct Fleet {
+    /// Ends the hub and removes the folder: before `home`.
+    _watch: Watch,
+    home: tempfile::TempDir,
+    addr: String,
+    asked: Arc<Mutex<Vec<String>>>,
+    head: String,
+}
+
+impl Fleet {
+    fn at(&self) -> PathBuf {
+        self.home.path().to_path_buf()
+    }
+
+    fn env(&self) -> Vec<(&'static str, String)> {
+        let h = self.at();
+        let path = |p: &str| h.join(p).display().to_string();
+        vec![
+            ("HOME", h.display().to_string()),
+            ("XDG_DATA_HOME", path("data")),
+            ("XDG_CONFIG_HOME", path("config")),
+            ("AGENT_FLEET_CONFIG_DIR", path("cfg")),
+            ("AGENT_FLEET_TOKEN_FILE", path("token")),
+            ("AGENT_FLEET_HUB", format!("http://{}", self.addr)),
+            ("AGENT_FLEET_HOST", "h".into()),
+        ]
+    }
+
+    fn command(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_agent-fleet"));
+        c.env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .envs(self.env())
+            .current_dir(self.at());
+        c
+    }
+
+    fn run(&self, who: &str, args: &[&str]) -> (bool, String) {
+        let who = format!("agent:h/s/{who}");
+        let out = self
+            .command()
+            .args(["--as", &who])
+            .args(args)
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), said)
+    }
+
+    /// A hub, a stand-in server, and pull request 2 of `team/app`, approved at its head. Its
+    /// gate runs `during`, a shell script, when there is one.
+    fn start() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let t = home.path();
+        sh(
+            t,
+            "git init -q --bare -b base origin.git && git clone -q origin.git app 2>/dev/null",
+        );
+        std::fs::create_dir_all(t.join("app/.agent-fleet")).unwrap();
+        std::fs::write(
+            t.join("app/.agent-fleet/fleet.toml"),
+            "[merge]\ngate = \"gate.sh\"\n",
+        )
+        .unwrap();
+        write_script(
+            &t.join("app/gate.sh"),
+            &format!(
+                "#!/bin/sh\n[ ! -f '{0}' ] || sh '{0}'\n",
+                t.join("during").display()
+            ),
+        );
+        sh(
+            &t.join("app"),
+            "git add -A && git commit -qm base && git push -q origin HEAD:refs/heads/base",
+        );
+        sh(
+            &t.join("app"),
+            "git commit -q --allow-empty -m feat && git push -q origin HEAD:refs/heads/feat HEAD:refs/pulls/2/head",
+        );
+        let head = sh(&t.join("app"), "git rev-parse HEAD");
+        let merge = sh(
+            &t.join("app"),
+            "git commit-tree -p HEAD~1 -p HEAD -m merge 'HEAD^{tree}'",
+        );
+        sh(
+            &t.join("app"),
+            &format!("git push -q origin {merge}:refs/pulls/2/merge && git reset -q --hard HEAD~1"),
+        );
+        let (url, asked) = server(t);
+        std::fs::create_dir_all(t.join("cfg")).unwrap();
+        std::fs::write(t.join("onedev-token"), "test").unwrap();
+        std::fs::write(
+            t.join("cfg/fleet.toml"),
+            format!(
+                "[repos]\n\"team/app\" = \"{0}/app\"\n[forge.\"team/app\"]\nkind = \"onedev\"\nurl = \"{url}/team/app\"\ntoken_file = \"{0}/onedev-token\"\nrequired_jobs = [\"check\"]\n",
+                t.display()
+            ),
+        )
+        .unwrap();
+        let sock = HubSocket::new();
+        let addr = sock.addr.clone();
+        let watch = Watch::new();
+        watch.folder(t);
+        let fleet = Self {
+            _watch: watch,
+            home,
+            addr: addr.clone(),
+            asked,
+            head,
+        };
+        let db = fleet.at().join("hub.db").display().to_string();
+        let mut hub = fleet.command();
+        hub.args(["hub", "--listen", &addr, "--db", &db])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let child = sock.spawn(&mut hub, &fleet._watch);
+        fleet._watch.keep(child);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !fleet.at().join("token").exists() {
+            assert!(std::time::Instant::now() < until, "the hub did not start");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let token = std::fs::read_to_string(fleet.at().join("token")).unwrap();
+        for (n, name) in [(1, "me"), (2, "lead")] {
+            let id = format!("agent:h/s/{name}");
+            let up = format!(
+                r#"{{"id":"01J00000000000000000000{n:03}","v":1,"type":"agent.up","ts":"{}","project":"p","actor":{{"kind":"host","id":"host:h"}},"data":{{"agent":"{id}","host":"h","kind":"claude","state":"working"}}}}"#,
+                chrono::Utc::now().to_rfc3339()
+            );
+            post(&fleet.addr, token.trim(), &up);
+        }
+        // The verdict is a lead's to give.
+        let role = format!(
+            r#"{{"id":"01J00000000000000000000003","v":1,"type":"agent.role","ts":"{}","project":"p","actor":{{"kind":"host","id":"host:h"}},"data":{{"agent":"agent:h/s/lead","level":"domain-lead"}}}}"#,
+            chrono::Utc::now().to_rfc3339()
+        );
+        post(&fleet.addr, token.trim(), &role);
+        let text = format!("done at {}", fleet.head);
+        let (ok, said) = fleet.run("me", &["tell", "lead", "READY", "team/app#pr2", &text]);
+        assert!(ok, "{said}");
+        let head = fleet.head.clone();
+        let (ok, said) = fleet.run("lead", &["verdict", "team/app#pr2", "READY", &head]);
+        assert!(ok, "{said}");
+        fleet
+    }
+
+    fn merge(&self) -> (bool, String) {
+        self.run("lead", &["merge", "team/app#pr2", &self.head])
+    }
+
+    /// Whether git came to the server to push.
+    fn pushed(&self) -> bool {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().any(|a| a.contains("git-receive-pack"))
+    }
+}
+
+/// The control of the other three: all is well, the push is tried, the server refuses the token,
+/// and no credential helper of the checkout is asked for another.
+#[test]
+fn a_refused_push_is_said_and_no_credential_helper_is_asked() {
+    let fleet = Fleet::start();
+    let asked = fleet.at().join("asked-helper");
+    let helper = format!(
+        "git config credential.helper '!f() {{ touch {}; echo username=p; echo password=q; }}; f'",
+        asked.display()
+    );
+    sh(&fleet.at().join("app"), &helper);
+    let (ok, said) = fleet.merge();
+    assert!(!ok && said.contains("the push was refused"), "{said}");
+    assert!(fleet.pushed(), "{said}");
+    assert!(!asked.exists(), "a credential helper was asked: {said}");
+}
+
+#[test]
+fn a_preview_of_other_parents_is_not_pushed() {
+    let fleet = Fleet::start();
+    let app = fleet.at().join("app");
+    let other = sh(
+        &app,
+        "git commit-tree -p origin/base -m other 'origin/base^{tree}'",
+    );
+    let wrong = sh(
+        &app,
+        &format!(
+            "git commit-tree -p {other} -p {} -m wrong 'HEAD^{{tree}}'",
+            fleet.head
+        ),
+    );
+    sh(
+        &app,
+        &format!("git push -qf origin {wrong}:refs/pulls/2/merge"),
+    );
+    let (ok, said) = fleet.merge();
+    assert!(
+        !ok && said.contains("preview of the merge is not of base"),
+        "{said}"
+    );
+    assert!(!fleet.pushed(), "{said}");
+
+    // One parent: a squash, said as that and not as a moved base.
+    sh(
+        &app,
+        &format!("git push -qf origin {other}:refs/pulls/2/merge"),
+    );
+    let (ok, said) = fleet.merge();
+    assert!(!ok && said.contains("only with a merge commit"), "{said}");
+    assert!(!fleet.pushed(), "{said}");
+}
+
+#[test]
+fn a_base_that_moves_while_the_gate_runs_is_not_pushed_over() {
+    let fleet = Fleet::start();
+    let t = fleet.at();
+    sh(&t, "git clone -q origin.git mover 2>/dev/null");
+    let during = format!(
+        "cd '{}/mover' && GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid git commit -q --allow-empty -m moved && git push -q origin HEAD:refs/heads/base\n",
+        t.display()
+    );
+    std::fs::write(t.join("during"), during).unwrap();
+    let (ok, said) = fleet.merge();
+    assert!(!ok && said.contains("base moved from"), "{said}");
+    assert!(!fleet.pushed(), "{said}");
+}
+
+#[test]
+fn a_hold_that_arrives_while_the_gate_runs_stops_the_push() {
+    let fleet = Fleet::start();
+    let env: String = fleet
+        .env()
+        .iter()
+        .map(|(k, v)| format!("export {k}='{v}'\n"))
+        .collect();
+    let during = format!(
+        "{env}'{}' --as agent:h/s/me tell lead HOLD team/app#pr2 wait\n",
+        env!("CARGO_BIN_EXE_agent-fleet")
+    );
+    std::fs::write(fleet.at().join("during"), during).unwrap();
+    let (ok, said) = fleet.merge();
+    assert!(!ok && said.contains("an unread HOLD"), "{said}");
+    assert!(!fleet.pushed(), "{said}");
+}

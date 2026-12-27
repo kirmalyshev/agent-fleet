@@ -11,7 +11,6 @@ import {ClickableCard} from '@astryxdesign/core/ClickableCard';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
 import {Icon} from '@astryxdesign/core/Icon';
 import {HStack, StackItem, VStack} from '@astryxdesign/core/Layout';
-import {Lightbox} from '@astryxdesign/core/Lightbox';
 import {Link} from '@astryxdesign/core/Link';
 import {List, ListItem} from '@astryxdesign/core/List';
 import {Skeleton} from '@astryxdesign/core/Skeleton';
@@ -48,7 +47,7 @@ import {useGrowing} from '../useGrowing.ts';
 import {Filter} from '../Filter.tsx';
 import {TitleStart} from '../StartNew.tsx';
 import {Caps} from '../KeyHint.tsx';
-import {useInboxGoals} from '../Late.tsx';
+import {Picture, useInboxGoals} from '../Late.tsx';
 import {plural} from '../goalsView.ts';
 
 const short = (id: string) => id.split('/').pop() ?? id;
@@ -224,7 +223,7 @@ export function Shot({ask, name, token}: {ask: string; name: string; token: stri
       <Text type="supporting" color="secondary" wordBreak="break-word">
         {isFailed ? `${name} did not load; retrying` : name}
       </Text>
-      {src && <Lightbox isOpen={isOpen} onOpenChange={setOpen} media={{src, alt: name, caption: name}} hasZoom />}
+      {src && <Picture isOpen={isOpen} onOpenChange={setOpen} media={{src, alt: name, caption: name}} hasZoom />}
     </VStack>
   );
 }

@@ -3315,3 +3315,121 @@ fn a_task_is_kept_off_a_goal_and_taken_off_one() {
     );
     assert!(!done && said.contains("cannot be used with"), "{said}");
 }
+
+/// A server that answers as OneDev does of one project, whose open pull request 2 has `head`
+/// on its branch.
+fn onedev_of_one_pull(head: &'static str) -> String {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let mut lines = BufReader::new(c.try_clone().unwrap()).lines();
+            let first = lines.next().and_then(Result::ok).unwrap_or_default();
+            while lines
+                .next()
+                .and_then(Result::ok)
+                .is_some_and(|l| !l.is_empty())
+            {}
+            let at = first.split(' ').nth(1).unwrap_or_default();
+            let body = if at == "/~api/users/me" {
+                r#"{"id":1,"name":"robot"}"#.to_string()
+            } else if at.ends_with("/comments") {
+                "[]".to_string()
+            } else if at == "/~api/pull-request-comments" {
+                "5".to_string()
+            } else if at.starts_with("/~api/pulls?") && at.contains("%222%22") {
+                r#"[{"id":7,"number":2,"status":"OPEN","sourceProjectId":2,"sourceBranch":"feat"}]"#
+                    .to_string()
+            } else if at.starts_with("/~api/pulls?") {
+                "[]".to_string()
+            } else if at.starts_with("/~api/projects?") {
+                r#"[{"id":2,"path":"team/app"}]"#.to_string()
+            } else {
+                format!(r#"{{"commitHash":"{head}"}}"#)
+            };
+            let _ = write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    url
+}
+
+/// OneDev's updates of a pull request keep a head a force push threw away, so a `READY` and a
+/// verdict are taken at the head of now and at no other (#2141).
+#[test]
+fn a_ready_and_a_verdict_on_onedev_are_taken_only_at_the_head_of_now() {
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    const GONE: &str = "89abcdef0123456789abcdef0123456789abcdef";
+    let fleet = ReviewHub::start(&[]);
+    let h = fleet.home.path();
+    let url = onedev_of_one_pull(HEAD);
+    std::fs::create_dir_all(h.join("cfg")).unwrap();
+    std::fs::write(h.join("onedev-token"), "test").unwrap();
+    std::fs::write(
+        h.join("cfg/fleet.toml"),
+        format!(
+            "[forge.\"team/app\"]\nkind = \"onedev\"\nurl = \"{url}/team/app\"\ntoken_file = \"{}\"\n",
+            h.join("onedev-token").display()
+        ),
+    )
+    .unwrap();
+    for (n, name) in [(1, "me"), (2, "lead")] {
+        let up = serde_json::json!({
+            "agent": format!("agent:h/s/{name}"), "host": "h", "kind": "claude", "state": "working",
+        });
+        fleet.post(n, "host:h", "agent.up", up, None);
+    }
+    // Any `gh` call fails the command that makes it.
+    let gh = h.join("gh");
+    write_script(&gh, "#!/bin/sh\necho 'gh was asked' >&2\nexit 1\n");
+    let run = |who: &str, args: &[&str]| {
+        let who = format!("agent:h/s/{who}");
+        let out = fleet
+            .cli()
+            .args(["--as", &who])
+            .args(args)
+            .env("AGENT_FLEET_GH", &gh)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), format!("{text}{err}"))
+    };
+    let ready = |reference: &str, sha: &str| {
+        let text = format!("done at {sha}");
+        run("me", &["tell", "lead", "READY", reference, &text])
+    };
+    let (ok, said) = ready("team/app#pr2", GONE);
+    assert!(
+        !ok && said.contains("does not name the PR's head"),
+        "{said}"
+    );
+    assert!(said.contains("READY team/app#pr2 "), "{said}");
+    let (ok, said) = ready("team/app#pr9", HEAD);
+    assert!(
+        !ok && said.contains("may not read that project's code"),
+        "{said}"
+    );
+    let (ok, said) = ready("team/app#pr2", HEAD);
+    assert!(ok, "{said}");
+
+    let (ok, said) = run("lead", &["verdict", "team/app#pr2", "READY", GONE]);
+    assert!(
+        !ok && said.contains("is not the head of team/app#pr2 now"),
+        "{said}"
+    );
+    let (ok, said) = run("lead", &["verdict", "team/app#pr2", "READY", HEAD]);
+    assert!(ok && said.contains("a person merges it at"), "{said}");
+    assert!(said.contains("/team/app/~pulls/2"), "{said}");
+
+    for target in ["team/app#pr2", "team/app#2"] {
+        let (ok, said) = run("lead", &["merge", target, HEAD]);
+        assert!(!ok && said.contains("write `required_jobs = "), "{said}");
+    }
+    let (ok, said) = run("lead", &["merge", "team/app", "--batch"]);
+    assert!(!ok && said.contains("/team/app/~pulls"), "{said}");
+}

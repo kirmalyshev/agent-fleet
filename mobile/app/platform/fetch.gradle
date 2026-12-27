@@ -1,0 +1,19 @@
+// `fleetFetch`: downloads what the build's classpaths name, in every project. buildSrc's and the
+// plugins' are downloaded by getting as far as a task at all. A failed download fails it.
+allprojects {
+    tasks.register('fleetFetch') {
+        doLast {
+            (project.buildscript.configurations + project.configurations)
+                .findAll {
+                    def name = it.name.toLowerCase()
+                    it.canBeResolved && name.endsWith('classpath') && !name.contains('test')
+                }
+                .each {
+                    // A module of this build has nothing to download, and several variants.
+                    it.incoming.artifactView {
+                        componentFilter { id -> id instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier }
+                    }.files.files
+                }
+        }
+    }
+}

@@ -848,12 +848,10 @@ async fn run_spawn(
                     .unwrap_or_default();
                 fetch_remote(origin.trim(), slug)
             };
-            git(
-                &checkout,
-                &["fetch", "-q", &remote, &format!("pull/{pr}/head")],
-            )
-            .await
-            .with_context(|| format!("fetching pull/{pr}/head of {slug}"))?;
+            let head = crate::forge::pr_ref(slug, *pr);
+            git(&checkout, &["fetch", "-q", &remote, &head])
+                .await
+                .with_context(|| format!("fetching {head} of {slug}"))?;
         }
         if git(&checkout, &["rev-parse", "--verify", "-q", &object])
             .await
@@ -1362,26 +1360,40 @@ async fn undo_cutoff(
     }
 }
 
-/// Removes the tree a failed spawn made, while nothing in it is uncommitted
-/// (`sweep::remove_tree`, #902) and no commit of it would be left without a name: it is on the
-/// spawn's branch, or detached where the spawn put it. A tree already gone is done.
-async fn remove_made(tree: &Path, made: &Made) -> Result<()> {
+/// Proves the tree a failed spawn made may go: nothing in it is uncommitted
+/// (`sweep::unchanged`, #902) and no commit of it would be left without a name, as it is on the
+/// spawn's branch, or detached where the spawn put it. Its HEAD; `None`: it is gone already.
+async fn proven_made(tree: &Path, made: &Made) -> Result<Option<String>> {
     if !tree.exists() {
-        return Ok(());
+        return Ok(None);
+    }
+    // Else git would answer for whatever checkout is around it.
+    if !crate::sweep::is_linked(tree) {
+        bail!("{} is no linked worktree", tree.display());
     }
     let on = git(tree, &["branch", "--show-current"]).await?;
     let on = on.trim();
-    let head = git(tree, &["rev-parse", "HEAD"]).await?;
-    let head = head.trim();
+    let head = git(tree, &["rev-parse", "HEAD"]).await?.trim().to_string();
     let named = if on.is_empty() {
-        made.detached.as_deref() == Some(head)
+        made.detached.as_deref() == Some(head.as_str())
     } else {
         made.branch.is_empty() || on == made.branch
     };
     if !named {
         bail!("{} is not as this spawn made it", tree.display());
     }
-    crate::sweep::remove_tree(tree, head)
+    crate::sweep::unchanged(tree, &head)
+        .await
+        .map_err(|why| anyhow::anyhow!("{} stays: {why}", tree.display()))?;
+    Ok(Some(head))
+}
+
+/// git's removal of the tree a failed spawn made, on the same proof.
+async fn remove_made(tree: &Path, made: &Made) -> Result<()> {
+    let Some(head) = proven_made(tree, made).await? else {
+        return Ok(());
+    };
+    crate::sweep::remove_tree(tree, &head)
         .await
         .map_err(|why| anyhow::anyhow!("{why}"))
 }
@@ -1413,12 +1425,20 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             .ok()
             .and_then(|mut c| c.remove(&r.repo))
             .unwrap_or_default();
-        // The multiplexer removes the tree it made; when it cannot, git does, and only on proof:
-        // a multiplexer that refused may be keeping work.
+        // Nobody is asked to remove the tree without the proof: a multiplexer told to remove it
+        // by force would take uncommitted work with it. Asked right before.
         let _lock = made
             .worktree
             .as_deref()
             .map(|wt| crate::treelock::lift(Path::new(wt)));
+        if let Some(wt) = &made.worktree
+            && let Err(why) = proven_made(Path::new(wt), made).await
+        {
+            host.retire_refused(&r.agent, &r.repo, r.issue, wt, &why)
+                .await;
+            return;
+        }
+        // The multiplexer removes the tree it made; when it cannot, git does.
         let removed = match &made.workspace {
             Some(ws) => herdr_call(
                 sock,
@@ -1449,11 +1469,12 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
                     let _ = git(&checkout, &["branch", "-D", &made.branch]).await;
                 }
                 Ok(at) => {
-                    let why = anyhow::anyhow!(
-                        "branch {} stays at {}: it is no longer where this spawn made it",
-                        made.branch,
-                        at.trim()
-                    );
+                    let why = match &made.sha {
+                        Some(_) => "it is no longer where this spawn made it",
+                        None => "where this spawn made it was never noted",
+                    };
+                    let why =
+                        anyhow::anyhow!("branch {} stays at {}: {why}", made.branch, at.trim());
                     let wt = made.worktree.as_deref().unwrap_or_default();
                     host.retire_refused(&r.agent, &r.repo, r.issue, wt, &why)
                         .await;
@@ -4521,7 +4542,14 @@ profile = "devin"
     /// was added since stays.
     #[tokio::test]
     async fn a_failed_spawn_keeps_what_was_added_to_its_tree_and_branch() {
-        for case in ["untouched", "reviewer", "committed", "dirty", "elsewhere"] {
+        for case in [
+            "untouched",
+            "reviewer",
+            "committed",
+            "unnoted",
+            "dirty",
+            "elsewhere",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let co = checkout(dir.path());
             let (host, _stub) = run(dir.path(), &[("worktree.remove", vec![err("busy")])]).await;
@@ -4558,6 +4586,7 @@ profile = "devin"
                 "committed" => {
                     at(&tree, &["commit", "--allow-empty", "-m", "work"]);
                 }
+                "unnoted" => made.sha = None,
                 "dirty" => std::fs::write(tree.join("work"), "w").unwrap(),
                 "elsewhere" => {
                     at(&tree, &["checkout", "-q", "-b", "other"]);
@@ -4566,13 +4595,64 @@ profile = "devin"
             }
             undo(&host, &req(None), &made).await;
             let tree_stays = matches!(case, "dirty" | "elsewhere");
-            let branch_stays = tree_stays || case == "committed";
+            let branch_stays = tree_stays || matches!(case, "committed" | "unnoted");
             assert_eq!(tree.exists(), tree_stays, "{case}: the tree");
             assert_eq!(
                 !at(&co, &["branch", "--list", "dv-7"]).is_empty(),
                 branch_stays,
                 "{case}: the branch"
             );
+        }
+    }
+
+    /// A multiplexer that agrees removes by force: it is asked only about a tree already proved.
+    #[tokio::test]
+    async fn a_failed_spawn_asks_the_multiplexer_to_remove_only_a_proved_tree() {
+        for case in ["clean", "dirty", "elsewhere"] {
+            let dir = tempfile::tempdir().unwrap();
+            let co = checkout(dir.path());
+            let ok = json!({ "result": {} });
+            let (host, stub) = run(dir.path(), &[("worktree.remove", vec![ok])]).await;
+            let tree = dir.path().join("tree");
+            let at = |dir: &Path, args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(dir)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git {args:?}");
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            at(
+                &co,
+                &["worktree", "add", "-b", "dv-7", tree.to_str().unwrap()],
+            );
+            let made = Made {
+                workspace: Some("ws1".into()),
+                worktree: Some(tree.to_string_lossy().into_owned()),
+                branch: "dv-7".into(),
+                sha: Some(at(&tree, &["rev-parse", "HEAD"])),
+                fresh: true,
+                ..Made::default()
+            };
+            match case {
+                "dirty" => std::fs::write(tree.join("work"), "w").unwrap(),
+                "elsewhere" => {
+                    at(&tree, &["checkout", "-q", "-b", "other"]);
+                }
+                _ => {}
+            }
+            undo(&host, &req(None), &made).await;
+            let asked = stub
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, _)| m == "worktree.remove");
+            assert_eq!(asked, case == "clean", "{case}");
+            assert!(tree.exists(), "{case}: the stand-in removes nothing");
+            assert!(case != "dirty" || tree.join("work").exists());
         }
     }
 
@@ -7049,7 +7129,14 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         let wt = co.join("wt");
-        std::fs::create_dir(&wt).unwrap();
+        let made = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&co)
+            .args(["worktree", "add", "-q", "-b", "dv-7"])
+            .arg(&wt)
+            .status()
+            .unwrap();
+        assert!(made.success());
         let (host, stub) = run(
             dir.path(),
             &[

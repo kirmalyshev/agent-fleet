@@ -529,7 +529,12 @@ fn one_pull(at: &str) -> (u16, &'static str) {
     } else if at == "/~api/repositories/2/branches/feat" {
         (200, r#"{"refName":"refs/heads/feat","commitHash":"cccc"}"#)
     } else if at.starts_with("/~api/pulls?") && at.contains("%223%22") {
-        (200, r#"[{"id":8,"number":3,"status":"MERGED"}]"#)
+        (
+            200,
+            r#"[{"id":8,"number":3,"status":"MERGED","targetBranch":"base"}]"#,
+        )
+    } else if at == "/~api/pulls/8/updates" {
+        (200, r#"[{"id":5,"headCommitHash":"dddd"}]"#)
     } else if at.starts_with("/~api/pulls?") {
         (200, "[ ]")
     } else if at == "/~api/pulls/7/updates" {
@@ -551,12 +556,15 @@ async fn one_pull_request_is_read_by_the_projects_number() {
     assert!(!s.pr_open(3).await.unwrap());
     let of = s.pr_commits(2).await.unwrap();
     assert_eq!((of.head.as_str(), of.cut), ("cccc", false));
-    assert_eq!(of.commits, ["aaaa", "bbbb", "cccc"]);
+    // `aaaa` and `bbbb` were heads once: a force push may have thrown them away.
+    assert_eq!(of.commits, ["cccc"]);
+    assert!(s.ended_pr("team/app", 2).await.unwrap().is_none());
     let first = asked.lock().unwrap()[0].0.clone();
     assert!(first.contains("team%2Fapp"), "{first}");
 
     let e = format!("{:#}", s.pr_open(9).await.unwrap_err());
-    assert!(e.contains("has no pull request team/app#9"), "{e}");
+    assert!(e.contains("shows no pull request team/app#9"), "{e}");
+    assert!(e.contains("may not read that project's code"), "{e}");
 }
 
 #[tokio::test]
@@ -581,4 +589,15 @@ async fn a_server_that_refuses_is_no_answer_about_a_pull_request() {
     let s = server(&format!("{url}/team/app"), dir.path(), "t");
     assert!(s.pr_open(2).await.is_err());
     assert_eq!(s.not_a_pr(2).await, None);
+}
+
+#[tokio::test]
+async fn a_merged_pull_request_is_said_so_at_its_last_head() {
+    let (url, _) = serve(one_pull).await;
+    let dir = tempfile::tempdir().unwrap();
+    let s = server(&format!("{url}/team/app"), dir.path(), "t");
+    let ended = s.ended_pr("team/app", 3).await.unwrap().unwrap();
+    assert_eq!(ended.state.state, crate::event::PrPhase::Merged);
+    assert_eq!(ended.state.head.as_deref(), Some("dddd"));
+    assert_eq!(ended.pr.base, "base");
 }

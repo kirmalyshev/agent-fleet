@@ -5746,14 +5746,14 @@ mod tests {
             got.headers()[header::CACHE_CONTROL],
             "public, max-age=31536000, immutable"
         );
-        // What the first drawing waits for, as the hub sends it: about 475 000 (#2090).
+        // What the first drawing waits for, as the hub sends it: about 425 000 (#2090).
         let wire = http
             .get(format!("{base}{entry}"))
             .header(header::ACCEPT_ENCODING, "gzip");
         let wire = wire.send().await.unwrap();
         assert_eq!(wire.headers()[header::CONTENT_ENCODING], "gzip");
         let size = wire.bytes().await.unwrap().len();
-        assert!(size < 490_000, "main.js: {size} bytes on the wire");
+        assert!(size < 440_000, "main.js: {size} bytes on the wire");
         let other = format!("{base}/board/app/0000000000000000/main.js");
         assert_eq!(http.get(other).send().await.unwrap().status(), 404);
         for old in ["/board/late.js", "/board/term.js"] {

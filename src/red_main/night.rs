@@ -1,9 +1,9 @@
 //! A red night (#2254): the scheduled runs of a gated repository's default branch. The leads are
 //! told; nothing here holds a merge, for `agent-fleet merge` reads push runs only.
 
-use super::{Cache, LISTED, checks, failed, id_of, listed, name_of, no_job_failed, short, told};
+use super::{Cache, checks, failed, id_of, listed, name_of, no_job_failed, short, told};
 use crate::event::MsgSent;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -24,16 +24,9 @@ pub struct Night {
 }
 
 pub(super) async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<Vec<Night>> {
-    let list = |event: &'static str| async move {
-        let limit = LISTED.to_string();
-        let fields = "workflowName,conclusion,status,attempt,headSha,databaseId";
-        let args = [
-            "run", "list", "-R", repo, "--limit", &limit, "--event", event, "--branch", branch,
-            "--json", fields,
-        ];
-        let out = crate::forge::github::text(bin, &args).await?;
-        serde_json::from_str::<Vec<Value>>(&out).context("gh run list: bad JSON")
-    };
+    let fields = "workflowName,conclusion,status,attempt,headSha,databaseId";
+    let list =
+        |event| crate::forge::runs_started_by(bin, repo, branch, event, fields, super::LISTED);
     let scheduled = list("schedule").await?;
     let finished = |r: &&Value| !matches!(r["conclusion"].as_str(), Some("" | "skipped"));
     let open: BTreeSet<&str> = scheduled
