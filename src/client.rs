@@ -275,6 +275,11 @@ fn write_line(path: &Path, line: &str) -> Result<File> {
 /// without them, while writers keep the replay from catching up.
 const SENT_KEPT: usize = if cfg!(test) { 3 } else { 500 };
 
+/// The most lines of a replay in one request (`POST /events/batch`), and the most bytes of them:
+/// the hub takes no body over 2 MB.
+const BATCH_LINES: usize = 100;
+const BATCH_BYTES: usize = 1_000_000;
+
 /// How long ordinary writes spool without asking the hub after a post got no answer.
 const COOLDOWN: Duration = Duration::from_secs(60);
 
@@ -415,6 +420,62 @@ pub struct Client {
     /// A test ends the replay here, as a killed flusher would.
     #[cfg(test)]
     dies_at: Option<&'static str>,
+}
+
+/// What a batch came to.
+enum Batch {
+    /// What became of each line the hub took, from the first; it may have stopped early.
+    Judged(Vec<Post>),
+    /// No line was judged, and each is to be sent by itself.
+    ByLine,
+    Transient(String),
+}
+
+/// A status that is a verdict on what was sent.
+fn refuses(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_REQUEST
+            | StatusCode::FORBIDDEN
+            | StatusCode::CONFLICT
+            | StatusCode::PAYLOAD_TOO_LARGE
+            | StatusCode::UNSUPPORTED_MEDIA_TYPE
+            | StatusCode::UNPROCESSABLE_ENTITY
+    )
+}
+
+/// What a hub says of one event, by the status and the body it gives it.
+fn judged(status: StatusCode, body: &Value) -> Post {
+    match body["error"].as_str() {
+        _ if status.is_success() => Post::Ok {
+            duplicate: body["duplicate"].as_bool().unwrap_or(false),
+            id: body["id"].as_str().map(str::to_string),
+        },
+        // A verdict needs the hub's own error body: a bare 403 or 413 from a proxy is not one.
+        Some(why) if refuses(status) => Post::Refused(Refused {
+            status,
+            message: why.to_string(),
+        }),
+        why => Post::Transient(format!("{status} {}", why.unwrap_or(""))),
+    }
+}
+
+/// The first of `lines` and those after it that go with it: at most `most`, `BATCH_BYTES`
+/// together, and up to one that is not JSON. `Err`: the first is not.
+fn readable(lines: &[String], most: usize) -> serde_json::Result<Vec<Value>> {
+    let mut chunk = vec![serde_json::from_str(&lines[0])?];
+    let mut bytes = lines[0].len();
+    for line in lines.iter().take(most).skip(1) {
+        bytes += line.len();
+        let Ok(event) = serde_json::from_str(line) else {
+            break;
+        };
+        if bytes > BATCH_BYTES {
+            break;
+        }
+        chunk.push(event);
+    }
+    Ok(chunk)
 }
 
 #[derive(Debug, PartialEq)]
@@ -823,30 +884,71 @@ impl Client {
             // Taken for a yes, it would lose the event.
             return Post::Transient(format!("{status}, but not from a hub"));
         }
-        let body: Value = res.json().await.unwrap_or_default();
-        if status.is_success() {
-            Post::Ok {
-                duplicate: body["duplicate"].as_bool().unwrap_or(false),
-                id: body["id"].as_str().map(str::to_string),
-            }
-        } else if matches!(
-            status,
-            StatusCode::BAD_REQUEST
-                | StatusCode::FORBIDDEN
-                | StatusCode::CONFLICT
-                | StatusCode::PAYLOAD_TOO_LARGE
-                | StatusCode::UNSUPPORTED_MEDIA_TYPE
-                | StatusCode::UNPROCESSABLE_ENTITY
-        ) && body["error"].is_string()
-        {
-            // A verdict needs the hub's own error body: a bare 403 or 413 from a proxy is not one.
-            Post::Refused(Refused {
-                status,
-                message: body["error"].as_str().unwrap().to_string(),
+        judged(status, &res.json().await.unwrap_or_default())
+    }
+
+    /// Many spooled lines in one request (#2676).
+    async fn post_batch(&self, events: &[Value]) -> Batch {
+        let body = serde_json::json!({ "events": events });
+        let res = self
+            .send(|hub| {
+                self.http
+                    .post(format!("{hub}/events/batch"))
+                    .timeout(self.post_timeout)
+                    .json(&body)
             })
-        } else {
-            Post::Transient(format!("{status} {}", body["error"].as_str().unwrap_or("")))
+            .await;
+        let res = match res {
+            Ok(r) => {
+                *self.cooling_until.lock().unwrap() = None;
+                r
+            }
+            Err(e) => {
+                *self.cooling_until.lock().unwrap() = Some(std::time::Instant::now() + COOLDOWN);
+                // Too slow as one request: each line may still be in time by itself.
+                return if e.is_timeout() && !e.is_connect() {
+                    Batch::ByLine
+                } else {
+                    Batch::Transient(e.to_string())
+                };
+            }
+        };
+        let status = res.status();
+        // Said of the request, not of a line. A hub from before has no such route and answers
+        // 404 with no body, so who answered is not asked.
+        if matches!(status.as_u16(), 404 | 405) || refuses(status) {
+            return Batch::ByLine;
         }
+        if !status.is_success() || !from_hub(&res) {
+            let body: Value = res.json().await.unwrap_or_default();
+            let why = body["error"].as_str().unwrap_or("");
+            return Batch::Transient(format!("{status} {why}"));
+        }
+        let body: Value = res.json().await.unwrap_or_default();
+        let Some(results) = body["results"].as_array() else {
+            return Batch::ByLine;
+        };
+        if results.is_empty() {
+            return Batch::Transient("the hub took no line of a batch".into());
+        }
+        // Each result is its line's: the id that was sent, or, for a retry that stands for an
+        // older event, that one's.
+        let theirs = results.len() <= events.len()
+            && results
+                .iter()
+                .zip(events)
+                .all(|(r, e)| r["id"] == e["id"] || r["duplicate"] == true);
+        if !theirs {
+            return Batch::ByLine;
+        }
+        let post = |r: &Value| {
+            let status = r["status"].as_u64().and_then(|s| u16::try_from(s).ok());
+            match status.and_then(|s| StatusCode::from_u16(s).ok()) {
+                Some(status) => judged(status, r),
+                None => Post::Transient("a result with no status".into()),
+            }
+        };
+        Batch::Judged(results.iter().map(post).collect())
     }
 
     /// An ordinary write: sent if the hub is reachable, otherwise spooled for a later replay.
@@ -1161,6 +1263,8 @@ impl Client {
         // Lines at the head of the spool that are judged and still in it. Only the holder of the
         // replay lock takes lines out, so they stay at the head.
         let mut sent = 0;
+        // A hub that took no batch once is not asked again in this replay.
+        let mut by_line = false;
         loop {
             // Release the replay lock while still holding the spool lock when empty. A writer
             // then either queued before this check, or sees an empty spool and can post directly.
@@ -1182,58 +1286,80 @@ impl Client {
                 return Ok((out, own_post));
             };
 
-            let mut done = 0;
             // Recorded only as the lines leave the spool: a replay cut short judges them again.
             let mut refused = Vec::new();
             let rejected_before = out.rejected;
-            for entry in &lines[sent..] {
-                if limit.is_some_and(|max| out.sent + out.rejected >= max) {
+            let mut at = sent;
+            while at < lines.len() {
+                let room = limit.map_or(usize::MAX, |max| {
+                    max.saturating_sub(out.sent + out.rejected)
+                });
+                if room == 0 {
                     break;
                 }
-                match serde_json::from_str::<Value>(entry) {
+                let most = if by_line { 1 } else { room.min(BATCH_LINES) };
+                let chunk = match readable(&lines[at..], most) {
+                    Ok(chunk) => chunk,
                     Err(e) => {
                         let e = crate::cmdline::without_quoted(&e.to_string());
-                        self.reject(entry, &format!("unreadable line: {e}"))?;
+                        self.reject(&lines[at], &format!("unreadable line: {e}"))?;
                         out.rejected += 1;
+                        at += 1;
+                        continue;
                     }
-                    Ok(raw) => {
-                        let post = self.post(&raw).await;
-                        if own_id.is_some_and(|id| raw["id"] == id) {
-                            own_post = Some(post.clone());
+                };
+                // One line alone goes as it always did: nothing to share a commit with.
+                let posts = if let [raw] = chunk.as_slice() {
+                    vec![self.post(raw).await]
+                } else {
+                    match self.post_batch(&chunk).await {
+                        Batch::Judged(posts) => posts,
+                        Batch::ByLine => {
+                            by_line = true;
+                            continue;
                         }
-                        if let Some(replaying) = &flusher {
-                            replaying.moved();
+                        Batch::Transient(why) => vec![Post::Transient(why)],
+                    }
+                };
+                for (raw, post) in chunk.iter().zip(posts) {
+                    if own_id.is_some_and(|id| raw["id"] == id) {
+                        own_post = Some(post.clone());
+                    }
+                    if let Some(replaying) = &flusher {
+                        replaying.moved();
+                    }
+                    match post {
+                        Post::Ok { .. } => out.sent += 1,
+                        Post::Refused(r) => {
+                            if let Some(id) = raw["id"].as_str() {
+                                refused.push(serde_json::to_string(&Verdict {
+                                    id: id.into(),
+                                    status: r.status.as_u16(),
+                                    why: r.message.clone(),
+                                })?);
+                            }
+                            let why = format!(
+                                "{} refused ({}): {}; see {}",
+                                raw["id"].as_str().unwrap_or("an event without an id"),
+                                r.status,
+                                crate::cmdline::without_quoted(&r.message),
+                                self.spool.with_extension("verdicts.jsonl").display()
+                            );
+                            self.reject(&lines[at], &why)?;
+                            out.rejected += 1;
                         }
-                        match post {
-                            Post::Ok { .. } => out.sent += 1,
-                            Post::Refused(r) => {
-                                if let Some(id) = raw["id"].as_str() {
-                                    refused.push(serde_json::to_string(&Verdict {
-                                        id: id.into(),
-                                        status: r.status.as_u16(),
-                                        why: r.message.clone(),
-                                    })?);
-                                }
-                                let why = format!(
-                                    "{} refused ({}): {}; see {}",
-                                    raw["id"].as_str().unwrap_or("an event without an id"),
-                                    r.status,
-                                    crate::cmdline::without_quoted(&r.message),
-                                    self.spool.with_extension("verdicts.jsonl").display()
-                                );
-                                self.reject(entry, &why)?;
-                                out.rejected += 1;
-                            }
-                            Post::Transient(why) => {
-                                out.stuck = Some(why);
-                                break;
-                            }
+                        Post::Transient(why) => {
+                            out.stuck = Some(why);
+                            break;
                         }
                     }
+                    at += 1;
                 }
-                done += 1;
+                if out.stuck.is_some() {
+                    break;
+                }
             }
-            sent += done;
+            sent = at;
             self.step("sent")?;
             // On disk before their lines leave the spool.
             let verdicts = self.spool.with_extension("verdicts.jsonl");
@@ -3251,6 +3377,300 @@ mod tests {
             .collect();
         let want: Vec<_> = events.iter().map(|e| Value::from(e.id.clone())).collect();
         assert_eq!(ids, want);
+    }
+
+    /// What a fake hub was sent: the path, and the ids, in order.
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, Vec<String>)>>>;
+
+    /// What a test hub says to one batch of lines.
+    type BatchAnswer = fn(&[Value]) -> (StatusCode, Value);
+
+    /// A hub that takes every line it is posted, and answers a batch as `batch` says. `None`: it
+    /// has no such route, as a hub from before.
+    async fn batch_hub(batch: Option<BatchAnswer>) -> (String, Seen, tokio::task::JoinHandle<()>) {
+        use axum::routing::post;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Seen = Default::default();
+        let id = |e: &Value| e["id"].as_str().unwrap().to_string();
+        let mut app = axum::Router::new().route(
+            "/events",
+            post({
+                let seen = seen.clone();
+                move |axum::Json(raw): axum::Json<Value>| async move {
+                    seen.lock().unwrap().push(("one", vec![id(&raw)]));
+                    axum::Json(serde_json::json!({ "id": raw["id"], "duplicate": false }))
+                }
+            }),
+        );
+        if let Some(batch) = batch {
+            let seen = seen.clone();
+            app = app.route(
+                "/events/batch",
+                post(move |axum::Json(body): axum::Json<Value>| async move {
+                    let events = body["events"].as_array().unwrap();
+                    let ids = events.iter().map(id).collect();
+                    seen.lock().unwrap().push(("batch", ids));
+                    let (status, answer) = batch(events);
+                    (status, axum::Json(answer))
+                }),
+            );
+        }
+        // The layer also sees a request for a route there is none of.
+        let app = app.layer(axum::middleware::from_fn({
+            let seen = seen.clone();
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let seen = seen.clone();
+                async move {
+                    if batch.is_none() && req.uri().path() == "/events/batch" {
+                        seen.lock().unwrap().push(("batch", Vec::new()));
+                    }
+                    next.run(req).await
+                }
+            }
+        }));
+        let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, seen, hub)
+    }
+
+    /// The first `n` lines taken.
+    fn taken(events: &[Value], n: usize) -> (StatusCode, Value) {
+        let results: Vec<_> = events
+            .iter()
+            .take(n)
+            .map(|e| serde_json::json!({ "status": 200, "id": e["id"], "duplicate": false }))
+            .collect();
+        (StatusCode::OK, serde_json::json!({ "results": results }))
+    }
+
+    /// Queues `n` lines into a new spool of a client of `base`.
+    fn queued(base: &str, dir: &Path, n: u32) -> (Client, Vec<String>) {
+        let c = Client::new(base, "tok".into(), dir.join("spool.jsonl"));
+        let ids = (0..n)
+            .map(|n| {
+                let e = block(n);
+                c.queue(&e).unwrap();
+                e.id
+            })
+            .collect();
+        (c, ids)
+    }
+
+    /// The ids posted one by one.
+    fn singles(seen: &Seen) -> Vec<String> {
+        let seen = seen.lock().unwrap();
+        let one = seen.iter().filter(|(path, _)| *path == "one");
+        one.flat_map(|(_, ids)| ids.clone()).collect()
+    }
+
+    fn shape(seen: &Seen) -> Vec<(&'static str, usize)> {
+        let seen = seen.lock().unwrap();
+        seen.iter().map(|(path, ids)| (*path, ids.len())).collect()
+    }
+
+    /// #2676: a hub from before answers 404 with no body. The replay goes line by line, asks
+    /// once, and loses nothing.
+    #[tokio::test]
+    async fn an_older_hub_without_the_batch_route_gets_the_replay_line_by_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, hub) = batch_hub(None).await;
+        // More than `SENT_KEPT`, so the loop goes round again after the rewrite.
+        let (c, ids) = queued(&base, dir.path(), 5);
+        let f = c.flush_spool().await.unwrap();
+        assert_eq!((f.sent, f.rejected, f.left, f.stuck), (5, 0, 0, None));
+        assert_eq!(singles(&seen), ids);
+        assert_eq!(shape(&seen)[0], ("batch", 0));
+        assert_eq!(seen.lock().unwrap().len(), 6, "asked once");
+        assert!(c.verdicts().unwrap().is_empty());
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn a_batch_the_hub_answers_short_is_followed_by_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, hub) = batch_hub(Some(|e| taken(e, 2))).await;
+        let (c, ids) = queued(&base, dir.path(), 5);
+        let f = c.flush_spool().await.unwrap();
+        assert_eq!((f.sent, f.rejected, f.left), (5, 0, 0));
+        assert_eq!(shape(&seen), [("batch", 5), ("batch", 3), ("one", 1)]);
+        assert_eq!(seen.lock().unwrap()[1].1, ids[2..]);
+        hub.abort();
+    }
+
+    /// An answer that judges no line rejects none, whatever it says of the request.
+    #[tokio::test]
+    async fn a_batch_that_judges_no_line_is_sent_line_by_line() {
+        let answers: [BatchAnswer; 7] = [
+            |_| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({ "error": "no" }),
+                )
+            },
+            |_| (StatusCode::FORBIDDEN, serde_json::json!({ "error": "no" })),
+            |_| (StatusCode::CONFLICT, serde_json::json!({ "error": "no" })),
+            |_| {
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    serde_json::json!({ "error": "no" }),
+                )
+            },
+            |_| (StatusCode::OK, serde_json::json!({})),
+            // Another line's id.
+            |e| {
+                let other = [e[1].clone(), e[0].clone()];
+                taken(&other, 2)
+            },
+            // More results than lines.
+            |e| taken(&[e, e].concat(), 2 * e.len()),
+        ];
+        for (n, answer) in answers.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let (base, seen, hub) = batch_hub(Some(answer)).await;
+            let (c, ids) = queued(&base, dir.path(), 3);
+            let f = c.flush_spool().await.unwrap();
+            assert_eq!((f.sent, f.rejected, f.left), (3, 0, 0), "{n}");
+            assert_eq!(singles(&seen), ids, "{n}");
+            assert_eq!(seen.lock().unwrap().len(), 4, "{n}");
+            hub.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_gets_no_verdict_keeps_every_line() {
+        let answers: [BatchAnswer; 4] = [
+            |e| taken(e, 0),
+            |_| {
+                let status = StatusCode::INTERNAL_SERVER_ERROR;
+                (status, serde_json::json!({ "error": "disk" }))
+            },
+            |_| {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    serde_json::json!({ "error": "no" }),
+                )
+            },
+            |_| (StatusCode::TOO_MANY_REQUESTS, serde_json::json!({})),
+        ];
+        for (n, answer) in answers.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let (base, seen, hub) = batch_hub(Some(answer)).await;
+            let (c, _) = queued(&base, dir.path(), 3);
+            let f = c.flush_spool().await.unwrap();
+            assert_eq!((f.sent, f.rejected, f.left), (0, 0, 3), "{n}");
+            assert!(f.stuck.is_some(), "{n}");
+            assert_eq!(shape(&seen), [("batch", 3)], "{n}");
+            hub.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_times_out_leaves_the_replay_line_by_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, hub) = batch_hub(Some(|e| {
+            std::thread::sleep(Duration::from_millis(600));
+            taken(e, e.len())
+        }))
+        .await;
+        let (mut c, ids) = queued(&base, dir.path(), 3);
+        c.post_timeout = Duration::from_millis(300);
+        let f = c.flush_spool().await.unwrap();
+        assert_eq!((f.sent, f.left), (3, 0));
+        assert_eq!(singles(&seen), ids);
+        assert_eq!(shape(&seen)[0], ("batch", 3));
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        hub.abort();
+    }
+
+    #[tokio::test]
+    async fn a_batch_ends_before_an_unreadable_line_its_limit_and_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, seen, hub) = batch_hub(Some(|e| taken(e, e.len()))).await;
+        let (c, _) = queued(&base, dir.path(), 2);
+        append_line(&c.spool, "{\"id\":").unwrap();
+        for n in 2..5 {
+            c.queue(&block(n)).unwrap();
+        }
+        let first = c.flush_spool_limited(5).await.unwrap();
+        assert_eq!((first.sent, first.rejected, first.left), (4, 1, 1));
+        assert!(first.capped);
+        assert_eq!(shape(&seen), [("batch", 2), ("batch", 2)]);
+        // Over `BATCH_BYTES` in two lines: each goes alone.
+        c.flush_spool().await.unwrap();
+        seen.lock().unwrap().clear();
+        for n in 0..2 {
+            let big = serde_json::json!({ "id": format!("{n}"), "x": "x".repeat(600_000) });
+            append_line(&c.spool, &big.to_string()).unwrap();
+        }
+        assert_eq!(c.flush_spool().await.unwrap().sent, 2);
+        assert_eq!(shape(&seen), [("one", 1), ("one", 1)]);
+        hub.abort();
+    }
+
+    /// Against a real hub: a refused line in the middle stops nothing, the writer hears the
+    /// verdict on its own line, and a replay cut short after the answer and before the lines
+    /// leave the spool lands each line once.
+    #[tokio::test]
+    async fn a_batched_replay_cut_short_lands_each_line_once_and_keeps_one_verdict() {
+        for step in ["sent", "judged", "written"] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+            let spool = dir.path().join("spool.jsonl");
+            let mut dies = Client::new(&base, "tok".into(), spool.clone());
+            dies.dies_at = Some(step);
+            let events = [block(1), block(2), block(3)];
+            let mut human = block(9);
+            human.actor.kind = ActorKind::Human;
+            dies.queue(&events[0]).unwrap();
+            dies.spool_append(&serde_json::to_value(&human).unwrap())
+                .unwrap();
+            dies.queue(&events[1]).unwrap();
+            dies.queue(&events[2]).unwrap();
+            // A limit of three: one line stays, so the file is written anew.
+            let cut = dies.flush_spool_limited(3).await.unwrap_err();
+            assert_eq!(cut.to_string(), format!("died at {step}"));
+
+            let next = Client::new(&base, "tok".into(), spool);
+            assert_eq!(next.spool_lines().unwrap().len(), 4, "{step}");
+            let f = next.flush_spool().await.unwrap();
+            assert_eq!((f.sent, f.rejected, f.left), (3, 1, 0), "{step}");
+            let ids: Vec<_> = next
+                .events_after(None)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.id)
+                .collect();
+            let want: Vec<_> = events.iter().map(|e| e.id.clone()).collect();
+            assert_eq!(ids, want, "{step}");
+            let mut judged: Vec<_> = next
+                .verdicts()
+                .unwrap()
+                .into_iter()
+                .map(|v| (v.id, v.status))
+                .collect();
+            judged.dedup();
+            assert_eq!(judged, [(human.id.clone(), 403)], "{step}");
+            hub.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_whose_line_goes_in_a_batch_hears_its_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let (c, _) = queued(&base, dir.path(), 2);
+        let own = block(7);
+        assert_eq!(
+            c.write(&own).await.unwrap(),
+            Sent::Accepted { duplicate: false }
+        );
+        assert_eq!(c.events_after(None).await.unwrap().len(), 3);
+        hub.abort();
     }
 
     /// The replay probe is a post: its first good answer ends the cooldown at once.

@@ -1698,6 +1698,11 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   any older line, so interrupting its drain leaves that event on disk. The host drains at most
   100 lines per sync pass and schedules another pass when more remain, while ordinary writes may
   drain the whole spool.
+  Two or more waiting lines go in one request, `POST /events/batch` (#2676), at most 100 lines and
+  about 1 MB, ending before an unreadable one; each result is judged as the answer to a single post.
+  A request the hub does not take as a batch (400, 403, 404, 405, 409, 413, 415, 422, a 2xx whose
+  results are not these lines', or no answer within the post's 10 s) judges no line: that replay
+  goes on line by line. So does one against a hub from before the route, which answers 404.
   Only a verdict (400, 403, 409, 413, 415, 422 with the hub's error body) or an unreadable line
   moves an event to `spool.rejected.jsonl`. A 2xx that is not JSON is no hub's: the event waits
   (#1480). While events wait, every later write says why.
