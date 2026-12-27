@@ -4463,6 +4463,57 @@ mod tests {
         assert!(post(&mut h, wait("o/r#1")).is_err());
     }
 
+    /// The root `agent:a/s/coordinator`, up, whose host last reported `ago` ago.
+    fn root_on_host_a(h: &mut Hub, ago: chrono::Duration) {
+        let root = "agent:a/s/coordinator";
+        presence(h, root, Some(AgentState::Idle));
+        let role = declares(root, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:a".into(),
+        };
+        let health = serde_json::from_value(json!({
+            "host": "a", "disk_free": 1, "disk_total": 1, "agents": 1 }))
+        .unwrap();
+        let mut health = Envelope::new(host, "p", Known::HostHealth(health));
+        health.ts -= ago;
+        h.submit(&serde_json::to_value(health).unwrap()).unwrap();
+    }
+
+    /// A root coordinator asked for as `agent:<host>/s/<name>`.
+    fn root_asked(h: &mut Hub, host: &str, name: &str) -> Result<Accepted, Reject> {
+        let request = SpawnRequested {
+            name: name.into(),
+            agent: format!("agent:{host}/s/{name}"),
+            host: host.into(),
+            level: Some(Level::RootCoordinator),
+            ..spawn_request()
+        };
+        let e = Envelope::new(
+            agent("agent:a/s/me"),
+            "p",
+            Known::SpawnRequested(Box::new(request)),
+        );
+        h.submit(&serde_json::to_value(e).unwrap())
+    }
+
+    /// The root role said by `agent:<host>/s/<name>` itself.
+    fn root_said(h: &mut Hub, host: &str, name: &str) -> Result<Accepted, Reject> {
+        let who = format!("agent:{host}/s/{name}");
+        let e = declares(&who, Level::RootCoordinator, None);
+        h.submit(&serde_json::to_value(e).unwrap())
+    }
+
+    /// #2494: a second root coordinator on another host is not started.
+    #[test]
+    fn a_second_root_on_another_host_is_accepted() {
+        let mut h = hub();
+        root_on_host_a(&mut h, chrono::Duration::zero());
+        assert!(root_asked(&mut h, "b", "coordinator").is_ok());
+        assert!(root_said(&mut h, "b", "coordinator").is_ok());
+    }
+
     #[test]
     fn a_goal_is_the_persons_own_only_over_a_text_they_sent() {
         let mut h = hub();
