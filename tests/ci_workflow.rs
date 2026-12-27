@@ -162,9 +162,12 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     );
     let prune = job(&text, "prune-caches");
     assert!(prune.contains("    permissions:\n      actions: write\n    steps:\n"));
+    let attach = job(&text, "attach-mac");
+    let linux = job(&text, "linux-program");
+    let writers = [publish, attach, linux, prune];
     assert_eq!(
         text.matches(": write").count(),
-        [publish, prune]
+        writers
             .map(|j| j.matches(": write").count())
             .iter()
             .sum::<usize>(),
@@ -178,7 +181,8 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/mac-binary.yml"),
     )
     .unwrap();
-    let binaries = [job(&text, "binary"), job(&nightly, "binary")];
+    let program = job(&text, "mac-program");
+    let binaries = [job(&text, "binary"), job(&nightly, "binary"), program];
     for binary in binaries {
         assert!(
             binary.contains("cargo install --locked --path . --root out --target \"$TARGET\"\n"),
@@ -195,9 +199,8 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
         assert!(nightly.contains(line), "{line}");
     }
     assert!(!nightly.contains(": write"));
-    assert!(publish.contains("It holds no Mac program"));
     for own in ["checkout", "cargo ", "rustup"] {
-        for writer in [publish, prune] {
+        for writer in writers {
             assert!(
                 !code(writer).contains(own),
                 "a job that can write must run no code of the crate: {own}"
@@ -206,7 +209,7 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
     }
     assert!(!text.contains("write-all"));
     // A moved tag must not reach a binary the machines run.
-    for j in [binaries[0], binaries[1], publish] {
+    for j in [binaries[0], binaries[1], program, publish, attach, linux] {
         for uses in j.lines().filter_map(|l| l.split_once("uses: ")) {
             let (name, rev) = uses.1.split_once('@').expect("a pinned action");
             let rev = rev.split(' ').next().unwrap();
@@ -216,6 +219,72 @@ fn only_a_green_main_is_published_and_only_the_publish_job_can_write() {
                 "{name} is pinned to a full commit, not {rev}"
             );
         }
+    }
+}
+
+/// #2374: what a host may download. The Mac program is attested only after a green `publish`, the
+/// Linux one after every Linux check.
+#[test]
+fn a_downloadable_program_is_attested_only_after_its_checks_are_green() {
+    let text = workflow();
+    let program = job(&text, "mac-program");
+    assert!(
+        program
+            .contains("\n    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n")
+    );
+    assert!(!program.contains("\n    needs:"), "beside the checks");
+    assert!(
+        program.contains(
+            "    concurrency:\n      group: mac-program\n      cancel-in-progress: false\n"
+        )
+    );
+    assert!(
+        !program.contains("name: agent-fleet-"),
+        "`publish` would take it"
+    );
+    assert!(job(&text, "attach-mac").contains(
+        "\n    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.mac-program.result == 'success' }}\n    needs: [publish, mac-program]\n"
+    ));
+    // What `publish` asks, but the Mac: the same list, so a new check is added to both.
+    let asked = |name: &str| -> Vec<String> {
+        let lines = job(&text, name).lines();
+        lines
+            .filter(|l| l.trim_start().starts_with("needs.") && !l.contains("build-macos"))
+            .map(|l| l.trim().trim_end_matches(" &&").to_string())
+            .collect()
+    };
+    let linux = job(&text, "linux-program");
+    assert_eq!(asked("linux-program"), asked("publish"));
+    assert!(linux.contains("tag=\"linux-$GITHUB_SHA\""));
+    assert!(
+        linux.contains("startswith(\"linux-\")"),
+        "cleans up its own"
+    );
+    // None of it holds a merge: `publish` waits for none of these jobs, and a failure of GitHub's
+    // leaves `attach-mac` and `linux-program` green.
+    for needs in text.lines().filter_map(|l| l.strip_prefix("    needs: [")) {
+        for new in ["mac-program", "attach-mac", "linux-program"] {
+            assert!(
+                needs == "publish, mac-program]" || !needs.contains(new),
+                "a job waits for {new}: {needs}"
+            );
+        }
+    }
+    for job in [job(&text, "attach-mac"), linux] {
+        let steps: Vec<&str> = job.split("\n    - ").skip(1).collect();
+        for step in &steps {
+            let says = step.contains("run: echo \"::error::");
+            assert!(
+                says || step.contains("      continue-on-error: true\n"),
+                "{step}"
+            );
+        }
+        // Nothing goes up that was not attested.
+        let up = steps
+            .iter()
+            .find(|s| s.contains("gh release upload") || s.contains("gh release create"))
+            .expect("a step that publishes");
+        assert!(up.contains("if: steps.attest.outcome == 'success'"), "{up}");
     }
 }
 
@@ -275,9 +344,10 @@ fn every_job_and_step_is_bounded_and_a_hung_cache_is_only_a_cold_build() {
 }
 
 #[test]
-fn the_macos_lint_is_a_step_of_the_build_not_a_second_macos_job() {
+fn the_macos_lint_is_a_step_of_the_build_not_a_job_of_its_own() {
     let text = workflow();
-    assert_eq!(text.matches("runs-on: macos").count(), 1);
+    // The other is `mac-program`: the program hosts download, not a check.
+    assert_eq!(text.matches("runs-on: macos").count(), 2);
     let binary = job(&text, "binary");
     assert!(binary.starts_with("  binary:\n    if: github.event_name == 'push'\n"));
     // The web tests' two machines are Linux.

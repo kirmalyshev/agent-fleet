@@ -544,3 +544,11 @@ Once every other job is green, `publish` attests the file and publishes it as th
 released commit.
 A commit whose run was dropped or not green has no build, nor has one GitHub refuses the job's token
 because its workflow files differ from `main`'s; a later one holds its changes.
+
+Two programs a host can download (#2374; no host does yet), each attested by the run of its commit:
+
+- **Mac arm64.** `mac-program` builds it beside the checks, one at a time (a newer push replaces the
+  waiting one, and that run ends `cancelled`); `attach-mac` puts it on `build-<commit>` once
+  `publish` made it. So not every published commit has one.
+- **Linux x86_64.** `linux-program` publishes it as `linux-<commit>` once every Linux check is
+  green, without waiting for the Mac; the newest 20 are kept.
