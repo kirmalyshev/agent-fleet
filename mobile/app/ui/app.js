@@ -81,6 +81,8 @@ async function confirm(link) {
   }
   show('confirm');
   $('who').textContent = titled(hub);
+  // A pairing the person left may still be running.
+  $('pair').disabled = false;
   $('pair').onclick = async () => {
     $('pair').disabled = true;
     say('Pairing');
@@ -89,6 +91,8 @@ async function confirm(link) {
       $('link').value = '';
       await open(paired.id, titled(paired));
     } catch (trouble) {
+      // Left by "Cancel": the list, if it is what is shown, may have the hub by now.
+      if (trouble?.kind === 'stale') return $('home').hidden || home();
       failed(trouble);
     } finally {
       $('pair').disabled = false;
