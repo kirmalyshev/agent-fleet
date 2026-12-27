@@ -35,6 +35,7 @@ pub(super) const CODEX: Program = Program {
         input_box: prompt_glyph_shows,
         typed: Some(typed),
         empty: EmptyProof::Idle,
+        reports_from: None,
         box_closed: false,
         lines: &LINES,
     },

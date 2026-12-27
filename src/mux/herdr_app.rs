@@ -413,7 +413,11 @@ impl CoreFeed {
             let Some(t) = self.terms.get(&key).cloned() else {
                 continue;
             };
-            let seen = self.app.seen(t.clone()).await;
+            // A read that hangs is left for the next look: events wait behind this one.
+            let Ok(seen) = tokio::time::timeout(SCREEN_EVERY, self.app.seen(t.clone())).await
+            else {
+                continue;
+            };
             if seen != t {
                 self.update(&key, Some(seen));
             }
@@ -748,12 +752,12 @@ impl HerdrApp {
                 }),
             )
             .await?;
-        self.detach(&address_of(&made)?)?;
         Ok(made)
     }
 
     /// `pane` is a new terminal: an older record naming it keeps its tree and loses the address.
-    fn detach(&self, pane: &str) -> Result<()> {
+    /// In memory; `true`: a record changed, and the caller saves or takes the terminal back.
+    fn detach(&self, pane: &str) -> bool {
         let mut stale = false;
         for t in self.trees.lock().unwrap().values_mut() {
             if t.pane.as_deref() == Some(pane) {
@@ -761,7 +765,7 @@ impl HerdrApp {
                 stale = true;
             }
         }
-        if stale { self.save_trees() } else { Ok(()) }
+        stale
     }
 
     fn save_trees(&self) -> Result<()> {
@@ -935,9 +939,9 @@ impl HerdrApp {
             if now >= deadline {
                 bail!("timeout: {pane} is not {until:?} after {ms} ms");
             }
-            // A screen pushes no event: it is read again after a while.
+            // A screen pushes no event: it is read again, often enough for a short turn (#1760).
             let left = deadline - now;
-            let step = if silent { left.min(SCREEN_EVERY) } else { left };
+            let step = if silent { left.min(WAIT_POLL) } else { left };
             let line = match tokio::time::timeout(step, lines.next_line()).await {
                 Err(_) if step < left => continue,
                 Ok(Ok(Some(line))) => line,
@@ -1056,7 +1060,14 @@ impl HerdrApp {
             }
             "workspace.create" => {
                 let t = self.launch(&s("cwd"), &[("fleet.shell", "setup")]).await?;
-                address_of(&t)?;
+                let pane = address_of(&t)?;
+                if self.detach(&pane)
+                    && let Err(e) = self.save_trees()
+                {
+                    // No caller will know this terminal.
+                    let _ = self.rpc("terminal.kill", json!({ "terminal": pane })).await;
+                    return Err(acted(e));
+                }
                 Ok(json!({
                     "root_pane": { "pane_id": t["address"] },
                     "workspace": { "workspace_id": t["address"], "worktree": { "checkout_path": s("cwd") } },
@@ -1085,6 +1096,7 @@ impl HerdrApp {
                     }
                 };
                 let pane = address_of(&made).map_err(acted)?;
+                self.detach(&pane);
                 {
                     let mut trees = self.trees.lock().unwrap();
                     // None for a tree that is gone, and one a path: an old entry of this path
@@ -1350,9 +1362,18 @@ impl HerdrApp {
                     // Core knows nothing of this program: only a prompt known to be empty and
                     // waiting is typed on, read just before.
                     if !crate::program::screen::waits_empty(kind, &self.screen(&pane).await?) {
+                        let old = crate::program::screen::reports_from(kind).map_or(
+                            String::new(),
+                            |from| {
+                                format!(
+                                    " (a {kind} before {from} reports none, and the faint example \
+                                     in its fresh prompt reads as typed text)"
+                                )
+                            },
+                        );
                         return Err(NotTaken(format!(
                             "agent_not_accepting: {} reports no status, and its screen does not show \
-                             an empty {kind} prompt that waits; nothing was typed",
+                             an empty {kind} prompt that waits{old}; nothing was typed",
                             s("target")
                         ))
                         .into());
@@ -2871,7 +2892,33 @@ mod tests {
             assert!(err.downcast_ref::<NotTaken>().is_some(), "{err:#}");
             assert!(format!("{err:#}").contains("nothing was typed"), "{err:#}");
         }
+        // A fresh claude's empty box, its faint example as plain text shows it.
+        let fresh = format!(
+            "{0}\n❯ Try \"how do I log an error?\"\n{0}\n",
+            "─".repeat(20)
+        );
+        silent(&core, "claude", &fresh);
+        let err = app
+            .call("agent.prompt", json!({"target":"w-1","text":"brief"}))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("before 2.1.295"), "{err:#}");
         assert!(requests(&core, "terminal.send").is_empty());
+
+        // The other two that take a brief off the screen, fresh.
+        let rule = "─".repeat(20);
+        for (kind, screen) in [
+            ("agy", format!("{rule}\n>\n{rule}\n? for shortcuts\n")),
+            (
+                "devin",
+                format!(
+                    "{rule}\n❭ Ask Devin to build features, fix bugs, or work on your code\n{rule}\n\
+                     SWE-2.1 Medium · bypass\n"
+                ),
+            ),
+        ] {
+            assert!(crate::program::screen::waits_empty(kind, &screen), "{kind}");
+        }
 
         silent(&core, "codex", "› \n");
         let list = app.call("agent.list", json!({})).await.unwrap();
@@ -2913,5 +2960,73 @@ mod tests {
         core.state.lock().unwrap().screen =
             Some("• Working (3s • esc to interrupt)\n\n› \n".into());
         assert_eq!(next().await["data"]["agent_status"], "working");
+    }
+
+    #[tokio::test]
+    async fn a_turn_shorter_than_the_feeds_look_is_typed_once() {
+        let d = tempfile::tempdir().unwrap();
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        silent(&core, "codex", "› \n");
+        let state = core.state.clone();
+        tokio::spawn(async move {
+            while !state
+                .lock()
+                .unwrap()
+                .requests
+                .iter()
+                .any(|(m, _)| m == "terminal.send")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            state.lock().unwrap().screen = Some("• Working (1s • esc to interrupt)\n\n› \n".into());
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            state.lock().unwrap().screen = Some("› \n".into());
+        });
+        app.call(
+            "agent.prompt",
+            json!({"target":"w-1","text":"brief","wait":{"until":["working"],"timeout_ms":10_000}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(requests(&core, "terminal.send").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tree_map_that_cannot_be_saved_leaves_no_terminal_behind() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = repo(d.path());
+        let core = fake_core(d.path()).await;
+        let app = backend(&core, d.path());
+        // The save's temporary file cannot be written.
+        std::fs::create_dir(app.trees_file.with_extension("tmp")).unwrap();
+        app.call(
+            "worktree.create",
+            json!({"cwd":repo,"branch":"w-1","base":"HEAD","label":"w-1"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(requests(&core, "terminal.kill").len(), 1);
+        assert!(!repo.join(".worktree/w-1").exists());
+
+        // An older record of the next address makes a new workspace save the map.
+        let next = format!("t{}", core.state.lock().unwrap().next + 1);
+        app.trees.lock().unwrap().insert(
+            "/gone".into(),
+            Tree {
+                pane: Some(next.clone()),
+                repo: "/gone".into(),
+                path: "/gone".into(),
+                branch: "old".into(),
+                label: "old".into(),
+            },
+        );
+        app.call("workspace.create", json!({"cwd":repo,"label":"w-2"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            requests(&core, "terminal.kill")[1]["terminal"],
+            next.as_str()
+        );
     }
 }

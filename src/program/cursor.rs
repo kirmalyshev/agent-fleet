@@ -30,6 +30,7 @@ pub(super) const PROGRAM: Program = Program {
         input_box: prompt_glyph_shows,
         typed: None,
         empty: EmptyProof::Never,
+        reports_from: None,
         box_closed: false,
         lines: &USUAL,
     },

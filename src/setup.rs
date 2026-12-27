@@ -41,6 +41,23 @@ pub(crate) fn on(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
     })
 }
 
+/// The version `path`'s `name` says it is, when that is older than `from`. `None`: not older,
+/// or it does not tell.
+pub(crate) async fn version_below(
+    path: &std::ffi::OsStr,
+    name: &str,
+    from: &str,
+) -> Option<String> {
+    let out = ask_version(&on(path, name)?).await.ok()?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let version = said.split_whitespace().next()?;
+    let numbers = |v: &str| {
+        let each = v.split('.').map(|n| n.parse::<u64>().ok());
+        each.collect::<Option<Vec<_>>>()
+    };
+    (numbers(version)? < numbers(from)?).then(|| version.to_string())
+}
+
 /// A program the fleet needs that this machine lacks, or a `gh` that cannot do its work: its
 /// name, and the line a person reads (what is wrong and what fixes it).
 pub type Missing = (&'static str, String);

@@ -31,6 +31,9 @@ pub(crate) struct ProgramScreen {
     pub state: StateReader,
     /// Whether, and how, a plain screen proves the program waits at an empty prompt.
     pub empty: EmptyProof,
+    /// The version from which it reports its status, where an older one cannot be briefed off a
+    /// plain screen: its fresh prompt shows a faint example, which reads there as typed text.
+    pub reports_from: Option<&'static str>,
     /// Whether the composer shows: the only place a brief can land.
     pub input_box: fn(&str) -> bool,
     /// Whether the input box on an ANSI screen holds typed, unsent text; it answers `None` when
@@ -258,6 +261,11 @@ pub(crate) fn word_on_screen(kind: &str, screen: &str) -> &'static str {
 
 fn empty_proof(kind: &str) -> EmptyProof {
     Program::of(kind).map_or(EmptyProof::Never, |p| p.screen.empty)
+}
+
+/// [`ProgramScreen::reports_from`] of a `kind` program.
+pub(crate) fn reports_from(kind: &str) -> Option<&'static str> {
+    Program::of(kind)?.screen.reports_from
 }
 
 /// Whether some plain screen of a `kind` program can prove an empty waiting prompt.

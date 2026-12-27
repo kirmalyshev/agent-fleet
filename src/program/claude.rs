@@ -31,6 +31,7 @@ pub(super) const CLAUDE: Program = Program {
         input_box: claude_ready,
         typed: Some(typed),
         empty: EmptyProof::Box,
+        reports_from: Some("2.1.295"),
         box_closed: true,
         lines: &LINES,
     },

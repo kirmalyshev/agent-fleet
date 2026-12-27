@@ -85,6 +85,7 @@ const CAREFUL: Program = Program {
         input_box: prompt_glyph_shows,
         typed: None,
         empty: EmptyProof::Never,
+        reports_from: None,
         box_closed: false,
         lines: &USUAL,
     },
@@ -443,8 +444,9 @@ mod tests {
             box_closed,
             lines,
             empty,
+            reports_from,
         } = screen;
-        assert!(empty == EmptyProof::Never);
+        assert!(empty == EmptyProof::Never && reports_from.is_none());
         assert!(blocking.is_none() && typed.is_none() && !box_closed);
         assert!(matches!(state, StateReader::Unread));
         for shown in ["› ", "❯ go", "$ ", ""] {

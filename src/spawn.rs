@@ -558,14 +558,28 @@ async fn run_spawn(
     if let Some(why) = host.cfg.mux.cannot_brief(&prof.kind) {
         bail!("profile {:?}: {why}", r.profile);
     }
+    // A test's spawn asks its own stand-in, never the machine's program.
+    let programs = if cfg!(test) {
+        crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
+    } else {
+        std::env::var_os("PATH")
+    };
+    // Asked of the host's PATH; one that does not tell is let through, and its prompt refuses.
+    if let Some(from) = host.cfg.mux.briefs_from(&prof.kind)
+        && let Some(path) = &programs
+        && let Some(program) = crate::program::Program::of(&prof.kind)
+        && let Some(old) = crate::setup::version_below(path, program.process, from).await
+    {
+        bail!(
+            "profile {:?}: {} {old} cannot be told its brief in Herdr App, as it reports no \
+             status before {from} and the faint example in its fresh prompt reads as typed text; \
+             update it, or use herdr",
+            r.profile,
+            prof.kind
+        );
+    }
     if prof.kind == "cursor" {
-        // A test's spawn asks its own stand-in, never the machine's program.
-        let path = if cfg!(test) {
-            crate::tmpdir::base().map(|b| b.join("bin").into_os_string())
-        } else {
-            std::env::var_os("PATH")
-        };
-        if let Some(path) = path
+        if let Some(path) = programs
             && let Some(why) = crate::setup::cursor_is_grok(&path).await
         {
             bail!("profile {:?}: {why}", r.profile);

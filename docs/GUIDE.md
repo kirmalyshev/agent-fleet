@@ -2037,6 +2037,11 @@ A spawned pane keeps Herdr-shaped attribution markers (`HERDR_SESSION`, `HERDR_P
 Core socket variable; as on Orca and tmux it is told `AGENT_FLEET_AGENT` and
 `AGENT_FLEET_INSTANCE` explicitly.
 
+Claude Code must be 2.1.295 or newer here: an older one reports no status, and the faint example
+in its fresh prompt cannot be told from typed text on a plain screen, so it cannot be given its
+brief. The host asks the `claude` on its own `PATH` and refuses the spawn; if the terminal's
+`PATH` leads to another, older one, the spawn fails at the brief instead.
+
 Spawn, presence and `ps`, tells, screen reads, retire and the sweep's worktree labels work on
 Herdr App. Still herdr only, as on Orca and tmux: `hook` commands, `adopt`, `coordinator rotate`
 and `tui` focus; Core carries no agent session ids, so an agent is never resumed.

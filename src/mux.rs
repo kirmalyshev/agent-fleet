@@ -256,6 +256,12 @@ impl Mux {
         ))
     }
 
+    /// The version a `kind` program must have to be briefed here; `None`: any.
+    pub(crate) fn briefs_from(&self, kind: &str) -> Option<&'static str> {
+        matches!(self.agents(), Mux::HerdrApp(_))
+            .then(|| crate::program::screen::reports_from(kind))?
+    }
+
     /// The taken chat (#2193) in `pane`.
     pub(crate) fn taken_chat(&self, pane: &str) -> Option<taken::Chat> {
         match self {

@@ -42,6 +42,7 @@ pub(super) const PROGRAM: Program = Program {
         // Tells a person's unsent draft from an empty box: a restart needs it.
         typed: None,
         empty: EmptyProof::Never,
+        reports_from: None,
         // `true` when a rule closes the box and a status line ticks under it.
         box_closed: false,
         // Its own words for a rate limit, no quota, a full context, an error.
@@ -144,8 +145,9 @@ fn the_template_answers_as_an_unknown_program_does() {
         box_closed,
         lines,
         empty,
+        reports_from,
     } = screen;
-    assert!(empty == EmptyProof::Never);
+    assert!(empty == EmptyProof::Never && reports_from.is_none());
     assert!(blocking.is_none() && typed.is_none() && !box_closed);
     assert!(matches!(state, StateReader::Unread));
     for shown in ["› ", "❯ go", "$ ", ""] {

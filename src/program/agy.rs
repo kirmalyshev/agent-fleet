@@ -32,6 +32,7 @@ pub(super) const AGY: Program = Program {
         input_box,
         typed: Some(typed),
         empty: EmptyProof::Box,
+        reports_from: None,
         box_closed: true,
         lines: &USUAL,
     },
