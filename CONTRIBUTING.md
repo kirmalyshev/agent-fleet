@@ -245,7 +245,7 @@ installers goes there.
 | `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
 | `src/sweep/leftover.rs` | The scratch folders no other pass takes (#2288): every condition for one to go, the private list of what keeps each, and the removal a machine's `[sweep]` turns on. |
 | `src/sweep/tmp.rs` | The disk sweep's pass over old leftovers directly under `/tmp` and, on Linux, `$TMPDIR` (#1477), and when a tmpfs is pressure. |
-| `src/devin.rs` | Devin's leftovers: the sessions a retire deletes, the sweep's retry of one that failed, and the old installed versions it removes. |
+| `src/devin.rs` | Devin's leftovers: the sessions a retire deletes, the sweep's retry of one that failed, the database it compacts while no Devin runs, and the old installed versions it removes. |
 | `src/transcripts.rs` | Claude Code transcript leftovers (`[retire] transcripts`): path-to-folder-name encoding, config-dir resolution, the folders a retire takes and the sweep's dead-folder pass. |
 | `src/born.rs` | The record a worktree gets at birth: the spawn mark and how the tree came to be, written by spawn and by the PostToolUse hook for a tree an agent made itself. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |

@@ -1,7 +1,7 @@
 //! What Devin leaves on a host (#1452): a session per agent in the CLI's one database, and
 //! every installed version beside the current one. A retire deletes the agent's sessions with
 //! `devin rm --force`; the sweep retries one that failed (#2439) and removes the versions
-//! nothing uses. The database is only read.
+//! nothing uses. It also compacts the database while no Devin runs: the only write to it here.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -19,6 +19,20 @@ const RM_LIMIT: Duration = Duration::from_secs(30);
 /// holds what the database said of it then (`mark`). A retire notes them before it asks Devin,
 /// so a failure or a restart loses none.
 const QUEUE: &str = "agent-fleet-rm";
+
+/// The database is compacted once deleted rows leave this much of it free.
+const VACUUM_MIN: u64 = 256 * 1024 * 1024;
+
+/// The most the database may hold in use and still be compacted: the copy is what a Devin
+/// started meanwhile waits for, and its last part, the checkpoint, cannot be interrupted.
+const VACUUM_MAX_COPY: u64 = 1024 * 1024 * 1024;
+
+/// How long the compaction may write before it is interrupted: a Devin started meanwhile
+/// cannot write to the database until then.
+const VACUUM_LIMIT: Duration = Duration::from_secs(60);
+
+/// How long the compaction waits for a lock before it gives up.
+const VACUUM_BUSY: Duration = Duration::from_secs(1);
 
 /// A version younger than this may be an update that `current` does not point to yet.
 const SETTLED: Duration = Duration::from_secs(3600);
@@ -213,12 +227,26 @@ fn rm(bin: &Path, id: &str, limit: Duration) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Try what is still queued, naming in the report each that failed or is kept.
-pub async fn sweep_sessions(cli: &Path, rep: &mut crate::sweep::Report) {
+/// Try what is still queued, naming in the report each that failed or is kept, then compact
+/// the database, unless the disk is short: the copy would make it shorter.
+pub async fn sweep_sessions(cli: &Path, floor_short: bool, rep: &mut crate::sweep::Report) {
     let dir = cli.to_path_buf();
     let done = tokio::task::spawn_blocking(move || {
         let mut rep = crate::sweep::Report::default();
         sweep_queue(&dir, &crate::scan::Procs::read(), RM_LIMIT, &mut rep);
+        if !floor_short {
+            let vacuum = Vacuum {
+                min: VACUUM_MIN,
+                max_copy: VACUUM_MAX_COPY,
+                limit: VACUUM_LIMIT,
+                fs: crate::sweep::real_fs,
+            };
+            vacuum.run(
+                &dir.join("sessions.db"),
+                || devin_runs(&dir, &crate::scan::Procs::read()),
+                &mut rep,
+            );
+        }
         rep
     })
     .await;
@@ -265,6 +293,160 @@ fn sweep_queue(
                 break;
             }
         }
+    }
+}
+
+/// Whether a Devin may have the database open. An unread process table proves nothing.
+fn devin_runs(cli: &Path, procs: &crate::scan::Procs) -> bool {
+    procs.0.is_empty()
+        || procs.0.values().any(|p| is_devin(&p.name))
+        || runs_from(procs, &cli.join("_versions"))
+}
+
+/// The dir SQLite writes `VACUUM`'s temp copy in: its own search, in its order.
+fn sqlite_temp() -> Option<PathBuf> {
+    ["SQLITE_TMPDIR", "TMPDIR"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .chain(["/var/tmp", "/usr/tmp", "/tmp"].map(PathBuf::from))
+        .find(|d| {
+            let Ok(c) = std::ffi::CString::new(d.as_os_str().as_encoded_bytes()) else {
+                return false;
+            };
+            // SAFETY: access(2) reads the NUL-terminated path.
+            d.is_dir() && unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } == 0
+        })
+}
+
+/// One compaction's bounds.
+struct Vacuum {
+    /// Free pages worth the write, in bytes.
+    min: u64,
+    /// The most pages in use, in bytes, that are copied.
+    max_copy: u64,
+    limit: Duration,
+    fs: crate::sweep::FsReader,
+}
+
+impl Vacuum {
+    /// `VACUUM` the database when enough of it is free pages, no Devin runs and the disks
+    /// hold the copy. A refusal or an interrupt leaves the file as it was, and the next sweep
+    /// tries again.
+    fn run(&self, db: &Path, running: impl Fn() -> bool, rep: &mut crate::sweep::Report) {
+        if !db.is_file() {
+            return;
+        }
+        if let Err(e) = self.vacuum(db, running, rep) {
+            let why = Keep::problem(format!("not compacted: {e:#}"));
+            rep.keep(db.display().to_string(), 0, why);
+        }
+    }
+
+    fn vacuum(
+        &self,
+        db: &Path,
+        running: impl Fn() -> bool,
+        rep: &mut crate::sweep::Report,
+    ) -> anyhow::Result<()> {
+        let size = || {
+            [db.to_path_buf(), db.with_extension("db-wal")]
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len())
+                .sum::<u64>()
+        };
+        // No `CREATE`: a database that went since the check is not made anew.
+        let conn =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(VACUUM_BUSY)?;
+        let pragma = |name| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+        let page = pragma("page_size")? as u64;
+        let free = pragma("freelist_count")? as u64 * page;
+        if free < self.min || running() {
+            return Ok(());
+        }
+        // A table this SQLite cannot read is one it must not rewrite.
+        let tables: Vec<String> = conn
+            .prepare("select name from sqlite_schema where type = 'table'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for t in tables {
+            conn.prepare(&format!("select * from \"{}\"", t.replace('"', "\"\"")))?;
+        }
+        // The copy holds the pages in use: in a temp file, then in the log beside the database.
+        let copy = (pragma("page_count")? as u64 * page).saturating_sub(free);
+        if copy > self.max_copy {
+            let why = format!(
+                "not compacted: {:.1} GB in use would keep it locked too long; `VACUUM` it by \
+                 hand with no devin running",
+                copy as f64 / 1e9
+            );
+            rep.keep(db.display().to_string(), free, Keep::plain(why));
+            return Ok(());
+        }
+        let has = |dir: &Path, need: u64| (self.fs)(dir).is_some_and(|(_, f, _)| f >= need);
+        // Twice beside the database, as the temp file may be on the same disk.
+        let beside = crate::sweep::floor_line().saturating_add(copy.saturating_mul(2));
+        if !has(db, beside) || !sqlite_temp().is_some_and(|t| has(&t, copy)) {
+            let why = format!(
+                "not compacted: the copy of {:.1} GB has no room",
+                copy as f64 / 1e9
+            );
+            rep.keep(db.display().to_string(), free, Keep::plain(why));
+            return Ok(());
+        }
+        let before = size();
+        // Looked at again right before the write.
+        if running() {
+            return Ok(());
+        }
+        let interrupt = conn.get_interrupt_handle();
+        let (done, waits) = std::sync::mpsc::channel::<()>();
+        let limit = self.limit;
+        let ran = std::thread::scope(|s| {
+            s.spawn(move || {
+                let mut wait = limit;
+                // Again and again: an interrupt between two statements is forgotten.
+                while waits.recv_timeout(wait) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    interrupt.interrupt();
+                    wait = Duration::from_millis(1);
+                }
+            });
+            let ran = conn.execute_batch("vacuum");
+            drop(done);
+            ran
+        });
+        if let Err(e) = ran {
+            anyhow::ensure!(
+                e.sqlite_error_code() != Some(rusqlite::ErrorCode::OperationInterrupted),
+                "stopped after {limit:?}"
+            );
+            return Err(e.into());
+        }
+        // The file shrinks only here. A Devin that commits meanwhile checkpoints too, and
+        // SQLite then answers busy at once, so it is asked again. One that holds the log past
+        // the limit leaves it to SQLite, which folds it in later.
+        conn.busy_timeout(VACUUM_BUSY)?;
+        let asked = std::time::Instant::now();
+        while conn.query_row("pragma wal_checkpoint(truncate)", [], |r| {
+            r.get::<_, i64>(0)
+        })? != 0
+            && asked.elapsed() < limit
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let after = size();
+        let freed = before.saturating_sub(after);
+        rep.freed += freed;
+        rep.measured += freed;
+        rep.removed.push(format!(
+            "free pages of {} ({:.1} GB to {:.1} GB)",
+            db.display(),
+            before as f64 / 1e9,
+            after as f64 / 1e9
+        ));
+        Ok(())
     }
 }
 
@@ -562,6 +744,184 @@ pub(crate) mod tests {
             assert!(!plain(id), "{id}");
         }
         assert!(plain("bright-cockroach"));
+    }
+
+    /// A database in WAL mode with 100 kB in use and `gone` bytes of deleted rows.
+    fn bloated(dir: &Path, gone: u64) -> PathBuf {
+        let db = dir.join("sessions.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(&format!(
+            "pragma journal_mode = wal;
+             create table kept (x blob);
+             create table gone (x blob);
+             insert into kept values (zeroblob(100000));
+             insert into gone values (zeroblob({gone}));
+             delete from gone;"
+        ))
+        .unwrap();
+        db
+    }
+
+    fn roomy(_: &Path) -> Option<(u64, u64, u64)> {
+        Some((0, u64::MAX, u64::MAX))
+    }
+
+    fn full(_: &Path) -> Option<(u64, u64, u64)> {
+        Some((0, crate::sweep::floor_line(), u64::MAX))
+    }
+
+    const ANY: Vacuum = Vacuum {
+        min: 1,
+        max_copy: u64::MAX,
+        limit: Duration::from_secs(60),
+        fs: roomy,
+    };
+
+    fn compact(vacuum: Vacuum, db: &Path, running: impl Fn() -> bool) -> crate::sweep::Report {
+        let mut rep = crate::sweep::Report::default();
+        vacuum.run(db, running, &mut rep);
+        rep
+    }
+
+    #[test]
+    fn the_database_is_compacted_only_idle_and_with_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = bloated(dir.path(), 4_000_000);
+        let was = std::fs::read(&db).unwrap();
+        assert!(compact(ANY, &db, || true).empty(), "a devin runs");
+        let much = Vacuum {
+            min: u64::MAX,
+            ..ANY
+        };
+        assert!(compact(much, &db, || false).empty(), "too little");
+        // One that starts between the two looks.
+        let looks = std::cell::Cell::new(0);
+        assert!(compact(ANY, &db, || looks.replace(looks.get() + 1) > 0).empty());
+        let big = compact(Vacuum { max_copy: 1, ..ANY }, &db, || false);
+        assert!(big.kept[0].2.to_string().contains("by hand"), "{big:?}");
+        let short = compact(Vacuum { fs: full, ..ANY }, &db, || false);
+        assert!(short.kept[0].2.to_string().contains("no room"), "{short:?}");
+        // A writer holds its lock: refused, and said.
+        let held = rusqlite::Connection::open(&db).unwrap();
+        held.execute_batch("begin immediate").unwrap();
+        let busy = compact(ANY, &db, || false);
+        assert!(busy.kept[0].2.to_string().contains("locked"), "{busy:?}");
+        drop(held);
+        assert_eq!(std::fs::read(&db).unwrap(), was, "left as it was");
+        let done = compact(ANY, &db, || false);
+        let now = std::fs::metadata(&db).unwrap().len();
+        eprintln!("compacted: {} bytes to {now}", was.len());
+        assert!(done.freed > 3_000_000, "{done:?}");
+        assert!(now < was.len() as u64 / 10, "{now}");
+    }
+
+    #[test]
+    fn a_compaction_past_its_limit_leaves_the_database_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = bloated(dir.path(), 4_000_000);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "with recursive n(i) as (select 1 union all select i + 1 from n where i < 200000)
+             insert into kept select zeroblob(200) from n;
+             insert into gone values (zeroblob(4000000));
+             delete from gone;",
+        )
+        .unwrap();
+        drop(conn);
+        let was = std::fs::read(&db).unwrap();
+        let none = Vacuum {
+            limit: Duration::ZERO,
+            ..ANY
+        };
+        let rep = compact(none, &db, || false);
+        assert!(
+            rep.kept[0].2.to_string().contains("stopped after"),
+            "{rep:?}"
+        );
+        assert_eq!(rep.freed, 0);
+        assert_eq!(std::fs::read(&db).unwrap(), was);
+    }
+
+    #[test]
+    fn a_database_that_is_absent_or_unknown_to_sqlite_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let absent = dir.path().join("none.db");
+        assert!(compact(ANY, &absent, || false).empty());
+        assert!(!absent.exists(), "never made");
+        let db = bloated(dir.path(), 4_000_000);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "pragma writable_schema = on;
+             insert into sqlite_schema values
+               ('table', 'v', 'v', 0, 'CREATE VIRTUAL TABLE v USING nosuch(x)');",
+        )
+        .unwrap();
+        drop(conn);
+        let was = std::fs::read(&db).unwrap();
+        let rep = compact(ANY, &db, || false);
+        assert!(rep.kept[0].2.to_string().contains("nosuch"), "{rep:?}");
+        assert_eq!(std::fs::read(&db).unwrap(), was);
+    }
+
+    /// By hand, for the longest wait the PR names: `VACUUM_GB=4 cargo test -- --ignored
+    /// times_a_compaction --nocapture`. It makes its own database in the scratch dir.
+    #[test]
+    #[ignore = "writes gigabytes"]
+    fn times_a_compaction() {
+        let gb: u64 = std::env::var("VACUUM_GB").map_or(1, |v| v.parse().unwrap());
+        let dir = tempfile::tempdir_in(std::env::var_os("TMPDIR").unwrap()).unwrap();
+        let db = bloated(dir.path(), 100_000);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("create table goes (x blob)").unwrap();
+        // Half of the rows stay.
+        for i in 0..gb * 1000 {
+            let table = if i % 2 == 0 { "kept" } else { "goes" };
+            conn.execute(
+                &format!("insert into {table} values (zeroblob(1000000))"),
+                [],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("delete from goes; pragma wal_checkpoint(truncate)")
+            .unwrap();
+        drop(conn);
+        let limit = std::env::var("VACUUM_SECS")
+            .map_or(VACUUM_LIMIT, |v| Duration::from_secs(v.parse().unwrap()));
+        let real = Vacuum {
+            max_copy: VACUUM_MAX_COPY,
+            limit,
+            fs: crate::sweep::real_fs,
+            ..ANY
+        };
+        // A Devin started meanwhile: it writes, and waits for as long as it takes.
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (took, rep, longest) = std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                conn.busy_timeout(Duration::from_secs(3600)).unwrap();
+                conn.execute_batch("create table if not exists devin (x)")
+                    .unwrap();
+                let mut longest = Duration::ZERO;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = std::time::Instant::now();
+                    conn.execute_batch("insert into devin values (1)").unwrap();
+                    longest = longest.max(t.elapsed());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                longest
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            let t = std::time::Instant::now();
+            let rep = compact(real, &db, || false);
+            let took = t.elapsed();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            (took, rep, writer.join().unwrap())
+        });
+        eprintln!(
+            "{gb} GB, half free, limit {limit:?}: took {took:?}, longest wait of a writer \
+             {longest:?}, freed {}, {:?}",
+            rep.freed, rep.kept
+        );
     }
 
     #[tokio::test]
