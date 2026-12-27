@@ -421,9 +421,8 @@ async fn answer_giveup(
             format!("{path}: asked too long ago; nothing removed"),
         );
     }
-    if let Some(card) = g.card.as_deref() {
-        let base = crate::tmpdir::base();
-        return card::give_up(s, &g.request.host, base.as_deref(), g, card).await;
+    if g.card.is_some() {
+        return (false, format!("{path}: a card is not carried out here"));
     }
     // A host that restarted between the removal and its answer.
     if !Path::new(path).exists() {
@@ -474,6 +473,21 @@ fn after_hold(path: &str, why: String) -> (bool, String) {
     }
 }
 
+/// Where this host looks for the folder a card names.
+fn places_of(host: &Host) -> card::Places {
+    let checkouts = host
+        .cfg
+        .checkouts_now()
+        .map(|c| c.values().cloned().collect())
+        .map_err(|e| format!("connected repos: {e:#}"));
+    card::Places {
+        base: crate::tmpdir::base(),
+        pads: crate::transcripts::scratch_root(),
+        configs: crate::transcripts::config_dirs_here(checkouts, host.cfg.config_dir.as_deref()),
+        probe: crate::sweep::real_probe,
+    }
+}
+
 /// The host's side of `giveup.requested`. One host agent of the machine works at a time.
 pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
     let Ok(view) = host.view() else { return };
@@ -498,17 +512,27 @@ pub async fn serve_giveups(host: &Host, taken: &mut Taken) {
             continue;
         }
         let (ok, text) = match held {
+            // A card's refusal stands: a folder that is not there proves nothing of it.
+            Some(why) if g.card.is_some() => (false, why),
             Some(why) => after_hold(&g.request.path, why),
             None => {
-                let got = answer_giveup(
-                    &view.state,
-                    &g,
-                    &host.cfg.data_dir,
-                    host.cfg.config_dir.clone(),
-                    Some(&host.cfg.mux),
-                    Utc::now(),
-                )
-                .await;
+                let got = match g.card.as_deref() {
+                    Some(card) if Utc::now() - g.since <= GIVEUP_WAIT => {
+                        let places = places_of(host);
+                        card::give_up(&view.state, &host.cfg.host, &places, &g, card).await
+                    }
+                    _ => {
+                        answer_giveup(
+                            &view.state,
+                            &g,
+                            &host.cfg.data_dir,
+                            host.cfg.config_dir.clone(),
+                            Some(&host.cfg.mux),
+                            Utc::now(),
+                        )
+                        .await
+                    }
+                };
                 if !got.0 {
                     taken.insert(id, Some((Utc::now(), got.1)));
                     continue;

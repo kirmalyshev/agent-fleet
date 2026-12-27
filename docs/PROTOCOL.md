@@ -2021,21 +2021,24 @@ A person's yes to one scratch folder of a gone agent is carried out the same way
 host checks all of it, and again right before the delete:
 - asked by the root coordinator, and no other;
 - the card was answered by a person's press with one of its options, whose first word is `yes`
-  or `да` and which holds none of `not`, `don't`, `keep`, `не`, `оставить`; it was carried out
-  by no give-up before;
-- the folder's full path stands as a whole word in the question or the context (a `--run`
+  or `да` and which holds nothing that takes it back (`not`, `keep`, `only`, `except`, `but`,
+  `first`, `later`, `after` and their Russian words); it was carried out by no give-up before;
+- the folder's full path, or one that resolves to it, stands as a whole word in the question or the context (a `--run`
   command is a line of it), no other scratch or kept folder or recorded tree does, and the
   question, the option or the command with the path says to delete or remove (`удалить`,
   `убрать` and their forms);
-- the folder is, or is in, the scratch or the held scratch of an agent that is not up, not due
-  back and not being spawned;
-- it is its own full path; no link in it leads out; no linked git worktree ties it to anything
-  outside it; nothing in it was written after the card was raised (the index a `git status`
-  rewrites aside), and what cannot be read refuses;
+- the folder is, or is in, the scratch or the held scratch of an agent that is not up, due
+  back, lost or being spawned, under this name or one it took since; or it is below the
+  scratchpad of a Claude session that no config folder shows live, root and pad this user's own
+  and not kept by name;
+- it is a folder itself, not a link; a link inside is removed, never followed; no linked git
+  worktree ties it to anything outside it; nothing in it was written after the card was raised
+  (the index files and the folder times inside a git dir aside), and what cannot be read refuses;
 - no process has it open or stands in it, and none that may does so unread.
 
-Changed or untracked files and commits on no remote of each repository in it are listed by name
-in the answer and the host's log, with the card's question and answer, before the folder goes.
+Changed, untracked and ignored files and commits on no remote of each repository in it,
+submodules included, and the files in no repository, are listed by name in the host's log, with
+the card's question and answer, before the folder goes; the answer takes the first 16 KB.
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own

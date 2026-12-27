@@ -1,4 +1,5 @@
-//! #2797: a person's yes on a card to deleting one scratch folder of a gone agent, carried out
+//! #2797: a person's yes on a card to deleting one scratch folder of a gone agent or of an
+//! ended Claude session's scratchpad, carried out
 //! by the host. Every check is the host's own and is made again right before the delete. What is
 //! unpushed or differs is listed first, in the answer and the host's log.
 
@@ -9,21 +10,38 @@ use chrono::{DateTime, Utc};
 
 use crate::event::ActorKind;
 use crate::state::{CardYes, Giveup, State};
+use crate::sweep::Prober;
 
-/// How many lines of one repository's work are listed.
-const LISTED: usize = 50;
+/// How much of the list the answer takes: it is one event. The host's log has all of it.
+const LISTED: usize = 16 * 1024;
 
-/// The agent whose scratch `folder` is or is in, under `base`.
-fn owner(base: &Path, host: &str, folder: &Path) -> Option<String> {
-    let rest = folder.strip_prefix(base).ok()?;
-    let parts: Vec<&str> = rest
+/// Where the folders a card may name lie, and how the host looks at them.
+pub(super) struct Places {
+    /// The fleet's scratch base.
+    pub(super) base: Option<PathBuf>,
+    /// Claude's scratch root, its pads under `s/<session>/scratchpad`.
+    pub(super) pads: PathBuf,
+    /// The Claude config dirs whose sessions may own a pad.
+    pub(super) configs: Result<Vec<PathBuf>, String>,
+    pub(super) probe: Prober,
+}
+
+/// The names below `root`, when `folder` is below it.
+fn below<'a>(root: &Path, folder: &'a Path) -> Option<Vec<&'a str>> {
+    folder
+        .strip_prefix(root)
+        .ok()?
         .components()
         .map(|c| match c {
             Component::Normal(p) => p.to_str(),
             _ => None,
         })
-        .collect::<Option<_>>()?;
-    let (session, name) = match parts.as_slice() {
+        .collect()
+}
+
+/// The agent whose scratch `folder` is or is in, under `base`.
+fn owner(base: &Path, host: &str, folder: &Path) -> Option<String> {
+    let (session, name) = match below(base, folder)?.as_slice() {
         [held, session, name, ..] if *held == crate::tmpdir::repos::HELD => {
             (*session, name.rsplit_once('@')?.0)
         }
@@ -33,41 +51,99 @@ fn owner(base: &Path, host: &str, folder: &Path) -> Option<String> {
     Some(format!("agent:{host}/{session}/{name}"))
 }
 
-/// Walks `folder`, following no link. Err: what keeps it.
-fn untouched(folder: &Path, raised: DateTime<Utc>) -> Result<(), String> {
+/// The session whose scratchpad `folder` is strictly in, under Claude's scratch root.
+fn session_of_pad(root: &Path, folder: &Path) -> Option<String> {
+    match below(root, folder)?.as_slice() {
+        ["s", id, "scratchpad", _, ..] => Some(id.to_string()),
+        _ => None,
+    }
+}
+
+/// `agent` is up, due back, lost or being spawned, itself or under a name it took since: the
+/// scratch of its old name is still its own.
+fn in_use(s: &State, agent: &str) -> bool {
+    let now = Utc::now();
+    let here = |a: &str| {
+        s.agents.contains_key(a) || s.agents.returning(a) || s.agents.lost_until(a, now).is_some()
+    };
+    s.spawns
+        .values()
+        .any(|sp| sp.request.agent == agent && sp.result().is_none())
+        || (s.agents.keys().map(String::as_str))
+            .chain(s.agents.away_ids().map(String::as_str))
+            .chain(std::iter::once(agent))
+            .any(|a| here(a) && s.scratch_names(a).any(|n| n == agent))
+}
+
+/// Why the pad that holds `folder` is not an ended session's, as the scratchpad sweep asks.
+fn pad_kept(places: &Places, root: &Path, id: &str, folder: &Path) -> Result<(), String> {
+    let pad = root.join("s").join(id).join("scratchpad");
+    for dir in [root, &root.join("s"), &root.join("s").join(id), &pad] {
+        if !std::fs::symlink_metadata(dir).is_ok_and(|m| crate::sweep::private_dir(&m)) {
+            return Err(format!("{} is not this user's own", dir.display()));
+        }
+    }
+    if crate::sweep::kept_by_name(folder) {
+        return Err(format!("{} is kept by name", folder.display()));
+    }
+    let configs = places.configs.as_ref().map_err(Clone::clone)?;
+    let live = crate::transcripts::live_owners(configs, &[id.to_string()])?;
+    match live.contains(id) {
+        true => Err(format!("the Claude session {id} of the scratchpad is live")),
+        false => Ok(()),
+    }
+}
+
+/// What a walk of the folder found.
+#[derive(Default)]
+struct Walked {
+    /// Every directory with a `.git`, submodules included.
+    repos: Vec<PathBuf>,
+    /// The files and links in no repository.
+    loose: Vec<PathBuf>,
+}
+
+/// Walks `folder`, following no link: the removal takes a link only. Err: what keeps it.
+fn untouched(folder: &Path, raised: DateTime<Utc>) -> Result<Walked, String> {
     use std::os::unix::fs::MetadataExt;
     let unread = |p: &Path, e: std::io::Error| format!("{} cannot be read: {e}", p.display());
     let device = std::fs::symlink_metadata(folder)
         .map_err(|e| unread(folder, e))?
         .dev();
-    let mut todo = vec![folder.to_path_buf()];
-    while let Some(at) = todo.pop() {
+    let mut found = Walked::default();
+    let mut todo = vec![(folder.to_path_buf(), false)];
+    while let Some((at, in_repo)) = todo.pop() {
         let meta = std::fs::symlink_metadata(&at).map_err(|e| unread(&at, e))?;
         if meta.dev() != device {
             return Err(format!("{} is another filesystem", at.display()));
         }
-        // A look by `git status` rewrites the index and renames in `.git`: not work.
         let name = at.file_name().and_then(|n| n.to_str());
-        let in_git = at.parent().and_then(Path::file_name) == Some(".git".as_ref());
-        if !(meta.is_dir() && name == Some(".git") || in_git && name == Some("index")) {
-            let changed = meta.mtime().max(meta.ctime());
-            if changed > raised.timestamp() {
-                return Err(format!(
-                    "{} was written to after the card was raised",
-                    at.display()
-                ));
-            }
+        let in_git = at
+            .strip_prefix(folder)
+            .is_ok_and(|r| r.components().any(|c| c.as_os_str() == ".git"));
+        // A `git status`, of a submodule too, rewrites an index and renames beside it: not work.
+        let looked_at = in_git && (meta.is_dir() || name == Some("index"));
+        if !looked_at && meta.mtime().max(meta.ctime()) > raised.timestamp() {
+            return Err(format!(
+                "{} was written to after the card was raised",
+                at.display()
+            ));
         }
-        if meta.is_symlink() {
-            let to = std::fs::canonicalize(&at).map_err(|e| unread(&at, e))?;
-            if !to.starts_with(folder) {
-                return Err(format!("{} is a link out of the folder", at.display()));
+        if meta.is_dir() {
+            let repo = std::fs::symlink_metadata(at.join(".git")).is_ok();
+            if repo {
+                found.repos.push(at.clone());
             }
-        } else if meta.is_dir() {
             for entry in std::fs::read_dir(&at).map_err(|e| unread(&at, e))? {
-                todo.push(entry.map_err(|e| unread(&at, e))?.path());
+                let path = entry.map_err(|e| unread(&at, e))?.path();
+                todo.push((path, in_repo || repo));
             }
-        } else if name == Some(".git") || name == Some("gitdir") {
+            continue;
+        }
+        if !in_repo && !in_git {
+            found.loose.push(at.clone());
+        }
+        if meta.is_file() && (name == Some(".git") || name == Some("gitdir")) {
             // A linked worktree, either way round: a tree has its own proofs.
             let text = std::fs::read_to_string(&at).map_err(|e| unread(&at, e))?;
             let named = text.trim();
@@ -86,13 +162,15 @@ fn untouched(folder: &Path, raised: DateTime<Utc>) -> Result<(), String> {
             }
         }
     }
-    Ok(())
+    found.repos.sort();
+    found.loose.sort();
+    Ok(found)
 }
 
 /// Nothing of this user holds `folder` open or stands in it.
-async fn not_in_use(folder: &str) -> Result<(), String> {
-    let probe = crate::scan::open_in(Path::new(folder)).await?;
-    if let Some(pid) = probe.holders.first() {
+async fn not_in_use(folder: &Path, probe: Prober) -> Result<(), String> {
+    let got = probe(folder).await?;
+    if let Some(pid) = got.holders.first() {
         return Err(format!("a process has it open (pid {pid})"));
     }
     let born = std::fs::metadata(folder)
@@ -100,22 +178,23 @@ async fn not_in_use(folder: &str) -> Result<(), String> {
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let procs = crate::scan::table_wait().await;
     let procs = procs.ok_or("the processes cannot be read")?;
-    match crate::sweep::unseen_after(&procs, &probe.unseen, born.into()) {
+    match crate::sweep::unseen_after(&procs, &got.unseen, born.into()) {
         0 => Ok(()),
         n => Err(format!("{n} processes that may be in it cannot be read")),
     }
 }
 
-/// What every repository in `folder` holds that no remote has: names, never contents.
-fn work_in(folder: &Path) -> Result<String, String> {
-    let repos = crate::tmpdir::repos::find(folder);
-    if let Some(p) = repos.unread.first() {
-        return Err(format!("{} cannot be listed", p.display()));
-    }
-    let mut out = String::new();
-    for repo in repos.found {
+/// What goes with the folder that no remote has: names, never contents.
+fn work_in(folder: &Path, walked: &Walked) -> Result<Vec<String>, String> {
+    let rel = |p: &Path| match p.strip_prefix(folder) {
+        Ok(r) if r.as_os_str().is_empty() => ".".to_string(),
+        Ok(r) => r.display().to_string(),
+        Err(_) => p.display().to_string(),
+    };
+    let mut out = Vec::new();
+    for repo in &walked.repos {
         let git = |args: &[&str]| -> Result<Vec<String>, String> {
-            let got = crate::git::untrusted(&repo, args)
+            let got = crate::git::untrusted(repo, args)
                 .output()
                 .map_err(|e| format!("git: {e}"))?;
             if !got.status.success() {
@@ -128,92 +207,120 @@ fn work_in(folder: &Path) -> Result<String, String> {
             let text = String::from_utf8_lossy(&got.stdout);
             Ok(text.lines().map(str::to_string).collect())
         };
-        let kinds = [
-            ("differs", git(&["status", "--porcelain", "-uall"])?),
-            (
-                "unpushed",
-                git(&["log", "--oneline", "--all", "--not", "--remotes"])?,
-            ),
-        ];
-        for (kind, lines) in kinds {
-            for line in lines.iter().take(LISTED) {
-                out += &format!("\n{}: {kind}: {line}", repo.display());
-            }
-            if lines.len() > LISTED {
-                let more = lines.len() - LISTED;
-                out += &format!("\n{}: {kind}: and {more} more", repo.display());
-            }
-        }
+        let status = ["status", "--porcelain", "-uall", "--ignored=matching"];
+        let at = rel(repo);
+        out.extend(git(&status)?.iter().map(|l| format!("{at}: differs: {l}")));
+        let log = ["log", "--oneline", "--all", "--not", "--remotes"];
+        out.extend(git(&log)?.iter().map(|l| format!("{at}: unpushed: {l}")));
     }
+    let loose = walked.loose.iter();
+    out.extend(loose.map(|p| format!("outside any repository: {}", rel(p))));
     Ok(out)
 }
 
-/// Every check, as of now.
+/// The list as the answer says it.
+fn said(work: &[String]) -> String {
+    if work.is_empty() {
+        return "nothing unpushed, changed or outside a repository".to_string();
+    }
+    let mut out = "goes with it:".to_string();
+    for (i, line) in work.iter().enumerate() {
+        if out.len() + line.len() > LISTED {
+            out += &format!("\nand {} more, in the host's log", work.len() - i);
+            break;
+        }
+        out += "\n";
+        out += line;
+    }
+    out
+}
+
+/// A path as this machine resolves it.
+fn resolved(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
+}
+
+/// Every check, as of now: the folder's own path, the card, and what the walk found.
 async fn may(
     s: &State,
     host: &str,
-    base: &Path,
+    places: &Places,
     g: &Giveup,
     card: &str,
-) -> Result<CardYes, String> {
+) -> Result<(PathBuf, CardYes, Walked), String> {
     let path = g.request.path.as_str();
     if g.by_kind != ActorKind::Agent || Some(g.by.as_str()) != s.coordinator() {
         return Err("only the root coordinator carries out a card".into());
     }
+    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    if !meta.is_dir() {
+        return Err(format!("{path} is not a folder itself"));
+    }
     let real = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
-    if real != Path::new(path) || !real.is_dir() {
-        return Err(format!("{path} is not the folder's own full path"));
+    let root = |p: &Path| std::fs::canonicalize(p).ok();
+    let base = places.base.as_deref().and_then(root);
+    let pads = root(&places.pads);
+    let agent = base.as_deref().and_then(|b| owner(b, host, &real));
+    if let Some(agent) = agent {
+        if in_use(s, &agent) {
+            return Err(format!("{agent} is not gone"));
+        }
+    } else if let Some((pads, id)) =
+        (pads.as_deref()).and_then(|p| Some((p, session_of_pad(p, &real)?)))
+    {
+        pad_kept(places, pads, &id, &real)?;
+    } else {
+        return Err(format!(
+            "{path} is not in the scratch of an agent of this host nor in a Claude scratchpad"
+        ));
     }
-    let base: PathBuf =
-        std::fs::canonicalize(base).map_err(|e| format!("the scratch base: {e}"))?;
-    let agent = owner(&base, host, &real).ok_or(format!(
-        "{path} is not in the scratch of an agent of this host"
-    ))?;
-    let asked = |a: &str| {
-        s.spawns
-            .values()
-            .any(|sp| sp.request.agent == a && sp.result().is_none())
-    };
-    if s.agents.contains_key(&agent) || s.agents.returning(&agent) || asked(&agent) {
-        return Err(format!("{agent} is not gone"));
-    }
-    let yes = s.card_to_give_up(card, host, path)?;
-    untouched(&real, yes.raised)?;
-    not_in_use(path).await?;
-    Ok(yes)
+    let folder = real.to_str().ok_or(format!("{path} is not text"))?;
+    let yes = s.card_to_give_up(card, host, folder, &resolved)?;
+    let (at, raised) = (real.clone(), yes.raised);
+    let walked = tokio::task::spawn_blocking(move || untouched(&at, raised))
+        .await
+        .map_err(|e| e.to_string())??;
+    not_in_use(&real, places.probe).await?;
+    Ok((real, yes, walked))
 }
 
 /// Removes the folder of the request's card. Whether it went, and what to print.
 pub(super) async fn give_up(
     s: &State,
     host: &str,
-    base: Option<&Path>,
+    places: &Places,
     g: &Giveup,
     card: &str,
 ) -> (bool, String) {
-    let path = g.request.path.clone();
-    let done = async {
-        let base = base.ok_or("this machine has no scratch base")?;
-        may(s, host, base, g, card).await?;
-        let folder = PathBuf::from(&path);
-        let work = tokio::task::spawn_blocking(move || work_in(&folder))
+    let path = g.request.path.as_str();
+    let listed = async {
+        let (folder, _, walked) = may(s, host, places, g, card).await?;
+        let work = tokio::task::spawn_blocking(move || work_in(&folder, &walked))
             .await
             .map_err(|e| e.to_string())??;
-        let yes = may(s, host, base, g, card).await?;
-        let listed = match work.is_empty() {
-            true => "nothing unpushed or different in it".to_string(),
-            false => format!("goes with it:{work}"),
-        };
-        eprintln!(
-            "agent-fleet: give-up by card {card}: {path}; asked {:?}, answered {:?}; {listed}",
-            yes.question, yes.answer
-        );
-        crate::tmpdir::remove(Path::new(&path)).map_err(|e| format!("{path}: {e}"))?;
-        Ok::<_, String>(listed)
+        let (folder, yes, _) = may(s, host, places, g, card).await?;
+        Ok::<_, String>((folder, yes, work))
     };
-    match done.await {
-        Ok(listed) => (true, format!("removed {path} by card {card}; {listed}")),
-        Err(why) => (false, format!("{why}; nothing removed")),
+    let (folder, yes, work) = match listed.await {
+        Ok(got) => got,
+        Err(why) => return (false, format!("{why}; nothing removed")),
+    };
+    eprintln!(
+        "agent-fleet: give-up by card {card}: {path}; asked {:?}, answered {:?}",
+        yes.question, yes.answer
+    );
+    for line in &work {
+        eprintln!("agent-fleet: give-up by card {card}: goes: {line}");
+    }
+    let gone = tokio::task::spawn_blocking(move || crate::tmpdir::remove(&folder)).await;
+    let listed = said(&work);
+    match gone.map_err(std::io::Error::other).and_then(|r| r) {
+        Ok(()) => (true, format!("removed {path} by card {card}; {listed}")),
+        Err(e) => (
+            false,
+            format!("{path}: the removal stopped, part of it may be gone: {e}; {listed}"),
+        ),
     }
 }
 

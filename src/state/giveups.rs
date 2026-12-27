@@ -23,15 +23,28 @@ pub struct Giveup {
 
 /// The words a card is read by, whole and in any case. A yes is the option's first word.
 const YES: [&str; 2] = ["yes", "да"];
-const TAKEN_BACK: [&str; 8] = [
+const TAKEN_BACK: [&str; 21] = [
     "not",
     "don't",
+    "dont",
     "keep",
+    "only",
+    "except",
+    "but",
+    "first",
+    "later",
+    "after",
     "не",
     "оставить",
     "оставь",
     "оставьте",
     "оставим",
+    "только",
+    "кроме",
+    "но",
+    "сначала",
+    "потом",
+    "после",
 ];
 const DELETE: [&str; 23] = [
     "delete",
@@ -120,8 +133,15 @@ impl State {
 
 impl State {
     /// Whether `card` is a person's yes to deleting the one folder `folder` of `host`, not used
-    /// yet (#2797). It says nothing of the folder itself.
-    pub fn card_to_give_up(&self, card: &str, host: &str, folder: &str) -> Result<CardYes, String> {
+    /// yet (#2797). It says nothing of the folder itself. `real` is a path as the host resolves
+    /// it, so a link on the way (a Mac's `/tmp`) says the same folder; `folder` is resolved.
+    pub fn card_to_give_up(
+        &self,
+        card: &str,
+        host: &str,
+        folder: &str,
+        real: &dyn Fn(&str) -> String,
+    ) -> Result<CardYes, String> {
         let ask = self
             .asks
             .get(card)
@@ -153,21 +173,24 @@ impl State {
         }
         let context = a.ask.context.as_deref().unwrap_or_default();
         let lines = || std::iter::once(a.ask.question.as_str()).chain(context.lines());
-        if !lines().flat_map(paths).any(|p| p == folder) {
+        if !lines().flat_map(paths).any(|p| real(p) == folder) {
             return Err(format!("card {card} does not name {folder}"));
         }
         // A scratch or kept folder, or a tree on record: with a second one the yes is not clear.
-        let another = |p: &str| {
-            p != folder
-                && !p.starts_with(&format!("{folder}/"))
-                && (p.contains("agent-fleet/tmp/")
-                    || p.contains("/.held/")
-                    || self.worktrees.contains_key(&format!("{host}:{p}")))
+        let kept = |p: &str| {
+            ["agent-fleet/tmp/", "/.held/", "/scratchpad", "/tmp/claude-"]
+                .iter()
+                .any(|part| p.contains(part))
+                || self.worktrees.contains_key(&format!("{host}:{p}"))
+        };
+        let another = |named: &str| {
+            let p = real(named);
+            p != folder && !p.starts_with(&format!("{folder}/")) && (kept(named) || kept(&p))
         };
         if let Some(p) = lines().flat_map(paths).find(|p| another(p)) {
             return Err(format!("card {card} names another folder too: {p}"));
         }
-        let command = |l: &str| l.starts_with("$ ") && paths(l).any(|p| p == folder);
+        let command = |l: &str| l.starts_with("$ ") && paths(l).any(|p| real(p) == folder);
         if !any_of(&a.ask.question, &DELETE)
             && !any_of(option, &DELETE)
             && !context.lines().any(|l| command(l) && any_of(l, &DELETE))

@@ -2015,7 +2015,7 @@ const SCRATCH_MIN_DEPTH: usize = 4;
 
 /// Whether `m` (an lstat) is a real directory of this user that no one else may write in: no
 /// other user can then rename or replace it, or anything in a path made only of such dirs.
-fn private_dir(m: &std::fs::Metadata) -> bool {
+pub(crate) fn private_dir(m: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     // SAFETY: getuid only reads the process's real user id.
     m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.permissions().mode() & 0o022 == 0
