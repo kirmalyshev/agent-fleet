@@ -41,6 +41,9 @@ pub(crate) use tmux::{Tmux, server_gone as tmux_server_gone};
 pub(crate) enum Question {
     Clear,
     Open,
+    /// It holds a message T3 Code has not run yet, which may be a line of the fleet's, or it
+    /// does not show what it holds.
+    Queued,
     /// It cannot be read, or does not say: as good as open, and somebody must hear of it.
     Unread,
 }

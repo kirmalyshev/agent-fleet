@@ -542,7 +542,20 @@ fn refuse_unstartable(current: &rotate::Rotation, me: &str, session: &str) -> Re
 /// A coordinator that is moved, or on its way, is not rotated: the pane would be taken from
 /// under the move.
 fn refuse_while_moved(data_dir: &std::path::Path) -> Result<()> {
-    use crate::seat::MayStart;
+    use crate::seat::{At, MayStart, Read, Seat};
+    if matches!(
+        crate::seat::read(data_dir),
+        Read::Seat(Seat {
+            at: At::Seated { .. },
+            ..
+        })
+    ) {
+        bail!(
+            "the coordinator sits in a chat in T3 Code, and a chat is not rotated. For a fresh \
+             one, in a terminal: `agent-fleet coordinator move --to herdr`, and once that is \
+             done, `agent-fleet coordinator move --to t3code`"
+        );
+    }
     match crate::seat::may_start_coordinator(data_dir) {
         // A rotation replaces the coordinator and ends the old one with its own proof: it is how
         // one that went to the background is ended, so a note of it does not stop it (#2409).
@@ -1125,6 +1138,10 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     else {
         unreachable!()
     };
+    // First: a chat has no pane, and its person runs this in no pane either.
+    if finish.is_none() {
+        refuse_while_moved(&ctx.paths.dir)?;
+    }
     let dir = crate::fleet_config::machine_dir(&ctx.cli.instance)
         .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     let (Ok(pane), Some(sock)) = (
@@ -1526,6 +1543,25 @@ pub(crate) async fn rotate(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// #2227: a coordinator in a chat is not rotated, and the words say how to a fresh chat.
+    #[test]
+    fn a_seated_chat_is_not_rotated_and_the_two_moves_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        super::refuse_while_moved(dir.path()).unwrap();
+        std::fs::write(
+            crate::seat::path(dir.path()),
+            r#"{"version":1,"attempt":"a","state":"seated","session":"s","program":"claude",
+                "url":"http://127.0.0.1:1","token_file":"/none","thread":"mcp:chat"}"#,
+        )
+        .unwrap();
+        let said = super::refuse_while_moved(dir.path())
+            .unwrap_err()
+            .to_string();
+        for command in ["move --to herdr", "move --to t3code"] {
+            assert!(said.contains(command), "{said}");
+        }
+    }
+
     use super::*;
 
     #[tokio::test]

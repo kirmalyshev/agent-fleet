@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
+use super::chat::{self, Offer};
 mod migrate;
 
 use super::last_words;
@@ -313,6 +314,7 @@ fn wants_services(
     before: &Made,
     running: bool,
     person: bool,
+    new: bool,
 ) -> Result<bool> {
     let made = !run::services(&ctx.paths.dir)?.units.is_empty();
     if !made && !answers.service {
@@ -358,6 +360,10 @@ fn wants_services(
     let what = format!(
         "{names} become services that start with the computer (and so do your other services)"
     );
+    // A new fleet's one stop asks for it, with everything else.
+    if !person && new {
+        return Ok(false);
+    }
     if person {
         say(note(units::MANAGER_ENDS));
     }
@@ -1011,31 +1017,32 @@ fn trust_first(dir: &Path, choice: &Choice, instance: &str, person: bool) -> Res
     if !claude_setup(choice.program) {
         return Ok(());
     }
-    let repo = match &choice.repo {
-        Some((_, checkout)) => Some(checkout.clone()),
-        None => fleet_config::registered(dir)
-            .unwrap_or_default()
-            .into_values()
-            .next(),
-    };
+    let all = claude_folders(dir, choice);
     // With no repository, `connect` says what is missing.
-    let Some(repo) = repo else { return Ok(()) };
-    let repo = setup::toplevel(&repo).unwrap_or(repo);
-    // A coordinator.cwd that cannot be used is refused where it is used.
-    let own = rotate::coordinator_folder(dir).ok().flatten();
-    let own = own.filter(|own| std::fs::canonicalize(&repo).ok().as_ref() != Some(own));
-    let folders: Vec<(&Path, &str)> = own
+    let Some((repo, _)) = all.last() else {
+        return Ok(());
+    };
+    let folders: Vec<(&Path, &str)> = all
         .iter()
-        .map(|f| (f.as_path(), "the folder the coordinator works in"))
-        .chain([(repo.as_path(), "your project's folder")])
+        .map(|(f, name)| (f.as_path(), *name))
         .filter(|(f, _)| lean::root_has_not_trusted(f))
         .collect();
-    if folders.is_empty() {
-        return Ok(());
-    }
     let mut next = Vec::new();
     if !person {
         next.push("Ask the person to do this. Never answer for them.".to_string());
+    }
+    if folders.is_empty() {
+        if !lean::root_first_start_open() {
+            return Ok(());
+        }
+        next.push("Once, in a terminal: start Claude and answer its first questions.".into());
+        next.push(format!("  Type:    {}", lean::root_trust_command(repo)));
+        next.push("  Leave:   /exit".into());
+        return Err(Halt::before_anything(
+            "setup has started nothing yet",
+            next.join("\n"),
+            same_command(instance),
+        ));
     }
     let named: Vec<&str> = folders.iter().rev().map(|(_, name)| *name).collect();
     next.push(format!(
@@ -1058,6 +1065,185 @@ fn trust_first(dir: &Path, choice: &Choice, instance: &str, person: bool) -> Res
         next.join("\n"),
         same_command(instance),
     ))
+}
+
+const PROJECT_FOLDER: &str = "your project's folder";
+
+/// The folders Claude is started in: the coordinator's own, when it has one, and last the
+/// project's checkout. None with no repository.
+fn claude_folders(dir: &Path, choice: &Choice) -> Vec<(PathBuf, &'static str)> {
+    let repo = match &choice.repo {
+        Some((_, checkout)) => Some(checkout.clone()),
+        None => fleet_config::registered(dir)
+            .unwrap_or_default()
+            .into_values()
+            .next(),
+    };
+    let Some(repo) = repo else { return Vec::new() };
+    let repo = setup::toplevel(&repo).unwrap_or(repo);
+    // A coordinator.cwd that cannot be used is refused where it is used.
+    let own = rotate::coordinator_folder(dir).ok().flatten();
+    let own = own.filter(|own| std::fs::canonicalize(&repo).ok().as_ref() != Some(own));
+    let own = own.map(|f| (f, "the folder the coordinator works in"));
+    own.into_iter().chain([(repo, PROJECT_FOLDER)]).collect()
+}
+
+/// The program of the coordinator that is up.
+async fn coordinator_program(ctx: &Ctx) -> Option<String> {
+    let state = state(ctx).await?;
+    let id = state.coordinator()?;
+    state.agents.get(id)?.kind.clone()
+}
+
+/// What this call was given, after the program's own name.
+fn typed_args() -> Vec<String> {
+    std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// This call for the person's agent to run next: every word it was given, so that no choice is
+/// lost, then what was found and the yes a new fleet cannot do without. A folder or file is
+/// named whole: the call may be run from elsewhere.
+fn next_command(typed: &[String], instance: &str, choice: &Choice) -> String {
+    let whole = |p: &str| {
+        let real = std::fs::canonicalize(p).or_else(|_| std::path::absolute(p));
+        real.map_or_else(|_| p.to_string(), |p| p.to_string_lossy().into_owned())
+    };
+    // By its name where `PATH` leads to this very program, else by its whole path.
+    let exe = own_program().ok().filter(|exe| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        setup::on(&path, "agent-fleet").as_ref() != Some(exe)
+    });
+    let mut words = vec![exe.map_or_else(
+        || "agent-fleet".to_string(),
+        |exe| exe.to_string_lossy().into_owned(),
+    )];
+    let given = |flag: &str| {
+        typed
+            .iter()
+            .any(|a| a == flag || a.strip_prefix(flag).is_some_and(|r| r.starts_with('=')))
+    };
+    if instance != DEFAULT_INSTANCE && !given("--instance") {
+        words.extend(["--instance".into(), instance.into()]);
+    }
+    let mut path_next = false;
+    for word in typed {
+        let paths = ["--checkout", "--token-file"];
+        words.push(match word.split_once('=') {
+            Some((flag, value)) if paths.contains(&flag) => format!("{flag}={}", whole(value)),
+            _ if path_next => whole(word),
+            _ => word.clone(),
+        });
+        path_next = paths.contains(&word.as_str());
+    }
+    if let Some((slug, checkout)) = &choice.repo {
+        if !given("--repo") {
+            words.extend(["--repo".into(), slug.clone()]);
+        }
+        if !given("--checkout") {
+            words.extend(["--checkout".into(), whole(&checkout.to_string_lossy())]);
+        }
+    }
+    if !given("--program") {
+        words.extend(["--program".into(), choice.program.into()]);
+    }
+    let yes = Agreed::WorkWithoutAsking.word();
+    let said = typed.windows(2).any(|w| w[0] == "--agreed" && w[1] == yes)
+        || typed.contains(&format!("--agreed={yes}"));
+    if !said {
+        words.extend(["--agreed".into(), yes.into()]);
+    }
+    let words: Vec<String> = words.iter().map(|w| sh_quote(w)).collect();
+    words.join(" ")
+}
+
+/// What a new fleet needs from its person before anything starts (#2227). `person` reads the
+/// output and is asked in place; anyone else is stopped once, with everything in it.
+#[allow(clippy::too_many_arguments)]
+fn before_a_new_fleet(
+    ctx: &Ctx,
+    dir: &Path,
+    answers: &mut Answers,
+    choice: &Choice,
+    kind: MuxKind,
+    session: &str,
+    gh: bool,
+    agents: &[Found],
+    person: bool,
+) -> Result<()> {
+    let data = &ctx.paths.dir;
+    let said =
+        |what| -> Result<bool> { Ok(answers.agreed.contains(&what) || run::said_yes(data, what)?) };
+    let chosen = said(Agreed::CoordinatorInT3Code)? || said(Agreed::CoordinatorInHerdr)?;
+    let offer = match chosen {
+        true => Offer::No,
+        false => chat::offer(kind, choice.program),
+    };
+    if person {
+        if let Some(question) = chat::question(offer) {
+            let yes = ask(question, "no")? == "yes";
+            answers.agreed.push(match yes {
+                true => Agreed::CoordinatorInT3Code,
+                false => Agreed::CoordinatorInHerdr,
+            });
+        }
+        return Ok(());
+    }
+    let unasked = !said(Agreed::WorkWithoutAsking)?;
+    let has_services = said(Agreed::Services)?;
+    let may_serve = !has_services && units::here() == UserServices::Here && lasting(kind).is_ok();
+    let claude = claude_setup(choice.program);
+    let folders = match claude {
+        true => claude_folders(dir, choice),
+        false => Vec::new(),
+    };
+    let trust: Vec<(&'static str, String)> = folders
+        .iter()
+        .filter(|(f, _)| lean::root_has_not_trusted(f))
+        .map(|(f, name)| {
+            let drawn = match *name {
+                PROJECT_FOLDER => "your folder",
+                own => own,
+            };
+            (drawn, lean::root_trust_command(f))
+        })
+        .collect();
+    let start = folders
+        .last()
+        .filter(|_| trust.is_empty() && lean::root_first_start_open())
+        .map(|(f, _)| lean::root_trust_command(f));
+    let open = unasked
+        || offer == Offer::Chat
+        || (answers.service && !has_services)
+        || !trust.is_empty()
+        || start.is_some();
+    if !open {
+        return Ok(());
+    }
+    let unasked = match unasked {
+        true => agents
+            .iter()
+            .filter_map(|a| Program::of(a.kind).map(|p| p.title))
+            .collect(),
+        false => Vec::new(),
+    };
+    let stop = chat::Stop {
+        unasked,
+        choice: (offer == Offer::Chat).then(|| herdr_command(session)),
+        closed: offer == Offer::Closed,
+        services: may_serve.then_some(match kind {
+            MuxKind::Tmux => "the hub, the host and tmux's server",
+            _ => "the hub and the host",
+        }),
+        test: !said(Agreed::TestTask)?,
+        gh,
+        trust,
+        start,
+        command: next_command(&typed_args(), &ctx.cli.instance, choice),
+    };
+    Err(Halt::asks(stop.said()))
 }
 
 fn choose(dir: &Path, answers: &Answers, agents: &[Found], person: bool) -> Result<Choice> {
@@ -1770,6 +1956,12 @@ async fn coordinator(
     let (session, socket) = (panes.session.clone(), panes.socket.clone());
     let socket = socket.as_deref();
     let up = async || state(ctx).await?.coordinator().map(str::to_string);
+    // Its chat said no: nothing is started beside it, and the run says what to do.
+    let here = ctx.host_name();
+    let refused = |s| crate::cli::coordinator_move::refused_here(&ctx.paths.dir, &s, &here);
+    if state(ctx).await.is_some_and(refused) {
+        return Err(chat::refused());
+    }
     // The seat before the list: a seated chat that is not listed is still the coordinator.
     if seat_holds_it(&ctx.paths.dir)? {
         let open = crate::seat::app_open();
@@ -2128,6 +2320,14 @@ async fn steps(
     journal: &mut Journal,
 ) -> Result<()> {
     let person = remote_board::person_reads();
+    let said = |what| answers.agreed.contains(&what);
+    if said(Agreed::CoordinatorInT3Code) && said(Agreed::CoordinatorInHerdr) {
+        return Err(Halt::failed(
+            "`coordinator-in-t3code` and `coordinator-in-herdr` were both said, and only one can \
+             be meant; nothing was changed",
+            "give one of them",
+        ));
+    }
     // Before anything starts: the file may name another multiplexer than the usual one.
     let kind = multiplexer_of(dir)?;
     let before = Made::load(&ctx.paths.dir)?;
@@ -2161,8 +2361,18 @@ async fn steps(
         ));
     }
     let running = !matches!(hub_says(ctx).await, HubSays::Down);
+    // Nothing of a fleet is here yet: only such a one is offered the chat, and stopped for a yes.
+    let new = !running
+        && before.panes.is_empty()
+        && fleet_config::registered(dir).unwrap_or_default().is_empty()
+        && matches!(crate::seat::read(&ctx.paths.dir), Read::Missing);
+    if new && answers.agreed.contains(&Agreed::Services) {
+        answers.service = true;
+    }
     if migrate::wanted(run::stands(&ctx.paths.dir)?, &answers, &before, running) {
         migrate::run(ctx, dir, kind, &answers, person).await?;
+        let coordinator = coordinator_program(ctx).await;
+        chat::say_later(&ctx.paths.dir, kind, coordinator.as_deref(), false);
         if answers.test {
             println!(
                 "{}",
@@ -2171,7 +2381,7 @@ async fn steps(
         }
         return Ok(());
     }
-    let services = wants_services(ctx, &mut answers, kind, &before, running, person)?;
+    let services = wants_services(ctx, &mut answers, kind, &before, running, person, new)?;
     let choice = choose(dir, &answers, &agents, person)?;
     // The session of this machine's coordinator, when the hub answers and knows one.
     let state = state(ctx).await;
@@ -2184,6 +2394,30 @@ async fn steps(
     let session = session_of(dir, &answers, &before, running, kind, &ctx.cli.instance);
     check_named(dir, answers.session.as_deref())?;
     check_session(ctx, kind, &session, &before).await?;
+    if new {
+        let gh = rest
+            .iter()
+            .any(|(program, line)| *program == "gh" && line.contains("login"));
+        before_a_new_fleet(
+            ctx,
+            dir,
+            &mut answers,
+            &choice,
+            kind,
+            &session,
+            gh,
+            &agents,
+            person,
+        )?;
+    } else {
+        // A fleet that runs is moved by its person alone, and no word here moves it.
+        if answers.agreed.contains(&Agreed::CoordinatorInT3Code)
+            && !run::said_yes(&ctx.paths.dir, Agreed::CoordinatorInT3Code)?
+        {
+            // Not written down: the end of the run says how the person moves it.
+            answers.agreed.retain(|a| *a != Agreed::CoordinatorInT3Code);
+        }
+    }
     let found: Vec<&str> = agents.iter().map(|a| a.kind).collect();
     std::fs::create_dir_all(&ctx.paths.dir)
         .with_context(|| format!("create {}", ctx.paths.dir.display()))?;
@@ -2258,6 +2492,7 @@ async fn steps(
     journal.doing = Step::CoordinatorUp;
     coordinator(ctx, dir, &mut panes, choice.program, person).await?;
     journal.reached(Step::CoordinatorUp)?;
+    let not_moved = chat::move_in(ctx).await?;
     let at_boot = match panes.services {
         Some(_) => Some(units::linger(&ctx.paths.dir, say)?),
         None => None,
@@ -2283,7 +2518,14 @@ async fn steps(
         "Workers run without asking: read {}/fleet.toml.",
         dir.display()
     );
-    println!("{}", named(after_restart(at_boot, kind)));
+    if chat::seated(&ctx.paths.dir) {
+        println!("{}\n\n{}", chat::SEATED, named(chat::IN_CHAT));
+    } else {
+        println!("{}", named(after_restart(at_boot, kind)));
+    }
+    let coordinator = coordinator_program(ctx).await;
+    let coordinator = coordinator.as_deref().unwrap_or(choice.program);
+    chat::say_later(&ctx.paths.dir, kind, Some(coordinator), not_moved);
     println!(
         "{}",
         named("`agent-fleet setup --remove` takes away what setup started.")
@@ -2799,6 +3041,59 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// A choice of `setup` that the next command would lose is one the person's agent does not
+    /// know it made (#2227).
+    #[test]
+    fn the_next_command_keeps_every_choice_setup_takes() {
+        // These are other commands: none of them comes to the stop.
+        const LEFT_OUT: [&str; 6] = ["guide", "check", "remove", "chat-skill", "help", "version"];
+        let cli = crate::cli::Cli::command();
+        let setup = cli.find_subcommand("setup").expect("setup");
+        let all = cli.get_arguments().chain(setup.get_arguments());
+        let choice = Choice {
+            program: "claude",
+            repo: Some(("o/r".into(), PathBuf::from("/nowhere/repo"))),
+            no_forge: false,
+        };
+        let mut seen = 0;
+        for arg in all {
+            let Some(long) = arg.get_long().filter(|l| !LEFT_OUT.contains(l)) else {
+                continue;
+            };
+            let mut typed = vec!["setup".to_string(), format!("--{long}")];
+            if arg.get_action().takes_values() {
+                typed.push("/nowhere/value".into());
+            }
+            let said = next_command(&typed, DEFAULT_INSTANCE, &choice);
+            assert!(
+                said.contains(&typed[1..].join(" ")),
+                "--{long} is lost: {said}"
+            );
+            seen += 1;
+        }
+        assert!(seen > 10, "{seen}");
+    }
+
+    #[test]
+    fn the_next_command_adds_what_was_found_once() {
+        let choice = Choice {
+            program: "claude",
+            repo: Some(("o/r".into(), PathBuf::from("/nowhere/repo"))),
+            no_forge: false,
+        };
+        let typed: Vec<String> = ["setup", "--agreed", "work-without-asking", "--repo=o/r"]
+            .map(String::from)
+            .into();
+        let said = next_command(&typed, "tea", &choice);
+        assert!(
+            said.ends_with(
+                "--instance tea setup --agreed work-without-asking '--repo=o/r' --checkout \
+                 /nowhere/repo --program claude"
+            ),
+            "{said}"
+        );
+    }
+
     use super::*;
 
     #[test]

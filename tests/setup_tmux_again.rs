@@ -28,6 +28,7 @@ fn an_untrusted_folder_stops_setup_before_anything_starts() {
         "setup has started nothing yet",
         &folder.display().to_string(),
         "&& claude\n",
+        "Trust your folder:  cd ",
     ] {
         assert!(said.contains(part), "no {part:?} in:\n{said}");
     }
@@ -41,11 +42,11 @@ fn an_untrusted_folder_stops_setup_before_anything_starts() {
 
     // The person answers, and the printed command is run as it stands, from elsewhere.
     let (_, again) = said
-        .split_once("Then run the same command again:\n")
+        .split_once("yes added to it:\n")
         .unwrap_or_else(|| panic!("{said}"));
     let trusted = serde_json::json!({ "projects": {
         folder.to_string_lossy(): { "hasTrustDialogAccepted": true }
-    }});
+    }, "hasCompletedOnboarding": true});
     std::fs::write(home.at("h/.claude.json"), trusted.to_string()).unwrap();
     let run = home
         .command("sh")

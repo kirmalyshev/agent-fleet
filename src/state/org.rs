@@ -510,6 +510,23 @@ impl State {
         held.is_some_and(|a| a.pane.as_deref() == Some(pane))
     }
 
+    /// Whether `host` says the chat of a move under way stopped before it took its place.
+    pub fn new_chat_refused_on(&self, host: &str) -> bool {
+        let said = Some(crate::state::AWAY_NEW_REFUSED);
+        self.hosts
+            .get(host)
+            .is_some_and(|h| h.away.as_deref() == said)
+    }
+
+    /// [`Self::new_chat_refused_on`] of any host, for a sender that cannot read the seat: not
+    /// where a coordinator is up, nor by a host that is no longer heard of.
+    pub fn new_chat_refused(&self, now: DateTime<Utc>) -> bool {
+        self.coordinator().is_none()
+            && self.hosts.iter().any(|(name, h)| {
+                now - h.ts < spawns::HOST_DOWN_AFTER && self.new_chat_refused_on(name)
+            })
+    }
+
     /// Why no root coordinator is started on `host`: one is up, or asked for, on another host
     /// that was heard of less than `HOST_DOWN_AFTER` before `now`, or never (#2494). One on
     /// `host` itself is left to what sees its panes: there a rotation, a return after a restart

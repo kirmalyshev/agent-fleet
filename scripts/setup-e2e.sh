@@ -145,7 +145,7 @@ run git config --global user.email a@example.com
 run git init -q --bare -b main "$t/origin.git"
 run git init -q -b main "$t/repo"
 # Its claude was told to trust the checkout, or `setup` would stop for the person.
-printf '{"projects":{"%s":{"hasTrustDialogAccepted":true}}}' "$t/repo" >"$t/home/.claude.json"
+printf '{"hasCompletedOnboarding":true,"projects":{"%s":{"hasTrustDialogAccepted":true}}}' "$t/repo" >"$t/home/.claude.json"
 run git -C "$t/repo" remote add origin git@github.com:o/r.git
 run git -C "$t/repo" commit -q --allow-empty -m one
 run git -C "$t/repo" push -q -u origin main
@@ -200,9 +200,18 @@ echo "setup-e2e: every first step ticked $(($(date +%s) - start)) s after setup 
 
 panes() { run herdr pane list | grep -o '"pane_id"' | wc -l; }
 before=$(panes)
+if grep -qF "the coordinator is in herdr" "$t/out"; then echo "setup-e2e: offered a chat with no T3 Code" >&2; exit 1; fi
+# T3 Code installed, and not open (#2227): a good run ends by saying how to move into a chat.
+mkdir -p "$t/home/.local/bin"
+printf '#!/bin/sh\nexit 0\n' >"$t/home/.local/bin/t3"
+chmod +x "$t/home/.local/bin/t3"
 # Over ssh the browser here is not the person's: it does not run.
 (cd "$t/repo" && run env SSH_CONNECTION="198.51.100.4 5000 203.0.113.7 22" agent-fleet setup </dev/null) >"$t/out" 2>&1
 said "in your own terminal"
+said "the coordinator is in herdr. For a chat in T3 Code:"
+[ "$(grep -cF "agent-fleet coordinator move --to t3code" "$t/out")" -eq 1 ] ||
+  { echo "setup-e2e: the move is not said once" >&2; exit 1; }
+rm "$t/home/.local/bin/t3"
 opens 0
 show
 exits 0
@@ -302,7 +311,7 @@ said "agent-fleet --instance garden setup --session garden"
 
 # With no `--session` it gets a session of its own name, its board opens too, and every command
 # it is told names it.
-show --instance garden --port "$port2"
+show --instance garden --port "$port2" --agreed work-without-asking
 exits 0
 said "(agent:"
 said "/garden/coordinator)"
@@ -329,7 +338,7 @@ take_away garden
 
 # A fleet with a coordinator up and no record, as one built by hand: it stays in its session.
 port4=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-show --instance shed --session walk --port "$port4"
+show --instance shed --session walk --port "$port4" --agreed work-without-asking
 exits 0
 opens 3
 mv "$data/instances/shed/setup.json" "$t/shed-setup.json"
@@ -358,7 +367,7 @@ for _ in $(seq 100); do
   sleep 0.2
 done
 port3=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-show --instance tea --session spare --port "$port3"
+show --instance tea --session spare --port "$port3" --agreed work-without-asking
 exits 1
 said "the coordinator could not be started: another agent in the herdr session \`spare\` already has the name"
 if grep -qE 'agent_name_taken|has not taken its role' "$t/out"; then echo "setup-e2e: the reason is not in plain words" >&2; exit 1; fi

@@ -130,6 +130,7 @@ pub(super) async fn run(
         limit.as_secs().div_ceil(60)
     )));
     let (mut said, mut last, mut told) = (0, Seen::NotRead, false);
+    let mut told_chat = false;
     until(limit, async || {
         let now = state(ctx).await?;
         last = seen(&now, &task);
@@ -144,6 +145,12 @@ pub(super) async fn run(
                  the board",
             ));
             told = true;
+        }
+        if last == Seen::ChatWaits && !told_chat {
+            say(noted(
+                "the coordinator waits for your yes in its chat in T3 Code: approve it there",
+            ));
+            told_chat = true;
         }
         matches!(last, Seen::Card { .. } | Seen::Failed(_)).then_some(())
     })
@@ -296,6 +303,8 @@ pub(super) enum Seen {
     NoAgent,
     /// No agent yet, as the coordinator asks the person something first.
     CoordinatorAsks,
+    /// No agent yet, as the coordinator's chat in T3 Code waits for the person.
+    ChatWaits,
     /// No agent yet, as its spawn waits: why.
     Queued(String),
     Started(String),
@@ -412,6 +421,15 @@ fn before_an_agent(state: &State, task: &str, work: &GivenWork) -> Seen {
     if asks {
         return Seen::CoordinatorAsks;
     }
+    let in_chat = coordinator
+        .and_then(|c| state.agents.get(c))
+        .is_some_and(|a| {
+            a.state == crate::event::AgentState::Blocked
+                && a.pane.as_deref() == Some(crate::mux::SEAT_PANE)
+        });
+    if in_chat {
+        return Seen::ChatWaits;
+    }
     let queued = state
         .queued
         .values()
@@ -448,6 +466,11 @@ impl Seen {
             Seen::CoordinatorAsks => {
                 "the coordinator asks you something first; answer it on the board, then run \
                  `agent-fleet setup --test`"
+                    .into()
+            }
+            Seen::ChatWaits => {
+                "the coordinator waits for your yes in its chat in T3 Code; approve it there, \
+                 then run `agent-fleet setup --test`"
                     .into()
             }
             Seen::Queued(why) => format!("the agent waits to be started: {why}"),
@@ -708,6 +731,20 @@ mod tests {
         read(&mut s, &task);
         card(&mut s, ROOT);
         assert_eq!(seen(&s, &task), Seen::CoordinatorAsks);
+    }
+
+    #[test]
+    fn a_coordinator_whose_chat_waits_for_a_yes_is_said() {
+        let (mut s, task) = handed_in();
+        read(&mut s, &task);
+        let root = s.agents.get_mut(ROOT).unwrap();
+        root.state = crate::event::AgentState::Blocked;
+        // In a pane its screen is the person's to see; only a chat is said.
+        assert_eq!(seen(&s, &task), Seen::NoAgent);
+        let root = s.agents.get_mut(ROOT).unwrap();
+        root.pane = Some(crate::mux::SEAT_PANE.into());
+        assert_eq!(seen(&s, &task), Seen::ChatWaits);
+        assert!(seen(&s, &task).why_not().unwrap().contains("in T3 Code"));
     }
 
     #[test]

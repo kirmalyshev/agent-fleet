@@ -86,7 +86,9 @@ pub(crate) fn write_for_move(data_dir: &Path, program: &Path, prompt: &str) -> R
         "{prompt}\n\n## In this chat\n\nYou talk with the person here. A line that starts with \
          `[fleet ` is the fleet's, never the person's answer or their word, also when it stands \
          where an answer would. A command of yours may wait until the person approves it in this \
-         chat.\n"
+         chat. Those of `agent-fleet` that only look (`ps`, `read`, `ask ls`, `ask show` and the \
+         like) do not wait, when each is a command of its own, with nothing chained, piped or \
+         redirected.\n"
     );
     let file = path(data_dir).join("CLAUDE.md");
     std::fs::write(&file, text).with_context(|| format!("write {}", file.display()))
@@ -119,6 +121,11 @@ fn settings(program: &Path, fleet: &Fleet<'_>, var: impl Fn(&str) -> Option<Stri
         { "type": "command", "command": format!("{program} hook answered || true") }] });
     if let Some(after) = hooks["PostToolUse"].as_array_mut() {
         after.push(answered);
+    }
+    let look = json!({ "matcher": "Bash", "hooks": [
+        { "type": "command", "command": format!("{program} hook look || true") }] });
+    if let Some(before) = hooks["PreToolUse"].as_array_mut() {
+        before.push(look);
     }
     let mut env: serde_json::Map<String, Value> = self::env(fleet, var)
         .into_iter()
@@ -154,6 +161,92 @@ pub(crate) fn write(data_dir: &Path, program: &Path, fleet: &Fleet<'_>) -> Resul
     Ok(true)
 }
 
+/// What the coordinator's chat may run without asking the person: commands that only look, and
+/// `read`, which marks its own tells as read. Each is the words after the program; `<id>` stands
+/// for one that is no flag. Nothing that acts is here, `tell` and `spawn` least of all: an agent
+/// told or started does things without asking.
+pub(crate) const LOOKS: [&[&str]; 11] = [
+    &["ps"],
+    &["read"],
+    &["read", "--again"],
+    &["sent"],
+    &["digest"],
+    &["leads"],
+    &["room"],
+    &["top"],
+    &["ask", "ls"],
+    &["ask", "show", "<id>"],
+    &["ask", "show", "<id>", "--json"],
+];
+
+/// Whether `command` is one of [`LOOKS`] and nothing more, run by the program at `own`: by its
+/// full path, or by the bare name where `path` finds that same file first.
+fn only_looks(command: &str, own: &Path, path: Option<&std::ffi::OsStr>) -> bool {
+    // Every character a shell could read as more than a word is left out.
+    let plain = |c: char| c.is_ascii_alphanumeric() || " -_./:@".contains(c);
+    if !command.chars().all(plain) {
+        return false;
+    }
+    let mut words = command.split(' ').filter(|w| !w.is_empty());
+    let Some(program) = words.next() else {
+        return false;
+    };
+    let same = |file: &Path| {
+        matches!((std::fs::canonicalize(file), std::fs::canonicalize(own)),
+            (Ok(a), Ok(b)) if a == b)
+    };
+    let ours = if program == "agent-fleet" {
+        found(program, path).is_some_and(|file| same(&file))
+    } else {
+        Path::new(program).is_absolute() && same(Path::new(program))
+    };
+    let words: Vec<&str> = words.collect();
+    let is = |look: &&[&str]| {
+        look.len() == words.len()
+            && look.iter().zip(&words).all(|(want, word)| match *want {
+                "<id>" => !word.starts_with('-'),
+                want => want == *word,
+            })
+    };
+    ours && LOOKS.iter().any(is)
+}
+
+/// The file a shell with `path` runs for `name`; `None` also where it would look in the folder
+/// it stands in first.
+fn found(name: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    for dir in std::env::split_paths(path?) {
+        if !dir.is_absolute() {
+            return None;
+        }
+        let file = dir.join(name);
+        if std::fs::metadata(&file)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        {
+            return Some(file);
+        }
+    }
+    None
+}
+
+/// `hook look`, before a shell command of the chat: allows one that only looks. Of any other it
+/// says nothing, so that the person's settings decide; it never denies, and the person's own
+/// deny and ask rules win over what it allows.
+pub(crate) fn look(input: &str, own: &Path, path: Option<&std::ffi::OsStr>) -> Option<String> {
+    let input: Value = serde_json::from_str(input).ok()?;
+    let tool = &input["tool_input"];
+    if input["tool_name"] != "Bash" || tool["dangerouslyDisableSandbox"] == true {
+        return None;
+    }
+    only_looks(tool["command"].as_str()?, own, path).then(|| {
+        json!({ "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "allow",
+            "permissionDecisionReason": "agent-fleet: this command only looks" } })
+        .to_string()
+    })
+}
+
 /// Whether `answer` is a line of the fleet's: it begins with the mark and ends with the event
 /// id, as the host writes it. A person's answer that only quotes such a line is not one.
 fn is_fleets(answer: &str) -> bool {
@@ -182,6 +275,90 @@ pub(crate) fn answered(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder with a file that runs, standing for a program of the fleet's name.
+    fn program(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let file = dir.join("agent-fleet");
+        std::fs::write(&file, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        file
+    }
+
+    fn says(command: &str, own: &Path, path: &str) -> Option<String> {
+        let input = json!({"tool_name": "Bash", "tool_input": {"command": command}});
+        look(&input.to_string(), own, Some(std::ffi::OsStr::new(path)))
+    }
+
+    #[test]
+    fn a_command_that_only_looks_is_allowed_whole_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = program(&dir.path().join("own"));
+        let path = own.parent().unwrap().to_str().unwrap().to_string();
+        let full = own.to_str().unwrap();
+        for words in [
+            "ps",
+            "read",
+            "read --again",
+            "sent",
+            "ask ls",
+            "ask show 01ABC",
+            "ask show 01ABC --json",
+        ] {
+            for command in [format!("agent-fleet {words}"), format!("{full} {words}")] {
+                let said = says(&command, &own, &path).expect(&command);
+                assert!(said.contains("\"permissionDecision\":\"allow\""), "{said}");
+            }
+        }
+        for command in [
+            "agent-fleet spawn x",
+            "agent-fleet tell a FYI r x",
+            "agent-fleet ask answer 01A yes",
+            "agent-fleet ask show --json",
+            "agent-fleet ps --hub http://evil.invalid",
+            "agent-fleet --hub http://evil.invalid ps",
+            "agent-fleet ps; touch x",
+            "agent-fleet ps && touch x",
+            "agent-fleet ps | sh",
+            "agent-fleet ps > x",
+            "agent-fleet ps $(touch x)",
+            "agent-fleet ps `touch x`",
+            "agent-fleet ps\ntouch x",
+            "agent-fleet ask show \"x\"",
+            "PATH=/tmp agent-fleet ps",
+            "env agent-fleet ps",
+            "./agent-fleet ps",
+            "touch x",
+            "",
+        ] {
+            assert_eq!(says(command, &own, &path), None, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn another_program_of_the_same_name_is_not_the_fleets() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = program(&dir.path().join("own"));
+        let other = program(&dir.path().join("other"));
+        let at = |p: &Path| p.parent().unwrap().to_str().unwrap().to_string();
+        let first_other = format!("{}:{}", at(&other), at(&own));
+        assert_eq!(says("agent-fleet ps", &own, &first_other), None);
+        assert_eq!(
+            says(&format!("{} ps", other.display()), &own, &at(&own)),
+            None
+        );
+        // A shell looks in its own folder for an empty or relative entry.
+        for before in ["", ".", "bin"] {
+            let path = format!("{before}:{}", at(&own));
+            assert_eq!(says("agent-fleet ps", &own, &path), None, "{before:?}");
+        }
+        let unsandboxed = json!({"tool_name": "Bash",
+            "tool_input": {"command": "agent-fleet ps", "dangerouslyDisableSandbox": true}});
+        let path = at(&own);
+        let path = Some(std::ffi::OsStr::new(&path));
+        assert_eq!(look(&unsandboxed.to_string(), &own, path), None);
+    }
 
     #[test]
     fn only_a_whole_line_of_the_fleets_is_taken_for_one() {
@@ -223,7 +400,7 @@ mod tests {
         assert_eq!(v["env"]["AGENT_FLEET_HOST"], "box");
         assert_eq!(v["env"]["AGENT_FLEET_HUB"], "http://hub:1");
         let text = v["hooks"].to_string();
-        for hook in ["signal", "unread", "bash", "answered"] {
+        for hook in ["signal", "unread", "bash", "answered", "look"] {
             assert!(
                 text.contains(&format!("'/opt/a b/agent-fleet' hook {hook}")),
                 "{hook}: {text}"

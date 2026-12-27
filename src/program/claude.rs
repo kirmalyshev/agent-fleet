@@ -17,6 +17,7 @@ mod sessions;
 
 pub(super) const CLAUDE: Program = Program {
     kind: "claude",
+    title: "Claude Code",
     process: "claude",
     offered: Offer::Rules,
     queues_input: true,

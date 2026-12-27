@@ -1644,7 +1644,9 @@ Without the tick, red or conflicting PRs wake nobody, no `CHECKS` is sent and `p
 refreshed. `doctor` only reports it; `--apply` installs no scheduler.
 
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
-role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
+role to a fresh session in the same herdr pane under the same name. A coordinator that sits in a
+chat in T3 Code is not rotated: for a fresh chat, in a terminal, `agent-fleet coordinator move
+--to herdr`, and once that is done `agent-fleet coordinator move --to t3code`. When the machine's fleet.toml
 sets `[coordinator] rotate_at_tokens` (default 150000), the host watches the context size the
 claude statusline hook reports and tells the coordinator to rotate once it crosses the threshold.
 It also tells it after 3 automatic compactions in one session, once its turn is over. The
@@ -1738,17 +1740,31 @@ agent-fleet coordinator move --to t3code   # asks for a yes
 agent-fleet coordinator move --to herdr    # the way back
 ```
 
+`agent-fleet setup` offers the same to a new fleet on herdr, when the coordinator is Claude and
+the app is open: `--agreed coordinator-in-t3code`, or `coordinator-in-herdr` for no. A person at
+a terminal is asked; a program that runs setup gets the question to show them, and nothing is
+started until it runs setup again with one of the two. It moves the
+coordinator once, after the fleet is up; a fleet that already runs is moved by the command above
+alone.
+
 **The chat asks you before it runs a command or changes a file** (T3 Code calls this Supervised),
 and waits for your answer, also while you are away. Right after the move, approve the commands of
 `agent-fleet`, which stand there with the program's whole path (`/…/agent-fleet coordinator
 claim …`): it is taking its place; unanswered for 30 minutes, the coordinator goes
-back to herdr.
+back to herdr. Commands of `agent-fleet` that only look (`ps`, `read`, `sent`, `digest`, `leads`,
+`room`, `top`, `ask ls`, `ask show`) then run without asking, each on its own; `read` marks the
+chat's own tells as read. Your deny and ask rules still hold over them.
 To be asked less, allow `agent-fleet` in your own Claude settings (`"permissions": {"allow":
 ["Bash(agent-fleet:*)"]}` in `~/.claude/settings.json`; such a rule covers commands written
 `agent-fleet`, not with a whole path; the fleet does not write it. Such a rule holds for every
 Claude of yours, not only this chat, and lets each start agents, which ask nothing), or pick Full
 access in the chat, where it runs any command without asking. For the one launch of the chat the
 fleet may act in your T3 Code; it ends that right after.
+
+While the chat waits for you, a `tell` to the coordinator says so to its sender, and `doctor`, `ps`
+and the board say it: at once while the new chat has not yet taken its place, after ten minutes
+later on. If a message stays queued in the chat (T3 Code keeps it through a restart of the app),
+the fleet sends nothing behind it and asks you to send or delete it.
 
 Then pin the chat in T3 Code. The way back waits for the chat to be at rest; after it, archive the
 chat, which still believes it is the coordinator. While the app is closed nobody hands

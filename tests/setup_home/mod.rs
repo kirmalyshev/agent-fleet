@@ -117,6 +117,8 @@ impl Home {
                 "claude",
                 "--port",
                 &self.port.to_string(),
+                "--agreed",
+                "work-without-asking",
             ])
             .args(more)
             .stdout(Stdio::piped())
@@ -215,7 +217,7 @@ pub fn tmux_machine() -> Option<Home> {
     // Its claude was told to trust the checkout, or `setup` would stop for the person.
     let trusted = serde_json::json!({ "projects": {
         repo.canonicalize().unwrap().to_string_lossy(): { "hasTrustDialogAccepted": true }
-    }});
+    }, "hasCompletedOnboarding": true});
     std::fs::write(home.at("h/.claude.json"), trusted.to_string()).unwrap();
     git(&repo, &["init", "-q"]);
     git(

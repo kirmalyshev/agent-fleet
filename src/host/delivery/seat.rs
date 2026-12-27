@@ -63,6 +63,7 @@ impl Host {
         let why = match self.cfg.mux.question(pane).await {
             Question::Clear => None,
             Question::Open => Some("its chat has an open question"),
+            Question::Queued => Some("its chat holds a queued message, or does not show its queue"),
             Question::Unread => Some("its chat is not proved idle"),
         };
         // Its messages, read before anything is sent.
@@ -214,6 +215,11 @@ mod tests {
             let (listed, mut read) = now.lock().unwrap().clone();
             let text = std::fs::read_to_string(&lines).unwrap_or_default();
             Some(match tool {
+                // The stub's read carries what is queued; T3 Code says it here alone.
+                "t3_queue" if read["no_queue"] == true => json!({}),
+                "t3_queue" => {
+                    json!({"items": read["queue"].as_array().cloned().unwrap_or_default()})
+                }
                 "t3_thread_list" => {
                     let mut t = listed;
                     t["threadId"] = "mcp:chat".into();
@@ -412,6 +418,159 @@ mod tests {
         assert!(
             lines[0].contains("agent-fleet --instance i read"),
             "{lines:?}"
+        );
+        looping.abort();
+    }
+
+    /// Before the claim the new chat is listed nowhere, so its request is said from the hook
+    /// that ran in it, and at once.
+    #[tokio::test]
+    async fn a_new_chat_that_asks_before_its_claim_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listed, _) = idle();
+        let open = (
+            listed,
+            json!({"status": "running", "pendingRequestCount": 1}),
+        );
+        let (host, says) = seated(dir.path(), open, "").await;
+        let file = crate::seat::path(dir.path());
+        let seat = std::fs::read_to_string(&file).unwrap();
+        let mut seat: Value = serde_json::from_str(&seat).unwrap();
+        seat["state"] = "starting".into();
+        seat["word"] = "w".into();
+        seat.as_object_mut().unwrap().remove("thread");
+        std::fs::write(&file, seat.to_string()).unwrap();
+        host.inventory().await.unwrap();
+        assert_eq!(host.cfg.mux.coordinator_away(), None, "no hook has run yet");
+        std::fs::write(
+            dir.path().join("coordinator-hook.json"),
+            r#"{"attempt":"a","thread":"mcp:chat"}"#,
+        )
+        .unwrap();
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::NewChat)
+        );
+        // Refused: at rest, nothing open, no claim.
+        *says.lock().unwrap() = idle();
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::NewRefused)
+        );
+        // `go on`: it asks again.
+        let (listed, _) = idle();
+        *says.lock().unwrap() = (
+            listed,
+            json!({"status": "running", "pendingRequestCount": 1}),
+        );
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::NewChat)
+        );
+        // Its turn failed before anything ran: no hook, only the host's note of the launch.
+        std::fs::remove_file(dir.path().join("coordinator-hook.json")).unwrap();
+        crate::seat::launched(dir.path(), "a", "mcp:chat").unwrap();
+        let (listed, mut read) = idle();
+        read["thread"]["status"] = "failed".into();
+        *says.lock().unwrap() = (listed, read);
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::NewRefused)
+        );
+        // It claimed: at rest until the host seats it, and nothing was refused.
+        std::fs::write(
+            dir.path().join("coordinator-claim.json"),
+            r#"{"attempt":"a","thread":"mcp:chat"}"#,
+        )
+        .unwrap();
+        *says.lock().unwrap() = idle();
+        host.inventory().await.unwrap();
+        assert_eq!(host.cfg.mux.coordinator_away(), None);
+    }
+
+    /// T3 Code keeps a line it queued through a restart of the app and runs it with the next
+    /// send: while it is queued nothing is sent, and once it runs it is not sent again.
+    #[tokio::test]
+    async fn a_line_t3_code_holds_queued_is_not_sent_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let rest = json!({"status": "cancelled", "waitingForInput": false});
+        let read = json!({"status": "cancelled", "pendingRequestCount": 0,
+            "queue": [{"text": "x"}],
+            "recentRuns": [{"ordinal": 8, "status": "cancelled"}]});
+        let (host, says) = seated(dir.path(), (rest, read), "").await;
+        send_tells(&host, &["OK"]);
+        let id = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .id;
+        let looping = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((sent(dir.path()).len(), delivered(&host)), (0, 0));
+        // T3 Code ran it: the chat's messages show the line.
+        std::fs::write(dir.path().join("sent"), format!("[fleet x] y (ack {id})\n")).unwrap();
+        *says.lock().unwrap() = idle();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        host.inventory().await.unwrap();
+        host.wake.notify_one();
+        assert!(until(|| delivered(&host) == 1).await, "{:?}", types(&host));
+        assert_eq!(sent(dir.path()).len(), 1);
+        looping.abort();
+    }
+
+    /// The warning of a queued message ends when the person sends it or the chat is at work,
+    /// also with no tell due, so that nothing asks whether the chat takes a line.
+    #[tokio::test]
+    async fn what_is_said_of_a_queued_message_ends_without_a_tell_that_is_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let queued = |status: &str| {
+            (
+                json!({"status": status, "waitingForInput": false}),
+                json!({"status": status, "pendingRequestCount": 0,
+                    "queue": [{"text": "x"}]}),
+            )
+        };
+        let (host, says) = seated(dir.path(), queued("cancelled"), "").await;
+        host.cfg.mux.set_away_after(Duration::ZERO);
+        for after in [idle(), queued("running")] {
+            *says.lock().unwrap() = queued("cancelled");
+            host.cfg.mux.question(crate::mux::SEAT_PANE).await;
+            host.inventory().await.unwrap();
+            assert_eq!(
+                host.cfg.mux.coordinator_away(),
+                Some(crate::mux::Away::Queued)
+            );
+            *says.lock().unwrap() = after;
+            host.inventory().await.unwrap();
+            assert_eq!(host.cfg.mux.coordinator_away(), None);
+        }
+    }
+
+    /// A T3 Code that shows no queue gets no tell, and that is said.
+    #[tokio::test]
+    async fn a_chat_whose_queue_cannot_be_read_gets_nothing_and_it_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listed, mut read) = idle();
+        read["no_queue"] = true.into();
+        let (host, _) = seated(dir.path(), (listed, read), "").await;
+        host.cfg.mux.set_away_after(Duration::ZERO);
+        send_tells(&host, &["OK"]);
+        let looping = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((sent(dir.path()).len(), delivered(&host)), (0, 0));
+        assert_eq!(
+            host.cfg.mux.coordinator_away(),
+            Some(crate::mux::Away::Queued)
         );
         looping.abort();
     }

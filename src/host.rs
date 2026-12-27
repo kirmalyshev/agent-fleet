@@ -1059,6 +1059,9 @@ impl Host {
                 crate::mux::Away::Silent => crate::state::AWAY,
                 crate::mux::Away::Refused => crate::state::AWAY_REFUSED,
                 crate::mux::Away::Question => crate::state::AWAY_QUESTION,
+                crate::mux::Away::NewChat => crate::state::AWAY_NEW_CHAT,
+                crate::mux::Away::NewRefused => crate::state::AWAY_NEW_REFUSED,
+                crate::mux::Away::Queued => crate::state::AWAY_QUEUED,
                 crate::mux::Away::NoCommand => crate::state::AWAY_NO_T3,
             };
             recent.push(crate::event::HostError {
@@ -1410,7 +1413,10 @@ impl Host {
         let mut files_pruned: Option<Instant> = None;
         loop {
             *self.health_step.lock().unwrap() = "waiting for its tick";
-            tick.tick().await;
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = self.moving.report_now.notified() => {}
+            }
             self.files_tick(&mut files_pruned).await;
             *self.health_step.lock().unwrap() = "sampling the disk";
             match rustix::fs::statvfs(&worktree_volume) {

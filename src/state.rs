@@ -551,7 +551,22 @@ pub const NO_START: &str = "no agent can start here: ";
 pub const AWAY_KIND: &str = "away";
 pub const AWAY: &str = "T3 Code is not open: nobody hands out work; open T3 Code";
 /// The words where a question in the chat stays open.
-pub const AWAY_QUESTION: &str = "the coordinator waits for your answer in T3 Code";
+pub const AWAY_QUESTION: &str =
+    "the coordinator waits for your answer or your yes in its chat in T3 Code";
+/// The words while the chat a move started asks before it has taken the role.
+pub const AWAY_NEW_CHAT: &str = "the new coordinator waits for your yes in T3 Code: open the \
+    chat `coordinator` and approve what it asks";
+/// The words where the chat a move started rests with nothing open and no claim: its first
+/// request was refused, or its turn or command failed. The move waits for a person until
+/// [`crate::seat_move::CLAIM_LIMIT`].
+pub const AWAY_NEW_REFUSED: &str = "the coordinator has no place yet: the new chat stopped \
+    before it took it. Its first request was refused, or something failed: the chat shows which. \
+    To go on in T3 Code, write in that chat: go on. To have it in herdr: \
+    `agent-fleet coordinator move --to herdr`";
+/// The words where a message stays queued in the chat, or its queue cannot be read.
+pub const AWAY_QUEUED: &str = "tells cannot reach the coordinator: a message waits unsent in its \
+    chat in T3 Code (send or delete it there), or T3 Code does not show the chat's queue (update \
+    T3 Code)";
 /// The words where nothing can be sent to the chat.
 pub const AWAY_NO_T3: &str = "tells cannot reach the coordinator: the `t3` program is not found \
     on this machine; install T3 Code's command line";

@@ -100,11 +100,12 @@ case $(run agent-fleet --version) in
   show --program claude --port "$port"
   exits 1
   said "setup has started nothing yet"
-  said "tell Claude that you trust"
+  grep -qE "tell Claude that you trust|Trust your project|Trust your folder" "$t/out" ||
+    { echo "setup-tmux: the stop does not ask for the folder's trust" >&2; exit 1; }
   ;;
 esac
 # The person says yes, as that claude would write it down.
-printf '{"projects":{"%s":{"hasTrustDialogAccepted":true}}}' "$t/repo" >"$t/home/.claude.json"
+printf '{"hasCompletedOnboarding":true,"projects":{"%s":{"hasTrustDialogAccepted":true}}}' "$t/repo" >"$t/home/.claude.json"
 
 # Everything there is before setup, to tell at the end what it left. Not counted: what it says it
 # keeps, the checkout's git data, the history of the person's own shell, and `gh`'s own state: a
@@ -117,7 +118,7 @@ files() {
 }
 files >"$t/before"
 start=$(date +%s)
-show --program claude --port "$port"
+show --program claude --port "$port" --agreed work-without-asking
 exits 0
 said "the coordinator is up"
 said "the coordinator runs on the model \`opus\`"

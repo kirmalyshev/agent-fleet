@@ -2898,6 +2898,17 @@ session's id is in the data dir until then, so a host that died ends it when it 
 token ends by itself 5 min after it was made. **No call of the fleet changes a chat's mode or
 answers a request for permission**, with that token or any other.
 
+**What runs without a request.** The chat's folder has a `PreToolUse` hook on `Bash`,
+`hook look`, which answers `allow` or nothing, before any request exists. It allows a command only
+when the whole of it is the fleet's program (its full path, or `agent-fleet` where `PATH` finds
+that same file first; never through a relative entry of `PATH`) followed by exactly `ps`, `read`,
+`read --again`, `sent`, `digest`, `leads`, `room`, `top`, `ask ls`, `ask show <id>` or
+`ask show <id> --json`, in letters, digits, spaces and `-_./:@` alone. `read` is the one that
+writes: `msg.read` for the chat's own tells. Nothing is allowed with the sandbox turned off, in
+another chat, or in a shell with a pane's mark. The person's deny and ask rules win over the
+hook. The `PATH` searched for the bare name is the one the hook was given: the chat's shell may have
+another after the person's shell settings. What a shell alias or function named `agent-fleet` does is not seen.
+
 `/exit` is typed only to the agent `coordinator` in the noted pane, at rest with an empty prompt
 line. The host notes the multiplexer's server beside each pane: a pane is closed or an agent
 named only while that server answers, or the pane still carries the name; else it is left open and
@@ -2925,6 +2936,30 @@ it. A question that opens between the look and the send is answered by the line;
 (`PostToolUse` of `AskUserQuestion`) sees an answer that is a whole line of the fleet's (it
 begins with `[fleet ` and ends with the event id) and tells the chat it is not the person's. The
 host's report says, as for `away`, a question open for ten minutes and a `t3` it does not find.
+
+**The waiting is seen.** A chat that asks for a yes is `blocked`, as one at a question. A `tell`
+to it prints that the coordinator waits for the person's answer or yes, and after ten minutes the
+host's report says so (`doctor`, `ps`, the board). Before the new chat has claimed, it is in no
+listing: the host finds it by the hook that ran in it and says its request at once, and a `tell
+coordinator` is refused with the same words. `setup`'s last test says it too.
+
+**A new chat that stopped before its place.** One that rests with nothing open and no claim had
+its first request refused, or its turn or command failed. After 20 s of that the host says so in the move's log and
+as the coordinator's absence: the running `move` or `setup` ends with those words (exit 1), and
+`ps`, `doctor`, the board and a `tell coordinator` say them. A second `setup` or `move --to
+t3code` says them too and starts nothing. The seat stays `starting` up to the claim's 30 minutes:
+writing `go on` in the chat makes it claim again, and `move --to herdr` takes the coordinator
+back. The host reports at once when this begins and ends. `setup` and `move` believe it only of
+their own computer's host while the seat file says `starting`; a `tell` only of a host heard of
+lately, with no coordinator up.
+
+**A line T3 Code queued.** A send into a chat with an open request answers `Queued.`; the line
+runs when the turn ends. After a restart of the app it stays queued while the chat is at rest, and
+runs beside whatever is sent next (seen on 0.1.17). So a chat whose `t3_queue` `list` holds
+anything, or cannot be read, is not proved idle (`recentRuns` of a read holds the newest run
+alone): nothing is sent, the line is found in the
+messages once it runs, and after ten minutes the report asks the person to send or delete it. The
+host does not touch the queue: its token reads only.
 
 `agent-fleet hook mail` is a `PostToolUse` hook (every tool) for Claude Code and Devin CLI: it
 takes the doorbells in its own mailbox and prints them as

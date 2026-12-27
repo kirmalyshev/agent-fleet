@@ -28,9 +28,27 @@ pub(super) struct Halt {
     what: String,
     next: String,
     then: Then,
+    /// The whole of what is said, when it is not the three parts.
+    whole: Option<String>,
 }
 
 impl Halt {
+    /// A failure said as it stands: `said` names what to do, and nothing is added to it.
+    pub(super) fn told(what: &str, said: String) -> anyhow::Error {
+        anyhow::Error::new(Halt {
+            person: true,
+            what: what.into(),
+            next: String::new(),
+            then: Then::Nothing,
+            whole: Some(said),
+        })
+    }
+
+    /// The one stop before a new fleet: what needs the person, said as it stands.
+    pub(super) fn asks(said: String) -> anyhow::Error {
+        Self::told("setup waits for the person", said)
+    }
+
     pub(super) fn failed(what: impl Into<String>, next: impl Into<String>) -> anyhow::Error {
         Self::of(false, what, next)
     }
@@ -46,6 +64,7 @@ impl Halt {
             what: what.into(),
             next: next.into(),
             then: Then::Nothing,
+            whole: None,
         })
     }
 
@@ -60,6 +79,7 @@ impl Halt {
             what: what.into(),
             next: next.into(),
             then: Then::Run(again.to_string()),
+            whole: None,
         })
     }
 
@@ -74,6 +94,7 @@ impl Halt {
             what: what.into(),
             next: next.into(),
             then: Then::Run(again),
+            whole: None,
         })
     }
 
@@ -83,6 +104,7 @@ impl Halt {
             what: what.into(),
             next: next.into(),
             then: Then::Setup,
+            whole: None,
         })
     }
 }
@@ -200,6 +222,7 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
                can help"
             .into(),
         then: Then::Setup,
+        whole: None,
     });
     let token_file = ctx.cli.token_file.clone();
     let token = std::fs::read_to_string(token_file.unwrap_or_else(|| ctx.paths.token()));
@@ -210,6 +233,10 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
     };
     if let Some(Err(e)) = journal.map(|j| j.stopped(halt.person, &clean(halt.what.clone()))) {
         eprintln!("setup could not write down that it stopped: {e:#}");
+    }
+    if let Some(said) = &halt.whole {
+        print!("{}", named(&clean(said.clone())));
+        return;
     }
     let here = match look_at_fleet(ctx, dir).await {
         Ok(fleet) => here(dir, &fleet, &Ended::look(&ctx.paths.dir)),
@@ -278,6 +305,7 @@ mod tests {
             what: "w".into(),
             next: "run `agent-fleet setup --remove` first".into(),
             then: Then::Setup,
+            whole: None,
         };
         let said = render(&halt, &[]);
         let tea = in_fleet(&said, "tea");
@@ -298,6 +326,7 @@ mod tests {
     fn a_stop_has_three_parts_and_says_who_is_next() {
         let halt = |person| Halt {
             then: Then::Setup,
+            whole: None,
             person,
             what: "w".into(),
             next: "n1\nn2".into(),
