@@ -98,6 +98,48 @@ impl Handed {
     }
 }
 
+/// How far back from its end a turn's prompt is looked for. A turn that wrote more rings its
+/// tell again.
+const TURN_TAIL: u64 = 16 << 20;
+
+/// Whether the transcript entry `e` opens a turn: a `user` entry of the session itself that is
+/// neither a tool's result nor the harness's own note mid-turn (`isMeta`), which unlike a
+/// scheduled prompt has no source. A compaction's summary and an interrupt's marker count.
+pub(crate) fn is_prompt(e: &Value) -> bool {
+    e["type"] == "user"
+        && e["isSidechain"] != true
+        && (e["isMeta"] != true || e["promptSource"].is_string())
+        && !e["message"]["content"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|b| b["type"] == "tool_result"))
+}
+
+/// The tell that is the prompt of the turn `transcript`, Claude Code's, is at the end of
+/// (#2160): the newest `is_prompt` entry is that tell's doorbell line. A line queued behind a
+/// running turn is an attachment, not such an entry; after a compaction or an interrupt the
+/// newest one is theirs, so there is none.
+pub fn prompted(transcript: &Path) -> Option<String> {
+    let from = length(transcript)?.saturating_sub(TURN_TAIL);
+    for line in tail(transcript, from).lines().rev() {
+        if !line.contains("\"user\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if !is_prompt(&v) {
+            continue;
+        }
+        let content = &v["message"]["content"];
+        let text = content.as_str().or_else(|| {
+            let blocks = content.as_array()?;
+            blocks.iter().find_map(|b| b["text"].as_str())
+        })?;
+        return crate::tell::doorbell_id(text).map(str::to_string);
+    }
+    None
+}
+
 /// The tells kept in `file`; none when it is missing or unreadable.
 pub fn load(file: &Path) -> Vec<Handed> {
     std::fs::read(file)
@@ -282,5 +324,96 @@ pub(crate) mod tests {
         save(&file, &[]).unwrap();
         assert!(!file.exists() && load(&file).is_empty());
         save(&file, &[]).unwrap();
+    }
+
+    /// A `user` entry as Claude Code writes a prompt, with `extra` fields of the entry.
+    pub(crate) fn user(content: Value, extra: Value) -> String {
+        let mut v = serde_json::json!({ "type": "user", "isSidechain": false,
+            "message": { "role": "user", "content": content } });
+        for (k, x) in extra.as_object().into_iter().flatten() {
+            v[k] = x.clone();
+        }
+        format!("{v}\n")
+    }
+
+    /// A line typed while a turn ran.
+    pub(crate) fn queued(text: &str) -> String {
+        let v = serde_json::json!({ "type": "attachment", "isSidechain": false,
+            "attachment": { "type": "queued_command", "commandMode": "prompt", "prompt": text } });
+        format!("{v}\n")
+    }
+
+    #[test]
+    fn only_the_doorbell_that_started_the_turn_is_its_prompt() {
+        use serde_json::json;
+        let bell = |id: &str| format!("[fleet a→b] GO r#1: do it (ack {id})");
+        let typed = user(json!(bell("01A")), json!({}));
+        let result = user(
+            json!([{ "type": "tool_result", "content": "x" }]),
+            json!({}),
+        );
+        let feedback = user(json!("Stop hook feedback"), json!({ "isMeta": true }));
+        let summary = user(
+            json!("This session is being continued"),
+            json!({ "isCompactSummary": true }),
+        );
+        let interrupt = user(
+            json!([{ "type": "text", "text": "[Request interrupted by user]" }]),
+            json!({}),
+        );
+        let answer = assistant("noted");
+        for (what, text, want) in [
+            ("answered in words", typed.clone() + &answer, Some("01A")),
+            (
+                "after tool calls and the harness's own lines",
+                typed.clone() + &result + &feedback + &answer,
+                Some("01A"),
+            ),
+            (
+                "one taken, one queued behind it",
+                typed.clone() + &queued(&bell("01B")) + &answer,
+                Some("01A"),
+            ),
+            ("queued only", answer.clone() + &queued(&bell("01B")), None),
+            (
+                "a person's prompt since",
+                typed.clone() + &user(json!("hi"), json!({})) + &answer,
+                None,
+            ),
+            (
+                "a long one, wrapped as a paste",
+                user(
+                    json!(format!(
+                        "\n\n<pasted_content id=\"9f\">\n{}\n</pasted_content id=\"9f\">",
+                        bell("01A")
+                    )),
+                    json!({}),
+                ) + &answer,
+                Some("01A"),
+            ),
+            (
+                "a scheduled prompt since",
+                typed.clone()
+                    + &user(
+                        json!("check"),
+                        json!({ "isMeta": true, "promptSource": "system" }),
+                    )
+                    + &answer,
+                None,
+            ),
+            ("compacted", typed.clone() + &summary + &answer, None),
+            ("interrupted", typed.clone() + &interrupt + &answer, None),
+            (
+                "a subagent's prompt is not the turn's",
+                answer.clone() + &user(json!(bell("01C")), json!({ "isSidechain": true })),
+                None,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("t.jsonl");
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(prompted(&file).as_deref(), want, "{what}");
+        }
+        assert_eq!(prompted(Path::new("")), None, "no transcript");
     }
 }

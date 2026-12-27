@@ -5,6 +5,91 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
+/// What a log line says of a text it must not hold (#2272): a message, a screen, a reply.
+pub(crate) fn unlogged(s: &str) -> String {
+    format!("{} bytes not logged", s.len())
+}
+
+/// Another program's words for an error of ours (#2272): a person must still see why it refused.
+/// What they quote is left out, they stay on one line, and they are cut at 200 characters. Words
+/// that give back what was `sent` (its first 20 characters, or all of a shorter text) are left
+/// out whole.
+pub(crate) fn foreign(said: &str, sent: &[&str]) -> String {
+    let echoes = |text: &&str| {
+        let start: String = text.chars().take(20).collect();
+        // As it is, and as a JSON answer spells it.
+        let spelled = serde_json::to_string(&start).unwrap_or_default();
+        !start.trim().is_empty()
+            && (said.contains(&start) || said.contains(&spelled[1..spelled.len() - 1]))
+    };
+    if sent.iter().any(echoes) {
+        return unlogged(said);
+    }
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    without_quoted(said)
+        .chars()
+        .map(|c| if breaks(c) { ' ' } else { c })
+        .take(200)
+        .collect()
+}
+
+/// `s` with what it quotes replaced by its length (#2272): serde and the hub's refusals put a
+/// value they were given between quotes or backticks, and their own words around it. A `'` opens
+/// a quote only at the start of a word, so an apostrophe does not.
+pub(crate) fn without_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.char_indices().peekable();
+    let mut before = None;
+    while let Some((at, c)) = chars.next() {
+        out.push(c);
+        let opens =
+            c == '"' || c == '`' || (c == '\'' && before.is_none_or(|b| b == ' ' || b == '('));
+        before = Some(c);
+        if !opens {
+            continue;
+        }
+        let start = at + c.len_utf8();
+        let mut end = None;
+        while let Some((i, d)) = chars.next() {
+            if d == '\\' && c == '"' {
+                chars.next();
+            } else if d == c && (c != '\'' || !chars.peek().is_some_and(|n| n.1.is_alphanumeric()))
+            {
+                end = Some(i);
+                break;
+            }
+        }
+        // A quote that never closes hides the rest.
+        out.push_str(&format!("<{} bytes>", end.unwrap_or(s.len()) - start));
+        if end.is_some() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `s` without the user and password of any URL in it: what git and others quote may carry a
+/// token there.
+pub(crate) fn without_userinfo(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let end = tail
+            .find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>'))
+            .unwrap_or(tail.len());
+        match tail[..end].rfind('@') {
+            Some(user) => {
+                out.push_str("***");
+                rest = &tail[user..];
+            }
+            None => rest = tail,
+        }
+    }
+    out + rest
+}
+
 /// `a` as one shell word.
 pub(crate) fn sh_quote(a: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c);
@@ -100,6 +185,69 @@ pub const VERSION: &str = env!("AGENT_FLEET_VERSION_NAME");
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn another_programs_words_stay_on_one_line_and_give_nothing_back() {
+        assert_eq!(
+            foreign("no such tool\nagent-fleet host: forged\u{1b}[2J", &[]),
+            "no such tool agent-fleet host: forged [2J"
+        );
+        let sent = ["the secret is hunter2, keep it"];
+        for said in [
+            r#"bad argument "the secret is hunter2, keep it""#,
+            "bad argument the secret is hunter2, ke... (cut)",
+        ] {
+            assert_eq!(foreign(said, &sent), unlogged(said));
+        }
+        // As a JSON body spells a line break, and all of a text shorter than 20 characters.
+        let said = r#"{"text":"one\ntwo"}"#;
+        assert_eq!(foreign(said, &["one\ntwo"]), unlogged(said));
+        assert_eq!(foreign("got y7 here", &["y7"]), unlogged("got y7 here"));
+        // An enter or nothing sent hides nothing.
+        assert_eq!(foreign("pane is gone", &["\r", ""]), "pane is gone");
+        assert_eq!(foreign(&"é".repeat(300), &sent), "é".repeat(200));
+    }
+
+    #[test]
+    fn a_log_line_keeps_no_quoted_value() {
+        for (said, want) in [
+            (
+                "unknown field `ghp_x`, expected `id`",
+                "unknown field `<5 bytes>`, expected `<2 bytes>`",
+            ),
+            (
+                r#"invalid type: string "a \"b\" c", expected u32"#,
+                r#"invalid type: string "<9 bytes>", expected u32"#,
+            ),
+            ("x's host 'it's' is up", "x's host '<4 bytes>' is up"),
+            ("#1 already tracks o/r#2", "#1 already tracks o/r#2"),
+            ("missing field `open", "missing field `<4 bytes>"),
+        ] {
+            assert_eq!(without_quoted(said), want);
+        }
+    }
+
+    #[test]
+    fn a_log_line_keeps_no_text_and_no_credentials() {
+        assert_eq!(unlogged("a secret"), "8 bytes not logged");
+        for (said, want) in [
+            (
+                "https://u:ghp_x@host/o/r.git: 403",
+                "https://***@host/o/r.git: 403",
+            ),
+            (
+                "see 'https://tok@host' and ssh://git@h/r",
+                "see 'https://***@host' and ssh://***@h/r",
+            ),
+            (
+                "https://host/a@b and a@b.org",
+                "https://host/a@b and a@b.org",
+            ),
+            ("://", "://"),
+        ] {
+            assert_eq!(without_userinfo(said), want);
+        }
+    }
+
     use super::*;
 
     #[test]

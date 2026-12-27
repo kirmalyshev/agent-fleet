@@ -17,6 +17,7 @@ import {
   Bell,
   Bot,
   Boxes,
+  ChartColumn,
   CircleAlert,
   Ellipsis,
   FolderGit2,
@@ -30,9 +31,12 @@ import {
   Ship,
   SquareTerminal,
   Sun,
+  Target,
   type LucideIcon,
 } from 'lucide-react';
 import {TABS, type Address, type Tab} from './address.ts';
+import {Loading} from './Late.tsx';
+import {useLate, type Late, type State as LateState} from './loadLate.ts';
 import {Alerts} from './Alerts.tsx';
 import {BoardKeys} from './BoardKeys.tsx';
 import {Hinted} from './KeyHint.tsx';
@@ -40,31 +44,21 @@ import {keyFor} from './keys.ts';
 import {age, tabCounts} from './board.ts';
 import {useTaskTruth} from './GiveTask.tsx';
 import {HasStart, StartButton, StartNew} from './StartNew.tsx';
-import {DoorbellsTab} from './tabs/Doorbells.tsx';
-import {FlowTab} from './tabs/Flow.tsx';
-import {HostsTab} from './tabs/Hosts.tsx';
-import {ResourcesTab} from './tabs/Resources.tsx';
-import {TreeTab} from './tabs/Tree.tsx';
-import {WorktreesTab} from './tabs/Worktrees.tsx';
 import {folded} from './answers.ts';
 import {isEmptyInbox} from './inbox.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
-import {More, TabBar} from './Phone.tsx';
+import {More, TabBar, useGoalsBar, type GoalsBar} from './Phone.tsx';
 import {QuestionScreen} from './PhoneInbox.tsx';
 import {useTabScroll} from './scroll.ts';
-import {Agents} from './tabs/Agents.tsx';
-import {Findings} from './tabs/Findings.tsx';
 import {InboxTab} from './tabs/Inbox.tsx';
-import {KanbanTab} from './tabs/Kanban.tsx';
-import {PanesTab} from './tabs/Panes.tsx';
 import type {TabProps} from './tabs/tab.ts';
 import {tabAddress} from './taskView.ts';
-import {Tasks} from './tabs/Tasks.tsx';
 import {useBoard, type Live} from './useBoard.ts';
 import {VersionInMenu, VersionLine, VersionSaid, useNewVersion, useOnceCalm, type NewVersion} from './newVersion.tsx';
 
 const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   inbox: {label: 'Inbox', icon: Inbox},
+  goals: {label: 'Goals', icon: Target},
   panes: {label: 'Panes', icon: SquareTerminal},
   kanban: {label: 'Kanban', icon: KanbanSquare},
   tree: {label: 'Tree', icon: ListTree},
@@ -73,6 +67,7 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   tasks: {label: 'Tasks', icon: ListChecks},
   resources: {label: 'Resources', icon: Boxes},
   findings: {label: 'Findings', icon: CircleAlert},
+  stats: {label: 'Stats', icon: ChartColumn},
   flow: {label: 'Flow', icon: Activity},
   doorbells: {label: 'Doorbells', icon: Bell},
   hosts: {label: 'Hosts', icon: Server},
@@ -80,17 +75,18 @@ const VIEWS: Record<Tab, {label: string; icon: LucideIcon}> = {
   more: {label: 'More', icon: Ellipsis},
 };
 
-/** Each tab but Inbox, Panes, Kanban and More, which take other props, with the width of its column. */
-const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'panes' | 'kanban' | 'more'>, {View: ComponentType<TabProps>; width?: number}> = {
-  tree: {View: TreeTab},
-  agents: {View: Agents},
-  worktrees: {View: WorktreesTab},
-  tasks: {View: Tasks},
-  findings: {View: Findings, width: 1000},
-  resources: {View: ResourcesTab},
-  flow: {View: FlowTab},
-  doorbells: {View: DoorbellsTab},
-  hosts: {View: HostsTab},
+/** Each tab but Inbox, Goals, Panes, Kanban and More, which take other props, with the width of its column. */
+const TAB_VIEWS: Record<Exclude<Tab, 'inbox' | 'goals' | 'panes' | 'kanban' | 'more'>, {View: Exclude<keyof Late, 'PanesTab' | 'KanbanTab' | 'GoalsTab' | 'GoalsInbox' | 'GivenGoalLine'>; width?: number}> = {
+  tree: {View: 'TreeTab'},
+  agents: {View: 'Agents'},
+  worktrees: {View: 'WorktreesTab'},
+  tasks: {View: 'Tasks'},
+  findings: {View: 'Findings', width: 1000},
+  resources: {View: 'ResourcesTab'},
+  stats: {View: 'StatsTab'},
+  flow: {View: 'FlowTab'},
+  doorbells: {View: 'DoorbellsTab'},
+  hosts: {View: 'HostsTab'},
 };
 
 /** Puts an orange dot on the tab's icon, and gives back what takes it off. */
@@ -134,6 +130,14 @@ function StaleBanner({loadedAt, error}: {loadedAt: number; error: string}) {
   );
 }
 
+/** Says beside the corner how wide it is, with the gap before it: with the start button or not. */
+function keepRoom(corner: HTMLDivElement | null) {
+  if (!corner) return;
+  const seen = new ResizeObserver(() => corner.parentElement?.style.setProperty('--corner-room', `${corner.offsetWidth + 8}px`));
+  seen.observe(corner);
+  return () => seen.disconnect();
+}
+
 function AppearanceToggle({onChoose, size = 'sm'}: {onChoose: (mode: 'light' | 'dark') => void; size?: 'sm' | 'md'}) {
   const next = useTheme().mode === 'dark' ? 'light' : 'dark';
   const label = `Switch to ${next} mode`;
@@ -149,6 +153,7 @@ function View({
   filter,
   all,
   live: {data, skew, askedAt, error},
+  part: {late, error: lateError},
 }: {
   tab: Exclude<Tab, 'more'>;
   token: string;
@@ -156,6 +161,7 @@ function View({
   filter: string;
   all: TabProps['all'];
   live: Live;
+  part: LateState;
 }) {
   if (!data && error) return <EmptyState headingLevel={2} title="No board yet" description={`${error} Retrying every 3 seconds.`} />;
   if (!data) {
@@ -168,14 +174,20 @@ function View({
     );
   }
   if (tab === 'inbox') return <InboxTab board={data} token={token} skew={skew} askedAt={askedAt} address={address} />;
-  if (tab === 'panes') return <PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
-  if (tab === 'kanban') return <KanbanTab board={data} token={token} skew={skew} askedAt={askedAt} />;
-  const {View: TabView} = TAB_VIEWS[tab];
-  return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} />;
+  // Not in the page itself (#2166).
+  if (tab === 'goals') {
+    if (!late) return <Loading what="Goals" error={lateError} />;
+    return <late.GoalsTab title="Goals" token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} skew={skew} askedAt={askedAt} />;
+  }
+  if (!late) return <Loading what={VIEWS[tab].label} error={lateError} />;
+  if (tab === 'panes') return <late.PanesTab board={data} token={token} skew={skew} askedAt={askedAt} asked={address.card} />;
+  if (tab === 'kanban') return <late.KanbanTab board={data} token={token} skew={skew} askedAt={askedAt} />;
+  const TabView: ComponentType<TabProps> = late[TAB_VIEWS[tab].View];
+  return <TabView title={VIEWS[tab].label} token={token} board={data} filter={filter} onFilter={setFilter} all={all} card={address.card} skew={skew} askedAt={askedAt} />;
 }
 
 /** The column each tab's content is held to. */
-const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab === 'kanban' || tab === 'panes' ? undefined : TAB_VIEWS[tab].width);
+const widthOf = (tab: Tab) => (tab === 'inbox' || tab === 'more' ? 760 : tab === 'goals' ? 1080 : tab === 'kanban' || tab === 'panes' ? undefined : TAB_VIEWS[tab].width);
 
 /**
  * The tab under the shell, with Start new above it. A phone has its bar below, and Start new and the
@@ -191,9 +203,11 @@ function Body({
   onAppearance,
   startNew,
   version,
+  goals,
   children,
 }: {
   tab: Tab;
+  goals: GoalsBar;
   /** The card the address names. */
   card: string | null;
   isReady: boolean;
@@ -215,15 +229,17 @@ function Body({
   if (isAlone) return question;
   // At the foot, above the bar where there is one.
   const line = isMobile && version && <VersionLine version={version} isTouch />;
-  // Centred on the title's line, over the corner no title reaches.
+  // Centred on the title's line. A tab's title keeps this width free and wraps before it.
   const corner = isMobile && (
-    <div style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
+    <div ref={keepRoom} style={{position: 'absolute', top: -4, insetInlineEnd: 0}}>
       <HStack gap={1} vAlign="center">
         {startNew}
         <AppearanceToggle onChoose={onAppearance} size="md" />
       </HStack>
     </div>
   );
+  // A goal's own page has Change in that place, as drawn (#2166); its lists keep the corner.
+  const hasCorner = !(tab === 'goals' && card?.startsWith('goal:'));
   // Panes fills the window; a phone's agent screen has no bar under it, as a question has none.
   if (tab === 'panes') {
     return (
@@ -245,7 +261,7 @@ function Body({
           isMobile ? (
             <>
               {line}
-              {card === null && <TabBar tab={tab} waiting={waiting} />}
+              {(card === null || goals?.isThere) && <TabBar tab={tab} waiting={waiting} goals={goals} />}
             </>
           ) : undefined
         }
@@ -263,7 +279,7 @@ function Body({
             {/* One element at every width, so a turned phone keeps what a tab holds. */}
             <div style={{position: 'relative'}}>
               {children}
-              {corner}
+              {hasCorner && corner}
             </div>
           </VStack>
         </LayoutContent>
@@ -272,7 +288,7 @@ function Body({
         isMobile ? (
           <>
             {line}
-            <TabBar tab={tab} waiting={waiting} />
+            <TabBar tab={tab} waiting={waiting} goals={goals} />
           </>
         ) : undefined
       }
@@ -302,6 +318,11 @@ export function Frame({
   const [isAllAsked, setAllAsked] = useState(false);
   const path = isAllAsked ? '/board?all=1' : '/board';
   const live = useBoard(token, path, onRefused);
+  // The other tabs' file: asked for once the board is drawn, so that a tab pressed later is there;
+  // at once on such a tab's own address.
+  const isLateTab = tab !== 'inbox' && tab !== 'more';
+  const part = useLate(isLateTab || !!live.data);
+  const isComing = isLateTab && !part.late;
   const version = useNewVersion(live.page);
   const calm = useOnceCalm(version.state !== null) ? version : null;
   const all = {isAsked: isAllAsked, isShown: live.path === '/board?all=1', toggle: () => setAllAsked(was => !was)};
@@ -313,8 +334,10 @@ export function Frame({
   if (counts.inbox !== undefined) counts.inbox -= open.filter(i => folded(i, mine[i.id])).length;
   const item = tab === 'inbox' && address.card ? live.data?.inbox?.find(i => i.id === address.card) : undefined;
   const {filter, cards} = useKept();
+  // What stands in the Inbox for goals fills it too: then there is no prompt, and Start new stays.
+  const goalsAsk = (live.data?.goals?.waiting.length ?? 0) + (live.data?.goals?.fresh.length ?? 0) + (live.data?.goals?.counts.proposed ?? 0);
   const isPromptPage =
-    tab === 'inbox' && !!live.data && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
+    tab === 'inbox' && !!live.data && !goalsAsk && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
   const {label} = VIEWS[tab];
   // The menu stays as the person left it: one choice for every tab, kept over a reload.
   const [isFolded, setFolded] = useState(() => load(MENU) === 'folded');
@@ -324,6 +347,7 @@ export function Frame({
   };
   // How many wait, in the tab's title and on its icon: seen with another tab in front.
   const waiting = counts.inbox ?? 0;
+  const goalsBar = useGoalsBar(live.data, token, address.card, tab);
   useEffect(() => {
     document.title = `${waiting ? `(${waiting}) ` : ''}${label} · agent-fleet board`;
   }, [label, waiting]);
@@ -352,7 +376,7 @@ export function Frame({
             </>
           }>
           <SideNavSection title="Views" isHeaderHidden>
-            {TABS.filter(id => id !== 'more').map(id => {
+            {TABS.filter(id => id !== 'more' && (id !== 'goals' || live.data?.goals)).map(id => {
               const count = counts[id];
               return (
                 <Hinted key={id} label={VIEWS[id].label} of={keyFor('go', id)}>
@@ -361,7 +385,7 @@ export function Frame({
                     icon={VIEWS[id].icon}
                     href={`#${tabAddress(id)}`}
                     isSelected={id === tab}
-                    endContent={count === undefined ? undefined : <Badge label={count} variant={id === 'inbox' && count > 0 ? 'warning' : 'neutral'} />}
+                    endContent={count === undefined ? undefined : <Badge label={count} variant={id === 'inbox' && count > 0 ? 'error' : 'neutral'} />}
                   />
                 </Hinted>
               );
@@ -372,13 +396,14 @@ export function Frame({
       <VersionSaid version={version} />
       <BoardKeys board={live.data} views={VIEWS} onAppearance={onAppearance} onSignOut={onSignOut} />
       {/* Keyed, so a change of tab closes its window. */}
-      {live.data?.given && <StartNew key={tab} given={live.data.given} skew={live.skew} isPromptPage={isPromptPage} />}
+      {live.data?.given && <StartNew key={tab} given={live.data.given} isPromptPage={isPromptPage} />}
       <HasStart.Provider value={!!live.data?.given && !isPromptPage}>
         <Body
           tab={tab}
           // A Tasks address holds filters and an order, not a card to scroll to.
           card={tab === 'tasks' ? null : address.card}
-          isReady={live.data !== null}
+          // Not before the tab's code is there: the place kept for it is in what it draws.
+          isReady={live.data !== null && !isComing}
           question={
             item &&
             live.data && (
@@ -396,6 +421,7 @@ export function Frame({
           )
         }
         waiting={counts.inbox ?? 0}
+        goals={goalsBar}
         onAppearance={onAppearance}
         version={calm}
         startNew={live.data?.given && !isPromptPage && <StartButton />}
@@ -408,12 +434,12 @@ export function Frame({
           )
         }>
         {tab === 'more' ? (
-          <More views={VIEWS} counts={counts} status={<LiveStatus live={live} />} onSignOut={onSignOut} />
+          <More views={VIEWS} counts={counts} status={<LiveStatus live={live} />} onSignOut={onSignOut} goals={goalsBar} />
         ) : (
           <VStack gap={6} height={tab === 'panes' ? '100%' : undefined}>
             {/* A tab draws its own header, once there is a board to draw. */}
-            {!live.data && <Heading level={1}>{label}</Heading>}
-            <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} />
+            {(!live.data || isComing) && <Heading level={1}>{label}</Heading>}
+            <View tab={tab} token={token} address={address} filter={filter} all={all} live={live} part={part} />
           </VStack>
         )}
       </Body>

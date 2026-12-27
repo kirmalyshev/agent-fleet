@@ -52,6 +52,8 @@ pub enum Keep {
     Resource(String),
     /// A standing lead, or anyone who leads an agent that is up (#201, #288).
     Lead,
+    /// Tasks its own exit released and nobody has claimed since it came back (#2215).
+    ReleasedByExit(usize),
 }
 
 impl std::fmt::Display for Keep {
@@ -69,8 +71,20 @@ impl std::fmt::Display for Keep {
             Self::KeptProcess => write!(f, "it owns a kept process"),
             Self::Resource(r) => write!(f, "holds or queues for {r}"),
             Self::Lead => write!(f, "it is a lead"),
+            Self::ReleasedByExit(n) => write!(f, "{n} unfinished task(s) its exit released"),
         }
     }
+}
+
+/// How many unfinished tasks `id` lost by going down before the life it is in now: it is back,
+/// and they are still its to claim. A task released during this life was let go on purpose.
+pub(crate) fn released_by_exit(s: &State, id: &str, a: &crate::state::Agent) -> usize {
+    let began = State::ulid_ts(&a.life);
+    s.tasks
+        .values()
+        .filter(|t| !t.state().is_terminal())
+        .filter(|t| t.orphan_released_at(id).is_some_and(|at| at < began))
+        .count()
 }
 
 /// Everything that keeps `id` from being retired: the one list `recommend`, the `seat` finding
@@ -87,6 +101,10 @@ pub fn keeps(s: &State, id: &str, a: &crate::state::Agent, now: DateTime<Utc>) -
         .count();
     if open_tasks > 0 {
         keep.push(Keep::OpenTasks(open_tasks));
+    }
+    let released = released_by_exit(s, id, a);
+    if released > 0 {
+        keep.push(Keep::ReleasedByExit(released));
     }
     let pr = s.prs.iter().find(|(_, p)| {
         matches!(p, crate::pr_lifecycle::PrLifecycle::Open(o) if o.implementer.as_deref() == Some(id))
@@ -336,5 +354,83 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(keeps(&s, ID, &a, now), [Keep::Lead]);
+    }
+
+    /// #2215: folded from events, so the release is the one an `agent.down` really makes.
+    #[test]
+    fn a_task_its_exit_released_keeps_the_agent_that_came_back() {
+        use crate::event::{Actor, ActorKind, Envelope, Known};
+        use serde_json::json;
+        const TASK: &str = "task:o/r/1";
+        let start = Utc::now() - chrono::Duration::hours(2);
+        let ev = |min: i64, by: &str, task: Option<&str>, kind: &str, data: serde_json::Value| {
+            let body: Known =
+                serde_json::from_value(json!({ "type": kind, "data": data })).unwrap();
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: by.into(),
+            };
+            let mut e = Envelope::new(actor, "o/r", body).into_event();
+            e.ts = start + chrono::Duration::minutes(min);
+            e.id = ulid::Ulid::from_parts(e.ts.timestamp_millis() as u64, min as u128).to_string();
+            e.task = task.map(Into::into);
+            e
+        };
+        let up = |min| {
+            let data = json!({ "agent": ID, "host": "h", "kind": "claude", "state": "idle" });
+            ev(min, "host:h", None, "agent.up", data)
+        };
+        let assign = |min| ev(min, ID, Some(TASK), "task.assigned", json!({ "agent": ID }));
+        let exit = |s: &mut State, min| {
+            let session = s.agents[ID].session.clone();
+            let data = json!({ "agent": ID, "session": session, "reason": "agent left the pane" });
+            s.apply(&ev(min, "host:h", None, "agent.down", data));
+        };
+        let kept = |s: &State| {
+            let now = Utc::now();
+            let a = &s.agents[ID];
+            let both = (
+                keeps(s, ID, a, now),
+                crate::idle::ended_keeps(s, ID, a, now),
+            );
+            assert_eq!(both.0, both.1);
+            both.0
+        };
+
+        let mut s = State::default();
+        s.apply(&up(0));
+        s.apply(&assign(1));
+        exit(&mut s, 2);
+        s.apply(&up(3));
+        assert_eq!(kept(&s), [Keep::ReleasedByExit(1)]);
+        // Another agent's orphan says nothing of this one.
+        let a = s.agents[ID].clone();
+        s.agents.insert("agent:h/s/b".into(), a.clone());
+        assert_eq!(released_by_exit(&s, "agent:h/s/b", &a), 0);
+
+        // Claimed again, then finished: retired as before.
+        s.apply(&assign(4));
+        assert_eq!(kept(&s), [Keep::OpenTasks(1), Keep::UnansweredTell]);
+        let done = json!({ "state": "completed" });
+        let mut finished = ev(5, ID, Some(TASK), "task.state", done);
+        finished.re = s.tasks[TASK].attempt().map(Into::into);
+        s.apply(&finished);
+        // A turn after the assignment, which counted as waiting work until then.
+        for (min, state) in [(6, "working"), (7, "idle")] {
+            let session = s.agents[ID].session.clone();
+            let data = json!({ "agent": ID, "session": session, "state": state });
+            s.apply(&ev(min, "host:h", None, "agent.state", data));
+        }
+        assert_eq!(kept(&s), []);
+
+        // Let go while up: no reason to keep it.
+        let mut s = State::default();
+        s.apply(&up(0));
+        s.apply(&assign(1));
+        let mut release = ev(2, ID, Some(TASK), "task.unassigned", json!({}));
+        release.re = s.tasks[TASK].attempt().map(Into::into);
+        s.apply(&release);
+        assert!(s.tasks[TASK].orphan_released_at(ID).is_some(), "released");
+        assert_eq!(kept(&s), []);
     }
 }

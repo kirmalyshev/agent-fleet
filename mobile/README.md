@@ -66,10 +66,31 @@ To build the app, with `npm install -g @tauri-apps/cli@2.13.1`, in `app/`:
 
 ```sh
 tauri android init && platform/android.sh && tauri android build --debug --apk
-tauri ios init && tauri ios build --target aarch64-sim --debug
+tauri ios init && platform/icons.sh ios && tauri ios build --target aarch64-sim --debug
 ```
+
+The icon is `app/icons/icon.png`. `init` writes Tauri's own, so `platform/icons.sh` follows it, on
+iOS by itself and on Android as part of `platform/android.sh`.
 
 CI (`.github/workflows/mobile.yml`) tests `core/` on Linux, lints it for Android and iOS, and
 builds both apps and drives them on an emulator and a simulator against scratch hubs
-(`app/e2e/`). Not run anywhere: a real phone, and so its camera, hardware-backed keys, backups and
+(`app/e2e/`). It runs for a change to the app or the hub's phone code, and once a day on `main`'s
+head if that commit has not passed yet (#2254). Not run anywhere: a real phone, and so its camera, hardware-backed keys, backups and
 a restore.
+
+## TestFlight, for your own iPhones
+
+On a Mac, with your own Apple developer team:
+
+```sh
+mobile/app/platform/testflight.sh                    # later uploads: --build-number <n>
+```
+
+It builds, signs with the distribution certificate already in the keychain and uploads for
+internal testers only; signing is manual, so it makes no certificate. The App ID, the app record,
+the testers are made in Apple's pages by the owner. What it
+needs, and where the API key goes, is in the script's first lines.
+
+`Info.ios.plist` answers export compliance for every build (`ITSAppUsesNonExemptEncryption` is
+`false`), as the owner answered it: standard algorithms, not offered in France. **Ask again before
+distribution in France, any store release or a change of algorithms.**

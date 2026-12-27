@@ -21,9 +21,10 @@ mod routes;
 mod store;
 
 use super::{Scope, Shared};
-use crate::fleet_config::PhonesConfig;
+use crate::fleet_config::{MAX_HUB_NAME, PhonesConfig, in_hub_name};
 pub(super) use routes::{Door, operator_routes};
-use store::{Moment, Phones, PublicKey};
+pub(super) use store::{CODE_LIFE, CodeHash, Moment, hash, hex, new_code};
+use store::{Phones, PublicKey};
 
 const PATTERN: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
 /// Mixed into the handshake: a phone of another version of this protocol does not get past the
@@ -61,6 +62,14 @@ impl Default for Limits {
     }
 }
 
+/// The machine's host name up to its first dot, as the board already shows it on a phone, in
+/// what a link takes; empty when nothing of it is left.
+fn default_name(host: &str) -> String {
+    let short = host.split('.').next().unwrap_or_default();
+    let kept = short.chars().filter(|&c| in_hub_name(c));
+    kept.take(MAX_HUB_NAME).collect()
+}
+
 /// Listens for phones as `config` says, keeping their keys in `dir`, until the process ends.
 /// Nothing here takes the hub down: a key or device file that does not read leaves the port
 /// closed, and an address that will not bind is tried again. `operator` is what a paired phone
@@ -74,10 +83,16 @@ pub fn start(hub: &Shared, config: PhonesConfig, dir: &Path, operator: Scope) {
         }
     };
     let address = config.address.unwrap_or_else(|| config.listen.to_string());
-    hub.lock().unwrap().phones = Some(Door {
+    let mut hub_state = hub.lock().unwrap();
+    let name = config
+        .name
+        .unwrap_or_else(|| default_name(&hub_state.local.host));
+    hub_state.phones = Some(Door {
         phones: phones.clone(),
         address,
+        name,
     });
+    drop(hub_state);
     let app = routes::phone_router(hub.clone(), operator);
     listen(config.listen, phones, app, BIND_RETRY);
 }
@@ -374,6 +389,7 @@ pub(super) fn test_door(phones: Arc<Phones>) -> Door {
     Door {
         phones,
         address: "hub.example:7443".into(),
+        name: "desk".into(),
     }
 }
 

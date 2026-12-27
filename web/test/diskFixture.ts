@@ -1,6 +1,6 @@
 // What `GET /disk` answers for an invented team with a recipes app: the data of the README's
 // picture of the disk card (#1821, `diskPicture.ts`). Every name, date and size here is made up.
-import type {Cut, Disk} from '../src/freed.ts';
+import type {Cut, Disk, Told} from '../src/freed.ts';
 
 /** The day the picture is taken on: the last day of the data. */
 export const TODAY = '2026-03-22';
@@ -49,7 +49,7 @@ const CLEANUPS: Cleanup[] = [
   [22, 'server', SERVER, 0, 74, 23, 32, 10, 0],
 ];
 
-/** Before the first of them: counted with shared files, so drawn pale and said apart. */
+/** Before the first of them: not measured, so only counted as cleanups. */
 const OLDER: Cleanup[] = [
   [1, 'server', SERVER, 8, 139, 61, 0, 0, 3],
   [1, 'laptop', APP, 9, 98, 42, 11, 0, 4],
@@ -60,16 +60,15 @@ const dayOf = (day: number) => `2026-03-${String(day).padStart(2, '0')}`;
 const DAY_MS = 86_400_000;
 
 /** The same sums as the hub's (`src/freed.rs`), so that the card's figures agree with each other. */
-export function diskOf(cleanups: Cleanup[] = CLEANUPS, older: Cleanup[] = OLDER): Disk {
+export function diskOf(cleanups: Cleanup[] = CLEANUPS, older: Cleanup[] = OLDER): Told & {measured: Disk} {
   const cuts = new Map<string, Cut>();
-  const byDay: Record<string, {cleanups: number; high_cleanups: number}> = {};
-  for (const [i, [dayNumber, host, repo, ...tenths]] of [...older, ...cleanups].entries()) {
-    const high = i < older.length;
+  const byDay: Record<string, {cleanups: number}> = {};
+  for (const [dayNumber, host, repo, ...tenths] of cleanups) {
     const day = dayOf(dayNumber);
     const swept = tenths[0] === 0;
     const bytes = tenths.reduce((n, t) => n + t, 0) * GB_TENTH;
-    const key = [day, host, repo, swept, high].join(' ');
-    const cut = cuts.get(key) ?? {day, host, repo, swept, high, bytes: 0, cleanups: 0, largest: 0, kinds: {}, unrecorded: 0};
+    const key = [day, host, repo, swept].join(' ');
+    const cut = cuts.get(key) ?? {day, host, repo, swept, bytes: 0, cleanups: 0, largest: 0, kinds: {}, unrecorded: 0};
     const add = (sum: {bytes: number; cleanups: number; largest: number}, more: number) => {
       sum.bytes += more;
       sum.cleanups += 1;
@@ -80,19 +79,20 @@ export function diskOf(cleanups: Cleanup[] = CLEANUPS, older: Cleanup[] = OLDER)
       if (t) add((cut.kinds![KINDS[i]] ??= {bytes: 0, cleanups: 0, largest: 0}), t * GB_TENTH);
     });
     cuts.set(key, cut);
-    byDay[day] ??= {cleanups: 0, high_cleanups: 0};
+    byDay[day] ??= {cleanups: 0};
     byDay[day].cleanups += 1;
-    byDay[day].high_cleanups += Number(high);
   }
-  const first = [...older, ...cleanups][0][0];
-  const since = `${dayOf(first)}T09:00:00Z`;
-  const high = [...cuts.values()].reduce((n, c) => n + (c.high ? c.bytes : 0), 0);
+  const first = cleanups[0][0];
   const total = [...cuts.values()].reduce((n, c) => n + c.bytes, 0);
   const days = (Date.parse(TODAY) - Date.parse(dayOf(first))) / DAY_MS + 1;
   return {
-    since, total, high,
-    cleanups: older.length + cleanups.length, per_cleanup: Math.floor(total / (older.length + cleanups.length)),
-    days, per_day: Math.floor(total / days),
-    by_day: byDay, cuts: [...cuts.values()],
+    since: `${dayOf([...older, ...cleanups][0][0])}T09:00:00Z`,
+    cleanups: older.length + cleanups.length,
+    measured: {
+      since: `${dayOf(first)}T09:00:00Z`, total,
+      cleanups: cleanups.length, per_cleanup: Math.floor(total / cleanups.length),
+      days, per_day: Math.floor(total / days),
+      by_day: byDay, cuts: [...cuts.values()],
+    },
   };
 }

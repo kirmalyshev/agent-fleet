@@ -56,6 +56,12 @@ The reference example is not product code. These are:
 | Who goes first on a host, a due update or a new merge gate (#1468) | `MergeOrder` in `src/run_mode.rs`: `Open`, `UpdateNext`, `GaveUp` | `MergeOrder::next`, called by `Run::order` | `every_order_event_pair_is_the_written_table` |
 | A detached job (#1412) | `JobPhase` in `src/state/jobs.rs`: `Running`, `Ended`, `Lost` | `JobPhase::next`, called by `State::fold_jobs` | `the_job_table_lists_every_legal_move_and_no_other` |
 | A batch merge (#2006) | `BatchPhase` in `src/batch.rs`: `Open`, `Checking`, `Red`, `Done`, `Stopped`, each with its own data | `Batch::apply`, called by `State::fold_batches` | `the_batch_table_lists_every_legal_move_and_no_other` |
+| A goal's phase (#2130) | `GoalPhase` in `src/state/goals.rs`: `Proposed`, `Open`, `Closing`, `Reached`, `Dropped` | `GoalPhase::next`, called by `State::fold_goals` | `the_phase_table_lists_every_legal_move_and_no_other` |
+| Who answers for a goal (#2130) | `Answers` in `src/state/goals.rs`: `Nobody`, `Unconfirmed`, `Confirmed` | `Answers::next`, called by `State::fold_goals` and `State::goals_hear` | `the_answers_table_lists_every_legal_move_and_no_other` |
+| A change asked for on a goal (#2130) | `Asked` in `src/state/goals.rs`: `None`, `Waiting`; two states, a table as its moves depend on who and on which proposal | `Asked::next`, called by `State::fold_goals` | `the_asked_table_lists_every_legal_move_and_no_other` |
+| Whether a written decision stands (#2130) | `Standing` in `src/state/decisions.rs`: `Stands`, `Corrected`, `Struck` | `Standing::next`, called by `Book::apply` | `the_standing_table_lists_every_legal_move_and_no_other` |
+| Whether an answer is a decision (#2130) | `Mark` in `src/state/decisions.rs`: `Decision`, `Comment`, `Settled` | `Mark::next`, called by `Book::apply` | `the_mark_table_lists_every_legal_move_and_no_other` |
+| One run of `setup` (#2165) | `Run` in `src/cli/onboard/run.rs`: an attempt and a `State`: `At` one of `Step`'s `Looking` to `Proven`, `NeedsPerson`, `Failed` | `run::next`, called by `Record::apply` on the record read again under its lock | `the_setup_table_lists_every_legal_move_and_no_other` |
 
 The attempt is the sha. A READY at a new sha starts the next attempt from any state (`Due`), and
 `OpenPr.rounds` counts them. A late event of an older attempt does not move the state: a spawn,

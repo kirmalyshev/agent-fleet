@@ -1,4 +1,5 @@
 #!/bin/sh
+# agent-fleet:accepted #1459
 # The files a tool builds and the repository commits, and how to build them (#1459). Two PRs
 # that change `web/` always conflict in them, so `agent-fleet merge` rebuilds them itself. It
 # runs the base branch's copy of this file with `sh`: `--list` prints the built paths, one per
@@ -8,7 +9,9 @@ set -eu
 
 if [ "${1:-}" = --list ]; then
     printf '%s\n' \
-        src/board-next.html src/board-term.js src/board-next.licenses.md \
+        src/board-next.html src/board-csp.txt src/board-next.licenses.md \
+        src/board-app/main.js src/board-app/tabs.js src/board-app/term.js src/board-app/lazy.js src/board-app/rolldown-runtime.js \
+        src/board-font-figtree.woff2 src/board-font-mono.woff2 src/board-font-mono-cyrillic.woff2 \
         web/src/theme/fleet.css web/src/theme/fleet.js
     exit 0
 fi

@@ -23,6 +23,8 @@ async function open(run: (page: Page, hub: Awaited<ReturnType<typeof fakeHub>>) 
     await page.clock.install();
     await page.goto(`${hub.url}#tab=kanban&token=good`);
     await page.getByRole('heading', {level: 1, name: 'Kanban'}).waitFor();
+    // The heading is there while the tab's file still comes (#2090): a column's title is not.
+    await page.getByRole('button', {name: /^Working/}).first().waitFor();
     await run(page, hub);
     assert.deepEqual(problems, []);
   } finally {
@@ -118,9 +120,13 @@ suite('the Kanban tab', {concurrency: availableParallelism()}, () => {
       await page.getByRole('button', {name: /Done, 24 h/}).click();
       await page.getByText('shipped-yesterday').waitFor();
       assert.equal(await page.getByText('nobody-holds-this').count(), 0);
-      assert.equal(await page.getByText(/^queued-/).count(), 50);
+      // A long column is drawn in steps (#1534): 6 cards, then the rest after each paint.
+      const queued = page.getByText(/^queued-/);
+      await queued.nth(49).waitFor();
+      assert.equal(await queued.count(), 50);
       await page.getByRole('button', {name: 'show all 60'}).click();
-      assert.equal(await page.getByText(/^queued-/).count(), 60);
+      await queued.nth(59).waitFor();
+      assert.equal(await queued.count(), 60);
     }));
 
   test('a question with pictures says how many, above the options, with the way to them', () =>

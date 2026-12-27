@@ -38,7 +38,12 @@ const PASSED_OVER: [&str; 11] = [
 pub const ANSWERS: &str = "DONE";
 /// How long such an answer may be, in characters.
 pub const MAX_ANSWER: usize = 300;
-/// How many board tasks are followed at most.
+/// How long the report on a task from a chat may be (#2192): what was done, the links, what was
+/// not checked.
+pub const MAX_REPORT: usize = 2000;
+/// How the `ref` of a `TASK` from a chat starts (#2192).
+pub const CHAT_REF: &str = "chat:";
+/// How many board tasks are followed at most, and as many from chats beside them.
 pub const MAX_GIVEN_WORK: usize = 64;
 
 /// Where a task from the board stands, but for what its agents' tasks say (#1902).
@@ -54,12 +59,22 @@ pub enum GivenPhase {
     #[default]
     Open,
     /// The coordinator found nothing to do, and said so.
-    Answered { words: String, at: DateTime<Utc> },
+    Answered {
+        words: String,
+        at: DateTime<Utc>,
+        /// Who reported, kept for `setup`'s test alone: its card is that coordinator's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
 }
 
 enum Move {
     Link,
-    Answer { words: String, at: DateTime<Utc> },
+    Answer {
+        words: String,
+        at: DateTime<Utc>,
+        by: Option<String>,
+    },
 }
 
 impl GivenPhase {
@@ -70,9 +85,21 @@ impl GivenPhase {
     fn next(&self, m: Move) -> Option<Self> {
         match (self, m) {
             (Self::Open, Move::Link) => Some(Self::Open),
-            (Self::Open, Move::Answer { words, at }) => Some(Self::Answered { words, at }),
+            (Self::Open, Move::Answer { words, at, by }) => Some(Self::Answered { words, at, by }),
             (Self::Answered { .. }, _) => None,
         }
+    }
+}
+
+/// What the chat id of `setup`'s own test starts with (#2151): by it the test is told from work
+/// of a person.
+pub(crate) const SETUP_TEST_CHAT: &str = "setuptest";
+
+impl GivenWork {
+    /// Whether this is `setup`'s test of the fleet.
+    pub(crate) fn is_setup_test(&self) -> bool {
+        let id = self.chat.as_deref().and_then(|c| c.rsplit('/').next());
+        id.is_some_and(|id| id.starts_with(SETUP_TEST_CHAT))
     }
 }
 
@@ -91,6 +118,11 @@ pub struct GivenWork {
     pub finished_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "GivenPhase::is_open")]
     pub phase: GivenPhase,
+    /// The chat that handed it in (#2192); none for a task from the board. Its `answer` is the
+    /// report, taken once from the root coordinator, also after agents took it on. It approves
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -119,10 +151,28 @@ pub enum Outcome {
 }
 
 impl State {
+    /// The card `setup`'s test `task` ends in: the ask its report names, raised after the task
+    /// by the coordinator who reported; a report folded by an older hub names no reporter, so
+    /// then by the coordinator.
+    pub(crate) fn test_card<'a>(&self, task: &str, work: &'a GivenWork) -> Option<&'a str> {
+        let GivenPhase::Answered { words, by, .. } = &work.phase else {
+            return None;
+        };
+        let card = words.trim();
+        let ask = self.asks.get(card)?.ask();
+        // Ids are ULIDs, so a card raised later sorts after the task.
+        let by = by.as_deref().or_else(|| self.coordinator());
+        let is_it = work.is_setup_test() && card > task && by == Some(&ask.by);
+        is_it.then_some(card)
+    }
+
     /// Follows the three events that tie agents and tasks to a board task.
     pub(super) fn follow_given(&mut self, e: &Event, k: &Known) {
         match k {
-            Known::MsgSent(m) if e.actor.id == BOARD_ACTOR && m.kind == BOARD_TASK => {
+            Known::MsgSent(m)
+                if m.kind == BOARD_TASK
+                    && (e.actor.id == BOARD_ACTOR || chat_of(e, &m.reference).is_some()) =>
+            {
                 self.given_work.insert(
                     e.id.clone(),
                     GivenWork {
@@ -132,6 +182,7 @@ impl State {
                         press: Some(m.reference.clone()).filter(|r| r.starts_with("press:")),
                         finished_at: None,
                         phase: GivenPhase::Open,
+                        chat: chat_of(e, &m.reference),
                     },
                 );
             }
@@ -139,15 +190,13 @@ impl State {
                 if self.refuses_board_answer(e).is_some() {
                     return;
                 }
-                let answer = Move::Answer {
-                    words: m.text.trim().to_string(),
-                    at: e.ts,
-                };
+                let (words, at) = (m.text.trim().to_string(), e.ts);
                 let Some(id) = self.given_named(&m.reference).map(|(id, _)| id.clone()) else {
                     return;
                 };
                 if let Some(work) = self.given_work.get_mut(&id)
-                    && let Some(next) = work.phase.next(answer)
+                    && let by = work.is_setup_test().then(|| e.actor.id.clone())
+                    && let Some(next) = work.phase.next(Move::Answer { words, at, by })
                 {
                     work.phase = next;
                 }
@@ -233,7 +282,7 @@ impl State {
         }
         if m.kind != ANSWERS {
             return Some(format!(
-                "the board takes only a {ANSWERS}, not a {}",
+                "the board takes only a {ANSWERS}, not a {:?}",
                 m.kind
             ));
         }
@@ -243,17 +292,18 @@ impl State {
                 "only the root coordinator answers the board, not {from}"
             ));
         }
-        let length = m.text.trim().chars().count();
-        if length == 0 || length > MAX_ANSWER {
-            return Some(format!(
-                "an answer is 1 to {MAX_ANSWER} characters, not {length}"
-            ));
-        }
         let task = &m.reference;
         let Some((id, work)) = self.given_named(task) else {
             return Some(format!("no board task {task}"));
         };
-        if let Some(agent) = work.agents.keys().next() {
+        let chat = work.chat.is_some();
+        let max = if chat { MAX_REPORT } else { MAX_ANSWER };
+        let length = m.text.trim().chars().count();
+        if length == 0 || length > max {
+            return Some(format!("an answer is 1 to {max} characters, not {length}"));
+        }
+        // A chat's report comes after its agents' work, so neither of them refuses it.
+        if !chat && let Some(agent) = work.agents.keys().next() {
             return Some(format!(
                 "{agent} has taken {task} on; its work says how it ends"
             ));
@@ -262,7 +312,8 @@ impl State {
             .mail
             .get(id)
             .is_some_and(|m| matches!(m.state(), crate::tell::MailState::DeadLettered { .. }));
-        let is_over = work.phase.next(Move::Link).is_none() || work.finished_at.is_some();
+        let is_over =
+            work.phase.next(Move::Link).is_none() || (!chat && work.finished_at.is_some());
         (is_over || is_dead).then(|| format!("{task} has ended already"))
     }
 
@@ -398,25 +449,64 @@ impl State {
             .given_work
             .iter()
             .filter(|(id, w)| {
-                !self.mail.contains_key(*id) && !self.unfinished(w) && w.phase.is_open()
+                // A chat's stays past its tell: the report may still come.
+                w.chat.is_none()
+                    && !self.mail.contains_key(*id)
+                    && !self.unfinished(w)
+                    && w.phase.is_open()
             })
             .map(|(id, _)| id.clone())
             .collect();
         for id in gone {
             self.given_work.remove(&id);
         }
-        while self.given_work.len() > MAX_GIVEN_WORK {
-            let Some(id) = self
-                .given_work
-                .iter()
-                .min_by_key(|(_, w)| (self.unfinished(w), w.since))
-                .map(|(id, _)| id.clone())
-            else {
-                break;
-            };
-            self.given_work.remove(&id);
+        // Each kind has its own bound: a chat's never pushes a board task out.
+        for chat in [false, true] {
+            let of_kind = |w: &GivenWork| w.chat.is_some() == chat;
+            while self.given_work.values().filter(|w| of_kind(w)).count() > MAX_GIVEN_WORK {
+                let Some(id) = self
+                    .given_work
+                    .iter()
+                    .filter(|(_, w)| of_kind(w))
+                    .min_by_key(|(_, w)| (self.unfinished(w), w.since))
+                    .map(|(id, _)| id.clone())
+                else {
+                    break;
+                };
+                self.given_work.remove(&id);
+            }
         }
     }
+}
+
+/// The words of a `TASK` from a chat: the repository, the person's own words, and what the chat's
+/// agent adds, told apart.
+pub fn chat_task_text(repo: &str, words: &str, note: Option<&str>) -> String {
+    let mut text = format!("{REPO_LINE}{repo}\n\n{SAID_LINE}\n{words}");
+    if let Some(note) = note {
+        text += &format!("\n\nAdded by the chat's agent, not the person's words:\n{note}");
+    }
+    text
+}
+
+/// The repository and the first line of the person's words of a `chat_task_text`.
+pub fn chat_task_head(text: &str) -> (&str, &str) {
+    let repo = text.lines().next().and_then(|l| l.strip_prefix(REPO_LINE));
+    let said = text.split_once(SAID_LINE).map_or(text, |(_, said)| said);
+    let words = said.lines().find(|l| !l.trim().is_empty()).unwrap_or(said);
+    (repo.unwrap_or_default(), words.trim())
+}
+
+const REPO_LINE: &str = "Repository: ";
+const SAID_LINE: &str = "The person said:";
+
+/// The chat that handed `e` in: an agent `agent:<host>/chat/<id>` with a `chat:` ref.
+fn chat_of(e: &Event, reference: &str) -> Option<String> {
+    let id = &e.actor.id;
+    let is_chat = e.actor.kind == crate::event::ActorKind::Agent
+        && id.split('/').nth(1) == Some("chat")
+        && reference.starts_with(CHAT_REF);
+    is_chat.then(|| id.clone())
 }
 
 #[cfg(test)]
@@ -472,6 +562,96 @@ mod tests {
             }),
         )
         .into_event()
+    }
+
+    const CHAT: &str = "agent:h/chat/1a2b";
+
+    fn chat_given() -> (State, String) {
+        let mut s = State::default();
+        s.apply(&role(ROOT, Level::RootCoordinator));
+        let task = tell(CHAT, "coordinator", BOARD_TASK, "chat:1a2b");
+        s.apply(&task);
+        (s, task.id)
+    }
+
+    fn report(by: &str, task: &str, length: usize) -> Event {
+        let mut e = tell(by, BOARD_ACTOR, ANSWERS, task);
+        let crate::event::Body::Known(Known::MsgSent(m)) = &mut e.body else {
+            unreachable!()
+        };
+        m.text = "x".repeat(length);
+        e
+    }
+
+    /// #2192: a chat's task is followed, its report is taken once, from the root coordinator,
+    /// after agents worked on it, and neither counts as the person's press.
+    #[test]
+    fn a_chat_task_takes_one_report_after_its_work_and_is_never_a_press() {
+        let (mut s, task) = chat_given();
+        let work = &s.given_work[&task];
+        assert_eq!(work.chat.as_deref(), Some(CHAT));
+        assert_eq!(work.press, None);
+        s.apply(&tell(ROOT, A, "GO", &task));
+        s.apply(
+            &ev(
+                A,
+                Known::TaskAssigned(TaskAssigned {
+                    agent: A.into(),
+                    lead: None,
+                    expect: None,
+                }),
+            )
+            .task("t")
+            .into_event(),
+        );
+        assert!(s.given_work[&task].agents.contains_key(A));
+        let too_long = report(ROOT, &task, 2001);
+        assert_eq!(
+            s.refuses_board_answer(&too_long).as_deref(),
+            Some("an answer is 1 to 2000 characters, not 2001")
+        );
+        assert!(
+            s.refuses_board_answer(&report(A, &task, 5)).is_some(),
+            "root only"
+        );
+        // With a linked agent, and after its work ended.
+        s.given_work.get_mut(&task).unwrap().finished_at = Some(Utc::now());
+        let whole = report(ROOT, &task, 2000);
+        assert_eq!(s.refuses_board_answer(&whole), None);
+        s.apply(&whole);
+        let work = &s.given_work[&task];
+        assert!(matches!(&work.phase, GivenPhase::Answered { words, .. } if words.len() == 2000));
+        assert_eq!(work.press, None);
+        assert!(
+            s.refuses_board_answer(&report(ROOT, &task, 5)).is_some(),
+            "once"
+        );
+        assert!(s.mail.values().all(|m| m.msg.from != BOARD_ACTOR));
+    }
+
+    /// The board's limit and rows are as they were, and chats do not push its tasks out.
+    #[test]
+    fn a_board_task_keeps_its_limit_and_its_place_beside_chat_tasks() {
+        let (mut s, task) = given();
+        assert_eq!(
+            s.refuses_board_answer(&report(ROOT, &task, 301)).as_deref(),
+            Some("an answer is 1 to 300 characters, not 301")
+        );
+        for i in 0..=MAX_GIVEN_WORK {
+            s.apply(&tell(CHAT, "coordinator", BOARD_TASK, &format!("chat:{i}")));
+        }
+        assert!(s.given_work.contains_key(&task));
+        let chats = s.given_work.values().filter(|w| w.chat.is_some()).count();
+        assert_eq!(chats, MAX_GIVEN_WORK);
+    }
+
+    /// Only an agent named as a chat, with a chat's ref, hands in.
+    #[test]
+    fn another_agent_s_task_is_a_plain_tell() {
+        let mut s = State::default();
+        s.apply(&tell(A, "coordinator", BOARD_TASK, "chat:1"));
+        s.apply(&tell(CHAT, "coordinator", BOARD_TASK, "press:1"));
+        assert!(s.given_work.is_empty());
     }
 
     /// A fleet with a root coordinator, and the id of a task given on the board.
@@ -592,6 +772,7 @@ mod tests {
             "lead.stopped",
             "task.created",
             "task.renamed",
+            "task.assessed",
             "task.assigned",
             "task.unassigned",
             "task.state",
@@ -657,6 +838,28 @@ mod tests {
             "job.started",
             "job.ended",
             "pr.state",
+            "goal.created",
+            "goal.changed",
+            "goal.change_proposed",
+            "goal.change_accepted",
+            "goal.change_refused",
+            "goal.accepted",
+            "goal.given",
+            "goal.confirmed",
+            "goal.moved",
+            "goal.said",
+            "goal.wait_added",
+            "goal.wait_ended",
+            "goal.close_proposed",
+            "goal.returned",
+            "goal.closed",
+            "goal.reopened",
+            "task.goal",
+            "task.looked",
+            "answer.marked",
+            "decision.noted",
+            "decision.struck",
+            "decision.restored",
         ];
         let source = include_str!("../event.rs");
         let body = &source[source.find("pub fn type_name(&self)").unwrap()..];

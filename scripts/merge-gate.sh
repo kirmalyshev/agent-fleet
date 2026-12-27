@@ -5,7 +5,8 @@
 # AGENT_FLEET_MERGE_PR=<owner/repo>#<pr>. Use it as `[merge] gate = "scripts/merge-gate.sh"` in
 # the machine fleet.toml of the merging host (the repository has no fleet.toml gate of its own).
 # It builds in one warm worktree, `merge-gate.result` next to the checkout, with its own target/.
-# It first runs scripts/lint-agents.sh (#1053) and `cargo fmt --check` on the merge result.
+# It first runs scripts/lint-agents.sh (#1053) and `cargo fmt --check` on the merge result, and
+# for a change of the board page webkit-gate.sh (#2113), which needs Bun, docker and an image.
 # Tests named in merge-gate.known-failures (this script's own directory, so base branch content)
 # are skipped: host-specific failures that pass in CI.
 # What cargo prints goes to `merge-gate.logs/<pr>.log` next to the checkout; a failed step prints
@@ -166,6 +167,15 @@ AGENTS_LINT_BASE=$base_tip "$here/lint-agents.sh" HEAD || fail "lint-agents trip
 
 mkdir -p "$logs"
 find "$logs" -type f -name '*.log' -mtime +7 -delete
+# The board page (#2113): before the build, as it takes seconds. A change of the web packages
+# or the theme runs five times.
+changed=$(git diff --name-only "$base_tip" HEAD)
+if echo "$changed" | grep -Eq '^(src/board-next\.html$|web/)'; then
+    runs=1
+    if echo "$changed" | grep -Eq '^web/(package\.json$|bun\.lock$|src/theme/)'; then runs=5; fi
+    step "the board page changed: WebKit, $runs run(s)"
+    sh "$here/webkit-gate.sh" "$runs" "$logs/$n.webkit" || exit 1
+fi
 build fmt --check
 # No `cargo build` first: `cargo test` builds the binary too, and alone it does that while it
 # compiles the tests.
@@ -241,6 +251,11 @@ if [ -n "${AGENT_FLEET_REPLAY_DB:-}" ] &&
         fi
         step "replay: every difference is named as expected"
     fi
+fi
+# Said last, so nobody takes a pass for a replayed one (#2006).
+if [ -z "${AGENT_FLEET_REPLAY_DB:-}" ] &&
+    git diff --name-only "$base_tip" HEAD | grep -Eq "$reducer"; then
+    echo "MERGE GATE: REPLAY SKIPPED: this changes the reducer or the event types and AGENT_FLEET_REPLAY_DB is not set, so nothing checked how the event log folds" >&2
 fi
 [ -z "$stack" ] || step "passed tree $(git rev-parse 'HEAD^{tree}')"
 step "passed at $(git rev-parse --short HEAD)"

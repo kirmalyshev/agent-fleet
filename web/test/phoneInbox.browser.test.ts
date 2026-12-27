@@ -349,12 +349,40 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
     open(async (page, hub) => {
       hub.given(g => void g.sent.push({id: 't1', press: 'p', text: 'Fix the failing tests in my-repo and then open a pull request for review', since, state: 'sent'}));
       await polled(page);
-      const said = page.locator('[data-given]').getByText(/^Sent · /);
+      const said = page.locator('[data-given]').getByText(/^sent · /);
       await soon(page, said.waitFor());
       assert.ok((await box(said)).height < 30, `${(await box(said)).height} px high`);
       await noOverflow(page);
     }));
 
+
+  // A finger's taps are held while a window comes in: 150 ms of that, not the theme's 400 (#2090).
+  // By the entrance's own duration and end, not by the clock: a loaded machine starts it late.
+  test('Start new comes in within 150 ms and then takes a tap', () =>
+    open(async page => {
+      await page.getByRole('button', {name: 'Start new'}).tap();
+      const dialog = page.getByRole('dialog');
+      const seconds = await dialog.evaluate(el => parseFloat(getComputedStyle(el).animationDuration));
+      assert.ok(seconds > 0 && seconds <= 0.15, `the entrance takes ${seconds} s`);
+      await dialog.evaluate(el => Promise.allSettled(el.getAnimations().map(a => a.finished)).then(() => undefined));
+      // The cover that holds taps goes just after; a tap on the words waits for it.
+      await dialog.getByText('Build an iOS app for my recipes').tap();
+      assert.equal(await dialog.getByRole('textbox').inputValue(), 'Build an iOS app for my recipes');
+    }));
+
+  test('with reduced motion Start new only fades in', () =>
+    open(async page => {
+      await page.emulateMedia({reducedMotion: 'reduce'});
+      // The fade is made to last: it takes 150 ms, a busy machine can be later than that, and then
+      // there is nothing to read (#2345). So it is still running whenever it is looked at.
+      await page.addStyleTag({content: 'dialog, [role=dialog] { animation-duration: 600s !important; transition-duration: 600s !important; }'});
+      await page.getByRole('button', {name: 'Start new'}).tap();
+      const dialog = page.getByRole('dialog');
+      await dialog.waitFor();
+      const moves = await dialog.evaluate(el => el.getAnimations().flatMap(a => (a.effect as KeyframeEffect).getKeyframes().flatMap(k => Object.keys(k))));
+      assert.ok(moves.includes('opacity'), `no fade: ${moves}`);
+      assert.deepEqual(moves.filter(k => /transform|translate|scale|rotate/.test(k)), []);
+    }));
 
   test('the toast after Send comes once the window has gone, and a moment later (#1683)', () =>
     open(async page => {
@@ -366,11 +394,13 @@ suite('the Inbox on a phone', {concurrency: availableParallelism()}, () => {
         const at = ((window as unknown as {at: {gone?: number; said?: number}}).at = {} as {gone?: number; said?: number});
         new MutationObserver(() => {
           if (!document.querySelector('[role=dialog] textarea, dialog textarea')) at.gone ??= performance.now();
-          if (document.body.textContent!.includes('The Inbox follows it.')) at.said ??= performance.now();
+          if (document.body.textContent!.includes('You find it at the bottom of the Inbox.')) at.said ??= performance.now();
         }).observe(document.body, {childList: true, subtree: true, characterData: true});
       });
       await dialog.getByRole('button', {name: 'Send'}).click();
-      await soon(page, page.getByText('The Inbox follows it.').first().waitFor());
+      // Not fast-forwarded: a clock that jumps 3 s at a time can bring the toast and dismiss it
+      // between two looks (#2128). The installed clock runs by itself too.
+      await page.getByText('You find it at the bottom of the Inbox.').first().waitFor();
       const {gone, said} = await page.evaluate(() => (window as unknown as {at: {gone: number; said: number}}).at);
       assert.ok(said - gone >= 300, `${said - gone} ms after the window went`);
     }));

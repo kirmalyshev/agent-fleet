@@ -262,7 +262,7 @@ fn a_folder_is_counted_before_it_is_removed_and_what_is_not_read_is_said() {
 #[test]
 fn a_program_that_tells_nothing_makes_its_task_partial() {
     let mut f = Fx::new();
-    let up = serde_json::json!({ "agent": A, "host": "h", "kind": "codex", "state": "working" });
+    let up = serde_json::json!({ "agent": A, "host": "h", "kind": "devin", "state": "working" });
     let up: AgentUp = serde_json::from_value(up).unwrap();
     f.event("08:00:00", None, Known::AgentUp(up));
     f.assign("09:00:00", "task:p/1", A);
@@ -456,4 +456,370 @@ fn a_locked_ledger_holds_a_delete_for_the_limit_and_no_longer() {
     );
     release.join().unwrap();
     assert_eq!(gaps(&f), 0);
+}
+
+/// One line of a rollout file, `ms` after 10:00.
+fn roll(ms: i64, kind: &str, payload: serde_json::Value) -> String {
+    let at = at("10:00:00") + chrono::Duration::milliseconds(ms);
+    serde_json::json!({"timestamp": at.to_rfc3339(), "type": kind, "payload": payload}).to_string()
+}
+
+fn counted(ms: i64, input: u64, cached: u64, output: u64) -> String {
+    let usage = serde_json::json!({"input_tokens": input, "cached_input_tokens": cached,
+        "output_tokens": output});
+    let info = serde_json::json!({"total_token_usage": usage, "last_token_usage": usage});
+    roll(
+        ms,
+        "event_msg",
+        serde_json::json!({"type": "token_count", "info": info}),
+    )
+}
+
+#[test]
+fn a_rollout_counts_what_each_total_grew_by_and_a_fork_not_its_parents() {
+    let mut f = Fx::new();
+    let dir = f.data.join("sessions/2026/12/24");
+    std::fs::create_dir_all(&dir).unwrap();
+    f.ledger.rollouts = vec![f.data.join("sessions")];
+    let meta = |forked: bool| {
+        let mut p = serde_json::json!({"cwd": "/w/a", "timestamp": "2026-12-24T10:00:00Z"});
+        if forked {
+            p["forked_from_id"] = "parent".into();
+        }
+        roll(0, "session_meta", p)
+    };
+    let turn = || {
+        let p = serde_json::json!({"model": "gpt-x", "effort": "high"});
+        roll(1, "turn_context", p)
+    };
+    let write = |name: &str, lines: &[String]| {
+        let path = dir.join(format!("rollout-2026-12-24T10-00-00-{name:0>36}.jsonl"));
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        lines.iter().for_each(|l| text += &format!("{l}\n"));
+        std::fs::write(path, text).unwrap();
+    };
+    let first = counted(20_000, 100, 40, 10);
+    let again = counted(21_000, 100, 40, 10);
+    write("1", &[meta(false), turn(), first, again]);
+    // The fork's copy of its parent's, then its own.
+    let copied = counted(100, 100, 40, 10);
+    write(
+        "2",
+        &[meta(true), turn(), copied, counted(12_000, 130, 60, 15)],
+    );
+    let read = |f: &mut Fx| f.ledger.read(&[], at("11:00:00"), u64::MAX).unwrap();
+    assert!(read(&mut f));
+    // A later look goes on from the total saved.
+    write("1", &[counted(30_000, 250, 100, 30)]);
+    assert!(read(&mut f));
+    let q = "SELECT SUM(input), SUM(cache_read), SUM(output), COUNT(*), MIN(model) FROM answers";
+    let got: (i64, i64, i64, i64, String) = f
+        .ledger
+        .db
+        .query_row(q, [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap();
+    // 60 and 90 new input of the first, 10 of the fork; output 10 and 20, and 5.
+    assert_eq!(got, (160, 120, 35, 3, "gpt-x".to_string()));
+    let q = "SELECT DISTINCT folder FROM folders";
+    let folder: String = f.ledger.db.query_row(q, [], |r| r.get(0)).unwrap();
+    assert_eq!(folder, "-w-a");
+}
+
+#[test]
+fn a_codex_agent_whose_file_is_not_found_makes_its_task_partial_until_it_is() {
+    let mut f = Fx::new();
+    let up = serde_json::json!({ "agent": A, "host": "h", "kind": "codex", "state": "working" });
+    let up: AgentUp = serde_json::from_value(up).unwrap();
+    f.event("08:00:00", None, Known::AgentUp(up));
+    f.assign("09:00:00", "task:p/1", A);
+    let task = Some("task:p/1".to_string());
+    let partial = vec![(task.clone(), A.to_string(), None, vec![TokenGap::Program])];
+    assert_eq!(f.pass("11:00:00"), partial);
+    // The same name was a devin too: no Codex file takes that mark back.
+    f.ledger
+        .db
+        .execute(
+            "INSERT INTO answers (id, at, gap, agent, task, project)
+             VALUES ('program:d', ?1, 'program', ?2, 'task:p/2', 'p')",
+            rusqlite::params![at("09:30:00").timestamp_millis(), A],
+        )
+        .unwrap();
+    // Found later: an answer of its own takes the gap back, on the day it was on.
+    f.ledger
+        .db
+        .execute(
+            "INSERT INTO answers (id, session, at, model, output, agent, task, project)
+             VALUES ('codex:x', 'x', ?1, 'gpt-x', 7, ?2, 'task:p/1', 'p')",
+            rusqlite::params![at("10:00:00").timestamp_millis(), A],
+        )
+        .unwrap();
+    let devin = Some("task:p/2".to_string());
+    assert_eq!(
+        f.pass("13:00:00"),
+        vec![
+            (devin, A.to_string(), None, vec![TokenGap::Program]),
+            (task, A.to_string(), Some(7), vec![]),
+        ]
+    );
+}
+
+/// The `billing` of each model of the one report due at `t`.
+fn billing_at(f: &mut Fx, t: &str) -> Vec<(String, Option<crate::event::TokenBilling>)> {
+    f.ledger.follow(&f.log, "h").unwrap();
+    f.ledger
+        .read(std::slice::from_ref(&f.projects), at(t), u64::MAX)
+        .unwrap();
+    let due = f.ledger.due(&State::default(), "h", at(t), 9).unwrap();
+    due.iter()
+        .flat_map(|r| &r.used.models)
+        .map(|m| (m.model.clone(), m.billing.clone()))
+        .collect()
+}
+
+fn billed(id: &str, model: &str, prompt: u64, usage: Value) -> String {
+    let mut u = serde_json::json!({ "input_tokens": prompt, "cache_creation_input_tokens": 20,
+        "cache_read_input_tokens": 0, "output_tokens": 7,
+        "cache_creation": { "ephemeral_1h_input_tokens": 15 },
+        "service_tier": "standard", "speed": "standard", "inference_geo": "global" });
+    for (k, v) in usage.as_object().unwrap() {
+        u[k] = v.clone();
+    }
+    serde_json::json!({
+        "type": "assistant", "timestamp": "2026-12-24T10:00:00Z",
+        "message": { "id": id, "model": model, "usage": u },
+    })
+    .to_string()
+}
+
+#[test]
+fn a_report_says_what_a_price_needs_of_the_list_price_answers_and_of_the_rest() {
+    let mut f = Fx::new();
+    f.session(A, "s1");
+    let haiku = "claude-haiku-5-5";
+    let none = serde_json::json!({});
+    f.write(
+        "s1.jsonl",
+        &[
+            billed("small", haiku, 10, none.clone()),
+            billed("big", haiku, 200_000, none),
+            // Batch is said before fast, and fast before the region.
+            billed(
+                "off",
+                haiku,
+                300_000,
+                serde_json::json!({ "service_tier": "batch", "speed": "fast" }),
+            ),
+            billed("us", haiku, 5, serde_json::json!({ "inference_geo": "us" })),
+        ],
+    );
+    let got = billing_at(&mut f, "11:00:00");
+    let b = got[0].1.as_ref().unwrap();
+    // The two at list price: the batch and region ones are in their own parts only.
+    assert_eq!(b.cache_write_long, Some(30));
+    let above = &b.above[0];
+    assert_eq!(above.prompt_over, 100_000);
+    assert_eq!(
+        (above.input, above.cache_write_long, above.output),
+        (Some(200_000), Some(15), Some(7))
+    );
+    let off: Vec<_> = b
+        .off_list
+        .iter()
+        .map(|o| (o.why.as_str(), o.input))
+        .collect();
+    assert_eq!(off, [("batch", Some(300_000)), ("region", Some(5))]);
+}
+
+#[test]
+fn a_sum_with_an_answer_read_before_prices_says_nothing_of_one() {
+    let mut f = Fx::new();
+    f.session(A, "s1");
+    let none = serde_json::json!({});
+    f.write("s1.jsonl", &[billed("old", "claude-x", 1, none.clone())]);
+    billing_at(&mut f, "11:00:00");
+    // As a ledger from before had it.
+    f.ledger
+        .db
+        .execute("UPDATE answers SET billed = NULL WHERE id = 'old'", [])
+        .unwrap();
+    f.write("s1.jsonl", &[billed("new", "claude-x", 1, none)]);
+    assert_eq!(billing_at(&mut f, "13:00:00"), [("claude-x".into(), None)]);
+}
+
+#[test]
+fn a_ledger_from_before_gains_the_columns_and_keeps_its_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("tokens.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE answers (id TEXT PRIMARY KEY, session TEXT, at INTEGER NOT NULL, model TEXT,
+            effort TEXT, input INTEGER, cache_write INTEGER, cache_read INTEGER, output INTEGER,
+            gap TEXT, agent TEXT, task TEXT, project TEXT);
+         INSERT INTO answers (id, at) VALUES ('old', 1);",
+    )
+    .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let ledger = Ledger::open(dir.path()).unwrap();
+        let q = "SELECT COUNT(*) FROM answers WHERE billed IS NULL";
+        let n: i64 = ledger.db.query_row(q, [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 1);
+    }
+}
+
+#[test]
+fn a_rollout_says_its_tier_and_the_size_of_each_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Ledger::open(dir.path()).unwrap();
+    let mut r = Default::default();
+    let count = |total: u64, last: u64| {
+        serde_json::json!({ "type": "event_msg", "timestamp": "2026-12-24T10:00:00Z",
+            "payload": { "type": "token_count", "info": {
+                "total_token_usage": { "input_tokens": total, "output_tokens": 1 },
+                "last_token_usage": { "input_tokens": last, "output_tokens": 1 } } } })
+        .to_string()
+    };
+    let tier = |t: &str| {
+        serde_json::json!({ "type": "event_msg", "payload": { "type": "thread_settings_applied",
+            "thread_settings": { "service_tier": t } } })
+        .to_string()
+    };
+    let lines = [
+        count(100, 100),
+        tier("priority"),
+        count(400, 300),
+        tier("default"),
+        count(900, 500),
+    ];
+    for line in lines {
+        ledger
+            .rollout_line(&mut r, line.as_bytes(), "s", at("00:00:00"))
+            .unwrap();
+    }
+    let mut q = ledger
+        .db
+        .prepare("SELECT off, prompt, billed FROM answers ORDER BY prompt")
+        .unwrap();
+    let got: Vec<(Option<String>, i64, i64)> = q
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        got,
+        [
+            (None, 100, 1),
+            (Some("fast".into()), 300, 1),
+            (None, 500, 1)
+        ]
+    );
+}
+
+/// A rollout file under the ledger's own folder, and a pass over it.
+struct RolloutFile {
+    dir: tempfile::TempDir,
+    ledger: Ledger,
+    total: u64,
+}
+
+impl RolloutFile {
+    const NAME: &str = "rollout-t-00000000-0000-0000-0000-000000000000.jsonl";
+
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        ledger.rollouts = vec![dir.path().to_path_buf()];
+        Self {
+            dir,
+            ledger,
+            total: 0,
+        }
+    }
+
+    fn line(&mut self, line: Value) {
+        use std::io::Write;
+        let path = self.dir.path().join(Self::NAME);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(file, "{line}").unwrap();
+    }
+
+    /// A settings record, naming `tier` or none.
+    fn settings(&mut self, tier: Option<&str>) {
+        let mut settings = serde_json::json!({});
+        if let Some(tier) = tier {
+            settings["service_tier"] = tier.into();
+        }
+        self.line(serde_json::json!({ "type": "event_msg",
+            "payload": { "type": "thread_settings_applied", "thread_settings": settings } }));
+    }
+
+    /// One request of `input` tokens, read in a pass of its own.
+    fn request(&mut self, input: u64) {
+        self.total += input;
+        let total = self.total;
+        self.line(
+            serde_json::json!({ "type": "event_msg", "timestamp": "2026-12-24T10:00:00Z",
+            "payload": { "type": "token_count", "info": {
+                "total_token_usage": { "input_tokens": total, "output_tokens": 1 },
+                "last_token_usage": { "input_tokens": input, "output_tokens": 1 } } } }),
+        );
+        self.ledger.read(&[], at("11:00:00"), u64::MAX).unwrap();
+    }
+
+    /// `(off, prompt, billed)` of each answer.
+    fn answers(&self) -> Vec<(Option<String>, i64, bool)> {
+        let q = "SELECT off, prompt, billed IS NOT NULL FROM answers ORDER BY prompt";
+        let mut q = self.ledger.db.prepare(q).unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+}
+
+#[test]
+fn a_tier_that_goes_away_does_not_come_back_in_the_next_pass() {
+    let mut f = RolloutFile::new();
+    f.settings(Some("priority"));
+    f.request(100);
+    f.settings(None);
+    f.request(200);
+    f.request(300);
+    let fast = Some("fast".to_string());
+    assert_eq!(
+        f.answers(),
+        [(fast, 100, true), (None, 200, true), (None, 300, true)]
+    );
+}
+
+#[test]
+fn a_rollout_begun_by_an_older_binary_has_no_price_until_it_says_its_tier() {
+    let mut f = RolloutFile::new();
+    f.request(100);
+    // As an older binary left it, at the update or after a rollback: read on, no tier kept.
+    f.request(200);
+    f.ledger
+        .db
+        .execute("UPDATE rollout_tiers SET upto = upto - 1", [])
+        .unwrap();
+    f.request(300);
+    f.request(400);
+    f.settings(Some("priority"));
+    f.request(500);
+    let billed: Vec<_> = f.answers().into_iter().map(|a| (a.1, a.2)).collect();
+    assert_eq!(
+        billed,
+        [
+            (100, true),
+            (200, true),
+            (300, false),
+            (400, false),
+            (500, true)
+        ]
+    );
 }

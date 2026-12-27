@@ -2,6 +2,7 @@
 //! `migrate` (#785), and `repo rm`, which disconnects a repository and cancels its open tasks
 //! unless another live host still serves it.
 
+use crate::client::Refused;
 use crate::*;
 
 /// The one-shot backlog sweep: cancel every open task with no live owner and resolve the
@@ -319,7 +320,7 @@ async fn migrate_tasks(
         // removed it and it is not up again — a kept retire outlives a same-id respawn.
         let owner_gone = match t.owner_or_last_owner() {
             Some(owner) => {
-                !state.agents.remembers(owner)
+                !state.agents.may_be_remembered(owner, chrono::Utc::now())
                     || (!state.agents.contains_key(owner) && state.retire_removed(owner))
             }
             None => t.state() != TaskState::Submitted,
@@ -367,10 +368,13 @@ async fn migrate_tasks(
             }
         }
     }
+    // Only GitHub is asked: a namesake there would answer for a repository that is elsewhere.
+    let (asked, elsewhere) = on_github(by_repo, crate::forge::to_ask);
+    stay += elsewhere;
     let mut closed: Vec<(String, TaskState)> = Vec::new();
-    for (repo, want) in by_repo {
+    for (repo, want) in asked {
         let recs: Vec<u64> = want.iter().map(|(_, r, _)| r.n).collect();
-        match chores::record_states(gh, &repo, &recs).await {
+        match crate::forge::record_states(gh, &repo, &recs).await {
             Ok(got) => {
                 for (id, rec, gone) in want {
                     match got.get(&rec.n) {
@@ -528,7 +532,7 @@ pub(crate) async fn migrate(ctx: &Ctx) -> Result<()> {
     let Cmd::Migrate { apply } = &ctx.cli.cmd else {
         unreachable!()
     };
-    let gh = crate::gh::bin();
+    let gh = crate::forge::program();
     migrate_tasks(
         ctx,
         &gh,
@@ -552,6 +556,7 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             lead,
             queued,
             after,
+            goal,
         } => {
             let task = ctx.task_id(task);
             let project = ctx.project_of(&task);
@@ -566,7 +571,16 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     "hub unreachable ({err}); task add is exclusive, so it is refused, not spooled"
                 )
             })?;
-            if !known.tasks.contains_key(&task) {
+            let new = !known.tasks.contains_key(&task);
+            // Asked for: refused before anything is written. Inherited: only for new work.
+            let goal = match goal {
+                Some(g) => Some(cli::goals::goal_id(g)),
+                None => new.then(|| cli::goals::inherited(&known, &me.id)).flatten(),
+            };
+            if let Some(g) = &goal {
+                cli::goals::open_goal(&known, g)?;
+            }
+            if new {
                 let title = title.clone().unwrap_or_else(|| task.clone());
                 let created = Envelope::new(
                     me.clone(),
@@ -591,12 +605,18 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
                     );
                 }
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+                if let Some(g) = &goal {
+                    cli::goals::hang(ctx, &me, &task, g).await?;
+                }
                 println!("{task} queued, no owner");
                 return Ok(());
             }
             if known.owner_of(&task) == Some(agent.as_str()) {
                 println!("{task} is already assigned to {agent}");
                 add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+                if let Some(g) = &goal {
+                    cli::goals::hang(ctx, &me, &task, g).await?;
+                }
                 return Ok(());
             }
             let assigned = claim_of(&known, me.clone(), &project, &task, &agent, lead.clone());
@@ -604,6 +624,9 @@ pub(crate) async fn task(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             client.write_exclusive(&assigned).await?;
             println!("task.assigned {id}: {task} → {agent}");
             add_deps(ctx, &client, &me, &project, &task, &known, after).await?;
+            if let Some(g) = &goal {
+                cli::goals::hang(ctx, &me, &task, g).await?;
+            }
         }
         TaskCmd::Rm { orphaned: true, .. } => {
             sweep_orphaned_tasks(ctx).await?;
@@ -851,6 +874,19 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     };
     match sub {
         Some(AskCmd::Ls) => print!("{}", ui::asks(&ctx.state_to_show().await?, now)),
+        Some(AskCmd::Show { ask, json }) => {
+            let state = ctx.state_to_show().await?;
+            let Some(card) = ui::Card::of(&state, ask, now) else {
+                bail!(
+                    "no question {}: the id is unknown, or it was closed too long ago to be kept",
+                    ui::visible(ask)
+                );
+            };
+            match json {
+                true => println!("{}", serde_json::to_string_pretty(&card)?),
+                false => print!("{}", card.text()),
+            }
+        }
         Some(AskCmd::Answer { ask, text }) => {
             let id = ctx.ask_id(ask).await?;
             let me = ctx.me().await?;
@@ -895,15 +931,24 @@ pub(crate) async fn ask(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             answer,
         }) => {
             let id = ctx.ask_id(ask).await?;
+            let answer = answer.clone();
+            let answer = answer.map(cli::chat::words_or_stdin).transpose()?;
             let e = Envelope::new(
                 ctx.me().await?,
                 &ctx.cli.project,
                 Known::AskWithdrawn(AskWithdrawn {
-                    answer: answer.clone(),
+                    answer,
                     reason: reason.clone(),
                 }),
             );
-            ctx.write(e.re(&id)).await?;
+            if let Err(err) = ctx.write(e.re(&id)).await {
+                return Err(match err.downcast_ref::<Refused>() {
+                    Some(r) if r.message.contains(hub::WAITS_FOR_PRESS) => {
+                        anyhow::anyhow!("{err:#}; {}", answer_on_board(&ctx.cli.instance))
+                    }
+                    _ => err,
+                });
+            }
         }
         None => {
             let (Some(task), Some(question)) = (task, question) else {
@@ -1071,6 +1116,16 @@ async fn ring_lead(
     Ok(())
 }
 
+/// The way on from a card that waits for a press (#2173): the hub does not know the instance
+/// this command names it by.
+fn answer_on_board(instance: &str) -> String {
+    let flag = match instance {
+        crate::client::DEFAULT_INSTANCE => String::new(),
+        name => format!(" --instance {name}"),
+    };
+    format!("answer it on the board: agent-fleet{flag} ui")
+}
+
 /// The rules by which a question is the operator's, as `ask` names them when it gets none. A
 /// suggestion: any name is taken.
 const RULE_NAMES: [&str; 10] = [
@@ -1197,7 +1252,7 @@ fn refuse_hidden(command: &str) -> Result<()> {
 
 /// Why `--context` reads as a wall of text on the card (#1498): a line too long to take in, or
 /// several links run together. `None` for text the board can draw as it stands.
-fn wall_of_text(context: &str) -> Option<String> {
+pub(crate) fn wall_of_text(context: &str) -> Option<String> {
     let why = context.lines().enumerate().find_map(|(at, line)| {
         // A command has its own limit, and is no list of links.
         if crate::state::parse_command_line(line).is_some() {
@@ -1248,6 +1303,18 @@ fn wall_of_text(context: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_way_on_from_a_refused_chat_answer_names_a_named_fleet() {
+        assert_eq!(
+            answer_on_board("default"),
+            "answer it on the board: agent-fleet ui"
+        );
+        assert_eq!(
+            answer_on_board("work"),
+            "answer it on the board: agent-fleet --instance work ui"
+        );
+    }
 
     /// #1741: the command to run again is one the parser takes, whatever was given of the two
     /// flags.
@@ -1349,10 +1416,38 @@ mod tests {
         assert!(with_commands(None, "my laptop", &[]).is_err());
     }
 
+    /// `ask show` of an id the state does not hold: one line and a failure (exit code 1).
+    #[tokio::test]
+    async fn ask_show_of_an_unknown_id_fails_in_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = hub::router(
+            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "tok".into(),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let token = dir.path().join("token");
+        std::fs::write(&token, "tok").unwrap();
+        let mut args = vec!["agent-fleet", "--hub", &base, "--token-file"];
+        args.push(token.to_str().unwrap());
+        args.extend(["ask", "show", "01NO\u{1b}SUCH"]);
+        let ctx = Ctx {
+            cli: Cli::try_parse_from(args).unwrap(),
+            paths: Paths {
+                dir: dir.path().to_path_buf(),
+            },
+        };
+        let e = ask(&ctx, Utc::now()).await.unwrap_err().to_string();
+        assert!(e.starts_with("no question 01NO⟨U+001B⟩SUCH:"), "{e}");
+        assert!(!e.contains('\n'), "{e}");
+        server.abort();
+    }
+
     /// #1498: agents are shown the example the refusal shows.
     #[test]
     fn the_help_and_the_shipped_texts_show_the_context_example() {
-        let help = <crate::cli::Cli as clap::CommandFactory>::command()
+        let help = crate::cli::Cli::command()
             .find_subcommand_mut("ask")
             .unwrap()
             .render_long_help()
@@ -1864,6 +1959,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: vec!["o/p".into()],
+                numbers_apart: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,
@@ -1991,6 +2087,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: vec!["o/p".into()],
+                numbers_apart: None,
                 claude_untrusted: None,
                 stats: None,
                 commit: None,
@@ -2403,5 +2500,42 @@ mod tests {
             "one refused task must not keep the rest orphaned"
         );
         server.abort();
+    }
+}
+
+/// The repositories of `by_repo` that are on GitHub, and how many entries the others held.
+fn on_github<T>(
+    by_repo: BTreeMap<String, Vec<T>>,
+    forge_of: impl Fn(&str) -> crate::forge::Forge,
+) -> (BTreeMap<String, Vec<T>>, usize) {
+    let mut asked = by_repo;
+    let mut left = 0;
+    asked.retain(|repo, want| {
+        let github = forge_of(repo) == crate::forge::Forge::GitHub;
+        if !github {
+            left += want.len();
+        }
+        github
+    });
+    (asked, left)
+}
+
+#[cfg(test)]
+mod migrate_tests {
+    use std::collections::BTreeMap;
+
+    use crate::forge::Forge;
+
+    #[test]
+    fn migrate_asks_github_for_no_repository_that_is_elsewhere() {
+        let tasks = |repo: &str| (repo.to_string(), vec![1, 2]);
+        let by_repo = BTreeMap::from([tasks("o/r"), tasks("team/app"), tasks("team/local")]);
+        let (asked, left) = super::on_github(by_repo, |repo| match repo {
+            "o/r" => Forge::GitHub,
+            "team/app" => Forge::Elsewhere,
+            _ => Forge::None,
+        });
+        assert_eq!(asked.into_keys().collect::<Vec<_>>(), ["o/r"]);
+        assert_eq!(left, 4);
     }
 }

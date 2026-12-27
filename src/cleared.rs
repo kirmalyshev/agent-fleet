@@ -46,9 +46,9 @@ impl Cleared {
         self.add(repo, |k| &mut k.packages, packages);
     }
 
-    /// `tree` for a removal reported as file lengths.
+    /// `tree` for a removed tree as it was measured, in disk blocks.
     pub fn tree_freed(&mut self, repo: Option<&str>, s: &Sizes) {
-        self.tree(repo, s.freed, s.built.freed, s.packages.freed);
+        self.tree(repo, s.disk, s.built.disk, s.packages.disk);
     }
 
     pub fn absorb(&mut self, other: &Cleared) {

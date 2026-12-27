@@ -1,4 +1,5 @@
-//! What the Claude sessions of this host spent (#1721), counted from their transcripts into a
+//! What the Claude and Codex sessions of this host spent (#1721), counted from their own files
+//! (`codex.rs` reads Codex's) into a
 //! ledger in the host's data dir, `tokens.db`. Only counts, model and effort names are kept or
 //! sent: no transcript text.
 //!
@@ -21,6 +22,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::event::{Body, Event, Known, ModelTokens, TaskState, TokenGap, TokensUsed};
+use crate::prices::Table;
+use crate::program::{Program, TokenLog};
 use crate::state::State;
 use crate::store::Store;
 
@@ -46,10 +49,12 @@ CREATE TABLE IF NOT EXISTS files (path TEXT PRIMARY KEY, offset INTEGER NOT NULL
 CREATE TABLE IF NOT EXISTS answers (
     id TEXT PRIMARY KEY, session TEXT, at INTEGER NOT NULL, model TEXT, effort TEXT,
     input INTEGER, cache_write INTEGER, cache_read INTEGER, output INTEGER,
-    gap TEXT, agent TEXT, task TEXT, project TEXT);
+    gap TEXT, agent TEXT, task TEXT, project TEXT,
+    billed INTEGER, long INTEGER, off TEXT, prompt INTEGER);
 CREATE INDEX IF NOT EXISTS answers_free ON answers (at) WHERE agent IS NULL;
 CREATE INDEX IF NOT EXISTS answers_key ON answers (agent, task, at);
 CREATE INDEX IF NOT EXISTS answers_unread ON answers (session) WHERE gap = 'unread';
+CREATE INDEX IF NOT EXISTS answers_unfound ON answers (agent) WHERE gap = 'unfound';
 CREATE TABLE IF NOT EXISTS sessions (session TEXT PRIMARY KEY, agent TEXT NOT NULL, project TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS holds (
     event TEXT PRIMARY KEY, agent TEXT NOT NULL, task TEXT NOT NULL, project TEXT NOT NULL,
@@ -60,6 +65,10 @@ CREATE TABLE IF NOT EXISTS trees (
     since INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS trees_folder ON trees (folder, since);
 CREATE TABLE IF NOT EXISTS renames (event TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS rollouts (
+    path TEXT PRIMARY KEY, started INTEGER, forked INTEGER NOT NULL, model TEXT, effort TEXT,
+    input INTEGER NOT NULL, cached INTEGER NOT NULL, written INTEGER NOT NULL, output INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS rollout_tiers (path TEXT PRIMARY KEY, tier TEXT, upto INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS folders (session TEXT PRIMARY KEY, folder TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kinds (agent TEXT PRIMARY KEY, kind TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS dirty (agent TEXT, task TEXT, day TEXT, PRIMARY KEY (agent, task, day));
@@ -87,8 +96,10 @@ pub struct Report {
 struct Transcript {
     path: PathBuf,
     session: String,
-    /// The name of its directory under `projects`.
+    /// The name of its directory under `projects`; empty for a rollout, whose first line says.
     folder: String,
+    /// A Codex rollout, not a claude transcript.
+    rollout: bool,
 }
 
 /// Why a transcript was not read. Only the file's own fault leaves a gap; a ledger that is
@@ -131,6 +142,7 @@ fn in_folder(folder: &Path, out: &mut Vec<Transcript>) {
                     session: s.into(),
                     folder: name.clone(),
                     path,
+                    rollout: false,
                 });
             }
         } else if let Some(session) = e.file_name().to_str() {
@@ -145,6 +157,7 @@ fn in_folder(folder: &Path, out: &mut Vec<Transcript>) {
                             session: session.into(),
                             folder: name.clone(),
                             path: p,
+                            rollout: false,
                         });
                     }
                 }
@@ -155,6 +168,10 @@ fn in_folder(folder: &Path, out: &mut Vec<Transcript>) {
 
 pub struct Ledger {
     db: Connection,
+    /// The folders Codex writes its rollout files under.
+    pub rollouts: Vec<PathBuf>,
+    /// Which sizes of request each model is priced apart above.
+    table: Table,
 }
 
 impl Ledger {
@@ -166,7 +183,12 @@ impl Ledger {
         let db = Connection::open(data_dir.join("tokens.db"))?;
         db.busy_timeout(busy)?;
         db.execute_batch(SCHEMA)?;
-        Ok(Self { db })
+        billing::migrate(&db)?;
+        Ok(Self {
+            db,
+            table: Table::load(None)?,
+            rollouts: Vec::new(),
+        })
     }
 
     fn meta(&self, key: &str) -> Result<Option<String>> {
@@ -338,6 +360,9 @@ impl Ledger {
         {
             in_folder(&folder.path(), &mut found);
         }
+        for d in &self.rollouts {
+            codex::rollouts_under(d, &mut found);
+        }
         let oldest = std::time::SystemTime::from(now - chrono::Duration::days(KEEP_DAYS));
         let mut found: Vec<_> = found
             .into_iter()
@@ -408,10 +433,11 @@ impl Ledger {
             true => Some(self.db.unchecked_transaction()?),
             false => None,
         };
-        self.db.execute(
-            "INSERT OR IGNORE INTO folders VALUES (?1, ?2)",
-            [&t.session, &t.folder],
-        )?;
+        self.folder_of(&t.session, &t.folder)?;
+        let mut rollout = match t.rollout {
+            true => Some(self.rollout_state(&t.path, at).map_err(Unread::Ledger)?),
+            false => None,
+        };
         let (mut read, mut line, mut whole) = (0u64, Vec::new(), true);
         loop {
             line.clear();
@@ -420,12 +446,19 @@ impl Ledger {
                 break;
             }
             read += n as u64;
-            self.answer(&line, &t.session, oldest)
-                .map_err(Unread::Ledger)?;
+            match &mut rollout {
+                Some(r) => self.rollout_line(r, &line, &t.session, oldest),
+                None => self.answer(&line, &t.session, oldest),
+            }
+            .map_err(Unread::Ledger)?;
             if read >= budget || deadline.is_some_and(|d| Instant::now() >= d) {
                 whole = lines.fill_buf().map_err(Unread::File)?.is_empty();
                 break;
             }
+        }
+        if let Some(r) = &rollout {
+            self.save_rollout(&t.path, r, at + read)
+                .map_err(Unread::Ledger)?;
         }
         self.db.execute(
             "INSERT OR REPLACE INTO files VALUES (?1, ?2)",
@@ -465,11 +498,19 @@ impl Ledger {
         let n = |k: &str| usage[k].as_u64().map(|n| n as i64);
         // The lines of one answer may differ: the one with the most output is the whole one.
         // A copy in another session's file changes nothing.
+        let prompt = [
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+        ];
+        let prompt: i64 = prompt.iter().filter_map(|k| n(k)).sum();
         self.db.execute(
-            "INSERT INTO answers (id, session, at, model, effort, input, cache_write, cache_read, output)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO answers (id, session, at, model, effort, input, cache_write, cache_read, output,
+               long, off, prompt, billed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1)
              ON CONFLICT (id) DO UPDATE SET input = excluded.input, cache_write = excluded.cache_write,
-               cache_read = excluded.cache_read, output = excluded.output
+               cache_read = excluded.cache_read, output = excluded.output,
+               long = excluded.long, off = excluded.off, prompt = excluded.prompt, billed = 1
              WHERE excluded.session = answers.session AND excluded.output > answers.output",
             params![
                 id,
@@ -481,8 +522,22 @@ impl Ledger {
                 n("cache_creation_input_tokens"),
                 n("cache_read_input_tokens"),
                 n("output_tokens"),
+                usage["cache_creation"]["ephemeral_1h_input_tokens"]
+                    .as_u64()
+                    .map(|n| n as i64),
+                billing::claude_off_list(usage),
+                prompt,
             ],
         )?;
+        Ok(())
+    }
+
+    /// The folder a session's file lies in, or the one it says it ran in; the first one stands.
+    fn folder_of(&self, session: &str, folder: &str) -> rusqlite::Result<()> {
+        if !folder.is_empty() {
+            let q = "INSERT OR IGNORE INTO folders VALUES (?1, ?2)";
+            self.db.execute(q, [session, folder])?;
+        }
         Ok(())
     }
 
@@ -491,10 +546,7 @@ impl Ledger {
     fn unread(&self, files: &[&Transcript], now: DateTime<Utc>) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         for t in files {
-            self.db.execute(
-                "INSERT OR IGNORE INTO folders VALUES (?1, ?2)",
-                [&t.session, &t.folder],
-            )?;
+            self.folder_of(&t.session, &t.folder)?;
             self.db.execute(
                 "INSERT OR IGNORE INTO answers (id, session, at, gap) VALUES (?1, ?2, ?3, 'unread')",
                 params![
@@ -637,13 +689,30 @@ impl Ledger {
             )?;
         }
         drop(held);
-        // A program that tells no counts: each task it held says its total is partial.
+        // Work the ledger may not have counted makes its task's total partial: `program`, of a
+        // program that tells no counts; `unfound`, of one whose file is found by folder and was
+        // not. A transcript is found by the session the agent reported, so those are left out.
         self.db.execute(
             "INSERT OR IGNORE INTO answers (id, at, gap, agent, task, project)
-             SELECT 'program:' || h.event, h.since, 'program', h.agent, h.task, h.project
+             SELECT 'program:' || h.event, h.since,
+               IIF(k.kind IN (SELECT value FROM json_each(?3)), 'unfound', 'program'),
+               h.agent, h.task, h.project
              FROM holds h JOIN kinds k ON k.agent = h.agent
-             WHERE k.kind <> 'claude' AND h.since >= ?1",
-            [(now - chrono::Duration::days(KEEP_DAYS)).timestamp_millis()],
+             WHERE k.kind NOT IN (SELECT value FROM json_each(?2)) AND h.since >= ?1
+               AND NOT (k.kind IN (SELECT value FROM json_each(?3)) AND EXISTS (
+                 SELECT 1 FROM answers a WHERE a.agent = h.agent AND a.id GLOB 'codex:*'))",
+            params![
+                (now - chrono::Duration::days(KEEP_DAYS)).timestamp_millis(),
+                serde_json::to_string(&kinds_of(|l| matches!(l, TokenLog::Transcripts)))?,
+                serde_json::to_string(&kinds_of(|l| matches!(l, TokenLog::Rollouts(_))))?
+            ],
+        )?;
+        // Its file was found after all: the total is sent again without the gap. Only a rollout's
+        // answer says so, as one name may have been two programs.
+        self.db.execute(
+            "UPDATE answers SET gap = 'found' WHERE gap = 'unfound' AND EXISTS (
+               SELECT 1 FROM answers a WHERE a.agent = answers.agent AND a.id GLOB 'codex:*')",
+            [],
         )?;
         tx.commit()?;
         Ok(())
@@ -720,7 +789,9 @@ impl Ledger {
         const KEY: &str = "agent = ?1 AND task = ?2 AND at >= ?3 AND at < ?4";
         let mut models = Vec::new();
         let mut q = self.db.prepare_cached(&format!(
-            "SELECT model, effort, SUM(input), SUM(cache_write), SUM(cache_read), SUM(output)
+            "SELECT model, effort, SUM(input), SUM(cache_write), SUM(cache_read), SUM(output),
+                    MIN(billed IS NOT NULL OR COALESCE(input, 0) + COALESCE(cache_write, 0)
+                        + COALESCE(cache_read, 0) + COALESCE(output, 0) = 0)
              FROM answers WHERE {KEY} AND gap IS NULL GROUP BY model, effort ORDER BY model, effort"
         ))?;
         let mut rows = q.query(range)?;
@@ -728,9 +799,18 @@ impl Ledger {
             let n = |i| -> rusqlite::Result<Option<u64>> {
                 Ok(r.get::<_, Option<i64>>(i)?.map(|n| n as u64))
             };
+            let (model, effort): (String, Option<String>) = (r.get(0)?, r.get(1)?);
+            // One answer read without it, and the price of the whole sum is unknown.
+            let billing = if r.get(6)? {
+                let range = (agent, task, from.timestamp_millis(), to.timestamp_millis());
+                Some(self.billing(KEY, range, &model, effort.as_deref())?)
+            } else {
+                None
+            };
             models.push(ModelTokens {
-                model: r.get(0)?,
-                effort: r.get(1)?,
+                billing,
+                model,
+                effort,
                 input: n(2)?,
                 cache_write: n(3)?,
                 cache_read: n(4)?,
@@ -739,7 +819,7 @@ impl Ledger {
         }
         // A session with an unread part makes every total it is in partial.
         let mut q = self.db.prepare_cached(&format!(
-            "SELECT gap FROM answers WHERE {KEY} AND gap IS NOT NULL
+            "SELECT gap FROM answers WHERE {KEY} AND gap IN ('program', 'unfound', 'unread')
              UNION SELECT u.gap FROM answers u WHERE u.gap = 'unread' AND u.session IN
                  (SELECT session FROM answers WHERE {KEY})"
         ))?;
@@ -748,18 +828,16 @@ impl Ledger {
             .collect::<rusqlite::Result<Vec<_>>>()?
             .iter()
             .map(|g| match g.as_str() {
-                "program" => TokenGap::Program,
-                _ => TokenGap::Unread,
+                "unread" => TokenGap::Unread,
+                _ => TokenGap::Program,
             })
             .collect();
-        if models.is_empty() && gaps.is_empty() {
+        // Nothing to count is still a report where a gap was taken back.
+        let q = format!("SELECT project FROM answers WHERE {KEY} LIMIT 1");
+        let project: Option<String> = self.db.query_row(&q, range, |r| r.get(0)).optional()?;
+        let Some(project) = project else {
             return Ok(None);
-        }
-        let project: String = self.db.query_row(
-            &format!("SELECT project FROM answers WHERE {KEY} LIMIT 1"),
-            range,
-            |r| r.get(0),
-        )?;
+        };
         let used = TokensUsed {
             host: host.into(),
             agent: agent.into(),
@@ -831,6 +909,24 @@ impl Ledger {
     }
 }
 
+/// The kinds whose token log is one `of` takes.
+fn kinds_of(of: fn(TokenLog) -> bool) -> Vec<&'static str> {
+    let programs = crate::program::all().iter().filter(|p| of(p.token_log));
+    programs.map(|p| p.kind).collect()
+}
+
+/// Where this host's programs leave their rollout files.
+pub fn rollout_dirs() -> Vec<PathBuf> {
+    let (Some(home), _) = crate::transcripts::live_dirs() else {
+        return Vec::new();
+    };
+    let dir = |p: &&Program| match p.token_log {
+        TokenLog::Rollouts(dir) => Some(dir(&home)),
+        _ => None,
+    };
+    crate::program::all().iter().filter_map(dir).collect()
+}
+
 /// Counts a claude folder into the ledger of `data_dir` before it is removed: what a removal
 /// calls. Takes `BEFORE_DELETE` at most, give or take one wait for a locked ledger.
 pub fn count_before_delete(data_dir: &Path, folder: &Path) {
@@ -854,5 +950,8 @@ fn count_within(data_dir: &Path, folder: &Path, now: DateTime<Utc>, limit: Durat
     }
 }
 
+mod billing;
+mod codex;
+pub mod report;
 #[cfg(test)]
 mod tests;

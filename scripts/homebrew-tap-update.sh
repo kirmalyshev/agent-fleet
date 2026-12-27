@@ -11,7 +11,7 @@ tap=$3
 formula=$tap/Formula/agent-fleet.rb
 have=
 if [ -f "$formula" ]; then
-  have=$(sed -n 's|.*/releases/download/v\([0-9][^/]*\)/.*|\1|p' "$formula" | head -n 1)
+  have=$(sed -n 's|.*/releases/download/v\{0,1\}\([0-9][^/]*\)/.*|\1|p' "$formula" | head -n 1)
 fi
 if [ -n "$have" ] && [ "$have" != "$version" ] &&
   [ "$(printf '%s\n' "$have" "$version" | sort -V | tail -n 1)" = "$have" ]; then

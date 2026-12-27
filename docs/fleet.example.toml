@@ -76,7 +76,8 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # load per core is under this, the last admission is 60 s old
 #                                # and memory is not under the floor: the machine report's floor
 #                                # available, and, on Linux, swap under 90% full (counted only while
-#                                # less than a quarter of the memory is available). The first job waits for
+#                                # less than a quarter of the memory is available), or, on macOS, no
+#                                # memory pressure the system itself reports. The first job waits for
 #                                # the floor too, for 15 minutes at most;
 #                                # 0.0, the default, runs one job at a time
 #                                # (a --heavy run inside an admitted job runs at once)
@@ -95,9 +96,13 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # listen = "192.168.1.20:7443"   # one address of this machine, never 0.0.0.0 or ::
 # address = "hub.example:7443"   # what `agent-fleet pair` names instead, if phones use another
 #                                # (an older binary refuses this table: remove it before a rollback)
+# name = "home-server"           # what the app calls this hub: 1-32 of A-Za-z0-9 . _ -
+#                                # [default: the host name up to its first dot]
 
 # [hub]                          # the hub on this machine; only this machine file sets it
 # open_asks = false              # open the board's Inbox in this machine's browser when an ask lands there
+# pane_message_field = false     # a message field under each terminal of the board's Panes tab on a computer
+#                                # (a phone has it either way); read when the hub starts
 #                                # (an older binary refuses this table: remove it before a rollback)
 
 # [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
@@ -132,6 +137,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 
 # [vars]                         # extra brief tokens: @@ORG@@ renders "example"
 # ORG = "example"
+# host_tick = "off"              # the host does not run `coordinator tick` itself (machine's file)
 
 # Profiles: how to start one agent program. Keys:
 #   kind        the program: claude, codex, devin, agy, omp, cursor or grok (agent.start's kind)

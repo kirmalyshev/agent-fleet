@@ -95,6 +95,12 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub hub: HubConfig,
+    /// `[log]`: the daemons' own log file (`fleet_config::log_config`), of the machine's
+    /// fleet.toml alone; accepted and ignored in a checkout's.
+    #[serde(default)]
+    #[allow(dead_code)]
+    // lint-allow(wire): a table a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub log: LogConfig,
     /// `[phones]`: the port the hub opens for paired phones (`fleet_config::phones_config`).
     /// Read only from the machine's own fleet.toml. Untyped here: a later key inside it must not
     /// make this binary refuse the whole file.
@@ -121,19 +127,47 @@ pub struct FleetConfig {
     #[serde(default)]
     #[allow(dead_code)]
     pub doctor: DoctorConfig,
+    /// `[priority]`: whether agents' work runs below the person's programs (`lower_priority`).
+    /// Only the machine's fleet.toml sets it; a checkout's is accepted and never read.
+    #[serde(default)]
+    #[allow(dead_code)]
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub priority: Option<toml::Value>,
     /// `[heavy]`: in the machine's fleet.toml, the heavy-job queue (`fleet_config::heavy_config`);
-    /// in a checkout's, the repository's heavy `commands` (`fleet_config::repo_heavy_commands`).
+    /// in either file, heavy `commands` (`fleet_config::heavy_commands`, `repo_heavy_commands`).
     /// Both read the file themselves, so nothing reads this field.
     #[serde(default)]
     #[allow(dead_code)]
     // lint-allow(wire): an old key; only the path of its type changed.
     pub heavy: Option<HeavyConfig>,
+    /// `[comeback]`: the switch of the return after a crash (#2215), in the machine's fleet.toml.
+    /// Nothing reads it yet: the reader goes first, so that a rollback does not refuse the file.
+    #[serde(default)]
+    #[allow(dead_code)]
+    // lint-allow(wire): a table a person writes into the machine's file, read before it is used.
+    pub comeback: Option<toml::Value>,
     /// `[repos]`: `owner/repo` → this machine's checkout. Read only from the machine's own
     /// fleet.toml (`agent-fleet repo add`); ignored in a checkout's. The host reads it through
     /// `fleet_config::registered`, which needs no valid rules.
     #[serde(default)]
     #[allow(dead_code)]
     pub repos: BTreeMap<String, PathBuf>,
+    /// `[forge."owner/repo"]` (`fleet_config::forge_kinds`): where a repository is, when its
+    /// checkout's origin does not say it. Read only from the machine's own fleet.toml; raw, and
+    /// accepted and ignored in a checkout's, as `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub forge: Option<toml::Value>,
+    /// `[limits]` (`limits::read`): what agents may hold on this machine. Read only from the
+    /// machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub limits: Option<toml::Value>,
+    /// `[prices."<model>"]`: rows over `src/prices.toml` (#1721). Read only from the machine's
+    /// own fleet.toml; raw, and accepted and ignored in a checkout's, as `phones` is.
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub prices: Option<toml::Value>,
     /// `[update]` (`fleet_config::update_follows`): what this machine's self-update takes. Read
     /// only from the machine's own fleet.toml; raw, and accepted and ignored in a checkout's, as
     /// `phones` is.
@@ -240,10 +274,26 @@ pub struct MergeConfig {
     /// host runs a binary that knows the key: an older one refuses the whole table.
     #[serde(default)]
     pub up_to_date: bool,
+    /// Checks a PR's labels ask for (#1563). Set it only once every machine that merges runs a
+    /// binary that knows the key: an older one refuses the whole `[merge]`, so before a rollback
+    /// the key comes out.
+    #[serde(default)]
+    pub label_checks: Vec<LabelCheck>,
     /// Machine fleet.toml only (#1062): `[merge.repos."owner/repo"]`, a repository's own table
     /// in place of the machine-wide keys. A repository's file refuses it.
     #[serde(default)]
     pub repos: BTreeMap<String, MergeConfig>,
+}
+
+/// A PR with `label` merges only when the newest run, at the head that merges, of `check` succeeded.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LabelCheck {
+    pub label: String,
+    pub check: String,
+    /// A head with no run of the check passes: one the label starts only for some changes.
+    #[serde(default)]
+    pub if_run: bool,
 }
 
 /// `[idle]` in fleet.toml.
@@ -625,6 +675,7 @@ pub(crate) fn uncounted_review(repo: &str, title: &str, profile: &str) -> Option
     let (slug, pr) = words.find_map(|w| {
         let (slug, n) = w.trim_matches(crate::state::PUNCT).split_once('#')?;
         let slug = if slug.contains('/') { slug } else { repo };
+        let n = n.strip_prefix("pr").unwrap_or(n);
         Some((slug, n.parse::<u64>().ok()?))
     })?;
     Some(format!(
@@ -1440,6 +1491,12 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn a_title_with_the_pr_form_of_a_forge_that_numbers_apart_names_that_pr() {
+        let why = uncounted_review("team/app", "review team/app#pr2", "opus").unwrap();
+        assert!(why.contains("reviews team/app#2,"), "{why}");
+    }
+
+    #[test]
     fn a_nameless_fleet_toml_takes_the_herdr_session_we_are_in() {
         let machine = tempfile::tempdir().unwrap();
         let found = || {
@@ -1632,6 +1689,30 @@ default_expect = 30
         .unwrap();
         assert_eq!(c.doctor.heavy_rss_gb, Some(2.0));
         assert_eq!(c.doctor.heavy_cpu_pct, Some(300));
+    }
+
+    #[test]
+    fn agents_work_is_lowered_unless_the_machines_file_says_not() {
+        let machine = tempfile::tempdir().unwrap();
+        assert!(lower_priority(machine.path()), "no file");
+        for (src, lower) in [
+            ("", true),
+            ("[priority]\n", true),
+            ("[priority]\nlower = false\n", false),
+            ("[priority]\nlower = \"no\"\n", true),
+        ] {
+            let src = format!("{CFG}\n{src}");
+            std::fs::write(machine.path().join("fleet.toml"), &src).unwrap();
+            assert_eq!(lower_priority(machine.path()), lower, "{src}");
+            cfg(&src).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_comeback_table_does_not_refuse_the_file() {
+        let src = format!("{CFG}\n[comeback]\nenabled = true\nlater = 1\n");
+        assert!(cfg(&src).unwrap().comeback.is_some());
+        assert!(cfg(CFG).unwrap().comeback.is_none());
     }
 
     #[test]
@@ -2182,6 +2263,22 @@ profile = "devin"
         }
         // A bad section fails its own reader, not the others of the machine file.
         assert!(registered(dir.path()).unwrap().is_empty());
+        for (name, ok) in [
+            ("home-mac_2.lan", true),
+            (&"n".repeat(32), true),
+            (&"n".repeat(33), false),
+            ("", false),
+            ("home mac", false),
+            ("a&c=1", false),
+            ("büro", false),
+        ] {
+            std::fs::write(
+                dir.path().join("fleet.toml"),
+                format!("[phones]\nlisten = \"127.0.0.1:1\"\nname = \"{name}\"\n"),
+            )
+            .unwrap();
+            assert_eq!(phones_config(dir.path()).is_ok(), ok, "{name:?}");
+        }
     }
 
     /// The machine's file is also the fleet config of a checkout with none, so `[phones]`, and

@@ -2,7 +2,8 @@
 # `agent-fleet setup` on a clean machine (#1899): its own HOME, a real herdr and stand-ins for the
 # agent program and `gh`. One command must end with the hub, the host, a repository and a
 # coordinator up, and the coordinator starts one agent, so every First step of the board is ticked;
-# a second run changes nothing; `--remove` takes it away. Needs git, herdr, lsof, curl, python3.
+# a second run changes nothing; with the yes, the last test (#2151) goes through to one card and leaves
+# the checkout as it was; `--remove` takes it away. Needs git, herdr, lsof, curl, python3.
 # Usage: scripts/setup-e2e.sh <path to agent-fleet>
 set -eu
 [ $# -eq 1 ] || { echo "usage: $0 <agent-fleet>" >&2; exit 2; }
@@ -28,6 +29,39 @@ case "$*" in
   "auth status") echo '{"loggedIn": true}'; exit 0 ;;
   --version) echo "1.0.0 (stand-in)"; exit 0 ;;
 esac
+# The agent of setup's test (#2151): it answers the coordinator in one sentence.
+case "$*" in */reader/fleet-settings.json*)
+  (for i in $(seq 1 60); do
+     agent-fleet tell coordinator DONE o/r "An empty project, made for a test." && break; sleep 2
+   done) >>"$HOME/reader.log" 2>&1 & ;;
+esac
+# The coordinator's part in that test, as setup's note says it: an agent, its answer, one card,
+# and the card's id as the report.
+plays_the_test() {
+  task='' answered=''
+  for i in $(seq 1 180); do
+    sleep 2
+    heard=$(agent-fleet read)
+    printf '%s\n' "$heard"
+    if [ -z "$task" ]; then
+      case $heard in *"setup's own test"*)
+        task=$(printf '%s\n' "$heard" | grep -o '(ack [0-9A-Z]*)' | tail -1 | tr -d '()' | cut -d' ' -f2)
+        echo "Read the project." >"$HOME/reader.md"
+        agent-fleet spawn o/r --title "Read the project" --name reader --brief "$HOME/reader.md"
+        agent-fleet tell reader GO "$task" "read the project" ;;
+      esac
+    fi
+    case $heard in *"made for a test"*) answered=1 ;; esac
+    [ -n "$task" ] && [ -n "$answered" ] || continue
+    card=$(agent-fleet ask setup-test "Your fleet works. Did it get your project right?" \
+      --rule "setup's test" --why "only you know what your project is" \
+      --option "Yes, that is right" --option "Not quite, say what is wrong…" \
+      --context "- This is setup's test. It says: \"An empty project, made for a test.\"" |
+      grep -o '[0-9A-Z]\{26\}' | tail -1)
+    agent-fleet tell human:board DONE "$task" "$card"
+    return
+  done
+}
 # The coordinator takes its role and starts the one agent; that agent only stays at its prompt.
 case "$*" in *"agent-fleet role me root-coordinator"*)
   (for i in $(seq 1 30); do agent-fleet role me root-coordinator && break; sleep 2; done
@@ -40,6 +74,8 @@ case "$*" in *"agent-fleet role me root-coordinator"*)
         { echo 'max_load_per_core = 1000'; cat "$f"; } >"$f.new" && mv "$f.new" "$f"
       done
       agent-fleet spawn o/r --title "First agent"
+      # Only the first coordinator: a later one that still listened would outlive its `--remove`.
+      plays_the_test
     }
   ) >>"$HOME/coordinator.log" 2>&1 & ;;
 esac
@@ -53,7 +89,14 @@ box '✻ Working…'
 cat >/dev/null
 sleep 3600
 CLAUDE
-chmod +x "$t/bin/gh" "$t/bin/claude"
+# Stands in for the browser: notes what it was given, and fails while `$t/no-browser` is there.
+cat >"$t/bin/browser" <<BROWSER
+#!/bin/sh
+[ ! -e "$t/no-browser" ] || exit 1
+printf '%s\n' "\$1" >>"$t/opened"
+BROWSER
+chmod +x "$t/bin/gh" "$t/bin/claude" "$t/bin/browser"
+: >"$t/opened"
 
 # Where the program itself puts them in that HOME: a Mac has one folder for both.
 case $(uname) in
@@ -62,7 +105,10 @@ Darwin) config="$t/home/Library/Application Support/agent-fleet" data=$config ;;
 esac
 
 # Nothing of the caller's: not its fleet, not its herdr.
-run() { env -i HOME="$t/home" PATH="$t/bin:/usr/bin:/bin" SHELL=/bin/sh TERM=xterm "$@"; }
+run() {
+  env -i HOME="$t/home" PATH="$t/bin:/usr/bin:/bin" SHELL=/bin/sh TERM=xterm \
+    BROWSER="$t/bin/browser" "$@"
+}
 end() {
   status=$?
   if [ $status -ne 0 ]; then
@@ -71,6 +117,9 @@ end() {
     done
   fi
   run herdr server stop >/dev/null 2>&1 || true
+  run herdr --session garden server stop >/dev/null 2>&1 || true
+  run herdr --session spare server stop >/dev/null 2>&1 || true
+  run herdr --session walk server stop >/dev/null 2>&1 || true
   rm -rf "$t"
   exit $status
 }
@@ -95,6 +144,8 @@ run git config --global user.name a
 run git config --global user.email a@example.com
 run git init -q --bare -b main "$t/origin.git"
 run git init -q -b main "$t/repo"
+# Its claude was told to trust the checkout, or `setup` would stop for the person.
+printf '{"projects":{"%s":{"hasTrustDialogAccepted":true}}}' "$t/repo" >"$t/home/.claude.json"
 run git -C "$t/repo" remote add origin git@github.com:o/r.git
 run git -C "$t/repo" commit -q --allow-empty -m one
 run git -C "$t/repo" push -q -u origin main
@@ -111,17 +162,27 @@ echo 'mux = ' >"$config/fleet.toml"
 show --port "$port"
 exits 1
 said "fleet.toml cannot be read"
+for part in "What failed:" "On this computer now:" "What to do next:"; do said "$part"; done
 if grep -qF "✓ started" "$t/out"; then echo "setup-e2e: started on an unread file" >&2; exit 1; fi
 rm "$config/fleet.toml"
 
+opens() { [ "$(wc -l <"$t/opened")" -eq "$1" ] || { echo "setup-e2e: the browser did not run $1 times" >&2; exit 1; }; }
+
 start=$(date +%s)
-show --port "$port"
+# A browser that fails: the run is good, gives the command and claims nothing.
+: >"$t/no-browser"
+show --port "$port" --agreed work-without-asking
+rm "$t/no-browser"
 exits 0
+grep -q '"work-without-asking"' "$data/setup-record.json"
+grep -q '"coordinator_up"' "$data/setup-record.json"
 echo "setup-e2e: first run took $(($(date +%s) - start)) s"
 for line in "started the herdr server" "started the hub" "started the host" "connected o/r" \
-  "the host serves o/r" "the coordinator is up" "The board: http://127.0.0.1:$port/"; do
+  "the host serves o/r" "the coordinator is up" "run \`agent-fleet ui\` in your own terminal"; do
   said "$line"
 done
+opens 0
+if grep -qF "I opened the board" "$t/out"; then echo "setup-e2e: claimed an open" >&2; exit 1; fi
 token=$(cat "$data/token")
 if grep -qF "$token" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
 
@@ -139,17 +200,168 @@ echo "setup-e2e: every first step ticked $(($(date +%s) - start)) s after setup 
 
 panes() { run herdr pane list | grep -o '"pane_id"' | wc -l; }
 before=$(panes)
+# Over ssh the browser here is not the person's: it does not run.
+(cd "$t/repo" && run env SSH_CONNECTION="198.51.100.4 5000 203.0.113.7 22" agent-fleet setup </dev/null) >"$t/out" 2>&1
+said "in your own terminal"
+opens 0
 show
 exits 0
 said "kept the settings"
 said "the hub answers"
 said "the coordinator is up"
 if grep -qF "✓ started" "$t/out"; then echo "setup-e2e: a second run started something" >&2; exit 1; fi
+# The browser works now: the board opens, signed in, and only this once.
+said "I opened the board in your browser"
+opens 1
+grep -qE "http://127.0.0.1:$port/#(token|code)=" "$t/opened"
+if grep -qF "$(cat "$data/token")" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
+show
+exits 0
+opens 1
 [ "$(panes)" -eq "$before" ]
+
+# The last test (#2151), with the yes: a task, an agent, one card. The person's checkout is as it
+# was, its uncommitted and staged files too, and the agent's worktree and branch are gone.
+echo changed >"$t/repo/uncommitted"
+echo added >"$t/repo/staged"
+run git -C "$t/repo" add staged
+theirs() {
+  run git -C "$t/repo" status --porcelain
+  run git -C "$t/repo" rev-parse HEAD
+  run git -C "$t/repo" branch --show-current
+  run git -C "$t/repo" ls-files -s
+  run git -C "$t/repo" for-each-ref refs/heads
+  cat "$t/repo/uncommitted" "$t/repo/staged"
+}
+theirs >"$t/before"
+tested=$(date +%s)
+# A run that is cut off in the middle of the test, as an AI program may end a long command.
+run sh -c 'cd "$1" && echo $$ >"$2" && exec agent-fleet setup --agreed test-task' sh \
+  "$t/repo" "$t/cut.pid" >"$t/out" 2>&1 </dev/null &
+cut=$!
+for _ in $(seq 600); do grep -q "Now the test" "$t/out" && break; sleep 0.1; done
+said "Now the test"
+kill "$(cat "$t/cut.pid")"
+wait "$cut" || true
+if grep -q '"proof"' "$data/setup-record.json"; then
+  echo "setup-e2e: the cut run ended its test" >&2; exit 1
+fi
+show --test
+exits 0
+echo "setup-e2e: the last test took $(($(date +%s) - tested)) s"
+for line in "The coordinator started an agent for it" "The agent answered" \
+  "The answer is in your Inbox" "the test's agent is retired"; do said "$line"; done
+grep -q '"proven"' "$data/setup-record.json"
+tries=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
+  curl -sf -K - "http://127.0.0.1:$port/state" |
+  python3 -c 'import json, sys
+work = json.load(sys.stdin).get("given_work", {})
+print(sum("/chat/setuptest" in (w.get("chat") or "") for w in work.values()))')
+[ "$tries" -eq 1 ] || { echo "setup-e2e: $tries tasks for one test" >&2; exit 1; }
+theirs >"$t/after"
+diff "$t/before" "$t/after" || { echo "setup-e2e: the test changed the checkout" >&2; exit 1; }
+if run git -C "$t/repo" worktree list | grep -q reader; then
+  echo "setup-e2e: the test's worktree stayed" >&2; exit 1
+fi
+show --test
+exits 0
+said "the fleet passed its test on"
+run git -C "$t/repo" reset -q
+rm "$t/repo/uncommitted" "$t/repo/staged"
+
+# The skill for the person's own chats (#2192), on trial: a normal setup says nothing of it, and
+# its own command writes it where Claude Code reads it, and takes away only it.
+skill="$t/home/.claude/skills/fleet/SKILL.md"
+if grep -qiF "chat-skill" "$t/out"; then echo "setup-e2e: a normal setup offers the skill" >&2; exit 1; fi
+[ ! -e "$skill" ]
+show --chat-skill
+exits 0
+said "on trial"
+grep -q '^name: fleet$' "$skill"
+grep -q '"chat-skill"' "$data/setup-record.json"
+show --chat-skill --remove
+exits 0
+[ ! -e "$skill" ]
+[ "$(panes)" -eq "$before" ]
+show --chat-skill
+exits 0
 
 show --check
 exits 0
 said "Nothing to fix."
+
+# A second fleet beside the first (#2180). Told to share its session, where only one agent can be
+# `coordinator`, it stops before it starts anything.
+port2=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+show --instance garden --session default --port "$port2"
+exits 1
+said "holds the coordinator of the fleet \`default\`"
+said "agent-fleet --instance garden setup --session garden"
+[ "$(panes)" -eq "$before" ]
+[ ! -e "$data/instances/garden/token" ]
+
+# With no `--session` it gets a session of its own name, its board opens too, and every command
+# it is told names it.
+show --instance garden --port "$port2"
+exits 0
+said "(agent:"
+said "/garden/coordinator)"
+said "I opened the board in your browser"
+said "agent-fleet --instance garden setup --remove"
+if grep -qE '`agent-fleet (ui|setup)' "$t/out"; then echo "setup-e2e: a command without the fleet" >&2; exit 1; fi
+opens 2
+grep -qE "http://127.0.0.1:$port2/#(token|code)=" "$t/opened"
+if grep -qF "$(cat "$data/instances/garden/token")" "$t/out"; then echo "setup-e2e: the token was printed" >&2; exit 1; fi
+[ "$(panes)" -eq "$before" ]
+
+# Taking the second away leaves the first running.
+take_away() {
+  own=$(run herdr workspace create --label mine --no-focus)
+  own_ws=$(echo "$own" | grep -o '"workspace_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+  own_pane=$(echo "$own" | grep -o '"pane_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+  run herdr pane run "$own_pane" "agent-fleet --instance $1 setup --remove" >/dev/null
+  run herdr pane wait-output "$own_pane" --match "(yes/no)" --timeout 30000 >/dev/null
+  run herdr pane run "$own_pane" yes >/dev/null
+  run herdr pane wait-output "$own_pane" --match "every worktree" --timeout 60000 >/dev/null
+  run herdr workspace close "$own_ws" >/dev/null
+}
+take_away garden
+
+# A fleet with a coordinator up and no record, as one built by hand: it stays in its session.
+port4=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+show --instance shed --session walk --port "$port4"
+exits 0
+opens 3
+mv "$data/instances/shed/setup.json" "$t/shed-setup.json"
+all=$(panes)
+show --instance shed
+exits 0
+said "/walk/coordinator)"
+[ "$(panes)" -eq "$all" ]
+mv "$t/shed-setup.json" "$data/instances/shed/setup.json"
+take_away shed
+show --check
+exits 0
+said "Nothing to fix."
+[ "$(panes)" -eq "$before" ]
+
+# A session where an agent no fleet knows has the name: the start fails, and the reason is in
+# plain words, without herdr's JSON and without a window to look at.
+env -i HOME="$t/home" PATH="$t/bin:/usr/bin:/bin" SHELL=/bin/sh TERM=xterm \
+  herdr --session spare server >/dev/null 2>&1 &
+for _ in $(seq 50); do run herdr --session spare pane list >/dev/null 2>&1 && break; sleep 0.2; done
+by_hand=$(run herdr --session spare workspace create --label hand --no-focus |
+  grep -o '"pane_id":"[^"]*"' | head -1 | cut -d'"' -f4)
+run herdr --session spare pane run "$by_hand" claude >/dev/null
+for _ in $(seq 100); do
+  run herdr --session spare agent rename "$by_hand" coordinator >/dev/null 2>&1 && break
+  sleep 0.2
+done
+port3=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+show --instance tea --session spare --port "$port3"
+exits 1
+said "the coordinator could not be started: another agent in the herdr session \`spare\` already has the name"
+if grep -qE 'agent_name_taken|has not taken its role' "$t/out"; then echo "setup-e2e: the reason is not in plain words" >&2; exit 1; fi
 
 # The agent the coordinator started runs: it is named and nothing goes.
 show --remove
@@ -195,6 +407,8 @@ exits 0
 for line in "started the herdr server" "started the hub" "started the host" "the coordinator is up"; do
   said "$line"
 done
+# The host is proved gone: its lock is free and it reported as this build. So no wait (#2477).
+if grep -qF "for its next report" "$t/out"; then echo "setup-e2e: waited for a host that is gone" >&2; exit 1; fi
 # herdr brings its panes back: they are taken again, and none is added.
 [ "$(panes)" -eq "$before" ]
 
@@ -243,4 +457,11 @@ show --remove
 exits 0
 said "stopped the herdr server"
 [ ! -e "$data/setup.json" ]
+# The last `--remove` also takes the skill away, unchanged as it is.
+[ ! -e "$skill" ]
+# Set up again at once: the host that --remove ended reported a moment ago.
+run agent-fleet setup </dev/null | tee "$t/out"
+said "started the host"
+said "the coordinator is up"
+run agent-fleet setup --remove </dev/null >/dev/null 2>&1 || :
 echo "setup-e2e: ok"

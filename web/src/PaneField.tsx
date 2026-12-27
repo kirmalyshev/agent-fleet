@@ -17,6 +17,7 @@ type Props = {
   send: (input: Input) => boolean;
 };
 
+// Our own input: it keeps what it holds itself, and the library's text field is controlled.
 export function PaneField({ref, send}: Props) {
   return (
     <input
@@ -29,7 +30,7 @@ export function PaneField({ref, send}: Props) {
       autoComplete="off"
       spellCheck={false}
       enterKeyHint="send"
-      style={{...FIELD, minHeight: 44, paddingInline: 8, border: '1px solid var(--color-border)', borderRadius: 6}}
+      style={{...FIELD, minHeight: 44, paddingInline: 8, border: '1px solid var(--color-border)', borderRadius: 'var(--radius-element)'}}
       onFocus={event => void (event.currentTarget.value ||= FIELD_MARK)}
       onBlur={event => {
         if (event.currentTarget.value === FIELD_MARK) event.currentTarget.value = '';

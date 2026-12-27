@@ -2,7 +2,7 @@
 //! the sweeps' one-line notices, which give their sizes as text. Pure, like the reducer: no I/O,
 //! no clock. A `Tally` only grows, so a reader adds what the log got since it last looked.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
@@ -12,6 +12,19 @@ use crate::event::{ActorKind, Body, Event, FreedKinds, Known};
 /// Follows a freed size that leaves out files a hard link outside what was removed still holds
 /// (#1343). A record without it was measured with those files counted.
 pub const UNSHARED: &str = "unshared";
+
+/// Before a size, `measured=<bytes>` after it: that many bytes were counted as the disk blocks
+/// that came free, on a filesystem where no clone shares them (#2102).
+pub const MEASURED: &str = "measured=";
+
+/// An answer to a retire from before `MEASURED` counted its tree's blocks too, off a Mac: it is
+/// measured until this day. From it on only a marked record is.
+fn unmarked_until() -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(2027, 1, 1)
+        .unwrap_or_default()
+        .and_time(chrono::NaiveTime::MIN)
+        .and_utc()
+}
 
 /// The event types a `Tally` reads: a reader of the log asks for these and no others.
 pub const TYPES: [&str; 3] = ["retire.result", "msg.sent", "disk.freed"];
@@ -25,6 +38,8 @@ pub struct Said {
     pub unshared: bool,
     /// How far `bytes` may be from what was measured, by the digits the sizes are written with.
     pub rounding: u64,
+    /// The bytes it says were measured, exactly; `None` for a record that says nothing of it.
+    pub measured: Option<u64>,
 }
 
 /// The one reader of the freed sizes written as text. A retire's answer names one size for each
@@ -40,6 +55,7 @@ fn said(text: &str, sweep: bool) -> Option<Said> {
     let mut bytes = 0;
     let mut rounding = 0;
     let mut found = false;
+    let mut measured = None;
     for after in text.split("freed ").skip(1) {
         let mut words = after.split([' ', ')', ';', ',', '\n']);
         let (Some(n), Some(unit)) = (words.next(), words.next()) else {
@@ -57,12 +73,34 @@ fn said(text: &str, sweep: bool) -> Option<Said> {
         rounding += (unit * 10f64.powi(-decimals) / 2.0).round() as u64;
         bytes += (n * unit).round() as u64;
         found = true;
+        // It follows the size and `UNSHARED`.
+        if let Some(b) = words
+            .take(2)
+            .find_map(|w| w.strip_prefix(MEASURED)?.parse::<u64>().ok())
+        {
+            *measured.get_or_insert(0) += b;
+        }
     }
     found.then(|| Said {
         bytes,
         unshared: text.contains(UNSHARED),
         rounding,
+        measured,
     })
+}
+
+/// The first size of a retire's answer when it is the removed tree's, the one size an answer
+/// from before `MEASURED` gave in blocks.
+fn tree_of(text: &str) -> Option<Said> {
+    let (before, after) = text.split_once("freed ")?;
+    if before.ends_with("cache ")
+        || before.ends_with("transcripts ")
+        || before.contains("worktrees taken: ")
+    {
+        return None;
+    }
+    let size = after.split([')', ';']).next()?;
+    said(&format!("freed {size}"), false)
 }
 
 /// What a sweep's notice says it freed; `None` for any other text.
@@ -202,6 +240,8 @@ struct Record {
     repo: Option<String>,
     swept: bool,
     said: Said,
+    /// `tree_of` the answer.
+    tree: Option<Said>,
 }
 
 /// What one record freed in one repository.
@@ -228,6 +268,8 @@ pub struct Tally {
     /// By the id of the record they detail; put together with it at each report, so the order
     /// the two arrived in does not matter.
     details: HashMap<String, Vec<Detail>>,
+    /// The hosts whose retires name a path under `/Users/`.
+    macs: BTreeSet<String>,
 }
 
 impl Tally {
@@ -246,6 +288,13 @@ impl Tally {
             }
             return;
         }
+        let host = e.actor.id.strip_prefix("host:").unwrap_or(&e.actor.id);
+        if e.actor.kind == ActorKind::Host
+            && let Body::Known(Known::RetireResult(r)) = &e.body
+            && r.text.contains(" /Users/")
+        {
+            self.macs.insert(host.to_string());
+        }
         let Some((said, swept)) = record(e) else {
             return;
         };
@@ -253,22 +302,20 @@ impl Tally {
         if said.bytes == 0 {
             return;
         }
-        let repo = match &e.body {
-            Body::Known(Known::RetireResult(r)) => repo_of(&r.text).map(String::from),
-            _ => None,
+        let (repo, tree) = match &e.body {
+            Body::Known(Known::RetireResult(r)) => {
+                (repo_of(&r.text).map(String::from), tree_of(&r.text))
+            }
+            _ => (None, None),
         };
         self.records.push(Record {
             id: e.id.clone(),
             at: e.ts,
-            host: e
-                .actor
-                .id
-                .strip_prefix("host:")
-                .unwrap_or(&e.actor.id)
-                .to_string(),
+            host: host.to_string(),
             repo,
             swept,
             said,
+            tree,
         });
     }
 
@@ -302,11 +349,51 @@ impl Tally {
         parts
     }
 
+    /// `record` with only what of it was measured; `None` when nothing was.
+    fn measured(&self, record: &Record) -> Option<Record> {
+        let said = match record.said.measured {
+            Some(bytes) => Said {
+                bytes,
+                ..record.said
+            },
+            None if record.swept
+                || record.at >= unmarked_until()
+                || self.macs.contains(&record.host) =>
+            {
+                return None;
+            }
+            None => record.tree.filter(|t| t.unshared)?,
+        };
+        (said.bytes > 0).then(|| Record {
+            said,
+            ..record.clone()
+        })
+    }
+
     pub fn report(&self, now: DateTime<Utc>) -> Report {
+        let measured: Vec<Record> = self
+            .records
+            .iter()
+            .filter_map(|r| self.measured(r))
+            .collect();
+        let mut mac_cleanups = BTreeMap::new();
+        for r in &self.records {
+            if self.macs.contains(&r.host) && self.measured(r).is_none() {
+                *mac_cleanups.entry(r.at.date_naive()).or_default() += 1;
+            }
+        }
+        Report {
+            measured: Some(Box::new(self.report_of(&measured, now))),
+            mac_cleanups,
+            ..self.report_of(&self.records, now)
+        }
+    }
+
+    fn report_of(&self, records: &[Record], now: DateTime<Utc>) -> Report {
         let mut by_day: BTreeMap<NaiveDate, Day> = BTreeMap::new();
         let mut cuts: BTreeMap<_, Cut> = BTreeMap::new();
         let mut high = 0;
-        for record in &self.records {
+        for record in records {
             let day = record.at.date_naive();
             let total = by_day.entry(day).or_default();
             *(if record.swept {
@@ -339,8 +426,8 @@ impl Tally {
                 }
             }
         }
-        let since = self.records.iter().map(|r| r.at).min();
-        let cleanups = self.records.len() as u64;
+        let since = records.iter().map(|r| r.at).min();
+        let cleanups = records.len() as u64;
         let retired: u64 = by_day.values().map(|d| d.retired).sum();
         let swept: u64 = by_day.values().map(|d| d.swept).sum();
         let total = retired + swept;
@@ -360,6 +447,8 @@ impl Tally {
             per_day: total.checked_div(days).unwrap_or(0),
             by_day,
             cuts: cuts.into_values().collect(),
+            measured: None,
+            mac_cleanups: BTreeMap::new(),
         }
     }
 }
@@ -386,76 +475,60 @@ pub struct Report {
     /// The same bytes by day, machine, repository and way; empty from a hub from before.
     #[serde(default)]
     pub cuts: Vec<Cut>,
+    /// The same report of only the measured bytes (#2102), which is what a reader shows: every
+    /// field above takes each size as written. Absent from a hub from before, and inside itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<Box<Report>>,
+    /// The cleanups of Macs that nothing measured, by day.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mac_cleanups: BTreeMap<NaiveDate, u64>,
 }
 
-/// One period of a report, the two ways of counting apart (#1995), as the board's card has it.
+/// Bytes as the card writes them: whole from 10 GB on, since each record is rounded.
+fn size(bytes: u64) -> String {
+    if bytes >= 10_000_000_000 {
+        format!("{:.0} GB", bytes as f64 / 1e9)
+    } else {
+        crate::scan::bytes(bytes)
+    }
+}
+
+/// One period of the measured report, as the board's card has it (#1995).
 #[derive(Debug, Default)]
 struct Span {
-    /// Measured exactly, of retires and of sweeps.
     retired: u64,
     swept: u64,
-    /// Counted with files a package cache shares too: less was really freed.
-    shared: u64,
-    /// Of the exact part only, as the averages are.
     cleanups: u64,
     days: u64,
 }
 
-/// The last `last` UTC days of `r` with today, or all of them. Needs the cuts and `since`.
+/// The last `last` UTC days of `r` with today, or all of them.
 fn span(r: &Report, since: NaiveDate, last: Option<u64>) -> Span {
     let today = since + chrono::Days::new(r.days.saturating_sub(1));
     let start = last.map_or(since, |n| since.max(today - chrono::Days::new(n - 1)));
     let mut out = Span::default();
-    for c in r.cuts.iter().filter(|c| c.day >= start) {
-        *(match (c.high, c.swept) {
-            (true, _) => &mut out.shared,
-            (false, true) => &mut out.swept,
-            (false, false) => &mut out.retired,
-        }) += c.sum.bytes;
+    for (_, d) in r.by_day.range(start..) {
+        out.retired += d.retired;
+        out.swept += d.swept;
+        out.cleanups += d.cleanups;
     }
-    // A cleanup of two repositories is in two cuts; the count of a day has it once.
-    out.cleanups = r
-        .by_day
-        .range(start..)
-        .map(|(_, d)| d.cleanups.saturating_sub(d.high_cleanups))
-        .sum();
-    let first = r.cuts.iter().filter(|c| !c.high).map(|c| c.day).min();
-    out.days = first.map_or(0, |first| {
-        (today - first.max(start))
-            .num_days()
-            .max(-1)
-            .saturating_add(1) as u64
-    });
+    out.days = (today - start).num_days().max(-1).saturating_add(1) as u64;
     out
 }
 
-/// The three periods side by side; a sum of both ways of counting says it is one.
+/// The three periods side by side.
 fn periods(r: &Report, since: NaiveDate) -> String {
-    let size = crate::scan::bytes;
     let spans = [
         ("7 days", Some(7)),
         ("30 days", Some(30)),
         ("all time", None),
     ]
     .map(|(name, last)| (name, span(r, since, last)));
-    let mut out = format!("freed, by UTC days, since {since}\n");
+    let mut out = format!("measured, by UTC days, since {since}\n");
     for (name, s) in &spans {
-        let exact = s.retired + s.swept;
-        out.push_str(&match s.shared {
-            0 => format!("  {name:<8}  {}\n", size(exact)),
-            shared => format!(
-                "  {name:<8}  up to {}, {} of it exact\n",
-                size(exact + shared),
-                size(exact)
-            ),
-        });
+        out.push_str(&format!("  {name:<8}  {}\n", size(s.retired + s.swept)));
     }
-    if spans[2].1.shared > 0 {
-        out.push_str(
-            "\"up to\" counts files shared with a package cache too, so the real number is lower\n",
-        );
-    }
-    out.push_str("\nthe exact part        7 days   30 days  all time\n");
+    out.push_str("\n                      7 days   30 days  all time\n");
     let mut row = |name: &str, of: &dyn Fn(&Span) -> String| {
         out.push_str(&format!("{name:<19}"));
         for (_, s) in &spans {
@@ -473,56 +546,60 @@ fn periods(r: &Report, since: NaiveDate) -> String {
     row("per day", &|s| {
         size((s.retired + s.swept).checked_div(s.days).unwrap_or(0))
     });
-    out
-}
-
-pub fn render(r: &Report) -> String {
-    let size = crate::scan::bytes;
-    let Some(since) = r.since.map(|s| s.date_naive()) else {
-        return "nothing on record: no retire or disk sweep has freed space yet\n".into();
-    };
-    // A hub from before gives no cuts: its totals are all there is.
-    let mut out = if r.cuts.is_empty() {
-        format!(
-            "freed {} since {since}\n  removed worktrees {}\n  disk sweeps {}\n{} cleanups, {} each; {} days, {} a day\n",
-            size(r.total),
-            size(r.retired),
-            size(r.swept),
-            r.cleanups,
-            size(r.per_cleanup),
-            r.days,
-            size(r.per_day),
-        )
-    } else {
-        periods(r, since)
-    };
-    // Nor which of its cuts were counted with shared files.
-    if r.high > 0 && !r.cuts.iter().any(|c| c.high) {
-        out.push_str(&format!(
-            "{} of it was counted before files shared with a package cache were left out: it counts shared files too, so the real number is lower\n",
-            size(r.high)
-        ));
-    }
-    let mut shared: BTreeMap<NaiveDate, u64> = BTreeMap::new();
-    for c in r.cuts.iter().filter(|c| c.high) {
-        *shared.entry(c.day).or_default() += c.sum.bytes;
-    }
-    out.push_str("\nday         worktrees     sweeps");
-    out.push_str(if shared.is_empty() {
-        "\n"
-    } else {
-        "  of them shared\n"
-    });
+    out.push_str("\nday         worktrees     sweeps\n");
     for (day, d) in &r.by_day {
         out.push_str(&format!(
-            "{day}  {:>9}  {:>9}",
+            "{day}  {:>9}  {:>9}\n",
             size(d.retired),
             size(d.swept)
         ));
-        if let Some(n) = shared.get(day) {
-            out.push_str(&format!("  {:>14}", size(*n)));
-        }
-        out.push('\n');
+    }
+    out
+}
+
+/// The cleanups by whether their size is in the measured sum, of all time; `None` when all are.
+fn not_counted(r: &Report, since: NaiveDate) -> Option<String> {
+    let counted = r.measured.as_ref().map_or(0, |m| m.cleanups);
+    let macs: u64 = r.mac_cleanups.values().sum();
+    let rest = r.cleanups.saturating_sub(counted + macs);
+    if macs + rest == 0 {
+        return None;
+    }
+    let parts: Vec<String> = [
+        (counted, "with a measured size"),
+        (macs, "on a Mac, where sizes cannot be measured yet"),
+        (rest, "not measured exactly"),
+    ]
+    .iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, said)| format!("{n} {said}"))
+    .collect();
+    let counts = if counted > 0 {
+        "Only the first are counted here."
+    } else {
+        "None are counted here."
+    };
+    Some(format!(
+        "{} cleanups since {since}: {}. {counts}",
+        r.cleanups,
+        parts.join(", ")
+    ))
+}
+
+pub fn render(r: &Report) -> String {
+    let Some(since) = r.since.map(|s| s.date_naive()) else {
+        return "nothing on record: no retire or disk sweep has freed space yet\n".into();
+    };
+    let Some(measured) = &r.measured else {
+        return "this hub is from before it said which sizes were measured: update it\n".into();
+    };
+    let from = measured.since.map(|s| s.date_naive());
+    let mut out = match from {
+        Some(from) => periods(measured, from),
+        None => "no size was measured yet\n".into(),
+    };
+    if let Some(line) = not_counted(r, since) {
+        out.push_str(&format!("\n{line}\n"));
     }
     out
 }
@@ -763,46 +840,131 @@ mod tests {
                 ("h", true, 1_000_000_000, 1, 1_000_000_000),
             ]
         );
+        // Its one answer from before counted shared files, and a sweep needs the marker.
+        let text = render(&r);
         assert_eq!(
-            render(&r),
-            "freed, by UTC days, since 2026-03-02\n\
-             \x20 7 days    up to 3.0 GB, 1.0 GB of it exact\n\
-             \x20 30 days   up to 3.0 GB, 1.0 GB of it exact\n\
-             \x20 all time  up to 3.0 GB, 1.0 GB of it exact\n\
-             \"up to\" counts files shared with a package cache too, so the real number is lower\n\
-             \nthe exact part        7 days   30 days  all time\n\
-             removed worktrees         0 B       0 B       0 B\n\
-             disk sweeps            1.0 GB    1.0 GB    1.0 GB\n\
-             cleanups                    1         1         1\n\
-             per cleanup            1.0 GB    1.0 GB    1.0 GB\n\
-             days                        2         2         2\n\
-             per day              500.0 MB  500.0 MB  500.0 MB\n\
-             \nday         worktrees     sweeps  of them shared\n\
-             2026-03-02     2.0 GB        0 B          2.0 GB\n\
-             2026-03-04        0 B     1.0 GB\n"
+            text,
+            "no size was measured yet\n\n2 cleanups since 2026-03-02: 2 not measured exactly. None are counted here.\n"
         );
-        // Ten days on, the last 7 hold nothing, and 30 all of it.
-        let later = render(&t.report("2026-03-14T12:00:00Z".parse().unwrap()));
-        assert!(
-            later.contains("\n  7 days    0 B\n  30 days   up to 3.0 GB"),
-            "{later}"
-        );
-        // A hub from before does not say which cuts are which: its total, and the warning.
+        // A hub from before says nothing of what was measured.
         let mut old = r.clone();
-        old.cuts.iter_mut().for_each(|c| c.high = false);
-        let text = render(&old);
-        assert!(text.contains("  all time  3.0 GB\n"), "{text}");
-        assert!(text.contains("2.0 GB of it was counted"), "{text}");
-        old.cuts.clear();
-        let text = render(&old);
-        assert!(
-            text.starts_with("freed 3.0 GB since 2026-03-02\n"),
-            "{text}"
-        );
+        old.measured = None;
+        assert!(render(&old).starts_with("this hub is from before"));
         assert_eq!(
             render(&Tally::default().report(Utc::now())),
             "nothing on record: no retire or disk sweep has freed space yet\n"
         );
+    }
+
+    /// What this binary writes is read back: the measured bytes are the sweep's own, not its
+    /// total, and a retire's are the sum of its parts'.
+    #[test]
+    fn the_marker_this_binary_writes_is_read() {
+        let rep = crate::sweep::Report {
+            freed: 3_000_000_000,
+            measured: 1_234_567_891,
+            ..Default::default()
+        };
+        for text in [rep.notice("daily"), rep.text("daily")] {
+            assert_eq!(
+                said(&text, true).and_then(|s| s.measured),
+                Some(1_234_567_891),
+                "{text}"
+            );
+        }
+        let clean = crate::retire::Clean {
+            freed: Some(14_200_000_000),
+            measured: 14_213_456_789,
+            cache_freed: 2_000_000,
+            cache_measured: 0,
+            transcripts_freed: 5_000,
+            transcripts_measured: 4_096,
+            ..Default::default()
+        };
+        let text = format!("retired /w ({})", clean.text());
+        assert_eq!(
+            said(&text, false).and_then(|s| s.measured),
+            Some(14_213_460_885),
+            "{text}"
+        );
+    }
+
+    /// #2102: measured is a marked record's own number, or the tree of an answer from before the
+    /// last day, off a Mac; every other size is left out, and a Mac's cleanups are counted apart.
+    #[test]
+    fn only_a_measured_size_counts() {
+        let mut t = Tally::default();
+        let tree = "retired /home/u/w (stopped 1 TERM; freed 14.2 GB unshared; cache freed 1.0 GB unshared)";
+        for (host, at, body) in [
+            ("host:h", "2026-12-24T10:00:00Z", answer(true, tree)),
+            (
+                "host:h",
+                "2026-12-25T10:00:00Z",
+                answer(
+                    true,
+                    "retired /home/u/x (cache freed 3.0 GB unshared; worktrees taken: /w (freed 2.0 GB unshared))",
+                ),
+            ),
+            (
+                "host:h",
+                "2026-12-25T11:00:00Z",
+                notice("disk sweep (daily): freed 1.1 GB unshared"),
+            ),
+            (
+                "host:h",
+                "2026-12-26T10:00:00Z",
+                notice("disk sweep (daily): freed 1.1 GB unshared measured=900000123"),
+            ),
+            (
+                "host:m",
+                "2026-12-24T09:00:00Z",
+                answer(true, "retired /Users/u/w (freed 5.0 GB unshared)"),
+            ),
+            (
+                "host:m",
+                "2026-12-24T12:00:00Z",
+                notice("disk sweep (daily): freed 4.0 GB unshared measured=0"),
+            ),
+            // From the last day on, the answer must say so.
+            (
+                "host:h",
+                "2027-01-01T00:00:00Z",
+                answer(true, "retired /home/u/y (freed 7.0 GB unshared)"),
+            ),
+            (
+                "host:h",
+                "2027-01-01T00:00:01Z",
+                answer(
+                    true,
+                    "retired /home/u/z (freed 6.0 GB unshared measured=6000000001; cache freed 1.0 GB unshared measured=1000000002)",
+                ),
+            ),
+        ] {
+            t.add(&event(host, at, body));
+        }
+        let r = t.report("2027-01-02T00:00:00Z".parse().unwrap());
+        assert_eq!(r.cleanups, 8);
+        let m = r.measured.as_deref().unwrap();
+        assert_eq!(m.total, 14_200_000_000 + 900_000_123 + 7_000_000_003);
+        assert_eq!(
+            (m.cleanups, m.since),
+            (3, Some("2026-12-24T10:00:00Z".parse().unwrap()))
+        );
+        assert!(
+            m.cuts.iter().all(|c| c.host == "h" && !c.high),
+            "{:?}",
+            m.cuts
+        );
+        assert_eq!(r.mac_cleanups.values().sum::<u64>(), 2);
+        assert!(m.measured.is_none() && m.mac_cleanups.is_empty());
+        let text = render(&r);
+        assert!(text.contains("  all time  22 GB\n"), "{text}");
+        // The unmarked sweep of the 25th is after the first measured day, in the last part.
+        assert!(
+            text.ends_with("\n8 cleanups since 2026-12-24: 3 with a measured size, 2 on a Mac, where sizes cannot be measured yet, 3 not measured exactly. Only the first are counted here.\n"),
+            "{text}"
+        );
+        assert!(!text.contains("up to"), "{text}");
     }
 
     /// One day with a cut of each kind, exact and counted with shared files, by a retire and a
@@ -850,11 +1012,9 @@ mod tests {
         assert_eq!(of(false, false) + of(false, true), r.total - r.high);
         let day = r.by_day.values().next().unwrap();
         assert_eq!((day.cleanups, day.high_cleanups), (4, 2));
-        let s = span(&r, "2026-03-02".parse().unwrap(), None);
-        assert_eq!(
-            (s.retired + s.swept, s.shared, s.cleanups, s.days),
-            (3_000_000_000, 11_000_000_000, 2, 1)
-        );
+        // Only the unshared tree of `b` counts as measured: no sweep does without the marker.
+        let measured = r.measured.unwrap();
+        assert_eq!((measured.total, measured.cleanups), (2_000_000_000, 1));
     }
 
     /// A detailed notice's rounding is not bytes without a record; what no detail covers is.
@@ -874,7 +1034,9 @@ mod tests {
                 bytes,
                 unshared: true,
                 rounding: 50_000_000,
+                measured: None,
             },
+            tree: None,
         };
         let detail = Detail {
             host: "h".into(),
@@ -887,6 +1049,7 @@ mod tests {
         let tally = Tally {
             records: vec![record("a", 300_000_000), record("b", 200_000_000)],
             details: HashMap::from([("a".to_string(), vec![detail])]),
+            macs: BTreeSet::new(),
         };
         let cuts = tally.report(DateTime::UNIX_EPOCH).cuts;
         assert_eq!(cuts[0].unrecorded, Some(200_000_000), "{cuts:?}");

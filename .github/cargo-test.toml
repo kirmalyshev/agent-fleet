@@ -1,0 +1,7 @@
+# Cargo settings of CI's `test` job alone (.github/workflows/rust.yml), installed by the
+# rust-cache action, so that every cargo call of the job has them, and named in its cache key.
+# The dependencies are optimised: the tests are limited by CPU and ran about 10 s sooner (#1563).
+# Not in Cargo.toml: a build from nothing takes 2 min longer, which every new worktree would pay,
+# and the other jobs gain nothing. A job that restores the `test` cache needs this file too.
+[profile.dev.package."*"]
+opt-level = 2

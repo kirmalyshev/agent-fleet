@@ -1,6 +1,7 @@
 //! Tells and mail: the doorbells, their read model and the queries the host's delivery loop asks.
 
 use super::*;
+use crate::event::TellKind;
 use crate::program::Program;
 use chrono::Duration;
 
@@ -281,15 +282,17 @@ impl State {
             && self
                 .recipient(&m.to)
                 .is_some_and(|to| Some(to) == self.coordinator())
-            && crate::state::pr_of(&m.reference, &m.text).is_some_and(|(repo, pr)| {
+            && self.pr_in(&m.reference, &m.text).is_some_and(|(repo, pr)| {
                 let key = Self::verdict_key(&repo, pr);
                 let only = |w: &str| {
                     let w = w.trim_matches(crate::state::PUNCT);
                     w.is_empty()
                         || ["merged", "at", "pr"].contains(&w.to_ascii_lowercase().as_str())
                         || (w.len() >= 7 && w.chars().all(|c| c.is_ascii_hexdigit()))
-                        || w.strip_prefix('#') == Some(&pr.to_string())
-                        || w.to_ascii_lowercase() == key
+                        || w.strip_prefix("#pr") == Some(&pr.to_string())
+                        || !self.numbers_apart(&repo)
+                            && w.strip_prefix('#') == Some(&pr.to_string())
+                        || self.refers_to_pr(w, &repo, pr)
                 };
                 self.pr_merged(&key)
                     && [&m.reference, &m.text]
@@ -307,9 +310,10 @@ impl State {
 
     /// What an `ASK` (`ask`) or `BLOCKED` tell from `by` raises on its task (#456): nothing
     /// unless [`State::tell_raises`] and [`State::tell_task`] find one; the open one an earlier
-    /// tell with the same text raised, so a re-sent tell raises no second one; else a new one.
-    /// An ask raised any other way (`agent-fleet ask`, another question) is never reused: the
-    /// tell's note would have its answerer withdraw it.
+    /// tell with the same text (and, for `ASK`, the same addressee) raised, so a re-sent tell
+    /// raises no second one; else a new one. An ask raised any other way (`agent-fleet ask`,
+    /// another question, or another addressee) is never reused: the tell's note would have its
+    /// recipient answer or pass it on.
     pub fn tell_raise(
         &self,
         by: &str,
@@ -330,12 +334,24 @@ impl State {
                 .and_then(|c| c.split_once(" tell to "))
                 .is_some_and(|(k, _)| k.eq_ignore_ascii_case("ASK"))
         };
+        let target = self.recipient(to).map(|r| self.running_now(r));
+        let same_to = |a: &Option<String>| {
+            target.is_some()
+                && a.as_deref()
+                    .and_then(|a| self.recipient(a))
+                    .map(|r| self.running_now(r))
+                    == target
+        };
         let found = if ask {
             self.asks
                 .iter()
                 .find(|(_, a)| {
                     a.open().is_some_and(|a| {
-                        a.by == by && on(&a.task) && a.question == said && from_tell(&a.context)
+                        a.by == by
+                            && on(&a.task)
+                            && a.question == said
+                            && from_tell(&a.context)
+                            && same_to(&a.addressee)
                     })
                 })
                 .map(|(id, _)| id)
@@ -391,12 +407,6 @@ pub enum TellRaise {
     Raise {
         task: String,
     },
-}
-
-/// What an `ASK` tell carries of the ask it raised (#456): whoever answers it closes the card,
-/// so the root gets no `DECISION` for an ask answered by tell.
-pub fn ask_note(id: &str) -> String {
-    format!("[ask {id}: answer, then `agent-fleet ask withdraw {id} --reason answered`]")
 }
 
 /// What a tell that brings a question to a lead says of it (#1750).
@@ -536,7 +546,11 @@ impl State {
     pub fn quiet_drops(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, String)> {
         self.queued()
             .filter(|(_, m)| {
-                m.msg.kind != DEADLETTER && (quiet_kind(&m.msg.kind) || m.msg.silent())
+                m.msg.kind != DEADLETTER
+                    && (quiet_kind(&m.msg.kind)
+                        || m.msg.silent()
+                        // A card's tell dies without a letter: its cards come again (#2173).
+                        || m.msg.kind == TellKind::Card.wire() && m.msg.expired(now))
             })
             .filter_map(|(id, mail)| {
                 let m = &mail.msg;
@@ -566,7 +580,7 @@ impl State {
     /// recipient whose host is gone (both write the same event). A tell to a role nobody holds waits.
     pub fn dead_letters(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
         self.queued()
-            .filter(|(_, m)| m.msg.kind != DEADLETTER)
+            .filter(|(_, m)| m.msg.kind != DEADLETTER && m.msg.kind != TellKind::Card.wire())
             // #456: a quiet tell dead anyway — moot, or expired — is the drop of
             // `quiet_drops`, never a relay.
             .filter(|(_, m)| {
@@ -822,9 +836,19 @@ impl State {
 
     /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK, the
     /// merge brake (STOP, HOLD: an unread one stops every merge, so it must not sit in a
-    /// digest) and a human's tell, which is rare and must not sit unseen.
+    /// digest), a card for the person (CARD, #2173), a machine about to freeze (HIGH-LOAD, #2367) and a human's tell, which is rare and must not sit unseen.
     pub fn digest_bypass(from: &str, kind: &str) -> bool {
-        ["BLOCKED", "ASK", "STOP", "HOLD", "CHECKS"].contains(&kind) || from.starts_with("human:")
+        [
+            "BLOCKED",
+            "ASK",
+            "STOP",
+            "HOLD",
+            "CHECKS",
+            "CARD",
+            "HIGH-LOAD",
+        ]
+        .contains(&kind)
+            || from.starts_with("human:")
     }
 
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
@@ -1011,13 +1035,14 @@ impl State {
     /// An unread STOP or HOLD (the merge brake, #855) whose ref is `repo#pr`, to `me` or a role
     /// it holds (what `agent-fleet read` shows and releases): the oldest.
     pub fn unread_brake(&self, repo: &str, pr: u64, me: &str) -> Option<(&String, &Msg)> {
-        let target = format!("{repo}#{pr}");
+        // Either form, however the repository numbers: a brake too many only stops a merge.
+        let targets = [format!("{repo}#{pr}"), format!("{repo}#pr{pr}")];
         let me = self.current(me);
         self.queued()
             .map(|(id, m)| (id, &m.msg))
             .filter(|(_, m)| m.to == me || self.recipient(&m.to) == Some(me))
             .filter(|(_, m)| matches!(m.kind.as_str(), "STOP" | "HOLD"))
-            .filter(|(_, m)| m.reference.eq_ignore_ascii_case(&target))
+            .filter(|(_, m)| targets.iter().any(|t| m.reference.eq_ignore_ascii_case(t)))
             .min_by_key(|(id, m)| (m.since, *id))
     }
 
@@ -3175,9 +3200,9 @@ mod tests {
             s.apply(&e);
             e.id
         };
-        let ask = |q: &str, context: Option<&str>| {
+        let ask = |q: &str, to: Option<&str>, context: Option<&str>| {
             Known::AskRaised(AskRaised {
-                addressee: None,
+                addressee: to.map(Into::into),
                 passes: vec![],
                 note_options: vec![],
                 not_urgent: false,
@@ -3192,19 +3217,38 @@ mod tests {
                 cause: None,
             })
         };
-        // An operator card from `agent-fleet ask`, same words or not, is never reused or named.
-        raised(&mut s, me, ask("q", None));
-        raised(&mut s, me, ask("q", Some("from the CLI")));
+        // An operator card from `agent-fleet ask`, or an older binary's tell with no addressee,
+        // is never reused or named.
+        raised(&mut s, me, ask("q", None, None));
+        raised(&mut s, me, ask("q", None, Some("from the CLI")));
+        raised(
+            &mut s,
+            me,
+            ask("q", None, Some("ASK tell to lead on o/r#1")),
+        );
         assert_eq!(
             decide(&s, COORDINATOR, true, "q"),
             raise,
             "an operator card"
         );
-        let by_tell = raised(&mut s, me, ask("q", Some("ASK tell to lead on o/r#1")));
+        assert_eq!(
+            decide(&s, "agent:h/s/lead", true, "q"),
+            raise,
+            "an ask with no addressee is not reused"
+        );
+        let by_tell = raised(
+            &mut s,
+            me,
+            ask(
+                "q",
+                Some("agent:h/s/lead"),
+                Some("ASK tell to lead on o/r#1"),
+            ),
+        );
         raised(
             &mut s,
             "agent:h/s/peer",
-            ask("p", Some("ASK tell to lead on o/r#1")),
+            ask("p", Some(COORDINATOR), Some("ASK tell to root on o/r#1")),
         );
         let reuse = |id: &str| TellRaise::Reuse {
             task: t.into(),
@@ -3213,7 +3257,17 @@ mod tests {
         assert_eq!(
             decide(&s, "agent:h/s/lead", true, "q"),
             reuse(&by_tell),
-            "re-sent"
+            "re-sent to the same lead"
+        );
+        assert_eq!(
+            decide(&s, "agent:h/s/impl", true, "q"),
+            raise,
+            "same question to a second lead raises a new ask"
+        );
+        assert_eq!(
+            decide(&s, COORDINATOR, true, "q"),
+            raise,
+            "same question to the coordinator raises a new ask"
         );
         assert_eq!(
             decide(&s, "agent:h/s/impl", true, "q2"),
@@ -3237,7 +3291,7 @@ mod tests {
             .re(&by_tell)
             .into_event(),
         );
-        assert_eq!(decide(&s, COORDINATOR, true, "q"), raise, "withdrawn");
+        assert_eq!(decide(&s, "agent:h/s/lead", true, "q"), raise, "withdrawn");
 
         let blocker = raised(
             &mut s,
@@ -3257,7 +3311,7 @@ mod tests {
             raise,
             "another blocker"
         );
-        assert!(ask_note(&blocker).contains(&format!("agent-fleet ask withdraw {blocker}")));
+        assert!(how_to_answer(&by_tell).contains(&format!("agent-fleet ask answer {by_tell}")));
     }
 
     #[test]

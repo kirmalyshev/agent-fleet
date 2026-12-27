@@ -7,7 +7,7 @@ set -eu
 [ $# -ge 2 ] || { sed -n '2,5s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 version=$1
 sums=$2
-base=${3:-https://github.com/kirmalyshev/agent-fleet/releases/download/v$version}
+base=${3:-https://github.com/kirmalyshev/agent-fleet/releases/download/$version}
 mac=${MAC_TARGET:-aarch64-apple-darwin}
 case $mac in
   aarch64-*) mac_on=arm ;;
@@ -20,7 +20,7 @@ sum_of() {
 }
 # Homebrew reads the version out of a release's URL, and `brew audit` refuses it said twice.
 case $base in
-  */v"$version") version_line='/^  version "@VERSION@"$/d' ;;
+  */"$version") version_line='/^  version "@VERSION@"$/d' ;;
   *) version_line= ;;
 esac
 mac_sha=$(sum_of "$mac")

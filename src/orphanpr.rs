@@ -136,11 +136,6 @@ pub fn classify(
     out
 }
 
-async fn gh(bin: &str, args: &[&str]) -> Result<Value> {
-    let out = crate::gh::text(bin, args).await?;
-    serde_json::from_str(&out).with_context(|| format!("gh {}: bad JSON", args.join(" ")))
-}
-
 /// The issues in `repo` that `v` closes, and whether it closes any other.
 fn closes(v: &Value, repo: &str) -> (Vec<u64>, bool) {
     let (mut here, mut foreign) = (Vec::new(), false);
@@ -168,54 +163,9 @@ fn closes(v: &Value, repo: &str) -> (Vec<u64>, bool) {
 /// on a guess. Under `Watch::Ours` only the `gh` account's PRs are asked for: the rest of ours are
 /// on a live agent's branch, and such a PR is no orphan.
 pub async fn fetch(bin: &str, repo: &str, watch: Watch) -> Result<Snapshot> {
-    let mut args = vec![
-        "pr",
-        "list",
-        "-R",
-        repo,
-        "--state",
-        "open",
-        "--limit",
-        "100",
-        "--json",
-        "number,headRefName,headRefOid,isDraft,updatedAt,closingIssuesReferences,files",
-    ];
-    if watch == Watch::Ours {
-        args.extend(["--author", "@me"]);
-    }
-    let open = gh(bin, &args).await?;
-    let merged = gh(
-        bin,
-        &[
-            "pr",
-            "list",
-            "-R",
-            repo,
-            "--state",
-            "merged",
-            "--limit",
-            "100",
-            "--json",
-            "number,closingIssuesReferences",
-        ],
-    )
-    .await?;
-    let issues = gh(
-        bin,
-        &[
-            "issue",
-            "list",
-            "-R",
-            repo,
-            "--state",
-            "all",
-            "--limit",
-            "300",
-            "--json",
-            "number,state",
-        ],
-    )
-    .await?;
+    let open = crate::forge::orphan_open_prs(bin, repo, watch == Watch::Ours).await?;
+    let merged = crate::forge::orphan_merged_prs(bin, repo).await?;
+    let issues = crate::forge::orphan_issues(bin, repo).await?;
     let list = |what: &str, v: &Value| -> Result<Vec<Value>> {
         v.as_array()
             .cloned()
@@ -313,19 +263,7 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<crate::state::State>>,
 {
-    let v = gh(
-        bin,
-        &[
-            "pr",
-            "view",
-            &n.to_string(),
-            "-R",
-            repo,
-            "--json",
-            "headRefOid,headRefName,state",
-        ],
-    )
-    .await?;
+    let v = crate::forge::orphan_pr_now(bin, repo, n).await?;
     if v["state"].as_str() != Some("OPEN") {
         return Ok(CloseOut::Refused(format!(
             "it is {}",
@@ -350,9 +288,7 @@ where
     let comment = format!(
         "Closed by agent-fleet doctor: no live agent owns this branch, and {why}. The branch is kept."
     );
-    let nn = n.to_string();
-    let args = ["pr", "close", &nn, "-R", repo, "--comment", &comment];
-    crate::gh::text(bin, &args).await?;
+    crate::forge::close_orphan_pr(bin, repo, n, &comment).await?;
     Ok(CloseOut::Closed)
 }
 
@@ -367,14 +303,43 @@ pub fn live_branches_where(
     s: &crate::state::State,
     counts: impl Fn(&str) -> bool,
 ) -> (BTreeSet<String>, bool) {
+    let (set, unknown) = live_and_unknown(s, counts);
+    (set, !unknown.is_empty())
+}
+
+/// The `(host, main checkout)` of an agent's tree record; `None` when it has none.
+pub type Held = Option<(String, String)>;
+
+/// Whether an agent with an unknown branch may hold a PR of `slug`: its tree record names one
+/// repository. With no record, on another host, or a checkout that names none, any.
+pub fn may_hold(
+    unknown: &BTreeSet<Held>,
+    host: &str,
+    slug: &str,
+    slug_of: impl Fn(&str) -> Option<String>,
+) -> bool {
+    unknown.iter().any(|held| match held {
+        Some((h, repo)) if h == host => slug_of(repo).is_none_or(|s| s.eq_ignore_ascii_case(slug)),
+        _ => true,
+    })
+}
+
+/// The branches of the live agents, and where each agent with an unknown one stands.
+pub fn live_and_unknown(
+    s: &crate::state::State,
+    counts: impl Fn(&str) -> bool,
+) -> (BTreeSet<String>, BTreeSet<Held>) {
     let mut set = BTreeSet::new();
-    let mut unknown = false;
+    let mut unknown = BTreeSet::new();
     for (_, a) in s.agents.iter().filter(|(id, _)| counts(id)) {
-        match crate::state::worktree_of(s, a).and_then(|(_, w)| w.state.branch.clone()) {
+        let tree = crate::state::worktree_of(s, a).map(|(_, w)| &w.state);
+        match tree.and_then(|w| w.branch.clone()) {
             Some(b) => {
                 set.insert(b);
             }
-            None => unknown = true,
+            None => {
+                unknown.insert(tree.map(|w| (w.host.clone(), w.repo.clone())));
+            }
         }
     }
     // An agent briefly down may be back (#534): the branch of the tree it last landed in
@@ -398,16 +363,18 @@ pub fn live_branches_where(
         let Some((host, tree)) = crate::spawn::landed_tree(s, id) else {
             continue;
         };
-        let branch = s.worktrees.values().find_map(|w| {
-            (w.state.host == host && crate::scan::real(&w.state.path) == crate::scan::real(tree))
-                .then(|| w.state.branch.clone())
-                .flatten()
-        });
-        match branch {
+        let mut here =
+            s.worktrees.values().map(|w| &w.state).filter(|w| {
+                w.host == host && crate::scan::real(&w.path) == crate::scan::real(tree)
+            });
+        let record = here.clone().next();
+        match here.find_map(|w| w.branch.clone()) {
             Some(b) => {
                 set.insert(b);
             }
-            None => unknown = true,
+            None => {
+                unknown.insert(record.map(|w| (w.host.clone(), w.repo.clone())));
+            }
         }
     }
     (set, unknown)
@@ -425,6 +392,9 @@ pub async fn scan(
     let (live, unknown) = live_branches(s);
     let (mut found, mut errs) = (Vec::new(), Vec::new());
     for repo in cfg.repos() {
+        if crate::forge::to_ask(repo) != crate::forge::Forge::GitHub {
+            continue;
+        }
         match fetch(bin, repo, cfg.watch.of(repo)).await {
             Ok(snap) => found.extend(classify(&snap, &live, cfg, now)),
             Err(e) => errs.push((repo.clone(), format!("{e:#}"))),
@@ -598,13 +568,12 @@ async fn retire_note_inner(bin: &str, repo: &str, branch: &str) -> Result<Option
     }
     let slug =
         slug_of(&String::from_utf8_lossy(&url.stdout)).context("origin is not owner/repo")?;
-    let v = gh(
-        bin,
-        &[
-            "pr", "list", "-R", &slug, "--head", branch, "--state", "open", "--json", "number",
-        ],
-    )
-    .await?;
+    // `slug` is the last two parts of any address: asked of a repository that is elsewhere, it
+    // would be another one's.
+    if crate::forge::for_proof(&slug, std::path::Path::new(repo)) != crate::forge::Forge::GitHub {
+        return Ok(None);
+    }
+    let v = crate::forge::open_prs_of_branch(bin, &slug, branch).await?;
     let Some(n) = v
         .as_array()
         .context("gh pr list: not a list")?
@@ -860,7 +829,7 @@ mod tests {
             && std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
-                .args(["remote", "add", "origin", "https://host.example/o/r"])
+                .args(["remote", "add", "origin", "https://github.com/o/r"])
                 .status()
                 .unwrap()
                 .success();
@@ -1021,7 +990,7 @@ mod tests {
             )
         };
         git(&["init", "-q"]);
-        git(&["remote", "add", "origin", "git@host.example:o/r.git"]);
+        git(&["remote", "add", "origin", "git@github.com:o/r.git"]);
         let bin = dir.path().join("gh");
         crate::write_script(
             &bin,
@@ -1472,5 +1441,27 @@ esac
                 .unwrap()
                 .contains("pr close 2")
         );
+    }
+}
+
+#[cfg(test)]
+mod may_hold_tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_branch_counts_for_the_repository_of_its_tree() {
+        let slug_of = |dir: &str| (dir == "/a").then(|| "o/a".to_string());
+        let at =
+            |host: &str, repo: &str| BTreeSet::from([Some((host.to_string(), repo.to_string()))]);
+        let holds = |unknown: &BTreeSet<Held>, slug| may_hold(unknown, "h", slug, slug_of);
+        assert!(!holds(&BTreeSet::new(), "o/a"));
+        assert!(holds(&at("h", "/a"), "O/A"));
+        assert!(
+            !holds(&at("h", "/a"), "o/b"),
+            "another repository is still said"
+        );
+        assert!(holds(&at("h", "/nameless"), "o/b"));
+        assert!(holds(&at("other", "/a"), "o/b"));
+        assert!(holds(&BTreeSet::from([None]), "o/b"), "no record: any");
     }
 }

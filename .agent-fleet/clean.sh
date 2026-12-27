@@ -1,4 +1,5 @@
 #!/bin/sh
+# agent-fleet:accepted #2001
 # The fleet runs this in the main checkout, daily and when the disk is short, while agents work.
 # Retire removes a worktree with its build output, and the sweep removes a finished one after
 # 3 days idle. Until then it keeps its target/ and web/node_modules: this removes those, and

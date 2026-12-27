@@ -570,6 +570,19 @@
           ],
           "type": "object"
         },
+        "AnswerMarked": {
+          "additionalProperties": false,
+          "description": "Whether the answer `re` names is a decision, or only a question or a comment (#2130).",
+          "properties": {
+            "decision": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "decision"
+          ],
+          "type": "object"
+        },
         "AnswerUndone": {
           "additionalProperties": false,
           "description": "The operator took back the held answer `held` of the ask named by `re` before it was sent\n(#1269): the ask is open again, or has the answer it had before.",
@@ -1063,6 +1076,62 @@
           ],
           "type": "object"
         },
+        "DecisionNoted": {
+          "additionalProperties": false,
+          "description": "What the person said in a chat, written down by an agent; no question had to be asked. It is\nnever an approval.",
+          "properties": {
+            "changes": {
+              "description": "The earlier decision, a note or an answer, that no longer holds.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "corrects": {
+              "description": "The writer's own earlier note that this one puts right.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "goal": {
+              "description": "None: the whole project of the event.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "question": {
+              "description": "What it answers, if somebody asked it in the chat.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "said": {
+              "description": "`chat`, or the id of the Start new text.",
+              "type": "string"
+            },
+            "words": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "words",
+            "said"
+          ],
+          "type": "object"
+        },
+        "DecisionRestored": {
+          "additionalProperties": false,
+          "description": "The person takes back the strike `re` names.",
+          "type": "object"
+        },
+        "DecisionStruck": {
+          "additionalProperties": false,
+          "description": "The person strikes out the note `re` names. It is not deleted.",
+          "type": "object"
+        },
         "DeclaredLead": {
           "additionalProperties": false,
           "description": "One standing lead: the repository it leads, its agent id on the declaring host, the profile\nit starts with and the brief file it is given there.",
@@ -1363,6 +1432,383 @@
           ],
           "type": "object"
         },
+        "GoalAccepted": {
+          "additionalProperties": false,
+          "description": "The person makes `version` theirs: a lead's words, or a goal proposed for old work.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "goal",
+            "version"
+          ],
+          "type": "object"
+        },
+        "GoalChangeAccepted": {
+          "additionalProperties": false,
+          "description": "The person takes the change `re` names: its words are the next version.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal"
+          ],
+          "type": "object"
+        },
+        "GoalChangeProposed": {
+          "additionalProperties": false,
+          "description": "A change of the person's words that the goal's lead or the coordinator asks for. Its fields\nread as those of `goal.changed`.",
+          "properties": {
+            "again": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "goal": {
+              "type": "string"
+            },
+            "known": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "on": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal",
+            "on",
+            "why"
+          ],
+          "type": "object"
+        },
+        "GoalChangeRefused": {
+          "additionalProperties": false,
+          "description": "The change `re` names is not taken: the person keeps the words, or its writer takes it back.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "words": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "goal"
+          ],
+          "type": "object"
+        },
+        "GoalChanged": {
+          "additionalProperties": false,
+          "description": "New words for a goal. A missing `text` or `known` stays as it is, an empty `known` takes it\naway, an empty `text` is refused. `again` names an older version that is taken again: the hub\ncopies its words into `text` and `known` (empty when it had none). The fold takes the words as\nthey stand here; that they are those of that version is the hub's to check.",
+          "properties": {
+            "again": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "goal": {
+              "type": "string"
+            },
+            "known": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "on": {
+              "description": "The version it stands on: on any but the newest it changes nothing.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "goal",
+            "on"
+          ],
+          "type": "object"
+        },
+        "GoalCloseProposed": {
+          "additionalProperties": false,
+          "description": "The goal's lead says it is reached. Its event id names the proposal.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "left": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reached": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "goal",
+            "version",
+            "reached"
+          ],
+          "type": "object"
+        },
+        "GoalClosed": {
+          "additionalProperties": false,
+          "description": "The goal ends; `re` is the proposal to close, if there was one.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/$defs/GoalOutcome"
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "goal",
+            "outcome"
+          ],
+          "type": "object"
+        },
+        "GoalConfirmed": {
+          "additionalProperties": false,
+          "description": "The goal's lead works to `version`.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "goal",
+            "version"
+          ],
+          "type": "object"
+        },
+        "GoalCreated": {
+          "additionalProperties": false,
+          "description": "A goal (#2130): what should be true in the end. Its words are version 1; the fold numbers\nevery later one. The envelope's `re` is the text from Start new it came from, if it did:\nthat the words are really that text's is the hub's to check.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "known": {
+              "description": "How we will know it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "type": "string"
+            },
+            "proposed": {
+              "description": "Written for work that was already open: the person accepts it or leaves it.",
+              "type": "boolean"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal",
+            "project",
+            "text"
+          ],
+          "type": "object"
+        },
+        "GoalGiven": {
+          "additionalProperties": false,
+          "description": "Who answers for the goal from now on.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "lead": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal",
+            "lead"
+          ],
+          "type": "object"
+        },
+        "GoalMoved": {
+          "additionalProperties": false,
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "project": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal",
+            "project"
+          ],
+          "type": "object"
+        },
+        "GoalOutcome": {
+          "enum": [
+            "reached",
+            "dropped"
+          ],
+          "type": "string"
+        },
+        "GoalReopened": {
+          "additionalProperties": false,
+          "description": "An ended goal is open again. `re` is the `goal.closed` it undoes.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal"
+          ],
+          "type": "object"
+        },
+        "GoalReturned": {
+          "additionalProperties": false,
+          "description": "\"Not yet\" to the proposal to close that `re` names.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "words": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "goal"
+          ],
+          "type": "object"
+        },
+        "GoalSaid": {
+          "additionalProperties": false,
+          "description": "The lead's one or two sentences on where the goal stands, at most `MAX_GOAL_SAID` characters.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal",
+            "text"
+          ],
+          "type": "object"
+        },
+        "GoalWaitAdded": {
+          "additionalProperties": false,
+          "description": "Something the goal waits for with no agent on it. Its event id names the wait.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "on": {
+              "description": "`operator`, or a name in words.",
+              "type": "string"
+            },
+            "pr": {
+              "description": "`owner/repo#n`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "since": {
+              "description": "Since when; absent: since this event.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "what": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "goal",
+            "what",
+            "on"
+          ],
+          "type": "object"
+        },
+        "GoalWaitEnded": {
+          "additionalProperties": false,
+          "description": "The wait `re` names is over.",
+          "type": "object"
+        },
         "Handoff": {
           "additionalProperties": false,
           "properties": {
@@ -1572,8 +2018,18 @@
               ],
               "description": "The machine's load, core count and memory. Absent in reports from before host-load\nheartbeats, or when the platform cannot read them."
             },
+            "numbers_apart": {
+              "description": "Of `repos`, the ones whose forge numbers issues and pull requests apart, so `#<n>` is an\nissue there and a pull request `#pr<n>`. Absent says nothing of any; no writer sets it\nyet (wire rule, step 1, #2141).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "programs": {
-              "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host; no writer sends it yet (wire phase 1).",
+              "description": "The agent programs the host knows, and where each comes from (#2007). Absent from an\nolder host: the list reported before stands.",
               "items": {
                 "$ref": "#/$defs/HostProgram"
               },
@@ -1894,6 +2350,22 @@
           ],
           "type": "string"
         },
+        "LookOutcome": {
+          "oneOf": [
+            {
+              "enum": [
+                "kept",
+                "changed"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "dropped",
+              "description": "The task leaves the goal; it is not cancelled.",
+              "type": "string"
+            }
+          ]
+        },
         "MachineStats": {
           "additionalProperties": false,
           "description": "One machine's load and memory at a `host.health` report. Load is the system load average;\nmemory is bytes. `cores` is the online CPU count the load is compared against.",
@@ -2133,6 +2605,17 @@
           "additionalProperties": false,
           "description": "One model's share of a `tokens.used`, at one effort. An absent count is unknown: the program\ndoes not tell it.",
           "properties": {
+            "billing": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TokenBilling"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What a price needs beyond the four counts. Absent: whoever counted these did not say, so\ntheir price is unknown."
+            },
             "cache_read": {
               "format": "uint64",
               "minimum": 0,
@@ -3743,6 +4226,67 @@
           ],
           "type": "object"
         },
+        "TaskAssessed": {
+          "additionalProperties": false,
+          "description": "What `assess` said of the task when it was given out, and the kind a person or an agent gave\nit (#2198). The log alone keeps it: the fold holds nothing of it. No title and no text.",
+          "properties": {
+            "alike": {
+              "description": "The tasks alike it: their issue or pull request, else their id.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "alike_times": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Times"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "That of the tasks alike it."
+            },
+            "kind": {
+              "description": "The kind its writer gave: they know the work. The last one given counts.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind_times": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Times"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "That of the tasks of its kind."
+            },
+            "repo_times": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Times"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The repository's usual time, as said."
+            },
+            "rule_kind": {
+              "description": "The kind the rules read off the title.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "TaskAssigned": {
           "additionalProperties": false,
           "properties": {
@@ -3788,6 +4332,42 @@
           },
           "required": [
             "title"
+          ],
+          "type": "object"
+        },
+        "TaskGoalSet": {
+          "additionalProperties": false,
+          "description": "`task.goal`: the envelope's task hangs on `goal`, or on none.",
+          "properties": {
+            "goal": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "TaskLooked": {
+          "additionalProperties": false,
+          "description": "What the goal's lead says of the envelope's task after a change to the words.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/$defs/LookOutcome"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "goal",
+            "version",
+            "outcome"
           ],
           "type": "object"
         },
@@ -3848,12 +4428,71 @@
           },
           "type": "object"
         },
+        "Times": {
+          "additionalProperties": false,
+          "description": "The usual time of some finished tasks.",
+          "properties": {
+            "n": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "slow_s": {
+              "description": "Three in four took no longer than this.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "usual_s": {
+              "description": "The median, in seconds.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "n",
+            "usual_s",
+            "slow_s"
+          ],
+          "type": "object"
+        },
+        "TokenBilling": {
+          "additionalProperties": false,
+          "description": "How a provider bills the counts beside it. The counts less the parts in `off_list` are at\nlist price; `cache_write_long` and `above` speak of those alone, so nothing is taken off\ntwice.",
+          "properties": {
+            "above": {
+              "description": "For each prompt size the provider prices apart, the part of the list-price counts from\nrequests above it. A size with zero counts says that no request was above it.",
+              "items": {
+                "$ref": "#/$defs/TokensAbove"
+              },
+              "type": "array"
+            },
+            "cache_write_long": {
+              "description": "The part of the list-price `cache_write` kept for the longer of the provider's two\nlifetimes; absent when the program does not say.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "off_list": {
+              "description": "The part of the counts not at list price, one per reason.",
+              "items": {
+                "$ref": "#/$defs/TokensOffList"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
         "TokenGap": {
           "description": "Why a token count is partial.",
           "oneOf": [
             {
               "const": "program",
-              "description": "A program that does not tell its counts did some of the work.",
+              "description": "Some of the work is in no file the host counts.",
               "type": "string"
             },
             {
@@ -3862,6 +4501,106 @@
               "type": "string"
             }
           ]
+        },
+        "TokensAbove": {
+          "additionalProperties": false,
+          "description": "The counts of the requests whose prompt (all input, cached or not) was above `prompt_over`\ntokens: part of the counts beside it, not more.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write_long": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "prompt_over": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "prompt_over"
+          ],
+          "type": "object"
+        },
+        "TokensOffList": {
+          "additionalProperties": false,
+          "description": "The counts of the answers not at list price for one reason: part of the counts beside it,\nnot more. An answer with two reasons is in one part only, the first of `batch`, `fast`,\n`region`. A reader prices none of them, whether it knows the word or not.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "why"
+          ],
+          "type": "object"
         },
         "TokensUsed": {
           "additionalProperties": false,
@@ -4728,6 +5467,22 @@
             },
             "type": {
               "const": "pane.refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TaskAssessed"
+            },
+            "type": {
+              "const": "task.assessed",
               "type": "string"
             }
           },
@@ -5920,6 +6675,358 @@
             "data"
           ],
           "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalCreated"
+            },
+            "type": {
+              "const": "goal.created",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalChanged"
+            },
+            "type": {
+              "const": "goal.changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalChangeProposed"
+            },
+            "type": {
+              "const": "goal.change_proposed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalChangeAccepted"
+            },
+            "type": {
+              "const": "goal.change_accepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalChangeRefused"
+            },
+            "type": {
+              "const": "goal.change_refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalAccepted"
+            },
+            "type": {
+              "const": "goal.accepted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalGiven"
+            },
+            "type": {
+              "const": "goal.given",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalConfirmed"
+            },
+            "type": {
+              "const": "goal.confirmed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalMoved"
+            },
+            "type": {
+              "const": "goal.moved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalSaid"
+            },
+            "type": {
+              "const": "goal.said",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalWaitAdded"
+            },
+            "type": {
+              "const": "goal.wait_added",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalWaitEnded"
+            },
+            "type": {
+              "const": "goal.wait_ended",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalCloseProposed"
+            },
+            "type": {
+              "const": "goal.close_proposed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalReturned"
+            },
+            "type": {
+              "const": "goal.returned",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalClosed"
+            },
+            "type": {
+              "const": "goal.closed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GoalReopened"
+            },
+            "type": {
+              "const": "goal.reopened",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TaskGoalSet"
+            },
+            "type": {
+              "const": "task.goal",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TaskLooked"
+            },
+            "type": {
+              "const": "task.looked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AnswerMarked"
+            },
+            "type": {
+              "const": "answer.marked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DecisionNoted"
+            },
+            "type": {
+              "const": "decision.noted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DecisionStruck"
+            },
+            "type": {
+              "const": "decision.struck",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DecisionRestored"
+            },
+            "type": {
+              "const": "decision.restored",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -5969,6 +7076,60 @@
     },
     "state": {
       "$defs": {
+        "Above": {
+          "description": "`TokensAbove` as the state keeps it.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write_long": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "prompt_over": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "prompt_over"
+          ],
+          "type": "object"
+        },
         "ActorKind": {
           "enum": [
             "agent",
@@ -6184,6 +7345,61 @@
           ],
           "type": "object"
         },
+        "Answers": {
+          "description": "Table 2: who answers, and what this lead has confirmed.",
+          "oneOf": [
+            {
+              "properties": {
+                "state": {
+                  "const": "nobody",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "lead": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "unconfirmed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "lead"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "lead": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "confirmed",
+                  "type": "string"
+                },
+                "version": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "state",
+                "lead",
+                "version"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Ask": {
           "properties": {
             "addressee": {
@@ -6299,6 +7515,36 @@
             "since"
           ],
           "type": "object"
+        },
+        "Asked": {
+          "description": "Table 3: a change somebody asked for. A goal has at most one.",
+          "oneOf": [
+            {
+              "properties": {
+                "state": {
+                  "const": "none",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/$defs/Proposal",
+              "properties": {
+                "state": {
+                  "const": "waiting",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "Batch": {
           "description": "One batch, from its `started` to `done` or `stopped`.",
@@ -6497,6 +7743,32 @@
           ],
           "type": "object"
         },
+        "Billing": {
+          "description": "`TokenBilling` as the state keeps it: it takes fields it does not know.",
+          "properties": {
+            "above": {
+              "items": {
+                "$ref": "#/$defs/Above"
+              },
+              "type": "array"
+            },
+            "cache_write_long": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "off_list": {
+              "items": {
+                "$ref": "#/$defs/OffList"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
         "Blocker": {
           "properties": {
             "by": {
@@ -6675,6 +7947,13 @@
               },
               "type": "array"
             },
+            "seen": {
+              "description": "The heads counted, oldest first.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "slow": {
               "anyOf": [
                 {
@@ -6713,6 +7992,15 @@
             "since": {
               "format": "date-time",
               "type": "string"
+            },
+            "told": {
+              "description": "The seconds last told to a lead.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             }
           },
           "required": [
@@ -6741,6 +8029,47 @@
           },
           "required": [
             "secs"
+          ],
+          "type": "object"
+        },
+        "Closing": {
+          "description": "A lead's proposal to close, as the goal holds it while it waits for the person.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "id": {
+              "description": "The `goal.close_proposed`.",
+              "type": "string"
+            },
+            "left": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reached": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "id",
+            "version",
+            "by",
+            "at",
+            "reached"
           ],
           "type": "object"
         },
@@ -7279,6 +8608,13 @@
                   "format": "date-time",
                   "type": "string"
                 },
+                "by": {
+                  "description": "Who reported, kept for `setup`'s test alone: its card is that coordinator's.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "kind": {
                   "const": "answered",
                   "type": "string"
@@ -7305,6 +8641,13 @@
               },
               "default": {},
               "type": "object"
+            },
+            "chat": {
+              "description": "The chat that handed it in (#2192); none for a task from the board. Its `answer` is the\nreport, taken once from the root coordinator, also after agents took it on. It approves\nnothing.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "finished_at": {
               "description": "Since when the work reads `Done` (#1971); none again once it goes on.",
@@ -7407,6 +8750,233 @@
           "required": [
             "ok",
             "text"
+          ],
+          "type": "object"
+        },
+        "Goal": {
+          "description": "A goal. Once ended it keeps only what reopening it and the list of goals need: its project,\nwords, phase and dates.",
+          "properties": {
+            "answers": {
+              "$ref": "#/$defs/Answers"
+            },
+            "asked": {
+              "$ref": "#/$defs/Asked"
+            },
+            "made": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "moved": {
+              "description": "When it last moved: work on it, a question, or its own start and reopening.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "phase": {
+              "$ref": "#/$defs/GoalPhase"
+            },
+            "project": {
+              "type": "string"
+            },
+            "said": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Said"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The lead's own sentences on where it stands."
+            },
+            "start": {
+              "description": "The Start new text it was written from (the `re` of its `goal.created`).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "versions": {
+              "description": "One for each version of the words, the first first. The words of the old ones stay in the\nlog, under the event each names.",
+              "items": {
+                "$ref": "#/$defs/Version"
+              },
+              "type": "array"
+            },
+            "waits": {
+              "additionalProperties": {
+                "$ref": "#/$defs/GoalWait"
+              },
+              "description": "The open waits, by the id of their `goal.wait_added`.",
+              "type": "object"
+            },
+            "words": {
+              "$ref": "#/$defs/GoalWords"
+            }
+          },
+          "required": [
+            "project",
+            "words",
+            "made",
+            "moved",
+            "phase"
+          ],
+          "type": "object"
+        },
+        "GoalPhase": {
+          "description": "Table 1. `Reached` and `Dropped` are left only by a reopening that names their close.",
+          "oneOf": [
+            {
+              "description": "Written by the coordinator for work that was already open.",
+              "properties": {
+                "state": {
+                  "const": "proposed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "state": {
+                  "const": "open",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/$defs/Closing",
+              "properties": {
+                "state": {
+                  "const": "closing",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "closed": {
+                  "description": "The `goal.closed`.",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "reached",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "closed",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "closed": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "dropped",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "closed",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "GoalWait": {
+          "properties": {
+            "on": {
+              "description": "`operator`, or a name in words.",
+              "type": "string"
+            },
+            "pr": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "since": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "what": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "what",
+            "on",
+            "since"
+          ],
+          "type": "object"
+        },
+        "GoalWords": {
+          "description": "The current version of a goal's words.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "known": {
+              "description": "How we will know it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "persons": {
+              "description": "They are the person's: written, given at Start new, or accepted by them. Nothing makes\nthem the lead's again.",
+              "type": "boolean"
+            },
+            "text": {
+              "type": "string"
+            },
+            "version": {
+              "description": "The fold counts: 1 at the start.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "version",
+            "text",
+            "by",
+            "at"
           ],
           "type": "object"
         },
@@ -7639,6 +9209,13 @@
               "minimum": 0,
               "type": "integer"
             },
+            "away": {
+              "description": "The coordinator there sits in a chat whose app is not open, as its last report said it\n(#2227): a sentence for the person.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "behind_since": {
               "description": "Since when that commit has been behind `origin/main`, as its last `host.health` said.",
               "format": "date-time",
@@ -7717,14 +9294,11 @@
               ]
             },
             "programs": {
-              "description": "The agent programs it knows, as its last `host.health` said; absent from a host that does\nnot say.",
+              "description": "The agent programs it knows, as the last `host.health` that listed them said; empty for a\nhost that does not say.",
               "items": {
-                "$ref": "#/$defs/HostProgram"
+                "$ref": "#/$defs/KnownProgram"
               },
-              "type": [
-                "array",
-                "null"
-              ]
+              "type": "array"
             },
             "renames": {
               "description": "Its last `host.health` said it follows `agent-fleet rename` (#711).",
@@ -7778,23 +9352,6 @@
             "disk_total",
             "agents",
             "ts"
-          ],
-          "type": "object"
-        },
-        "HostProgram": {
-          "additionalProperties": false,
-          "properties": {
-            "kind": {
-              "type": "string"
-            },
-            "source": {
-              "description": "`built-in`, `shipped` or `local`.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "source"
           ],
           "type": "object"
         },
@@ -8067,6 +9624,23 @@
             "agent",
             "started",
             "since"
+          ],
+          "type": "object"
+        },
+        "KnownProgram": {
+          "description": "One program of a host. The state's own type, not the event's: an older binary loads a newer\nsnapshot, so this one takes fields it does not know.",
+          "properties": {
+            "kind": {
+              "type": "string"
+            },
+            "source": {
+              "description": "`built-in`, `shipped` or `local`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
           ],
           "type": "object"
         },
@@ -8562,6 +10136,23 @@
           "required": [
             "by",
             "is_new"
+          ],
+          "type": "object"
+        },
+        "Looked": {
+          "properties": {
+            "by": {
+              "type": "string"
+            },
+            "version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "version",
+            "by"
           ],
           "type": "object"
         },
@@ -9353,6 +10944,50 @@
             "to",
             "at",
             "msg_id"
+          ],
+          "type": "object"
+        },
+        "OffList": {
+          "description": "`TokensOffList` as the state keeps it.",
+          "properties": {
+            "cache_read": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "cache_write": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "input": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "why"
           ],
           "type": "object"
         },
@@ -10433,6 +12068,44 @@
               "type": "object"
             }
           ]
+        },
+        "Proposal": {
+          "description": "A change of the person's words that waits for their yes.",
+          "properties": {
+            "by": {
+              "type": "string"
+            },
+            "id": {
+              "description": "The `goal.change_proposed`.",
+              "type": "string"
+            },
+            "known": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "on": {
+              "description": "The version it stands on.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "text": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "on",
+            "text",
+            "why",
+            "by"
+          ],
+          "type": "object"
         },
         "Queued": {
           "description": "A `spawn.queued` and what became of it.",
@@ -11575,6 +13248,26 @@
             }
           ]
         },
+        "Said": {
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "text",
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
         "Service": {
           "description": "A process a service manager runs: a member of a systemd `*.service` cgroup or a\nlaunchd job, or a descendant of one. Intentional, never an orphan.",
           "properties": {
@@ -12324,6 +14017,13 @@
               "type": "array",
               "uniqueItems": true
             },
+            "created_by": {
+              "description": "Who wrote its `task.created`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "expect": {
               "anyOf": [
                 {
@@ -12334,6 +14034,17 @@
                 }
               ],
               "description": "The expected open time the current task carries; an assignment without one leaves it unchanged."
+            },
+            "goal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskGoal"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The goal it hangs on (#2130)."
             },
             "handoffs": {
               "description": "Ids of `handoff` events, oldest first.",
@@ -12396,6 +14107,35 @@
             "blocked_by",
             "handoffs",
             "state"
+          ],
+          "type": "object"
+        },
+        "TaskGoal": {
+          "description": "What a task's `task.goal` and `task.looked` left on it.",
+          "properties": {
+            "goal": {
+              "type": "string"
+            },
+            "looked": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Looked"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "since": {
+              "description": "The version of the day it was put under the goal: it counts as looked at for that one.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "goal",
+            "since"
           ],
           "type": "object"
         },
@@ -12529,6 +14269,16 @@
         "TokenCount": {
           "description": "One model's counts at one effort. A count that is absent is unknown, never zero.",
           "properties": {
+            "billing": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Billing"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "cache_read": {
               "format": "uint64",
               "minimum": 0,
@@ -12618,7 +14368,7 @@
           "oneOf": [
             {
               "const": "program",
-              "description": "A program that does not tell its counts did some of the work.",
+              "description": "Some of the work is in no file the host counts.",
               "type": "string"
             },
             {
@@ -13025,6 +14775,38 @@
               "type": "object"
             }
           ]
+        },
+        "Version": {
+          "description": "What a version of a goal's words keeps once a newer one stands.",
+          "properties": {
+            "accepted": {
+              "description": "The person said yes to it.",
+              "type": "boolean"
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "from": {
+              "description": "The event that holds its words: `goal.created`, `goal.changed` or `goal.change_proposed`.",
+              "type": "string"
+            },
+            "why": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "from",
+            "by",
+            "at"
+          ],
+          "type": "object"
         },
         "Wait": {
           "description": "One report waiting on its lead.",
@@ -13493,6 +15275,13 @@
           "type": "array",
           "uniqueItems": true
         },
+        "cards": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Which session of the coordinator (`Agent::life`) each card was shown to, by ask id\n(#2173): folded from `CARD` tells, which outlive neither their reading nor a rotation.",
+          "type": "object"
+        },
         "ci": {
           "additionalProperties": {
             "$ref": "#/$defs/CiHistory"
@@ -13650,6 +15439,13 @@
           "description": "`giveup.requested` and its answer, keyed by the request's event id.",
           "type": "object"
         },
+        "goals": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Goal"
+          },
+          "description": "Goals by `goal:<slug>` (#2130), ended ones too: a name is used once in the fleet.",
+          "type": "object"
+        },
         "gone": {
           "additionalProperties": {
             "format": "date-time",
@@ -13794,6 +15590,14 @@
           "description": "Capacity rules by `<host>:<name>`.",
           "type": "object"
         },
+        "lost": {
+          "description": "Of `gone`, those no close was proved of (`agent.down` \"gone from herdr\"), until something\nends the wait for them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "mail": {
           "additionalProperties": {
             "$ref": "#/$defs/Mail"
@@ -13816,6 +15620,14 @@
           "default": {},
           "description": "Each up agent's never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold\n-> Reported`, or terminal `Started`), keyed by full agent id and guarded by its `agent.up`\nsession. `crate::stall::next_never_started` is its only transition table (#659).",
           "type": "object"
+        },
+        "numbers_apart": {
+          "description": "The repositories, in lower case, whose issues and pull requests are numbered apart\n([`State::numbers_apart`]).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
         },
         "passed": {
           "additionalProperties": {

@@ -25,7 +25,7 @@ const WATCHED: &str = r#"exec 3<&0
 const OPT_FIT: &str = "@fleet_fit";
 
 /// The pane's occupant and state, one line. The name is last: only it may hold a tab.
-const ROW_FMT: &str = "#{pane_id}\t#{pid}\t#{pane_pid}\t#{pane_dead}\t#{@fleet}\t#{pane_in_mode}\t#{pane_synchronized}\t#{pane_width}\t#{pane_height}\t#{window_width}\t#{window_height}\t#{window_id}\t#{@fleet_name}";
+const ROW_FMT: &str = "#{pane_id}|~|#{pid}|~|#{pane_pid}|~|#{pane_dead}|~|#{@fleet}|~|#{pane_in_mode}|~|#{pane_synchronized}|~|#{pane_width}|~|#{pane_height}|~|#{window_width}|~|#{window_height}|~|#{window_id}|~|#{@fleet_name}";
 
 /// What the first frame needs besides the screen itself.
 const SCREEN_FMT: &str = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag} #{alternate_on} #{scroll_region_upper} #{scroll_region_lower}";
@@ -73,7 +73,7 @@ struct Row {
 
 impl Row {
     fn parse(line: &str) -> Option<(&str, Row)> {
-        let f: Vec<&str> = line.splitn(13, '\t').collect();
+        let f: Vec<&str> = line.splitn(13, super::SEP).collect();
         if f.len() < 13 {
             return None;
         }
@@ -98,7 +98,7 @@ impl Row {
 async fn row(tmux: &Tmux, pane: &str, name: &str) -> Result<Row, String> {
     let target = tmux.target();
     let list = tmux
-        .run(&["-u", "list-panes", "-s", "-t", &target, "-F", ROW_FMT])
+        .run(&["list-panes", "-s", "-t", &target, "-F", ROW_FMT])
         .await
         .map_err(|_| "no such session on the fleet's tmux server".to_string())?;
     let row = list

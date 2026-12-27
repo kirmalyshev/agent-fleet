@@ -52,6 +52,11 @@ pub struct HubConfig {
     /// Open the board's Inbox in this machine's browser when an ask lands there (#761).
     #[serde(default)]
     pub open_asks: bool,
+    /// The message field under a terminal of the board's Panes tab on a computer (#2093). A phone,
+    /// and a touch screen without a mouse, have it either way.
+    #[serde(default)]
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub pane_message_field: bool,
 }
 
 fn file(dir: &Path) -> PathBuf {
@@ -77,6 +82,34 @@ pub(crate) fn doctor_config(dir: &Path) -> Result<DoctorConfig> {
     Ok(c)
 }
 
+/// `[log]` in the machine's fleet.toml: the hub's and the host's own log file (#2272).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LogConfig {
+    /// Write `log/<hub|host>.log` in the data dir. Off by default.
+    // lint-allow(wire): a key a person writes into the machine's file; GUIDE says to remove it before a rollback.
+    pub file: bool,
+    /// A part is renamed once it is this large; one old part is kept.
+    pub max_mb: u64,
+    /// Neither part is kept longer than this.
+    pub keep_days: u64,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        LogConfig {
+            file: false,
+            max_mb: 10,
+            keep_days: 7,
+        }
+    }
+}
+
+/// The machine's `[log]`, or its defaults when there is no fleet.toml.
+pub(crate) fn log_config(dir: &Path) -> Result<LogConfig> {
+    Ok(machine(dir)?.map(|m| m.log).unwrap_or_default())
+}
+
 /// The machine's `[hub]`, or its defaults when there is no fleet.toml.
 pub fn hub_config(dir: &Path) -> Result<HubConfig> {
     Ok(machine(dir)?.map(|m| m.hub).unwrap_or_default())
@@ -92,6 +125,17 @@ pub struct PhonesConfig {
     /// What a pairing code names instead, when phones reach the hub at another address.
     #[serde(default)]
     pub address: Option<String>,
+    /// What the app calls this hub; the machine's host name when absent.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// The most a hub's name in a pairing link has.
+pub(crate) const MAX_HUB_NAME: usize = 32;
+
+/// What a hub's name is made of: what goes into a link as it is, and what the app accepts.
+pub(crate) fn in_hub_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "._-".contains(c)
 }
 
 /// The machine's `[phones]`; `None` when there is no fleet.toml or no section.
@@ -115,6 +159,11 @@ pub fn phones_config(dir: &Path) -> Result<Option<PhonesConfig>> {
         if !a.chars().all(plain) || !port.is_some_and(|p| p != 0) {
             bail!("phones.address = {a:?}: a host or an address, a colon and a port");
         }
+    }
+    if let Some(n) = &c.name
+        && (n.is_empty() || n.len() > MAX_HUB_NAME || !n.chars().all(in_hub_name))
+    {
+        bail!("phones.name = {n:?}: 1 to {MAX_HUB_NAME} letters, digits, `.`, `_` or `-`");
     }
     Ok(Some(c))
 }
@@ -151,6 +200,11 @@ pub struct SweepConfig {
     /// image is gone for good.
     #[serde(default)]
     pub docker_prune: bool,
+    /// Remove the scratch folders of agents that are not up, which the host otherwise only
+    /// lists (`leftover-scratch.tsv` in its data dir, #2288). Off unless set. An older binary
+    /// refuses the key: set it once every binary on the machine knows it.
+    #[serde(default)]
+    pub remove_leftover_scratch: bool,
     /// How often the regular disk sweep runs (#226): `<n>d` or `<n>h`, at least 1h. Every
     /// removal is proved however often it runs; the cost is a sweep's reads and its GitHub
     /// lookups, one per proven detached tree whose HEAD no remote branch holds.
@@ -188,6 +242,7 @@ impl Default for SweepConfig {
             dead_tree_after: default_dead_tree_after(),
             detached_tree_globs: Vec::new(),
             docker_prune: false,
+            remove_leftover_scratch: false,
             every: default_every(),
         }
     }
@@ -404,10 +459,15 @@ impl TickConfig {
 
 #[derive(Deserialize)]
 struct Machine {
+    /// Raw for the same reason as `watch_prs` (`prices_override`).
+    #[serde(default)]
+    prices: Option<toml::Value>,
     #[serde(default)]
     repos: BTreeMap<String, PathBuf>,
     #[serde(default)]
     hub: HubConfig,
+    #[serde(default)]
+    log: LogConfig,
     #[serde(default)]
     tells: TellsConfig,
     #[serde(default)]
@@ -420,6 +480,9 @@ struct Machine {
     sweep: SweepConfig,
     #[serde(default)]
     heavy: Option<HeavyConfig>,
+    /// Raw for the same reason as `watch_prs` (`lower_priority`).
+    #[serde(default)]
+    priority: Option<toml::Value>,
     #[serde(default)]
     locks: Vec<LockEntry>,
     #[serde(default)]
@@ -438,9 +501,15 @@ struct Machine {
     /// Raw for the same reason (`idle_repos`).
     #[serde(default)]
     idle: Option<toml::Value>,
+    /// Raw for the same reason (`forge_kinds`).
+    #[serde(default)]
+    forge: Option<toml::Value>,
     /// Raw for the same reason (`phones_config`).
     #[serde(default)]
     phones: Option<toml::Value>,
+    /// Raw for the same reason (`host_tick`).
+    #[serde(default)]
+    vars: Option<toml::Value>,
 }
 
 impl Machine {
@@ -603,6 +672,49 @@ pub fn watch_prs(dir: &Path) -> Result<WatchPrs> {
     }
 }
 
+/// The machine's `[prices]`: its own rows of the price table (`prices::Table::load`).
+pub fn prices_override(dir: &Path) -> Result<Option<toml::Value>> {
+    Ok(machine(dir)?.and_then(|m| m.prices))
+}
+
+/// The `kind` of each `[forge."owner/repo"]` of the machine's file. A key of one kind alone is read
+/// by [`onedev_entries`], so that a wrong one does not take the other entries with it.
+pub fn forge_kinds(dir: &Path) -> Result<BTreeMap<String, String>> {
+    #[derive(Deserialize)]
+    struct Entry {
+        kind: String,
+    }
+    let Some(v) = machine(dir)?.and_then(|m| m.forge) else {
+        return Ok(Default::default());
+    };
+    let entries: BTreeMap<String, Entry> = v
+        .try_into()
+        .with_context(|| file(dir).display().to_string())?;
+    Ok(entries.into_iter().map(|(n, e)| (n, e.kind)).collect())
+}
+
+/// Where a server's entry of `[forge]` says it is, each key as written.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForgeServer {
+    pub kind: String,
+    pub url: Option<String>,
+    pub token_file: Option<String>,
+}
+
+/// The `[forge."owner/repo"]` entries of kind `onedev`.
+pub fn onedev_entries(dir: &Path) -> Result<BTreeMap<String, ForgeServer>> {
+    let Some(v) = machine(dir)?.and_then(|m| m.forge) else {
+        return Ok(Default::default());
+    };
+    let entries: BTreeMap<String, ForgeServer> = v
+        .try_into()
+        .with_context(|| file(dir).display().to_string())?;
+    Ok(entries
+        .into_iter()
+        .filter(|(_, e)| e.kind == "onedev")
+        .collect())
+}
+
 /// The machine's `[idle.repos]`, none when there is no fleet.toml or no table. All of `[idle]`
 /// is checked, so a misspelled `repos` is an error too and not an absent table.
 pub fn idle_repos(dir: &Path) -> Result<IdleRepos> {
@@ -612,6 +724,21 @@ pub fn idle_repos(dir: &Path) -> Result<IdleRepos> {
             .try_into()
             .map(|idle: IdleConfig| idle.repos)
             .with_context(|| file(dir).display().to_string()),
+    }
+}
+
+/// Whether this machine's host runs `coordinator tick` (#2233): yes, unless `[vars] host_tick` is
+/// `"off"`. In `[vars]` because every other table refuses a key an older binary does not know.
+pub fn host_tick(dir: &Path) -> Result<bool> {
+    let vars = machine(dir)?.and_then(|m| m.vars);
+    match vars.as_ref().and_then(|v| v.get("host_tick")) {
+        None => Ok(true),
+        Some(v) if v.as_str() == Some("on") => Ok(true),
+        Some(v) if v.as_str() == Some("off") => Ok(false),
+        Some(v) => bail!(
+            "{}: [vars] host_tick is {v}: it takes \"on\" or \"off\"",
+            file(dir).display()
+        ),
     }
 }
 
@@ -629,6 +756,25 @@ pub fn sweep_config(dir: &Path) -> Result<SweepConfig> {
     Ok(c)
 }
 
+/// Whether agents' programs and heavy jobs run below the person's own programs (#2367): yes,
+/// unless the machine's fleet.toml says `[priority] lower = false`. A file that cannot be read,
+/// and any other value, leave it on.
+pub fn lower_priority(dir: &Path) -> bool {
+    let off = machine(dir)
+        .ok()
+        .flatten()
+        .and_then(|m| m.priority)
+        .and_then(|p| p.get("lower")?.as_bool())
+        == Some(false);
+    !off
+}
+
+/// [`lower_priority`] of this machine: one switch for every instance on it, as `[heavy]`.
+pub fn lowers() -> bool {
+    crate::fleet_config::machine_dir(crate::client::DEFAULT_INSTANCE)
+        .is_none_or(|d| lower_priority(&d))
+}
+
 /// `[heavy]`. In the machine's fleet.toml (`fleet_config::heavy_config`) the section is the queue's
 /// switch — absent, `run --heavy` runs at once and nothing queues. In a repository's it lists the
 /// commands of that repository that are heavy.
@@ -640,9 +786,9 @@ pub struct HeavyConfig {
     /// machine that wants jobs to overlap names a positive ceiling.
     #[serde(default = "default_heavy_load_per_core")]
     pub max_load_per_core: f64,
-    /// Commands a repository counts as heavy, which `hook bash` refuses outside the queue
-    /// (`kill::queue` holds the pattern syntax; read by `repo_heavy_commands`). A binary from
-    /// before this key refuses the whole file.
+    /// Commands counted as heavy, which `hook bash` refuses outside the queue: the machine's
+    /// (`heavy_commands`) and the repository's (`repo_heavy_commands`), both (`kill::queue` holds
+    /// the pattern syntax). A binary from before this key refuses the whole file.
     #[serde(default)]
     pub commands: Vec<String>,
 }
@@ -681,6 +827,12 @@ pub fn heavy_config(dir: &Path) -> Result<Option<crate::heavy::Rule>> {
         .transpose()
 }
 
+/// The machine's `[heavy] commands`: none without the section or with a file that does not load.
+pub fn heavy_commands(dir: &Path) -> Vec<String> {
+    let heavy = machine(dir).ok().flatten().and_then(|m| m.heavy);
+    heavy.map(|h| h.commands).unwrap_or_default()
+}
+
 /// `[heavy] commands` of the repository `cwd` is in: the nearest `.agent-fleet/fleet.toml` at or
 /// above it. Only that key is read, so a file this binary would refuse for another one still
 /// names its commands; none when there is no file or the key cannot be read.
@@ -710,6 +862,120 @@ pub(crate) fn repos_of(src: &str) -> Result<BTreeMap<String, PathBuf>> {
 /// The `[repos]` of the machine's `fleet.toml` in `dir`: `owner/repo` → checkout. No file, none.
 pub fn registered(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
     Ok(machine(dir)?.map(|m| m.repos).unwrap_or_default())
+}
+
+/// The host's `--repo` flags in its data dir, for a command that must serve a repository where
+/// the host does: the flags are known to no other process.
+const SERVED: &str = "served-repos.json";
+
+/// Written at each start of the host, with no flags too: an older start's must not stay. Only
+/// the host that holds the lock writes, for as long as it keeps what this returns: a second
+/// host of the instance must not put its flags over the first one's. A write that fails leaves
+/// the lock held: it says that the host runs.
+pub(crate) async fn note_flags(
+    data_dir: &Path,
+    flags: &BTreeMap<String, PathBuf>,
+) -> Result<crate::lock::Held> {
+    std::fs::create_dir_all(data_dir)?;
+    // Waited for a moment: at a self-update a child forked just before may hold it still.
+    let lock = data_dir.join("served-repos.lock");
+    let wait = std::time::Duration::from_secs(5);
+    let held = crate::lock::lock_file(&lock, wait, "another host of this instance").await?;
+    let noted = serde_json::to_vec(flags)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| Ok(crate::files::write_private(data_dir, SERVED, &b)?));
+    if let Err(e) = noted {
+        flags_not_noted(&e);
+    }
+    Ok(held)
+}
+
+fn flags_not_noted(e: &anyhow::Error) {
+    eprintln!(
+        "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
+    );
+}
+
+/// [`note_flags`], and the lock kept for as long as the process runs. A host that could not take
+/// it asks again `every` so often: without it `setup` may take this host for gone and start a
+/// second.
+pub(crate) async fn hold_flags(
+    data_dir: &Path,
+    flags: &BTreeMap<String, PathBuf>,
+    every: std::time::Duration,
+) {
+    let first = note_flags(data_dir, flags).await;
+    if let Err(e) = &first {
+        flags_not_noted(e);
+    }
+    let (data_dir, flags) = (data_dir.to_owned(), flags.clone());
+    tokio::spawn(async move {
+        let mut held = first.ok();
+        while held.is_none() {
+            tokio::time::sleep(every).await;
+            held = note_flags(&data_dir, &flags).await.ok();
+        }
+        std::future::pending::<()>().await;
+    });
+}
+
+/// Whether a host of this instance is proved to run on this computer: it holds the lock of its
+/// flags for as long as it runs. A free lock alone proves nothing: a host of 0.1.2 takes none.
+pub(crate) fn host_runs(data_dir: &Path) -> Result<bool> {
+    let lock = data_dir.join("served-repos.lock");
+    Ok(lock.exists() && crate::lock::try_lock(&lock)?.is_none())
+}
+
+/// Whether the lock's file is there and nobody holds it for the whole of `over`: of a host
+/// that takes it, none runs. One look proves nothing: a host that restarts lets the lock go
+/// until its new start takes it, so `over` must be longer than that.
+pub(crate) async fn host_lock_stays_free(
+    data_dir: &Path,
+    over: std::time::Duration,
+) -> Result<bool> {
+    let lock = data_dir.join("served-repos.lock");
+    let until = tokio::time::Instant::now() + over;
+    loop {
+        if !lock.exists() || crate::lock::try_lock(&lock)?.is_none() {
+            return Ok(false);
+        }
+        if tokio::time::Instant::now() >= until {
+            return Ok(true);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
+/// The checkouts the host of this instance serves, as another process reads them: `[repos]`
+/// under the flags it noted, as `host::Config::checkouts_now` has them.
+pub(crate) fn served(
+    data_dir: &Path,
+    config_dir: Option<&Path>,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let mut all = match config_dir {
+        Some(d) => registered(d)?,
+        None => BTreeMap::new(),
+    };
+    let file = data_dir.join(SERVED);
+    let bad = || format!("read {}", file.display());
+    match std::fs::read(&file) {
+        Ok(b) => {
+            all.extend(serde_json::from_slice::<BTreeMap<String, PathBuf>>(&b).with_context(bad)?)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(bad),
+    }
+    Ok(all)
+}
+
+/// The repositories `coordinator tick` reads CI of: `served`, or `[repos]` alone when the note
+/// of the host's flags cannot be read, which is said. A damaged note must not stop the tick, the
+/// fleet's alarm path (#2012).
+pub(crate) fn ci_repos(data_dir: &Path, config_dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
+    served(data_dir, Some(config_dir)).or_else(|e| {
+        eprintln!("agent-fleet: tick: the host's repositories unknown: {e:#}");
+        registered(config_dir)
+    })
 }
 
 /// The multiplexer this machine's host runs its agents in: its fleet.toml's `mux`.
@@ -769,5 +1035,75 @@ pub fn mux_kind(dir: &Path) -> Result<MuxKind> {
     match table.get("mux") {
         None => Ok(MuxKind::Herdr),
         Some(v) => MuxKind::deserialize(v.clone()).with_context(|| format!("{}: mux", p.display())),
+    }
+}
+
+#[cfg(test)]
+mod served_tests {
+    use super::*;
+
+    /// A host that says it runs is never taken for gone: not when its flags cannot be written,
+    /// and not when another held the lock as it started.
+    #[tokio::test]
+    async fn a_host_holds_its_lock_whatever_its_flags_file_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let flags = BTreeMap::new();
+        std::fs::create_dir(dir.path().join(SERVED)).unwrap();
+        let held = note_flags(dir.path(), &flags).await.unwrap();
+        assert!(host_runs(dir.path()).unwrap());
+
+        let soon = std::time::Duration::from_millis(20);
+        // Let go only after the second host's first wait for it is over.
+        let second = async {
+            tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+            drop(held);
+        };
+        tokio::join!(hold_flags(dir.path(), &flags, soon), second);
+        for _ in 0..500 {
+            if host_runs(dir.path()).unwrap() {
+                return;
+            }
+            tokio::time::sleep(soon).await;
+        }
+        panic!("the second host never took the lock");
+    }
+
+    /// A host that execs itself lets the lock go and takes it again: that is no host gone.
+    #[tokio::test]
+    async fn a_lock_taken_again_within_the_time_is_no_host_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let ms = std::time::Duration::from_millis;
+        assert!(!host_lock_stays_free(dir.path(), ms(0)).await.unwrap());
+        drop(note_flags(dir.path(), &BTreeMap::new()).await.unwrap());
+        assert!(host_lock_stays_free(dir.path(), ms(300)).await.unwrap());
+
+        let again = async {
+            tokio::time::sleep(ms(300)).await;
+            note_flags(dir.path(), &BTreeMap::new()).await.unwrap()
+        };
+        let (free, _held) = tokio::join!(host_lock_stays_free(dir.path(), ms(5000)), again);
+        assert!(!free.unwrap());
+    }
+
+    /// A flag wins over `[repos]`, and a start without flags takes the older ones back.
+    #[tokio::test]
+    async fn what_a_host_notes_of_its_flags_is_served_over_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[repos]\n\"o/r\" = \"/from-toml\"\n\"o/t\" = \"/t\"\n",
+        )
+        .unwrap();
+        let read = || served(dir.path(), Some(dir.path())).unwrap();
+        let flags = [("o/r".to_string(), PathBuf::from("/flag"))].into();
+        let first = note_flags(dir.path(), &flags).await.unwrap();
+        assert_eq!(read()["o/r"], PathBuf::from("/flag"));
+        let second = note_flags(dir.path(), &BTreeMap::new()).await;
+        assert!(second.is_err(), "the first host still holds it");
+        assert_eq!(read()["o/r"], PathBuf::from("/flag"));
+        drop(first);
+        assert_eq!(read()["o/t"], PathBuf::from("/t"));
+        note_flags(dir.path(), &BTreeMap::new()).await.unwrap();
+        assert_eq!(read()["o/r"], PathBuf::from("/from-toml"));
     }
 }

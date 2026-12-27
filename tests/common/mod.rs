@@ -1,6 +1,11 @@
 //! What the tests that run the built binary share.
 
-use std::process::Command;
+use std::os::unix::process::CommandExt as _;
+use std::process::{Child, Command};
+
+mod watch;
+#[allow(unused_imports)] // Not every test binary names it.
+pub use watch::Watch;
 
 /// The listening socket of a hub a test starts, bound here and handed over as a restarting hub
 /// hands its own to its successor (#789). A port chosen and released before the hub binds it can
@@ -18,10 +23,9 @@ impl HubSocket {
     }
 
     /// Starts `hub` (`agent-fleet hub`, with `--listen` this address) on the socket, and lets go
-    /// of it here: a hub that dies leaves its port refusing, not queueing.
-    pub fn spawn(self, hub: &mut Command) -> std::process::Child {
+    /// of it here: a hub that dies leaves its port refusing, not queueing. `watch` ends it.
+    pub fn spawn(self, hub: &mut Command, watch: &Watch) -> Child {
         use std::os::fd::AsRawFd;
-        use std::os::unix::process::CommandExt;
         let fd = self.socket.as_raw_fd();
         hub.env("AGENT_FLEET_HUB_FDS", format!("{}={fd}", self.addr));
         // SAFETY: fcntl alone between fork and exec, clearing close-on-exec in this child only.
@@ -34,6 +38,7 @@ impl HubSocket {
             });
         }
         let mut child = hub.spawn().unwrap();
+        watch.process(child.id());
         drop(self.socket);
         // Connecting succeeds before the hub is up: wait for an answer.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -82,4 +87,16 @@ pub fn write_script(path: &std::path::Path, body: &str) {
         .unwrap()
         .success();
     assert!(ok, "write {}", path.display());
+}
+
+/// Copies a program from a child process, for the same reason as `write_script`.
+#[allow(dead_code)] // Not every test binary copies one.
+pub fn copy_program(from: &std::path::Path, to: &std::path::Path) {
+    let ok = std::process::Command::new("cp")
+        .arg(from)
+        .arg(to)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "copy {}", to.display());
 }
