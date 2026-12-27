@@ -518,10 +518,11 @@ fn a_commit_that_came_after_the_last_look_is_said_not_to_have_landed() {
 fn a_merge_of_another_tree_is_not_pushed() {
     let fleet = Fleet::on("gitlab");
     let app = fleet.at().join("app");
+    // A tree with a file, which the head's has not.
     let wrong = sh(
         &app,
         &format!(
-            "git commit-tree -p origin/base -p {} -m m 'origin/base^{{tree}}'",
+            "blob=$(echo x | git hash-object -w --stdin) && tree=$(printf '100644 blob %s\\tx\\n' $blob | git mktree) && git commit-tree -p origin/base -p {} -m m $tree",
             fleet.head
         ),
     );
