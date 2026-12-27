@@ -2267,7 +2267,7 @@ pub(crate) async fn close_kept(host: &Host, state: &State) {
                 // A newcomer's pane under the same id: nothing in it is the replaced agent's.
                 Some(pane) if held_by_another(host, &old.request.agent, pane).await => true,
                 Some(pane) => {
-                    end_noted(host, &old.request.agent, pane, Duration::ZERO)
+                    host.end_noted(&old.request.agent, pane, Duration::ZERO)
                         .await
                         .is_ok()
                         && close_replaced(host, old, None).await
@@ -2280,17 +2280,6 @@ pub(crate) async fn close_kept(host: &Host, state: &State) {
             false => kept.insert(id, Some(Instant::now())),
         };
     }
-}
-
-/// [`crate::ended::end_moved`] with what was noted of `agent` before its replacement started.
-pub(crate) async fn end_noted(
-    host: &Host,
-    agent: &str,
-    pane: &str,
-    turn: Duration,
-) -> Result<Vec<String>, NotProved> {
-    let noted = host.noted.lock().unwrap().get(agent).cloned();
-    crate::ended::end_moved(&host.cfg.mux, pane, noted.as_ref(), turn).await
 }
 
 /// Whether `pane` answers for someone who is not `agent`.
@@ -2553,7 +2542,7 @@ pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
                     if let Some((v, pane)) = view
                         .as_ref()
                         .and_then(|v| Some((v, replaced_pane(host, &v.state, r)?)))
-                        && let Err(no) = end_noted(host, old_agent, pane, MOVED_TURN).await
+                        && let Err(no) = host.end_noted(old_agent, pane, MOVED_TURN).await
                     {
                         match no {
                             NotProved::Unread(why) if !name_goes_over(&v.state, r) => {
