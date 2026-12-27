@@ -889,7 +889,8 @@ fn held(
 }
 
 /// What of a command line may be shown and logged (#2598): the program and, for one known to have
-/// them, its subcommand. Nothing else, as an argument may carry a token or a home path.
+/// them, its subcommand; for a shell or interpreter the name of the script it runs (#2663).
+/// Nothing else, as an argument may carry a token or a home path.
 pub(crate) fn harmless(scope: &str) -> String {
     const WITH_SUBCOMMAND: [&str; 11] = [
         "agent-fleet",
@@ -918,7 +919,23 @@ pub(crate) fn harmless(scope: &str) -> String {
     }
     let program = first.rsplit('/').next().unwrap_or(first);
     let mut out = program.to_string();
-    if WITH_SUBCOMMAND.contains(&program)
+    // Only the word right after it: behind a flag (`-c`, `-m`) a word may be anything.
+    let script = |w: &&str| {
+        let name = w.rsplit('/').next().unwrap_or(w);
+        !w.starts_with('-')
+            && name.len() <= 40
+            && [".sh", ".py", ".js", ".mjs", ".ts"]
+                .iter()
+                .any(|end| name.ends_with(end))
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
+    if ["sh", "bash", "zsh", "python", "python3", "node"].contains(&program) {
+        if let Some(file) = words.next().filter(script) {
+            out = format!("{out} {}", file.rsplit('/').next().unwrap_or(file));
+        }
+    } else if WITH_SUBCOMMAND.contains(&program)
         && let Some(sub) = words.next().filter(plain)
     {
         out = format!("{out} {sub}");
@@ -1422,6 +1439,17 @@ mod tests {
             ("TOKEN=s3cret cargo test", "env"),
             ("git https://u:s3cret@host/r", "git"),
             ("cargo s3cret", "cargo"),
+            ("bash scripts/x.sh s3cret", "bash x.sh"),
+            ("/bin/bash /home/u/tools/e2e.sh", "bash e2e.sh"),
+            (
+                "python3 /home/u/seed.py --password s3cret",
+                "python3 seed.py",
+            ),
+            ("node build.mjs", "node build.mjs"),
+            ("bash -c ./x.sh", "bash"),
+            ("python3 -m http.server", "python3"),
+            ("sh s3cret", "sh"),
+            ("bash a=s3cret.sh", "bash"),
         ] {
             assert_eq!(harmless(line), shown, "{line}");
         }
