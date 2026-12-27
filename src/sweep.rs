@@ -1123,6 +1123,23 @@ pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), Keep> {
         .await
         .map_err(Keep::unproven)?
         .ok_or_else(|| Keep::plain("no main checkout for it"))?;
+    let submodules = unchanged(tree, vetted).await?;
+    let t = tree.to_string_lossy();
+    // Ignored files (build output) do not stop it; no prune, which would drop other trees'
+    // metadata too.
+    let args: &[&str] = if submodules {
+        &["worktree", "remove", "--force", &t]
+    } else {
+        &["worktree", "remove", &t]
+    };
+    let _lock = crate::treelock::lift(tree);
+    ask(&main, args).await.map(|_| ())
+}
+
+/// What [`remove_tree`] proves right before it removes: HEAD still `vetted`, nothing changed or
+/// untracked, and nothing in a submodule that only this tree holds. `true`: it has submodules
+/// git removes only with `--force`. Removes nothing.
+pub(crate) async fn unchanged(tree: &Path, vetted: &str) -> Result<bool, Keep> {
     if ask(tree, &["rev-parse", "HEAD"]).await?.trim() != vetted {
         return Err(Keep::plain("HEAD moved since the proof"));
     }
@@ -1135,18 +1152,11 @@ pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), Keep> {
     tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&t))
         .await
         .map_err(Keep::unproven)??;
-    let t = tree.to_string_lossy();
-    // Ignored files (build output) do not stop it; no prune, which would drop other trees'
-    // metadata too.
-    let args: &[&str] = match submodules_pushed_blocking(tree).await {
-        None => &["worktree", "remove", &t],
-        Some(true) => &["worktree", "remove", "--force", &t],
-        Some(false) => {
-            return Err(submodule_work());
-        }
-    };
-    let _lock = crate::treelock::lift(tree);
-    ask(&main, args).await.map(|_| ())
+    match submodules_pushed_blocking(tree).await {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => Err(submodule_work()),
+    }
 }
 
 /// `retire::submodules_pushed` off the async executor: it shells out to git per submodule.
