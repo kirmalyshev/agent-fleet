@@ -304,8 +304,11 @@ pub(crate) async fn gather(
         for c in &mut ready {
             let body = crate::forge::pr_body_in_json(super::forge_of(s.gh), s.repo, c.pr).await?;
             c.fixes_main = crate::red_main::fix_named(&body, &reds);
-            let (holds, _) = crate::red_main::holding(s.gh, s.repo, &base, &c.sha, &reds).await;
+            let (holds, lines) = crate::red_main::holding(s.gh, s.repo, &base, &c.sha, &reds).await;
             c.held = !holds.is_empty();
+            if c.held && !c.fixes_main {
+                lines.iter().for_each(|l| say(format!("#{}: {l}", c.pr)));
+            }
         }
     }
     let built = built_files(s, &base).await?;

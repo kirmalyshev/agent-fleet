@@ -46,6 +46,37 @@ pub(super) fn plain_name(text: &str) -> Option<Option<&str>> {
     Some(name)
 }
 
+/// What a workflow uses of its own repository `repo`, as paths from the root without any
+/// `@ref`; `None` when a `uses` is written so that this reader cannot tell what it names.
+pub(super) fn local_uses<'a>(text: &'a str, repo: &str) -> Option<Vec<&'a str>> {
+    let mut out = Vec::new();
+    for line in text.lines().map(uncommented) {
+        let said = line.trim_start();
+        let said = said.strip_prefix("- ").unwrap_or(said).trim_start();
+        let Some(value) = said.strip_prefix("uses:") else {
+            // The key in another form: quoted, spaced, or inside `{ }`.
+            let disguised = line.match_indices("uses").any(|(at, word)| {
+                let before = line[..at].chars().next_back();
+                !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                    && line[at + word.len()..]
+                        .trim_start_matches(['"', '\'', ' '])
+                        .starts_with(':')
+            });
+            if disguised {
+                return None;
+            }
+            continue;
+        };
+        let value = plain_value(value.trim())?;
+        let own = value.strip_prefix("./").or_else(|| {
+            let start = value.get(..repo.len())?;
+            (start.eq_ignore_ascii_case(repo)).then(|| value[repo.len()..].strip_prefix('/'))?
+        });
+        out.extend(own.map(|p| p.split('@').next().unwrap_or(p)));
+    }
+    Some(out)
+}
+
 /// A one-line value that means what it shows: quoted with nothing to undo inside, or bare and
 /// not the start of another form.
 fn plain_value(v: &str) -> Option<&str> {

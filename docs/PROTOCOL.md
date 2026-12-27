@@ -4757,16 +4757,24 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    says by which commit it passes. For #2254: the workflow file of that name on the base has `paths` on both `push` and
    `pull_request`, and neither matches a file of `base...head` (both names of a rename). Anything not known holds:
    no filter, `paths-ignore`, a pattern other than a literal or `dir/**`, an unreadable or doubled file, no file or 300
-   and more listed, a change under `.github/`. The merge says each red it goes past. A refusal names a newer
+   and more listed. Whatever the filters say, the PR is held when it changes the red workflow's file, a local
+   workflow that one calls (and those they call), or anything under `.github/actions/` when one of these uses a local
+   action, and when a `uses` in them is not plain text (#2713). Other `.github/` files go by the filters like any
+   file. The merge says each red it goes past, and for each that holds, why. A refusal names a newer
    unfinished run that may clear the red. A
    list that cannot be read refuses. Without a `gate` none of this applies. The coordinator tick
    (with `prs` on) reads the same of the default branch of each connected repository, the host's
    `--repo` ones included, whose
    effective `[merge]`, as its own machine resolves it, has a `gate`, and sends the root and its up leads one `CHECKS` naming
    the last green, the first and newest failed commit and the jobs waited for, again only for a new episode or once the tell has left
-   the mail. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
+   the mail. When exactly one up lead that may work for the
+   repository declared the domain `ci` (`agent-fleet role`, in any case), that lead owns the red (#2713): their
+   `CHECKS` says so, the others' names who has it, and nothing is asked of them. The owner is read at each tick; a new
+   one is told, and with none or several again, who heard of an owner hears once that no one lead has it. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
    last green run, scheduled or by hand (`workflow_dispatch`), rings the same agents once; so do three finished runs in a
-   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge. For each red
+   row with neither a green nor a failed job (cancelled, no runner). A job whose machine GitHub lost or never gave
+   is no red night, by the annotation proof of a push run, and is not run again (#2713); a night where that left
+   nothing passed is said as not tested. A failed job that a newer scheduled run passed under the same name is not red. A scheduled run never holds a merge. For each red
    branch or red night still open the tick also asks GitHub about the workflow of its newest failed run (#2586). One
    that GitHub says is `deleted` or `disabled_manually`, or does not know while the repository answers, or whose file
    is not in `.github/workflows` at the branch head, drops the notice: whoever was told of it is told that once, with
