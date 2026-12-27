@@ -21,8 +21,13 @@ fn code(file: &Path) -> String {
     let text = std::fs::read_to_string(file).unwrap();
     let kept = text.lines().filter(|l| !l.trim_start().starts_with("//"));
     let text = kept.collect::<Vec<_>>().join("\n");
-    match text.find("\n#[cfg(test)]\nmod ") {
-        Some(tests) => text[..tests].to_string(),
+    // Up to the first test module, however it is declared.
+    let tests = text.match_indices("\n#[cfg(test)]\n").find(|(at, mark)| {
+        let next = text[at + mark.len()..].lines().next().unwrap_or_default();
+        next.split_whitespace().any(|w| w == "mod")
+    });
+    match tests {
+        Some((at, _)) => text[..at].to_string(),
         None => text,
     }
 }

@@ -11,6 +11,10 @@ src/handoff.rs
 src/handoff/
 src/pr_lifecycle.rs
 src/presence.rs
+src/program.rs
+src/program/
+# What a program file answers decides delivery and limits in the fold.
+programs/
 src/proof.rs
 src/queued.rs
 src/retire_state.rs
