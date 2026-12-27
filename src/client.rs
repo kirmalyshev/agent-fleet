@@ -2988,6 +2988,11 @@ mod tests {
             let words = line.split(' ').map(str::to_string);
             assert_eq!(command_of(words).as_deref(), Some(command), "{line}");
         }
+        // None among them: the note still names its process.
+        let pid = std::process::id();
+        let started = crate::platform::started(pid).unwrap().timestamp();
+        let noted = noted_holder(&format!("{pid} {started} agent-fleet "));
+        assert_eq!(noted, Some(format!("pid {pid} (agent-fleet)")));
     }
 
     /// #2618: a holder that stands still is named past the bound, to a writer and to
@@ -3008,7 +3013,9 @@ mod tests {
         assert!(said(2).await.ends_with("another process is replaying"));
         assert_eq!(stalled_replay(&spool), None);
         stand_still(&spool, 90);
-        let me = format!("pid {} (agent-fleet ", std::process::id());
+        // With no command among the arguments, as when the binary is run without a filter,
+        // nothing stands after the name.
+        let me = format!("pid {} (agent-fleet", std::process::id());
         let why = said(3).await;
         assert!(
             why.contains(&me) && why.contains("has not moved since"),
