@@ -1769,6 +1769,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let rule = Rule {
+            update_last: false,
             max_load_per_core: 1.5,
             min_memory_free: crate::fleet_config::disk_floor_bytes(
                 crate::fleet_config::DEFAULT_MIN_MEMORY_FREE_GB,
