@@ -348,6 +348,8 @@ export function ChangeAsked({goal, change, token, now}: {goal: GoalPage; change:
           </HStack>
         )}
         {!isNo && <Dim>{`Until you answer, the work goes on by version ${change.on}.`}</Dim>}
+        {/* For web/unsent.js: the words of "Why not?" are held while its field is away. */}
+        {!isNo && !!words.trim() && <span data-unsent="" hidden />}
       </VStack>
     </Card>
   );
@@ -402,6 +404,8 @@ export function CloseAsked({goal, closing, token, now}: {goal: GoalPage; closing
             <Button label="Not yet…" variant="secondary" isDisabled={press.isOff} onClick={() => setNo(true)} />
           </HStack>
         )}
+        {/* For web/unsent.js, as in `ChangeAsked`. */}
+        {!isNo && !!words.trim() && <span data-unsent="" hidden />}
       </VStack>
     </Card>
   );
