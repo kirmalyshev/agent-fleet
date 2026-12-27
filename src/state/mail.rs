@@ -863,16 +863,17 @@ impl State {
             .is_some_and(|c| c.host == host)
     }
 
-    /// Only BLOCKED, ASK, the merge brake (STOP, HOLD) and a human's tell bypass the root's
-    /// five-minute digest. The digest never nests.
+    /// The root's five-minute digest holds every tell [`State::digest_bypass`] does not let
+    /// through. The digest never nests.
     fn tell_digestible(&self, m: &Msg) -> bool {
-        m.kind != TELL_DIGEST && !m.silent() && !Self::digest_bypass(&m.from, &m.kind)
+        m.kind != TELL_DIGEST && !m.silent() && !Self::digest_bypass(&m.from, &m.kind, &m.reference)
     }
 
     /// What wakes the root at once instead of waiting for its digest (#812): BLOCKED, ASK, the
     /// merge brake (STOP, HOLD: an unread one stops every merge, so it must not sit in a
-    /// digest), a card for the person (CARD, #2173), a machine about to freeze (HIGH-LOAD, #2367) and a human's tell, which is rare and must not sit unseen.
-    pub fn digest_bypass(from: &str, kind: &str) -> bool {
+    /// digest), a card for the person (CARD, #2173), a machine about to freeze (HIGH-LOAD, #2367), a human's tell, which is rare and must not sit
+    /// unseen, and the task a person gave through their chat (#2722), who waits for it to start.
+    pub fn digest_bypass(from: &str, kind: &str, reference: &str) -> bool {
         [
             "BLOCKED",
             "ASK",
@@ -884,6 +885,7 @@ impl State {
         ]
         .contains(&kind)
             || from.starts_with("human:")
+            || (kind == BOARD_TASK && reference.starts_with(CHAT_REF))
     }
 
     /// Relayed tells to the root coordinator held for one digest, so the coordinator wakes once
@@ -3527,6 +3529,23 @@ mod tests {
         );
         let (ids, _) = plan.digest.expect("one digest after the window");
         assert_eq!(ids, vec!["i1", "r1"]);
+    }
+
+    /// #2722: a person waits on what they handed in; an agent's report still waits.
+    #[test]
+    fn a_task_from_a_chat_is_not_held_for_the_digest() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "working");
+        for (id, from, kind, reference) in [
+            ("wish", "agent:h/chat/abc", BOARD_TASK, "chat:abc"),
+            ("report", "agent:h/s/worker", "READY", "owner/repo#1"),
+        ] {
+            let (id, mut m) = relay(id, from, kind, "say hello", now);
+            m.reference = reference.into();
+            s.mail.insert(id, crate::tell::Mail::sent(m));
+        }
+        let plan = s.tell_digest("h", now, chrono::Duration::seconds(300));
+        assert_eq!(plan.held.iter().collect::<Vec<_>>(), ["report"]);
     }
 
     /// #803: a tell its own ring already showed is not shown a second time in a digest.
