@@ -19,7 +19,7 @@ use super::super::units::{self, Unit};
 use super::{
     Answers, Ctx, HUB_PORT, HUB_WAIT, Panes, REPORT_WAIT, ask, child_named, command_line, exe_name,
     good, hub_says, lasting, local, multiplexer, named, note, own_unit, reported, say,
-    services_possible, state, tmux_unit, until,
+    services_possible, session_of, state, tmux_unit, until,
 };
 use crate::batch::BatchPhase;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
@@ -81,7 +81,7 @@ pub(super) async fn run(
     }
     let _lock = run::move_lock(data)?;
     let at = run::stands(data)?;
-    let mut moving = Move::look(ctx, dir, kind, run::take_over(data)?).await?;
+    let mut moving = Move::look(ctx, dir, kind, answers, run::take_over(data)?).await?;
     match at {
         At::GoingBack { why } => moving.back(why).await,
         At::Services if answers.no_service => {
@@ -120,7 +120,13 @@ pub(super) async fn run(
 }
 
 impl<'a> Move<'a> {
-    async fn look(ctx: &'a Ctx, dir: &'a Path, kind: MuxKind, attempt: u32) -> Result<Move<'a>> {
+    async fn look(
+        ctx: &'a Ctx,
+        dir: &'a Path,
+        kind: MuxKind,
+        answers: &Answers,
+        attempt: u32,
+    ) -> Result<Move<'a>> {
         let url = ctx.cli.hub.clone().unwrap_or_default();
         if !local(&url) {
             return Err(Halt::failed(
@@ -131,7 +137,8 @@ impl<'a> Move<'a> {
         let port = reqwest::Url::parse(&url)?.port_or_known_default();
         let listen = format!("127.0.0.1:{}", port.unwrap_or(HUB_PORT));
         let mut made = Made::load(&ctx.paths.dir)?;
-        let session = made.session.clone();
+        // The record of the panes names none once an older `setup --remove` has emptied it.
+        let session = session_of(dir, answers, &made, None, kind, &ctx.cli.instance);
         let (mux, socket) = multiplexer(ctx, kind, &session, &mut made).await?;
         let path = match run::services(&ctx.paths.dir)?.path {
             p if p.is_empty() => units::login_path().0,
@@ -394,6 +401,13 @@ impl<'a> Move<'a> {
                 service_unit::name(&instance, "hub"),
                 service_unit::name(&instance, "host")
             ))
+        );
+        println!(
+            "{}",
+            named(
+                "Before you go back to an older version of agent-fleet, run `agent-fleet setup \
+                 --no-service`: an older `setup` does not know these services."
+            )
         );
         Ok(())
     }

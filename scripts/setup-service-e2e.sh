@@ -123,6 +123,32 @@ main_pid() { user "systemctl --user show -p MainPID --value $1"; }
 user 'printf "%s\n" "set -g exit-empty on" "set -g base-index 5" \
   "set -g default-command \"sleep 1\"" >.tmux.conf'
 
+# `setup --remove` asks in a terminal before it closes the coordinator: a tmux server of the
+# person's own.
+remove_with_yes() {
+  user 'tmux -L person -f /dev/null new-session -d -x 200 -y 2000 -s p "bash --norc"'
+  user 'tmux -L person send-keys -t p -l "agent-fleet setup --remove; echo ended-\$?"'
+  user 'tmux -L person send-keys -t p Enter'
+  screen() { user 'tmux -L person capture-pane -p -J -t p'; }
+  soon() {
+    for _ in $(seq 90); do screen | grep -q "$1" && return 0; sleep 1; done
+    screen
+    fail "never $2"
+  }
+  soon "Close it (yes/no)" "asked"
+  user 'tmux -L person send-keys -t p -l yes'
+  user 'tmux -L person send-keys -t p Enter'
+  soon "^ended-" "ended"
+  screen | grep -v '^$'
+  screen | grep -q "^ended-0" || fail "--remove with yes failed"
+  screen | grep -q "closed the coordinator's pane" || fail "the coordinator was not closed"
+  for unit in $units; do
+    user "test ! -e .config/systemd/user/$unit.service" || fail "$unit is still there"
+  done
+  ! user 'tmux -L agent-fleet-default list-sessions' >/dev/null 2>&1 || fail "a tmux server is left"
+  user 'tmux -L person kill-server'
+}
+
 echo "== setup --service"
 user 'cd repo && agent-fleet setup --service --agreed services --program claude </dev/null' >"$out" ||
   { cat "$out"; fail "setup --service failed"; }
@@ -271,28 +297,7 @@ echo "== --remove with yes, the coordinator that setup started up"
 user 'cd repo && agent-fleet setup --service --agreed services --program claude </dev/null' >"$out" ||
   { cat "$out"; fail "setup --service after --remove failed"; }
 active
-# Its question takes a terminal: a tmux server of the person's own.
-user 'tmux -L person -f /dev/null new-session -d -x 200 -y 2000 -s p "bash --norc"'
-user 'tmux -L person send-keys -t p -l "agent-fleet setup --remove; echo ended-\$?"'
-user 'tmux -L person send-keys -t p Enter'
-screen() { user 'tmux -L person capture-pane -p -J -t p'; }
-soon() {
-  for _ in $(seq 90); do screen | grep -q "$1" && return 0; sleep 1; done
-  screen
-  fail "never $2"
-}
-soon "Close it (yes/no)" "asked"
-user 'tmux -L person send-keys -t p -l yes'
-user 'tmux -L person send-keys -t p Enter'
-soon "^ended-" "ended"
-screen | grep -v '^$'
-screen | grep -q "^ended-0" || fail "--remove with yes failed"
-screen | grep -q "closed the coordinator's pane" || fail "the coordinator was not closed"
-for unit in $units; do
-  user "test ! -e .config/systemd/user/$unit.service" || fail "$unit is still there"
-done
-! user 'tmux -L agent-fleet-default list-sessions' >/dev/null 2>&1 || fail "a tmux server is left"
-user 'tmux -L person kill-server'
+remove_with_yes
 
 echo "== a fleet in panes moves into services with its agents at work"
 # A log of its own: what earlier steps left unanswered in the old one is no part of this.
@@ -441,4 +446,15 @@ user "cd repo && agent-fleet spawn o/r --title 'After the move' --as $coordinato
   { cat "$out"; fail "the spawn was not taken"; }
 for _ in $(seq 120); do windows 2>/dev/null | grep -qi move && break; sleep 1; done
 windows | grep -qi move || { user 'agent-fleet ps' || true; fail "the agent did not come up"; }
+echo "== the way back without a record of the panes, as an older setup's --remove leaves it"
+root rm /home/u/.local/share/agent-fleet/setup.json
+user 'cd repo && agent-fleet setup --no-service --agreed services </dev/null' >"$out" 2>&1 ||
+  { cat "$out"; fail "the way back failed"; }
+[ "$(at)" = panes ] || fail "the record says $(at)"
+answers
+echo "== --remove without a record of the panes takes the services away"
+user 'cd repo && agent-fleet setup --service --agreed services </dev/null' >"$out" 2>&1 ||
+  { cat "$out"; fail "the move failed"; }
+root rm /home/u/.local/share/agent-fleet/setup.json
+remove_with_yes
 echo "setup-service-e2e: ok"
