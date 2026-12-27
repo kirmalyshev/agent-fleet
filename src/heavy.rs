@@ -352,6 +352,22 @@ pub(crate) struct Waiter<'a> {
     pub overdue: bool,
 }
 
+/// What a waiter has said of its wait: once, and once more when the battery comes to hold it.
+#[derive(Default)]
+struct Said {
+    any: bool,
+    battery: bool,
+}
+
+impl Said {
+    fn again(&mut self, battery: bool) -> bool {
+        let new = !self.any || (battery && !self.battery);
+        self.any = true;
+        self.battery |= battery;
+        new
+    }
+}
+
 /// Wait for the machine's heavy queue to admit this process, then let `register` start the
 /// job and name its pid — inside the same locked pass, so the grant and the seat cannot come
 /// apart. Returns the running pid `register` gave; `heavy/running/` and the `heavy` resource
@@ -373,17 +389,24 @@ pub fn admit(
         passed: Default::default(),
         overdue: false,
     };
-    let mut told = false;
+    let mut told = Said::default();
+    // What the last pass read: the line below says no more than that pass saw.
+    let seen = std::cell::Cell::new(None);
+    let read = || {
+        let m = measure();
+        seen.set(Some(m));
+        m
+    };
     loop {
-        if let Some(job) = take(root, rule, &me, measure, register, &Utc::now)? {
+        if let Some(job) = take(root, rule, &me, &read, register, &Utc::now)? {
             return Ok(job);
         }
-        if !std::mem::replace(&mut told, true) {
+        if told.again(seen.get().is_some_and(|m| m.battery_low(rule).is_some())) {
             eprintln!(
                 "agent-fleet: {scope} queues for machine room: {}. Run this in the background: a \
                  foreground command may be cut off while it waits (its place is kept {} minutes \
                  for the same command from the same tree)",
-                measure().why(rule),
+                seen.get().unwrap_or_else(measure).why(rule),
                 PLACE_KEPT_S / 60
             );
         }
@@ -987,6 +1010,14 @@ struct Ticket {
     at: i64,
     gate: bool,
     scope: Option<String>,
+}
+
+/// The command lines that wait for the machine, oldest first.
+pub(crate) fn waiting(root: &Path) -> Vec<String> {
+    tickets(root)
+        .into_iter()
+        .map(|t| t.scope.unwrap_or_else(|| "?".into()))
+        .collect()
 }
 
 impl Ticket {
@@ -1921,6 +1952,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let rule = Rule {
+            min_battery: 30,
             update_last: false,
             max_load_per_core: 1.5,
             min_memory_free: crate::fleet_config::disk_floor_bytes(
@@ -2777,5 +2809,12 @@ mod tests {
         assert_eq!(on_battery(&file, 200, || None), None);
         assert_eq!(on_battery(&file, 201, ask), None);
         assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn a_waiter_speaks_again_only_when_the_battery_comes_to_hold_it() {
+        let mut said = Said::default();
+        let spoke = [false, false, true, true, false, true].map(|b| said.again(b));
+        assert_eq!(spoke, [true, false, true, false, false, false]);
     }
 }
