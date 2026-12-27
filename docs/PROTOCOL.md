@@ -4744,7 +4744,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    `CHECKS` says so, the others' names who has it, and nothing is asked of them. The owner is read at each tick; a new
    one is told, and with none or several again, who heard of an owner hears once that no one lead has it. It reads the scheduled runs of that branch too (`--event schedule`, #2254): a workflow with a failed job since its
    last green run, scheduled or by hand (`workflow_dispatch`), rings the same agents once; so do three finished runs in a
-   row with neither a green nor a failed job (cancelled, no runner). A scheduled run never holds a merge. For each red
+   row with neither a green nor a failed job (cancelled, no runner). A job whose machine GitHub lost or never gave
+   is no red night, by the annotation proof of a push run, and is not run again (#2713); a night where that left
+   nothing passed is said as not tested. A failed job that a newer scheduled run passed under the same name is not red. A scheduled run never holds a merge. For each red
    branch or red night still open the tick also asks GitHub about the workflow of its newest failed run (#2586). One
    that GitHub says is `deleted` or `disabled_manually`, or does not know while the repository answers, or whose file
    is not in `.github/workflows` at the branch head, drops the notice: whoever was told of it is told that once, with
