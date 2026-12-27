@@ -112,6 +112,13 @@ fn read(hub: &Shared, db: &Path) -> Result<()> {
 }
 
 impl Hub {
+    /// The book at once, for a test that asks the router for decisions.
+    #[cfg(test)]
+    pub(crate) fn read_book(&mut self) {
+        self.take_book(State::default(), Book::default(), None)
+            .unwrap();
+    }
+
     pub(super) fn book_failed(&mut self, why: String) {
         self.book.step(Step::Failed(why));
         // The board built before says nothing of it.

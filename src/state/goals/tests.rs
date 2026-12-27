@@ -927,7 +927,10 @@ fn the_counts_add_up_and_an_ended_goal_lets_go_of_its_open_tasks() {
         l.set_goal(ROOT, t, Some(G));
     }
     let state = |l: &mut Log, t: &str, state| {
-        let body = Known::TaskState(TaskStateChanged { state });
+        let body = Known::TaskState(TaskStateChanged {
+            state,
+            reason: None,
+        });
         let re = l.s.tasks[t].attempt().map(str::to_string);
         l.say(ROOT, body, Some(t), re.as_deref());
     };

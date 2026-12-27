@@ -316,6 +316,9 @@ fn steps_are_read_from_orders_commands_and_what_waits() {
         "С тебя только вход в консоль.",
         "What waits for you:\n- the sign-in\n- the key",
         "Waiting for you: the sign-in and the key.",
+        "If you have a minute, please open the board on your phone.",
+        "If the check fails I stop. Sign in to the console.",
+        "If it is busy, I wait. Should I kill it?",
         "От тебя нужно одно: вход в консоль.",
         "Что ждёт тебя:\n\n1. вход в консоль",
     ] {
@@ -341,6 +344,10 @@ fn steps_are_read_from_orders_commands_and_what_waits() {
         "Теперь видно, когда координатор ждёт вас.",
         "| Change | Time |\n|---|---|\n| Run the three checks as one job | 11 s |",
         "It tells you the one command you need to run instead.",
+        "If it happens again, please send me a picture.",
+        "Если порт занят, откройте страницу на другом порту.",
+        "Если страница не открывается, туннеля нет. Тогда выполните вторую команду.",
+        "If the port is busy, run this:\n\n`! tool tunnel`",
     ] {
         assert!(steps(no).is_empty(), "{no}: {:?}", steps(no));
     }

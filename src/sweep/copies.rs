@@ -82,7 +82,7 @@ fn list(dir: &Path, rel: &str, out: &mut Vec<Entry>) -> std::io::Result<()> {
 }
 
 /// The outermost directory of a regenerable name that `rel` is in.
-fn regenerable_dir(rel: &str) -> Option<&str> {
+pub(super) fn regenerable_dir(rel: &str) -> Option<&str> {
     rel.match_indices('/').map(|(i, _)| &rel[..i]).find(|p| {
         p.rsplit('/')
             .next()

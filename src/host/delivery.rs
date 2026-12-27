@@ -2312,6 +2312,7 @@ mod tests {
             "p",
             Known::TaskState(TaskStateChanged {
                 state: crate::event::TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:p/1")
