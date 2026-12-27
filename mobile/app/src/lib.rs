@@ -247,7 +247,11 @@ async fn back<R: Runtime>(
     show_hub(&window, open.name.as_deref());
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn(async move {
-        match hubs.probe(&id).await {
+        let looked = hubs.probe(&id).await;
+        if let Ok(Some(seen)) = &looked {
+            told(&format!("late: the hub was looked at: {seen:?}"));
+        }
+        match looked {
             Ok(Some(Err(agent_fleet_phone::Failure::Refused))) => refused_late(&app, turn, &id),
             // Any other failure is "away", as on the hub's row: a hub on its way down takes the
             // connection and drops it, which reads as another hub's.
@@ -263,6 +267,9 @@ async fn back<R: Runtime>(
 fn refused_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str) {
     if go_home_if(app, &format!("open={id}"), Some((turn, None))) {
         lock(&app.state::<App>().way).release();
+        told("late refusal: went to the app's page");
+    } else {
+        told("late refusal: that visit of the board is over");
     }
 }
 
@@ -275,19 +282,29 @@ async fn away_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str, at: Str
         let there = asks(&window, ON_BOARD);
         let (all, memory) = (asks(&window, UNSENT), asks(&window, IN_MEMORY));
         // A hub may be found away before its board's page is there: nothing to ask then.
-        if answered(there, until).await != Some(false) {
+        let there = answered(there, until).await;
+        told(&format!("late away: is the page a board: {there:?}"));
+        if there != Some(false) {
             let all = answered(all, until).await;
-            if answered(memory, until).await == Some(true) {
-                return;
+            let memory = answered(memory, until).await;
+            told(&format!(
+                "late away: unsent {all:?}, in the page alone {memory:?}"
+            ));
+            if memory == Some(true) {
+                return told("late away: stays, the page alone holds words");
             }
             let state = app.state::<App>();
             if !lock(&state.way).still_up(turn) {
-                return;
+                return told("late away: that visit of the board is over");
             }
             *lock(&state.unsent) = all;
         }
     }
-    go_home_if(app, &format!("wait={id}"), Some((turn, Some(at))));
+    if go_home_if(app, &format!("wait={id}"), Some((turn, Some(at)))) {
+        told("late away: went to the waiting screen");
+    } else {
+        told("late away: that visit of the board is over");
+    }
 }
 
 /// Before another hub takes the kept board's place: `no`, `yes`, or `maybe`.
@@ -798,13 +815,12 @@ fn strip_pressed() {
 }
 
 /// For the device tests, in a debug build: a line in the system's log.
-#[cfg(any(target_os = "android", target_os = "ios"))]
 fn told(line: &str) {
     if !cfg!(debug_assertions) {
         return;
     }
     // Android's log takes what is written to stderr.
-    #[cfg(target_os = "android")]
+    #[cfg(not(target_os = "ios"))]
     eprintln!("{line}");
     // iOS's does not.
     #[cfg(target_os = "ios")]
