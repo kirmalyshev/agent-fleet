@@ -153,14 +153,15 @@ fn is_tmux(pid: u32) -> bool {
         .is_some_and(|(exe, _)| std::path::Path::new(&exe).file_name() == Some("tmux".as_ref()))
 }
 
+/// How long a server has to say who is attached: a stopped one would keep `kill` for ever.
+const ASK_WAIT: Duration = Duration::from_secs(5);
+
 /// Whether somebody is attached to the server on `socket`, asked of the server itself. `None`:
 /// it did not say.
 fn attached(socket: &str) -> Option<bool> {
-    let out = std::process::Command::new("tmux")
-        .args(["-S", socket, "list-clients"])
-        .env_remove("TMUX")
-        .output()
-        .ok()?;
+    let mut ask = std::process::Command::new("tmux");
+    ask.args(["-S", socket, "list-clients"]).env_remove("TMUX");
+    let out = crate::kill::limited_sync(ask, ASK_WAIT).ok()?;
     out.status.success().then_some(!out.stdout.is_empty())
 }
 
@@ -189,6 +190,16 @@ fn trial_of(
         return Err(
             "no record that you started the server: it carries neither your job mark nor your \
              pane's with a later start"
+                .into(),
+        );
+    }
+    // No record is nothing read (#902): an agent of this host has one there. The host's own
+    // reader takes a missing file for no agent yet.
+    let record = trial.data.join(crate::transcripts::SESSIONS);
+    if !record.is_file() {
+        return Err(
+            "which conversations the fleet's agents have cannot be read: there is no record of \
+             them here"
                 .into(),
         );
     }
@@ -725,6 +736,15 @@ mod tests {
         let why = judged(&s, &Procs::read(), &unread);
         assert!(why.contains("sessions.json"), "{why}");
 
+        let empty = tempfile::tempdir().unwrap();
+        let none = owner(&s, &state).trial(Trial {
+            caller: std::process::id(),
+            data: empty.path().to_path_buf(),
+            session_of: NO_RECORD,
+        });
+        let why = judged(&s, &Procs::read(), &none);
+        assert!(why.contains("there is no record"), "{why}");
+
         let mut procs = Procs::read();
         procs.0.get_mut(&s.stand_in).unwrap().cwd = None;
         let why = judged(&s, &procs, &owner(&s, &state));
@@ -743,6 +763,20 @@ mod tests {
         drop(client.stdin.take());
         client.wait().unwrap();
         assert!(why.contains("somebody is attached"), "{why}");
+    }
+
+    /// A server that takes the question and never answers: not proven, and `kill` comes back.
+    #[test]
+    fn a_server_that_does_not_answer_counts_as_did_not_say() {
+        if !has_tmux() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("t.sock");
+        let _silent = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let asked = Instant::now();
+        assert_eq!(attached(socket.to_str().unwrap()), None);
+        assert!(asked.elapsed() < ASK_WAIT * 3, "{:?}", asked.elapsed());
     }
 
     #[test]
