@@ -4790,7 +4790,9 @@ the id of its `started`: the members with their state (`queued`, `merged`, `brok
 the phase, `round` (the newest check), `proven` (how many queued PRs from the front a green check
 covers), `red` (the shortest queued stack that was red twice) and `flakes`. A repository keeps
 its last 10 ended batches and every open one. One table moves a batch (`batch::Batch::apply`);
-a step it does not list changes nothing.
+a step it does not list changes nothing. `agent-fleet ps` has a line for each open batch (its
+PRs, the step it is at and how long ago it got there), and for a repository with none, how its
+last one ended.
 
 | Phase | Step | Next |
 |---|---|---|
