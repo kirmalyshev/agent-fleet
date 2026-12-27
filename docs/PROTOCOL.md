@@ -201,6 +201,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 |  | `decision.noted` | words, question?, goal? (none: the whole project of the event), said (`chat`, or the Start new text), corrects? (the writer's own earlier note), changes? (the earlier decision that no longer holds) — what the person said, written down by the coordinator, or a lead for its own goals and projects. `words` and `question` at most 500 characters, `said` 100. Never an approval |  | agent |
 |  | `decision.struck` | (no fields) — the person strikes the note out; it is not deleted | re = the note | human |
 |  | `decision.restored` | (no fields) — the person takes the strike back | re = the `decision.struck` | human |
+| red | `red.dismissed` | repo (`owner/repo`), workflow (its name), run (the failed run), reason. Folds only from the coordinator or a lead of that repository, with a reason. Up to that run the tick says nothing of that workflow's red or red night; a newer failure is told once. It holds or frees no merge. No command writes it yet |  | agent |
 
 **A repeated question** (#2509). Before `agent-fleet ask` raises, it shows the earlier questions of the task and `GET /decisions` for the question's words. A card to the operator is not raised when the same question was already answered, when the same question is open on the task, or when the task had an answered card within an hour: any on an issue's task, one that shares two words on a lead's own standing task (one withdrawn with no answer not counted); `--new-fact '<what changed>'` gets past both and stands on the card as a `New fact:` line of its `context`. With no state or no hub it raises. An operator's answer that says only that it was decided ("already decided" or "уже решили" and the like, a `why` after it at most) also writes an `FYI` tell to the first one up above the asker, who finds the decision and answers; the asker's next question on that task within 15 minutes (on a standing task: one that shares two words with it or speaks of it), without `--new-fact`, gets that one as its `addressee`. No new event type or field.
 
@@ -1152,6 +1153,12 @@ unsent, and nothing else, holds nothing. A program with no reader of its box, a 
 the screen, a read with no style in it (Orca, T3 Code) and a T3 Code chat are typed into as
 before. The nudge's `continue` looks the same way, and so does the `/exit` of a coordinator's
 rotation, which first sends a doorbell left unsent and waits out its turn.
+
+**Claude Code's list of sessions (#2617).** A line typed into it starts another session. While a
+pane shows it (its three headings, each a line of its own, with no prompt or reply of a conversation
+above them; the program's own reader in `src/program/claude.rs`), no tell is typed, held as a box
+with text is; the nudge, the rotation's `/exit` and `restart`'s leave the pane alone. No key is
+pressed to leave the list. A list whose headings are off the screen is not recognised.
 
 A `CARD` tell that expires is closed unrung (`msg.delivered`, `attempts` 0), never dead-lettered;
 if it was never typed, the fold takes its marks back and its cards come with the next one. The
@@ -4403,7 +4410,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    beside its snapshot, by run and attempt, and only what it last asked for. Jobs not read, and a
    list of 50 with no green run, are said: by the tick on stderr, by the merge in its output.
    The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, or one that no
-   red workflow concerns (#2254): the workflow file of that name on the base has `paths` on both `push` and
+   red workflow concerns (#2254), or a red that can never turn green (#2628): its workflow file is not in
+   `.github/workflows` on the base, the last commit that touched it is newer than the newest failed one, and no
+   workflow of the red's name is there; no answer, an error or a workflow only disabled keeps the hold, and the merge
+   says by which commit it passes. For #2254: the workflow file of that name on the base has `paths` on both `push` and
    `pull_request`, and neither matches a file of `base...head` (both names of a rename). Anything not known holds:
    no filter, `paths-ignore`, a pattern other than a literal or `dir/**`, an unreadable or doubled file, no file or 300
    and more listed, a change under `.github/`. The merge says each red it goes past. A refusal names a newer

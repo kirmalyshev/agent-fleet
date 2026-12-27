@@ -3325,6 +3325,36 @@
             }
           ]
         },
+        "RedDismissed": {
+          "additionalProperties": false,
+          "description": "The coordinator, or the repository's lead, takes back the notice of a red workflow up to one\nfailed run. A newer failure is told again. It holds or frees no merge.",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            },
+            "run": {
+              "description": "The failed run the notice named.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "workflow": {
+              "description": "The workflow's name, as the runs list it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "workflow",
+            "run",
+            "reason"
+          ],
+          "type": "object"
+        },
         "ResourceHold": {
           "additionalProperties": false,
           "description": "A process holds (`resource.taken`) or queues for (`resource.waiting`) a resource on its host:\na lock the host reads.",
@@ -7099,6 +7129,23 @@
           "type": "object"
         },
         {
+          "description": "One failed run's red notice, dismissed by hand (#2586). Nothing writes it yet.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/RedDismissed"
+            },
+            "type": {
+              "const": "red.dismissed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "data": {
               "$ref": "#/$defs/DecisionStruck"
@@ -8398,6 +8445,28 @@
             "by",
             "since",
             "results"
+          ],
+          "type": "object"
+        },
+        "Dismissed": {
+          "description": "A red notice dismissed by hand: up to this run, this workflow of this repository is quiet.",
+          "properties": {
+            "by": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "run": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "run",
+            "by",
+            "reason"
           ],
           "type": "object"
         },
@@ -15634,6 +15703,13 @@
           },
           "default": {},
           "description": "Disk sweeps `agent-fleet sweep` asked for, by their `sweep.requested` id, kept for 24 h.",
+          "type": "object"
+        },
+        "dismissed": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Dismissed"
+          },
+          "description": "The red notices dismissed by hand (`red.dismissed`), by [`ci::dismissed_key`].",
           "type": "object"
         },
         "early_queue_events": {

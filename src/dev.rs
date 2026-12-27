@@ -708,21 +708,32 @@ impl Registry<'_> {
         self.save(&claims)
     }
 
-    /// Keeps `root`, whose slot was freed, while the fleet has a data folder for its instance:
-    /// `prune` removes that folder once the worktree is gone (#1902).
-    fn note_released(&self, root: &str) -> Result<()> {
-        if !instance_of(self.dir, root).is_some_and(|d| d.is_dir()) {
-            return Ok(());
+    /// Removes the fleet's data folder of the instance of `root`, whose slot was freed, when it
+    /// holds only a drained spool (#2623). A folder that stays is named in the answer, and `root`
+    /// is kept so that `prune` asks again once the worktree is gone (#1902).
+    fn note_released(&self, root: &str) -> Result<Option<String>> {
+        let Some(folder) = instance_of(self.dir, root).filter(|d| d.is_dir()) else {
+            return Ok(None);
+        };
+        // Another worktree of the same name has the same instance.
+        let id = id_of(Path::new(root));
+        let is_claimed = self.claims()?.keys().any(|r| id_of(Path::new(r)) == id);
+        if !is_claimed && client::remove_drained_spool(&folder) {
+            return Ok(None);
         }
         let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
         let path = self.dir.join(RELEASED);
         let mut roots: BTreeSet<String> = read_json(&path)?;
         roots.insert(root.to_string());
-        write_json(&path, &roots)
+        write_json(&path, &roots)?;
+        Ok(Some(format!(
+            "kept {}: it holds more than a drained spool",
+            folder.display()
+        )))
     }
 
     /// Removes the data folder of each released worktree that is gone, where no claim has its
-    /// name and nothing is in it but the spool's lock: what it holds besides stays.
+    /// name and it holds only a drained spool: what it holds besides stays.
     fn drop_instances(&self) -> Result<()> {
         let _l = crate::lock::lock_blocking(&self.dir.join("slots.lock"))?;
         let path = self.dir.join(RELEASED);
@@ -736,12 +747,7 @@ impl Registry<'_> {
             let id = id_of(Path::new(root));
             let is_claimed = claims.keys().any(|r| id_of(Path::new(r)) == id);
             if !is_claimed && let Some(dir) = instance_of(self.dir, root) {
-                let holds_more = fs::read_dir(&dir)
-                    .is_ok_and(|entries| entries.flatten().any(|e| e.file_name() != SPOOL_LOCK));
-                if !holds_more {
-                    let _ = fs::remove_file(dir.join(SPOOL_LOCK));
-                    let _ = fs::remove_dir(&dir);
-                }
+                client::remove_drained_spool(&dir);
             }
             false
         });
@@ -1012,9 +1018,6 @@ fn git(args: &[&str]) -> Result<String> {
 }
 
 /// A short stable name for the worktree: its directory name, lowercased, `_` for the rest.
-/// The file the CLI's spool leaves in an instance folder that holds nothing to send.
-const SPOOL_LOCK: &str = "spool.lock";
-
 /// The worktrees whose slot was freed and whose instance folder is still there.
 const RELEASED: &str = "released.json";
 
@@ -1358,8 +1361,11 @@ impl Worktree {
         self.stop_all(&mut rec, None);
         fs::remove_dir_all(&self.state)?;
         reg.release(&self.root.display().to_string())?;
-        reg.note_released(&self.root.display().to_string())?;
+        let kept = reg.note_released(&self.root.display().to_string())?;
         println!("released slot {}", self.slot);
+        if let Some(kept) = kept {
+            println!("{kept}");
+        }
         Ok(())
     }
 
@@ -1736,12 +1742,15 @@ fn release_in(reg: &Registry, root: &Path) -> Result<Option<String>> {
         _ => {}
     }
     reg.release(&key)?;
-    reg.note_released(&key)?;
+    let kept = match reg.note_released(&key)? {
+        Some(kept) => format!("; {kept}"),
+        None => String::new(),
+    };
     let stopped = match stopped.is_empty() {
         true => String::new(),
         false => format!(", stopped {}", stopped.join(", ")),
     };
-    Ok(Some(format!("released slot {slot}{stopped}")))
+    Ok(Some(format!("released slot {slot}{stopped}{kept}")))
 }
 
 /// What became of the claim of a worktree that is gone from disk.
@@ -2545,7 +2554,7 @@ env = { PORT = "{port.web}", API = "{port.api}" }
     }
 
     #[test]
-    fn a_released_slots_instance_folder_goes_once_its_tree_is_gone() {
+    fn a_released_slots_instance_folder_goes_once_it_holds_only_a_drained_spool() {
         let (data, shared, trees) = (
             tempfile::tempdir().unwrap(),
             tempfile::tempdir().unwrap(),
@@ -2559,29 +2568,37 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             shared: shared.path(),
         };
         let folder = |name: &str| data.path().join("instances").join(format!("dev-{name}"));
-        for (name, file) in [
-            ("empty", SPOOL_LOCK),
-            ("full", "brief.md"),
-            ("live", SPOOL_LOCK),
-        ] {
+        let release = |name: &str, file: &str, text: &str| {
             let tree = trees.path().join(name);
             fs::create_dir(&tree).unwrap();
             let root = tree.display().to_string();
             let slot = reg.claim(&root, 5).unwrap();
             served(&reg, &root, slot, None);
             fs::create_dir_all(folder(name)).unwrap();
-            fs::write(folder(name).join(file), "").unwrap();
-            release_in(&reg, &tree).unwrap().unwrap();
+            fs::write(folder(name).join("spool.lock"), "").unwrap();
+            fs::write(folder(name).join(file), text).unwrap();
+            release_in(&reg, &tree).unwrap().unwrap()
+        };
+        let said = release("empty", "spool.jsonl", "");
+        assert!(
+            !folder("empty").exists() && !said.contains("kept"),
+            "{said}"
+        );
+        for (name, file, text) in [("unsent", "spool.jsonl", "{}\n"), ("full", "brief.md", "")] {
+            let said = release(name, file, text);
+            assert!(folder(name).join(file).exists());
+            assert!(said.contains("more than a drained spool"), "{said}");
         }
+        // The line was sent since: the folder goes once the tree is gone.
+        fs::write(folder("unsent").join("spool.jsonl"), "").unwrap();
         prune(&reg).unwrap();
-        assert!(folder("empty").exists(), "its tree is there");
-        for name in ["empty", "full"] {
+        assert!(folder("unsent").exists(), "its tree is there");
+        for name in ["unsent", "full"] {
             fs::remove_dir(trees.path().join(name)).unwrap();
         }
         prune(&reg).unwrap();
-        assert!(!folder("empty").exists());
-        assert!(folder("full").exists(), "it holds more than the lock");
-        assert!(folder("live").exists());
+        assert!(!folder("unsent").exists());
+        assert!(folder("full").exists(), "it holds more than a spool");
     }
 
     #[test]
