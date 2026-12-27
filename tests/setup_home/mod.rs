@@ -124,7 +124,35 @@ impl Home {
             .spawn()
             .unwrap();
         self.watch.process(setup.id());
-        setup.wait_with_output().unwrap()
+        let out = setup.wait_with_output().unwrap();
+        // #2773: what the hub itself said is in its pane, gone with this home once the test fails.
+        if String::from_utf8_lossy(&out.stdout).contains("the hub does not answer") {
+            eprintln!("{}", self.hub_evidence());
+        }
+        out
+    }
+
+    /// The text of every pane of the fleet's server, and what holds the hub's port.
+    fn hub_evidence(&self) -> String {
+        let run = |mut c: Command| match c.output() {
+            Ok(o) => String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned(),
+            Err(e) => format!("not run: {e}\n"),
+        };
+        let tmux = |args: &[&str]| {
+            let mut c = self.command("tmux");
+            c.args(args);
+            run(c)
+        };
+        let format = "#{pane_id} #{window_name} #{pane_current_command}";
+        let mut all = String::new();
+        for pane in tmux(&["list-panes", "-a", "-F", format]).lines() {
+            let id = pane.split(' ').next().unwrap_or_default();
+            let text = tmux(&["capture-pane", "-p", "-J", "-S", "-", "-t", id]);
+            all.push_str(&format!("--- pane {pane}\n{}\n", text.trim_end()));
+        }
+        let mut ss = Command::new("ss");
+        ss.args(["-tanp", &format!("( sport = :{} )", self.port)]);
+        format!("{all}--- sockets on port {}\n{}", self.port, run(ss))
     }
 }
 
