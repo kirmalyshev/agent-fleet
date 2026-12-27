@@ -392,6 +392,9 @@ pub(crate) mod pty {
             unsafe {
                 let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
                 assert!(fd >= 0, "posix_openpt");
+                // Held by the test alone: a shell that inherited it would never see its
+                // terminal end, and would outlive the test (#2429).
+                assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0, "fcntl");
                 let master = File::from(OwnedFd::from_raw_fd(fd));
                 assert_eq!(libc::grantpt(fd), 0, "grantpt");
                 assert_eq!(libc::unlockpt(fd), 0, "unlockpt");

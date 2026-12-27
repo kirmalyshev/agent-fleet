@@ -253,19 +253,39 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
             me.id
         );
     }
-    let id = chat_id(crate::seat::var);
-    let actor = event::Actor {
+    let actor = chat_actor(ctx, &chat_id(crate::seat::var));
+    let text = chat_task_text(repo, &words, note.as_deref());
+    let task = give(ctx, actor.clone(), project, text, now).await?;
+    let flag = instance_flag(ctx);
+    print!("{}", handed_in(&flag, &actor.id, &task));
+    Ok(())
+}
+
+/// The actor of the chat `id` on this machine.
+pub(crate) fn chat_actor(ctx: &Ctx, id: &str) -> event::Actor {
+    event::Actor {
         kind: ActorKind::Agent,
         id: format!("agent:{}/chat/{id}", ctx.host_name()),
-    };
+    }
+}
+
+/// Writes the `TASK` by which the chat `actor` hands `text` to the coordinator; its event id.
+pub(crate) async fn give(
+    ctx: &Ctx,
+    actor: event::Actor,
+    project: &str,
+    text: String,
+    now: DateTime<Utc>,
+) -> Result<String> {
+    let id = actor.id.rsplit('/').next().unwrap_or_default().to_string();
     let mut e = Envelope::new(
-        actor.clone(),
+        actor,
         project,
         Known::MsgSent(event::MsgSent {
             to: event::COORDINATOR.into(),
             kind: BOARD_TASK.into(),
             reference: format!("{CHAT_REF}{id}"),
-            text: chat_task_text(repo, &words, note.as_deref()),
+            text,
             closes: Vec::new(),
             group: None,
         }),
@@ -273,9 +293,7 @@ pub(crate) async fn hand_in(ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
     e.ts = now;
     // Never spooled: the person is told it is in only when it is.
     ctx.client()?.write_unspooled(&e).await?;
-    let (task, flag) = (&e.id, instance_flag(ctx));
-    print!("{}", handed_in(&flag, &actor.id, task));
-    Ok(())
+    Ok(e.id)
 }
 
 /// What `hand-in` prints.
@@ -539,13 +557,16 @@ mod tests {
     /// A fleet's data dir whose hub says its one host serves `repo`; `None`: nothing answers.
     async fn fleet(dir: &std::path::Path, repo: Option<&str>) {
         std::fs::create_dir_all(dir).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = format!("http://{}", listener.local_addr().unwrap());
         std::fs::write(dir.join("token"), "tok").unwrap();
-        std::fs::write(Paths { dir: dir.into() }.hub_file(), at).unwrap();
+        let file = Paths { dir: dir.into() }.hub_file();
         let Some(repo) = repo else {
+            // A port nothing is given: one bound and let go could go to the next fleet's hub.
+            std::fs::write(file, "http://127.0.0.1:1").unwrap();
             return;
         };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listener.local_addr().unwrap());
+        std::fs::write(file, at).unwrap();
         let mut state = serde_json::to_value(state::State::default()).unwrap();
         state["hosts"]["h"] = serde_json::json!({
             "disk_free": 1, "disk_total": 2, "agents": 0, "repos": [repo],

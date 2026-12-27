@@ -15,7 +15,7 @@ import {teams, type TeamRow} from '../team.ts';
 import {useGrowing} from '../useGrowing.ts';
 import {TaskList} from './marks.tsx';
 import type {TabProps} from './tab.ts';
-import {count as tokenCount, partialWords, type OnBoard} from '../tokens.ts';
+import {count as tokenCount, partialWords, priceNote, type OnBoard} from '../tokens.ts';
 
 type Row = TeamRow & Record<string, unknown>;
 
@@ -26,7 +26,9 @@ const TeamTokens = ({id}: {id: string}) => {
   const tokens = useContext(Used);
   const sum = tokens?.teams[id];
   if (!sum) return null;
-  const words = `team, ${tokens.team_days} days: ${tokenCount(sum.output)} out${sum.partial?.length ? ' *' : ''} · ${tokenCount(sum.input)} in`;
+  const out = `${tokenCount(sum.output)} out${sum.partial?.length ? ' *' : ''}`;
+  // With a price the line has no room for the input: the row stays three lines.
+  const words = sum.price ? `${tokens.team_days} days: ${out} · ${sum.price}` : `team, ${tokens.team_days} days: ${out} · ${tokenCount(sum.input)} in`;
   return <Text type="supporting" color="secondary">{words}</Text>;
 };
 
@@ -160,6 +162,7 @@ export function Agents({title, board, filter, onFilter}: TabProps) {
   const outside = outsideRows(board, filter) as Outside[];
   // Under the rows of the teams shown that have one.
   const why = partialWords(drawn.filter(r => (r as Row).team).map(r => board.tokens?.teams[(r as Row).id]));
+  const hasPrice = drawn.some(r => (r as Row).team && board.tokens?.teams[(r as Row).id]?.price);
   return (
     <Page title={title} summary={summary} filter={filter} onFilter={onFilter}>
       {!agents.length ? (
@@ -172,6 +175,7 @@ export function Agents({title, board, filter, onFilter}: TabProps) {
         </Used>
       )}
       {why && <Text type="supporting" color="secondary">{why}</Text>}
+      {hasPrice && board.tokens?.priced && <Text type="supporting" color="secondary">{priceNote(board.tokens.priced)}</Text>}
       {!!outside.length && (
         <VStack gap={2}>
           <Heading level={2}>Running outside the fleet</Heading>

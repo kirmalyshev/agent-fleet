@@ -98,6 +98,18 @@ pub(crate) struct Session {
 
 const SESSIONS: &str = "sessions.json";
 
+/// What `save_sessions` wrote, for a reader that must change nothing: a file that cannot be
+/// read is said and stays where it is.
+pub(super) fn read_sessions(dir: &Path) -> Result<BTreeMap<String, Session>, String> {
+    let file = dir.join(SESSIONS);
+    let said = |e: &dyn std::fmt::Display| format!("{} cannot be read: {e}", file.display());
+    match std::fs::read(&file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(e) => Err(said(&e)),
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| said(&e)),
+    }
+}
+
 /// What `save_sessions` wrote; none (or unreadable: logged) is an empty map.
 pub(super) fn load_sessions(dir: &Path) -> BTreeMap<String, Session> {
     let file = dir.join(SESSIONS);
@@ -397,6 +409,7 @@ impl Host {
             && let (Some(kind), Some(id)) = (info["agent"].as_str(), session_of(info))
         {
             self.remember_session(agent, kind, id);
+            self.session_seen(agent, pane, id);
         }
     }
 
@@ -474,7 +487,7 @@ impl Host {
     /// Records `agent`'s session on disk when it changed. A session is one agent's: an agent
     /// that ran it before (an `adopt` under another name) no longer does.
     // ponytail: one entry per named agent ever run here, never pruned; prune by age if it grows.
-    fn remember_session(&self, agent: &str, kind: &str, id: &str) {
+    pub(super) fn remember_session(&self, agent: &str, kind: &str, id: &str) {
         let new = Session {
             id: id.into(),
             kind: kind.into(),
@@ -2976,6 +2989,29 @@ mod tests {
         );
     }
 
+    /// #2459: over a question with the cursor on `Submit` the nudge presses nothing, though the
+    /// screen holds what it would press Enter for.
+    #[tokio::test]
+    async fn a_question_on_submit_is_not_nudged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake) =
+            herdr_renamed_then_restarted(dir.path(), "00000000-0000-4000-8000-000000000404").await;
+        *fake.echo.lock().unwrap() = false;
+        *fake.screen.lock().unwrap() =
+            "> queued text\nUNSENT\n  ❯    Submit\n\n  ↑/↓ to navigate · enter to confirm · esc to cancel"
+                .into();
+        let state = host.view().unwrap().state.clone();
+        let cfg = crate::fleet_config::NudgeCfg {
+            kinds: vec!["claude".into()],
+            unsent_hints: vec!["UNSENT".into()],
+        };
+        let mut seen = crate::chores::Seen::default();
+        for _ in 0..3 {
+            crate::chores::nudge(&host, &state, "owner/repo", &cfg, &mut seen, Utc::now()).await;
+        }
+        assert!(fake.keys.lock().unwrap().is_empty());
+    }
+
     /// #760: a pane that closed and opened a new agent in the same pane id is a new agent.
     #[tokio::test]
     async fn a_new_session_in_the_pane_under_another_name_is_a_new_agent() {
@@ -3306,12 +3342,8 @@ mod lost_server_tests {
         host: Arc<Host>,
         socket: String,
         dir: tempfile::TempDir,
-    }
-
-    impl Drop for LiveTmux {
-        fn drop(&mut self) {
-            self.tmux(&["kill-server"]);
-        }
+        /// Ends the server, however the test ends.
+        _watch: crate::test_watch::Watch,
     }
 
     impl LiveTmux {
@@ -3370,10 +3402,15 @@ mod lost_server_tests {
             let host = Arc::new(Host::new(cfg, client, store));
             // As in production, the close event comes long before the next re-read.
             *host.slow_reread.lock().unwrap() = Some(Duration::from_secs(600));
+            let socket = format!("agent-fleet-{inst}");
+            let watch = crate::test_watch::Watch::new();
+            watch.tmux_named(&socket);
+            watch.folder(dir.path());
             let fleet = LiveTmux {
                 host,
-                socket: format!("agent-fleet-{inst}"),
+                socket,
                 dir,
+                _watch: watch,
             };
             let claude = fleet.dir.path().join("claude");
             // Bash under the agent's name (`sleep` may be one binary for all of coreutils).

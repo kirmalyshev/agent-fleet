@@ -97,6 +97,8 @@ user 'git config --global core.sshCommand /home/u/ssh-here && git config --globa
   git init -q --bare -b main origin.git && git init -q -b main repo &&
   git -C repo remote add origin git@github.com:o/r.git &&
   git -C repo commit -q --allow-empty -m one && git -C repo push -q -u origin main'
+# Its claude was told to trust the checkout, or `setup` would stop for the person.
+user 'printf "{\"projects\":{\"%s\":{\"hasTrustDialogAccepted\":true}}}" "$HOME/repo" >.claude.json'
 # A busy machine under the container queues a spawn, the coordinator's own included.
 user 'agent-fleet init >/dev/null &&
   sed -i "1i mux = \"tmux\"\nmax_load_per_core = 1000" .config/agent-fleet/fleet.toml'

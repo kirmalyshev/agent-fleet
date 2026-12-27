@@ -45,6 +45,7 @@ agent-fleet ps                         # every agent: working, idle or blocked, 
 agent-fleet tui                        # one screen: agents, worktrees, tasks, findings, questions
 agent-fleet doctor                     # what needs a look: stuck or hung agents, duplicate work,
                                        # runaway process groups, forgotten worktrees, unpushed commits
+agent-fleet doctor --comeback          # if the multiplexer's server ended now, who would come back
 ```
 
 When an agent stops on something it cannot clear itself (a question, a full context, an error,
@@ -362,8 +363,9 @@ the hub and every host run one that knows it, and remove the table before you ro
 
 ### A repository on OneDev
 
-Not ready to work with: the fleet can only look (`doctor`, and `dev prs`, which lists the open pull
-requests with their conflicts and builds, each parameter set of a job on its own). In the machine's `fleet.toml`:
+Not ready to work with: the fleet looks (`doctor`, and `dev prs`, which lists the open pull
+requests with their conflicts and builds, each parameter set of a job on its own), and an agent can
+open a pull request and comment on one (below). In the machine's `fleet.toml`:
 
 ```toml
 [forge."team/app"]
@@ -376,7 +378,20 @@ token_file = "~/.config/agent-fleet/onedev-token"
 `chmod 600`. The token is sent to that server only, never over `http://` to another machine.
 `agent-fleet doctor` says whether the server answers, the token signs in and the project is there.
 `agent-fleet dev prs` lists your pull requests there, and `dev agents` shows them beside your agents,
-once the checkout is in `[repos]` under the same name (`"team/app" = "/path/to/checkout"`). Both only read. No pull request is opened, reviewed or merged there yet. And when it
+once the checkout is in `[repos]` under the same name (`"team/app" = "/path/to/checkout"`). Both only read.
+
+Two commands write there, both under the token's account:
+
+- `agent-fleet pr open team/app --title "..." [--body-file f] [--base branch]`, run in the worktree
+  of the branch: the branch must be pushed, with the server at your commit. A branch that already
+  has an open pull request gets that one back, not a second.
+- `agent-fleet pr comment team/app 3 [--body-file f]`, the text from the file or stdin, with the
+  agent's name under it.
+
+A write is never sent twice: where the answer is lost, the server is asked whether it arrived. On a
+GitHub repository both refuse; use `gh`.
+
+No pull request is reviewed or merged there by the fleet yet. And when it
 is: OneDev does not tell which checks are required, has no merge queue, and a branch that requires
 a review is merged by a person.
 
@@ -683,7 +698,16 @@ days; and on the Stats tab the card **Tokens**, over the period picked there (al
 days kept). A paired phone and an older hub have no card. `unknown` stands where nothing could be
 counted, never 0.
 
+Once anything has a price, the board shows it in the same three places, with a line that says the
+day of the list prices and that it is not a bill; the tokens not at list price are said on the card
+and in the task's details. A change of `[prices]` takes a restart of the hub.
+
 ### What the cleanups freed
+
+A closed agent's scratch folder that the host's sweep may remove (`[sweep]
+remove_leftover_scratch`, off by default) stays at any age with a file named `keep`, also empty,
+in its root or in the root of a `scratchpad` in it; one with files of its own goes 30 days after
+its last write.
 
 The Stats tab of the board has, under it, the card **Disk space cleared**; one filter by time goes
 for both. `agent-fleet stats --disk` prints
@@ -1015,6 +1039,12 @@ lower = false
 It does not cover an agent that was already running, until it is spawned or restarted; a session
 the fleet did not start; T3 Code, whose panes have no shell; or a container an agent starts.
 
+A lower class does not free memory. While a job of the heavy queue (`[heavy]`) runs, the host
+also watches the machine: when for a minute the 1-minute load stays over 3 a core while memory is
+short (the same floor the queue admits by), or over 8 a core whatever the memory, it tells the
+job's owner and the root coordinator `HIGH LOAD`, with what it measured and the job's processes,
+once per job. It stops nothing. macOS and Linux alike.
+
 ## When memory runs out
 
 On Linux, a spawned agent is the first the kernel ends when the machine runs out of memory, so
@@ -1051,12 +1081,19 @@ all_agents_memory_percent = 85
 
 With the switch on for an agent, the file Claude Code sources before each command moves the
 command's shell into a scope of its own, inside a slice of that agent, inside one slice of all
-agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A
-command past its tasks starts no new ones. The agent's program is not moved: it lives on, and so
-does it when the service manager restarts, which ends the commands then running. A change takes
-effect within about two seconds, for agents that already run too; no agent is restarted. The merge
-gate, named `gate`, gets the limits of one agent; a gate the kernel ended for memory answers
-`did not finish: memory limit`, which is not a failed gate, and the merge may be run again.
+agents. A command past its cap is ended whole by the kernel and reads as exit status 137. A command
+past its tasks starts no new ones. The agent's program is not moved: it lives on, and so does it
+when the service manager restarts, which ends the commands then running. A change takes effect at
+an agent's next command, about two seconds after the change; no agent is restarted. The exception
+is an agent that was up when this build of the host arrived: Claude Code read the old text at its
+first command and pastes it before every one since, so neither switching on nor off reaches it
+until it is started again or told `/clear`. `doctor` names an agent the switch covers whose group
+no command has been in. The merge gate, named `gate`, gets the limits of one agent; a gate the
+kernel ended for memory answers `did not finish: memory limit`, which is not a failed gate, and the
+merge may be run again. A detached job (`run --detach`) ended for memory is told where a blocker
+waits on its pid: `pid N is gone: the group of the command that started it was ended for memory`,
+with the caps. The host knows it from the user journal; where that cannot be read, the word is only
+that the pid is gone.
 
 Whatever goes wrong in the move (no `busctl`, no service manager, a manager that does not answer),
 the command runs, with no limit; after two failures in a row an agent's commands do not try for a
@@ -2230,6 +2267,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `task` | Tasks: `add` claims (exclusive), `done` finishes, `rm` cancels or releases, `rename` changes the slug or title |
 | `goal` | Goals: what should be true in the end. A name is `x` or `goal:x` (a-z, 0-9, -) |
 | `goals` | The goals that are not closed: words, version, lead, state, what they wait for |
+| `pr` | Open a pull request, or comment on one, on a OneDev server. On GitHub use `gh` |
 | `dep` | Dependencies between tasks: <task> is blocked by <on> |
 | `block` | Raise a blocker on a task. Prints the blocker id |
 | `kill` | Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's daemons and anything above them, your own ancestors and other agents' processes; kills only your own processes, orphans `doctor` proved, and processes the watch reported hung that a 5 s sample finds idle and no other agent's keep covers — a provable test daemon (a hub/host whose instance and data dir no registered instance owns, the dir under a temp root or your tree) counts as your own like anything else; so does a hub whose --db and --token-file are in your session's scratchpad and that no agent talks to. Your own includes what your pane started after you did, wherever it runs (its environment carries your pane), and an `agent-fleet` command there other than `hub`/`host` is no daemon. A refusal kills nothing and is logged |

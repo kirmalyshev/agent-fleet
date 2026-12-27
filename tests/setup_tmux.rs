@@ -171,6 +171,11 @@ fn tmux_machine() -> Option<Home> {
     common::write_script(&home.at("bin/claude"), &claude);
     common::write_script(&home.at("bin/gh"), "#!/bin/sh\necho '[]'\n");
     let repo = home.at("repo");
+    // Its claude was told to trust the checkout, or `setup` would stop for the person.
+    let trusted = serde_json::json!({ "projects": {
+        repo.canonicalize().unwrap().to_string_lossy(): { "hasTrustDialogAccepted": true }
+    }});
+    std::fs::write(home.at("h/.claude.json"), trusted.to_string()).unwrap();
     git(&repo, &["init", "-q"]);
     git(
         &repo,
@@ -210,21 +215,21 @@ fn another_session_than_fleet_toml_names_is_refused_before_anything_starts() {
     assert!(!said.contains("started"), "{said}");
 }
 
-/// claude's trust question has no window to show in on tmux, so `setup` says what to do.
+/// claude's trust question is the person's to answer, so `setup` stops before it starts anything.
 #[test]
-fn an_untrusted_folder_stops_setup_on_tmux_before_the_coordinator() {
+fn an_untrusted_folder_stops_setup_before_anything_starts() {
     let Some(home) = tmux_machine() else { return };
-    // A claude that has run here and was never told to trust the checkout.
-    std::fs::write(home.at("h/.claude.json"), "{}").unwrap();
+    // A claude that never ran here: it has no config, and asks.
+    std::fs::remove_file(home.at("h/.claude.json")).unwrap();
 
-    let out = home.setup(&[]);
+    let out = home.setup(&["--session", "kept"]);
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(!out.status.success(), "{said}");
     let folder = home.at("repo").canonicalize().unwrap();
     for part in [
-        "has not been told to trust",
+        "setup has started nothing yet",
         &folder.display().to_string(),
-        "run `claude` there once",
+        "&& claude\n",
     ] {
         assert!(said.contains(part), "no {part:?} in:\n{said}");
     }
@@ -235,6 +240,34 @@ fn an_untrusted_folder_stops_setup_on_tmux_before_the_coordinator() {
         .unwrap();
     let windows = String::from_utf8_lossy(&windows.stdout);
     assert!(!windows.lines().any(|w| w == "coordinator"), "{windows}");
+
+    // The person answers, and the printed command is run as it stands, from elsewhere.
+    let (_, again) = said
+        .split_once("Then run the same command again:\n")
+        .unwrap_or_else(|| panic!("{said}"));
+    let trusted = serde_json::json!({ "projects": {
+        folder.to_string_lossy(): { "hasTrustDialogAccepted": true }
+    }});
+    std::fs::write(home.at("h/.claude.json"), trusted.to_string()).unwrap();
+    let run = home
+        .command("sh")
+        .args(["-c", again.trim()])
+        .current_dir(home.at("h"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    home.watch.process(run.id());
+    let out = run.wait_with_output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("the coordinator is up"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let written = std::fs::read_to_string(home.at("cfg/fleet.toml")).unwrap();
+    assert!(written.starts_with("session = \"kept\"\n"), "{written}");
+    home.remove_in_a_terminal();
 }
 
 /// Waits until `look` gives something.
@@ -327,6 +360,38 @@ fn setup_on_tmux_ends_with_a_coordinator_up_and_remove_takes_it() {
     let (ok, checked) = home.agent_fleet(&["setup", "--check"]);
     assert!(ok && !checked.contains("its lead"), "{checked}");
 
+    // #2151: with no yes there is no test; with it, a coordinator that does nothing is said.
+    let (ok, said) = home.agent_fleet(&["setup", "--program", "claude", "--test"]);
+    assert!(ok && said.contains("not tested:"), "{said}");
+    let test = [
+        "setup",
+        "--program",
+        "claude",
+        "--test",
+        "--agreed",
+        "test-task",
+    ];
+    let out = home
+        .command(env!("CARGO_BIN_EXE_agent-fleet"))
+        .args(test)
+        .env("AGENT_FLEET_TEST_PROOF_WAIT_S", "3")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(!out.status.success(), "{said}");
+    assert!(
+        said.contains("Now the test.") && said.contains("the test did not pass: the coordinator"),
+        "{said}"
+    );
+    // The test comes last: what `setup` has to say otherwise was said before it.
+    let before = said.split("Now the test.").next().unwrap_or_default();
+    for line in ["The board", "Workers run without asking", "After a restart"] {
+        assert!(
+            before.contains(line),
+            "no {line:?} before the test in:\n{said}"
+        );
+    }
+
     let said = home.remove_in_a_terminal();
     assert!(!said.contains("left "), "{said}");
     soon("the server's end", || {
@@ -366,6 +431,16 @@ fn a_persons_window_outlives_remove_and_a_host_gone_before_is_not_noted() {
     assert!(!home.at("data/host-ended").exists());
     assert!(!said.contains("left "), "{said}");
     assert_eq!(home.sessions().as_deref(), Some("theirs"));
+
+    // Its last report is a moment old, of this very build, and its lock is free: it is gone,
+    // and `setup` starts one with no wait.
+    let out = home.setup(&[]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && said.contains("started the host"),
+        "{said}"
+    );
+    assert!(!said.contains("for its next report"), "{said}");
 }
 
 /// The host that `--remove` ended reported a moment ago: `setup` starts one all the same. A
@@ -464,6 +539,9 @@ fn a_coordinator_somebody_else_asked_for_is_not_taken() {
         !home.agent_fleet(&["ps"]).1.contains(&id)
     });
     assert!(gone, "{}", home.agent_fleet(&["ps"]).1);
+    // The host is held still: `setup` runs between the other's request and the coordinator's first
+    // report, when it must neither ask for a second one nor take that one for its own.
+    tmux(&["send-keys", "-t", "fleet:host", "C-z"]);
     let other = id.replace("/coordinator", "/somebody");
     let (ok, said) = home.agent_fleet(&[
         "spawn",
@@ -476,18 +554,29 @@ fn a_coordinator_somebody_else_asked_for_is_not_taken() {
         "root-coordinator",
         "--as",
         &other,
+        "--no-wait",
     ]);
     assert!(ok, "{said}");
     let record = || std::fs::read_to_string(home.at("data/setup.json")).unwrap();
     let before = record();
 
-    let out = home.setup(&[]);
+    let out = std::thread::scope(|scope| {
+        let again = scope.spawn(|| home.setup(&[]));
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        tmux(&["send-keys", "-t", "fleet:host", "fg", "Enter"]);
+        again.join().unwrap()
+    });
     let said = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success() && said.contains("the coordinator is up"),
         "{said}"
     );
     assert_eq!(record(), before, "its window was written down");
+    let state: serde_json::Value =
+        serde_json::from_str(&home.agent_fleet(&["state", "--json"]).1).unwrap();
+    let asked = state["spawns"].as_object().unwrap().values();
+    let asked = asked.filter(|s| s["request"]["agent"] == id.as_str());
+    assert_eq!(asked.count(), 2, "setup asked for one beside the other's");
     let (ok, said) = home.agent_fleet(&["setup", "--remove"]);
     assert!(!ok, "{said}");
     assert!(said.contains(&id), "{said}");

@@ -30,6 +30,7 @@ use crate::store::{Standing, Store, UnknownCursor};
 
 mod behind_restart;
 mod comeback;
+pub(crate) use comeback::would_come_back_now;
 mod delivery;
 mod disk;
 mod failures;
@@ -228,6 +229,8 @@ pub(crate) struct Host {
     /// The retires this process runs now, by `<host>:<path>` and attempt: one not here is
     /// nobody's (`LiveRetire`).
     retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
+    /// Blockers whose job's end is being asked about, so that none is resolved twice.
+    asking_jobs: Mutex<HashSet<String>>,
     /// When the last worktree scan that every repository answered began, set once that scan's
     /// `worktree.state` and `worktree.gone` events are published: `host.health` sends it, so
     /// a reader finds a tree missing from the fold gone (#801).
@@ -261,6 +264,7 @@ pub(crate) struct Host {
     pub(crate) restarts: Mutex<restart::Runs>,
     /// The agents a program was started for since the start records were last looked at.
     programs_started: Mutex<std::collections::BTreeSet<String>>,
+    proofs: starts::Proofs,
     /// Guarded work a restart does not stop (a detached gate being followed, #1412).
     parked: Mutex<std::collections::BTreeSet<String>>,
     /// What each pane up for the task.ended retire showed, and since when (#1390).
@@ -673,6 +677,7 @@ impl Host {
             replica: Mutex::new(replica),
             view: Mutex::default(),
             retiring_live: Mutex::default(),
+            asking_jobs: Mutex::default(),
             scanned_at: Mutex::default(),
             panes: PaneStore::default(),
             refused_adoptions: Mutex::default(),
@@ -708,6 +713,7 @@ impl Host {
             wake: Notify::new(),
             restarts,
             programs_started: Mutex::default(),
+            proofs: Default::default(),
             parked: Mutex::default(),
             typing: Default::default(),
             quiet: Default::default(),
@@ -1229,7 +1235,13 @@ impl Host {
     }
 
     /// One tell from the host (#424): `to` is an agent id or the coordinator.
-    async fn tell_ref(&self, to: String, kind: &str, reference: &str, text: String) -> bool {
+    pub(crate) async fn tell_ref(
+        &self,
+        to: String,
+        kind: &str,
+        reference: &str,
+        text: String,
+    ) -> bool {
         let m = Known::MsgSent(crate::event::MsgSent {
             to,
             kind: kind.into(),
@@ -1811,16 +1823,52 @@ impl Host {
             .await;
         }
         for (id, pid) in gone_blockers(state, &self.cfg.host, &procs) {
-            let note = Some(format!("pid {pid} is gone"));
-            self.publish(
-                self.presence(Known::BlockerResolved(BlockerResolved { note }))
-                    .re(id),
-            )
-            .await;
+            // The journal is asked in a task of its own: it must not hold the scan.
+            let job = state.blockers.get(&id).and_then(|b| {
+                let started = b.started?;
+                crate::limits::has_job(&self.cfg.data_dir, pid).then(|| (b.by.clone(), started))
+            });
+            let Some((waiter, started)) = job else {
+                self.publish_gone(id, pid, None).await;
+                continue;
+            };
+            if self.asking_jobs.lock().unwrap().insert(id.clone()) {
+                let host = self.clone();
+                tokio::spawn(async move {
+                    let data_dir = host.cfg.data_dir.clone();
+                    let memory = tokio::task::spawn_blocking(move || {
+                        crate::limits::job_ended(&data_dir, &waiter, pid, started)
+                    });
+                    host.publish_gone(id, pid, memory.await.ok().flatten())
+                        .await;
+                });
+            }
         }
+        self.asking_jobs
+            .lock()
+            .unwrap()
+            .retain(|id| state.blockers.contains_key(id));
+        crate::limits::sweep_jobs(&self.cfg.data_dir, |pid| {
+            procs.0.contains_key(&pid) || state.blockers.values().any(|b| b.pid == Some(pid))
+        });
         self.sweep_once(sweeps, &tops, &repo_list, &named, state)
             .await;
         Ok(())
+    }
+
+    /// Resolve the blocker that waited on a process now gone; `memory` says what the limits
+    /// know of its end (#2475).
+    async fn publish_gone(&self, blocker: String, pid: u32, memory: Option<String>) {
+        let mut note = format!("pid {pid} is gone");
+        if let Some(memory) = memory {
+            note = format!("{note}: {memory}");
+        }
+        let note = Some(note);
+        self.publish(
+            self.presence(Known::BlockerResolved(BlockerResolved { note }))
+                .re(blocker),
+        )
+        .await;
     }
 
     /// The limits on this host's agents (`limits::tick`, #2216), in a loop of its own: a new
@@ -2561,7 +2609,7 @@ impl Host {
     /// chosen now, stopped in a task of its own. A keep spares its process.
     async fn stop_scratch_leaks(self: &Arc<Self>, view: Arc<View>, agent: &str) {
         let host = self.cfg.host.clone();
-        let Some(dir) = crate::tmpdir::base().and_then(|b| crate::kill::scratch_ground(&b, agent))
+        let Some(dir) = crate::tmpdir::base().and_then(|b| crate::kill::ScratchDir::of(&b, agent))
         else {
             return;
         };
@@ -2600,7 +2648,7 @@ impl Host {
         });
         let base_real = scan::real(&base.to_string_lossy());
         for agent in gone_scratch_owners(state, &fleet, &base_real, paths, Utc::now()) {
-            let Some(dir) = crate::kill::scratch_ground(&base, &agent) else {
+            let Some(dir) = crate::kill::ScratchDir::of(&base, &agent) else {
                 continue;
             };
             let now = Utc::now();
@@ -3402,6 +3450,7 @@ where
         r = tokio::spawn(host.clone().presence_loop()) => bail!("presence stopped: {r:?}"),
         r = tokio::spawn(host.clone().scan_loop()) => bail!("scans stopped: {r:?}"),
         r = tokio::spawn(host.clone().ran_loop()) => bail!("the look at who runs stopped: {r:?}"),
+        r = tokio::spawn(host.clone().prove_loop()) => bail!("session proofs stopped: {r:?}"),
         r = tokio::spawn(host.clone().limits_loop()) => bail!("limits stopped: {r:?}"),
         r = tokio::spawn(host.clone().lock_loop()) => bail!("lock reads stopped: {r:?}"),
         r = tokio::spawn(host.clone().tokens_loop()) => bail!("token counts stopped: {r:?}"),

@@ -1,4 +1,5 @@
 // The built page in a real browser, under the hub's own Content-Security-Policy, against a fake hub.
+import {appFile, boardPage} from './appFiles.ts';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createServer} from 'node:http';
@@ -11,8 +12,8 @@ import {fontAt} from './fontFiles.ts';
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 
 /** `answers` gives the body for a path such as `/board`; `undefined` is a 404, and `false` one even for a path with a default. */
-export function fakeHub(answers: (path: string, query?: URLSearchParams) => unknown) {
-  const page = read('../../src/board-next.html');
+export function fakeHub(answers: (path: string, query?: URLSearchParams) => unknown, {clock = true} = {}) {
+  const page = boardPage();
   const csp = read('../../src/board-csp.txt');
   const asked: string[] = [];
   const server = createServer((request, reply) => {
@@ -22,14 +23,12 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
     const font = fontAt(pathname);
     if (font) return reply.writeHead(200, {'content-type': 'font/woff2'}).end(font);
     asked.push(pathname);
-    // Only a script stands in for one: a test may answer every `/board…` path with its board.
-    const script = (path: string) => {
-      const other = answers(path);
-      return typeof other === 'string' ? other : undefined;
-    };
-    if (pathname === '/board/late.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(script(pathname) ?? read('../../src/board-late.js'));
-    // The terminal's code, unless a test gives another.
-    if (pathname === '/board/term.js') return reply.writeHead(200, {'content-type': 'text/javascript'}).end(answers(pathname) ?? read('../../src/board-term.js'));
+    // The page's own files; a test may give another terminal or take one away.
+    if (appFile(pathname) !== undefined) {
+      const other = answers(pathname.replace(/^\/board\/app\/test\//, 'app:'));
+      if (other === false) return reply.writeHead(404).end();
+      return reply.writeHead(200, {'content-type': 'text/javascript'}).end(typeof other === 'string' ? other : appFile(pathname));
+    }
     // A tab asks for it beside `/board`; a test that does not care gets an empty list. The sign-in
     // page asks for the fleet's name.
     const given = answers(pathname, searchParams);
@@ -56,7 +55,7 @@ export function fakeHub(answers: (path: string, query?: URLSearchParams) => unkn
     try {
       const tab = await context.newPage();
       // Time runs as it does, and a test moves it on to what it would wait for.
-      await tab.clock.install();
+      if (clock) await tab.clock.install();
       tab.on('pageerror', error => {
         // How WebKit reports a request that a reload cut off.
         if (isWebKit && /due to access control checks\.$/.test(error.message)) return;

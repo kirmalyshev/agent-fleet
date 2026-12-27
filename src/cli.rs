@@ -14,6 +14,7 @@ pub(crate) mod merges;
 pub(crate) mod onboard;
 pub(crate) mod peek;
 pub(crate) mod phones;
+pub(crate) mod prs;
 pub(crate) mod remote_board;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
@@ -251,7 +252,7 @@ pub(crate) enum Cmd {
     Setup {
         /// Only print the steps for the agent that sets the fleet up for a person, as this
         /// version does it. Looks at nothing and changes nothing.
-        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed", "service"])]
+        #[arg(long, conflicts_with_all = ["check", "remove", "repo", "checkout", "program", "session", "port", "agreed", "service", "test", "again"])]
         guide: bool,
         /// Only look: each thing in one line. Changes nothing; exits 1 while something is to fix.
         #[arg(long, conflicts_with_all = ["remove", "repo", "checkout", "program", "port"])]
@@ -283,7 +284,7 @@ pub(crate) enum Cmd {
         /// On trial, may change or go away: only give the person's own chats the skill `fleet`
         /// (Claude Code, Codex), or with `--remove` take only it away. Works on any fleet and
         /// touches nothing else.
-        #[arg(long, conflicts_with_all = ["guide", "check", "repo", "checkout", "no_forge", "program", "session", "port", "agreed", "service"])]
+        #[arg(long, conflicts_with_all = ["guide", "check", "repo", "checkout", "no_forge", "program", "session", "port", "agreed", "service", "test", "again"])]
         chat_skill: bool,
         /// What the person said yes to; repeatable. Recorded with the time and version. setup
         /// knows it only from whoever passes this: it cannot prove that a person said it.
@@ -295,8 +296,15 @@ pub(crate) enum Cmd {
         #[arg(long, conflicts_with_all = ["check", "remove"])]
         service: bool,
         /// Move the hub and the host of a fleet with services back into panes. No agent is ended.
-        #[arg(long, conflicts_with_all = ["check", "remove", "service", "guide", "chat_skill"])]
+        #[arg(long, conflicts_with_all = ["check", "remove", "service", "guide", "chat_skill", "test"])]
         no_service: bool,
+        /// Run the last test: one small task through the fleet, on the plan of the agent
+        /// program. Needs `--agreed test-task`, now or in a run before.
+        #[arg(long, conflicts_with_all = ["check", "remove"])]
+        test: bool,
+        /// With --test: test a fleet that passed before. It spends again.
+        #[arg(long, requires = "test")]
+        again: bool,
     },
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
@@ -355,6 +363,11 @@ pub(crate) enum Cmd {
         /// Only those you lead.
         #[arg(long)]
         mine: bool,
+    },
+    /// Open a pull request, or comment on one, on a OneDev server. On GitHub use `gh`.
+    Pr {
+        #[command(subcommand)]
+        cmd: PrCmd,
     },
     /// Dependencies between tasks: <task> is blocked by <on>.
     Dep {
@@ -1007,6 +1020,10 @@ pub(crate) enum Cmd {
         /// root coordinator about the others (not again while its last tell is pending).
         #[arg(long)]
         apply: bool,
+        /// Only say who of the agents up on this machine would come back if the multiplexer's
+        /// server ended now, and why not. Reads this machine's files and the log; changes nothing.
+        #[arg(long, conflicts_with_all = ["json", "apply"])]
+        comeback: bool,
     },
     /// One-shot #785 migration: end every open task the record already decided — one whose
     /// GitHub record closed, a bare task whose owner is gone, or a task of a repository no
@@ -1246,6 +1263,32 @@ pub(crate) enum RepoCmd {
     /// the record is out of this machine's sight — unless another live host still serves it,
     /// and only what the caller's identity may end (run as the coordinator for all of it).
     Rm { repo: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum PrCmd {
+    /// The pull request of the branch you stand on, made if none is open. The branch must be
+    /// pushed, with the server at your commit.
+    Open {
+        /// As in `[forge]`, e.g. team/app.
+        repo: String,
+        #[arg(long)]
+        title: String,
+        /// The description, from a file; `-` reads stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+        /// The branch it goes into; the default branch unless said.
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// Comment on a pull request, under your agent's name.
+    Comment {
+        repo: String,
+        number: u64,
+        /// The text, from a file; `-` or nothing reads stdin.
+        #[arg(long)]
+        body_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]

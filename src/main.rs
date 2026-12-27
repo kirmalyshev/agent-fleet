@@ -1,6 +1,11 @@
 // First: its macro is for every module after it.
 #[macro_use]
 mod said;
+/// The watcher of tests/common, for the crate's own tests that start a tmux server.
+#[cfg(all(test, unix))]
+#[path = "../tests/common/watch.rs"]
+#[allow(dead_code)] // The unit tests name less than the binaries of tests/.
+mod test_watch;
 
 mod adopt;
 mod agent_id;
@@ -54,6 +59,7 @@ mod lead_watch;
 mod lean;
 mod leftovers;
 mod limits;
+mod load_watch;
 mod lock;
 mod merge;
 mod mux;
@@ -143,8 +149,8 @@ use cli::coordinator::machine_config;
 use cli::ctx::{Ctx, host_name, short};
 use cli::tells::{read_ack, read_acks};
 use cli::{
-    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, GoalCmd, HookCmd, RepoCmd, ResourceCmd,
-    TaskCmd, WorktreeCmd,
+    ApiCmd, AskCmd, Cli, Cmd, CoordinatorCmd, DepCmd, GoalCmd, HookCmd, PrCmd, RepoCmd,
+    ResourceCmd, TaskCmd, WorktreeCmd,
 };
 use client::{Client, Paths, Sent};
 use event::*;
@@ -536,6 +542,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         agreed,
         service,
         no_service,
+        test,
+        again,
     } = &cli.cmd
     {
         let answers = cli::onboard::Answers {
@@ -548,6 +556,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             agreed: agreed.clone(),
             service: *service,
             no_service: *no_service,
+            test: *test,
+            again: *again,
         };
         let (check, remove) = (*check, *remove);
         let paths = Paths::resolve(&cli.instance)?;
@@ -786,13 +796,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 scratch,
             };
             // Held while this host runs; the exec of a self-update lets it go and takes it anew.
-            let _served = crate::fleet_config::note_flags(&cfg.data_dir, &cfg.checkouts)
-                .await
-                .inspect_err(|e| {
-                    eprintln!(
-                        "agent-fleet host: --repo flags not noted, `merge --batch` reads those noted before: {e:#}"
-                    )
-                });
+            let every = std::time::Duration::from_secs(5);
+            crate::fleet_config::hold_flags(&cfg.data_dir, &cfg.checkouts, every).await;
             // The chat's folder, for a seated coordinator (#2227). Written again at each
             // start when the program's path or the hooks changed.
             if let Err(e) = cmdline::this_exe().and_then(|exe| {
@@ -1255,7 +1260,18 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 plan.agent
             );
         }
-        Cmd::Doctor { json, apply } => {
+        Cmd::Doctor { comeback: true, .. } => {
+            let state = ctx.state_to_show().await?;
+            let config = fleet_config::machine_dir(&ctx.cli.instance);
+            let report = host::would_come_back_now(
+                &ctx.paths.dir,
+                config.as_deref(),
+                &ctx.host_name(),
+                &state,
+            );
+            println!("{report}");
+        }
+        Cmd::Doctor { json, apply, .. } => {
             let mut time = doctor::Budget::new(doctor::BUDGET);
             // Asked before the hub: it says what this machine lacks with no hub up (#1882).
             let path = std::env::var_os("PATH").unwrap_or_default();
@@ -1305,6 +1321,28 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                         detail: format!(
                             "no good record of how it was started ({why}): it cannot be put \
                              right or brought back"
+                        ),
+                    }),
+            );
+            // Only a program that runs the fleet's line before its commands is moved by it.
+            let moved: Vec<&str> = state
+                .agents
+                .iter()
+                .filter(|(_, a)| {
+                    let program = a.kind.as_deref().and_then(program::Program::of);
+                    program.is_some_and(|p| p.start.command_env.is_some())
+                })
+                .map(|(id, _)| id.as_str())
+                .collect();
+            f.extend(
+                limits::never_held(&ctx.paths.dir, &moved)
+                    .into_iter()
+                    .map(|agent| doctor::Finding {
+                        kind: "limit",
+                        subject: agent.to_string(),
+                        detail: format!(
+                            "no command of {agent} has been in its group yet; if it has run \
+                             commands since the limits went on, start it again or /clear"
                         ),
                     }),
             );
@@ -1380,7 +1418,10 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if let Some(base) = tmpdir::base()
                 && time.allows("temp dirs")
             {
-                f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
+                let mut found = doctor::tmp_findings(&state, &ctx.host_name(), &base);
+                doctor::say_what_keeps(&mut found, &sweep::leftover::listed(&ctx.paths.dir));
+                found.extend(sweep::leftover::summed(&ctx.paths.dir).map(doctor::leftover_finding));
+                f.extend(found);
             }
             if time.allows("temp folders") {
                 let temp_min = crate::fleet_config::machine_dir(&ctx.cli.instance)
@@ -1618,6 +1659,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
         Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
+        Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
         Cmd::Hook { .. } | Cmd::Worktree { .. } => unreachable!("handled before the context"),
@@ -1786,6 +1828,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                 unseat(pid);
                 bail!("the detached job's start time could not be read; it was stopped");
             };
+            limits::note_job(&ctx.paths.dir, pid, started, &actor.id);
             let body = Known::ProcessDetached(ProcessDetached {
                 host: ctx.host_name(),
                 pid,
