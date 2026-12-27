@@ -5,10 +5,11 @@
 # it), next to brief.md, reduced to the agent programs found on PATH: a profile whose program is
 # missing is dropped, and every reference to it — a fallback, a rule — resolves down the fallback
 # chain to the first program that is there. These are the machine's rules: every connected
-# repository uses them, unless the repository has its own `.agent-fleet/fleet.toml`, which then
-# replaces this file wholesale for that repository ([repos] below is only ever read from the
-# machine's file). A repository file with only `ready`, `retire`, `[sweep]` and `[heavy]` adds to
-# this file instead. A commented-out key shows its default or an example: uncomment it to use it.
+# repository uses them. A repository's own `.agent-fleet/fleet.toml` is read over this file, key
+# by key: what it has wins, what it leaves out comes from here, except where that would loosen a
+# gate or a protection (`agent-fleet repo rules` shows each difference). [repos] below is only
+# ever read from the machine's file. Every agent-fleet here must be new enough for this before a
+# repository's file leaves out what an older one requires. A commented-out key shows its default or an example: uncomment it to use it.
 
 # session = "work"               # herdr session agents run in; absent = the session the CLI runs in (HERDR_SESSION)
 # base = "origin/main"           # branch point for a new worktree
@@ -385,14 +386,15 @@ profile = ["devin", "sonnet", "haiku"]
 # bad = "refused"                # or: unit = "my-unit.service" (not ok while failed)
 
 # `agent-fleet merge`, in a repository's own .agent-fleet/fleet.toml: read from the PR's base
-# branch, so a PR cannot change its own gate. The machine fleet.toml's [merge] applies to a
-# repository with no .agent-fleet/fleet.toml on its base branch (a repository file wins).
+# branch, so a PR cannot change its own gate. The machine fleet.toml's [merge] gives each key the
+# repository's file leaves out; a [merge.repos] section of the machine's goes over both, except
+# where it would loosen the merge.
 # [merge]
 # gate = "scripts/merge-gate.sh"  # run in a detached worktree of origin/<base> with the head sha as $1; absent = the required CI checks
 # host = "laptop"                # the fleet host that runs the merge and its gate; absent = where the CLI runs
 # ends_older_runs = ["Rust"]     # `merge --batch` cancels these workflows' push runs of a merge it has merged over (never the first or newest); absent = none. Set it on a host only once that host runs a version that knows it: an older one refuses the table.
-# The machine file can name [merge] per repository (a listed repository gets only its own table; an
-# unlisted one gets the machine-wide keys above). Set it on a host only once that host runs a
+# The machine file can name [merge] per repository: its keys go over the ones above, and what it
+# leaves out comes from the repository's file, then from above. Set it on a host only once that host runs a
 # binary that knows it: an older one refuses the table.
 # [merge.repos."owner/repo"]
 # gate = "scripts/merge-gate.sh"

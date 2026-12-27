@@ -2327,7 +2327,7 @@ only key. For the spawn repo of an agent, the first of these decides:
 
 1. the machine's `[idle.repos]` entry, over the repository's own `.agent-fleet/fleet.toml` too;
 2. the `[idle] auto_retire` of the file the repository is read from: its own fleet.toml when it
-   has one (which replaces the machine's whole file, unless it only adds to it), else the machine's;
+   has the key, else the machine's (a machine's `true` is never taken into a repository's whole file);
 3. `true`.
 
 An entry never turns on the retire for a repository whose fleet.toml does not load. A bad value,
@@ -2768,8 +2768,8 @@ the host re-reads it each minute.
   name no live agent's tree claims. The count and bytes join the full sweep report, the bytes
   part of the notice's total freed. The folder a
   live agent's retire takes is under the same switch, read from the fleet.toml that routed the
-  agent (a checkout's own file replaces the machine's wholesale, as for every key, unless it only
-  adds to it).
+  agent (a checkout's own `transcripts` wins; `delete` is never taken from the machine's file into
+  a checkout's whole file, [Per key](#fleettoml-per-key)).
 
 
 ## Signals
@@ -4300,7 +4300,7 @@ tmux's accepts only claude, codex, devin and agy, and Orca's detection of it is 
 (`$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, each `/skills/*/SKILL.md`)
 that name herdr, tmux or cmux, and warns that in a fleet agents message each other with `tell`
 and start agents with `spawn`; it changes nothing about them. A checkout with its own
-`.agent-fleet/fleet.toml` uses that file instead, wholesale; otherwise the machine's applies.
+`.agent-fleet/fleet.toml` is read over the machine's file, key by key (#2823; [Per key](#fleettoml-per-key)).
 One that holds only `ready`, `retire`, `[sweep]` and `[heavy]` adds to the machine's file: its
 `ready`, `retire` and `[heavy]` stand over the machine's (a `retire` script keeps the machine's
 `[retire] transcripts`), its `[sweep]` is read as below, and `[merge]` and review routing stay the
@@ -4630,6 +4630,34 @@ A probe that never starts opens it for another 30 min; one with no verdict lets 
 after 30 min. Any agent of the profile there reaching `working` closes it. Nothing running is
 stopped or retired. The host tells the coordinator `PROFILE-HELD` once per outage.
 
+### fleet.toml per key
+
+Each key is taken from the first that has it: the machine's section for the repository
+(`[merge.repos."owner/repo"]`), the repository's `.agent-fleet/fleet.toml`, the machine's
+`fleet.toml`, the built-in default (#2823). Before, the repository's file and that section were
+each read whole. One key is: a scalar or `rules`; a key of `[orphan_pr]`, `[idle]`, `[slow]`,
+`[checks]`, `[review]`, `[retire]` or `[merge]`; one entry of `[profiles]` or `[vars]`, whole. A
+`brief` or `review_brief` taken from the machine's file is read from the machine's config dir.
+Tables only the machine's file is read for are read as before, and so are `[sweep]`, `[heavy]`
+and `[coordinator]`.
+
+A value that would loosen a gate or a protection is not taken, and `doctor` names it
+(`fleet-rules`):
+
+- `merge`: another `gate` over one that is set; `up_to_date = false` over `true`; a
+  `label_checks` list that leaves a check out; an `ends_older_runs` list that names a workflow
+  more.
+- into a repository's whole file, from the machine's: a `max_load_per_core`, `min_disk_free_gb`
+  or `min_memory_free_gb` looser than built in; `ready` where the checkout has its own
+  `.agent-fleet/ready.sh`; `retire` scripts; `transcripts = "delete"`; `[review]
+  release = "ready"`; `[idle] auto_retire = true`; `[orphan_pr] apply = true`; `[chores]`; a
+  profile whose `prefix` another one of the repository's file has.
+
+Where the two files cannot be read together, the repository's file is read alone and `doctor`
+says why. `agent-fleet repo rules` prints, for every connected repository, each value the two
+readings differ in: before, after, and from where. An older agent-fleet reads the files whole,
+so it refuses a repository file that leaves out what it requires.
+
 ### Browser tools
 
 A spawned agent inherits every MCP server of the operator's agent config, browser ones
@@ -4722,8 +4750,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    list of `{label, check, if_run}` (below); `ends_older_runs`, the workflows whose older runs a
    batch cancels ([Batches](#batches); set it on a host only once that host runs a version that
    knows it, as an older one refuses the table). Only GitHub's 404 means no file; then the
-   `[merge]` of the merging host's own machine fleet.toml applies (none: no gate, this host). A repository file wins
-   wholesale (one that only adds to the machine's file counts as none here) and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
+   `[merge]` of the merging host's own machine fleet.toml applies (none: no gate, this host). The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive, #1062). Each key of `[merge]` is taken from the first that has it: that section, the repository's file (one that only adds to the machine's file counts as none here), the machine-wide `[merge]`, the built-in default ([Per key](#fleettoml-per-key)); neither file comes from the PR head. The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
    is this head), merges it into the fetched base tip (`AGENT_FLEET_MERGE_BASE`, else its own HEAD) itself (a conflict refuses; GitHub's `refs/pull/<n>/merge` goes stale after a base push, #1084), and in one warm worktree with its own `target/` runs
    `cargo clippy --all-targets -- -D warnings` and a short check (#2696): the unit tests of each

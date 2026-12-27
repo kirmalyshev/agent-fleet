@@ -1415,6 +1415,14 @@ pub(crate) enum RepoCmd {
     },
     /// The connected repositories, their checkouts and a word on their scripts.
     Ls,
+    /// What each repository reads differently now that fleet.toml is read per key (the machine's
+    /// `[merge.repos]` section, the repository's file, the machine's file, built in): before,
+    /// after and from where. A value that would loosen a gate or a protection is not taken.
+    /// It changes nothing.
+    Rules {
+        /// `owner/repo` [default: every connected one].
+        repo: Option<String>,
+    },
     /// Which of the scripts the fleet calls (`.agent-fleet/ready.sh`, `retire.sh`, `clean.sh`,
     /// `left.sh`) a repository has, and why one is not usable. Runs none of them.
     Check {

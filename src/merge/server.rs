@@ -8,8 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::{
-    Ask, BaseConfig, Config, Detach, Merged, NotOpen, approved, brake, config_of, head_matches,
-    last_state, post_skip_review, review_config_of, review_gate, run_gate, sha8, worker_repo_of,
+    Ask, BaseConfig, Config, Detach, Merged, NotOpen, approved, brake, head_matches, last_state,
+    post_skip_review, review_config_of, review_gate, run_gate, sha8, worker_repo_of,
 };
 use crate::forge::{Check, Landing, Remote as Server};
 use crate::git::{answer as git, scrub_git_env};
@@ -51,7 +51,7 @@ async fn base_config(co: &Path, repo: &str, tip: &str, machine: &Config) -> Resu
     };
     let at = || format!("{repo}'s {path} on the base branch");
     Ok(BaseConfig {
-        merge: config_of(&src).with_context(at)?,
+        merge: super::of_base(&src, machine).with_context(at)?,
         review: review_config_of(&src).with_context(at)?,
     })
 }

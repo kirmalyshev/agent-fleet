@@ -677,8 +677,8 @@ it since the agent ended. A typing time that cannot be told keeps it.
 `clean.sh`, or `[sweep] clean` (e.g. `[".agent-fleet/clean.sh"]`) in the
 `.agent-fleet/fleet.toml` committed on the default branch, is the repository's own cleanup
 (never the machine's, never an uncommitted edit — a changed `fleet.toml` or argv[0] is
-skipped). A committed `fleet.toml` with other keys than `ready`, `retire`, `[sweep]` and
-`[heavy]` replaces the machine's whole file for spawns there. Once a day,
+skipped). A committed `fleet.toml` with other keys is read over the machine's file, key by key
+(`agent-fleet repo rules` shows what that changes; [PROTOCOL](PROTOCOL.md#fleettoml-per-key)). Once a day,
 and on a disk-pressure sweep at most once every 30 minutes, the host runs it in the main checkout,
 with `AGENT_FLEET_CLEAN=daily` or `pressure`, so a script can drop caches only when the disk is
 short —

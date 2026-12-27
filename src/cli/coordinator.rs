@@ -236,6 +236,35 @@ pub(crate) async fn machine_config(cli: &Cli) -> Result<()> {
             }
         }
         Cmd::Repo {
+            cmd: RepoCmd::Rules { repo },
+        } => {
+            let all = crate::fleet_config::registered(&dir)?;
+            let asked = |slug: &str| repo.as_deref().is_none_or(|r| r.eq_ignore_ascii_case(slug));
+            if let Some(r) = repo
+                && !all.keys().any(|k| asked(k))
+            {
+                bail!("{r} is not connected: agent-fleet repo ls lists those that are");
+            }
+            for (slug, co) in all.iter().filter(|(slug, _)| asked(slug)) {
+                if !co.is_dir() {
+                    println!("{slug}: its checkout {} is missing", co.display());
+                    continue;
+                }
+                let (found, why) =
+                    crate::merge::rules::report(&dir, slug, co).with_context(|| slug.clone())?;
+                if let Some(why) = why {
+                    println!("{slug}: its fleet.toml is read alone, without the machine's: {why}");
+                }
+                match found.is_empty() {
+                    true => println!("{slug}: nothing differs"),
+                    false => println!("{slug}:"),
+                }
+                for d in found {
+                    println!("  {d}");
+                }
+            }
+        }
+        Cmd::Repo {
             cmd: RepoCmd::Sample { print, write, .. },
         } => {
             use crate::repo_scripts::Script;

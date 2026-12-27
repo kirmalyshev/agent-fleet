@@ -20,6 +20,7 @@ use serde_json::Value;
 
 use crate::agent_id::agent_place;
 use crate::fleet_config::MergeConfig as Config;
+use crate::fleet_config::layers::{self, Under};
 // In `git`: what a host asks of them too.
 pub(crate) use crate::git::gate_running;
 use crate::git::{GATE_LOCK, answer as git, scrub_git_env};
@@ -29,6 +30,7 @@ mod gate_trees;
 mod labels;
 mod old_runs;
 mod rebuild;
+pub(crate) mod rules;
 mod serve;
 pub(crate) mod server;
 pub(crate) mod stack;
@@ -344,10 +346,10 @@ async fn fleet_toml(gh_bin: &str, repo: &str, base: &str) -> Result<Option<Strin
     }
 }
 
-/// The `[merge]` of the machine's own fleet.toml in `dir` that `repo` merges by when it has no
-/// fleet.toml of its own on its base branch (#1051): its `[merge.repos."owner/repo"]` table
-/// (slug compared case-insensitively, #1062), else the machine-wide `[merge]` keys. Absent file
-/// or table: the default. A table is never merged into another.
+/// The `[merge]` `repo` merges by, as far as the machine's own fleet.toml in `dir` says it: per
+/// key, its `[merge.repos."owner/repo"]` table (slug compared case-insensitively, #1062), then
+/// the machine-wide `[merge]` keys. Absent file or table: the default. What a repository's own
+/// file says goes between the two (`of_base`, #2823).
 pub fn machine_config(dir: Option<&Path>, repo: &str) -> Result<Config> {
     let Some(file) = dir.map(|d| d.join("fleet.toml")).filter(|f| f.exists()) else {
         return Ok(Config::default());
@@ -358,33 +360,63 @@ pub fn machine_config(dir: Option<&Path>, repo: &str) -> Result<Config> {
 
 fn machine_config_of(src: &str, repo: &str) -> Result<Config> {
     let mut c = file_merge(src)?;
-    let Some(k) = c
+    let listed = c
         .repos
         .keys()
         .find(|k| k.eq_ignore_ascii_case(repo))
-        .cloned()
-    else {
-        c.repos.clear();
-        return Ok(c);
+        .cloned();
+    if let Some(k) = &listed {
+        let own = c.repos.remove(k).unwrap_or_default();
+        if !own.repos.is_empty() {
+            bail!("[merge.repos.{k:?}] cannot hold [merge.repos]");
+        }
+        if let Some(g) = &own.gate {
+            crate::fleet_config::check_ready(g)
+                .map_err(|e| anyhow!("[merge.repos.{k:?}] gate {g:?}: {e}"))?;
+        }
+    }
+    let mut wide = merge_table(src)?;
+    let section = match (wide.remove("repos"), &listed) {
+        (Some(toml::Value::Table(mut all)), Some(k)) => match all.remove(k) {
+            Some(toml::Value::Table(t)) => Some(t),
+            _ => None,
+        },
+        _ => None,
     };
-    let own = c.repos.remove(&k).unwrap_or_default();
-    if !own.repos.is_empty() {
-        bail!("[merge.repos.{k:?}] cannot hold [merge.repos]");
-    }
-    if let Some(g) = &own.gate {
-        crate::fleet_config::check_ready(g)
-            .map_err(|e| anyhow!("[merge.repos.{k:?}] gate {g:?}: {e}"))?;
-    }
-    Ok(own)
+    let under = Under { section, wide };
+    let (keys, _) = layers::merge_layers(under.section.as_ref(), None, &under.wide);
+    let mut c: Config = keys.try_into()?;
+    c.under = under;
+    Ok(c)
 }
 
-/// fleet.toml's `[merge]` on the PR's base branch; `machine`'s when the file is not there. A
-/// repository file wins wholesale, and neither file comes from the PR head.
+/// The `[merge]` table as written.
+pub(crate) fn merge_table(src: &str) -> Result<toml::Table> {
+    let mut file: toml::Table = src.parse()?;
+    Ok(match file.remove("merge") {
+        Some(toml::Value::Table(t)) => t,
+        _ => toml::Table::new(),
+    })
+}
+
+/// The `[merge]` of a repository whose base branch has the fleet.toml `src`, over the machine's.
+pub(crate) fn of_base(src: &str, machine: &Config) -> Result<Config> {
+    config_of(src)?;
+    let under = &machine.under;
+    let (keys, _) = layers::merge_layers(
+        under.section.as_ref(),
+        Some(&merge_table(src)?),
+        &under.wide,
+    );
+    Ok(keys.try_into()?)
+}
+
+/// fleet.toml's `[merge]` on the PR's base branch over `machine`'s, per key; `machine`'s alone
+/// when the file is not there. Neither file comes from the PR head.
 pub async fn config(gh_bin: &str, repo: &str, base: &str, machine: &Config) -> Result<Config> {
     match fleet_toml(gh_bin, repo, base).await? {
-        Some(src) => {
-            config_of(&src).with_context(|| format!("{repo}'s .agent-fleet/fleet.toml on {base}"))
-        }
+        Some(src) => of_base(&src, machine)
+            .with_context(|| format!("{repo}'s .agent-fleet/fleet.toml on {base}")),
         None => Ok(machine.clone()),
     }
 }
@@ -405,7 +437,7 @@ async fn base_config(gh_bin: &str, repo: &str, base: &str, machine: &Config) -> 
     };
     let at = || format!("{repo}'s .agent-fleet/fleet.toml on {base}");
     Ok(BaseConfig {
-        merge: config_of(&src).with_context(at)?,
+        merge: of_base(&src, machine).with_context(at)?,
         review: review_config_of(&src).with_context(at)?,
     })
 }
@@ -5415,12 +5447,12 @@ prefix = \"s-\"
     }
 
     #[test]
-    fn a_listed_repository_gets_its_own_machine_table_an_unlisted_one_the_machine_wide_keys() {
+    fn a_listed_repository_has_its_own_machine_keys_over_the_machine_wide_ones() {
         let src = "[merge]\nhost = \"box\"\n[merge.repos.\"Own/Repo\"]\ngate = \"g.sh\"\n";
         let listed = machine_config_of(src, "own/repo").unwrap();
         assert_eq!(listed.gate.as_deref(), Some("g.sh"));
-        // The listed table replaces the machine-wide keys; it does not inherit them.
-        assert_eq!(listed.host, None);
+        // Per key: what the listed table leaves out comes from the machine-wide keys (#2823).
+        assert_eq!(listed.host.as_deref(), Some("box"));
         let other = machine_config_of(src, "own/other").unwrap();
         assert_eq!((other.gate, other.host.as_deref()), (None, Some("box")));
         assert!(machine_config_of("[merge.repos.\"o/r\"]\nbogus = 1\n", "o/r").is_err());

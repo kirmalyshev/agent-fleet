@@ -17,7 +17,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::agent_id::agent_place;
 use crate::brief::render;
 use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
-use crate::fleet_config::{FleetConfig, load_in};
+use crate::fleet_config::{FleetConfig, load_in, parse_over};
 use crate::host::Host;
 use crate::state::name_problem;
 use crate::state::{
@@ -1180,7 +1180,9 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
         .is_some_and(crate::fleet_config::is_addition);
     let (mut cfg, cfg_dir, mut note) = match at_base.filter(|_| !adds) {
         Some(src) => (
-            FleetConfig::parse(&src).with_context(|| format!("{base}:.agent-fleet/fleet.toml"))?,
+            parse_over(&src, machine, dir)
+                .with_context(|| format!("{base}:.agent-fleet/fleet.toml"))?
+                .0,
             None,
             None,
         ),
@@ -1215,6 +1217,10 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
     let brief = match (&cfg.review_brief, &cfg_dir) {
         _ if cfg.profiles.values().all(|p| p.review.is_empty()) => None,
         (None, _) => None,
+        // Inherited from the machine's file, so it is there and not on the base.
+        (Some(f), None) if machine.is_some_and(|m| Path::new(f).starts_with(m)) => {
+            Some(std::fs::read_to_string(f).with_context(|| format!("read review_brief {f:?}"))?)
+        }
         (Some(f), None) => {
             Some(show(f).ok_or_else(|| anyhow!("review_brief: git show {base}:.agent-fleet/{f}"))?)
         }

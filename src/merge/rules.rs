@@ -1,0 +1,103 @@
+//! What `fleet.toml` per key (#2823) reads differently for one repository: its own file over the
+//! machine's (`fleet_config::parse_over`) and its `[merge]` (`layers::merge_layers`). `repo
+//! rules` prints it, `doctor` names what is held.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use crate::doctor::{Finding, finding};
+use crate::fleet_config::layers::{self, Difference};
+
+/// What `repo`, checked out at `checkout`, reads differently per key than it did whole, with the
+/// machine's file in `machine`; and why the two files are not read together, if they are not.
+/// `[merge]` is compared as the default branch has it (`origin/HEAD`, as of the last fetch).
+pub fn report(
+    machine: &Path,
+    repo: &str,
+    checkout: &Path,
+) -> anyhow::Result<(Vec<Difference>, Option<String>)> {
+    if !machine.join("fleet.toml").exists() {
+        return Ok((Vec::new(), None));
+    }
+    let file = checkout.join(".agent-fleet/fleet.toml");
+    let here = std::fs::read_to_string(file).ok();
+    let whole = |src: &String| !crate::fleet_config::is_addition(src);
+    let (mut found, mut why) = (Vec::new(), None);
+    if let Some(src) = here.clone().filter(whole) {
+        let (_, differ, alone) = crate::fleet_config::parse_over(&src, Some(machine), checkout)?;
+        (found, why) = (differ, alone);
+    }
+    let git = |args: &[&str]| crate::worktree::git(checkout, args);
+    let on_base = match git(&["rev-parse", "--abbrev-ref", "origin/HEAD"]) {
+        Some(base) => git(&["show", &format!("{base}:.agent-fleet/fleet.toml")]),
+        None => here,
+    };
+    let theirs = on_base
+        .filter(whole)
+        .map(|src| super::merge_table(&src))
+        .transpose()?;
+    let under = super::machine_config(Some(machine), repo)?.under;
+    found.extend(layers::merge_layers(under.section.as_ref(), theirs.as_ref(), &under.wide).1);
+    Ok((found, why))
+}
+
+/// `fleet-rules`: a value the per-key reading of `fleet.toml` found and does not take, as it
+/// would loosen a gate or a protection (#2823), and a repository's file that cannot be read
+/// with the machine's.
+pub fn held_rule_findings(checkouts: &BTreeMap<String, PathBuf>, machine: &Path) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (repo, dir) in checkouts {
+        // A file that does not load is another finding's to tell.
+        let Ok((found, why)) = report(machine, repo, dir) else {
+            continue;
+        };
+        if let Some(why) = why {
+            out.push(finding(
+                "fleet-rules",
+                repo,
+                format!("its fleet.toml is read alone, without the machine's: {why}"),
+            ));
+        }
+        out.extend(found.iter().filter(|d| d.held.is_some()).map(|d| {
+            finding(
+                "fleet-rules",
+                repo,
+                format!("{d}; write the key into the repository's fleet.toml to settle it"),
+            )
+        }));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_report_names_what_a_repositorys_file_gains_and_what_it_is_kept_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let (machine, co) = (dir.path().join("m"), dir.path().join("co"));
+        std::fs::create_dir_all(co.join(".agent-fleet")).unwrap();
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(
+            machine.join("fleet.toml"),
+            "base = \"origin/dev\"\n[merge]\ngate = \"wide.sh\"\n[merge.repos.\"O/R\"]\nhost = \"box\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            co.join(".agent-fleet/fleet.toml"),
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n[merge]\ngate = \"own.sh\"\n",
+        )
+        .unwrap();
+        let (found, why) = report(&machine, "o/r", &co).unwrap();
+        assert_eq!(why, None);
+        let lines: Vec<String> = found.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "base: before unset (built in), after \"origin/dev\", from the machine's fleet.toml",
+                "merge.host: before unset (built in), after \"box\", from the machine's section for the repository",
+            ]
+        );
+    }
+}

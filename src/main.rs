@@ -525,7 +525,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         return machine_config(&cli).await;
     }
     if let Cmd::Repo {
-        cmd: RepoCmd::Add { .. } | RepoCmd::Ls,
+        cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Rules { .. },
     } = &cli.cmd
     {
         return machine_config(&cli).await;
@@ -642,7 +642,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         | Cmd::Setup { .. }
         | Cmd::Coordinator { cmd: None, .. }
         | Cmd::Repo {
-            cmd: RepoCmd::Add { .. } | RepoCmd::Ls | RepoCmd::Check { .. } | RepoCmd::Sample { .. },
+            cmd:
+                RepoCmd::Add { .. }
+                | RepoCmd::Ls
+                | RepoCmd::Rules { .. }
+                | RepoCmd::Check { .. }
+                | RepoCmd::Sample { .. },
         } => unreachable!("handled above"),
         Cmd::Repo {
             cmd: RepoCmd::Rm { .. },
@@ -1639,6 +1644,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     Some(&d),
                 ));
                 f.extend(doctor::stale_fleet_toml_findings(&c));
+                f.extend(merge::rules::held_rule_findings(&c, &d));
                 let installed = std::env::var_os("BUN_INSTALL")
                     .map(std::path::PathBuf::from)
                     .or_else(|| {

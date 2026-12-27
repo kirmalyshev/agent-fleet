@@ -200,7 +200,7 @@ pub struct Finding {
     pub detail: String,
 }
 
-fn finding(kind: &'static str, subject: impl Into<String>, detail: String) -> Finding {
+pub(crate) fn finding(kind: &'static str, subject: impl Into<String>, detail: String) -> Finding {
     Finding {
         kind,
         subject: subject.into(),
