@@ -479,24 +479,22 @@ fn holder_note(pid: u32) -> String {
 fn noted_holder(note: &str) -> Option<String> {
     let mut words = note.splitn(3, ' ');
     let pid: u32 = words.next()?.parse().ok()?;
-    let started: i64 = words.next()?.parse().ok()?;
+    let started = DateTime::from_timestamp(words.next()?.parse().ok()?, 0)?;
     let command = words.next()?.trim_end();
-    let now = crate::platform::started(pid)?.timestamp();
-    (now == started).then(|| format!("pid {pid} ({command})"))
+    crate::proof::same_start(started, crate::platform::started(pid))
+        .then(|| format!("pid {pid} ({command})"))
 }
 
-/// What to say of the replay of `spool` when its holder has not moved for `REPLAY_STILL`.
-/// The caller knows that the lock is held. Nothing here ends anybody.
+/// What to say of the replay of `spool` when a proved holder of it has not moved for
+/// `REPLAY_STILL`; with none proved, nothing. The caller knows that the lock is held. Nothing
+/// here ends anybody.
 fn still_replay(spool: &Path) -> Option<String> {
     let lock = spool.with_extension("flush");
     let moved = std::fs::metadata(&lock).ok()?.modified().ok()?;
     if moved.elapsed().ok()? < REPLAY_STILL {
         return None;
     }
-    let who = std::fs::read_to_string(&lock)
-        .ok()
-        .and_then(|note| noted_holder(&note))
-        .unwrap_or_else(|| "a holder that is not known".into());
+    let who = noted_holder(&std::fs::read_to_string(&lock).ok()?)?;
     Some(format!(
         "{who} holds the replay and has not moved since {}; look at that program",
         DateTime::<Utc>::from(moved).format("%Y-%m-%dT%H:%M:%SZ")
@@ -1027,13 +1025,13 @@ impl Client {
         Ok(changed)
     }
 
-    /// Replays the spool in order. Stops at the first transient failure and keeps the rest.
-    /// Replay is safe to repeat: the hub ignores ids it already has.
     /// Why a writer that found the replay taken leaves its line waiting.
     pub(crate) fn replaying(&self) -> String {
         still_replay(&self.spool).unwrap_or_else(|| "another process is replaying".into())
     }
 
+    /// Replays the spool in order. Stops at the first transient failure and keeps the rest.
+    /// Replay is safe to repeat: the hub ignores ids it already has.
     pub async fn flush_spool(&self) -> Result<Flushed> {
         Ok(self.flush_spool_or_append(None, None).await?.0)
     }
@@ -2992,11 +2990,7 @@ mod tests {
         for note in ["", "4294967000 1 agent-fleet host", reused.as_str()] {
             held.note(note).unwrap();
             stand_still(&spool, 90);
-            let said = stalled_replay(&spool).unwrap();
-            assert!(
-                said.starts_with("a holder that is not known"),
-                "{note}: {said}"
-            );
+            assert_eq!(stalled_replay(&spool), None, "{note}");
         }
     }
 
