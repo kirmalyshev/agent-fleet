@@ -687,7 +687,6 @@ pub(crate) fn services_at_rest(data_dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// #2227: the way into the chat waits for a service move to be at rest.
     #[test]
     fn only_what_needs_a_person_has_the_exclamation_mark() {
         let shown = |l: Line| l.render(false);
@@ -700,6 +699,7 @@ mod tests {
         assert!(shown(scripts_line("o/r", crate::repo_scripts::BROKEN)).starts_with("  ! o/r"));
     }
 
+    /// #2227: the way into the chat waits for a service move to be at rest.
     #[test]
     fn a_half_done_service_move_is_not_at_rest() {
         let dir = tempfile::tempdir().unwrap();

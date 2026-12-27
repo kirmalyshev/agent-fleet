@@ -1840,7 +1840,7 @@ async fn served(ctx: &Ctx, slug: &str) {
     .await;
     match seen {
         Some(()) => say(good(format!("the host serves {slug}"))),
-        None => say(fyi(format!("the host does not report {slug} yet"))),
+        None => say(note(format!("the host does not report {slug} yet"))),
     }
 }
 
