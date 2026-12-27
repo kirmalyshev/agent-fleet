@@ -9386,10 +9386,8 @@ console.log("ok");
         let (chat, other) = ("agent:h/chat/abc", "agent:h/chat/xyz");
         let role = declares(root, Level::RootCoordinator, None);
         h.submit(&serde_json::to_value(role).unwrap()).unwrap();
-        for asker in [lead] {
-            let role = declares(asker, Level::DomainLead, None);
-            h.submit(&serde_json::to_value(role).unwrap()).unwrap();
-        }
+        let role = declares(lead, Level::DomainLead, None);
+        h.submit(&serde_json::to_value(role).unwrap()).unwrap();
         presence(&mut h, root, Some(AgentState::Idle));
         let tell = |h: &mut Hub, from: &str, to: &str, kind: &str, reference: &str| {
             let body = Known::MsgSent(event::MsgSent {
