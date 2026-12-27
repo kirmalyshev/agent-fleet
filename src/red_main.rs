@@ -194,23 +194,6 @@ impl Cache {
     }
 }
 
-/// The branch's runs that `event` started, newest first.
-async fn started_by(
-    bin: &str,
-    repo: &str,
-    branch: &str,
-    event: &str,
-    fields: &str,
-) -> Result<Vec<Value>> {
-    let limit = LISTED.to_string();
-    let args = [
-        "run", "list", "-R", repo, "--limit", &limit, "--event", event, "--branch", branch,
-        "--json", fields,
-    ];
-    let out = crate::forge::github::text(bin, &args).await?;
-    serde_json::from_str(&out).context("gh run list: bad JSON")
-}
-
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
@@ -230,9 +213,8 @@ async fn contains(bin: &str, repo: &str, head: &str, sha: &str) -> Result<bool> 
     if head == sha {
         return Ok(true);
     }
-    let at = format!("repos/{repo}/compare/{sha}...{head}");
-    let out = crate::forge::github::text(bin, &["api", &at, "--jq", ".status"]).await?;
-    Ok(matches!(out.trim(), "ahead" | "identical"))
+    let status = crate::forge::compare_status(bin, repo, sha, head).await?;
+    Ok(matches!(status.as_str(), "ahead" | "identical"))
 }
 
 /// What a red is judged from, for the look at the runs by hand.
@@ -332,7 +314,9 @@ async fn lift(look: &Look<'_>, branch: &str, mut red: Vec<Red>) -> (Vec<Red>, Ve
         ..
     } = *look;
     let fields = "workflowName,conclusion,status,attempt,headSha,databaseId,startedAt";
-    let hand = match started_by(bin, repo, branch, "workflow_dispatch", fields).await {
+    let event = "workflow_dispatch";
+    let listed = crate::forge::runs_started_by(bin, repo, branch, event, fields, LISTED);
+    let hand = match listed.await {
         Ok(hand) => hand,
         Err(e) => {
             for r in &mut red {

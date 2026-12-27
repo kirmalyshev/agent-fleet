@@ -25,7 +25,8 @@ pub struct Night {
 
 pub(super) async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<Vec<Night>> {
     let fields = "workflowName,conclusion,status,attempt,headSha,databaseId";
-    let list = |event| super::started_by(bin, repo, branch, event, fields);
+    let list =
+        |event| crate::forge::runs_started_by(bin, repo, branch, event, fields, super::LISTED);
     let scheduled = list("schedule").await?;
     let finished = |r: &&Value| !matches!(r["conclusion"].as_str(), Some("" | "skipped"));
     let open: BTreeSet<&str> = scheduled
