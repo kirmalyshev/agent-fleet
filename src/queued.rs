@@ -199,6 +199,13 @@ fn every() -> Duration {
 /// `spawn.requested` it wrote would have folded): the pass retries it as a newer attempt.
 const TRY_STALE: Duration = Duration::seconds(90);
 
+/// [`TRY_STALE`], and never more than the interval of the passes: a retry that the limits
+/// refused stays `Trying`, and the next pass takes it, also with the shorter one of a test.
+/// A second under it: the claim is written a moment after its pass began.
+fn stale_after(every: Duration) -> Duration {
+    TRY_STALE.min(every - Duration::seconds(1))
+}
+
 /// `agent-fleet spawn --no-queue`'s exit status for a refusal over the limits (EX_TEMPFAIL):
 /// the retry keeps the entry queued.
 pub const EXIT_OVER_LIMITS: i32 = 75;
@@ -235,10 +242,12 @@ pub fn due(s: &State, host: &str, now: DateTime<Utc>) -> Vec<Step> {
                 id: id.clone(),
                 attempt: tries + 1,
             }),
-            Phase::Trying { attempt, at } if now - *at > TRY_STALE => out.push(Step::Try {
-                id: id.clone(),
-                attempt: attempt + 1,
-            }),
+            Phase::Trying { attempt, at } if now - *at > stale_after(every()) => {
+                out.push(Step::Try {
+                    id: id.clone(),
+                    attempt: attempt + 1,
+                })
+            }
             Phase::Trying { .. } => {}
         }
     }
@@ -543,6 +552,16 @@ mod tests {
 
     /// Every (phase, move) pair next to the moves it makes: a move added to `next` by
     /// accident fails here, and so does a legal move removed.
+    #[test]
+    fn a_try_is_stale_after_90_s_where_a_pass_is_2_min_apart() {
+        assert_eq!(stale_after(EVERY), Duration::seconds(90));
+    }
+
+    #[test]
+    fn a_try_is_stale_at_the_next_pass_where_passes_are_closer() {
+        assert_eq!(stale_after(Duration::seconds(3)), Duration::seconds(2));
+    }
+
     #[test]
     fn a_queued_spawn_is_one_explicit_state_machine() {
         let t0 = "2026-12-14T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
