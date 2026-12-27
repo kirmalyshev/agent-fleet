@@ -555,7 +555,7 @@ function Tasks({tasks, lead, board, paneOf, now, goal, token}: {tasks: GoalTask[
       )}>
       <div data-tasks="" tabIndex={-1} style={{outline: 'none'}}>
       <Card padding={0}>
-        {!tasks.length && <EmptyState headingLevel={3} isCompact title="No task yet" description={lead ? `${short(lead.agent)} makes the tasks.` : 'The coordinator is choosing a lead. The lead makes the tasks.'} />}
+        {!tasks.length && <EmptyState headingLevel={3} isCompact title={goal ? 'No task yet' : 'No task'} description={goal && (lead ? `${short(lead.agent)} makes the tasks.` : 'The coordinator is choosing a lead. The lead makes the tasks.')} />}
         {KINDS.map(([kind, title, mark]) => {
           const of = tasks.filter(t => t.kind === kind);
           if (!of.length) return null;
