@@ -22,6 +22,9 @@ use tauri::menu::{Menu, MenuItem, Submenu};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, RunEvent, State, Url, WebviewUrl, WebviewWindowBuilder};
 
+/// What a person reads. `productName` stays `agent-fleet`: it names the .app, the packages and the
+/// Windows install folder, and another one would put a second app beside the installed one.
+const NAME: &str = "Agent Fleet";
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
 /// How long ssh may take to open the tunnel.
 const TUNNEL_WITHIN: Duration = Duration::from_secs(30);
@@ -342,6 +345,11 @@ fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 }
 
 fn main() {
+    let mut context = tauri::generate_context!();
+    // The macOS menu and its About read this name.
+    if cfg!(target_os = "macos") {
+        context.package_info_mut().name = NAME.into();
+    }
     let app = tauri::Builder::default()
         .manage(Arc::new(App::default()))
         .invoke_handler(tauri::generate_handler![
@@ -360,7 +368,7 @@ fn main() {
             let state = app.state::<Arc<App>>().inner().clone();
             let may = state.clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
-                .title("agent-fleet")
+                .title(NAME)
                 .inner_size(1280.0, 800.0)
                 // The board takes dropped files itself.
                 .disable_drag_drop_handler()
@@ -390,7 +398,7 @@ fn main() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("the app could not start");
     app.run(|app, event| {
         if let RunEvent::Exit = event {
@@ -398,4 +406,29 @@ fn main() {
             end(tunnel);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NAME;
+
+    #[test]
+    fn the_shown_name_changes_and_the_installed_app_stays_the_same_one() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(conf["productName"], "agent-fleet");
+        assert_eq!(conf["identifier"], "io.github.kirmalyshev.agent-fleet");
+        let named = |text: &str, line: String| assert!(text.contains(&line), "{line}");
+        named(
+            include_str!("../linux/agent-fleet.desktop"),
+            format!("\nName={NAME}\n"),
+        );
+        let strings = include_str!("../macos/InfoPlist.strings");
+        named(strings, format!("CFBundleDisplayName = \"{NAME}\";"));
+        named(strings, format!("CFBundleName = \"{NAME}\";"));
+        named(
+            include_str!("../Info.plist"),
+            format!("<string>{NAME}</string>"),
+        );
+    }
 }

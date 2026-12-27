@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# `check_apk.sh <apk>`: reads from a built APK that it speaks cleartext to 127.0.0.1 alone, stays
+# `check_apk.sh <apk>`: reads from a built APK its id and shown name, that it speaks cleartext to 127.0.0.1 alone, stays
 # out of backups and, with `--release`, is not debuggable. AAPT2 names the `aapt2` to use.
 set -euo pipefail
 release=false
@@ -10,6 +10,12 @@ fail() {
   echo "check_apk: $*" >&2
   exit 1
 }
+
+badging=$("$aapt2" dump badging "$apk")
+# Another id is another app: a phone would keep both.
+grep -q "^package: name='io.github.kirmalyshev.agentfleet.phone'" <<<"$badging" || fail 'the app id changed'
+grep -qx "application-label:'Agent Fleet'" <<<"$badging" || fail 'the app is not called Agent Fleet'
+! grep -q "label='agent-fleet'" <<<"$badging" || fail 'the launcher still says agent-fleet'
 
 manifest=$("$aapt2" dump xmltree "$apk" --file AndroidManifest.xml)
 has() { grep -qE "$1" <<<"$manifest"; }

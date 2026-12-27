@@ -167,6 +167,17 @@ jobs:
       timeout-minutes: 20
       shell: bash
       run: bunx @tauri-apps/cli@2.13.1 build --target "$TARGET" --bundles app,dmg --config tauri.carry.conf.json ${AGENT_FLEET_RELEASE:+--config "{\"version\":\"$AGENT_FLEET_RELEASE\"}"}
+    # Only a Mac writes these: the shown name, on the same file name and id.
+    - name: The app's name
+      timeout-minutes: 1
+      run: |
+        contents=target/"$TARGET"/release/bundle/macos/agent-fleet.app/Contents
+        value() { plutil -extract "$1" raw "$contents/Info.plist"; }
+        [ "$(value CFBundleName)" = 'Agent Fleet' ]
+        [ "$(value CFBundleDisplayName)" = agent-fleet ]
+        [ "$(value LSHasLocalizedDisplayName)" = true ]
+        [ "$(value CFBundleIdentifier)" = io.github.kirmalyshev.agent-fleet ]
+        grep -q 'CFBundleDisplayName = "Agent Fleet";' "$contents/Resources/en.lproj/InfoPlist.strings"
     # The signing kit, as far as a self-made certificate takes it.
     - name: Sign it, as a dry run
       timeout-minutes: 10

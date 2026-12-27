@@ -78,6 +78,7 @@ archive=$(find gen/apple/build -maxdepth 1 -name '*.xcarchive' | head -1)
 # What is uploaded: this app, with the export compliance answer of Info.ios.plist.
 info=$(find "$archive/Products/Applications" -maxdepth 2 -name Info.plist | head -1)
 [ "$(plutil -extract CFBundleIdentifier raw "$info")" = "$bundle" ]
+[ "$(plutil -extract CFBundleDisplayName raw "$info")" = 'Agent Fleet' ]
 if [ "$(plutil -extract ITSAppUsesNonExemptEncryption raw "$info" 2>/dev/null)" != false ]; then
   echo 'testflight: the app does not carry the export compliance answer of Info.ios.plist' >&2
   exit 1

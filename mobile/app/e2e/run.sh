@@ -4,6 +4,11 @@
 set -euo pipefail
 system=$1 app=$2 work=$3
 here=$(cd "$(dirname "$0")" && pwd)
+if [ "$system" = ios ]; then
+  # The shown name, and the id an installed app is updated by.
+  [ "$(plutil -extract CFBundleDisplayName raw "$app/Info.plist")" = 'Agent Fleet' ]
+  [ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = io.github.kirmalyshev.agentfleet.phone ]
+fi
 "$here/hubs.sh" up a "$work"
 # The release run pairs one hub alone.
 [ "$system" = android-release ] || "$here/hubs.sh" up b "$work"
