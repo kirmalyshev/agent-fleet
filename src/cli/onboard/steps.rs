@@ -636,48 +636,58 @@ fn herdr_command(session: &str) -> String {
         .join(" ")
 }
 
-/// The command that closes the place of `pane`: its tmux window, or its herdr workspace, which
-/// a pane id starts with.
+/// The command that closes `pane` alone: its window or workspace may hold the person's own.
 fn close_command(kind: MuxKind, instance: &str, session: &str, pane: &str) -> String {
+    let pane = sh_quote(&visible_line(pane));
     if kind == MuxKind::Tmux {
         let server = sh_quote(&format!("agent-fleet-{instance}"));
-        return format!("tmux -L {server} kill-window -t {}", sh_quote(pane));
+        return format!("tmux -L {server} kill-pane -t {pane}");
     }
-    let workspace = pane.split(':').next().unwrap_or(pane);
-    format!(
-        "{} workspace close {}",
-        herdr_command(session),
-        sh_quote(workspace)
-    )
+    format!("{} pane close {pane}", herdr_command(session))
 }
 
-/// One command for each workspace herdr groups under `workspace`: those of the same repository,
-/// which a close of it would take along. `list`: the answer to `workspace.list`.
-fn close_commands(list: &Value, workspace: &str, herdr: &str) -> Vec<String> {
-    let all = list["workspaces"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+/// What a person reads when herdr will not close the `name`'s pane without the worktree
+/// workspaces it groups under `workspace`, those of the same repository: each with its own close.
+/// `list`: the answer to `workspace.list`.
+fn grouped_under(list: &Value, workspace: &str, herdr: &str, name: &str) -> Vec<String> {
+    let all = list["workspaces"].as_array().map(Vec::as_slice);
+    let all = all.unwrap_or_default();
     let repository = |w: &Value| w["worktree"]["repo_key"].as_str().map(str::to_string);
-    let Some(mine) = all
+    let mine = all
         .iter()
         .find(|w| w["workspace_id"] == workspace)
-        .and_then(repository)
-    else {
-        return Vec::new();
-    };
-    all.iter()
-        .filter(|w| w["workspace_id"] != workspace && repository(w).as_ref() == Some(&mine))
-        .filter_map(|w| {
-            let id = w["workspace_id"].as_str()?;
-            let label = w["label"].as_str().unwrap_or_default();
-            let folder = w["worktree"]["checkout_path"].as_str().unwrap_or_default();
-            Some(format!(
-                "{herdr} workspace close {}    # {label}: {folder}",
-                sh_quote(id)
-            ))
-        })
-        .collect()
+        .and_then(repository);
+    let mut closes = Vec::new();
+    for w in all {
+        let same = mine.is_some() && repository(w) == mine;
+        let Some(id) = w["workspace_id"].as_str() else {
+            continue;
+        };
+        if !same || id == workspace {
+            continue;
+        }
+        let label = visible_line(w["label"].as_str().unwrap_or_default());
+        let folder = visible_line(w["worktree"]["checkout_path"].as_str().unwrap_or_default());
+        closes.push(format!("  {label}: {folder}"));
+        let id = sh_quote(&visible_line(id));
+        closes.push(format!("    {herdr} workspace close {id}"));
+    }
+    if closes.is_empty() {
+        return vec![format!(
+            "herdr would close agents' worktree workspaces with the {name}'s pane, so it stays. \
+             Look in herdr (`{herdr}`) for workspaces of this project, close them there, then run \
+             this again."
+        )];
+    }
+    let mut lines = vec![format!(
+        "herdr would close these worktree workspaces with the {name}'s pane, so it stays:"
+    )];
+    lines.append(&mut closes);
+    lines.push(format!(
+        "A close ends what runs in that workspace; its folder and files stay. Look first \
+         (`{herdr}`), then run this again."
+    ));
+    lines
 }
 
 /// The command that opens the session `setup` works in, and what that program calls the place
@@ -2088,6 +2098,11 @@ fn after_restart(at_boot: Option<bool>, kind: MuxKind) -> &'static str {
     }
 }
 
+/// Text another program wrote, as one line that draws nothing.
+fn visible_line(s: &str) -> String {
+    crate::ui::visible(s).replace('\n', "⟨U+000A⟩")
+}
+
 /// An agent that keeps `--remove` from taking anything away.
 struct InTheWay<'a> {
     id: &'a str,
@@ -2106,7 +2121,7 @@ fn how_to_end(
     attach: &str,
     close: &dyn Fn(&str) -> String,
 ) -> Vec<String> {
-    let name = |a: &InTheWay<'_>| agent_id::short(a.id).to_string();
+    let name = |a: &InTheWay<'_>| visible_line(agent_id::short(a.id));
     if coordinator {
         let mut lines = vec![format!(
             "To end an agent, open the coordinator (`{attach}`) and type to it:"
@@ -2124,11 +2139,21 @@ fn how_to_end(
          stays. Then run `agent-fleet setup --remove` again."
             .to_string(),
     ];
-    lines.extend(agents.iter().map(|a| match a.pane {
-        Some(pane) => format!("  {}    # {}", close(pane), name(a)),
-        None if a.here => format!("  {}: it has no pane to close", name(a)),
-        None => format!("  {}: it runs on {}, end it there", name(a), a.host),
-    }));
+    // No comment behind a command: zsh, typed at, takes `#` for one more argument.
+    for a in agents {
+        match a.pane {
+            Some(pane) => {
+                lines.push(format!("  {}:", name(a)));
+                lines.push(format!("    {}", close(pane)));
+            }
+            None if a.here => lines.push(format!("  {}: it has no pane to close", name(a))),
+            None => lines.push(format!(
+                "  {}: it runs on {}, end it there",
+                name(a),
+                visible_line(a.host)
+            )),
+        }
+    }
     lines
 }
 
@@ -2161,7 +2186,7 @@ async fn refuse_with_agents(
         if !others.is_empty() {
             println!("The fleet runs agents, so nothing was taken away:");
             for id in &others {
-                println!("  {id}");
+                println!("  {}", visible_line(id));
             }
             // `retire` refuses the coordinator, so it is never named for it.
             let coordinator = s.coordinator().filter(|c| others.contains(c));
@@ -2246,7 +2271,7 @@ fn which(
     let name = known.map_or("unknown", |_| id);
     // Any program can name a window, and the hub holds an actor id to its prefix only: neither
     // may draw over the question.
-    let shown = |s: &str| crate::ui::visible(s).replace('\n', "⟨U+000A⟩");
+    let shown = visible_line;
     let sits = match label {
         Some(label) => format!("{place} `{}`", shown(&label)),
         None => format!("a {place} of unknown name"),
@@ -2424,17 +2449,9 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
                         let list = herdr_call(mux, "workspace.list", json!({})).await;
                         let list = list.unwrap_or_default();
                         let herdr = herdr_command(&session);
-                        println!(
-                            "herdr would close these worktree workspaces with the {name}'s \
-                             pane, so it stays:"
-                        );
-                        for line in close_commands(&list, &pane.workspace, &herdr) {
-                            println!("  {line}");
+                        for line in grouped_under(&list, &pane.workspace, &herdr, name) {
+                            println!("{line}");
                         }
-                        println!(
-                            "A close ends what runs in that workspace; its folder and files stay. \
-                             Look first (`{herdr}`), then run this again."
-                        );
                         std::process::exit(1);
                     }
                     closed = true;
@@ -2550,9 +2567,12 @@ mod tests {
         );
         let alone = how_to_end(&[agent(Some("w4:p1"))], false, "herdr", &shut).join("\n");
         assert!(
-            alone.contains("herdr --session work workspace close w4    # s-one"),
+            alone.contains("s-one:\n    herdr --session work pane close w4:p1"),
             "{alone}"
         );
+        assert!(!alone.contains('#'), "{alone}");
+        let tmux = close_command(MuxKind::Tmux, "default", "s", "%3");
+        assert!(tmux.contains(" kill-pane -t "), "{tmux}");
         assert!(alone.contains("ends that agent"), "{alone}");
     }
 
@@ -2562,12 +2582,23 @@ mod tests {
             json!({"workspace_id": id, "label": id,
                 "worktree": {"repo_key": repo, "checkout_path": format!("/t/{id}")}})
         };
-        let list = json!({"workspaces": [tree("w3", "a"), tree("w4", "a"), tree("w5", "b"),
+        let odd = json!({"workspace_id": "w4", "label": "x\u{1b}[2J",
+            "worktree": {"repo_key": "a", "checkout_path": "/t/w4\nforged"}});
+        let list = json!({"workspaces": [tree("w3", "a"), odd, tree("w5", "b"),
             {"workspace_id": "w6", "label": "none"}]});
-        assert_eq!(
-            close_commands(&list, "w3", "herdr"),
-            ["herdr workspace close w4    # w4: /t/w4"]
+        let lines = grouped_under(&list, "w3", "herdr", "coordinator");
+        assert_eq!(lines[2], "    herdr workspace close w4");
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        let all = lines.join("|");
+        assert!(
+            !all.contains('#') && !all.contains('\u{1b}') && !all.contains('\n'),
+            "{all}"
         );
+        for none in [Value::Null, json!({"workspaces": [tree("w3", "a")]})] {
+            let lines = grouped_under(&none, "w3", "herdr", "coordinator");
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("Look in herdr (`herdr`)"), "{lines:?}");
+        }
     }
 
     /// A window's name and an asker's id come from other programs: neither may draw over the
