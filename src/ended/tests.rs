@@ -181,6 +181,7 @@ fn a_spare_worker_is_no_session() {
     assert_eq!(live.len(), 1, "a session born in the list: {live:?}");
     assert_eq!(live[0].job.as_deref(), Some("a01fda05"));
     // What cannot be told is not "waiting": the job's folder is a file here.
+    // lint-allow(proof): a folder in the temp dir this test made.
     std::fs::remove_dir_all(f.0.path().join("jobs/a01fda05")).unwrap();
     std::fs::write(f.0.path().join("jobs/a01fda05"), "").unwrap();
     assert!(f.records().is_err());
