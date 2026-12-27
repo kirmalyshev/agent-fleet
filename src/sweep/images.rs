@@ -12,6 +12,9 @@ use super::{Keep, Report, docker_run, docker_size, local_daemon};
 /// How long an image must have been seen untagged, and have been made, before it goes.
 const YOUNG: TimeDelta = TimeDelta::hours(24);
 
+/// How often the line about images the key would remove is added to a report.
+const SAID_EVERY: TimeDelta = TimeDelta::hours(24);
+
 /// Since when each untagged image was seen, in the host's data dir. An image's own `Created`
 /// does not say when it came to be: a build wholly from the cache makes a new image with the
 /// old one's.
@@ -22,16 +25,15 @@ struct Seen {
     /// When the last look was.
     looked: DateTime<Utc>,
     since: BTreeMap<String, DateTime<Utc>>,
+    /// When the line about images the key would remove was last added.
+    #[serde(default)]
+    said: Option<DateTime<Utc>>,
 }
 
 /// Notes that `listed` are untagged at `now`, and answers since when each was; an image not
 /// listed leaves the record. `Err`: what the record says cannot be relied on, so none goes; the
 /// next look starts from `now`.
-fn note(
-    dir: &Path,
-    listed: &[String],
-    now: DateTime<Utc>,
-) -> Result<BTreeMap<String, DateTime<Utc>>, String> {
+fn note(dir: &Path, listed: &[String], now: DateTime<Utc>) -> Result<Seen, String> {
     let at = dir.join(SEEN);
     let had = match std::fs::read(&at) {
         Ok(b) => serde_json::from_slice::<Seen>(&b).map_err(|e| e.to_string()),
@@ -49,13 +51,18 @@ fn note(
     let seen = Seen {
         looked: now,
         since: listed.iter().map(since).collect(),
+        said: had.as_ref().ok().and_then(|s| s.said),
     };
-    serde_json::to_vec(&seen)
-        .map_err(std::io::Error::from)
-        .and_then(|b| std::fs::write(&at, b))
-        .map_err(|e| format!("{SEEN}: {e}"))?;
+    write(dir, &seen)?;
     had.map_err(|e| format!("{SEEN}: {e}"))?;
-    Ok(seen.since)
+    Ok(seen)
+}
+
+fn write(dir: &Path, seen: &Seen) -> Result<(), String> {
+    serde_json::to_vec(seen)
+        .map_err(std::io::Error::from)
+        .and_then(|b| std::fs::write(dir.join(SEEN), b))
+        .map_err(|e| format!("{SEEN}: {e}"))
 }
 
 /// The comment BuildKit writes on an image it builds. `docker commit` does not carry it over.
@@ -81,14 +88,15 @@ impl Image {
 }
 
 /// Removes this machine's untagged images that a build made, that no container, running or
-/// stopped, uses, and that have been seen untagged for a day (`dir` holds since when).
-pub async fn sweep(dir: &Path, rep: &mut Report) {
+/// stopped, uses, and that have been seen untagged for a day (`dir` holds since when). Without
+/// `remove` (`[sweep] docker_untagged`) none goes: once a day a line says what would.
+pub async fn sweep(dir: &Path, remove: bool, rep: &mut Report) {
     // A test's sweep never removes a real image.
     if cfg!(test) {
         return;
     }
     let host = std::env::var("DOCKER_HOST").ok();
-    sweep_with("docker", host.as_deref(), Utc::now(), dir, rep).await;
+    sweep_with("docker", host.as_deref(), Utc::now(), dir, remove, rep).await;
 }
 
 /// `docker` with `args`: what it printed. `Ok(None)`: no docker, or no daemon that runs.
@@ -155,6 +163,7 @@ async fn sweep_with(
     docker_host: Option<&str>,
     now: DateTime<Utc>,
     dir: &Path,
+    remove: bool,
     rep: &mut Report,
 ) {
     if !local_daemon(docker, docker_host).await {
@@ -165,7 +174,7 @@ async fn sweep_with(
         // Which images a container uses is not known: none goes.
         Err(why) => return rep.keep("docker images", 0, Keep::output(why)),
     };
-    let since = match note(dir, &images, now) {
+    let mut seen = match note(dir, &images, now) {
         Ok(s) => s,
         Err(why) => return rep.keep("docker images", 0, Keep::output(why)),
     };
@@ -174,7 +183,8 @@ async fn sweep_with(
         format!("docker image {}", hex.get(..12).unwrap_or(hex))
     };
     let mut go = Vec::new();
-    let waited = |id: &&String| since.get(*id).is_some_and(|&t| now - t >= YOUNG);
+    let mut size = 0;
+    let waited = |id: &&String| seen.since.get(*id).is_some_and(|&t| now - t >= YOUNG);
     for id in images.iter().filter(|i| !used.contains(i)).filter(waited) {
         // One that cannot be read, or is gone by now, stays.
         let Ok(Some(json)) = said(docker, &["image", "inspect", id]).await else {
@@ -191,12 +201,29 @@ async fn sweep_with(
         }
         if image.built() {
             go.push(id);
-        } else {
+            size += image.size;
+        } else if remove {
             let why = "untagged, not proved a build's output";
             rep.keep(name(id), image.size, Keep::plain(why));
         }
     }
     if go.is_empty() {
+        return;
+    }
+    if !remove {
+        // The one line, at most once a day; not written down, not said.
+        if seen.said.is_none_or(|t| now - t >= SAID_EVERY) {
+            seen.said = Some(now);
+            if let Err(why) = write(dir, &seen) {
+                return rep.keep("docker images", 0, Keep::output(why));
+            }
+            let why = format!(
+                "{} untagged images a build left would go; [sweep] docker_untagged = true in \
+                 the machine's fleet.toml lets them",
+                go.len()
+            );
+            rep.keep("docker images", size, Keep::plain(why));
+        }
         return;
     }
     let before = taken(docker).await;
@@ -294,7 +321,7 @@ mod tests {
         let mut rep = Report::default();
         let bin = fake(dir.path());
         seen_long_ago(dir.path());
-        sweep_with(&bin, None, now(), dir.path(), &mut rep).await;
+        sweep_with(&bin, None, now(), dir.path(), true, &mut rep).await;
         assert_eq!(
             std::fs::read_to_string(dir.path().join("calls")).unwrap(),
             "image rm --no-prune a\n"
@@ -321,13 +348,14 @@ mod tests {
             Some("tcp://build-box:2375"),
             now(),
             dir.path(),
+            true,
             &mut rep,
         )
         .await;
         assert!(rep.empty(), "{rep:?}");
         std::fs::write(dir.path().join("no-ps"), "").unwrap();
         seen_long_ago(dir.path());
-        sweep_with(&bin, None, now(), dir.path(), &mut rep).await;
+        sweep_with(&bin, None, now(), dir.path(), true, &mut rep).await;
         assert!(!dir.path().join("calls").exists());
         assert_eq!(rep.kept.len(), 1, "{rep:?}");
         assert!(rep.kept[0].2.to_string().contains("boom"), "{rep:?}");
@@ -340,7 +368,7 @@ mod tests {
         let bin = fake(dir.path());
         let mut rep = Report::default();
         let sweep = async |at: DateTime<Utc>, rep: &mut Report| {
-            sweep_with(&bin, None, at, dir.path(), rep).await
+            sweep_with(&bin, None, at, dir.path(), true, rep).await
         };
         sweep(now(), &mut rep).await;
         sweep(now() + TimeDelta::hours(23), &mut rep).await;
@@ -361,7 +389,7 @@ mod tests {
         let mut rep = Report::default();
         let sweep = async |hours, rep: &mut Report| {
             let at = now() + TimeDelta::hours(hours);
-            sweep_with(&bin, None, at, dir.path(), rep).await
+            sweep_with(&bin, None, at, dir.path(), true, rep).await
         };
         sweep(0, &mut rep).await;
         std::fs::write(&listed, "").unwrap();
@@ -381,17 +409,52 @@ mod tests {
         let mut rep = Report::default();
         // Damaged; then written by a clock ahead of this one.
         std::fs::write(&record, "{").unwrap();
-        sweep_with(&bin, None, now(), dir.path(), &mut rep).await;
+        sweep_with(&bin, None, now(), dir.path(), true, &mut rep).await;
         std::fs::remove_file(&record).unwrap();
         seen_long_ago(dir.path());
         let all = ["a".to_string()];
         note(dir.path(), &all, now() + TimeDelta::hours(1)).unwrap();
-        sweep_with(&bin, None, now(), dir.path(), &mut rep).await;
+        sweep_with(&bin, None, now(), dir.path(), true, &mut rep).await;
         // Cannot be written.
         std::fs::remove_file(&record).unwrap();
         std::fs::create_dir(&record).unwrap();
-        sweep_with(&bin, None, now(), dir.path(), &mut rep).await;
+        sweep_with(&bin, None, now(), dir.path(), true, &mut rep).await;
         assert_eq!(calls(dir.path()), "");
         assert_eq!(rep.kept.len(), 3, "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn without_the_key_nothing_goes_and_one_line_a_day_says_what_would() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = fake(dir.path());
+        let sweep = async |hours, on| {
+            let mut rep = Report::default();
+            let at = now() + TimeDelta::hours(hours);
+            sweep_with(&bin, None, at, dir.path(), on, &mut rep).await;
+            rep.kept
+        };
+        // The day of each is counted without the key too.
+        assert!(sweep(0, false).await.is_empty());
+        let line = sweep(24, false).await;
+        assert_eq!(line.len(), 1, "{line:?}");
+        // `a` and `c`: the two that are proved and no container uses.
+        assert_eq!(
+            (line[0].0.as_str(), line[0].1),
+            ("docker images", 400_000_000)
+        );
+        assert!(line[0].2.to_string().starts_with("2 untagged"), "{line:?}");
+        assert!(
+            line[0].2.to_string().contains("docker_untagged"),
+            "{line:?}"
+        );
+        assert!(sweep(27, false).await.is_empty(), "not at each sweep");
+        assert_eq!(sweep(48, false).await.len(), 1);
+        assert_eq!(calls(dir.path()), "");
+        // Switched on, what already waited goes at once.
+        sweep(49, true).await;
+        assert_eq!(
+            calls(dir.path()),
+            "image rm --no-prune a\nimage rm --no-prune c\n"
+        );
     }
 }
