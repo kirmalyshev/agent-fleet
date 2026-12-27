@@ -52,7 +52,9 @@
   own `target/` (`.agent-fleet/ready.sh`, #590: a shared target dir ran one tree's test binary in
   another and reported it green); retire removes it with the tree. Never set `CARGO_TARGET_DIR`
   (it overrides the tree's config) and never make another build dir.
-- Before a commit: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.
+- Before a commit: `cargo fmt` and the tests of what you changed, by name. The whole `cargo test`
+  and clippy run on GitHub at every push; a change is ready when they are green there.
+  `scripts/clippy-mac.sh` and what GitHub cannot show are run by hand.
 - This repo is public. No hostnames, user or home paths, tokens, or private project names in
   code, docs, tests or commit messages.
 - [CONTRIBUTING.md](CONTRIBUTING.md) has the code map, the conventions, what a PR body states
