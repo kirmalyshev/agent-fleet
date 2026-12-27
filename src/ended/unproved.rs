@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::{Answer, Held, ask, detaching};
+use super::{Answer, Held, ask, detaching, lineage};
 
 const FILE: &str = "unproved-coordinators.json";
 const LOCK: &str = "unproved-coordinators.lock";
@@ -90,6 +90,31 @@ fn in_its_pane(answer: &Answer) -> bool {
 /// Why no coordinator may be started, `None` where nothing stands in the way. What ended is
 /// taken off; what sits in its own pane stays and says nothing.
 pub(crate) fn refusal(data_dir: &Path) -> Option<String> {
+    refusal_but(data_dir, |_| false)
+}
+
+/// [`refusal`] for a rotation of the session `ours` in the pane: a note of that session or of its
+/// lineage is what the rotation ends itself. Any other one stays in its way, or it would end the
+/// coordinator and then be refused its successor, with nobody left in charge.
+pub(crate) fn refusal_beside(data_dir: &Path, ours: Option<&Held>) -> Option<String> {
+    refusal_but(data_dir, |noted| {
+        ours.is_some_and(|ours| one_lineage(noted, ours))
+    })
+}
+
+fn one_lineage(a: &Held, b: &Held) -> bool {
+    if a.folder != b.folder {
+        return false;
+    }
+    let records = detaching(a).and_then(|d| (d.records)(&a.folder));
+    a.session == b.session
+        || records.is_ok_and(|r| {
+            lineage(&a.session, &r).contains(&b.session)
+                || lineage(&b.session, &r).contains(&a.session)
+        })
+}
+
+fn refusal_but(data_dir: &Path, passes: impl Fn(&Held) -> bool) -> Option<String> {
     if !path(data_dir).exists() {
         return None;
     }
@@ -99,7 +124,7 @@ pub(crate) fn refusal(data_dir: &Path) -> Option<String> {
             let answer = ask(h, false);
             match &answer {
                 Answer::Ended => return false,
-                a if in_its_pane(a) => {}
+                a if in_its_pane(a) || passes(h) => {}
                 a => blocked.push(says(h, a)),
             }
             true

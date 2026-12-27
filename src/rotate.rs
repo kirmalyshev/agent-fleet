@@ -1408,6 +1408,11 @@ async fn swap(
              session there (enter), or close the list, then rotate again"
         );
     }
+    // Before `/exit`: an earlier coordinator that this rotation cannot end would leave its
+    // successor refused (#2409).
+    if let Some(why) = data.and_then(|d| ended::unproved::refusal_beside(d, held.as_ref())) {
+        bail!("{why}; the old session was not told to exit and is still the coordinator");
+    }
     match held.as_ref().filter(|_| moved) {
         Some(held) => {
             left = ended::finish_off(held, false, w.exit, w.retry)
@@ -3825,6 +3830,39 @@ mod tests {
             format!("{why:#}").contains("was not told to exit"),
             "{why:#}"
         );
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
+    }
+
+    #[tokio::test]
+    async fn no_session_is_told_to_exit_beside_a_note_the_rotation_cannot_end() {
+        let data = tempfile::tempdir().unwrap();
+        let (d, fake, sock, start) = rig(Pane::default(), 0).await;
+        // Of a program that keeps no records: whether it runs stays not known.
+        let other = crate::ended::Held {
+            kind: "nothing".into(),
+            pid: 1,
+            started: Utc::now(),
+            session: "other".into(),
+            folder: data.path().into(),
+            folder_set: None,
+            program: data.path().join("x"),
+            sees_shells: true,
+            marks: Default::default(),
+        };
+        crate::ended::unproved::add(data.path(), &other).unwrap();
+        let watch = FinishWatch {
+            data: Some(data.path()),
+            ..FinishWatch::default()
+        };
+        let backup = rotating_path(d.path());
+
+        let why = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch)
+            .await
+            .unwrap_err();
+
+        let why = format!("{why:#}");
+        assert!(why.contains("was not told to exit"), "{why}");
         assert!(fake.prompts.lock().unwrap().is_empty());
         assert_eq!(starts(d.path()), 0);
     }

@@ -562,3 +562,33 @@ fn a_list_that_cannot_be_read_refuses_is_not_written_over_and_a_person_takes_it_
     assert_eq!(unproved::forget(data).unwrap(), 1);
     assert_eq!(unproved::refusal(data), None);
 }
+
+#[test]
+fn a_rotation_passes_only_a_note_of_its_own_session_and_what_that_was_moved_to() {
+    let data = tempfile::tempdir().unwrap();
+    let (data, f) = (data.path(), Folder::new());
+    let mut moved = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    f.session(moved.id(), A, "bg", "idle");
+    f.roster(&[(A, moved.id(), "slash", transcript(S))]);
+    f.job(A, Some(S), "none");
+    unproved::add(data, &f.held(1000)).unwrap();
+    // The pane holds the noted session, or the one it was moved to.
+    for session in [S, A] {
+        let mut ours = f.held(1001);
+        ours.session = session.into();
+        assert_eq!(
+            unproved::refusal_beside(data, Some(&ours)),
+            None,
+            "{session}"
+        );
+    }
+    let mut ours = f.held(1001);
+    ours.session = PERSON.into();
+    assert!(unproved::refusal_beside(data, Some(&ours)).is_some());
+    assert!(unproved::refusal_beside(data, None).is_some());
+    moved.kill().unwrap();
+    moved.wait().unwrap();
+}
