@@ -7,13 +7,13 @@ import {DropdownMenu} from '@astryxdesign/core/DropdownMenu';
 import {Icon} from '@astryxdesign/core/Icon';
 import {IconButton} from '@astryxdesign/core/IconButton';
 import {HStack, VStack} from '@astryxdesign/core/Layout';
-import {Lightbox} from '@astryxdesign/core/Lightbox';
 import {Spinner} from '@astryxdesign/core/Spinner';
 import {Heading, Text} from '@astryxdesign/core/Text';
 import {Thumbnail} from '@astryxdesign/core/Thumbnail';
 import {useToast} from '@astryxdesign/core/Toast';
 import {FileText, Paperclip, Plus, X} from 'lucide-react';
 import {composed, isUploading, parsed, type Attached, type SentFile} from './attach.ts';
+import {Picture} from './Late.tsx';
 import {NEW_TASK, attachFiles, detachFile, useKept} from './inboxStore.ts';
 import {openStartNew} from './opener.ts';
 import {TOKEN, load} from './storage.ts';
@@ -129,7 +129,7 @@ function PictureTile({name, src, isLoading, onRemove}: {name: string; src?: stri
     <div style={{position: 'relative'}}>
       <Thumbnail src={src} alt={name} label={name} isLoading={isLoading} onClick={src ? () => setOpen(true) : undefined} />
       {onRemove && <CornerRemove name={name} onRemove={onRemove} />}
-      {isOpen && src && <Lightbox isOpen onOpenChange={setOpen} media={{src, alt: name}} />}
+      {isOpen && src && <Picture isOpen onOpenChange={setOpen} media={{src, alt: name}} />}
     </div>
   );
 }

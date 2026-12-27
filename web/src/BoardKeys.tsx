@@ -4,8 +4,10 @@ import {useTheme} from '@astryxdesign/core/theme';
 import type {LucideIcon} from 'lucide-react';
 import type {Tab} from './address.ts';
 import type {Board} from './board.ts';
-import {CommandMenu} from './CommandMenu.tsx';
-import {commands, type Command} from './commands.ts';
+import {TextInput} from '@astryxdesign/core/TextInput';
+import {Waiting as LateWindow} from './Late.tsx';
+import {useLate} from './loadLate.ts';
+import {commands, first, search, type Command} from './commands.ts';
 import {FILTER} from './Filter.tsx';
 import {setFilter} from './inboxStore.ts';
 import {KeyList} from './KeyList.tsx';
@@ -120,6 +122,17 @@ export function BoardKeys({
 
   const all = useMemo(() => (open === 'menu' ? commands(board, views, nextMode, talk?.agents) : []), [open, board, views, nextMode]);
 
+  // The menu is in the late file. Until it is there a field takes the keys, and an Enter is kept.
+  const {late, error} = useLate(open === 'menu');
+  const [typed, setTyped] = useState('');
+  const [isEntered, setEntered] = useState(false);
+  useEffect(() => {
+    if (open !== 'menu') {
+      setTyped('');
+      setEntered(false);
+    }
+  }, [open]);
+
   const run = ({go}: Command) => {
     setOpen(null);
     // After the dialog has given the focus back, so it does not take it from where this goes.
@@ -138,9 +151,25 @@ export function BoardKeys({
     });
   };
 
+  useEffect(() => {
+    if (!late || !isEntered) return;
+    setEntered(false);
+    const hit = (typed ? search(all, typed) : first(all))[0];
+    if (hit) run(hit);
+  });
+
   return (
     <>
-      {used.menu && <CommandMenu isOpen={open === 'menu'} onOpenChange={is => setOpen(is ? 'menu' : null)} all={all} icons={views} onRun={run} />}
+      {used.menu &&
+        (late ? (
+          <late.CommandMenu isOpen={open === 'menu'} onOpenChange={is => setOpen(is ? 'menu' : null)} all={all} icons={views} onRun={run} start={typed} />
+        ) : (
+          open === 'menu' && (
+            <LateWindow what="the menu" error={error} onClose={() => setOpen(null)}>
+              <TextInput label="Search the board" hasAutoFocus value={typed} onChange={setTyped} onKeyDown={event => event.key === 'Enter' && !event.repeat && setEntered(true)} />
+            </LateWindow>
+          )
+        ))}
       {used.help && <KeyList isOpen={open === 'help'} hasField={hasMessageField(!!board?.pane_message_field)} onOpenChange={is => setOpen(is ? 'help' : null)} />}
     </>
   );
