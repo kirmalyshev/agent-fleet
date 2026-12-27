@@ -593,7 +593,7 @@ fn named_word(
         None => (
             name.to_string(),
             crate::event::TellKind::Review.wire(),
-            format!("named {slug}#{pr} {sha}"),
+            format!("named {name} {slug}#{pr} {sha}"),
             format!(
                 "{slug}#{pr} is ready at {sha}: you are its named reviewer, so the host starts none. \
                  Review it (`git fetch origin`), post ONE comment on the PR whose last line is exactly \
@@ -604,9 +604,9 @@ fn named_word(
         Some(why) => (
             lead,
             "INFO",
-            format!("named cannot {slug}#{pr} {sha}"),
+            format!("named cannot {name} {slug}#{pr} {sha}"),
             format!(
-                "{name}, named to review {slug}#{pr}, {why}: the host starts a reviewer of its own at {}",
+                "{name}, named to review {slug}#{pr}, {why}: the host sees to the review itself at {}",
                 crate::pr_lifecycle::short_sha(sha)
             ),
         ),
@@ -2319,6 +2319,38 @@ mod tests {
             "{wrote:?}"
         );
         assert_eq!(kinds(&t.tick(&s, 2).await), []);
+    }
+
+    /// Told once is per reviewer: the one named after it at the same head hears it too.
+    #[tokio::test]
+    async fn a_reviewer_named_after_another_at_the_same_head_is_asked() {
+        let next = "agent:h/s/next";
+        let mut s = worker("devin");
+        for agent in [NAMED, next] {
+            apply(
+                &mut s,
+                ActorKind::Host,
+                "host:h",
+                up(agent, AgentState::Idle),
+            );
+        }
+        tell(&mut s, "READY", "o/r#12", SHA);
+        named(&mut s, NAMED);
+        let mut t = Ticks::new();
+        t.holds(SHA);
+        assert_eq!(kinds(&t.tick(&s, 0).await), [("tell", "REVIEW")]);
+        named(&mut s, next);
+        assert_eq!(kinds(&t.tick(&s, 2).await), [("tell", "REVIEW")]);
+        let log = t.host.replica.lock().unwrap().all().unwrap();
+        let to: Vec<&str> = log
+            .iter()
+            .filter_map(|e| match &e.body {
+                crate::event::Body::Known(Known::MsgSent(m)) => Some(m.to.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(to, [NAMED, next]);
+        assert_eq!(kinds(&t.tick(&s, 4).await), []);
     }
 
     /// One that cannot review now holds nothing back: the host's own starts and the lead hears why.
