@@ -580,7 +580,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
           <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>
             {!isNarrow && !split && !onlyReads && !isRemote && `${isFitted ? HELD : FITS} `}
             {!code && hasFailed && <Button size="sm" label="Reload" onClick={() => location.reload()} />}
-            {link.state === 'gone' && link.isFinal && <Button size="sm" label="Try again" onClick={() => setTries(n => n + 1)} />}
+            {link.state === 'gone' && link.isFinal && <Button size="sm" label="Try again" style={{marginInlineEnd: 8}} onClick={() => setTries(n => n + 1)} />}
             {note ?? (isRemote ? `${spoken(keyFor('leave')!.press[0])} leaves it.` : isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : `Watching. ${isAndroid ? 'Type in the field below the terminal.' : 'Click the terminal to type.'}`)}
           </Text>
         )}
