@@ -4586,8 +4586,11 @@ dir).
   `.agent-fleet/rebuild.sh` goes alone: the PRs on top of it would be checked by the old copy.
 - **One owner:** at most one PR of a batch changes a file the base's `rebuild.sh --list` names
   (two built files that merge without a conflict may match no source, and the stack builds only
-  on a conflict), and, under `merge-gate.sh`, at most one changes the reducer's paths, so a replay
-  difference is one PR's. The others are said and wait.
+  on a conflict). The others are said and wait. Under `merge-gate.sh` any number change the
+  reducer's paths, and are named: the gate replays once over the stack, and a difference no body
+  names halves the stack until its owner is found, as any red does. One whose body has a
+  `replay: expected` line is the only such PR of its batch, since the gate joins those lines and
+  one could hide another PR's difference.
 - **One PR** is the plain merge, with no batch.
 - **The stack:** one commit per PR, the tree its squash merge would give (`git merge-tree`, built
   files rebuilt). A PR that conflicts is left out. The gate gets the tip and
