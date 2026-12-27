@@ -1820,6 +1820,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Gate { .. } => return cli::gate::gate(&ctx).await,
         Cmd::Kill { .. } => return cli::kill::run(&ctx, now).await,
         Cmd::Keep { .. } => return cli::teardown::keep(&ctx, now).await,
+        Cmd::HandOver { .. } => return cli::handover::run(&ctx).await,
         Cmd::Run {
             heavy,
             detach,
