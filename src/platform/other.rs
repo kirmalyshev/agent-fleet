@@ -32,6 +32,11 @@ pub(super) const FACTS: Facts = Facts {
     lower_check: "",
 };
 
+/// macOS only: Linux asks `nice`.
+pub fn base_priority(_: u32) -> Option<i32> {
+    None
+}
+
 pub fn lower_command(program: &std::ffi::OsStr) -> std::process::Command {
     std::process::Command::new(program)
 }
@@ -140,6 +145,14 @@ pub(crate) mod groups {
     /// No groups here: the line is never written.
     pub(crate) fn shell_view() -> (&'static str, &'static str) {
         ("", "")
+    }
+
+    pub(crate) fn own_command_scope() -> Option<String> {
+        None
+    }
+
+    pub(crate) fn scope_ended_for_memory(_scope: &str, _since: i64) -> bool {
+        false
     }
 
     pub(crate) fn peak(_slice: &str) -> Option<u64> {

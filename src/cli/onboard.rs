@@ -20,6 +20,7 @@ use crate::{doctor, fleet_config, kill, platform, setup, ui};
 
 mod board;
 mod made;
+mod proof;
 mod run;
 mod session;
 mod skill;
@@ -399,6 +400,15 @@ async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
     let now = Utc::now();
     let host = ctx.host_name();
     let reported = state.as_ref().and_then(|s| s.hosts.get(&host));
+    let mut coordinator = state
+        .as_ref()
+        .and_then(|s| s.coordinator().map(str::to_string));
+    // Never "up" of one the list only still holds (#2498).
+    if let Some(id) = &coordinator
+        && steps::gone(ctx, dir, id).await
+    {
+        coordinator = None;
+    }
     Ok(Fleet {
         url,
         hub,
@@ -416,9 +426,7 @@ async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
             .unwrap_or_default()
             .into_iter()
             .collect(),
-        coordinator: state
-            .as_ref()
-            .and_then(|s| s.coordinator().map(str::to_string)),
+        coordinator,
         findings: state
             .as_ref()
             .map(|s| doctor::findings(s, now))

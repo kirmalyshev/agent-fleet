@@ -3614,16 +3614,6 @@ while IFS= read -r line; do
 done
 "#;
 
-    /// The test's own tmux server, gone with the test.
-    struct TmuxServer(String);
-    impl Drop for TmuxServer {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("tmux")
-                .args(["-L", &self.0, "kill-server"])
-                .output();
-        }
-    }
-
     /// #1760: the process table takes 3 s to read and the turn is over in 1 s. The doorbell is
     /// typed once and counts as delivered.
     #[tokio::test(flavor = "multi_thread")]
@@ -3654,7 +3644,10 @@ done
             crate::mux::Tmux::new(&format!("d{}", run.trim_start_matches(".tmp")), "s").unwrap(),
         );
         let mux = crate::mux::Mux::Tmux(tmux.clone());
-        let _server = TmuxServer(format!("agent-fleet-d{}", run.trim_start_matches(".tmp")));
+        // The test's own tmux server, gone with the test.
+        let watch = crate::test_watch::Watch::new();
+        watch.tmux_named(&format!("agent-fleet-d{}", run.trim_start_matches(".tmp")));
+        watch.folder(dir.path());
         let cwd = dir.path().to_string_lossy().into_owned();
         let made = herdr_call(
             &mux,
