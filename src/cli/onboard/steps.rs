@@ -2194,7 +2194,7 @@ async fn refuse_with_agents(
                 .iter()
                 .filter(|id| s.coordinator() != Some(**id))
                 .filter_map(|id| {
-                    let agent = s.agents.get(*id)?;
+                    let agent = s.agents.get(id)?;
                     let here = agent.host == host;
                     Some(InTheWay {
                         id,
