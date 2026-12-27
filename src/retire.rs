@@ -6382,6 +6382,80 @@ mod tests {
         }
     }
 
+    /// #2437, the whole road of a spawn that was never answered: refused while it is open; the
+    /// host's own answer `failed`, a recorded review and a merged PR let the cleanup ask, and
+    /// the retire closes the reviewer's pane and leaves the author's tree.
+    #[tokio::test]
+    async fn a_never_answered_reviewer_goes_once_answered_failed_reviewed_and_merged() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        f.mark(id);
+        let (mut s, _) = spawned_in(&f, id);
+        let name = "agent:h/s/s-rv1-01234567";
+        let mut request = s.spawns["e1"].request.clone();
+        request.agent = name.into();
+        request.name = "s-rv1-01234567".into();
+        request.worktree = Some(f.wt().into());
+        request.why = format!("{id} READY o/r#1 at 01234567; profile p has review = \"sonnet\"");
+        let since = chrono::Utc::now() - chrono::Duration::minutes(30);
+        let rv = crate::state::Spawn::requested(request, "host:h".into(), "p".into(), since);
+        s.spawns.insert("rv".into(), rv.clone());
+        let mut up = crate::spawn::tests::live_agent();
+        up.life = ulid::Ulid::new().to_string();
+        up.pane = Some("p1".into());
+        s.agents.insert(name.into(), up);
+        let reply = format!(
+            r#"{{"id":"fleet","result":{{"agent":{{"agent":"x","name":"s-rv1-01234567","pane_id":"p1","cwd":"{}"}}}}}}"#,
+            f.wt()
+        );
+        let (sock, calls) = herdr_replying(f.co.parent().unwrap(), reply.leak());
+        let due = |s: &crate::state::State| {
+            crate::idle::due(s, "h", chrono::Utc::now(), &|_| Default::default(), &|_| {
+                false
+            })
+            .contains(&(name.to_string(), crate::idle::Act::RetireReviewed))
+        };
+
+        let d = run_here(&here_with(&f, &s, &rv, sock.clone(), &|| None)).await;
+        assert_eq!(d.outcome, RetireOutcome::Refused, "{}", d.text);
+        assert!(d.text.contains("not answered yet"), "{}", d.text);
+
+        let failed = crate::event::SpawnResult {
+            branch: None,
+            agent: name.into(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some("no host recorded a start of this request".into()),
+        };
+        let rv = rv.with_answer_for_test(Some(failed), Some(since));
+        s.spawns.insert("rv".into(), rv.clone());
+        let post = crate::pr_lifecycle::ReviewPost {
+            sha: "01234567".into(),
+            findings: 0,
+            by: name.into(),
+            at: chrono::Utc::now(),
+        };
+        let ended = crate::pr_lifecycle::PrEnded {
+            sha: "01234567".into(),
+            commit: Some("01234567".into()),
+            skip_review: None,
+            recorded_reviews: vec![post],
+            closed: false,
+            at: chrono::Utc::now(),
+        };
+        let pr = crate::pr_lifecycle::PrLifecycle::Ended(ended);
+        s.prs.insert("o/r#1".into(), pr);
+        assert!(due(&s), "the cleanup asks");
+
+        let mut here = here_with(&f, &s, &rv, sock, &|| None);
+        here.rule = true;
+        let d = run_here(&here).await;
+        assert_eq!(d.outcome, RetireOutcome::Retired, "{}", d.text);
+        assert_eq!(*calls.lock().unwrap(), ["agent.get", "pane.close"]);
+        assert!(f.wt.exists(), "the tree is the author's");
+    }
+
     const REVIEWER: &str = "agent:h/s/s-rv1-01234567";
     const IDLE_BOX: &str = "────────────────────\n❯ \n────────────────────\n";
 

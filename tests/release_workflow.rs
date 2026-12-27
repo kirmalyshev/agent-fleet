@@ -67,16 +67,54 @@ fn step(
 #[test]
 fn a_release_is_started_by_hand_and_on_main_only() {
     let text = workflow("release");
-    assert!(
-        text.contains("\non:\n  workflow_dispatch:\n\n"),
-        "no other trigger"
-    );
-    assert!(!text.contains("schedule:"));
+    // No other trigger, and no input but the one optional `commit` (#2785): all of `on:`, up to
+    // the next key at the margin.
+    let (_, on) = text.split_once("\non:\n").unwrap();
+    let keys: Vec<&str> = on
+        .lines()
+        .take_while(|l| l.is_empty() || l.starts_with([' ', '#']))
+        .filter(|l| {
+            let said = l.trim_start();
+            !said.is_empty() && !said.starts_with('#') && !said.starts_with("description:")
+        })
+        .collect();
+    let only = [
+        "  workflow_dispatch:",
+        "    inputs:",
+        "      commit:",
+        "        required: false",
+        "        type: string",
+    ];
+    assert_eq!(keys, only);
     let pick = job(&text, "pick");
+    // Typed by a person: it reaches the script as data, through `env`, never pasted into it.
+    let uses: Vec<&str> = text.lines().filter(|l| l.contains("inputs.")).collect();
+    assert_eq!(uses, ["        COMMIT: ${{ inputs.commit }}"]);
+    let (_, plan) = pick.split_once("name: What the release is\n").unwrap();
+    let (env, script) = plan.split_once("      run: |\n").unwrap();
+    assert!(env.contains("\n        COMMIT: ${{ inputs.commit }}\n"));
+    let script = script.split("\n    - ").next().unwrap();
+    assert!(script.contains("${COMMIT:+--commit \"$COMMIT\"}") && !script.contains("${{"));
     let main = |r: &str| step(pick, "Started on main only", "", &[("GITHUB_REF", r)], &[]).0;
     assert_eq!(main("refs/heads/main"), 0);
     assert_eq!(main("refs/heads/x"), 1);
     assert_eq!(main("refs/tags/0.1.2"), 1);
+    // What the plan is asked for: the commit, as one argument, only when one was typed.
+    let asked = |commit: &str| {
+        let (code, said, _) = step(
+            pick,
+            "What the release is",
+            "cargo() { printf '[%s]' \"$@\" >&2; echo commit=abc; }",
+            &[("COMMIT", commit)],
+            &[],
+        );
+        assert_eq!(code, 0, "{said}");
+        said
+    };
+    let plain = "[run][--locked][--][release][--plan]";
+    let notes = "[--notes][notes.md]";
+    assert!(asked("").contains(&format!("{plain}{notes}")));
+    assert!(asked("a b;c").contains(&format!("{plain}[--commit][a b;c]{notes}")));
     // Every other job of it comes after `pick`.
     assert!(job(&text, "start").contains("    needs: [pick]\n"));
     // The build takes a candidate branch at a commit of main, and nothing else.
