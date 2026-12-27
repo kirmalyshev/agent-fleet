@@ -19,6 +19,7 @@ use crate::program::Program;
 use crate::{doctor, fleet_config, kill, platform, setup, ui};
 
 mod board;
+mod chat;
 mod made;
 mod proof;
 mod run;
@@ -31,6 +32,12 @@ mod stop;
 mod units;
 
 pub(crate) use run::Agreed;
+
+/// Whether the person told `setup` yes to the coordinator's chat, and no no (#2227).
+pub(crate) fn chat_agreed(data_dir: &Path) -> Result<bool> {
+    Ok(run::said_yes(data_dir, Agreed::CoordinatorInT3Code)?
+        && !run::said_yes(data_dir, Agreed::CoordinatorInHerdr)?)
+}
 pub(crate) use steps::{Answers, strongest_model};
 
 /// What `setup --guide` prints: built in, so it is as old as the program that prints it.

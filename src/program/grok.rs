@@ -15,6 +15,7 @@ pub(crate) const GROK: &str = "grok";
 
 pub(super) const PROGRAM: Program = Program {
     kind: GROK,
+    title: "Grok",
     process: GROK,
     offered: Offer::Alone,
     queues_input: false,

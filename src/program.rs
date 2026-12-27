@@ -27,6 +27,8 @@ pub(crate) use grok::GROK;
 pub(crate) struct Program {
     /// Its name in fleet.toml, in events, and as herdr calls it.
     pub kind: &'static str,
+    /// Its name as a person reads it.
+    pub title: &'static str,
     /// Its process's name, and its executable's on `PATH`. Unlike the kind for cursor alone.
     pub process: &'static str,
     pub offered: Offer,

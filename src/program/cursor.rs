@@ -14,6 +14,7 @@ pub(crate) const CURSOR: &str = "cursor-agent";
 
 pub(super) const PROGRAM: Program = Program {
     kind: "cursor",
+    title: "Cursor",
     process: CURSOR,
     offered: Offer::Alone,
     queues_input: false,

@@ -16,6 +16,7 @@ use crate::event::{AgentQuota, AgentState, QuotaWindow, StuckCause};
 
 pub(super) const AGY: Program = Program {
     kind: "agy",
+    title: "Antigravity",
     process: "agy",
     offered: Offer::Rules,
     queues_input: false,

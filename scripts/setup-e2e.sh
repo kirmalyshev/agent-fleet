@@ -145,7 +145,7 @@ run git config --global user.email a@example.com
 run git init -q --bare -b main "$t/origin.git"
 run git init -q -b main "$t/repo"
 # Its claude was told to trust the checkout, or `setup` would stop for the person.
-printf '{"projects":{"%s":{"hasTrustDialogAccepted":true}}}' "$t/repo" >"$t/home/.claude.json"
+printf '{"hasCompletedOnboarding":true,"projects":{"%s":{"hasTrustDialogAccepted":true}}}' "$t/repo" >"$t/home/.claude.json"
 run git -C "$t/repo" remote add origin git@github.com:o/r.git
 run git -C "$t/repo" commit -q --allow-empty -m one
 run git -C "$t/repo" push -q -u origin main

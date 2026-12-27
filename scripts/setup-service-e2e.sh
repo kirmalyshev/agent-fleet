@@ -98,7 +98,7 @@ user 'git config --global core.sshCommand /home/u/ssh-here && git config --globa
   git -C repo remote add origin git@github.com:o/r.git &&
   git -C repo commit -q --allow-empty -m one && git -C repo push -q -u origin main'
 # Its claude was told to trust the checkout, or `setup` would stop for the person.
-user 'printf "{\"projects\":{\"%s\":{\"hasTrustDialogAccepted\":true}}}" "$HOME/repo" >.claude.json'
+user 'printf "{\"hasCompletedOnboarding\":true,\"projects\":{\"%s\":{\"hasTrustDialogAccepted\":true}}}" "$HOME/repo" >.claude.json'
 # A busy machine under the container queues a spawn, the coordinator's own included.
 user 'agent-fleet init >/dev/null &&
   sed -i "1i mux = \"tmux\"\nmax_load_per_core = 1000" .config/agent-fleet/fleet.toml'
@@ -126,7 +126,7 @@ user 'printf "%s\n" "set -g exit-empty on" "set -g base-index 5" \
   "set -g default-command \"sleep 1\"" >.tmux.conf'
 
 echo "== setup --service"
-user 'cd repo && agent-fleet setup --service --agreed services --program claude </dev/null' >"$out" ||
+user 'cd repo && agent-fleet setup --service --agreed services --agreed work-without-asking --program claude </dev/null' >"$out" ||
   { cat "$out"; fail "setup --service failed"; }
 cat "$out"
 active

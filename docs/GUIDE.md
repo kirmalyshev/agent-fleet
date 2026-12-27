@@ -1497,6 +1497,11 @@ agent-fleet coordinator move --to t3code   # asks for a yes
 agent-fleet coordinator move --to herdr    # the way back
 ```
 
+`agent-fleet setup` offers the same to a new fleet on herdr, when the coordinator is Claude and
+the app is open: `--agreed coordinator-in-t3code`, or `coordinator-in-herdr` for no. It moves the
+coordinator once, after the fleet is up; a fleet that already runs is moved by the command above
+alone.
+
 **The chat asks you before it runs a command or changes a file** (T3 Code calls this Supervised),
 and waits for your answer, also while you are away. Right after the move, approve the commands of
 `agent-fleet`, which stand there with the program's whole path (`/…/agent-fleet coordinator

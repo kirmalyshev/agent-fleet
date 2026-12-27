@@ -22,14 +22,21 @@ pub(crate) enum Agreed {
     Services,
     /// The test at the end: one small task, on the person's plan.
     TestTask,
+    /// The coordinator is a chat in T3 Code (#2227).
+    #[value(name = "coordinator-in-t3code")]
+    CoordinatorInT3Code,
+    /// The coordinator stays in herdr: a no to the chat, written down so it is not asked again.
+    CoordinatorInHerdr,
 }
 
 impl Agreed {
-    fn word(self) -> &'static str {
+    pub(super) fn word(self) -> &'static str {
         match self {
             Agreed::WorkWithoutAsking => "work-without-asking",
             Agreed::Services => "services",
             Agreed::TestTask => "test-task",
+            Agreed::CoordinatorInT3Code => "coordinator-in-t3code",
+            Agreed::CoordinatorInHerdr => "coordinator-in-herdr",
         }
     }
 }
@@ -231,6 +238,9 @@ pub(crate) struct Record {
     /// The test of the fleet that passed (#2151 1c).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<Proof>,
+    /// `setup` has moved the coordinator into its chat, or tried to: it does so once (#2227).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_tried: bool,
     /// What a later binary added: kept through a save.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
@@ -295,6 +305,22 @@ pub(super) fn said_yes(data_dir: &Path, what: Agreed) -> Result<bool> {
         .yes
         .iter()
         .any(|y| y.what == what.word()))
+}
+
+/// Whether the move into the chat is still to be done: the person said yes to it, no `setup`
+/// has tried it yet, and they did not say no.
+pub(super) fn chat_to_do(data_dir: &Path) -> Result<bool> {
+    let record = Record::load(data_dir)?;
+    let said = |what: Agreed| record.yes.iter().any(|y| y.what == what.word());
+    Ok(
+        !record.chat_tried
+            && said(Agreed::CoordinatorInT3Code)
+            && !said(Agreed::CoordinatorInHerdr),
+    )
+}
+
+pub(super) fn note_chat_tried(data_dir: &Path) -> Result<()> {
+    Record::change(data_dir, |r| r.chat_tried = true)
 }
 
 pub(super) fn proof(data_dir: &Path) -> Result<Option<Proof>> {

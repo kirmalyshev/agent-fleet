@@ -101,7 +101,7 @@ at="setting up a fleet with $old"
 git init -q "$dir/repo"
 git -C "$dir/repo" -c user.name=a -c user.email=a@example.invalid commit -q --allow-empty -m one
 git -C "$dir/repo" remote add origin https://github.com/o/r.git
-run agent-fleet setup --repo o/r --checkout "$dir/repo" --program claude --port 7719
+run agent-fleet setup --repo o/r --checkout "$dir/repo" --program claude --port 7719 --agreed work-without-asking
 hub=$(pgrep -f 'agent-fleet hub --listen 127.0.0.1:7719')
 host=$(pgrep -f 'agent-fleet host --session default')
 coordinator_up() { run agent-fleet setup --check 2>/dev/null | grep -q 'the coordinator is up'; }

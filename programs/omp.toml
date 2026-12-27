@@ -1,5 +1,6 @@
 # Oh My Pi. Every question not answered here gets the careful answer, the one an unknown program
 # gets (docs/EXTENDING.md).
+title = "Oh My Pi"
 offered = "alone"
 # Shift+Enter types Ctrl+J: its `tui.input.newLine` binding has it.
 newline = "\n"

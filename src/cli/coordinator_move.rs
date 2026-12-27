@@ -23,8 +23,30 @@ const CLAIM_WAIT: Duration = Duration::from_secs(90);
 /// The longest `t3` may take to make or end a session.
 const T3_LIMIT: Duration = Duration::from_secs(30);
 
+/// Where the person's yes to the move came from.
+#[derive(Clone, Copy, PartialEq)]
+enum Yes {
+    /// To be typed here, after the words.
+    Ask,
+    /// Said to `setup`, which wrote it down.
+    Recorded,
+}
+
 pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     person_at_a_terminal()?;
+    move_into_chat(ctx, Yes::Ask).await
+}
+
+/// For `setup`, on the person's yes in its own record: it may run for an agent, with no terminal.
+/// Nothing else gets past [`person_at_a_terminal`].
+pub(crate) async fn into_chat_for_setup(ctx: &Ctx) -> Result<()> {
+    if !crate::cli::onboard::chat_agreed(&ctx.paths.dir)? {
+        bail!("setup's record holds no yes to the chat");
+    }
+    move_into_chat(ctx, Yes::Recorded).await
+}
+
+async fn move_into_chat(ctx: &Ctx, yes: Yes) -> Result<()> {
     let data = ctx.paths.dir.clone();
     let config = crate::fleet_config::machine_dir(&ctx.cli.instance).context("no config dir")?;
     let state = ctx.client()?.state().await?;
@@ -85,33 +107,8 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
     for line in &builds {
         println!("{line}");
     }
-    let exe = program();
-    println!(
-        "\nThe coordinator moves into a T3 Code chat (model {model}).\n\
-         - The chat asks you before it runs a command or changes a file (T3 Code calls this \
-         Supervised), and waits for your answer, also while you are away. Two ways to be \
-         asked less, both yours: allow `agent-fleet` in your own Claude settings (\"permissions\": \
-         {{\"allow\": [\"Bash(agent-fleet:*)\"]}} in ~/.claude/settings.json, which covers commands written `agent-fleet`, not with a \
-         whole path; the fleet does not write it; it holds for every Claude of yours, and lets each start agents, which ask \
-         nothing), or pick Full \
-         access in the chat, where it runs any command without asking.\n\
-         - For this launch the fleet may act in your T3 Code; it ends that right after.\n\
-         - Right after the start, open the chat `coordinator` and approve the commands of \
-         agent-fleet: it is taking its place. Each stands there with the program's whole path: \
-         `{exe} coordinator claim ...`, then `role me` and `repo ls`. Its commands that only look, \
-         such as `read`, then run unasked.\n\
-         - The coordinator that runs now is ended first; its pane is closed.\n\
-         - The chat begins anew: it does not know the talk you had with the old coordinator. \
-         Tasks, questions and messages stay.\n\
-         - While T3 Code is closed nobody hands out work, and nothing starts it after a restart.\n\
-         - Back again: agent-fleet coordinator move --to herdr"
-    );
-    print!("Type `yes` to move: ");
-    std::io::stdout().flush()?;
-    let mut said = String::new();
-    std::io::stdin().lock().read_line(&mut said)?;
-    if said.trim() != "yes" {
-        bail!("not moved");
+    if yes == Yes::Ask {
+        ask(&model)?;
     }
 
     // The yes may have come an hour later.
@@ -174,6 +171,39 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
         Err(_) => follow(ctx, &data, from, kind).await,
     }
     done
+}
+
+/// Says what the move does, and takes the typed yes.
+fn ask(model: &str) -> Result<()> {
+    let exe = program();
+    println!(
+        "\nThe coordinator moves into a T3 Code chat (model {model}).\n\
+         - The chat asks you before it runs a command or changes a file (T3 Code calls this \
+         Supervised), and waits for your answer, also while you are away. Two ways to be \
+         asked less, both yours: allow `agent-fleet` in your own Claude settings (\"permissions\": \
+         {{\"allow\": [\"Bash(agent-fleet:*)\"]}} in ~/.claude/settings.json, which covers commands written `agent-fleet`, not with a \
+         whole path; the fleet does not write it; it holds for every Claude of yours, and lets each start agents, which ask \
+         nothing), or pick Full \
+         access in the chat, where it runs any command without asking.\n\
+         - For this launch the fleet may act in your T3 Code; it ends that right after.\n\
+         - Right after the start, open the chat `coordinator` and approve the commands of \
+         agent-fleet: it is taking its place. Each stands there with the program's whole path: \
+         `{exe} coordinator claim ...`, then `role me` and `repo ls`. Its commands that only look, \
+         such as `read`, then run unasked.\n\
+         - The coordinator that runs now is ended first; its pane is closed.\n\
+         - The chat begins anew: it does not know the talk you had with the old coordinator. \
+         Tasks, questions and messages stay.\n\
+         - While T3 Code is closed nobody hands out work, and nothing starts it after a restart.\n\
+         - Back again: agent-fleet coordinator move --to herdr"
+    );
+    print!("Type `yes` to move: ");
+    std::io::stdout().flush()?;
+    let mut said = String::new();
+    std::io::stdin().lock().read_line(&mut said)?;
+    if said.trim() != "yes" {
+        bail!("not moved");
+    }
+    Ok(())
 }
 
 pub(crate) async fn back(ctx: &Ctx) -> Result<()> {

@@ -1,0 +1,329 @@
+//! The coordinator as a chat in T3 Code (#2227), as `setup` offers it to a new fleet: whether it
+//! is offered, the one stop that asks for everything only the person can give, and the move of
+//! the coordinator once the fleet is up. The words are those the operator read.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use anyhow::Result;
+
+use super::run;
+use crate::cli::ctx::Ctx;
+use crate::fleet_config::MuxKind;
+use crate::seat::{At, Read, Seat};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Offer {
+    /// The coordinator may be a chat.
+    Chat,
+    /// T3 Code is installed and not open.
+    Closed,
+    No,
+}
+
+/// Whether a fleet of `program` with its agents in `kind` can have the coordinator in a chat on
+/// this computer, now.
+pub(super) fn offer(kind: MuxKind, program: &str) -> Offer {
+    if kind != MuxKind::Herdr
+        || !crate::program::start::claude_setup(program)
+        || crate::mux::find_t3().is_none()
+    {
+        return Offer::No;
+    }
+    if !crate::seat::app_open() {
+        return Offer::Closed;
+    }
+    // An app started from a terminal pane marks its chats as that pane's: no offer.
+    match crate::seat::server() {
+        Ok(_) => Offer::Chat,
+        Err(_) => Offer::No,
+    }
+}
+
+pub(super) const OPEN_T3: &str =
+    "  Want to talk to the coordinator in T3 Code? Open T3 Code, then run this again.";
+
+pub(super) const QUESTION: &str = "\
+The coordinator can be a chat in T3 Code. It asks you there before it changes
+a file or runs a command that does more than read (what your Claude settings
+allow runs unasked), and waits also while you are away.
+While T3 Code is closed nobody hands out work, and nothing opens it after a
+restart of this computer.
+Otherwise it runs in herdr, a program in a terminal window, and asks you there.
+Shall the coordinator be a chat in T3 Code (yes/no)";
+
+fn choice(herdr: &str) -> String {
+    format!(
+        "  Your choice: where you talk to the coordinator, who takes your wishes.
+    In T3 Code, as a chat.                    yes: --agreed coordinator-in-t3code
+      Without asking you: reading (agent-fleet's commands that only look are
+        among it), and what your own Claude settings allow. For other commands
+        and every change of a file it waits for your yes in the chat, also
+        while you are away.
+      To be asked less, your own later choice, either:
+        allow agent-fleet in your Claude settings (every Claude of yours may
+          then start agents, and those ask nothing), or
+        pick Full access in the chat (it then runs anything without asking).
+      Right after the start you open the chat `coordinator` and approve what it
+        asks: it is agent-fleet taking its place.
+      Open: T3 Code. While it is closed nobody hands out work.
+      After a restart of this computer: you open T3 Code and run
+        `agent-fleet setup`.
+    In herdr, a program in a terminal window.   yes: --agreed coordinator-in-herdr
+      Without asking you: what your own Claude settings allow. For the rest
+        it asks in its herdr window.
+      Open: nothing has to stay open. To talk to it you type `{herdr}`.
+      After a restart of this computer: you run `agent-fleet setup`."
+    )
+}
+
+fn services(names: &str) -> String {
+    format!(
+        "  If you want it: {names} become services that start with the
+    computer (and so do your other services). After a restart they come back
+    by themselves; for the coordinator you still run `agent-fleet setup`.
+    They run under your user's service manager. If it ends (memory running out
+    can end it), they all stay down until you run
+    `sudo systemctl start user@$(id -u)` or restart the computer.
+                                              yes: --agreed services"
+    )
+}
+
+fn test_task(chat: bool) -> &'static str {
+    match chat {
+        true => {
+            "  If you want it: at the end one small task on your plan of the AI program,
+    to see that the fleet works. With the coordinator in a chat, it waits for
+    your yes there at the steps that act.     yes: --agreed test-task"
+        }
+        false => {
+            "  If you want it: at the end one small task on your plan of the AI program,
+    to see that the fleet works.              yes: --agreed test-task"
+        }
+    }
+}
+
+/// What the one stop is about. Each part that is empty or `false` is not said.
+#[derive(Default)]
+pub(super) struct Stop {
+    /// The programs whose agents will work unasked, when that yes is still to be given.
+    pub unasked: Vec<&'static str>,
+    /// The command that opens herdr, when where the coordinator sits is still to be chosen.
+    pub choice: Option<String>,
+    pub closed: bool,
+    /// What would become services, when that may be said yes to.
+    pub services: Option<&'static str>,
+    pub test: bool,
+    pub gh: bool,
+    /// Each folder to be trusted: what it is, and the command that asks.
+    pub trust: Vec<(&'static str, String)>,
+    /// Claude is to be started once, where no folder is left to trust.
+    pub start: Option<String>,
+    /// The `setup` to run next, with the yes already given.
+    pub command: String,
+}
+
+impl Stop {
+    pub(super) fn said(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.unasked.is_empty() {
+            parts.push(format!(
+                "  Your yes: agents that the fleet starts with {} run commands\n    and change \
+                 files without asking first.",
+                self.unasked.join(" or ")
+            ));
+        }
+        parts.extend(self.choice.as_deref().map(choice));
+        if self.closed {
+            parts.push(OPEN_T3.into());
+        }
+        parts.extend(self.services.map(services));
+        if self.test {
+            parts.push(test_task(self.choice.is_some()).into());
+        }
+        let terminal = self.gh || !self.trust.is_empty() || self.start.is_some();
+        if terminal {
+            let mut once = String::from("  Once, in a terminal:");
+            if self.gh {
+                once.push_str("\n    Sign in to GitHub:  gh auth login");
+            }
+            const ASKS: &str = "\n      If it asks you to sign in, or about colours, or shows a \
+                                notice: answer.";
+            for (n, (name, command)) in self.trust.iter().enumerate() {
+                let _ = write!(once, "\n    Trust {name}:  {command}");
+                if n == 0 {
+                    once.push_str(ASKS);
+                }
+                once.push_str("\n      Choose \"Yes, I trust this folder\", then leave with /exit");
+            }
+            if let Some(command) = &self.start {
+                let _ = write!(once, "\n    Start Claude once:  {command}");
+                once.push_str(ASKS);
+                once.push_str("\n      Then leave with /exit");
+            }
+            parts.push(once);
+        }
+        let next = match terminal {
+            true => {
+                "What to do next:\n  after the terminal step, run this, with the words of each \
+                 yes added to it:"
+            }
+            false => "What to do next, after their yes, with the words of each yes added:",
+        };
+        format!(
+            "\nShow this to the person and ask. Do not answer for them.\nsetup has started \
+             nothing yet.\n\nWhat needs you:\n{}\n\n{next}\n    {}\n",
+            parts.join("\n\n"),
+            self.command
+        )
+    }
+}
+
+/// The end of a good run whose coordinator sits in the chat.
+pub(super) const IN_CHAT: &str = "\
+Talk to it there from now on. What it asks you in the chat, a question or a
+yes to run or change something, you answer in the chat.
+Pin the chat in T3 Code, so that you find it again.
+Keep T3 Code open: while it is closed, the coordinator hears nothing.
+After a restart of this computer, open T3 Code and run `agent-fleet setup`.";
+
+/// What a `setup` says where the coordinator is in herdr and may be moved.
+pub(super) const MOVE_LATER: &str = "the coordinator is in herdr. For a chat in T3 Code:\n  \
+                                     agent-fleet coordinator move --to t3code";
+
+pub(super) const SEATED: &str = "  √ your coordinator is the chat \"coordinator\" in T3 Code";
+
+fn not_moved(why: &str) -> String {
+    format!(
+        "  ! the coordinator did not move into T3 Code: {why}\n\nYour fleet runs all the same, \
+         with the coordinator in herdr.\nTo try again, in a terminal:  agent-fleet coordinator \
+         move --to t3code"
+    )
+}
+
+fn home(data: &Path) -> bool {
+    matches!(
+        crate::seat::read(data),
+        Read::Missing | Read::Seat(Seat { at: At::Home, .. })
+    )
+}
+
+/// Moves the coordinator into the chat, where the person said yes to it and no run has tried
+/// yet. A move that fails leaves a fleet that works: it is said, and the run goes on.
+pub(super) async fn move_in(ctx: &Ctx) -> Result<()> {
+    let data = &ctx.paths.dir;
+    if !home(data) || !run::chat_to_do(data)? {
+        return Ok(());
+    }
+    run::note_chat_tried(data)?;
+    println!();
+    match crate::cli::coordinator_move::into_chat_for_setup(ctx).await {
+        Ok(()) => Ok(()),
+        Err(e) if home(data) => {
+            println!("{}", super::named(&not_moved(&format!("{e:#}"))));
+            Ok(())
+        }
+        // Still on its way, or a seat nobody can read: where it is, is not said here.
+        Err(e) => {
+            println!(
+                "{}",
+                super::named(&format!(
+                    "  ! the coordinator's move into T3 Code is not over: {e:#}\n\n\
+                     `agent-fleet doctor` says where it is."
+                ))
+            );
+            Ok(())
+        }
+    }
+}
+
+/// Whether the coordinator sits in its chat.
+pub(super) fn seated(data: &Path) -> bool {
+    matches!(
+        crate::seat::read(data),
+        Read::Seat(Seat {
+            at: At::Seated { .. },
+            ..
+        })
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command() -> String {
+        "agent-fleet setup --program claude --agreed work-without-asking".into()
+    }
+
+    #[test]
+    fn the_shortest_stop_asks_for_the_yes_and_the_test() {
+        let said = Stop {
+            unasked: vec!["Claude Code"],
+            test: true,
+            command: command(),
+            ..Stop::default()
+        }
+        .said();
+        assert_eq!(
+            said,
+            "\nShow this to the person and ask. Do not answer for them.\n\
+             setup has started nothing yet.\n\nWhat needs you:\n\
+             \x20 Your yes: agents that the fleet starts with Claude Code run commands\n\
+             \x20   and change files without asking first.\n\n\
+             \x20 If you want it: at the end one small task on your plan of the AI program,\n\
+             \x20   to see that the fleet works.              yes: --agreed test-task\n\n\
+             What to do next, after their yes, with the words of each yes added:\n\
+             \x20   agent-fleet setup --program claude --agreed work-without-asking\n"
+        );
+    }
+
+    #[test]
+    fn the_longest_stop_has_each_part_once_and_the_terminal_step_last() {
+        let said = Stop {
+            unasked: vec!["Claude Code", "Codex"],
+            choice: Some("herdr".into()),
+            services: Some("the hub and the host"),
+            test: true,
+            gh: true,
+            trust: vec![("your folder", "cd ~/proj && claude".into())],
+            command: command(),
+            ..Stop::default()
+        }
+        .said();
+        let order = [
+            "with Claude Code or Codex run",
+            "yes: --agreed coordinator-in-t3code",
+            "yes: --agreed coordinator-in-herdr",
+            "yes: --agreed services",
+            "there at the steps that act.     yes: --agreed test-task",
+            "gh auth login",
+            "Trust your folder:  cd ~/proj && claude",
+            "after the terminal step",
+        ];
+        let at: Vec<usize> = order
+            .iter()
+            .map(|part| {
+                assert_eq!(said.matches(part).count(), 1, "{part}: {said}");
+                said.find(part).unwrap()
+            })
+            .collect();
+        assert!(at.is_sorted(), "{said}");
+    }
+
+    #[test]
+    fn a_folder_already_trusted_still_gets_the_first_start() {
+        let said = Stop {
+            start: Some("cd ~/proj && claude".into()),
+            command: command(),
+            ..Stop::default()
+        }
+        .said();
+        assert!(
+            said.contains("Start Claude once:  cd ~/proj && claude"),
+            "{said}"
+        );
+        assert!(!said.contains("trust this folder"), "{said}");
+        assert!(said.contains("after the terminal step"), "{said}");
+    }
+}

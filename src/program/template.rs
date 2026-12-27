@@ -11,6 +11,8 @@ use super::{Commands, Compaction, Offer, OneShot, Program, TokenLog};
 pub(super) const PROGRAM: Program = Program {
     // What a profile's `kind` says, and herdr's `agent start --kind`.
     kind: "template",
+    // Its name as a person reads it.
+    title: "Template",
     // `ps` and `PATH` say it. The kill guard and the search for unmanaged agents go by it.
     process: "template",
     // `Rules` or `Alone` once it has run on the fleet: `init` then writes it a profile, which must
@@ -109,6 +111,7 @@ fn the_template_answers_as_an_unknown_program_does() {
     let none = "no-such-program";
     let Program {
         kind,
+        title: _,
         process: _,
         offered,
         queues_input,
