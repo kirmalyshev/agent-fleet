@@ -43,9 +43,7 @@ async fn sweep_orphaned_tasks(ctx: &Ctx) -> Result<()> {
         bail!(
             "{} earlier writes are still spooled ({}); not sweeping from a state they have not reached",
             flushed.left,
-            flushed
-                .stuck
-                .unwrap_or_else(|| "another process is replaying".into())
+            flushed.stuck.unwrap_or_else(|| client.replaying())
         );
     }
     let state = client
@@ -286,9 +284,7 @@ async fn migrate_tasks(
         bail!(
             "{} earlier writes are still spooled ({}); not migrating from a state they have not reached",
             flushed.left,
-            flushed
-                .stuck
-                .unwrap_or_else(|| "another process is replaying".into())
+            flushed.stuck.unwrap_or_else(|| client.replaying())
         );
     }
     let state = client
@@ -319,13 +315,9 @@ async fn migrate_tasks(
         }
         // Live work stays whatever the record says, and so does the task of an owner
         // that is merely away — a listing gap is not gone. A task ends only when its
-        // owner is gone for good: presence no longer remembers it, or a `retire.result`
-        // removed it and it is not up again — a kept retire outlives a same-id respawn.
+        // owner is gone for good (`State::gone_for_good`).
         let owner_gone = match t.owner_or_last_owner() {
-            Some(owner) => {
-                !state.agents.may_be_remembered(owner, chrono::Utc::now())
-                    || (!state.agents.contains_key(owner) && state.retire_removed(owner))
-            }
+            Some(owner) => state.gone_for_good(owner, chrono::Utc::now()),
             None => t.state() != TaskState::Submitted,
         };
         match chores::record_of(id, t.url.as_deref(), &connected) {
@@ -380,10 +372,10 @@ async fn migrate_tasks(
         match crate::forge::record_states(gh, &repo, &recs).await {
             Ok(got) => {
                 for (id, rec, gone) in want {
-                    match got.get(&rec.n) {
+                    match got.get(&rec.n).and_then(crate::forge::Told::task_end) {
                         // A closed record ends an ownerless task here; one whose owner
                         // still stands is the host check's to end — and to tell about.
-                        Some(&state) if gone => closed.push((id, state)),
+                        Some(state) if gone => closed.push((id, state)),
                         _ => stay += 1,
                     }
                 }
@@ -964,6 +956,46 @@ where
                 true => println!("{}", serde_json::to_string_pretty(&card)?),
                 false => print!("{}", card.text()),
             }
+        }
+        Some(AskCmd::Retire { agent, why }) => {
+            let state = ctx.state().await?;
+            let agent = crate::cli::ctx::resolve_in(&Ok(state.clone()), agent)?;
+            // An implementer's questions go to its lead, never to the operator.
+            let me = ctx.me().await?.id;
+            if let Some(lead) = state.addressee_of(&me) {
+                bail!("nothing was raised: tell your lead {lead}, who asks the person");
+            }
+            // The board shows no card of an agent with no role: nobody could answer it.
+            if !state.roles.contains_key(&me) {
+                bail!("nothing was raised: {me} has no declared role; tell your lead, who asks");
+            }
+            let yes = crate::state::YES;
+            if let Some(open) = state.open_retire_card(&agent) {
+                println!(
+                    "already asked: {open}; once it is answered {yes}: agent-fleet retire {agent} --card {open}"
+                );
+                return Ok(());
+            }
+            let body = Known::AskRaised(AskRaised {
+                question: crate::state::retire_question(&agent, state.standing_lead(&agent)),
+                options: vec![crate::state::YES.into(), "no".into()],
+                context: Some(why.clone()),
+                rule: Some("closing an agent by hand".into()),
+                why: Some("no agent is retired by hand without your yes".into()),
+                cause: None,
+                addressee: None,
+                passes: vec![],
+                note_options: vec![],
+                not_urgent: false,
+                lead: None,
+                reference: None,
+                recommendation: None,
+            });
+            let id = ctx.task_event(&ctx.task_id("retire"), body).await?;
+            println!(
+                "asked: {id}; once it is answered {}: agent-fleet retire {agent} --card {id}",
+                crate::state::YES
+            );
         }
         Some(AskCmd::Answer { ask, text }) => {
             let id = ctx.ask_id(ask).await?;

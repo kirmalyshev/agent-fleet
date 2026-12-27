@@ -31,7 +31,7 @@ pub(crate) use herdr::{
     HERDR_PROTOCOL, NotTaken, herdr_call, herdr_subscribe, mux_gone, running_agent,
 };
 pub(crate) use herdr_app::{CoreFeed, HerdrApp};
-pub(crate) use joined::{Away, Joined, SEAT_PANE, times_shown};
+pub(crate) use joined::{Away, Joined, SEAT_PANE, chat_at_work, find_t3, times_shown};
 pub(crate) use orca::{ORCA_BIN, ORCA_TERMINAL_HOST, Orca};
 #[cfg(test)]
 pub(crate) use t3code::tests::{SIGNED_OUT, serve, signed_out};

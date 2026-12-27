@@ -233,6 +233,18 @@ test('a goal with no lead is not said to be unconfirmed', () => {
   });
 });
 
+for (const phase of ['reached', 'dropped'] as const) {
+  test(`a ${phase} goal with no task says nobody is making one (#2166)`, () => {
+    page = {...goalPage(), phase, lead: undefined, tasks: []};
+    return open(`#goals/${CHECKOUT}`, {...COMPUTER, storageState: {cookies: [], origins: []}}, async tab => {
+      await tab.getByLabel('Token').fill('good');
+      await tab.keyboard.press('Enter');
+      await tab.getByText('No task', {exact: true}).waitFor();
+      assert.equal(await tab.getByText(/choosing a lead|makes the tasks|No task yet/).count(), 0);
+    });
+  });
+}
+
 for (const options of WIDTHS) {
   const {width} = options.viewport;
   test(`at ${width} px: a lead gone with no date, and a proposed goal that also asks`, () => {

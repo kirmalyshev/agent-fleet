@@ -26,11 +26,13 @@ mod session;
 mod shift;
 mod skill;
 mod steps;
+
+pub(crate) use steps::follow_moved;
 mod stop;
 mod units;
 
 pub(crate) use run::Agreed;
-pub(crate) use steps::Answers;
+pub(crate) use steps::{Answers, strongest_model};
 
 /// What `setup --guide` prints: built in, so it is as old as the program that prints it.
 pub(crate) const GUIDE: &str = include_str!("../../docs/SETUP-GUIDE.md");
@@ -214,7 +216,34 @@ struct Fleet {
     /// The ones the host says it serves.
     served: Vec<String>,
     coordinator: Option<String>,
+    seat: Sits,
+    /// T3 Code takes connections: asked only for a coordinator in a chat.
+    app_open: bool,
     findings: Vec<doctor::Finding>,
+}
+
+/// Where the seat file says the coordinator is.
+#[derive(Clone, Copy, PartialEq)]
+enum Sits {
+    Panes,
+    Chat,
+    Moving,
+    Unreadable,
+}
+
+impl Sits {
+    fn of(data_dir: &Path) -> Sits {
+        use crate::seat::{At, Read, Seat};
+        match crate::seat::read(data_dir) {
+            Read::Missing | Read::Seat(Seat { at: At::Home, .. }) => Sits::Panes,
+            Read::Seat(Seat {
+                at: At::Seated { .. },
+                ..
+            }) => Sits::Chat,
+            Read::Seat(_) => Sits::Moving,
+            Read::Unreadable(_) => Sits::Unreadable,
+        }
+    }
 }
 
 fn fleet(f: &Fleet) -> Vec<Line> {
@@ -277,7 +306,19 @@ fn fleet(f: &Fleet) -> Vec<Line> {
         });
     }
     out.push(match (up, &f.coordinator) {
+        _ if f.seat == Sits::Unreadable => {
+            fix("the coordinator's seat file cannot be read: see `agent-fleet doctor`")
+        }
+        _ if f.seat == Sits::Moving => note("the coordinator is being moved"),
+        _ if f.seat == Sits::Chat && !f.app_open => fix(crate::seat::in_chat(false)),
         (false, _) => note("the coordinator: not known while the hub does not answer"),
+        (true, Some(id)) if f.seat == Sits::Chat => {
+            good(format!("the coordinator sits in a chat in T3 Code ({id})"))
+        }
+        (true, None) if f.seat == Sits::Chat => fix(
+            "the coordinator sits in a chat in T3 Code and is not listed: a move is listed within \
+             30 s, so run this again; if it stays, see `agent-fleet doctor`",
+        ),
         (true, Some(id)) => good(format!("the coordinator is up ({id})")),
         (true, None) => fix("no coordinator is up: run `agent-fleet setup`"),
     });
@@ -288,7 +329,7 @@ fn health(findings: &[doctor::Finding]) -> Vec<Line> {
     if findings.is_empty() {
         return vec![good("the health check finds nothing")];
     }
-    let all = ui::doctor(findings);
+    let all = ui::doctor(findings, &[]);
     // Its `== <group> (n)` titles say nothing here.
     let mut lines = all.lines().filter(|l| !l.starts_with("=="));
     let mut out: Vec<Line> = lines
@@ -427,6 +468,8 @@ async fn look_at_fleet(ctx: &Ctx, dir: &Path) -> Result<Fleet> {
             .unwrap_or_default()
             .into_iter()
             .collect(),
+        seat: Sits::of(&ctx.paths.dir),
+        app_open: Sits::of(&ctx.paths.dir) == Sits::Chat && crate::seat::app_open(),
         coordinator,
         findings: state
             .as_ref()
@@ -585,9 +628,34 @@ async fn stray_server(instance: &str) -> Option<Line> {
     )))
 }
 
+/// A move into or out of services replaces the host, which would carry out a move into a chat.
+/// The way back to herdr does not ask: it is never blocked.
+pub(crate) fn services_at_rest(data_dir: &Path) -> Result<()> {
+    if !matches!(
+        run::stands(data_dir)?,
+        shift::At::Panes | shift::At::Services
+    ) {
+        anyhow::bail!(
+            "a move of the hub and the host into or out of services is not finished: run \
+             `agent-fleet setup` until it says it is, then this again"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2227: the way into the chat waits for a service move to be at rest.
+    #[test]
+    fn a_half_done_service_move_is_not_at_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        services_at_rest(dir.path()).unwrap();
+        let attempt = run::take_over(dir.path()).unwrap();
+        run::enter(dir.path(), attempt, shift::At::Written).unwrap();
+        assert!(services_at_rest(dir.path()).is_err());
+    }
 
     fn found(kind: &'static str, signed_in: Option<bool>) -> Found {
         Found { kind, signed_in }
@@ -606,6 +674,8 @@ mod tests {
             repos: vec![("o/r".into(), std::env::temp_dir())],
             served: vec!["o/r".into()],
             coordinator: Some("agent:h/s/coordinator".into()),
+            seat: Sits::Panes,
+            app_open: true,
             findings: Vec::new(),
         }
     }
@@ -625,6 +695,8 @@ mod tests {
             hub: Hub::Down,
             reported: None,
             coordinator: None,
+            seat: Sits::Panes,
+            app_open: true,
             hub_service: Some("systemctl --user start agent-fleet-hub".into()),
             ..up()
         });
@@ -647,6 +719,8 @@ mod tests {
         let f = Fleet {
             reported: Some(chrono::Duration::minutes(12)),
             coordinator: None,
+            seat: Sits::Panes,
+            app_open: true,
             ..up()
         };
         let report = Report(vec![("Fleet", fleet(&f))]);
@@ -685,5 +759,33 @@ mod tests {
         assert_eq!(lines[2].text, "installed, sign-in not checked: codex, agy");
         let none = programs(&needed, &[("gh", "gone".into())], &[]);
         assert_eq!(marks(&none), [Mark::Good, Mark::Fix, Mark::Fix]);
+    }
+
+    #[test]
+    fn check_says_where_a_moved_coordinator_is() {
+        let said = |seat, id: Option<&str>| {
+            let looked = Fleet {
+                url: "http://127.0.0.1:7710".into(),
+                hub: Hub::Up,
+                hub_is_ours: true,
+                hub_service: None,
+                host_service: None,
+                host: "h".into(),
+                reported: Some(chrono::Duration::seconds(2)),
+                host_ended: false,
+                repos: Vec::new(),
+                served: Vec::new(),
+                coordinator: id.map(str::to_string),
+                seat,
+                app_open: true,
+                findings: Vec::new(),
+            };
+            format!("{:?}", fleet(&looked).last().unwrap())
+        };
+        assert!(said(Sits::Chat, Some("agent:h/s/coordinator")).contains("chat in T3 Code"));
+        assert!(said(Sits::Chat, None).contains("is not listed"));
+        assert!(!said(Sits::Chat, None).contains("agent-fleet setup"));
+        assert!(said(Sits::Moving, None).contains("being moved"));
+        assert!(said(Sits::Unreadable, None).contains("cannot be read"));
     }
 }
