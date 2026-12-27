@@ -1,18 +1,32 @@
 // `/stats` and `/flow` read the hub's whole log. Nothing waits for them, each is asked only while
 // a tab that shows it is open, never twice at once, and no more often than `everyMs`.
 import {useEffect, useState} from 'react';
+import {load, save} from './storage.ts';
 
 const TICK_MS = 3000;
 /** A request that hangs must not keep the next one from being made. */
 const ANSWER_MS = 120_000;
-type Kept = {data: unknown; at: number; readAt: number; isBusy: boolean; isSettled: boolean; error?: string; listeners: Set<() => void>};
+type Kept = {data: unknown; at: number; readAt: number; isBusy: boolean; isSettled: boolean; isOld?: boolean; error?: string; listeners: Set<() => void>};
 const kept = new Map<string, Kept>();
 
-/** The last answer for `path`, or null until the first one lands. */
-export function useAsked<T>(path: string, token: string, everyMs: number, isWanted = true): T | null {
+const storedAs = (path: string) => `agent-fleet-answer ${path}`;
+
+/** The answer a load before left in this browser, and when it was asked for. */
+function stored(path: string): Pick<Kept, 'data' | 'readAt' | 'isOld'> | null {
+  try {
+    const {data, at} = JSON.parse(load(storedAs(path)) ?? '') as {data: unknown; at: number};
+    return {data, readAt: at, isOld: true};
+  } catch {
+    return null;
+  }
+}
+
+/** The last answer for `path`, or null until the first one lands. With `isStored`, a load of the
+ * page starts from the answer the last one had (#2572). */
+export function useAsked<T>(path: string, token: string, everyMs: number, isWanted = true, isStored = false): T | null {
   const key = `${token} ${path}`;
   let entry = kept.get(key);
-  if (!entry) kept.set(key, (entry = {data: null, at: 0, readAt: 0, isBusy: false, isSettled: false, listeners: new Set()}));
+  if (!entry) kept.set(key, (entry = {data: null, at: 0, readAt: 0, isBusy: false, isSettled: false, listeners: new Set(), ...(isStored ? stored(path) : null)}));
   const mine = entry;
   const [, setSeen] = useState(0);
   useEffect(() => {
@@ -27,11 +41,19 @@ export function useAsked<T>(path: string, token: string, everyMs: number, isWant
         const reply = await fetch(path, {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store', signal: AbortSignal.timeout(ANSWER_MS)});
         if (!reply.ok) {
           mine.error = ((await reply.json().catch(() => ({}))) as {error?: string}).error;
+          // A hub that will not give it, not one that is down: what was stored is not its answer.
+          if (isStored && reply.status < 500) {
+            mine.data = null;
+            mine.isOld = false;
+            save(storedAs(path), null);
+          }
           throw new Error();
         }
         const asked = mine.at;
         mine.data = await reply.json();
         mine.readAt = asked;
+        mine.isOld = false;
+        if (isStored) save(storedAs(path), JSON.stringify({data: mine.data, at: asked}));
       } catch {
         // Asked again at the next tick; what was there stays.
         mine.at = 0;
@@ -47,7 +69,7 @@ export function useAsked<T>(path: string, token: string, everyMs: number, isWant
       mine.listeners.delete(redraw);
       clearInterval(timer);
     };
-  }, [mine, path, token, everyMs, isWanted]);
+  }, [mine, path, token, everyMs, isWanted, isStored]);
   return mine.data as T | null;
 }
 
@@ -56,6 +78,12 @@ export const isSettled = (path: string, token: string): boolean => kept.get(`${t
 
 /** When what `useAsked` holds was asked for. */
 export const readAt = (path: string, token: string): number => kept.get(`${token} ${path}`)?.readAt ?? 0;
+
+/** When what `useAsked` holds from a load before was asked for; 0 once the hub has answered. */
+export const oldSince = (path: string, token: string): number => {
+  const entry = kept.get(`${token} ${path}`);
+  return entry?.isOld ? entry.readAt : 0;
+};
 
 /** The hub's words for the last request of `path` it refused. */
 export const askError = (path: string, token: string): string | undefined => kept.get(`${token} ${path}`)?.error;

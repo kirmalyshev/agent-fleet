@@ -360,7 +360,7 @@ test('a hub from before: no card without `/did`, and no waiting rows without the
   }
 });
 
-test('the disk card is not there before the card above it has its answer, and Flow asks for neither', () =>
+test('each card is drawn when its own answer is there, and a reload starts from the last numbers', () =>
   open('#tab=stats&token=good', {}, async tab => {
     let answer = () => {};
     const held = new Promise<void>(done => (answer = done));
@@ -368,14 +368,18 @@ test('the disk card is not there before the card above it has its answer, and Fl
       await held;
       await route.continue();
     });
-    const disk = tab.waitForResponse(reply => reply.url().endsWith('/disk'));
+    await tab.evaluate(() => localStorage.removeItem('agent-fleet-answer /did'));
     await tab.reload();
     await tab.getByText('Reading the log…').waitFor();
-    await (await disk).finished();
-    assert.equal(await card(tab).count(), 0);
+    await card(tab).waitFor();
     answer();
     await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
-    await card(tab).waitFor();
+    await tab.unroute('**/did');
+    await tab.route('**/did', () => {});
+    await tab.reload();
+    await tab.getByRole('heading', {name: 'What the fleet did'}).waitFor();
+    // The other cards may still be old too.
+    await tab.getByText(/^Numbers of .+, reading the new ones…$/).first().waitFor();
   }));
 
 test('a period says its length only once all of it is measured', () =>
