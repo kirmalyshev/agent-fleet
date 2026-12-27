@@ -63,6 +63,7 @@ mod leftovers;
 mod limits;
 mod load_watch;
 mod lock;
+mod mask;
 mod merge;
 mod mux;
 mod orphanpr;
@@ -102,6 +103,7 @@ mod scan_held;
 mod scorecard;
 mod scratch_host;
 mod seat;
+mod seat_move;
 mod service_unit;
 mod setup;
 mod shipped;
@@ -310,6 +312,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         // the bash guard and the wrapped status line run even when the instance directory
         // cannot be made.
         let paths = Paths::from_env(&cli.instance).ok();
+        if let Some(paths) = &paths {
+            seat::hooked(&paths.dir, seat::var);
+        }
         match cmd {
             HookCmd::Bash { grok } => {
                 let mut input = String::new();
@@ -626,6 +631,23 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             cmd: Some(CoordinatorCmd::Tick { .. }),
             ..
         } => return cli::coordinator::tick(&ctx).await,
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Move { to }),
+            ..
+        } => {
+            return match to.as_str() {
+                "t3code" => cli::coordinator_move::into_chat(&ctx).await,
+                _ => cli::coordinator_move::back(&ctx).await,
+            };
+        }
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Forget),
+            ..
+        } => return cli::coordinator::forget(&ctx.paths.dir),
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Claim { word }),
+            ..
+        } => return cli::coordinator_move::claim(&ctx, word).await,
         Cmd::Hub { listen, db, check } => {
             if *check {
                 let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
@@ -834,6 +856,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     hub: ctx.cli.hub.as_deref(),
                     token_file: ctx.cli.token_file.as_deref(),
                 };
+                chat_folder::remember(&fleet);
+                cmdline::note_running_build(&cfg.data_dir);
                 chat_folder::write_if_seated(&cfg.data_dir, &exe, &fleet)
             }) {
                 eprintln!("agent-fleet host: the coordinator's chat folder: {e:#}");
@@ -1472,7 +1496,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
-            f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
+            let listed = state.coordinator().is_some();
+            f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
             f.extend(doctor::free_lead_findings(&lead_watch::offered(
                 &state,
                 crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
@@ -1757,6 +1782,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
         Cmd::Decisions { .. } => return cli::tasks::decisions(&ctx, now).await,
+        Cmd::Said { .. } => return cli::said::said(&ctx).await,
         Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
