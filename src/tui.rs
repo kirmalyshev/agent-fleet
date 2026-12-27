@@ -95,7 +95,6 @@ const TABS: [(Tab, &str); 9] = [
 
 /// An action waiting for `y`.
 enum Pending {
-    Kill(Vec<u32>, String, Option<chrono::DateTime<Utc>>),
     Remove(Removal),
     /// The task, the write, its verb and the attempt the screen showed when it was asked.
     Task(String, Box<Known>, &'static str, Option<String>),
@@ -1080,15 +1079,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             if host != fleet.host() {
                 return app.say(format!("those run on {host}; kill them there"));
             }
-            let mut args = vec!["kill".to_string()];
-            args.extend(pids.iter().map(u32::to_string));
-            app.mode = Mode::Confirm(
-                format!(
-                    "agent-fleet {}? (it checks again and may refuse)",
-                    args.join(" ")
-                ),
-                Pending::Run(args),
-            );
+            app.mode = ask_kill(&pids, "");
         }
         (Tab::Resources, 'L') => command(app, "resource limit "),
         (Tab::Resources, 'U') => {
@@ -1165,17 +1156,17 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             if p.procs.host != fleet.host() {
                 return app.say(format!("those run on {}; kill them there", p.procs.host));
             }
-            let pids = p.procs.pids.clone();
-            let list: Vec<String> = pids.iter().map(u32::to_string).collect();
-            app.mode = Mode::Confirm(
-                format!(
-                    "kill {} ({}) in {}?",
-                    list.join(" "),
-                    p.procs.names.join(", "),
-                    home(&p.procs.path)
-                ),
-                Pending::Kill(pids, p.procs.path.clone(), p.procs.read_at),
+            // Only what a removed folder left; `agent-fleet kill` judges each pid itself (#2714).
+            if !matches!(Path::new(&p.procs.path).try_exists(), Ok(false)) {
+                return app
+                    .say("its folder is still there: K kills only what a removed folder left");
+            }
+            let what = format!(
+                " ({}, in {})",
+                p.procs.names.join(", "),
+                home(&p.procs.path)
             );
+            app.mode = ask_kill(&p.procs.pids, &what);
         }
         (Tab::Worktrees, 'x') => {
             let Some(key) = app.worktree_keys().get(at).cloned() else {
@@ -1217,6 +1208,20 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     }
 }
 
+/// `agent-fleet kill <pids>`, waiting for `y`: the only way the screen ends a process. `what`
+/// follows the command in the question only.
+fn ask_kill(pids: &[u32], what: &str) -> Mode {
+    let mut args = vec!["kill".to_string()];
+    args.extend(pids.iter().map(u32::to_string));
+    Mode::Confirm(
+        format!(
+            "agent-fleet {}{what}? (it checks again and may refuse)",
+            args.join(" ")
+        ),
+        Pending::Run(args),
+    )
+}
+
 /// Opens the command line with `line` typed.
 fn command(app: &mut App, line: &str) {
     app.note = None;
@@ -1250,67 +1255,6 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
             Ok(id) => format!("answered {}: {id}", short(&ask)),
             Err(e) => format!("answer failed: {e:#}"),
         },
-        Pending::Kill(pids, dir, read_at) => {
-            let host = fleet.host();
-            let (state, _) = match fleet.snapshot().await {
-                Ok(x) => x,
-                Err(e) => return format!("kill skipped: no proof state: {e:#}"),
-            };
-            // The scan's own table: cwds come from lsof on macOS, where /proc does not exist.
-            let Some(live) = crate::scan::table_wait().await else {
-                return "kill skipped: process table unreadable".into();
-            };
-            let now = Utc::now();
-            let mut out = Vec::new();
-            for pid in pids {
-                // A pid may have been reused since the scan. Kill only a process whose own
-                // directory is deleted (Linux) and inside `dir`, which is itself gone; never herdr or a
-                // pane's shell. When the same `<host>:<pid>` has an explicit proof record,
-                // that state machine is the permission even though this group record is the
-                // legacy cwd-backed proof; a live keep's cover vetoes either proof.
-                let started = live.0.get(&pid).and_then(|p| p.started);
-                let proof_permits =
-                    crate::doctor::legacy_proof_permits(&state, &host, pid, started, now);
-                let keep_covered = crate::scan::keep_covers(&state, &live, &host, pid, now);
-                let cwd = live.0.get(&pid).and_then(|p| p.cwd.as_deref());
-                // Linux marks a removed cwd; macOS has no such marker, so there the gone `dir`
-                // alone is the proof.
-                let removed =
-                    live.0.get(&pid).is_some_and(|p| p.deleted) || !cfg!(target_os = "linux");
-                let comm = |p: u32| live.0.get(&p).map_or("", |p| p.name.as_str());
-                let ppid = live.0.get(&pid).map_or(0, |p| p.ppid);
-                let terminal = comm(pid) == "herdr" || comm(ppid) == "herdr";
-                // `dir` gone and the cwd inside it, and on Linux the cwd marked deleted.
-                // The attempt bound `agent-fleet kill` applies to this group evidence.
-                let attempt = crate::doctor::proof_attempt(
-                    &crate::doctor::Killable {
-                        dir: Some(dir.clone()),
-                        scan_proof: None,
-                        evidence_at: read_at,
-                    },
-                    started,
-                );
-                let here = proof_permits
-                    && attempt
-                    && !keep_covered
-                    && !terminal
-                    && removed
-                    && !Path::new(&dir).exists()
-                    && cwd.is_some_and(|c| c == dir || c.starts_with(&format!("{dir}/")));
-                if !here {
-                    out.push(format!("{pid} skipped (no longer there)"));
-                    continue;
-                }
-                // SAFETY: kill only sends a signal.
-                let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-                out.push(if rc == 0 {
-                    format!("{pid} sent TERM")
-                } else {
-                    format!("{pid} failed")
-                });
-            }
-            out.join(", ")
-        }
         Pending::Remove(_) => unreachable!("runs between keys"),
     }
 }
@@ -2617,7 +2561,7 @@ fn help(f: &mut Frame) {
         Line::raw(
             "Worktrees     x remove one no agent or spawn holds (.agent-fleet/hook retire, else",
         ),
-        Line::raw("                git worktree remove) · K kill the processes left in it"),
+        Line::raw("                git worktree remove) · K kill what a removed one left running"),
         Line::raw("Tasks         n new (task add) · a assign · d done · u release · x cancel"),
         Line::raw("              b block · B unblock · p dep add · P dep rm"),
         Line::raw("Findings      Enter go to its subject · K kill a hung or orphaned process"),
@@ -3221,6 +3165,52 @@ mod tests {
             Mode::Input(Input::Command, buf) => words(&format!("{buf}{rest}")).unwrap(),
             Mode::Confirm(_, Pending::Run(args)) => args.clone(),
             _ => panic!("no command"),
+        }
+    }
+
+    #[tokio::test]
+    async fn k_on_a_worktree_asks_kill_for_a_gone_folder_only() {
+        let note = |app: &App| app.note.as_ref().unwrap().0.clone();
+        let fleet = Told(Default::default());
+        let there = tempfile::tempdir().unwrap();
+        let gone = there.path().join("gone");
+        let gone_path = gone.to_str().unwrap().to_string();
+        for (path, want) in [(gone.as_path(), Some("kill 41 42")), (there.path(), None)] {
+            let mut app = App::new();
+            app.state.worktree_procs.insert(
+                "h:w".into(),
+                crate::state::Procs {
+                    procs: crate::event::WorktreeProcs {
+                        host: "h".into(),
+                        path: path.to_str().unwrap().into(),
+                        procs: 2,
+                        rss_kb: 1,
+                        cpu_pct: 0,
+                        names: vec!["node".into()],
+                        pids: vec![41, 42],
+                        orphaned: true,
+                        read_at: None,
+                    },
+                    ts: Utc::now(),
+                },
+            );
+            app.tab = Tab::Worktrees;
+            app.tables[Tab::Worktrees as usize].select(Some(0));
+            action(&mut app, 'K', &fleet).await;
+            match want {
+                Some(want) => {
+                    assert_eq!(line(&app, "").join(" "), want);
+                    let Mode::Confirm(ask, _) = &app.mode else {
+                        panic!("no question")
+                    };
+                    let named = format!("agent-fleet {want} (node, in {})?", home(&gone_path));
+                    assert!(ask.starts_with(&named), "{ask}");
+                }
+                None => {
+                    assert!(matches!(app.mode, Mode::Normal), "{}", note(&app));
+                    assert!(note(&app).contains("still there"), "{}", note(&app));
+                }
+            }
         }
     }
 
