@@ -3517,3 +3517,46 @@ fn a_ready_and_a_verdict_on_onedev_are_taken_only_at_the_head_of_now() {
 fn an_agent_retires_with_a_card_it_raised_and_the_person_answered() {
     local_retire(Case::Card);
 }
+
+/// #2674: the tree nobody is up in, with unsaved work: an agent does not delete it.
+#[test]
+fn an_agent_does_not_delete_the_unsaved_work_of_a_tree_nobody_is_in() {
+    let home = tempfile::tempdir().unwrap();
+    let (repo, tree) = (home.path().join("repo"), home.path().join("tree"));
+    std::fs::create_dir(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(done.success(), "{args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "work",
+        tree.to_str().unwrap(),
+    ]);
+    let unsaved = tree.join("unsaved");
+    std::fs::write(&unsaved, "work").unwrap();
+    let out = run(
+        home.path(),
+        &[
+            "retire",
+            "--worktree",
+            tree.to_str().unwrap(),
+            "--decide=delete",
+        ],
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("a person's own command"), "{err}");
+    assert!(unsaved.exists(), "{err}");
+}

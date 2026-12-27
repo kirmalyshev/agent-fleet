@@ -35,6 +35,7 @@ pub(super) const CLAUDE: Program = Program {
         empty: EmptyProof::Box,
         reports_from: Some("2.1.295"),
         box_closed: true,
+        box_hints: false,
         lines: &LINES,
     },
     start: Start {

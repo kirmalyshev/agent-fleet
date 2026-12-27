@@ -29,6 +29,7 @@ mod pane;
 mod programs;
 
 mod routing;
+mod unfinished;
 pub(crate) use routing::HOST_DOWN_AFTER;
 
 pub(crate) use pane::*;
@@ -271,7 +272,7 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State, own:
     // through the prune and the branch delete; a refusal keeps the tree (#120).
     let mut _held = None;
     if let Some(p) = &stale {
-        match crate::retire::hold(checkout, p, "origin/main", false, crate::retire::HOST_WAIT).await
+        match crate::retire::hold(checkout, p, "origin/main", None, crate::retire::HOST_WAIT).await
         {
             Ok(h) => _held = h,
             Err(why) => {
@@ -2273,7 +2274,14 @@ async fn finish_lost(host: &Host, booted: DateTime<Utc>) -> bool {
 pub(crate) async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
     let r = &sp.request;
     let lead = spawned_lead(sp);
-    if let Some(level) = r.level {
+    // A role written since the spawn was asked stands: this may be a pass hours later (#2698).
+    let set_since = host.view().ok().is_some_and(|v| {
+        let role = v.state.roles.get(&r.agent);
+        role.is_some_and(|x| x.since > sp.since)
+    });
+    if let Some(level) = r.level
+        && !set_since
+    {
         host.publish(host.presence(Known::AgentRole(AgentRole {
             agent: r.agent.clone(),
             level: Some(level),
@@ -3335,6 +3343,7 @@ pub(crate) mod tests {
             claude_untrusted: None,
             commit: None,
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -7850,6 +7859,81 @@ profile = "devin"
             "with the work moved, the replaced pane closes: {:?}",
             stub.calls()
         );
+    }
+
+    /// #2698: the host stopped between the ok and `finish_up`; the next pass moves the tasks and
+    /// closes the replaced pane, once, and leaves alone one that got work since.
+    #[tokio::test]
+    async fn a_handoff_nobody_finished_is_finished_by_a_later_pass_once() {
+        // What is true of the old one since the ok, and whether it is still finished.
+        for (since, finished) in [
+            ("nothing", true),
+            ("seen working 20 s after", true),
+            ("seen working 150 s after", false),
+            ("told", false),
+            ("a role set on the successor", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let got = json!({"result": {"agent":
+                {"name": "dv-7", "pane_id": "w9:p1", "workspace_id": "ws9"}}});
+            let (host, stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+            let old = "agent:h/s/dv-7";
+            let mut r = req(None);
+            r.replaces = Some(old.into());
+            r.name = "dv-7-2".into();
+            r.agent = "agent:h/s/dv-7-2".into();
+            let up = |agent: &str| {
+                let up = crate::event::AgentUp {
+                    agent: agent.into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: None,
+                };
+                Envelope::new(host_actor(), "p", Known::AgentUp(up)).into_event()
+            };
+            // Ids are made in order: the old one came up before it was asked to be replaced.
+            let [spawned, spawn_ok] = spawned_old(old);
+            let old_up = up(old);
+            let asked = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r.clone())))
+                .into_event();
+            let mut answered = replacement_answered(&asked, &r);
+            // Long enough ago that the spawn's own finish is not at it.
+            answered.ts = chrono::Utc::now() - chrono::Duration::minutes(3);
+            for e in [spawned, spawn_ok, old_up, asked, answered, up(&r.agent)] {
+                write_replayed(&host, &e).await;
+                host.replica.lock().unwrap().append(&e).unwrap();
+            }
+            if since == "a role set on the successor" {
+                let role = AgentRole {
+                    agent: r.agent.clone(),
+                    level: Some(Level::Implementer),
+                    lead: None,
+                    domain: Some("set-since".into()),
+                };
+                let role = Envelope::new(actor(), "p", Known::AgentRole(role)).into_event();
+                write_replayed(&host, &role).await;
+                host.replica.lock().unwrap().append(&role).unwrap();
+            }
+            let mut state = host.client.state().await.unwrap();
+            let ok = chrono::Utc::now() - chrono::Duration::minutes(3);
+            let seen = |secs| Some(ok + chrono::Duration::seconds(secs));
+            match since {
+                "told" => drop(state.told.insert(old.into(), chrono::Utc::now())),
+                "seen working 20 s after" => state.agents.get_mut(old).unwrap().worked = seen(20),
+                "seen working 150 s after" => state.agents.get_mut(old).unwrap().worked = seen(150),
+                _ => {}
+            }
+            down_once_closed(&host, &stub, old);
+            host.handoffs_left(&state).await;
+            host.handoffs_left(&state).await;
+            let closes = stub.calls().iter().filter(|c| *c == "pane.close").count();
+            assert_eq!(closes, usize::from(finished), "{since}: {:?}", stub.calls());
+            if since == "a role set on the successor" {
+                let now = host.client.state().await.unwrap();
+                assert_eq!(now.roles[&r.agent].domain.as_deref(), Some("set-since"));
+            }
+        }
     }
 
     /// #1223: the replacement keeps the replaced lead's domain, and a down that never folds is

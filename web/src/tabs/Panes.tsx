@@ -1,6 +1,6 @@
 // Panes (#1465, #1714): the coordinator and the leads as tabs, one of their panes under them or up to
 // three split, and the focused agent's question as one line. A phone has a list, and each agent a screen.
-import {Fragment, useEffect, useRef, useState, type ComponentProps} from 'react';
+import {Fragment, useEffect, useLayoutEffect, useRef, useState, type ComponentProps} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {Button} from '@astryxdesign/core/Button';
 import {EmptyState} from '@astryxdesign/core/EmptyState';
@@ -127,39 +127,61 @@ function AgentRow({row, isSelected}: {row: Row; isSelected: boolean}) {
 function Shown({slot, token, split, about, below, isPhone, hasField, stateAt, composerSlot}: {slot: Slot; token: string} & Pick<ComponentProps<typeof PaneTerm>, 'split' | 'about' | 'below' | 'isPhone' | 'hasField' | 'stateAt' | 'composerSlot'>) {
   const {seat, isGone, replaced} = slot;
   const why = isGone ? 'It is down or no longer a lead.' : seat.reason;
+  // What is typed on after the terminal went is for nobody, and works none of the page's keys: the
+  // place keeps the focus until a click or Escape.
+  const place = useRef<HTMLDivElement>(null);
+  const hadFocus = useRef(false);
+  useLayoutEffect(() => {
+    const node = place.current!;
+    if (!hadFocus.current || node.contains(document.activeElement)) return;
+    // Only now can it take the focus: a click on a pane does not give it to the place.
+    node.tabIndex = -1;
+    node.focus();
+  }, [why, seat.agent, seat.life]);
   return (
-    <VStack gap={1} height="100%" style={why ? {overflowY: 'auto'} : undefined}>
-      {replaced && <Text type="supporting">{`Replaced: this was ${shortName(replaced)}.`}</Text>}
-      {why ? (
-        <>
-          {split && (
-            <HStack gap={1} vAlign="center">
-              {split.name}
-              <StackItem size="fill">
-                <HStack gap={1} hAlign="end">
-                  {split.tools}
-                </HStack>
-              </StackItem>
-            </HStack>
-          )}
-          {about}
-          <Text color="secondary">{`No terminal: ${why}`}</Text>
-          {!isGone &&
-            seat.commands?.map(of => (
-              <VStack key={of.command} gap={0.5}>
-                {of.says && <Text>{of.says}</Text>}
-                <CommandBlock of={of} />
-              </VStack>
-            ))}
-          {!isGone && seat.price && <Text color="secondary">{seat.price}</Text>}
-          {below}
-        </>
-      ) : (
-        <div style={{flex: 1, minHeight: 0}}>
-          <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} remote={seat.remote ? seat.host : undefined} split={split} about={about} below={below} isPhone={isPhone} hasField={hasField} isBlocked={seat.state === 'blocked'} stateAt={stateAt} composerSlot={composerSlot} />
-        </div>
-      )}
-    </VStack>
+    <div
+      ref={place}
+      data-keeps-keys=""
+      style={{height: '100%', outline: 'none'}}
+      onFocus={() => (hadFocus.current = true)}
+      onBlur={event => {
+        if (event.currentTarget.contains(event.relatedTarget as Node) || !(event.target as Node).isConnected) return;
+        hadFocus.current = false;
+        event.currentTarget.removeAttribute('tabindex');
+      }}>
+      <VStack gap={1} height="100%" style={why ? {overflowY: 'auto'} : undefined}>
+        {replaced && <Text type="supporting">{`Replaced: this was ${shortName(replaced)}.`}</Text>}
+        {why ? (
+          <>
+            {split && (
+              <HStack gap={1} vAlign="center">
+                {split.name}
+                <StackItem size="fill">
+                  <HStack gap={1} hAlign="end">
+                    {split.tools}
+                  </HStack>
+                </StackItem>
+              </HStack>
+            )}
+            {about}
+            <Text color="secondary">{`No terminal: ${why}`}</Text>
+            {!isGone &&
+              seat.commands?.map(of => (
+                <VStack key={of.command} gap={0.5}>
+                  {of.says && <Text>{of.says}</Text>}
+                  <CommandBlock of={of} />
+                </VStack>
+              ))}
+            {!isGone && seat.price && <Text color="secondary">{seat.price}</Text>}
+            {below}
+          </>
+        ) : (
+          <div style={{flex: 1, minHeight: 0}}>
+            <PaneTerm key={`${seat.agent} ${seat.life}`} agent={seat.agent} token={token} remote={seat.remote ? seat.host : undefined} split={split} about={about} below={below} isPhone={isPhone} hasField={hasField} isBlocked={seat.state === 'blocked'} stateAt={stateAt} composerSlot={composerSlot} />
+          </div>
+        )}
+      </VStack>
+    </div>
   );
 }
 
@@ -195,6 +217,9 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
   // A phone on its list shows nobody.
   const shown = isPhone && asked === null ? undefined : shownOf(slots, asked);
   const shownKey = shown?.key ?? null;
+  // Asked for by its address and not in the list: said, and nobody is opened in its place.
+  // Asked of the list as it is with the last answer, which the slots take a render later.
+  const missing = asked !== null && !shown && !!answer && !shownOf(fill(slots, answer.panes), asked) ? `${shortName(asked)} has no terminal here` : null;
   // No split below 900 px: the focused pane alone, and the others wait for a wider window.
   const canSplit = useMediaQuery('(min-width: 900px)') && !isPhone;
   const [split, setSplit] = useState(keptSplit);
@@ -396,6 +421,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
     return (
       <VStack gap={4} padding={4}>
         <Heading level={1}>Panes</Heading>
+        {missing && <Text>{`${missing}.`}</Text>}
         {needs.length > 0 && (
           <VStack gap={2}>
             <Heading level={5} accessibilityLevel={2} color="secondary">{`Needs you · ${needs.length}`}</Heading>
@@ -577,7 +603,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
         </div>
       )}
       <StackItem size="fill" style={{minHeight: 0}}>
-        {main}
+        {main || (missing && <EmptyState headingLevel={2} title={missing} description="Choose one from the list." />)}
       </StackItem>
     </div>
   );

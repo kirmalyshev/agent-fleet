@@ -32,6 +32,7 @@ pub(super) const PROGRAM: Program = Program {
         empty: EmptyProof::Never,
         reports_from: None,
         box_closed: false,
+        box_hints: false,
         lines: &USUAL,
     },
     start: Start {

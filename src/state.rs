@@ -211,7 +211,7 @@ pub struct State {
     /// most `MAX_REFUSED`.
     #[serde(default)]
     pub refused_panes: Vec<RefusedPane>,
-    /// Each host's latest `watch.reported` per watched thing, by `<host>:<name>`.
+    /// Each host's latest `watch.reported` per watched thing, by `<host>:<repo>:<name>`.
     #[serde(default)]
     pub watches: BTreeMap<String, Watch>,
     /// The standing leads hosts declare (`lead.declared`, #1265), by repository in lower case:
@@ -411,6 +411,9 @@ pub struct State {
     /// Goals by `goal:<slug>` (#2130), ended ones too: a name is used once in the fleet.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub goals: BTreeMap<String, Goal>,
+    /// The placed goals, the first first: one order for the whole hub (#2576).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub goal_order: Vec<Place>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -485,6 +488,9 @@ pub struct Host {
     /// Since when that commit has been behind `origin/main`, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind_since: Option<DateTime<Utc>>,
+    /// The release it holds, as its last `host.health` said (#2003).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<crate::event::HeldRelease>,
     /// Its last `host.health` said it follows `agent-fleet rename` (#711).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renames: bool,
@@ -1165,6 +1171,9 @@ pub struct RefusedPane {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Watch {
     pub host: String,
+    /// The repository whose `[chores.watch]` names it: the report's `project`.
+    #[serde(default)]
+    pub repo: String,
     pub name: String,
     pub ok: bool,
     pub line: String,
@@ -2241,9 +2250,10 @@ impl State {
             // Only the named host's own report counts: another host cannot clear or forge it.
             Known::WatchReported(d) if e.actor.id == format!("host:{}", d.host) => {
                 self.watches.insert(
-                    format!("{}:{}", d.host, d.name),
+                    format!("{}:{}:{}", d.host, e.project, d.name),
                     Watch {
                         host: d.host.clone(),
+                        repo: e.project.clone(),
                         name: d.name.clone(),
                         ok: d.ok,
                         line: d.line.clone(),
@@ -2479,6 +2489,7 @@ impl State {
                         claude_untrusted,
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
+                        held: d.held.clone(),
                         renames: d.renames == Some(true),
                         succeeds: d.succeeds == Some(true),
                         scanned_at: d.scanned_at,
@@ -3018,7 +3029,9 @@ impl State {
             | Known::GoalClosed(_)
             | Known::GoalReopened(_)
             | Known::TaskGoalSet(_)
-            | Known::TaskLooked(_) => self.fold_goals(e, k),
+            | Known::TaskLooked(_)
+            | Known::GoalOrdered(_)
+            | Known::TaskOrdered(_) => self.fold_goals(e, k),
             // Decisions and what was said would grow the state for ever: they are read off the
             // log.
             Known::SaidKept(_)
@@ -3298,6 +3311,7 @@ impl State {
         self.follow_given(e, k);
         self.ci_told(e, k);
         self.mark_finished(k, e.ts);
+        self.tidy_orders();
         // A held trust refusal goes when its host's health stops listing the repository, or
         // its PR is merged or closed (#585).
         let (hosts, prs) = (&self.hosts, &self.pr_states);
@@ -6292,9 +6306,25 @@ mod tests {
         let evs = vec![report("h", false), report("g", true), report("g", false)];
         let s = State::fold(&evs);
         assert_eq!(s.watches.len(), 1, "{:?}", s.watches);
-        assert!(!s.watches["h:n"].ok);
+        assert!(s.watches.values().all(|w| !w.ok));
         let s = State::fold(&[report("h", false), report("h", true)]);
-        assert!(s.watches["h:n"].ok, "the latest own report wins");
+        assert!(
+            s.watches.values().all(|w| w.ok),
+            "the latest own report wins"
+        );
+        // #2714: one name in two repositories is two watches.
+        let in_repo = |repo: &str, ok: bool| {
+            let mut e = report("h", ok);
+            e.project = repo.into();
+            e
+        };
+        let s = State::fold(&[in_repo("o/a", false), in_repo("o/b", true)]);
+        let seen: Vec<_> = s
+            .watches
+            .values()
+            .map(|w| (w.repo.as_str(), w.ok))
+            .collect();
+        assert_eq!(seen, [("o/a", false), ("o/b", true)]);
     }
 
     #[test]
@@ -6935,6 +6965,7 @@ mod tests {
                 Known::HostHealth(Box::new(HostHealth {
                     host: "h".into(),
                     numbers_apart: None,
+                    held: None,
                     disk_free: 1,
                     disk_total: 2,
                     agents: 0,
@@ -7156,6 +7187,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7463,6 +7495,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
@@ -7520,6 +7553,7 @@ mod tests {
                     disk: None,
                     repos: Vec::new(),
                     numbers_apart: None,
+                    held: None,
                     claude_untrusted: None,
                     commit: Some("aaa".into()),
                     behind_since: None,
@@ -7582,6 +7616,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
@@ -7613,6 +7648,7 @@ mod tests {
             claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
+            held: None,
             renames: false,
             succeeds: false,
             scanned_at: None,
@@ -7691,6 +7727,7 @@ mod tests {
                 disk: None,
                 repos: Vec::new(),
                 numbers_apart: None,
+                held: None,
                 claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
@@ -7748,6 +7785,7 @@ mod tests {
         let health = Known::HostHealth(Box::new(HostHealth {
             host: "h1".into(),
             numbers_apart: None,
+            held: None,
             disk_free: 1,
             disk_total: 2,
             agents: 0,

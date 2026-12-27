@@ -34,6 +34,7 @@ pub(super) const DEVIN: Program = Program {
         empty: EmptyProof::Idle,
         reports_from: None,
         box_closed: true,
+        box_hints: false,
         lines: &LINES,
     },
     start: Start {

@@ -693,7 +693,8 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
   useEffect(() => {
     if (!goals) return;
     const held = (id: string) => goals.rows.find(r => r.id === id)?.notAGoal;
-    notGoal.seen(Object.keys(notGoal.get()).map(id => ({id, pending: held(id) && {...held(id), answer: '', approve: false}}) as unknown as Item), askedAt ?? 0);
+    // The hub says that it holds one, not in which words: a press whose reply was lost is that one.
+    notGoal.seen(Object.entries(notGoal.get()).map(([id, mine]) => ({id, pending: held(id) && {...held(id), answer: mine.answer, approve: false}}) as unknown as Item), askedAt ?? 0);
   }, [goals, askedAt]);
   const now = Date.now() + skew;
   const to = route(card);

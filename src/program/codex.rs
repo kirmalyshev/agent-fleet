@@ -37,6 +37,7 @@ pub(super) const CODEX: Program = Program {
         empty: EmptyProof::Idle,
         reports_from: None,
         box_closed: false,
+        box_hints: false,
         lines: &LINES,
     },
     start: Start {
