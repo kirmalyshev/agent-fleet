@@ -291,6 +291,23 @@ suite('inbox', {concurrency: availableParallelism()}, () => {
       assert.equal(hub.item('first').pending?.answer, 'Monthly first — keep it as it is today');
     }));
 
+  test('line 7: a draft in each of two tabs: neither tab wipes the other (#2714)', () =>
+    open(async (page, hub, context) => {
+      const other = await context.newPage();
+      await other.goto(`${hub.url}#inbox`);
+      await card(other, 'third').locator('textarea').waitFor();
+      await startNew(page);
+      await field(page).fill('tidy the release notes');
+      await card(other, 'third').locator('textarea').fill('later');
+      await page.reload();
+      await other.reload();
+      for (const tab of [page, other]) {
+        assert.equal(await card(tab, 'third').locator('textarea').inputValue(), 'later');
+        await startNew(tab);
+        assert.equal(await field(tab).inputValue(), 'tidy the release notes');
+      }
+    }, {isRealClock: true}));
+
   test('line 7: no text asks to wait, and no button signs off on the question (#1964)', () =>
     open(async (page, hub) => {
       assert.equal(await card(page, 'second').getByRole('button', {name: /Approv/}).count(), 0);
