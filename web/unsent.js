@@ -18,9 +18,10 @@
     const kept = key => Object.values(JSON.parse(localStorage.getItem(key) ?? '{}'));
     return (
       typed ||
-      // Words a card holds while its field is away.
+      // A pane's words not confirmed as sent: the page holds them in memory alone.
       !!document.querySelector('[data-unsent]') ||
-      kept('agent-fleet-inbox-cards').some(card => !!(card.draft?.trim() || card.files?.length || card.note)) ||
+      // `base`: a goal's reword, unsent also where its first field was emptied.
+      kept('agent-fleet-inbox-cards').some(card => !!(card.draft?.trim() || card.files?.length || card.note || card.base)) ||
       kept('agent-fleet-inbox-presses').length > 0
     );
   } catch {

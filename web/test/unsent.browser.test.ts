@@ -137,6 +137,31 @@ for (const [press, field] of [['No, keep it…', 'Why not?'], ['Not yet…', 'Wh
       assert.equal(await unsent(page), true);
     }));
 
+test('the words of a reword are unsent, also after its window closes', () =>
+  open(`goals/${CHECKOUT}`, async page => {
+    await page.getByRole('button', {name: 'Change', exact: true}).click();
+    await page.getByRole('menuitem', {name: 'Reword'}).click();
+    // Emptied, with other words changed: no draft text, and still words the hub does not have.
+    await page.getByLabel('How we will know it').fill('At once.');
+    await page.getByLabel('What should be true in the end').fill('');
+    await page.keyboard.press('Escape');
+    await page.getByRole('dialog').waitFor({state: 'detached'});
+    assert.equal(await unsent(page), true);
+  }));
+
+test('what is right, typed under a withdrawn note, is unsent, also after leaving', () => {
+  const note = {id: 'n-one', words: 'words one', project: 'storefront', by: 'agent:studio/acme/checkout-lead', said: 'chat' as const, at: new Date().toISOString(), struck: 's1', canUndo: false};
+  const was = board.goals;
+  board.goals = {...was!, noted: [note], notedAll: 1};
+  return open('goals', async page => {
+    await page.getByRole('button', {name: 'Say what is right'}).click();
+    await page.getByLabel('Tell checkout-lead what is right (if you like)').fill('Only for firms.');
+    await page.evaluate(() => void (location.hash = 'agents'));
+    await page.getByLabel('Tell checkout-lead what is right (if you like)').waitFor({state: 'detached'});
+    assert.equal(await unsent(page), true);
+  }).finally(() => (board.goals = was));
+});
+
 test('a page that is no board cannot say', () =>
   open('', async page => {
     await page.evaluate(() => localStorage.setItem('agent-fleet-inbox-cards', '{'));
