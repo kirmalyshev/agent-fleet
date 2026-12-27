@@ -353,7 +353,9 @@ finished task, and terminal after terminal are refused. A terminal state by the 
 lead chain or the root coordinator closes an orphaned task — and one by the host serving its
 repository, on the same two outcomes; any other progress on one is refused.
 `submitted` on an orphaned task, naming the assignment in `re`, from a host, the last owner's lead
-chain or the root coordinator, takes it back to `queued` (#2576). Two write it, both only for a
+chain or the root coordinator, takes it back to `queued` (#2576). The task still says who held it
+last: the next owner is its successor, and that one, an implementer that delivered too, may take it
+again. Two write it, both only for a
 task that reads `working`, so that one waiting for input keeps saying so. A release by hand (`task
 rm --release`, the terminal screen's release) writes it right after its `task.unassigned`, reason
 `released`. And the host of the root coordinator writes it for a task whose last owner is gone for
