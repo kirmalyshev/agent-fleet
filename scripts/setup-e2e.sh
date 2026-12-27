@@ -311,7 +311,7 @@ said "agent-fleet --instance garden setup --session garden"
 
 # With no `--session` it gets a session of its own name, its board opens too, and every command
 # it is told names it.
-show --instance garden --port "$port2"
+show --instance garden --port "$port2" --agreed work-without-asking
 exits 0
 said "(agent:"
 said "/garden/coordinator)"
@@ -338,7 +338,7 @@ take_away garden
 
 # A fleet with a coordinator up and no record, as one built by hand: it stays in its session.
 port4=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-show --instance shed --session walk --port "$port4"
+show --instance shed --session walk --port "$port4" --agreed work-without-asking
 exits 0
 opens 3
 mv "$data/instances/shed/setup.json" "$t/shed-setup.json"
@@ -367,7 +367,7 @@ for _ in $(seq 100); do
   sleep 0.2
 done
 port3=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-show --instance tea --session spare --port "$port3"
+show --instance tea --session spare --port "$port3" --agreed work-without-asking
 exits 1
 said "the coordinator could not be started: another agent in the herdr session \`spare\` already has the name"
 if grep -qE 'agent_name_taken|has not taken its role' "$t/out"; then echo "setup-e2e: the reason is not in plain words" >&2; exit 1; fi
