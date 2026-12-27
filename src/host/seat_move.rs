@@ -165,20 +165,21 @@ impl super::Host {
                         match crate::rotate::end_left(held).await {
                             Ok(left) => left.iter().for_each(|l| say(data, l)),
                             Err(e) => {
-                                return self
-                                    .no_successor(seat, &format!(
-                                        "the old coordinator left its pane, and its conversation \
-                                         may still run: {e:#}. Look with: claude agents, end what \
-                                         is left of it, then start it with: agent-fleet \
-                                         coordinator claude"
-                                    ))
-                                    .await;
+                                let why = format!(
+                                    "the old coordinator left its pane, and its conversation may \
+                                     still run: {e:#}. To go on: {}",
+                                    seat_move::LOOK_FIRST
+                                );
+                                return self.no_successor(seat, &why).await;
                             }
                         }
                     }
                     if let Some(unseen) = crate::ended::unseen(held) {
                         say(data, unseen);
                     }
+                } else {
+                    // Nothing told its session apart: the pane was the whole proof.
+                    say(data, crate::ended::PANE_ONLY);
                 }
                 let place = place(&seat.at).context("the seat names no chat server")?;
                 if let Some(Notes {
@@ -215,16 +216,16 @@ impl super::Host {
                 *self.moving.home_tries.lock().unwrap() = Tries::default();
                 self.finish(seat).await?;
                 // Taken back after an `/exit`, the old one may leave a moment later.
-                say(
-                    data,
-                    match facts.home_up {
-                        true => "the coordinator is home",
-                        false => {
-                            "the move is taken back, and no coordinator is listed: start it with \
-                             `agent-fleet coordinator claude`"
-                        }
-                    },
-                );
+                match facts.home_up {
+                    true => say(data, "the coordinator is home"),
+                    false => say(
+                        data,
+                        &format!(
+                            "the move is taken back, and no coordinator is listed: {}",
+                            seat_move::LOOK_FIRST
+                        ),
+                    ),
+                }
                 Ok(())
             }
         }
@@ -400,7 +401,10 @@ impl super::Host {
         self.move_to(seat, At::Home)?;
         say(
             &self.cfg.data_dir,
-            &format!("given up, no chat is started: {why}"),
+            &format!(
+                "given up, no chat is started and {}: {why}",
+                seat_move::NO_COORDINATOR
+            ),
         );
         match self.view() {
             Ok(view) => {
@@ -1304,6 +1308,9 @@ mod tests {
                     let log =
                         std::fs::read_to_string(dir.path().join("coordinator-move.log")).unwrap();
                     assert!(log.contains("may still run"), "{log}");
+                    assert!(log.contains(seat_move::NO_COORDINATOR), "{log}");
+                    // No bare start command: the old one may run beside what it starts.
+                    assert!(log.contains("look first with: claude agents"), "{log}");
                 }
                 false => {
                     let Read::Seat(now) = now else {

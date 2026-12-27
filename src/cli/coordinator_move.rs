@@ -170,6 +170,8 @@ pub(crate) async fn into_chat(ctx: &Ctx) -> Result<()> {
                 program()
             )
         }
+        // There is no coordinator to follow into a new pane.
+        Err(e) if e.is::<NoCoordinator>() => {}
         // It went home by itself: in a new pane.
         Err(_) => follow(ctx, &data, from, kind).await,
     }
@@ -203,8 +205,8 @@ pub(crate) async fn back(ctx: &Ctx) -> Result<()> {
             At::Agreed(_) => {
                 if seat_move::noted(&data).is_some_and(|n| n.attempt == seat.attempt && n.asked) {
                     println!(
-                        "The coordinator was asked to /exit. If it still leaves, start it with \
-                         `agent-fleet coordinator claude`."
+                        "The coordinator was asked to /exit. If it still leaves, {}",
+                        seat_move::LOOK_FIRST
                     );
                 }
                 Some(At::Home)
@@ -308,6 +310,19 @@ enum To {
     Home,
 }
 
+/// The move ended and no coordinator runs, in herdr or in a chat: whoever called it must not
+/// say that one stayed.
+#[derive(Debug)]
+pub(crate) struct NoCoordinator;
+
+impl std::fmt::Display for NoCoordinator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the move ended and no coordinator is left: see above")
+    }
+}
+
+impl std::error::Error for NoCoordinator {}
+
 /// How the watch ends, once the seat says the move is over.
 fn over(seat: &Read, to: To) -> Option<Result<()>> {
     let home = matches!(seat, Read::Missing | Read::Seat(Seat { at: At::Home, .. }));
@@ -352,8 +367,15 @@ fn waits_for_claim(seat: &Read) -> bool {
     )
 }
 
+/// Whether the move that began at `from` in the host's log left no coordinator.
+fn left_none(said: &str, from: usize) -> bool {
+    let new = said.get(from..).unwrap_or_default();
+    new.contains(seat_move::NO_COORDINATOR)
+}
+
 /// Prints what the host says until the move ends.
 async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
+    let began_at = printed;
     let began = tokio::time::Instant::now();
     let mut asked: Option<tokio::time::Instant> = None;
     loop {
@@ -368,8 +390,11 @@ async fn watch(data: &Path, mut printed: usize, to: To) -> Result<()> {
         let seat = seat::read(data);
         if let Some(end) = over(&seat, to) {
             // The line that says why may have come after the look above.
-            if let Some(rest) = seat_move::said(data).get(printed..) {
-                print!("{rest}");
+            let rest = seat_move::said(data);
+            let rest = rest.get(printed..).unwrap_or_default();
+            print!("{rest}");
+            if to == To::Chat && left_none(&seat_move::said(data), began_at) {
+                return Err(NoCoordinator.into());
             }
             return end;
         }
@@ -596,6 +621,11 @@ mod tests {
     fn a_watch_ends_well_only_where_it_was_asked_to_go() {
         assert!(over(&Read::Missing, To::Home).unwrap().is_ok());
         assert!(over(&Read::Missing, To::Chat).unwrap().is_err());
+        // Only this move's lines count.
+        let log = format!("earlier: {}\n", seat_move::NO_COORDINATOR);
+        assert!(!left_none(&log, log.len()));
+        let now = format!("{log}given up and {}\n", seat_move::NO_COORDINATOR);
+        assert!(left_none(&now, log.len()));
     }
 
     #[test]
