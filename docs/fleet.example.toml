@@ -63,6 +63,10 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # docker_prune = false           # true: when the disk under Docker's data root is short,
 #                                # prune stopped containers and unused images over a day old
 #                                # (never volumes); machine-wide, local builds are lost
+# docker_untagged = false        # true: remove untagged images BuildKit built that no
+#                                # container uses, seen untagged for 24 h; false: the sweep
+#                                # says once a day how many would go. Set it once every
+#                                # agent-fleet binary on the machine knows the key
 #
 #                                # (a checkout's own .agent-fleet/fleet.toml may also set
 #                                # `clean`: its own cleanup, read as committed on the default branch

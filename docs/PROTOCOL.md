@@ -980,6 +980,12 @@ by the lead after 2 rings and that ring's retransmit wait goes to the root as a 
 (`[unread by the lead, …]`), not a day later.
 The host agent of the recipient's machine types it into the agent as
 
+A host can be up here while its agents belong to another hub, so a tell may come from an agent
+this hub knows nothing of (#2634). `read`, `hook unread` and the ring then name the sender by its
+full id and `(of another hub)`. `tell` to that id is refused, naming the ref of its newest tell:
+the way back is a comment there. `tell <short name>` goes to the agent of this hub, and says so
+when an agent of another hub by that name told the caller.
+
 ```
 [fleet <from>→<to>] <TYPE> <ref>: <text> (ack <id>)
 ```
@@ -1153,9 +1159,10 @@ rotation, which first sends a doorbell left unsent and waits out its turn.
 
 **Claude Code's list of sessions (#2617).** A line typed into it starts another session. While a
 pane shows it (its three headings, each a line of its own, with no prompt or reply of a conversation
-above them; the program's own reader in `src/program/claude.rs`), no tell is typed, held as a box
+above the first; or, at the bottom of the screen, the list's own input box, empty, over a footer
+ending `? for shortcuts`, or any box over a footer beginning `enter to create`), no tell is typed, held as a box
 with text is; the nudge, the rotation's `/exit` and `restart`'s leave the pane alone. No key is
-pressed to leave the list. A list whose headings are off the screen is not recognised.
+pressed to leave the list. A screen that shows neither is not recognised.
 
 A `CARD` tell that expires is closed unrung (`msg.delivered`, `attempts` 0), never dead-lettered;
 if it was never typed, the fold takes its marks back and its cards come with the next one. The
@@ -2533,6 +2540,17 @@ the host re-reads it each minute.
   list, `a_tools_folder`; no file is opened); nothing in it was written for 4 days (the newer of mtime and ctime of everything in it),
   and, when it holds files of its own, for 30 days; no write in it is in the future; no process is in it; and all of
   that could be read. A rename ties the old name's folder to the living agent.
+- Untagged images (#2473), `[sweep] docker_untagged = true` (the machine's fleet.toml;
+  default off), on a host whose daemon is local: a due sweep removes each image of `docker image ls --filter dangling=true` that no container (`ps -a`)
+  uses, that was made over 24 h ago and has been listed at every sweep for 24 h
+  (`docker-untagged.json` in the host's data dir; unreadable, unwritable or a clock that went
+  back: none goes), whose comment is `buildkit.dockerfile.v0` and that has no
+  tag and no digest, with `docker image rm --no-prune` and no `-f`. The other old ones are
+  kept lines with their size. Containers that cannot be read: none goes. Freed is the change of
+  `docker system df`'s image total. Without the key none goes, `docker-untagged.json` is kept
+  all the same, and at most once in 24 h one kept line gives how many would go, the sum of
+  their sizes (`up to`: layers are shared) and the key. Without the key a container, image or
+  record that cannot be read or written makes no line.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
   `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as
@@ -2813,6 +2831,36 @@ machine's `[coordinator] model` when set. Oh My Pi receives the full text as one
 first message as a positional argument, with no Claude settings; `--pane` is refused for it.
 `coordinator rotate` requires the up role holder's reported kind to be `claude`: it never
 replaces a different program with Claude.
+
+**A new session starts only when the old one has ended for good** (#2409). Claude Code can move a
+pane's session to a daemon (`←`, `/background`, "Move to background"), where it goes on under a
+new id, so a pane at its shell, or a gone process, proves nothing. Just before `/exit` rotate keeps
+the pane's process, its start and the session it says it holds (`sessions/<pid>.json` under
+`CLAUDE_CONFIG_DIR`, else `~/.claude`), and afterwards follows the moves from that session in the
+program's records: `daemon/roster.json` (a `slash` worker that names the old transcript) and
+`jobs/<id>/state.json` (`movedFromSessionId`). A session a person started (`--resume`,
+`--fork-session`, `/fork`) is not a move. Nor may any other live session carry the pane's identity
+(its pane in the same server, or `AGENT_FLEET_AGENT`): it writes to the hub as that agent (#2617),
+and Claude Code gives every background session the environment of the pane that started its daemon,
+so it may have been started anywhere. It is named with the `claude stop` a person can type, and
+never ended. A spare worker of the program's daemon that has taken work is such a session, though
+the daemon still calls it spare: it has `jobs/<id>/state.json`, a waiting one has none, and what
+cannot be read is not "waiting". The proof is asked again right before the new session starts. A record that is there and cannot be read is not proof.
+What the program moved on is ended, once at rest, with `claude stop` and then `claude rm` (not for
+a session that may have a worktree, nor where a shell's environment cannot be read), and the
+records are read again. Nothing is ended while a session is in a turn past the exit wait, while
+a shell it started is younger than 10 minutes or still writing, or when a person holds the session
+itself; rotate then fails at once, naming why. A pane that only views a moved session gets no
+`/exit`. What rests on less is said beside the result: a pane whose program showed no record of
+itself, and the quiet shells that were ended or may run on. A rotation whose finishing process
+died before `OldGone` proves nothing: what is told then says to look with `claude agents` first,
+and only then gives the start command. Not yet asked by the move to another multiplexer, `setup --remove` or `restart`.
+
+Before anything is begun, rotate looks at what the pane shows. Claude Code's list of its sessions
+has no input box, and words typed there start a session of its own (#2617): nothing is typed
+there. Rotate refuses, saying so, unless the records prove that the pane's session moved to the
+background: then that session is ended and the list closed, without `/exit`. Else the input box must hold no unsent words (#2566), then
+the record of the old session is kept, then `/exit` is typed.
 
 `[coordinator] cwd` in the machine's fleet.toml (#1828), absolute, is the folder both
 `coordinator` with a program and `coordinator rotate` start the session in; absent, it starts where
