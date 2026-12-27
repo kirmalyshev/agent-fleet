@@ -172,8 +172,10 @@ jobs:
         grep -rq onCreateInputConnection gen/android/app/src/main/java
     # Before the emulator step, whose npm packages could otherwise write into it. The key is the
     # one that was asked for: the build writes more Gradle files.
+    - name: TEMP sizes
+      run: du -sh ~/.gradle/caches/modules-2 ~/.gradle/wrapper; echo ${{ steps.gradle.outputs.cache-primary-key }}
     - name: Keep Gradle's downloads
-      if: github.ref == 'refs/heads/main' && steps.gradle.outputs.cache-hit != 'true'
+      if: steps.gradle.outputs.cache-hit != 'true' # TEMP trial
       timeout-minutes: 3
       continue-on-error: true
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
