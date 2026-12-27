@@ -116,6 +116,8 @@ export function Reword({goal, token, onClose}: {goal: Wording; token: string; on
   const text = typed?.draft ?? opened.text;
   const known = typed?.known ?? opened.known ?? '';
   const why = typed?.why ?? '';
+  // Opened on words typed before: they look like the goal's own unless said.
+  const [isFromBefore] = useState(() => !!cardOf(place).base);
   const press = usePress(token);
   // Who writes a proposed goal's words wants the goal: one press does both.
   const isProposed = goal.phase === 'proposed';
@@ -146,6 +148,7 @@ export function Reword({goal, token, onClose}: {goal: Wording; token: string; on
     <Window title="Reword the goal" onClose={onClose} foot={<><Failed press={press} again={false} /><Foot onClose={cancel} press={press} label={isProposed ? 'Save and accept' : 'Save'} isOff={!text.trim() || (isSame && !isProposed)} onPress={save} /></>}>
       {newer && <Banner status="warning" title={`New words came while you wrote: version ${newer.version}`} description={`“${newer.text}”${newer.known ? ` Reached when: ${newer.known}` : ''}`} />}
       <TextArea label="What should be true in the end" value={text} onChange={draft => change({draft})} rows={3} maxLength={MAX_CHARS.text} />
+      {isFromBefore && typed && <Note>Your words from before, not saved</Note>}
       <TextArea label="How we will know it" value={known} onChange={known => change({known})} rows={3} maxLength={MAX_CHARS.known} />
       <TextArea label="Why (you can leave it empty)" value={why} onChange={why => change({why})} rows={1} maxLength={MAX_CHARS.why} />
       <Note>{`This makes version ${on + 1}${isProposed ? ' and accepts the goal' : ''}. It counts at once${isProposed ? ', and the work goes by these words' : hasLead(goal) ? ', and the lead is told' : ''}. The old words stay in the history.`}</Note>

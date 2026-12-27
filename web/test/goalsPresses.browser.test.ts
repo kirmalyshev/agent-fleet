@@ -288,6 +288,8 @@ const reword = async (tab: Page) => {
   await tab.getByRole('menuitem', {name: 'Reword'}).click();
 };
 const holds = async (tab: Page, label: string) => tab.getByLabel(label).inputValue();
+/** Waits for the hub's answer to have been taken in: the request alone says nothing of it. */
+const forgotten = (tab: Page, words: string) => tab.waitForFunction(words => !localStorage.getItem('agent-fleet-inbox-cards')?.includes(words), words);
 
 test('the words of a reword are there after a reload, until Cancel or a save the hub took (#2724)', () =>
   at(goal, COMPUTER, async (tab, sent) => {
@@ -295,14 +297,18 @@ test('the words of a reword are there after a reload, until Cancel or a save the
     await tab.getByLabel('What should be true in the end').fill('Pay by invoice too.');
     await tab.getByLabel('How we will know it').fill('In under a minute.');
     await tab.getByLabel('Why (you can leave it empty)').fill('Faster');
+    const before = tab.getByText('Your words from before, not saved');
+    assert.equal(await before.count(), 0, 'what is typed now is not from before');
     await tab.reload();
     await reword(tab);
     assert.equal(await holds(tab, 'What should be true in the end'), 'Pay by invoice too.');
     assert.equal(await holds(tab, 'How we will know it'), 'In under a minute.');
     assert.equal(await holds(tab, 'Why (you can leave it empty)'), 'Faster');
     assert.equal(sent.length, 0, 'nothing is sent by itself');
+    await before.waitFor();
     await tab.getByRole('button', {name: 'Cancel'}).click();
     await reword(tab);
+    assert.equal(await before.count(), 0);
     assert.equal(await holds(tab, 'What should be true in the end'), WORDS);
     await tab.getByLabel('How we will know it').fill('At once.');
     await tab.getByRole('button', {name: 'Save'}).click();
@@ -340,6 +346,7 @@ for (const [open, label, send] of [
       await tab.getByRole('button', {name: 'Send to the lead'}).click();
       await until(tab, () => sent.length === 1);
       assert.equal(sent[0].do, send);
+      await forgotten(tab, 'Both stores.');
       await tab.reload();
       await tab.getByRole('button', {name: open}).click();
       assert.equal(await holds(tab, label), '');
@@ -359,6 +366,7 @@ test('what is right, typed under a withdrawn note, is there after a reload (#272
     assert.deepEqual(sent.filter(s => s.do === 'tell'), []);
     await tab.getByRole('button', {name: 'Tell', exact: true}).click();
     await until(tab, () => sent.some(s => s.do === 'tell'));
+    await forgotten(tab, 'Only for firms.');
     await tab.reload();
     await tab.getByRole('button', {name: 'Say what is right'}).waitFor();
   });
