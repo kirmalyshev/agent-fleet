@@ -4124,6 +4124,12 @@ mod tests {
         s.agents
             .insert_away("agent:h/s/x-1".into(), now + chrono::Duration::hours(3));
         assert_eq!(claim(&s, "h", &t, None, now), None, "long before the spawn");
+        let at = now - chrono::Duration::hours(3);
+        s.spawns
+            .insert("p".into(), landed(spawn_of("agent:h/s/x-1", at), at));
+        s.agents
+            .insert_away("agent:h/s/x-1".into(), now - chrono::Duration::hours(1));
+        assert_eq!(claim(&s, "h", &t, None, now), None, "made after its end");
         let s = State::default();
         assert_eq!(
             claim(&s, "h", &t, None, now),

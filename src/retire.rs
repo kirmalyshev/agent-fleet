@@ -2080,6 +2080,8 @@ pub(crate) fn ended_at(
 /// last end of each and after its last spawn's answer, by `LATE_CREATE`'s grace. For an owner
 /// with no end on record the path's `orphaned` is a bound too. `None`: it may be theirs, one of
 /// them is up or due back, or the log has no bound at all. A birth that cannot be read is a why.
+/// The tree's own marker is no record of a path: it lies in the git admin dir of the very tree
+/// that stands there, and each of its writers marks only a tree born while the agent was up.
 pub(crate) fn not_theirs(
     state: &crate::state::State,
     owners: &[String],
@@ -2089,6 +2091,7 @@ pub(crate) fn not_theirs(
     if owners
         .iter()
         .any(|o| state.agents.contains_key(o) || state.agents.returning(o))
+        || crate::scan::marked_agent(wt).is_some_and(|a| owners.contains(&a))
     {
         return None;
     }

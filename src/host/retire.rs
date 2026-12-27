@@ -4458,6 +4458,65 @@ mod tests {
         }
     }
 
+    /// A tree an agent made itself, long after its spawn's answer, its end forgotten: its own
+    /// marker says it is theirs.
+    #[tokio::test]
+    async fn a_marked_tree_made_after_the_spawn_goes_once_its_maker_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let host = dead_host(&root, full_fs).await;
+        let (co, wt) = repo_tree(&root, "own");
+        // Born now, as far as the sweep can tell.
+        let gd = scan::worktree_gitdir(&wt.to_string_lossy()).unwrap();
+        std::fs::remove_file(gd.join("made-long-ago")).unwrap();
+        let agent = "agent:h/s/maker";
+        let req: SpawnRequested = serde_json::from_value(json!({
+            "name": "maker", "agent": agent, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "feat", "profile": "p", "brief": "x", "why": "t",
+        }))
+        .unwrap();
+        let by = || Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let mut ask = Envelope::new(by(), "p", Known::SpawnRequested(Box::new(req)));
+        let answer = Known::SpawnResult(crate::event::SpawnResult {
+            branch: None,
+            agent: agent.into(),
+            ok: true,
+            pane: None,
+            worktree: Some(wt.to_string_lossy().into_owned()),
+            error: None,
+        });
+        let mut answer = Envelope::new(by(), "p", answer).re(&ask.id);
+        let long_ago = chrono::Utc::now() - chrono::Duration::hours(30);
+        (ask.ts, answer.ts) = (long_ago, long_ago);
+        for e in [ask.into_event(), answer.into_event()] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
+        let made = vec![(wt.clone(), co.to_string_lossy().into_owned())];
+        let pass = async || {
+            let mut by_lead = BTreeMap::new();
+            host.retire_dead(&mut by_lead, &made, Duration::ZERO, false, |_: &str| vec![])
+                .await;
+            by_lead
+                .values()
+                .flat_map(|r| r.kept.iter().map(|(_, _, why)| why.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let kept = pass().await;
+        assert!(
+            wt.exists()
+                && kept
+                    .iter()
+                    .any(|w| w.contains("made after its recorded owner")),
+            "no mark: {kept:?}"
+        );
+        std::fs::write(gd.join(scan::SPAWN_MARK), agent).unwrap();
+        let kept = pass().await;
+        assert!(went(&wt, &kept), "its maker's own: {kept:?}");
+    }
+
     #[tokio::test]
     async fn a_lost_agents_clean_tree_waits_a_day_and_then_goes() {
         for (down_h, goes) in [(2, false), (25, true)] {

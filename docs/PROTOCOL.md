@@ -2556,7 +2556,8 @@ the host re-reads it each minute.
 - A record names a path, not the tree that stands there (#2795). A tree made after the last end
   of every agent the records and the marker name for it, and after each one's last spawn answer
   by ten minutes, is none of theirs: the sweep and `retire` leave it, the report saying `made
-  after its recorded owner had ended`. For an agent the log has no end of, the path's
+  after its recorded owner had ended`. A tree whose own marker names one of them is theirs
+  however late it was made. For an agent the log has no end of, the path's
   agentless-since is a bound too; with no bound at all this says nothing. A birth that cannot be
   read keeps the tree. It is the birth of the tree's git admin dir, else the mtime of its
   `commondir`, and no dead tree's clock starts before it. A retire of a gone agent then closes
