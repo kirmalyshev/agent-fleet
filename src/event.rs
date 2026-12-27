@@ -457,6 +457,8 @@ pub enum Known {
     DecisionStruck(DecisionStruck),
     #[serde(rename = "decision.restored")]
     DecisionRestored(DecisionRestored),
+    #[serde(rename = "said.kept")]
+    SaidKept(SaidKept),
 }
 
 // The limits of the texts of goal events, in characters. What they say stays in the state: a lead
@@ -758,6 +760,29 @@ pub struct DecisionStruck {}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DecisionRestored {}
+
+/// Who spoke the words of a `said.kept`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Speaker {
+    /// What a person typed in the agent's pane.
+    Person,
+    /// The agent's answer to it.
+    Agent,
+}
+
+/// Words said in the pane of the agent that writes this (#2509), passwords and tokens masked
+/// before they leave the machine. The hub keeps `text` in a table of its own, so that it can be
+/// forgotten, and stores the event without it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaidKept {
+    pub speaker: Speaker,
+    /// The length of the masked text, in characters.
+    pub chars: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
 
 /// A release gate run began (#1167). Its event id names the run: every `gate.lane` and the
 /// `gate.finished` of that run carry it as `re`.
@@ -3250,6 +3275,7 @@ impl Known {
             Self::AnswerMarked(_) => "answer.marked",
             Self::DecisionNoted(_) => "decision.noted",
             Self::DecisionStruck(_) => "decision.struck",
+            Self::SaidKept(_) => "said.kept",
             Self::DecisionRestored(_) => "decision.restored",
             Self::AgentUp(_) => "agent.up",
             Self::AgentState(_) => "agent.state",
@@ -3448,7 +3474,7 @@ impl Known {
             // What the forge says: only the host asks it.
             Self::TaskRecord(_) => &[Host],
             // A note is an agent's, striking it out the person's: no page shows one as pressed.
-            Self::DecisionNoted(_) => &[Agent],
+            Self::DecisionNoted(_) | Self::SaidKept(_) => &[Agent],
             Self::DecisionStruck(_) | Self::DecisionRestored(_) => &[Human],
             Self::AnswerMarked(_) => &[Agent, Human],
             Self::TaskAssessed(_) => &[Agent, Human],

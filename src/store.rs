@@ -80,6 +80,21 @@ impl Standing {
     }
 }
 
+/// Which of what was said (#2509): all that is given has to match.
+#[derive(Debug, Clone, Default)]
+pub struct Said {
+    pub id: Option<String>,
+    pub agent: Option<String>,
+    /// `2026-01-31`, in UTC.
+    pub day: Option<String>,
+}
+
+/// [`Said`] as SQL over `events e`, its fields bound as `?1` to `?3`.
+const SAID: &str = "e.type = 'said.kept'
+    AND (?1 IS NULL OR e.id = ?1)
+    AND (?2 IS NULL OR json_extract(e.json, '$.actor.id') = ?2)
+    AND (?3 IS NULL OR substr(json_extract(e.json, '$.ts'), 1, 10) = ?3)";
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_as(path, cfg!(test))
@@ -143,7 +158,8 @@ impl Store {
                 at   INTEGER,
                 standing TEXT
             );
-            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS said (id TEXT PRIMARY KEY, text TEXT NOT NULL);",
         )?;
         for (name, ty) in [("at", "INTEGER"), ("standing", "TEXT")] {
             let has: bool = conn.query_row(
@@ -181,6 +197,56 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Appends a `said.kept` and keeps its `text` beside the log (#2509), both or neither.
+    pub fn append_said(&self, e: &Event, text: &str) -> Result<bool> {
+        // Dropped without a commit, it rolls back.
+        let tx = self.conn.unchecked_transaction()?;
+        let new = self.append(e)?;
+        if new {
+            tx.execute(
+                "INSERT INTO said (id, text) VALUES (?1, ?2)",
+                params![e.id, text],
+            )?;
+        }
+        tx.commit()?;
+        Ok(new)
+    }
+
+    /// The `said.kept` events `which` picks, the oldest first, the newest `limit` of them; each
+    /// with its text, `None` when that was forgotten.
+    pub fn said(&self, which: &Said, limit: usize) -> Result<Vec<(Event, Option<String>)>> {
+        let sql = format!(
+            "SELECT e.json, s.text FROM events e LEFT JOIN said s ON s.id = e.id
+             WHERE {SAID} ORDER BY e.seq DESC LIMIT ?4"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![which.id, which.agent, which.day, limit], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (json, text) = row?;
+            out.push((serde_json::from_str(&json)?, text));
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Deletes the texts of what `which` picks, and overwrites them in the file; the events
+    /// stay. Returns how many. A copy of the log made before still has them.
+    pub fn forget_said(&self, which: &Said) -> Result<usize> {
+        self.conn.execute_batch("PRAGMA secure_delete = ON")?;
+        let sql = format!("DELETE FROM said WHERE id IN (SELECT e.id FROM events e WHERE {SAID})");
+        let gone = self
+            .conn
+            .execute(&sql, params![which.id, which.agent, which.day])?;
+        // The pages before the delete are still in the write-ahead log.
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        Ok(gone)
     }
 
     /// `append` for a write that only reached the spool.

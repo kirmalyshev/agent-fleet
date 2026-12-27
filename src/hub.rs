@@ -44,6 +44,7 @@ mod goals;
 mod link;
 mod panes;
 mod phones;
+mod said;
 mod wait;
 
 /// How many recent `POST /events` timings the hub keeps for its percentiles.
@@ -636,6 +637,9 @@ impl Hub {
         }
         self.refuses_start_text(&e)?;
         self.refuses_mark(&e)?;
+        if matches!(e.body, Known::SaidKept(_)) {
+            return self.keep_said(e);
+        }
         if let Some(id) = self.refuses_note(&e)? {
             return Ok(Accepted {
                 id,
@@ -2683,6 +2687,8 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/events", post(post_event).get(get_events))
         .route("/events/stream", get(stream))
         .route("/state", get(get_state))
+        .route("/said", get(said::get_said))
+        .route("/said/forget", post(said::post_forget))
         .route("/stats", get(get_stats))
         .route("/flow", get(get_flow))
         .route("/assess", get(get_assess))

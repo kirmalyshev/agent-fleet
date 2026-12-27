@@ -59,8 +59,11 @@ mod lead_watch;
 mod lean;
 mod leftovers;
 mod limits;
+// Nothing calls it yet: the writer of the kept text does, once every host reads it (#2509).
 mod load_watch;
 mod lock;
+#[allow(dead_code)]
+mod mask;
 mod merge;
 mod mux;
 mod orphanpr;
@@ -1716,6 +1719,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Task { .. } => return cli::tasks::task(&ctx, now).await,
         Cmd::Goal { .. } => return cli::goals::goal(&ctx).await,
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
+        Cmd::Said { .. } => return cli::said::said(&ctx).await,
         Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
