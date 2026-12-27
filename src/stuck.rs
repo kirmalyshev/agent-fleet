@@ -859,6 +859,31 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
     text
 }
 
+/// What stands where the fleet would type.
+pub(crate) enum InBox {
+    /// The program's list of sessions: typed text starts another one.
+    SessionList,
+    /// Text the box holds, its white space left out.
+    Text(String),
+}
+
+/// What on `target`'s screen forbids typing into it, read once, right before; `None` when
+/// nothing does.
+pub(crate) async fn in_box(sock: &Mux, target: &str, kind: &str) -> anyhow::Result<Option<InBox>> {
+    let params = json!({ "target": target, "source": "visible", "format": "ansi",
+        "strip_ansi": false });
+    let got = herdr_call(sock, "agent.read", params).await?;
+    let Some(screen) = got["read"]["text"].as_str() else {
+        anyhow::bail!("no read.text in the reply to agent.read");
+    };
+    use crate::program::screen;
+    if screen::session_list(Some(kind), &screen::plain(screen)) {
+        return Ok(Some(InBox::SessionList));
+    }
+    let text = screen::box_text(kind, screen).filter(|t| !t.is_empty());
+    Ok(text.map(InBox::Text))
+}
+
 /// herdr's `agent.read` of `target`'s visible screen, ANSI stripped; the text is `read.text`.
 pub(crate) async fn read_visible(sock: &Mux, target: &str) -> anyhow::Result<serde_json::Value> {
     herdr_call(

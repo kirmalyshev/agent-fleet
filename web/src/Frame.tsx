@@ -42,12 +42,13 @@ import {BoardKeys} from './BoardKeys.tsx';
 import {Hinted} from './KeyHint.tsx';
 import {keyFor} from './keys.ts';
 import {age, tabCounts} from './board.ts';
+import {hasGoals} from './goals.ts';
 import {useTaskTruth} from './GiveTask.tsx';
 import {HasStart, StartButton, StartNew} from './StartNew.tsx';
 import {folded} from './answers.ts';
 import {isEmptyInbox} from './inbox.ts';
 import {setFilter, useAnswers, useKept} from './inboxStore.ts';
-import {More, TabBar, useGoalsBar, type GoalsBar} from './Phone.tsx';
+import {More, TabBar, useCoordinator, type Coordinator} from './Phone.tsx';
 import {QuestionScreen} from './PhoneInbox.tsx';
 import {useTabScroll} from './scroll.ts';
 import {InboxTab} from './tabs/Inbox.tsx';
@@ -203,11 +204,11 @@ function Body({
   onAppearance,
   startNew,
   version,
-  goals,
+  coordinator,
   children,
 }: {
   tab: Tab;
-  goals: GoalsBar;
+  coordinator: Coordinator;
   /** The card the address names. */
   card: string | null;
   isReady: boolean;
@@ -261,7 +262,7 @@ function Body({
           isMobile ? (
             <>
               {line}
-              {(card === null || goals?.isThere) && <TabBar tab={tab} waiting={waiting} goals={goals} />}
+              {(card === null || coordinator.isThere) && <TabBar tab={tab} waiting={waiting} coordinator={coordinator} />}
             </>
           ) : undefined
         }
@@ -288,7 +289,7 @@ function Body({
         isMobile ? (
           <>
             {line}
-            <TabBar tab={tab} waiting={waiting} goals={goals} />
+            <TabBar tab={tab} waiting={waiting} coordinator={coordinator} />
           </>
         ) : undefined
       }
@@ -338,6 +339,10 @@ export function Frame({
   const goalsAsk = (live.data?.goals?.waiting.length ?? 0) + (live.data?.goals?.fresh.length ?? 0) + (live.data?.goals?.noted.length ?? 0) + (live.data?.goals?.counts.proposed ?? 0) + Number(!!live.data?.goals?.decisionsFailed);
   const isPromptPage =
     tab === 'inbox' && !!live.data && !goalsAsk && isEmptyInbox(live.data.inbox ?? [], Date.now() + live.skew, id => mine[id] !== undefined || cards[id]?.isChanging === true);
+  // As the empty Inbox: the empty Goals list has Start new in the middle, so none in the corner.
+  const goals = live.data?.goals;
+  const isNoGoalPage = tab === 'goals' && (address.card === null || address.card === 'leads') && !!goals && !hasGoals(goals);
+  const hasOwnStart = isPromptPage || isNoGoalPage;
   const {label} = VIEWS[tab];
   // The menu stays as the person left it: one choice for every tab, kept over a reload.
   const [isFolded, setFolded] = useState(() => load(MENU) === 'folded');
@@ -347,7 +352,7 @@ export function Frame({
   };
   // How many wait, in the tab's title and on its icon: seen with another tab in front.
   const waiting = counts.inbox ?? 0;
-  const goalsBar = useGoalsBar(live.data, token, address.card, tab);
+  const coordinator = useCoordinator(live.data, token, address.card, tab);
   useEffect(() => {
     document.title = `${waiting ? `(${waiting}) ` : ''}${label} · agent-fleet board`;
   }, [label, waiting]);
@@ -376,7 +381,7 @@ export function Frame({
             </>
           }>
           <SideNavSection title="Views" isHeaderHidden>
-            {TABS.filter(id => id !== 'more' && (id !== 'goals' || live.data?.goals)).map(id => {
+            {TABS.filter(id => id !== 'more').map(id => {
               const count = counts[id];
               return (
                 <Hinted key={id} label={VIEWS[id].label} of={keyFor('go', id)}>
@@ -397,7 +402,7 @@ export function Frame({
       <BoardKeys board={live.data} views={VIEWS} onAppearance={onAppearance} onSignOut={onSignOut} />
       {/* Keyed, so a change of tab closes its window. */}
       {live.data?.given && <StartNew key={tab} given={live.data.given} isPromptPage={isPromptPage} />}
-      <HasStart.Provider value={!!live.data?.given && !isPromptPage}>
+      <HasStart.Provider value={!!live.data?.given && !hasOwnStart}>
         <Body
           tab={tab}
           // A Tasks address holds filters and an order, not a card to scroll to.
@@ -421,10 +426,10 @@ export function Frame({
           )
         }
         waiting={counts.inbox ?? 0}
-        goals={goalsBar}
+        coordinator={coordinator}
         onAppearance={onAppearance}
         version={calm}
-        startNew={live.data?.given && !isPromptPage && <StartButton />}
+        startNew={live.data?.given && !hasOwnStart && <StartButton />}
         alerts={
           live.data && (
             <>
@@ -434,7 +439,7 @@ export function Frame({
           )
         }>
         {tab === 'more' ? (
-          <More views={VIEWS} counts={counts} status={<LiveStatus live={live} />} onSignOut={onSignOut} goals={goalsBar} />
+          <More views={VIEWS} counts={counts} status={<LiveStatus live={live} />} onSignOut={onSignOut} />
         ) : (
           <VStack gap={6} height={tab === 'panes' ? '100%' : undefined}>
             {/* A tab draws its own header, once there is a board to draw. */}

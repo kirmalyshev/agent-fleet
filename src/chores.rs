@@ -538,13 +538,10 @@ fn next_nudge(from: &Nudge, sight: Option<Sight>, now: DateTime<Utc>) -> (Nudge,
                     None
                 } else {
                     blocked = Some(now);
-                    Some(Act::Blocked(if text.is_empty() {
-                        format!(
-                            "a prompt is still in the input after {ENTER_TRIES} Enters; its text cannot be read"
-                        )
-                    } else {
-                        format!("a prompt is still in the input after {ENTER_TRIES} Enters: {text}")
-                    }))
+                    // Without its words: they may be a person's own, and a tell is logged.
+                    Some(Act::Blocked(format!(
+                        "a prompt is still in the input after {ENTER_TRIES} Enters"
+                    )))
                 };
                 let to = Nudge::Unsent {
                     text,
@@ -728,8 +725,11 @@ pub(crate) async fn nudge(
         let Some(screen) = crate::stuck::screen_of(host, &pane).await else {
             continue;
         };
-        // A selection dialog takes an Enter as an answer: never type into one.
-        if crate::program::screen::dialog_open(&screen) {
+        // A selection dialog takes an Enter as an answer, and a list of sessions takes a line as
+        // a new one (#2617): never type into either.
+        if crate::program::screen::dialog_open(&screen)
+            || crate::program::screen::session_list(a.kind.as_deref(), &screen)
+        {
             continue;
         }
         let n = seen
@@ -755,7 +755,11 @@ pub(crate) async fn nudge(
                     prompt(host, p, t).await
                 }
             }
-            Act::Continue => prompt(host, p, CONTINUE).await,
+            Act::Continue => {
+                let kind = a.kind.as_deref().unwrap_or_default();
+                matches!(crate::stuck::in_box(&host.cfg.mux, p, kind).await, Ok(None))
+                    && prompt(host, p, CONTINUE).await
+            }
             Act::Unhang => {
                 let k = keys(host, p, &["escape"]).await;
                 tokio::time::sleep(Wait::from_millis(400)).await;
@@ -1839,7 +1843,12 @@ mod tests {
             n.step(BOX, &[], t(2)),
             Some(Act::EscResend("fix the login test".into()))
         );
-        assert!(matches!(n.step(BOX, &[], t(3)), Some(Act::Blocked(_))));
+        // #2566: the box's words stay out of the tell.
+        let said = n.step(BOX, &[], t(3));
+        assert!(
+            matches!(&said, Some(Act::Blocked(why)) if !why.contains("login")),
+            "{said:?}"
+        );
         // one BLOCKED per 10 minutes
         assert_eq!(n.step(BOX, &[], t(4)), None);
         assert!(matches!(n.step(BOX, &[], t(14)), Some(Act::Blocked(_))));

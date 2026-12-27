@@ -126,14 +126,15 @@ pub(crate) fn agy_screen(screen: &str) -> Option<AgentState> {
 }
 
 /// agy's box: `>` between two rules, empty or holding what was typed.
-fn typed(ansi: &str) -> Option<bool> {
+fn typed(ansi: &str) -> Option<String> {
     let plain = plain(ansi);
     let lines: Vec<&str> = plain.lines().collect();
     let rule = |l: &str| l.starts_with(&"─".repeat(10));
     let at = (1..lines.len().saturating_sub(1)).rev().find(|&i| {
         lines[i].trim_start().starts_with('>') && rule(lines[i - 1]) && rule(lines[i + 1])
     })?;
-    Some(lines[at].trim() != ">")
+    let text = lines[at].trim().trim_start_matches('>');
+    Some(text.split_whitespace().collect())
 }
 
 fn args(at: &At<'_>) -> Result<Vec<String>> {

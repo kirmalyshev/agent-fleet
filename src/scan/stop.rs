@@ -501,8 +501,9 @@ mod tests {
         use std::os::unix::process::CommandExt;
         let dir = tempfile::tempdir().unwrap();
         let member_file = dir.path().join("member");
+        // The member writes its own pid, after its trap: a TERM before that would end it (#2536).
         let script = format!(
-            "(trap '' TERM; exec sleep 30) & echo $! > {}; exec sleep 30",
+            "sh -c 'trap \"\" TERM; echo $$ > \"$0\"; exec sleep 30' '{}' & exec sleep 30",
             member_file.display()
         );
         let mut c = std::process::Command::new("sh");
@@ -513,12 +514,16 @@ mod tests {
             .stderr(std::process::Stdio::null());
         let mut child = c.spawn().unwrap();
         let pid = child.id();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        let member: u32 = std::fs::read_to_string(&member_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let written = loop {
+            let text = std::fs::read_to_string(&member_file).unwrap_or_default();
+            if text.ends_with('\n') {
+                break text;
+            }
+            assert!(std::time::Instant::now() < until, "the member wrote no pid");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        let member: u32 = written.trim().parse().unwrap();
         let started =
             tokio::task::spawn_blocking(move || Procs::read().0.get(&pid).and_then(|p| p.started))
                 .await
