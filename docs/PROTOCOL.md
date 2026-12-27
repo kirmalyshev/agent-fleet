@@ -4289,7 +4289,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    beside its snapshot, by run and attempt, and only what it last asked for. Jobs not read, and a
    list of 50 with no green run, are said: by the tick on stderr, by the merge in its output.
    The refusal names the jobs waited for. While it is red only a PR whose body has a line `Fixes-main: <failed sha>` merges, or one that no
-   red workflow concerns (#2254): the workflow file of that name on the base has `paths` on both `push` and
+   red workflow concerns (#2254), or a red that can never turn green (#2628): its workflow file is not in
+   `.github/workflows` on the base, the last commit that touched it is newer than the newest failed one, and no
+   workflow of the red's name is there; no answer, an error or a workflow only disabled keeps the hold, and the merge
+   says by which commit it passes. For #2254: the workflow file of that name on the base has `paths` on both `push` and
    `pull_request`, and neither matches a file of `base...head` (both names of a rename). Anything not known holds:
    no filter, `paths-ignore`, a pattern other than a literal or `dir/**`, an unreadable or doubled file, no file or 300
    and more listed, a change under `.github/`. The merge says each red it goes past. A refusal names a newer

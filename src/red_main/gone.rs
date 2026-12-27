@@ -122,7 +122,10 @@ async fn of(bin: &str, repo: &str, branch: &str, id: u64, cache: &Cache) -> Resu
     };
     let file = path.strip_prefix(FOLDER).and_then(|p| p.strip_prefix('/'));
     let missing = match file {
-        Some(file) => !in_folder(bin, repo, branch, file).await?,
+        Some(file) => !in_folder(bin, repo, branch)
+            .await?
+            .iter()
+            .any(|n| n == file),
         None => false,
     };
     if state == "deleted" || missing {
@@ -140,17 +143,53 @@ async fn of(bin: &str, repo: &str, branch: &str, id: u64, cache: &Cache) -> Resu
     })
 }
 
-/// Whether the branch head has `name` in [`FOLDER`].
-async fn in_folder(bin: &str, repo: &str, branch: &str, name: &str) -> Result<bool> {
+/// The names in [`FOLDER`] at the branch head.
+async fn in_folder(bin: &str, repo: &str, branch: &str) -> Result<Vec<String>> {
     match forge::names_in(bin, repo, branch, FOLDER).await {
-        Ok(names) => Ok(names.iter().any(|n| n == name)),
+        Ok(names) => Ok(names),
         // No folder at all, if the token can list the repository's files.
         Err(e) if not_found(&e) => {
             forge::names_in(bin, repo, branch, "").await?;
-            Ok(false)
+            Ok(Vec::new())
         }
         Err(e) => Err(e),
     }
+}
+
+/// The commit that removed the workflow of `red`, where that ends its hold on merges (#2628):
+/// its file is not on the branch, that commit is newer than the newest failed one, and no
+/// workflow of the red's name is there. `None` or an Err: it holds as before.
+pub(super) async fn removed_after(
+    bin: &str,
+    repo: &str,
+    branch: &str,
+    red: &super::Red,
+) -> Result<Option<String>> {
+    if red.workflow_id == 0 {
+        return Ok(None);
+    }
+    let (_, path) = forge::workflow(bin, repo, red.workflow_id).await?;
+    let Some(file) = path.strip_prefix(FOLDER).and_then(|p| p.strip_prefix('/')) else {
+        return Ok(None);
+    };
+    let names = in_folder(bin, repo, branch).await?;
+    if names.iter().any(|n| n == file) {
+        return Ok(None);
+    }
+    let yaml = |n: &&String| n.ends_with(".yml") || n.ends_with(".yaml");
+    for other in names.iter().filter(yaml) {
+        let text = super::workflow_file(bin, repo, branch, other).await?;
+        let name = super::filters::read(&text).0;
+        // A name in a block is not read here: it could be this one.
+        if name.is_some_and(|n| n == red.workflow || n.starts_with(['>', '|'])) {
+            return Ok(None);
+        }
+    }
+    let Some(by) = forge::last_commit_of(bin, repo, branch, &path).await? else {
+        return Ok(None);
+    };
+    let failed = &red.failed[0];
+    Ok((by != *failed && super::contains(bin, repo, &by, failed).await?).then_some(by))
 }
 
 /// The last commit of the branch that touched `path`, which is not there now: the one that
@@ -239,6 +278,9 @@ pub fn rings(
             if heard && !told(s, spooled, to, &reference, &[&mark]) {
                 let still = match what {
                     What::Stopped { .. } | What::Again { .. } => "",
+                    What::Removed { .. } if *holds => {
+                        "; `agent-fleet merge` lets it pass only where the removal is newer than the failure"
+                    }
                     _ if *holds => "; `agent-fleet merge` still holds for it, as before",
                     _ => "",
                 };
@@ -270,10 +312,13 @@ mod tests {
             &gh,
             &format!(
                 r#"#!/bin/sh
+[ "$2" != -H ] || shift 2
 case "$2" in
   repos/o/r) f=repo ;;
   */actions/workflows/*) f=workflow ;;
+  */contents/.github/workflows/*) f=file ;;
   */contents/.github/workflows*) f=folder ;;
+  */compare/*) f=compare ;;
   */contents\?*) f=root ;;
   */commits\?*) f=commits; echo . >> {at}/asked_commits ;;
 esac
@@ -370,6 +415,75 @@ esac
         ];
         for (case, answers) in cases {
             assert!(found(answers).await.is_err(), "{case}");
+        }
+    }
+
+    /// What `holding` says of a red of `weekly`, its file gone unless `answers` says otherwise.
+    async fn holds(answers: &[(&str, &str)]) -> (usize, Vec<String>) {
+        let active = workflow("active");
+        let mut all = vec![
+            ("workflow", active.as_str()),
+            ("folder", "ci.yml\n"),
+            ("file", "name: ci\n"),
+            ("commits", "0123456789\n"),
+            ("compare", "ahead\n"),
+        ];
+        for (name, says) in answers {
+            all.retain(|(n, _)| n != name);
+            all.push((name, says));
+        }
+        let (_dir, gh) = gh(&all);
+        let red = super::super::Red {
+            workflow: "weekly".into(),
+            workflow_id: 7,
+            green: None,
+            failed: vec!["abcdef0123".into()],
+            run: 5,
+            jobs: Vec::new(),
+            waiting: None,
+            unsure: None,
+        };
+        let (holds, said) = super::super::holding(&gh, "o/r", "main", "fff", &[red]).await;
+        (holds.len(), said)
+    }
+
+    #[tokio::test]
+    async fn a_workflow_removed_after_it_failed_holds_no_merge_and_says_by_which_commit() {
+        let (held, said) = holds(&[]).await;
+        assert_eq!(held, 0, "{said:?}");
+        assert_eq!(
+            said,
+            [
+                "goes past the red weekly (run 5): 01234567 removed its workflow file, after the failed abcdef01, and no workflow of that name is on main"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_other_answer_keeps_the_hold() {
+        let server = "!gh: Server Error (HTTP 500)";
+        let off = workflow("disabled_manually");
+        let cases: [(&str, &[(&str, &str)]); 11] = [
+            ("removed before the red run", &[("compare", "behind\n")]),
+            ("removed on a side branch", &[("compare", "diverged\n")]),
+            (
+                "removed by the failed commit",
+                &[("commits", "abcdef0123\n")],
+            ),
+            ("renamed, the name kept", &[("file", "name: weekly\n")]),
+            (
+                "disabled by hand, its file there",
+                &[("workflow", &off), ("folder", "weekly.yml\n")],
+            ),
+            ("no workflow answer", &[("workflow", server)]),
+            ("no folder answer", &[("folder", server)]),
+            ("no file answer", &[("file", server)]),
+            ("no commit answer", &[("commits", server)]),
+            ("no comparison", &[("compare", server)]),
+            ("no commit found", &[("commits", "")]),
+        ];
+        for (case, answers) in cases {
+            assert_eq!(holds(answers).await.0, 1, "{case}");
         }
     }
 
