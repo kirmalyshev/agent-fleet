@@ -358,10 +358,10 @@ async fn listing(ctx: &Ctx, limit: Duration) -> &'static str {
         if let Ok((state, _)) = ctx.snapshot_state().await
             && state.coordinator_in(crate::mux::SEAT_PANE)
         {
-            return "Done: the coordinator is listed in its chat.";
+            return "Done: the coordinator is in its chat, and the fleet lists it.";
         }
         if began.elapsed() >= limit {
-            return "It sits in the chat and will be listed soon: `agent-fleet ps` shows it.";
+            return "The coordinator sits in the chat; the fleet lists it within a minute: agent-fleet ps";
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
