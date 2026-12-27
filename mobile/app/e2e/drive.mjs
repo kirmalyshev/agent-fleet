@@ -33,12 +33,24 @@ const onScreen = id => until(`return location.hostname !== '127.0.0.1' && docume
 const onBoard = (what = 'the board never came', timeout) => until(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox')`, what, timeout);
 const said = text => until(`return ['said', 'wait-why'].some(id => document.getElementById(id)?.textContent.includes(${JSON.stringify(text)}))`, `never said: ${text}`);
 const click = selector => page(`document.querySelector(${JSON.stringify(selector)}).click()`);
+// The whole screen, the app's own views too, for a person to look at.
+const picture = async name => {
+  await driver.switchContext('NATIVE_APP');
+  try {
+    await driver.saveScreenshot(`${out}/pic-${name}.png`);
+  } finally {
+    await inWeb();
+  }
+};
 // The strip above the board, which is the app's own view: the hub's name, and the way to the list.
 const STRIP = isIos ? '-ios predicate string:label BEGINSWITH "demo-"' : 'android=new UiSelector().className("android.widget.TextView").textStartsWith("demo-")';
 const toHubs = async () => {
   await driver.switchContext('NATIVE_APP');
   try {
-    await (await driver.$(STRIP)).click();
+    const strip = await driver.$(STRIP);
+    // It is away while one types, and comes back after.
+    await strip.waitForDisplayed({timeout: 20000});
+    await strip.click();
   } finally {
     await inWeb();
   }
@@ -219,6 +231,8 @@ await step('05-both-are-there-after-a-restart', async () => {
   await restart();
   await onBoard('the hub open last did not open');
   await toHubs();
+  await sleep(4000);
+  await picture('list');
   const names = await listed();
   assert.deepEqual(names.map(n => n.split(' ')[0]), ['demo-a', 'demo-b']);
 });
@@ -267,6 +281,7 @@ await step('06-a-hub-that-is-away-comes-back-by-itself', async () => {
     await restart();
     await until(`return document.getElementById('wait-address')?.textContent.includes('open last time') && !!document.querySelector('#others li')`, 'no waiting screen at the start');
     await said('could not be reached');
+    await picture('start-with-the-last-hub-away');
   } finally {
     hubs('start', 'a');
   }
@@ -282,6 +297,7 @@ await step('06b-the-open-hub-away-waits-and-goes-back-to-the-kept-board', async 
   try {
     await click('#back');
     await until(`return document.getElementById('wait-title')?.textContent === 'demo-a is not answering' && !!document.querySelector('#others li')`, 'no waiting screen');
+    await picture('waiting');
   } finally {
     hubs('start', 'a');
   }
@@ -298,6 +314,29 @@ await step('06c-a-lost-port-reopens-from-the-list', async () => {
   await click('#back');
   await until(`return location.hostname === '127.0.0.1' && location.origin !== ${JSON.stringify(origin)} && document.body.innerText.includes('Inbox')`, 'the board did not come back on a new port');
 });
+await step('06d-words-in-the-page-alone-are-asked-about-over-the-board', async () => {
+  // A field no storage follows, as a hub of another version may have.
+  await page(`const field = document.createElement('textarea'); field.id = 'kept-nowhere'; field.value = 'Kept nowhere'; document.body.append(field)`);
+  const press = async button => {
+    await driver.switchContext('NATIVE_APP');
+    try {
+      await (await driver.$(STRIP)).click();
+      const words = await driver.$(isIos ? '-ios predicate string:label CONTAINS "Unsent words on this page will be lost"' : 'android=new UiSelector().textContains("Unsent words on this page will be lost")');
+      await words.waitForDisplayed({timeout: 20000});
+      await driver.saveScreenshot(`${out}/pic-question-over-the-board.png`);
+      await (await driver.$(isIos ? `~${button}` : `android=new UiSelector().textMatches("(?i)${button}")`)).click();
+    } finally {
+      await inWeb();
+    }
+  };
+  await press('Stay');
+  await sleep(1000);
+  assert.ok(await page(`return location.hostname === '127.0.0.1' && !!document.getElementById('kept-nowhere')`), 'Stay left the board');
+  await press('Go');
+  await onScreen('home');
+  await click('#back');
+  await onBoard();
+});
 await step('07-after-the-background', async () => {
   await driver.switchContext('NATIVE_APP');
   await driver.execute('mobile: backgroundApp', {seconds: 30});
@@ -308,6 +347,9 @@ await step('07-after-the-background', async () => {
   assert.equal(status, 200);
 });
 await step('08-a-removed-phone-is-told', async () => {
+  // Words for step 09 to be asked about, kept by the board.
+  await (await driver.$('textarea')).setValue('Not sent yet');
+  await page('document.activeElement.blur()');
   hubs('remove', 'a', 'e2e');
   await toHubs();
   await openHub('demo-a');
@@ -321,6 +363,7 @@ await step('09-a-lost-port-comes-back-after-the-background', async () => {
   // Hub a's kept board holds words: asked before they go.
   await onScreen('ask');
   assert.match(await page(`return document.getElementById('ask-words').textContent`), /^Unsent words on demo-a will be lost/);
+  await picture('question-before-another-hub');
   await click('#switch');
   await onBoard();
   const before = await page('return location.origin');
