@@ -33,7 +33,8 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
 - **Pairing**: scan the QR code (`tauri-plugin-barcode-scanner`) or paste the link. The hub's name
   and address are shown before anything is sent: a link from a stranger pairs with a stranger's hub.
 - **The board**: the hub's own page in the app's one web view, through one `Forwarder` at a time,
-  with a "Hubs" button the app puts on it. A hub that is away is tried again by itself.
+  under a strip with the hub's name, which is the app's own view and which a press turns into the
+  list of hubs. A hub that is away is tried again by itself.
 - **The hub's page gets nothing.** The one capability (`capabilities/local.json`) is for the app's
   own page, so Tauri refuses a remote page every command (`src/tests.rs`). The web view stays on
   the forwarder's origin and reaches the app's page only when the app asks (`src/nav.rs`).

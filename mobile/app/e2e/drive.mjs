@@ -33,8 +33,15 @@ const onScreen = id => until(`return location.hostname !== '127.0.0.1' && docume
 const onBoard = (what = 'the board never came', timeout) => until(`return location.hostname === '127.0.0.1' && document.body.innerText.includes('Inbox')`, what, timeout);
 const said = text => until(`return ['said', 'wait-why'].some(id => document.getElementById(id)?.textContent.includes(${JSON.stringify(text)}))`, `never said: ${text}`);
 const click = selector => page(`document.querySelector(${JSON.stringify(selector)}).click()`);
+// The strip above the board, which is the app's own view: the hub's name, and the way to the list.
+const STRIP = isIos ? '-ios predicate string:label BEGINSWITH "demo-"' : 'android=new UiSelector().className("android.widget.TextView").textStartsWith("demo-")';
 const toHubs = async () => {
-  await click('button[aria-label="Hubs"]');
+  await driver.switchContext('NATIVE_APP');
+  try {
+    await (await driver.$(STRIP)).click();
+  } finally {
+    await inWeb();
+  }
   await onScreen('home');
 };
 const listed = () => page(`return [...document.querySelectorAll('#list li button:first-child')].map(b => b.textContent)`);
@@ -119,6 +126,67 @@ if (isIos)
       await inWeb();
     }
   });
+await step('01c-the-name-is-the-apps-own-strip-above-the-page', async () => {
+  await driver.switchContext('NATIVE_APP');
+  try {
+    // The whole screen: a picture taken in the page's context has no strip in it.
+    await driver.saveScreenshot(`${out}/01c-strip-native.png`);
+    const rect = async el => ({...(await el.getLocation()), ...(await el.getSize())});
+    const strip = await driver.$(STRIP);
+    // A web view is in the tree twice: the view, and inside it the page. Ours is the outer one, the
+    // one the app lays out, so the larger; in a tie the first in the tree, which holds the other.
+    let rects = [];
+    const view = async () => {
+      rects = [];
+      for (const el of await driver.$$(isIos ? '-ios class chain:**/XCUIElementTypeWebView' : 'android.webkit.WebView')) rects.push(await rect(el));
+      assert.ok(rects.length, 'no web view');
+      return rects.reduce((a, b) => (b.width * b.height > a.width * a.height ? b : a));
+    };
+    const seen = async () => `strip ${JSON.stringify(await rect(strip).catch(() => 'gone'))}, web views ${JSON.stringify(rects)}`;
+    const {y: top, height: high} = await rect(strip);
+    // iOS counts in points; Android in pixels, `density / 160` of them to one.
+    const point = isIos ? 1 : Number(execFileSync('adb', ['shell', 'wm', 'density'], {encoding: 'utf8'}).match(/\d+(?=\s*$)/)[0]) / 160;
+    const at = (await view()).y;
+    const said = await seen();
+    console.log(said);
+    assert.ok(Math.abs(high / point - 32) <= 1, `the strip is ${high / point} high: ${said}`);
+    assert.ok(Math.abs(at - (top + high)) <= 1, `the page begins at ${at}, the strip ends at ${top + high}: ${said}`);
+    // Where the app has the page, and whether it shows the strip. Android: from the app's own view
+    // tree, because Appium keeps a web view's old bounds while the keyboard changes them (its rects
+    // stayed 2125 high over a page 1392 high).
+    let dumped = '';
+    const layout = async () => {
+      if (isIos) return {strip: await strip.isDisplayed().catch(() => false), page: (await view()).y};
+      const lines = execFileSync('adb', ['shell', 'dumpsys', 'activity', 'top'], {encoding: 'utf8'}).split('\n');
+      const i = lines.findLastIndex(line => line.includes('.RustWebView{'));
+      assert.ok(i >= 0, 'no web view in the view tree');
+      // `Class{hash V......... ........ left,top-right,bottom ...}`; the strip is the view after the page's.
+      const [web, label] = [lines[i], lines[i + 1]].map(line => line.match(/\{\S+ (\S)\S* \S+ -?\d+,(-?\d+)-/));
+      dumped = `${lines[i].trim()} | ${lines[i + 1].trim()}`;
+      return {strip: label[1] === 'V', page: Number(web[2])};
+    };
+    const is = async (shown, y) => {
+      const now = await layout();
+      return now.strip === shown && Math.abs(now.page - y) <= 1;
+    };
+    assert.ok(await is(true, top + high), `before typing: ${dumped || (await seen())}`);
+    console.log(dumped);
+    // While one types: no strip, and the page where the strip was.
+    const [field] = await driver.$$(isIos ? '-ios class chain:**/XCUIElementTypeTextView' : 'android.widget.EditText');
+    assert.ok(field, `no field: ${said}`);
+    await field.click();
+    await driver.waitUntil(() => driver.isKeyboardShown(), {timeout: 20000, timeoutMsg: 'no keyboard'});
+    await driver.waitUntil(() => is(false, top), {timeout: 10000}).catch(async () => assert.fail(`the strip stayed with the keyboard up: ${dumped || (await seen())}`));
+    await driver.saveScreenshot(`${out}/01c-keyboard-up.png`);
+    await inWeb();
+    await page('document.activeElement.blur()');
+    await driver.switchContext('NATIVE_APP');
+    await driver.waitUntil(() => is(true, top + high), {timeout: 10000}).catch(async () => assert.fail(`the strip did not come back: ${dumped || (await seen())}`));
+    return said;
+  } finally {
+    await inWeb();
+  }
+});
 await step('02-the-hubs-page-may-call-nothing', async () => {
   for (const command of ['hubs', 'open', 'forget', 'start_over', 'plugin:barcode-scanner|scan', 'plugin:event|listen']) {
     const got = await awaited(`return await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, {id: 'x'}).then(() => 'allowed', e => 'refused: ' + e);`);

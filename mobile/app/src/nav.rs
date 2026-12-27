@@ -3,15 +3,9 @@
 
 use url::Url;
 
-/// The path on the forwarder's origin that means "show my hubs": the button the app puts on the
-/// board goes there. Nothing is loaded from it.
-pub const HUBS_PATH: &str = "/__app/hubs";
-
 #[derive(Debug, PartialEq, Eq)]
 pub enum Nav {
     Go,
-    /// Do not go there; show the app's list of hubs.
-    ShowHubs,
     Refuse,
 }
 
@@ -31,13 +25,7 @@ pub fn judge(url: &Url, wants_app_page: bool, hub: Option<&str>) -> Nav {
         return if wants_app_page { Nav::Go } else { Nav::Refuse };
     }
     match hub {
-        Some(hub) if url.origin().ascii_serialization() == hub => {
-            if url.path() == HUBS_PATH {
-                Nav::ShowHubs
-            } else {
-                Nav::Go
-            }
-        }
+        Some(hub) if url.origin().ascii_serialization() == hub => Nav::Go,
         _ => Nav::Refuse,
     }
 }
@@ -77,8 +65,6 @@ mod tests {
         ] {
             assert_eq!(to(url, false), Nav::Refuse, "{url}");
         }
-        assert_eq!(to("http://127.0.0.1:5000/__app/hubs", false), Nav::ShowHubs);
-        assert_eq!(to("http://127.0.0.1:5001/__app/hubs", false), Nav::Refuse);
     }
 
     #[test]

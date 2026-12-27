@@ -206,12 +206,18 @@ async fn back<R: Runtime>(
     let Some(at) = lock(&app.way).back(turn) else {
         return Ok("no");
     };
+    let name = hubs
+        .list()?
+        .into_iter()
+        .find(|hub| hub.id == id)
+        .map(|hub| hub.name.unwrap_or(hub.address));
     let gone = Url::parse(&at).ok().map(|at| window.navigate(at));
     if !matches!(gone, Some(Ok(()))) {
         let mut way = lock(&app.way);
         way.leave(None);
         return Err(Trouble::new("other", "the board did not open"));
     }
+    show_hub(&window, name.as_deref());
     Ok("went")
 }
 
@@ -365,6 +371,11 @@ async fn open<R: Runtime>(
     };
     // The rule of the launch secret (mobile/README.md): the old page is gone, then its port,
     // then what the web view keeps, and only then is there a new secret.
+    let name = hubs
+        .list()?
+        .into_iter()
+        .find(|hub| hub.id == id)
+        .map(|hub| hub.name.unwrap_or(hub.address));
     let make = async {
         clear(&window).await?;
         let forwarder = match hubs.forward(&id).await {
@@ -383,6 +394,7 @@ async fn open<R: Runtime>(
         let launch = Url::parse(&open.forwarder.launch_url()).map_err(|_| failed())?;
         window.navigate(launch).map_err(|_| failed())?;
         *lock(shown) = Some(open.id.clone());
+        show_hub(&window, name.as_deref());
         Ok(())
     };
     let stale = Trouble::new("stale", "another call took over");
@@ -430,24 +442,145 @@ fn clear_web_data<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Puts the strip with the hub's name above the board, or takes it away for `None`. The strip is
+/// the system's own view beside the web view: no page draws over it or changes it.
+#[cfg(target_os = "android")]
+fn show_hub<R: Runtime>(window: &WebviewWindow<R>, name: Option<&str>) {
+    let name = name.map(str::to_owned);
+    let _ = window.with_webview(move |webview| {
+        webview.jni_handle().exec(move |env, activity, _| {
+            let shown = (|| -> jni::errors::Result<()> {
+                let text = match &name {
+                    Some(name) => jni::objects::JObject::from(env.new_string(name)?),
+                    None => jni::objects::JObject::null(),
+                };
+                env.call_method(
+                    activity,
+                    "showHub",
+                    "(Ljava/lang/String;)V",
+                    &[(&text).into()],
+                )?;
+                Ok(())
+            })();
+            if shown.is_err() {
+                let _ = env.exception_clear();
+            }
+        });
+    });
+}
+
+#[cfg(target_os = "ios")]
+const STRIP_HIGH: f64 = 32.0;
+
+/// The strip of this app's one window. Set and read on the main thread.
+#[cfg(target_os = "ios")]
+#[derive(Clone, Copy)]
+struct Strip {
+    /// The UIButton and its height constraint, both held by the view hierarchy.
+    label: *mut objc2::runtime::AnyObject,
+    height: *mut objc2::runtime::AnyObject,
+    named: bool,
+    /// While one types the strip goes: every line counts.
+    keyboard: bool,
+}
+
+#[cfg(target_os = "ios")]
+thread_local! {
+    static STRIP: std::cell::Cell<Option<Strip>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(target_os = "ios")]
+fn change_strip(change: impl FnOnce(&mut Strip)) {
+    use objc2::msg_send;
+
+    let Some(mut strip) = STRIP.get() else {
+        return;
+    };
+    change(&mut strip);
+    STRIP.set(Some(strip));
+    let shown = strip.named && !strip.keyboard;
+    // SAFETY: the pointers are the live views of `Strip`, used on the main thread.
+    unsafe {
+        let _: () = msg_send![strip.label, setHidden: !shown];
+        let _: () = msg_send![strip.height, setConstant: if shown { STRIP_HIGH } else { 0.0 }];
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn show_hub<R: Runtime>(window: &WebviewWindow<R>, name: Option<&str>) {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    let name = name.and_then(|name| std::ffi::CString::new(format!("{name} ▾")).ok());
+    // For the main thread, where `with_webview` runs.
+    let _ = window.with_webview(move |_| {
+        if let (Some(name), Some(strip)) = (&name, STRIP.get()) {
+            // SAFETY: the button is live, and this is the main thread.
+            unsafe {
+                let text: *mut AnyObject =
+                    msg_send![class!(NSString), stringWithUTF8String: name.as_ptr()];
+                // UIControlStateNormal.
+                let _: () = msg_send![strip.label, setTitle: text, forState: 0usize];
+            }
+        }
+        change_strip(|strip| strip.named = name.is_some());
+    });
+}
+
+/// Tells the strip when the keyboard comes and goes.
+#[cfg(target_os = "ios")]
+fn watch_keyboard() {
+    use block2::RcBlock;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+
+    for (event, up) in [
+        (c"UIKeyboardWillShowNotification", true),
+        (c"UIKeyboardWillHideNotification", false),
+    ] {
+        let heard =
+            RcBlock::new(move |_: *mut AnyObject| change_strip(|strip| strip.keyboard = up));
+        // SAFETY: NSNotificationCenter copies the block and keeps the observer it returns; on the
+        // main queue the block runs on the main thread.
+        unsafe {
+            let name: *mut AnyObject =
+                msg_send![class!(NSString), stringWithUTF8String: event.as_ptr()];
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let queue: *mut AnyObject = msg_send![class!(NSOperationQueue), mainQueue];
+            let _: *mut AnyObject = msg_send![
+                center,
+                addObserverForName: name,
+                object: std::ptr::null_mut::<AnyObject>(),
+                queue: queue,
+                usingBlock: &*heard
+            ];
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn show_hub<R: Runtime>(_window: &WebviewWindow<R>, _name: Option<&str>) {}
+
 /// The board does not inset itself from the status bar and the home indicator, so the web view
-/// is laid out between them. (`MainActivity.kt` does the same on Android.)
+/// is laid out between them, under the strip. (`MainActivity.kt` does the same on Android.)
 #[cfg(target_os = "ios")]
 fn keep_inside_safe_area<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result<()> {
+    use block2::RcBlock;
+    use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
 
     macro_rules! pin {
-        ($view:ident, $guide:ident, $anchor:ident) => {{
+        ($view:ident, $anchor:ident, $to:ident, $theirs:ident) => {{
             let mine: *mut AnyObject = msg_send![$view, $anchor];
-            let theirs: *mut AnyObject = msg_send![$guide, $anchor];
+            let theirs: *mut AnyObject = msg_send![$to, $theirs];
             let held: *mut AnyObject = msg_send![mine, constraintEqualToAnchor: theirs];
             let _: () = msg_send![held, setActive: true];
         }};
     }
     window.with_webview(|webview| {
         // SAFETY: `inner` is the live WKWebView, and this runs on the main thread; every message
-        // is one of UIView, UILayoutGuide, NSLayoutAnchor or NSLayoutConstraint.
+        // is one of UIView, UIButton, UIAction, UIFont, UILayoutGuide, NSLayoutAnchor or NSLayoutConstraint.
         unsafe {
             let view = webview.inner().cast::<AnyObject>();
             let parent: *mut AnyObject = msg_send![view, superview];
@@ -456,14 +589,71 @@ fn keep_inside_safe_area<R: Runtime>(window: &WebviewWindow<R>) -> tauri::Result
             }
             let color: *mut AnyObject = msg_send![class!(UIColor), systemBackgroundColor];
             let _: () = msg_send![parent, setBackgroundColor: color];
+            // UIButtonTypeCustom.
+            let label: Retained<AnyObject> = msg_send![class!(UIButton), buttonWithType: 0isize];
+            let title: *mut AnyObject = msg_send![&*label, titleLabel];
+            let font: *mut AnyObject =
+                msg_send![class!(UIFont), monospacedSystemFontOfSize: 13.0f64, weight: 0.4f64];
+            let _: () = msg_send![title, setFont: font];
+            // NSLineBreakByTruncatingTail.
+            let _: () = msg_send![title, setLineBreakMode: 4isize];
+            // The system's colours follow light and dark by themselves.
+            let ink: *mut AnyObject = msg_send![class!(UIColor), labelColor];
+            let _: () = msg_send![&*label, setTitleColor: ink, forState: 0usize];
+            let paper: *mut AnyObject = msg_send![class!(UIColor), secondarySystemBackgroundColor];
+            let _: () = msg_send![&*label, setBackgroundColor: paper];
+            let pressed = RcBlock::new(|_: *mut AnyObject| strip_pressed());
+            let action: *mut AnyObject = msg_send![class!(UIAction), actionWithHandler: &*pressed];
+            // UIControlEventTouchUpInside.
+            let _: () = msg_send![&*label, addAction: action, forControlEvents: 1usize << 6];
+            let _: () = msg_send![&*label, setHidden: true];
+            let _: () = msg_send![parent, addSubview: &*label];
+            let strip = Retained::as_ptr(&label).cast_mut();
             let _: () = msg_send![view, setTranslatesAutoresizingMaskIntoConstraints: false];
+            let _: () = msg_send![strip, setTranslatesAutoresizingMaskIntoConstraints: false];
             let guide: *mut AnyObject = msg_send![parent, safeAreaLayoutGuide];
-            pin!(view, guide, topAnchor);
-            pin!(view, guide, bottomAnchor);
-            pin!(view, guide, leadingAnchor);
-            pin!(view, guide, trailingAnchor);
+            pin!(strip, topAnchor, guide, topAnchor);
+            pin!(strip, leadingAnchor, guide, leadingAnchor);
+            pin!(strip, trailingAnchor, guide, trailingAnchor);
+            let mine: *mut AnyObject = msg_send![strip, heightAnchor];
+            let height: *mut AnyObject = msg_send![mine, constraintEqualToConstant: 0.0f64];
+            let _: () = msg_send![height, setActive: true];
+            STRIP.set(Some(Strip {
+                label: strip,
+                height,
+                named: false,
+                keyboard: false,
+            }));
+            watch_keyboard();
+            pin!(view, topAnchor, strip, bottomAnchor);
+            pin!(view, bottomAnchor, guide, bottomAnchor);
+            pin!(view, leadingAnchor, guide, leadingAnchor);
+            pin!(view, trailingAnchor, guide, trailingAnchor);
         }
     })
+}
+
+/// The app, for the press on the strip: the system calls in with nothing of ours.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+static PRESSED: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+/// The press on the strip: to the list of hubs, with the board kept.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+fn strip_pressed() {
+    if let Some(app) = PRESSED.get() {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move { go_home(&app, "hubs") });
+    }
+}
+
+/// `MainActivity.stripPressed`, which the strip's click listener calls.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_kirmalyshev_agentfleet_phone_MainActivity_stripPressed(
+    _env: *mut std::ffi::c_void,
+    _activity: *mut std::ffi::c_void,
+) {
+    strip_pressed();
 }
 
 /// Leaves the board for the app's page. `then` is the part after `#`.
@@ -475,6 +665,7 @@ fn go_home<R: Runtime>(app: &AppHandle<R>, then: &str) {
     // Where the board is, for the way back; asked before the lock, which the answer may need.
     let at = window.url().ok().map(String::from);
     lock(&state.way).leave(at);
+    show_hub(&window, None);
     let home = lock(&state.home).clone();
     if let Some(mut home) = home {
         home.set_fragment(Some(then));
@@ -523,11 +714,6 @@ fn navigation<R: Runtime>(app: &AppHandle<R>, url: &Url) -> bool {
     match verdict {
         Nav::Go => true,
         Nav::Refuse => false,
-        Nav::ShowHubs => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move { go_home(&app, "hubs") });
-            false
-        }
     }
 }
 
@@ -560,14 +746,16 @@ pub fn run() {
                     // then no board is loaded any more.
                     .on_page_load(|window, load| {
                         let state = window.state::<App>();
-                        if load.event() == PageLoadEvent::Started
-                            && nav::is_app_page(load.url())
-                            && lock(&state.way).board().is_some()
-                        {
-                            lock(&state.way).leave(None);
+                        if load.event() == PageLoadEvent::Started && nav::is_app_page(load.url()) {
+                            if lock(&state.way).board().is_some() {
+                                lock(&state.way).leave(None);
+                            }
+                            show_hub(&window, None);
                         }
                     })
                     .build()?;
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let _ = PRESSED.set(app.handle().clone());
             #[cfg(target_os = "ios")]
             keep_inside_safe_area(&window)?;
             // Where a web view asks nothing about its first page.
