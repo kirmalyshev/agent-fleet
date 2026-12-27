@@ -16,8 +16,18 @@ pub const TYPES: [&str; 4] = ["ask.raised", "ask.answered", "ask.withdrawn", "ms
 /// The rule of a question that names none: an old one, or a `tell ASK`.
 const NO_RULE: &str = "not given";
 
-/// The mark the hub's card puts into the `ASK` tell it came from: that tell is the question.
+/// The mark an older `tell ASK` carried when its question was raised as a card (`ask_note`, #456).
 pub(crate) const CARD_MARK: &str = "--reason answered`]";
+
+/// The end of `state::how_to_answer`, the note a `tell ASK` or `agent-fleet ask` puts into its
+/// tell when the question is already recorded as `ask.raised` (#1750, #2352).
+const ANSWER_NOTE_MARK: &str = "--rule <rule> --why <why>`]";
+
+/// Whether a tell's text carries the note of an `ask.raised` event, so the tell is not counted
+/// a second time beside its question.
+pub(crate) fn is_ask_tell_of_event(text: &str) -> bool {
+    text.contains(CARD_MARK) || text.contains(ANSWER_NOTE_MARK)
+}
 
 /// What the operator answered in chat, as a withdrawal records it: its `answer`, else its
 /// reason where that speaks of a chat.
@@ -204,6 +214,20 @@ fn took_advice(options: &[String], advice: Option<&str>, answer: &str) -> Option
     }
 }
 
+/// The event that answers `ask` now: the last `ask.answered` of it, or withdrawal that says
+/// what the operator answered.
+pub fn answer_of<'a>(events: &'a [Event], ask: &str) -> Option<&'a str> {
+    let answers = |e: &&Event| {
+        e.re.as_deref() == Some(ask)
+            && match &e.body {
+                Body::Known(Known::AskAnswered(_)) => true,
+                Body::Known(Known::AskWithdrawn(d)) => d.answer.is_some(),
+                _ => false,
+            }
+    };
+    events.iter().rev().find(answers).map(|e| e.id.as_str())
+}
+
 /// The record of the log `events` (of [`TYPES`], oldest first), of the questions asked at or
 /// after `since`.
 pub fn record(events: &[Event], guesses: &[Guess], since: Option<DateTime<Utc>>) -> Record {
@@ -299,7 +323,8 @@ pub fn record(events: &[Event], guesses: &[Guess], since: Option<DateTime<Utc>>)
                     t.reply = Some(m.text.clone());
                     t.reply_s = Some((e.ts - t.at).num_seconds());
                 }
-                if ["ASK", "QUESTION"].contains(&m.kind.as_str()) && !m.text.contains(CARD_MARK) {
+                if ["ASK", "QUESTION"].contains(&m.kind.as_str()) && !is_ask_tell_of_event(&m.text)
+                {
                     told.push(Told {
                         id: e.id.clone(),
                         at: e.ts,
@@ -487,6 +512,14 @@ mod tests {
                 LEAD,
                 "ASK",
                 "may I? [ask x: answer, then `agent-fleet ask withdraw x --reason answered`]",
+            ),
+            told(
+                "t2b",
+                14,
+                A,
+                LEAD,
+                "ASK",
+                &format!("ship it? {}", crate::state::how_to_answer("y")),
             ),
             told("t3", 15, LEAD, A, "ANSWER", "main"),
         ]

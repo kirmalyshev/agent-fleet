@@ -34,6 +34,11 @@ pub(super) const FACTS: Facts = Facts {
     lower_check: "[ \"$(nice)\" -ge 10 ] && echo low",
 };
 
+/// macOS only: Linux asks `nice`.
+pub fn base_priority(_: u32) -> Option<i32> {
+    None
+}
+
 /// Nice 10 and the last best-effort disk priority (not idle, which a busy disk starves), both
 /// inherited. A process already further down stays there.
 pub fn lower_command(program: &OsStr) -> Command {
@@ -306,6 +311,13 @@ pub fn frees_its_blocks(p: &Path) -> bool {
 
 pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
+}
+
+pub fn has_network_route() -> Option<bool> {
+    super::procfs::has_default_route(
+        text("/proc/net/route").as_deref(),
+        text("/proc/net/ipv6_route").as_deref(),
+    )
 }
 
 pub(crate) mod groups {

@@ -437,6 +437,7 @@ const PATHS: &[(&str, Option<&str>)] = &[
         Some("a host's own, opened by its pane token"),
     ),
     ("/host/pane", Some("a host's own, opened by its pane token")),
+    ("/board/goals/decisions", None),
     ("/board/panes", None),
     ("/board/pane", None),
     ("/stats", None),

@@ -110,15 +110,14 @@ pub(crate) fn missing(config_dir: &Path, data_dir: &Path) -> Vec<String> {
     }
 }
 
-/// For an owner who asked for typing, which is not built.
+/// For an owner who wrote "type", which only reads.
 fn typing_word(config_dir: &Path) -> Vec<String> {
     let asked = std::fs::read_to_string(config_dir.join(SETTING))
         .ok()
         .and_then(|t| toml::from_str::<Setting>(&t).ok())
         .is_some_and(|s| s.remote.as_deref() == Some("type"));
-    (asked.then(|| "remote = \"type\": typing is not there yet, the board only reads".into()))
-        .into_iter()
-        .collect()
+    let word = "remote = \"type\" only reads: typing will have a command of its own";
+    (asked.then(|| word.into())).into_iter().collect()
 }
 
 /// Orca's terminals, read once however many panes are in them, and only when one is.
