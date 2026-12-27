@@ -18,6 +18,7 @@ pub(crate) mod peek;
 pub(crate) mod phones;
 pub(crate) mod prs;
 pub(crate) mod remote_board;
+pub(crate) mod said;
 pub(crate) mod spawns;
 pub(crate) mod tasks;
 pub(crate) mod teardown;
@@ -632,6 +633,12 @@ pub(crate) enum Cmd {
         /// The same as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// What was typed in agents' panes and answered, kept with passwords and tokens masked:
+    /// list it or forget it. An agent sees and forgets only its own pane's.
+    Said {
+        #[command(subcommand)]
+        cmd: SaidCmd,
     },
     /// Declare an agent's level of responsibility (root-coordinator, domain-lead,
     /// implementation-lead, implementer), or with no level show its role, its chain of leads
@@ -1564,6 +1571,33 @@ pub(crate) enum TaskCmd {
         /// The new title.
         #[arg(long)]
         title: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum SaidCmd {
+    /// The records, oldest first, the newest 500 of them.
+    Ls {
+        /// Only this agent's pane: a full `agent:` id.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Only this day, in UTC: 2026-01-31.
+        #[arg(long)]
+        day: Option<chrono::NaiveDate>,
+    },
+    /// Delete the text of what is named, for good; the record that something was said stays. A
+    /// backup of the hub's log made before still has it.
+    #[command(group = clap::ArgGroup::new("what").required(true).multiple(false))]
+    Forget {
+        /// One record, as `said ls` names it.
+        #[arg(group = "what")]
+        id: Option<String>,
+        /// Everything of this day, in UTC: 2026-01-31.
+        #[arg(long, group = "what")]
+        day: Option<chrono::NaiveDate>,
+        /// Everything of this agent's pane: a full `agent:` id.
+        #[arg(long, group = "what")]
+        agent: Option<String>,
     },
 }
 

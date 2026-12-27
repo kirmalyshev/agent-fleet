@@ -1388,6 +1388,13 @@ impl Client {
         Ok(res.json().await?)
     }
 
+    /// `GET /said` (#2509): the records, each `{event, text}`.
+    pub async fn said(&self, which: &[(&str, &str)]) -> Result<Vec<Value>> {
+        let limit = Duration::from_secs(30);
+        let res = self.get_with("/said", limit, |_, r| r.query(which)).await?;
+        Ok(res.json().await?)
+    }
+
     pub async fn state(&self) -> Result<State> {
         self.state_within(Duration::from_secs(10)).await
     }
