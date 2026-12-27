@@ -1141,3 +1141,93 @@ test('on a phone a wide pane of another computer is scrolled sideways by a finge
     await touch('touchEnd');
     await page.waitForFunction(node => (node as Element).scrollLeft > 100, await box.elementHandle());
   }).finally(() => (panes = [seat])));
+
+/** Panes on the pane of another computer. `isTyping` says for each socket, from 1, whether that computer takes typing. */
+async function typesInto(page: Page, isTyping: (n: number) => boolean) {
+  panes = [far];
+  const pane = {said: [] as {type: string; n?: number}[], sockets: 0, say: (_: object) => {}, close: () => {}};
+  await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => {
+    const n = ++pane.sockets;
+    pane.say = message => socket.send(JSON.stringify(message));
+    pane.close = () => void socket.close();
+    socket.onMessage(said => {
+      const input = JSON.parse(String(said));
+      if (input.type === 'probe') return pane.say({type: 'probed', n: input.n});
+      pane.said.push(input);
+    });
+    pane.say({type: 'machine', host: 'attic', typing: false, why: 'You cannot type there yet.'});
+    pane.say({type: 'answers'});
+    if (isTyping(n)) {
+      pane.say({type: 'machine', host: 'attic', typing: true});
+      pane.say({type: 'composes'});
+    }
+    socket.send(frame(80, 24));
+  });
+  await page.reload();
+  await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+  await rows(page).filter({hasText: 'row 24 of 80x24'}).waitFor();
+  return pane;
+}
+
+const until = async (page: Page, is: () => boolean, what: string) => {
+  for (const end = Date.now() + 5000; !is(); await page.waitForTimeout(50)) assert.ok(Date.now() < end, what);
+};
+
+const TYPES = 'On attic, another computer. Typing goes there.';
+
+for (const [width, options] of [[390, PHONE], [1440, DESK]] as const) {
+  test(`at ${width} px a pane of another computer that takes typing is typed into, with no file, Fit or History (#2500)`, () =>
+    hub.open('#tab=kanban&token=good', options, async page => {
+      const pane = await typesInto(page, () => true);
+      await page.getByText(TYPES).waitFor();
+      for (const name of ['History', 'Fit to this screen', 'Read']) assert.equal(await page.getByRole('button', {name, exact: true}).count(), 0, name);
+      assert.equal(await page.locator('[data-talk] input[type=file], [data-composer] input[type=file]').count(), 0);
+      await page.locator('[data-pane] .xterm-screen').click();
+      await page.keyboard.type('ls');
+      await until(page, () => pane.said.map(one => (one as {text?: string}).text ?? '').join('') === 'ls', 'the letters');
+      await page.locator('[data-pane] textarea').evaluate(node => {
+        const data = new DataTransfer();
+        data.setData('text/plain', 'two words');
+        node.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+      });
+      await until(page, () => pane.said.some(one => one.type === 'paste' && (one as {text?: string}).text === 'two words'), 'the paste');
+      if (width !== 390) return;
+      await page.getByRole('button', {name: 'Esc', exact: true}).click();
+      await until(page, () => pane.said.some(one => (one as {text?: string}).text === '\x1b'), 'Esc');
+      const field = page.getByRole('textbox', {name: 'Message to the agent'});
+      await field.fill('go on');
+      // A file pasted here would be a file of the hub's machine: it stays out.
+      await field.evaluate(node => {
+        const data = new DataTransfer();
+        data.items.add(new File(['x'], 'shot.png', {type: 'image/png'}));
+        node.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+      });
+      await field.press('Enter');
+      await page.getByRole('button', {name: 'Send', exact: true}).click();
+      await until(page, () => pane.said.some(one => one.type === 'send'), 'the message');
+      const sent = pane.said.find(one => one.type === 'send') as unknown as {text: string; files: string[]};
+      assert.deepEqual([sent.text, sent.files], ['go on', []]);
+    }).finally(() => (panes = [seat])));
+}
+
+test('typing turned off on the other computer shuts the pane at the next socket, and what was cut is not sent again (#2500)', () =>
+  hub.open('#tab=kanban&token=good', DESK, async page => {
+    const pane = await typesInto(page, n => n === 1);
+    await page.getByText(TYPES).waitFor();
+    await page.locator('[data-pane] .xterm-screen').click();
+    await page.keyboard.type('rm');
+    await until(page, () => pane.said.length > 0, 'the letters');
+    // Never confirmed.
+    pane.say({type: 'gone', reason: 'typing was turned off on host attic'});
+    pane.close();
+    await page.getByText(/Not confirmed as sent: rm\./).waitFor();
+    const said = pane.said.length;
+    await page.getByText('On attic, another computer. Read only. You cannot type there yet.').waitFor();
+    await until(page, () => pane.sockets === 2, 'the next socket');
+    await rows(page).filter({hasText: 'row 24 of 80x24'}).waitFor();
+    await page.locator('[data-pane] .xterm-screen').click();
+    await page.keyboard.type('x');
+    await page.waitForTimeout(500);
+    assert.equal(pane.said.length, said, 'nothing typed, and nothing sent again');
+    assert.equal(await page.getByRole('textbox', {name: 'Message to the agent'}).count(), 0);
+  }).finally(() => (panes = [seat])));
