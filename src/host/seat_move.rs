@@ -437,7 +437,9 @@ impl super::Host {
             .await
             .is_some_and(|t| crate::program::screen::session_list(Some(program), &t));
         let why = match ansi.map(|a| crate::program::screen::typed(program, &a)) {
-            _ if listed => Some("its pane shows the program's list of sessions"),
+            _ if listed => Some(
+                "its pane shows the program's list of sessions: open the coordinator there (enter)",
+            ),
             Some(Some(false)) => None,
             Some(Some(true)) => Some("its prompt line holds an unsent draft"),
             Some(None) => Some("its prompt line is not on the screen (a dialog?)"),
