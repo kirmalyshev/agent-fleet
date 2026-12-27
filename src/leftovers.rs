@@ -315,8 +315,20 @@ pub fn may_give_up(
     clean_and_pushed(Path::new(&crate::scan::real(path)))
 }
 
-/// How long the ask of a lead waits to hear what a give-up would refuse.
+/// How long one pass waits, for all its asks of leads together, to hear what a give-up would
+/// refuse.
 const HINT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What a give-up of `tree` would refuse now; `None` too once `until` is past.
+async fn refusal_by(tree: &str, until: tokio::time::Instant) -> Option<String> {
+    if tokio::time::Instant::now() >= until {
+        return None;
+    }
+    tokio::time::timeout_at(until, proven_aside(tree))
+        .await
+        .ok()?
+        .err()
+}
 
 /// How old a `giveup.requested` may be and still be carried out: one that waited for its host
 /// longer is asked again by whoever still means it.
@@ -875,17 +887,15 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
             return eprintln!("agent-fleet host: {}: {err}", file.display());
         }
     }
+    let hints_until = tokio::time::Instant::now() + HINT_WAIT;
     for step in steps {
         let event = match step {
             Step::Ask { to, path, lead } => {
                 let mut text = ask_text(&path, name, lead);
-                // The one told to give it up hears now what would refuse (#2441).
-                if lead {
-                    // The host's loop waits for this: past the limit the tell goes without it.
-                    let look = tokio::time::timeout(HINT_WAIT, proven_aside(&path)).await;
-                    if let Ok(Err(why)) = look {
-                        text += &format!(" As it is now, that is refused: {why}.");
-                    }
+                // The one told to give it up hears now what would refuse (#2441). The host's
+                // loop waits for the pass: past its deadline the tells go without it.
+                if lead && let Some(why) = refusal_by(&path, hints_until).await {
+                    text += &format!(" As it is now, that is refused: {why}.");
                 }
                 host.presence(Known::MsgSent(MsgSent {
                     to,
@@ -1022,6 +1032,18 @@ mod tests {
         };
         let (steps, _) = plan(&both, l, Some(&pending), t0 + Duration::days(1));
         assert!(steps.is_empty(), "not under the operator's hand: {steps:?}");
+    }
+
+    #[tokio::test]
+    async fn a_pass_past_its_deadline_asks_without_the_hint() {
+        let (_d, _co, tree) =
+            crate::sweep::deletions::tests::tree_at("t", crate::sweep::deletions::tests::ago(7200));
+        std::fs::write(tree.join("src/a"), "mine\n").unwrap();
+        let path = tree.display().to_string();
+        let now = tokio::time::Instant::now();
+        assert_eq!(refusal_by(&path, now).await, None);
+        let later = now + std::time::Duration::from_secs(600);
+        assert!(refusal_by(&path, later).await.unwrap().contains("src/a"));
     }
 
     #[test]
