@@ -172,7 +172,7 @@ test('a screen without touch has no key row, and the limits are behind one butto
     assert.equal(await page.getByText('herdr, tmux and Orca panes', {exact: false}).count(), 0);
     for (const name of ['Keys', 'Jump']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
     await page.getByRole('button', {name: 'Limits'}).click();
-    await page.getByText('an Orca pane is only its screen').waitFor();
+    await page.getByText('are only their screen').waitFor();
     await page.getByText('Fitting also changes').waitFor();
   }));
 
@@ -459,9 +459,65 @@ test('a pane that is only read says so, and offers no history or resize', () =>
     const pane = await live(page);
     await shows(page, count => count === 30);
     pane.send(JSON.stringify({type: 'reads'}));
-    await page.getByText('Orca: the screen is read about once a second.').waitFor();
+    await page.getByText('The screen is read about once a second.').waitFor();
     for (const name of ['History', 'Fit to this screen']) assert.equal(await page.getByRole('button', {name}).count(), 0, name);
     assert.equal(await page.getByText('Fitting also changes').count(), 0);
+  }));
+
+// What a socket says before its first frame, and whether the page may then type (#804).
+const SAYS: [said: string[], isShut: boolean][] = [
+  [[], false],
+  [['reads', 'answers', 'composes'], false],
+  [['reads', 'answers'], true],
+  [['answers', 'composes'], false],
+];
+const APP_ONLY = 'Only to read here: type in the app';
+
+test('a pane told reads and answers and no composes types nothing, at each socket’s own first frame (#804)', () =>
+  hub.open('#tab=kanban&token=good', PHONE, async page => {
+    let says: string[] = [];
+    let heard: {type: string}[] = [];
+    let close = () => {};
+    let sockets = 0;
+    await page.routeWebSocket(/\/board\/pane\?/, (socket: WebSocketRoute) => {
+      sockets++;
+      heard = [];
+      close = () => void socket.close();
+      socket.onMessage(message => heard.push(JSON.parse(String(message))));
+      for (const type of says) socket.send(JSON.stringify({type}));
+      socket.send(frame(80, 20 + sockets));
+    });
+    const check = async (said: string[], isShut: boolean) => {
+      const name = said.join('+') || 'nothing';
+      await rows(page).filter({hasText: `row 1 of 80x${20 + sockets}`}).first().waitFor();
+      const line = page.getByText(APP_ONLY);
+      await (isShut ? line.waitFor() : line.waitFor({state: 'detached'}));
+      assert.equal(await page.getByRole('button', {name: 'Esc'}).count(), isShut ? 0 : 1, name);
+      assert.equal(await page.getByText('The screen is read about once a second.').count(), said.includes('reads') ? 1 : 0, name);
+      await page.locator('[data-pane] .xterm-screen').click();
+      await page.keyboard.type('q');
+      await page.locator('[data-pane] textarea').evaluate(at => {
+        const data = new DataTransfer();
+        data.setData('text/plain', 'pasted');
+        at.dispatchEvent(new ClipboardEvent('paste', {clipboardData: data, bubbles: true, cancelable: true}));
+      });
+      await page.waitForTimeout(100);
+      const typed = heard.filter(one => one.type === 'text' || one.type === 'paste');
+      assert.equal(typed.length, isShut ? 0 : 2, `${name}: ${JSON.stringify(heard)}`);
+    };
+    says = SAYS[0]![0];
+    await page.reload();
+    await page.evaluate(() => void (location.hash = 'panes/coordinator'));
+    while (!sockets) await page.waitForTimeout(50);
+    await check(...SAYS[0]!);
+    // Each next socket is another case: what the last one said is forgotten.
+    for (const one of [...SAYS.slice(1), SAYS[2]!, SAYS[0]!]) {
+      says = one[0];
+      const before = sockets;
+      close();
+      while (sockets === before) await page.waitForTimeout(50);
+      await check(...one);
+    }
   }));
 
 test('Panes keeps Start new, and J, K and Enter open a tab', async () => {

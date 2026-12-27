@@ -128,8 +128,10 @@ export function paneSocket({open, answerMs, isHidden, onLink, onHeard, onUnsent}
   };
 
   const take = (message: Heard) => {
-    if (message.type === 'answers') answers = hasAnswered = true;
-    else if (message.type === 'probed') {
+    if (message.type === 'answers') {
+      answers = hasAnswered = true;
+      onHeard(message);
+    } else if (message.type === 'probed') {
       if (message.n !== probe?.n) return;
       probe = null;
       proved = Date.now();
