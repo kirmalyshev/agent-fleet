@@ -2583,7 +2583,11 @@ pub fn scoped_router(hub: Hub, tokens: Tokens) -> Router {
 }
 
 fn router_shared(hub: Shared, tokens: Tokens) -> Router {
-    hub.lock().unwrap().pane_tokens = tokens.panes.clone();
+    {
+        let mut held = hub.lock().unwrap();
+        held.pane_tokens = tokens.panes.clone();
+        held.remote.start();
+    }
     let ping = panes::Ping(hub.lock().unwrap().local.ping);
     let tokens = Arc::new(tokens);
     let links = Arc::new(link::Links::default());

@@ -34,6 +34,7 @@ use crate::remote_pane::{Muxes, OrcaPanes, find, tty_size};
 use crate::state::State;
 
 mod remote;
+use remote::Offered;
 pub(super) use remote::{Ping, Remote, control, host_view};
 
 /// The WebSocket subprotocol of a pane. The token is offered beside it as `token.<hex>`: a
@@ -155,6 +156,9 @@ async fn locate(
     find(&muxes, session, name, pane, sessions, orca).await
 }
 
+const PRICE: &str = "Turned on, whoever holds the hub's shared token or a paired phone sees the \
+                     screens of that machine's coordinator and leads, with whatever stands on them.";
+
 /// Why the view has no terminal of an agent of another machine (#2500), and what shows its screen.
 fn elsewhere(host: &str) -> String {
     format!(
@@ -181,36 +185,57 @@ pub(super) async fn get_panes(
     if let Err(r) = operator_only(&scope) {
         return reject(r);
     }
-    let (local, fleet, seats, offering) = {
+    let (local, fleet, seats, table) = {
         let hub = hub.lock().unwrap();
         let seats = seats(&hub.state);
-        let offering: Vec<bool> = seats.iter().map(|s| hub.remote.has(&s.host)).collect();
-        (hub.local.clone(), hub.instance.clone(), seats, offering)
+        let table = hub.pane_tokens.clone();
+        (hub.local.clone(), hub.instance.clone(), seats, table)
+    };
+    // The file is read without the hub's lock.
+    let named: Vec<bool> = seats
+        .iter()
+        .map(|s| (table.as_deref()).is_some_and(|t| Tokens::names_pane_host(t, &s.host)))
+        .collect();
+    let offered: Vec<Offered> = {
+        let hub = hub.lock().unwrap();
+        let of = |(s, named): (&Seat, &bool)| hub.remote.offered(&s.host, *named);
+        seats.iter().zip(&named).map(of).collect()
     };
     let sessions = sessions(&local.herdr).await;
     let mut panes: Vec<Value> = Vec::with_capacity(seats.len());
     let orca = OrcaPanes::new();
-    for (s, offers) in seats.iter().zip(offering) {
+    for (s, offered) in seats.iter().zip(offered) {
         let mut v = json!(s);
         if s.host == local.host {
             let found = locate(&local, fleet.as_deref(), s, &sessions, &orca).await;
             v["reason"] = json!(found.err());
         } else {
             v["remote"] = true.into();
-            // Its host offers it: it opens here, and there is nothing to run.
+            // Offered: it opens here, and there is nothing to run.
             v["reason"] = Value::Null;
-            if !offers {
-                v["reason"] = json!(format!(
-                    "{}. To read it on this board instead: run the second command on the hub's \
-                     machine, carry the file panes.token it writes to {}, and run the third there. \
-                     Turned on, whoever holds the hub's shared token or a paired phone sees the \
-                     screens of that machine's coordinator and leads, with whatever stands on them",
-                    elsewhere(&s.host),
-                    s.host
-                ));
-                let mut commands = vec![json!({ "machine": s.host, "command": peek(&s.agent) })];
-                commands.extend(remote::commands(&s.host, fleet.as_deref()));
-                v["commands"] = commands.into();
+            let peek = || {
+                let command = peek(&s.agent);
+                json!({ "says": "Shows its screen there, once", "machine": s.host, "command": command })
+            };
+            let [mint, mut on] = remote::commands(&s.host, fleet.as_deref());
+            match offered {
+                Offered::Now => {}
+                Offered::Away => {
+                    v["reason"] = json!(format!(
+                        "host {} is not connected: its host is down, or reading was turned off there",
+                        s.host
+                    ));
+                    on["says"] =
+                        "If it was turned off: turns it on with the file carried there before"
+                            .into();
+                    v["commands"] = json!([peek(), on]);
+                    v["price"] = PRICE.into();
+                }
+                Offered::Never => {
+                    v["reason"] = json!(format!("it runs on host {}, another computer", s.host));
+                    v["commands"] = json!([peek(), mint, on]);
+                    v["price"] = PRICE.into();
+                }
             }
         }
         panes.push(v);

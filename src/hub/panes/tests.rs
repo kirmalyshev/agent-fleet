@@ -331,10 +331,11 @@ async fn only_the_boards_own_page_with_the_shared_token_opens_a_lead() {
     assert_eq!(shown, [COORD, FAR, LEAD], "the coordinator, then the leads");
     assert!(panes[0]["reason"].is_null());
     let why = panes[1]["reason"].as_str().unwrap();
-    assert!(why.contains("on host elsewhere, another computer"), "{why}");
+    assert_eq!(why, "it runs on host elsewhere, another computer");
     let command = format!("agent-fleet peek {FAR}");
     // Its host offers nothing: what shows the screen there, then what turns reading on.
-    let first = serde_json::json!({ "machine": "elsewhere", "command": command });
+    let says = "Shows its screen there, once";
+    let first = serde_json::json!({ "says": says, "machine": "elsewhere", "command": command });
     assert_eq!(panes[1]["commands"][0], first);
     assert_eq!(panes[1]["commands"].as_array().unwrap().len(), 3);
     assert!(panes[0].get("commands").is_none());
@@ -889,4 +890,58 @@ async fn a_host_whose_line_dies_silently_ends_the_view_to_be_tried_again() {
         "{end}"
     );
     assert!(end["final"].is_null(), "{end}");
+}
+
+/// The list sends nobody to mint a token that is there: a host named in `pane-tokens` is expected
+/// back for a while after the hub starts or its socket goes.
+#[tokio::test]
+async fn the_list_waits_for_a_named_host_before_it_says_it_is_gone() {
+    let rig = rig().await;
+    std::fs::write(rig.dir.path().join("pane-tokens"), "panes:elsewhere abc\n").unwrap();
+    let list = format!("http://{}/board/panes", rig.addr);
+    let client = reqwest::Client::new();
+    let far = async || {
+        let got = client
+            .get(&list)
+            .bearer_auth("shared")
+            .send()
+            .await
+            .unwrap();
+        got.json::<Value>().await.unwrap()["panes"][1].clone()
+    };
+    let is_away = async || !far().await["reason"].is_null();
+    let just = far().await;
+    assert!(
+        just["reason"].is_null() && just.get("commands").is_none(),
+        "{just}"
+    );
+
+    let mut request = format!("ws://{}/host/panes", rig.addr)
+        .into_client_request()
+        .unwrap();
+    let bearer = "Bearer abc".parse().unwrap();
+    request.headers_mut().insert("authorization", bearer);
+    let (control, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    until("the host is registered", || {
+        rig.hub.lock().unwrap().remote.has("elsewhere")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!is_away().await, "connected");
+    drop(control);
+    until("the socket is gone", || {
+        !rig.hub.lock().unwrap().remote.has("elsewhere")
+    })
+    .await;
+    assert!(!is_away().await, "it just left");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let gone = far().await;
+    let why = gone["reason"].as_str().unwrap();
+    assert!(why.contains("is not connected"), "{why}");
+    let commands = gone["commands"].to_string();
+    assert!(
+        commands.contains("panes on") && !commands.contains("mint-token"),
+        "{commands}"
+    );
+    assert!(gone["price"].is_string(), "{gone}");
 }
