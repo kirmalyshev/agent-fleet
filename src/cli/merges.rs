@@ -631,7 +631,7 @@ async fn merge_one(
         hub_now: Some(&hub_now),
         machine: &machine_cfg,
         checkout: &co,
-        tick: std::time::Duration::from_secs(1),
+        tick: tick(),
         gh_limit: crate::forge::LIMIT,
     };
     let merged = loop {
@@ -689,6 +689,17 @@ async fn merge_one(
         }
     }
     Ok(())
+}
+
+/// [`merge::Ask::tick`] of the merge command: 1 s, or the shorter one a test sets, so that it need
+/// not sit through the reads of a preview that stays wrong.
+fn tick() -> std::time::Duration {
+    let set = std::env::var("AGENT_FLEET_TEST_TICK_MS").ok();
+    let set = set.and_then(|ms| ms.parse().ok());
+    set.map_or(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis,
+    )
 }
 
 #[cfg(test)]

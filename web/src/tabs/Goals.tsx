@@ -17,7 +17,7 @@ import {Token} from '@astryxdesign/core/Token';
 import {ChevronDown, ChevronRight, ChevronUp, Plus} from 'lucide-react';
 import type {Board} from '../board.ts';
 import {FirstSteps} from '../FirstSteps.tsx';
-import {GOAL_PATHS, type GoalMark, type GoalPage, type GoalProject, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
+import {GOAL_PATHS, hasGoals, type GoalMark, type GoalPage, type GoalProject, type GoalRow, type GoalsBoard, type GoalTask, type Lead} from '../goals.ts';
 import {ago, brief, day, goalAddress, headed, matches, plural, route, short} from '../goalsView.ts';
 import {usePanes} from '../OpenPane.tsx';
 import {Page} from '../Page.tsx';
@@ -160,7 +160,7 @@ function ByProject({goals, filter, paneOf, now, skew, token}: ListProps & {token
   const leadOf = new Map(goals.byLead.flatMap(g => g.goals.map(id => [id, g.lead] as const)));
   const shown = goals.rows.filter(r => matches(filter, r.text, r.project, r.lead && short(r.lead.agent)));
   // A project whose goals all ended still has its foot to show.
-  const hasFoot = (p: GoalProject) => !filter.trim() && (p.reached > 0 || p.noGoal.open > 0);
+  const hasFoot = (p: GoalProject) => !filter.trim() && (p.reached + (p.dropped ?? 0) > 0 || p.noGoal.open > 0);
   // Every goal ended: leads with none still stand in "By lead".
   if (!goals.rows.length && !goals.projects.some(hasFoot)) return <EmptyState headingLevel={2} isCompact title="No open goal" description="Say in your own words what should be true in the end." />;
   if (!shown.length && !goals.projects.some(hasFoot)) return <EmptyState headingLevel={2} isCompact title="Nothing matches the filter" description="Clear the filter to see everything." />;
@@ -221,7 +221,10 @@ function ByLead({goals, filter, paneOf, now, skew, board}: ListProps & {board: B
       return {...group, at, rows: matches(filter, name) ? rows : rows.filter(r => matches(filter, r.text, r.project))};
     })
     .filter(g => g.rows.length || (g.noGoalSince !== undefined && matches(filter, g.lead && short(g.lead.agent))));
-  if (!groups.length) return <EmptyState headingLevel={2} isCompact title="Nothing matches the filter" description="Clear the filter to see everything." />;
+  if (!groups.length) {
+    if (!filter.trim()) return <EmptyState headingLevel={2} isCompact title="No open goal" description="Say in your own words what should be true in the end." />;
+    return <EmptyState headingLevel={2} isCompact title="Nothing matches the filter" description="Clear the filter to see everything." />;
+  }
   const mark = (lead: Lead) => {
     const state = agentsOf(board)[lead.agent]?.state;
     return <Shape state={markOf(state)} label={state ?? 'not up'} />;
@@ -324,14 +327,14 @@ function Lists({board, goals, token, filter, onFilter, isByLead, now, skew}: {bo
     document.querySelector<HTMLElement>(`[role=main] a[href="${CSS.escape(goalAddress(opened))}"]`)?.focus();
     opened = null;
   }, []);
-  if (!goals.rows.length && !goals.byLead.length) {
+  if (!hasGoals(goals)) {
     return (
       <VStack gap={6}>
         <HStack gap={3} hAlign="between" vAlign="center">
           <Heading level={1}>Goals</Heading>
           <TitleStart />
         </HStack>
-        <EmptyState headingLevel={2} title="No goals yet" description="Say in your own words what should be true in the end. The coordinator writes it down as a goal, splits it into tasks and starts the work. You can change the words at any time." actions={<Button label="Start new" variant="primary" icon={<Icon icon={Plus} />} onClick={openStartNew} />} />
+        <EmptyState headingLevel={2} title="No goals yet" description="A goal is a result you want. Say it once: the fleet splits it into tasks and works until it is reached." actions={<Button label="Start new" variant="primary" icon={<Icon icon={Plus} />} onClick={openStartNew} />} />
         <FirstSteps board={board} hasField={false} />
       </VStack>
     );
@@ -699,7 +702,7 @@ export function GoalsTab({board, filter, onFilter, token, card, skew, askedAt}: 
           <Heading level={1}>Goals</Heading>
           <TitleStart />
         </HStack>
-        <EmptyState headingLevel={2} title="This hub sends no goals" description="Update the hub to see them." />
+        <EmptyState headingLevel={2} title="This hub is older than goals" description="Update it to see them." />
       </VStack>
     );
   }

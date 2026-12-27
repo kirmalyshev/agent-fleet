@@ -830,6 +830,7 @@ profile = "devin"
             succeeds: false,
             scanned_at: None,
             heavy_running: None,
+            heavy: None,
             homebrew: false,
             ts: Utc::now(),
             started: None,
