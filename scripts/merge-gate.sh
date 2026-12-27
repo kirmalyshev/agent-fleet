@@ -13,8 +13,9 @@
 # change that maps to no test runs the whole suite and says why, and AGENT_FLEET_GATE_FULL=1
 # always does.
 # With one PR whose head already holds the base tip, the merge result is the head's own tree: when
-# GitHub's required checks are green at that head, nothing but the replay runs. GitHub runs no
-# `two_hosts` on a PR, so that test is then not run before the merge either.
+# GitHub's required checks are green at that head, nothing but lint-agents and the replay runs,
+# unless the PR changes .github/, scripts/, .agent-fleet/ or what cargo builds from. GitHub runs
+# no `two_hosts` on a PR, so that test is then not run before the merge either.
 # Up to 3 failed tests get a second run by themselves (#2224), none of a file the gate's PRs
 # change; each is listed in issue $flaky_issue. The price: a rare race these PRs bring in through a
 # file they do not touch can pass on the second run.
@@ -393,6 +394,9 @@ github_passed() {
     h=${one#*:}
     git merge-base --is-ancestor "$base_tip" "$h" || return 1
     [ "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "$h^{tree}")" ] || return 1
+    # A change of what checks or builds: GitHub's green was made by the PR's own version of it.
+    ! git diff --no-renames --name-only "$base_tip" HEAD |
+        grep -Eq '^(\.github|scripts|\.agent-fleet|\.cargo)/|(^|/)(Cargo\.(toml|lock)|build\.rs)$' || return 1
     command -v timeout >/dev/null 2>&1 || return 1
     repo=${pr%#*}
     base=$(timeout 60 gh pr view "$m" --repo "$repo" --json baseRefName --jq .baseRefName </dev/null) &&
@@ -470,14 +474,13 @@ done < "$here/merge-gate.known-failures"
 
 mkdir -p "$logs"
 find "$logs" -type f -name '*.log' -mtime +7 -delete
+# AGENTS.md rules (#1053), by the base's own script so a PR cannot weaken its check. The merge
+# result's diff against the base tip is the PR's change. Always: GitHub ran the PR's own script.
+step "lint-agents"
+AGENTS_LINT_BASE=$base_tip "$here/lint-agents.sh" HEAD || fail "lint-agents tripped on the merge result"
 if [ "${AGENT_FLEET_GATE_FULL:-}" != 1 ] && github_passed; then
     step "GitHub passed this very tree at the head of #$m: nothing is built or tested here"
 else
-    # AGENTS.md rules (#1053), by the base's own script so a PR cannot weaken its check. The merge
-    # result's diff against the base tip is the PR's change.
-    step "lint-agents"
-    AGENTS_LINT_BASE=$base_tip "$here/lint-agents.sh" HEAD || fail "lint-agents tripped on the merge result"
-
     # The board page (#2113): before the build, as it takes seconds. A change of the web packages
     # or the theme runs five times.
     changed=$(git diff --name-only "$base_tip" HEAD)

@@ -1120,6 +1120,25 @@ fn a_tree_github_already_passed_is_not_built_again() {
     let (out, args) = run(green, "HEAD_SHA");
     assert!(out.contains("GitHub passed this very tree"), "{out}");
     assert_eq!(args, "", "{out}");
+    // The base's lint is run even so.
+    assert!(out.contains("merge gate: lint-agents"), "{out}");
+    // A change of what checks or builds: GitHub ran the PR's own version of it.
+    for file in [
+        ".github/workflows/x.yml",
+        "scripts/x.sh",
+        ".agent-fleet/x.sh",
+        ".cargo/config.toml",
+        "desktop/Cargo.lock",
+    ] {
+        let env = [
+            ("FAKE_GH", gh),
+            ("FAKE_CHECKS", green),
+            ("FAKE_HEAD", "HEAD_SHA"),
+        ];
+        let (ok, out, err, args) = short_gate(&[], &[(file, "")], &env, &[]);
+        assert!(ok, "{file}: {out}{err}");
+        assert!(args.contains("clippy --all-targets"), "{file}: {out}");
+    }
     for (checks, head) in [
         ("pass clippy\\n", "HEAD_SHA"),
         ("pass clippy\\npending test\\n", "HEAD_SHA"),

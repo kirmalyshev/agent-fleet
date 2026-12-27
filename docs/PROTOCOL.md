@@ -4373,8 +4373,10 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    whole suite instead and says why; `AGENT_FLEET_GATE_FULL=1` in the merging host's environment
    always does. A short check in which no test ran refuses. With one PR whose head holds the base
    tip (so the merge result is the head's tree) and every required check of the base passed at
-   that head, nothing is linted, built or tested, only the replay runs; anything unclear is the
-   check. **Not proved before a merge:** that the tests of unchanged modules still pass with the
+   that head, nothing is built or tested, only `lint-agents.sh` (by the base's script, always) and
+   the replay run; a PR that touches `.github/`, `scripts/`, `.agent-fleet/`, `.cargo/`,
+   `build.rs` or a `Cargo` file is checked all the same, as GitHub ran its own version of those;
+   anything unclear is the check. **Not proved before a merge:** that the tests of unchanged modules still pass with the
    change, and, where GitHub's run stands in, `two_hosts`, which GitHub does not run on a PR.
    main's full run on GitHub finds that after the merge; while main is red nothing merges. In the
    whole suite `cargo test` builds the binary too and `tests/two_hosts.rs` runs beside the other
