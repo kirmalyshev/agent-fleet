@@ -121,6 +121,9 @@ pub struct Task {
     /// Who wrote its `task.created`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+    /// What the forge last said of its record (#2573); none yet is `open`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<crate::event::TaskRecord>,
 }
 
 /// The owner directly before the newest one (#1586), a release in between or not.
@@ -164,6 +167,9 @@ impl Serialize for Task {
         }
         if let Some(by) = &self.created_by {
             out.serialize_entry("created_by", by)?;
+        }
+        if let Some(record) = &self.record {
+            out.serialize_entry("record", record)?;
         }
         out.serialize_entry("state", &self.state())?;
         out.end()
@@ -265,6 +271,8 @@ struct TaskJson {
     goal: Option<super::goals::TaskGoal>,
     #[serde(default)]
     created_by: Option<String>,
+    #[serde(default)]
+    record: Option<crate::event::TaskRecord>,
 }
 
 impl<'de> Deserialize<'de> for Task {
@@ -291,6 +299,7 @@ impl<'de> Deserialize<'de> for Task {
             before: t.before,
             goal: t.goal,
             created_by: t.created_by,
+            record: t.record,
         })
     }
 }
@@ -470,6 +479,7 @@ pub(crate) fn task_for_test(
         before: None,
         goal: None,
         created_by: None,
+        record: None,
     }
 }
 
@@ -1250,11 +1260,22 @@ impl State {
             before: None,
             goal: None,
             created_by: None,
+            record: None,
         })
     }
 }
 
 impl State {
+    /// #2573: a task with no link to a record is linked by its id, so under a new one what
+    /// the forge said of the old one no longer stands.
+    pub(super) fn forget_record_by_id(&mut self, id: &str) {
+        if let Some(t) = self.tasks.get_mut(id)
+            && t.url.as_deref().and_then(record_url).is_none()
+        {
+            t.record = None;
+        }
+    }
+
     /// The fold of the events only tasks read: a task's creation, assignment and state, its
     /// dependencies and blockers, and a handoff's task move.
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
@@ -1270,7 +1291,11 @@ impl State {
                     if t.title == *id {
                         t.title = d.title.clone();
                     }
-                    t.url = t.url.take().or(d.url.clone());
+                    if t.url.is_none() && d.url.is_some() {
+                        t.url = d.url.clone();
+                        // #2573: the record read before spoke of another link.
+                        t.record = None;
+                    }
                     t.created_by.get_or_insert_with(|| e.actor.id.clone());
                 }
             }
@@ -1338,6 +1363,14 @@ impl State {
             Known::DepAdded(d) => {
                 if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
                     t.blocked_by.insert(d.on.clone());
+                }
+            }
+            Known::TaskRecord(d) => {
+                // A record of a task nobody wrote of makes none.
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id))
+                    && d.may_follow(t.record.as_ref())
+                {
+                    t.record = Some(d.clone());
                 }
             }
             Known::DepRemoved(d) => {
@@ -1513,6 +1546,95 @@ mod tests {
             Some("agent:h/s/a"),
             "history kept"
         );
+    }
+
+    /// #2573: what the forge says of a task's record is one value, moved by the table: by date,
+    /// whatever the state, and a task nobody wrote of is not made.
+    #[test]
+    fn a_record_moves_only_as_the_table_lists() {
+        use RecordState::{Completed, NotPlanned, Open};
+        let mut s = State::default();
+        s.apply(&said(Completed, 2));
+        assert!(s.tasks.is_empty(), "a record makes no task");
+        s.apply(&created(None));
+        for (state, day, then) in [
+            // A first `open` is kept with its date: an older close stays out.
+            (Open, 3, (Open, 3)),
+            (Completed, 2, (Open, 3)),
+            (Completed, 4, (Completed, 4)),
+            // The same state, later: a reopening between the two was missed.
+            (Completed, 6, (Completed, 6)),
+            (Open, 5, (Completed, 6)),
+            (NotPlanned, 1, (Completed, 6)),
+            (Completed, 1, (Completed, 6)),
+            (Completed, 6, (Completed, 6)),
+            (Open, 7, (Open, 7)),
+            (NotPlanned, 8, (NotPlanned, 8)),
+        ] {
+            s.apply(&said(state, day));
+            let got = s.tasks["task:p/1"].record.as_ref().map(|r| (r.state, r.at));
+            assert_eq!(got, Some((then.0, date(then.1))), "{state:?} on {day}");
+        }
+        let kept = serde_json::to_value(&s.tasks["task:p/1"]).unwrap();
+        let back: Task = serde_json::from_value(kept.clone()).unwrap();
+        assert_eq!(back, s.tasks["task:p/1"]);
+        // A state file from before the field, or from a binary rolled back to.
+        let mut old = kept;
+        old.as_object_mut().unwrap().remove("record");
+        let old: Task = serde_json::from_value(old).unwrap();
+        assert_eq!(old.record, None);
+    }
+
+    /// #2573: a record stands for the link it was read of.
+    #[test]
+    fn a_changed_link_drops_the_record() {
+        use RecordState::Completed;
+        let url = "https://github.com/o/p/issues/9";
+        let rename = |from: &str, to: &str| {
+            let body = Known::TaskRenamed(crate::event::TaskRenamed {
+                title: None,
+                to: Some(to.into()),
+            });
+            let mut e = agent_ev(body).into_event();
+            e.task = Some(from.into());
+            e
+        };
+        // A link given to a task that had none; the same words again change nothing.
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&created(None));
+        s.apply(&said(Completed, 2));
+        s.apply(&created(Some(url)));
+        assert_eq!(s.tasks["task:p/1"].record, None);
+        s.apply(&said(Completed, 2));
+        s.apply(&created(Some(url)));
+        assert!(s.tasks["task:p/1"].record.is_some());
+        // Linked by its url, a new id leaves it; linked by its id, it does not.
+        s.apply(&rename("task:p/1", "task:p/linked"));
+        assert!(s.tasks["task:p/linked"].record.is_some());
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&created(None));
+        s.apply(&said(Completed, 2));
+        s.apply(&rename("task:p/1", "task:p/2"));
+        assert_eq!(s.tasks["task:p/2"].record, None);
+    }
+
+    fn date(day: u32) -> DateTime<Utc> {
+        format!("2026-03-{day:02}T00:00:00Z").parse().unwrap()
+    }
+
+    fn said(state: RecordState, day: u32) -> Event {
+        let at = date(day);
+        agent_ev(Known::TaskRecord(TaskRecord { state, at })).into_event()
+    }
+
+    fn created(url: Option<&str>) -> Event {
+        agent_ev(Known::TaskCreated(TaskCreated {
+            title: "one".into(),
+            url: url.map(str::to_string),
+        }))
+        .into_event()
     }
 
     #[test]
