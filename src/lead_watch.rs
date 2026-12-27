@@ -332,6 +332,11 @@ mod tests {
             "session": "s", "repo": "o/r", "branch": "a", "profile": "claude", "brief": "b",
             "lead": lead, "why": "w"});
         put(lead, "spawn.requested", None, spawn);
+        let report = serde_json::json!({"agent": "agent:h/s/a", "host": "h", "state": "idle"});
+        put("host:h", "agent.up", None, report);
+        let role =
+            serde_json::json!({"agent": "agent:h/s/a", "level": "implementer", "lead": lead});
+        put("host:h", "agent.role", None, role);
         let title = serde_json::json!({"title": "t"});
         put(lead, "task.created", Some("task:r/1"), title);
 
