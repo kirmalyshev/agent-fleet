@@ -809,6 +809,8 @@ pub(crate) async fn tick(ctx: &Ctx) -> Result<()> {
                     rings.extend(lifted(&state, slug, &branch, &ci.lifted, &spooled));
                     let night = red_main::night::rings;
                     rings.extend(night(&state, slug, &branch, &ci.nights, &spooled));
+                    let gone = red_main::gone::rings;
+                    rings.extend(gone(&state, slug, &branch, &ci.gone, &spooled));
                     let dropped = &ci.dropped;
                     rings.extend(red_main::dropped_rings(
                         &state, slug, &branch, dropped, &spooled,
