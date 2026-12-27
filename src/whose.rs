@@ -26,8 +26,13 @@ struct Background {
 }
 
 /// The nearest background session among `above`, by the program's own records. Where no daemon
-/// ever ran there is none, and nothing else is read.
-fn background(var: &dyn Fn(&str) -> Option<String>, above: &[u32]) -> Option<Background> {
+/// ever ran there is none, and nothing else is read: `above`, which lists every process, is
+/// not asked for.
+fn background(
+    var: &dyn Fn(&str) -> Option<String>,
+    above: impl FnOnce() -> Vec<u32>,
+) -> Option<Background> {
+    let above = std::cell::LazyCell::new(above);
     for p in program::all() {
         let Some(d) = &p.detaching else { continue };
         let Some(folder) = (d.folder)(&|k| var(k)) else {
@@ -95,7 +100,7 @@ fn lineage() -> Vec<u32> {
 /// Whose this process's session is. `data`: where the host keeps the sessions of its agents;
 /// without it a moved session stays as ever.
 pub(crate) fn whose(var: &dyn Fn(&str) -> Option<String>, data: Option<&Path>) -> Whose {
-    let Some(b) = background(var, &lineage()) else {
+    let Some(b) = background(var, lineage) else {
         return Whose::AsEver;
     };
     let agents = data.map(recorded).unwrap_or_default();
@@ -226,13 +231,14 @@ mod tests {
         record(8, "bg");
         // An agent's subagents run in its own process, and its `claude -p` under it, with a
         // record that is no background one: neither is taken for a stranger.
-        assert!(background(&var, &[7]).is_none());
+        assert!(background(&var, || vec![7]).is_none());
         record(99, "interactive");
-        assert!(background(&var, &[99, 7]).is_none());
-        let b = background(&var, &[99, 9, 8, 7]).unwrap();
+        assert!(background(&var, || vec![99, 7]).is_none());
+        let b = background(&var, || vec![99, 9, 8, 7]).unwrap();
         assert_eq!(b.session, "s8");
         assert_eq!(judge(&b, &[]), Whose::Nobody("s8".into()));
         std::fs::remove_file(dir.join("daemon/roster.json")).unwrap();
-        assert!(background(&var, &[8]).is_none(), "no daemon, nothing read");
+        let listed = || panic!("no daemon: no process is listed");
+        assert!(background(&var, listed).is_none());
     }
 }
