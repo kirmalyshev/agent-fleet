@@ -1583,7 +1583,7 @@ impl Detach<'_> {
 }
 
 /// The lock a gate run holds, in its checkout's git common dir.
-const GATE_LOCK: &str = "agent-fleet-merge.lock";
+pub(crate) const GATE_LOCK: &str = "agent-fleet-merge.lock";
 
 /// The lock a batch's runner holds in its checkout's git common dir for as long as it lives.
 const BATCH_LOCK: &str = "agent-fleet-batch.lock";
