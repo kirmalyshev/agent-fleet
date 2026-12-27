@@ -1232,6 +1232,7 @@ mod tests {
                 review: None,
                 mergeable: None,
                 ci: None,
+                title: None,
             }),
         );
         done.ts = Utc::now() + Duration::seconds(1);

@@ -1593,6 +1593,7 @@ mod tests {
                 review: None,
                 mergeable: None,
                 ci: None,
+                title: None,
             }),
         )
         .into_event();
@@ -4824,6 +4825,7 @@ mod tests {
                     review: None,
                     mergeable: None,
                     ci: None,
+                    title: None,
                 }),
             )
             .into_event();
@@ -4877,6 +4879,7 @@ mod tests {
             review: None,
             mergeable: None,
             ci: None,
+            title: None,
         }));
         let mut t = State::default();
         t.apply(&obs(20, PrPhase::Closed, PrChecks::Pass));
