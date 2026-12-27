@@ -2228,6 +2228,72 @@ mod tests {
         hub.abort();
     }
 
+    /// By hand, for the numbers of #2611: `cargo test spool_bench -- --ignored --nocapture`,
+    /// with `TMPDIR` on the disk of the real spool, while a build runs. 20 writers, each on a
+    /// client of its own as separate programs are, queue and replay as a hook does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 24)]
+    #[ignore = "measures the disk"]
+    async fn spool_bench() {
+        let dir = tempfile::tempdir_in(std::env::var_os("TMPDIR").unwrap()).unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Asks for the spool lock now and then: how long anyone waits for it.
+        let probe = std::thread::spawn({
+            let (lock, done) = (spool.with_extension("lock"), done.clone());
+            move || {
+                let mut waits = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = std::time::Instant::now();
+                    drop(crate::lock::lock_blocking(&lock).unwrap());
+                    waits.push(t.elapsed());
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                waits
+            }
+        });
+        let writers: Vec<_> = (0..20)
+            .map(|_| {
+                let c = Client::new(&base, "tok".into(), spool.clone());
+                tokio::spawn(async move {
+                    let mut waits = Vec::new();
+                    for n in 0..25 {
+                        let t = std::time::Instant::now();
+                        c.queue(&block(n)).unwrap();
+                        waits.push(t.elapsed());
+                        c.flush_spool().await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    waits
+                })
+            })
+            .collect();
+        let mut queued = Vec::new();
+        for w in writers {
+            queued.extend(w.await.unwrap());
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let c = Client::new(&base, "tok".into(), spool);
+        c.flush_spool().await.unwrap();
+        assert!(c.spool_lines().unwrap().is_empty());
+        let said = |name: &str, mut v: Vec<Duration>| {
+            v.sort();
+            let at = |q: usize| v[(v.len() - 1) * q / 100];
+            eprintln!(
+                "{name}: n={} median={:?} p95={:?} longest={:?}",
+                v.len(),
+                at(50),
+                at(95),
+                at(100)
+            );
+        };
+        said("a writer keeps its line", queued);
+        said("a wait for spool.lock", probe.join().unwrap());
+        hub.abort();
+    }
+
     #[tokio::test]
     async fn spool_replays_exactly_once() {
         let dir = tempfile::tempdir().unwrap();
