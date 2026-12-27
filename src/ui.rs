@@ -1220,7 +1220,7 @@ fn fold(
         }
         "orphan-pr" => format!("{n} open PRs no agent holds, {by}: {}", subjects()),
         "unmanaged" => format!("{n} sessions on {by} run outside the fleet"),
-        "held" => format!("{n} agents wait on something outside the fleet, each lead told"),
+        "held" => format!("{n} agents are held, each lead told"),
         "kept" => format!("{n} processes kept on purpose"),
         "forgotten" => format!(
             "{n} worktrees with no agent and nothing unsaved: {}",
