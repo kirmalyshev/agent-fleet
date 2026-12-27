@@ -224,6 +224,14 @@ pub(in crate::hub) struct Presses {
     pub held: BTreeMap<String, HeldClose>,
 }
 
+impl Presses {
+    /// Forgets what was answered, so that a press whose writes are gone is taken again. A held
+    /// close is no event yet and stays: it was answered to a person.
+    pub(in crate::hub) fn forget_taken(&mut self) {
+        self.taken.clear();
+    }
+}
+
 /// A refusal, with the newest words where the press stood on older ones.
 #[derive(Debug)]
 pub(in crate::hub) struct Refused {

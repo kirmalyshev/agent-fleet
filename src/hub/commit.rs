@@ -69,27 +69,48 @@ pub(super) fn start(shared: &Shared, db: &Path, before: Before) -> Result<()> {
     Ok(())
 }
 
+/// How often, and how far apart, the log is asked for again after a failed commit before the
+/// hub ends: a disk that is full for a moment answers within this.
+const READ_TRIES: u32 = 5;
+const READ_PAUSE: Duration = Duration::from_millis(2500);
+
+/// The hub cannot go on. A service manager starts it again (exit 75); in a bare pane a person
+/// does.
+fn end(why: &str) -> ! {
+    eprintln!("agent-fleet hub: {why}; ending");
+    std::process::exit(75);
+}
+
+/// With the committer gone nothing would be committed and every write would wait for ever.
+struct EndsWithItsThread;
+
+impl Drop for EndsWithItsThread {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            end("the committer failed");
+        }
+    }
+}
+
 fn run(committer: &Committer, hub: &Weak<Mutex<Hub>>, db: &Path) {
+    let _ends = EndsWithItsThread;
     loop {
         let went = committer.write(Duration::from_millis(100));
         let Some(shared) = hub.upgrade() else { return };
         let Some((through, went)) = went else {
             continue;
         };
-        let failed = {
+        let read_the_book = {
             let mut hub = shared.lock().unwrap_or_else(|e| e.into_inner());
             match went {
                 Ok(()) => {
                     hub.committed(through);
                     false
                 }
-                Err(e) => {
-                    hub.commit_failed(&e);
-                    true
-                }
+                Err(e) => hub.commit_failed(&e),
             }
         };
-        if failed {
+        if read_the_book {
             book::start(&shared, db);
         }
     }
@@ -113,27 +134,36 @@ impl Hub {
     /// The commit rolled back: nothing of it, or of what queued behind it, is in the log, and
     /// nothing of it was sent. What was folded from it goes: the state is read from the log
     /// anew, all under the lock, so that nobody is answered from half of it.
-    fn commit_failed(&mut self, why: &anyhow::Error) {
+    /// Returns whether the decision book is to be read again: not while a reader is at it,
+    /// which reads committed rows only and stays right.
+    fn commit_failed(&mut self, why: &anyhow::Error) -> bool {
         eprintln!(
             "agent-fleet hub: COMMIT FAILED, the writes that waited are refused and the state \
              is read from the log again: {why:#}"
         );
         let Some(committer) = self.committer.clone() else {
-            return;
+            return false;
         };
         committer.waiting.drop_all();
-        match crate::checkpoint::state_of(&self.store).and_then(|s| Ok((s, self.store.len()?))) {
-            Ok((state, events)) => {
-                self.state = state;
-                self.events = events;
+        let read = || {
+            let state = crate::checkpoint::state_of(&self.store)?;
+            Ok::<_, anyhow::Error>((state, self.store.len()?))
+        };
+        let mut tries = 1;
+        (self.state, self.events) = loop {
+            match read() {
+                Ok(read) => break read,
+                Err(e) if tries < READ_TRIES => {
+                    eprintln!("agent-fleet hub: the log cannot be read yet: {e:#}");
+                    tries += 1;
+                    std::thread::sleep(READ_PAUSE);
+                }
+                // Its state holds events no log has: a fresh start is the only honest one.
+                Err(e) => end(&format!("the log cannot be read: {e:#}")),
             }
-            // Its state holds events no log has: a fresh start is the only honest one.
-            Err(e) => {
-                eprintln!("agent-fleet hub: the log cannot be read: {e:#}; ending");
-                std::process::exit(75);
-            }
-        }
-        self.goal_presses = Default::default();
+        };
+        self.goal_presses.forget_taken();
+        let read_the_book = !self.book.being_read();
         self.book.step(book::Step::Again);
         self.board_cache = [None, None];
         let last = committer.waiting.last();
@@ -142,6 +172,7 @@ impl Hub {
             p.failed += 1;
         });
         self.waiters.changed();
+        read_the_book
     }
 
     /// Commits what waits now, with the hub's lock held: before the process is replaced.
@@ -151,7 +182,10 @@ impl Hub {
         };
         match committer.write(Duration::ZERO) {
             Some((through, Ok(()))) => self.committed(through),
-            Some((_, Err(e))) => self.commit_failed(&e),
+            // No reader is started: the process is about to be replaced.
+            Some((_, Err(e))) => {
+                self.commit_failed(&e);
+            }
             None => {}
         }
     }
@@ -187,13 +221,14 @@ pub(super) async fn committed(AxState(hub): AxState<Shared>, req: Request, next:
 #[cfg(test)]
 pub(super) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::time::Instant;
 
     use serde_json::Value;
 
     use super::*;
-    use crate::event::{Actor, ActorKind, Envelope, Known, TaskAssigned};
-    use crate::hub::{Tokens, router_shared};
+    use crate::event::{
+        Actor, ActorKind, AgentRole, AgentState, AgentUp, Envelope, Known, Level, TaskAssigned,
+    };
+    use crate::hub::{Scope, Tokens, router_shared};
 
     /// A hub over a log on disk, whose commit a test holds, slows or fails.
     pub(in crate::hub) struct Bed {
@@ -202,10 +237,11 @@ pub(super) mod tests {
         pub(in crate::hub) hub: Shared,
         pub(in crate::hub) closed: Arc<AtomicBool>,
         pub(in crate::hub) fail: Arc<AtomicBool>,
+        /// Commits begun, a held one too.
         commits: Arc<AtomicUsize>,
     }
 
-    pub(in crate::hub) fn bed(delay: Duration) -> Bed {
+    pub(in crate::hub) fn bed() -> Bed {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("hub.db");
         let hub = Hub::new(Store::open(&db).unwrap()).unwrap();
@@ -216,11 +252,10 @@ pub(super) mod tests {
             let (closed, fail, commits): (_, Arc<AtomicBool>, _) =
                 (closed.clone(), Arc::clone(&fail), commits.clone());
             Box::new(move || {
-                std::thread::sleep(delay);
+                commits.fetch_add(1, Ordering::SeqCst);
                 while closed.load(Ordering::SeqCst) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                commits.fetch_add(1, Ordering::SeqCst);
                 anyhow::ensure!(!fail.load(Ordering::SeqCst), "disk full");
                 Ok(())
             })
@@ -287,7 +322,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn a_write_is_checked_against_what_waits_and_shown_and_answered_after_its_commit() {
-        let bed = bed(Duration::ZERO);
+        let bed = bed();
         let base = served(&bed).await;
         let mut stream = bed.hub.lock().unwrap().tx.subscribe();
         bed.closed.store(true, Ordering::SeqCst);
@@ -322,29 +357,52 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn two_writes_of_one_note_of_the_hub_both_stay_while_they_wait() {
-        let bed = bed(Duration::ZERO);
+        let bed = bed();
         bed.closed.store(true, Ordering::SeqCst);
         let mut hub = bed.hub.lock().unwrap();
         hub.clear_note("one").unwrap();
         hub.clear_note("two").unwrap();
         assert_eq!(hub.cleared_notes().len(), 2);
-        let now = chrono::Utc::now();
-        let press = |hub: &mut Hub| hub.give("do it", "p1", now);
-        // Refused or taken, the second press sees what the first left.
-        let first = press(&mut hub);
-        let second = press(&mut hub);
-        if let Ok(first) = first {
-            let second = second.unwrap();
-            assert!(second.duplicate);
-            assert_eq!(second.id, first.id);
+        // A board press twice, with a coordinator to take it.
+        let actor = Actor {
+            kind: ActorKind::Agent,
+            id: "agent:h/s/root".into(),
+        };
+        let role = Known::AgentRole(AgentRole {
+            agent: actor.id.clone(),
+            level: Some(Level::RootCoordinator),
+            lead: None,
+            domain: None,
+        });
+        let role = serde_json::to_value(Envelope::new(actor, "p", role)).unwrap();
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let up = Known::AgentUp(AgentUp {
+            agent: "agent:h/s/root".into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Idle,
+            pane: None,
+        });
+        let up = serde_json::to_value(Envelope::new(host, "p", up)).unwrap();
+        for event in [up, role] {
+            hub.submit_as(&event, &Scope::Shared(Arc::default()))
+                .unwrap();
         }
+        let now = chrono::Utc::now();
+        let first = hub.give("do it", "p1", now).unwrap();
+        let second = hub.give("do it", "p1", now).unwrap();
+        assert!(!first.duplicate && second.duplicate);
+        assert_eq!(second.id, first.id);
         drop(hub);
         bed.closed.store(false, Ordering::SeqCst);
     }
 
     #[tokio::test]
     async fn a_failed_commit_refuses_all_in_it_and_the_state_is_read_from_the_log_anew() {
-        let bed = bed(Duration::ZERO);
+        let bed = bed();
         let base = served(&bed).await;
         let mut stream = bed.hub.lock().unwrap().tx.subscribe();
         let kept = assign("agent:h/s/a", "task:p/1");
@@ -373,43 +431,47 @@ pub(super) mod tests {
         assert_eq!(logged(&bed), 2);
     }
 
-    /// The test bed of #2649: a commit of one second, fifty writers and a reader.
+    /// With a full disk every batch fails: one reader of the book, not one more for each.
+    #[test]
+    fn failed_commits_start_one_reader_of_the_book_while_it_reads() {
+        let bed = bed();
+        let mut hub = bed.hub.lock().unwrap();
+        let state = hub.state.clone();
+        hub.take_book(state, Default::default(), None).unwrap();
+        let why = anyhow::anyhow!("disk full");
+        let readers = (0..3).filter(|_| hub.commit_failed(&why)).count();
+        assert_eq!(readers, 1);
+    }
+
+    /// The test bed of #2649: fifty writers and a reader while a commit is held.
     #[tokio::test(flavor = "multi_thread")]
     async fn fifty_writers_share_their_commits_and_a_reader_does_not_wait() {
-        let bed = bed(Duration::from_secs(1));
+        let bed = bed();
         let base = served(&bed).await;
-        let began = Instant::now();
-        let writers: Vec<_> = (0..50)
-            .map(|n| {
-                let event = assign(&format!("agent:h/s/a{n}"), &format!("task:p/{n}"));
-                let posted = post(&base, &event);
-                tokio::spawn(async move { (posted.await.unwrap(), began.elapsed()) })
-            })
-            .collect();
-        let mut reads = Vec::new();
-        while !writers.iter().all(|w| w.is_finished()) {
-            let asked = Instant::now();
-            assert_eq!(state(&base).await, StatusCode::OK);
-            reads.push(asked.elapsed());
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let write = |n: usize| {
+            let event = assign(&format!("agent:h/s/a{n}"), &format!("task:p/{n}"));
+            post(&base, &event)
+        };
+        let folded = async |n: u64| {
+            while bed.hub.lock().unwrap().events < n {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        bed.closed.store(true, Ordering::SeqCst);
+        let mut writers = vec![write(0)];
+        while bed.commits.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
-        let mut took = Vec::new();
+        writers.extend((1..50).map(write));
+        folded(50).await;
+        // Answered with the commit still held.
+        assert_eq!(state(&base).await, StatusCode::OK);
+        bed.closed.store(false, Ordering::SeqCst);
         for w in writers {
-            let (status, at) = w.await.unwrap();
-            assert_eq!(status, StatusCode::OK);
-            took.push(at);
+            assert_eq!(w.await.unwrap(), StatusCode::OK);
         }
-        took.sort();
-        reads.sort();
-        let commits = bed.commits.load(Ordering::SeqCst);
-        eprintln!(
-            "50 writers: p95 {:?}, longest {:?}; reader: p99 {:?}, longest {:?}; {commits} commits",
-            took[47],
-            took[49],
-            reads[reads.len() * 99 / 100],
-            reads[reads.len() - 1],
-        );
-        assert!(commits <= 4, "{commits}");
-        assert!(reads[reads.len() - 1] < Duration::from_millis(700));
+        // The one held, and the rest together.
+        assert_eq!(bed.commits.load(Ordering::SeqCst), 2);
+        assert_eq!(logged(&bed), 50);
     }
 }

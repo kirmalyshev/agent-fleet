@@ -52,6 +52,11 @@ impl ReadingBook {
         }
     }
 
+    /// Whether a reader of the log is at it.
+    pub(super) fn being_read(&self) -> bool {
+        matches!(self.0, Stage::Reading)
+    }
+
     pub(super) fn get(&self) -> Option<&Book> {
         match &self.0 {
             Stage::Read(book) => Some(book),

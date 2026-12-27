@@ -803,7 +803,7 @@ fn a_book_that_failed_says_so_where_the_decisions_would_stand() {
 
 /// The fleet of the view's tests over a log on disk, the book read; `closed` then holds commits.
 fn held_bed() -> crate::hub::commit::tests::Bed {
-    let bed = crate::hub::commit::tests::bed(std::time::Duration::ZERO);
+    let bed = crate::hub::commit::tests::bed();
     let mut h = bed.hub.lock().unwrap();
     h.state = Log::new().s;
     let state = h.state.clone();
@@ -852,8 +852,10 @@ async fn a_press_whose_commit_failed_is_taken_again() {
     bed.closed.store(true, Ordering::SeqCst);
     bed.fail.store(true, Ordering::SeqCst);
     let mut h = bed.hub.lock().unwrap();
-    press(&mut h, "p1", now(), accept(1)).unwrap();
+    press(&mut h, "p1", now(), not_a_goal()).unwrap();
     assert_eq!(h.goal_presses.taken.len(), 1);
+    // Something for the commit that fails: a held close writes nothing yet.
+    h.clear_note("x").unwrap();
     drop(h);
     bed.closed.store(false, Ordering::SeqCst);
     while bed.hub.lock().unwrap().progress.borrow().failed == 0 {
@@ -861,8 +863,10 @@ async fn a_press_whose_commit_failed_is_taken_again() {
     }
     let mut h = bed.hub.lock().unwrap();
     assert!(h.goal_presses.taken.is_empty());
+    // A held close is no event: the person was answered, and it stays.
+    assert_eq!(h.goal_presses.held.len(), 1);
     // The fleet of this test is in no log, so the rebuilt state may refuse it: not as a
     // press written already.
-    let again = press(&mut h, "p1", now(), accept(1));
+    let again = press(&mut h, "p1", now(), not_a_goal());
     assert!(!matches!(&again, Ok(a) if a.get("duplicate").is_some()));
 }
