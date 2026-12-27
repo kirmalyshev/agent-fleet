@@ -318,9 +318,19 @@ fn wants_services(
         .iter()
         .any(|role| super::service(role, &ctx.cli.instance).is_some());
     let in_panes = before.panes.iter().any(|p| p.role != Role::Coordinator);
-    if running || in_panes || by_hand {
+    // A move takes the hub and the host from their panes while they run: with both up it was
+    // taken before this.
+    if in_panes && !by_hand {
         return Err(Halt::failed(
-            "this fleet already runs; setup cannot move it to services yet, and changed nothing",
+            "this fleet was set up in panes and is not all up; a move takes it as it runs, and \
+             nothing was changed",
+            "run `agent-fleet setup` to bring it up, then `agent-fleet setup --service`",
+        ));
+    }
+    if running || by_hand {
+        return Err(Halt::failed(
+            "this fleet already runs, not in panes of setup's; setup cannot move it to services \
+             yet, and changed nothing",
             without,
         ));
     }
