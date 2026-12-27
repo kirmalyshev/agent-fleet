@@ -2007,6 +2007,7 @@ async fn look_at_own_host(
     commit: Option<&str>,
     clone: &Path,
     now: chrono::DateTime<chrono::Utc>,
+    proved: &mut Option<String>,
 ) {
     let (theirs, last) = {
         let hub = hub.lock().unwrap();
@@ -2016,8 +2017,8 @@ async fn look_at_own_host(
     let differs = commit.zip(theirs).filter(|(ours, theirs)| ours != theirs);
     let runs = match differs {
         None => None,
-        // Already looked at: git is asked once for each commit of the host.
-        Some((_, theirs)) if last.as_ref().is_some_and(|l| l.host_commit == theirs) => return,
+        // Git answered for this commit of the host, whichever way: it is not asked again.
+        Some((_, theirs)) if proved.as_ref() == Some(&theirs) => return,
         Some((ours, theirs)) => {
             let says = format!("agent-fleet - {theirs}");
             let older = match crate::update::can_follow(clone, Some(ours), &says).await {
@@ -2026,6 +2027,8 @@ async fn look_at_own_host(
                 Err(Refusal::Definite(_)) => None,
                 Err(Refusal::Retry(_)) => Some(false),
             };
+            // "Cannot tell" is no proof: asked again at the next look.
+            *proved = (older != Some(false)).then(|| theirs.clone());
             older.map(|older| crate::state::HubRuns {
                 host: name.into(),
                 commit: ours.into(),
@@ -2038,12 +2041,21 @@ async fn look_at_own_host(
     hub.lock().unwrap().runs = runs;
 }
 
-async fn send_due_forever(hub: Shared) {
+/// Apart from the sending loop, which must not wait for git.
+async fn look_at_own_host_forever(hub: Shared) {
     let name = panes::Local::default().host;
+    let mut proved = None;
     loop {
         let clone = crate::update::clone_dir();
         let commit = crate::cmdline::COMMIT;
-        look_at_own_host(&hub, &name, commit, &clone, chrono::Utc::now()).await;
+        let now = chrono::Utc::now();
+        look_at_own_host(&hub, &name, commit, &clone, now, &mut proved).await;
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
+async fn send_due_forever(hub: Shared) {
+    loop {
         let all = {
             let mut hub = hub.lock().unwrap();
             let now = chrono::Utc::now();
@@ -2588,6 +2600,7 @@ pub async fn serve(
     tokio::spawn(announce_asks(shared.clone(), shown.clone(), opener));
     tokio::spawn(prune_images_forever(shared.clone()));
     tokio::spawn(send_due_forever(shared.clone()));
+    tokio::spawn(look_at_own_host_forever(shared.clone()));
     book::start(&shared, db);
     tokio::spawn(read_tallies(shared.clone()));
     // Only the instance's own hub: another db beside this machine's fleet.toml is a trial.
@@ -4585,10 +4598,16 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
         git(&["init", "-q"]);
-        let [old, new] = ["one", "two"].map(|m| {
+        let commit = |m| {
             git(&["commit", "-q", "--allow-empty", "-m", m]);
             git(&["rev-parse", "HEAD"])
-        });
+        };
+        let old = commit("one");
+        // A clone that has not fetched what the host runs yet.
+        let behind = tempfile::tempdir().unwrap();
+        let behind = behind.path().to_str().unwrap();
+        git(&["clone", "-q", ".", behind]);
+        let new = commit("two");
         let mut h = hub();
         let host = Actor {
             kind: ActorKind::Host,
@@ -4607,22 +4626,40 @@ mod tests {
         };
         let hour = chrono::Duration::hours(1);
 
-        // Another name, the same commit and a hub that is the newer one say nothing.
-        look_at_own_host(&shared, "b", Some(&old), tmp.path(), now).await;
-        look_at_own_host(&shared, "a", Some(&new), tmp.path(), now).await;
+        let mut proved = None;
+        let look = async |name, ours: &str, clone, proved: &mut Option<String>| {
+            look_at_own_host(&shared, name, Some(ours), clone, now, proved).await
+        };
+
+        // Another name and the same commit say nothing, and ask git nothing.
+        look("b", &old, tmp.path(), &mut proved).await;
+        look("a", &new, tmp.path(), &mut proved).await;
+        assert!(found(now + hour).is_none() && proved.is_none());
+
+        // A hub newer than its host says nothing, and that proof is kept: with no clone to ask,
+        // a second look would otherwise say "another".
+        let newest = commit("three");
+        look("a", &newest, tmp.path(), &mut proved).await;
+        look("a", &newest, Path::new("/nonexistent"), &mut proved).await;
         assert!(found(now + hour).is_none());
 
-        look_at_own_host(&shared, "a", Some(&old), tmp.path(), now).await;
+        proved = None;
+        look("a", &old, tmp.path(), &mut proved).await;
         assert!(found(now).is_none(), "not yet an hour");
         let said = found(now + hour).unwrap().detail;
         assert!(said.contains("an older program"), "{said}");
 
-        // A commit the clone does not have proves nothing.
+        // A commit the clone does not have proves nothing, and is asked about again.
+        proved = None;
         shared.lock().unwrap().runs = None;
-        let unknown = "0123456789012345678901234567890123456789";
-        look_at_own_host(&shared, "a", Some(unknown), tmp.path(), now).await;
+        look("a", &old, Path::new(behind), &mut proved).await;
+        assert!(proved.is_none());
         let said = found(now + hour).unwrap().detail;
         assert!(said.contains("another program"), "{said}");
+        git(&["-C", behind, "fetch", "-q"]);
+        look("a", &old, Path::new(behind), &mut proved).await;
+        let said = found(now + hour).unwrap().detail;
+        assert!(said.contains("an older program"), "{said}");
     }
 
     impl Hub {
