@@ -1291,10 +1291,27 @@ impl Host {
                         }
                     })
                 };
-                let stop = |pids: Vec<u32>| crate::sweep::stop_leaked(pids);
                 // A retired agent's dir goes only if it is still retired now: the job's
                 // snapshot may be minutes old, and a respawn of the same id reuses the dir.
                 let host = self.cfg.host.clone();
+                // The keeps as they are now; with no state they are unknown: nobody stops.
+                let stop = |pids: Vec<u32>, since| {
+                    let (view, host) = (self.view().ok(), host.clone());
+                    async move {
+                        let Some(view) = view else { return };
+                        let kept = |procs: &crate::scan::Procs, pid: u32| {
+                            let now = chrono::Utc::now();
+                            crate::scan::keep_covers_for_automation(
+                                &view.state,
+                                procs,
+                                &host,
+                                pid,
+                                now,
+                            )
+                        };
+                        crate::sweep::stop_leaked(pids, since, &kept).await
+                    }
+                };
                 let retired_since = |p: &Path| {
                     self.view().ok().and_then(|v| {
                         crate::sweep::retired_tmp_since(&v.state, &host)
@@ -1308,7 +1325,7 @@ impl Host {
                     crate::sweep::floor_line(),
                     fs,
                     probe,
-                    stop,
+                    &stop,
                     retired_since,
                     &mut trep,
                 )
@@ -1320,7 +1337,7 @@ impl Host {
                     crate::sweep::floor_line(),
                     fs,
                     probe,
-                    stop,
+                    &stop,
                     retired_since,
                     &mut trep,
                 )
