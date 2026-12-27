@@ -23,6 +23,19 @@ pub fn no_forge(level: Level, branch: &str) -> String {
     out
 }
 
+/// What a brief says last for a repository on OneDev: it overrides the `gh` commands the
+/// template speaks of.
+pub fn onedev(repo: &str) -> String {
+    format!(
+        "This repository is on OneDev: `gh` does not work for it. Where this brief says `gh`, do this instead:\n\
+         - Open a pull request: push your branch, then `agent-fleet pr open {repo} --title \"<title>\" --body-file <file>`.\n\
+         - Comment on one: `agent-fleet pr comment {repo} <number> --body-file <file>`.\n\
+         - Write a pull request as `{repo}#pr<number>`, in every tell and every `agent-fleet` command: `{repo}#<number>` is an issue there.\n\
+         - No command reads an issue or a pull request's text: read the commits, and ask your lead for what is missing.\n\
+         - `agent-fleet merge` merges one approved pull request at a time, never a batch."
+    )
+}
+
 /// The text after a `--- brief ---` line, or the whole file.
 pub fn brief_body(src: &str) -> &str {
     src.split_once("--- brief ---")

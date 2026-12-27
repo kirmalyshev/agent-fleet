@@ -416,6 +416,9 @@ if grep -qF "for its next report" "$t/out"; then echo "setup-e2e: waited for a h
 show --remove
 exits 1
 said "nothing was taken away"
+# It names the coordinator it would close, with what herdr calls its workspace.
+said "in workspace \`coordinator\`"
+said "setup started it"
 [ "$(panes)" -eq "$before" ]
 
 # A person's own pane is a terminal: there the yes can be typed. The agent is down since the

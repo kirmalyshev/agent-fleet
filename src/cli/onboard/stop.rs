@@ -9,6 +9,17 @@ use super::run::Journal;
 use super::{Fleet, Hub, look_at_fleet, named};
 use crate::cli::ctx::Ctx;
 
+/// What a stop says to do after `next`.
+#[derive(Debug)]
+enum Then {
+    /// A plain `setup`.
+    Setup,
+    /// This command, where a plain `setup` would not do.
+    Run(String),
+    /// Nothing: `next` names its own command.
+    Nothing,
+}
+
 /// Why a run cannot go on, carried up as its error.
 #[derive(Debug)]
 pub(super) struct Halt {
@@ -16,8 +27,7 @@ pub(super) struct Halt {
     person: bool,
     what: String,
     next: String,
-    /// The command to run when that is done, where a plain `setup` would not do.
-    again: Option<String>,
+    then: Then,
     /// The whole of what is said, when it is not the three parts.
     whole: Option<String>,
 }
@@ -29,7 +39,7 @@ impl Halt {
             person: true,
             what: "setup waits for the person".into(),
             next: String::new(),
-            again: None,
+            then: Then::Nothing,
             whole: Some(said),
         })
     }
@@ -42,6 +52,17 @@ impl Halt {
         Self::of(true, what, next)
     }
 
+    /// A failure whose `next` names its own command: a plain `setup` is not added after it.
+    pub(super) fn failed_alone(what: impl Into<String>, next: impl Into<String>) -> anyhow::Error {
+        anyhow::Error::new(Halt {
+            person: false,
+            what: what.into(),
+            next: next.into(),
+            then: Then::Nothing,
+            whole: None,
+        })
+    }
+
     /// A stop before anything of the call is written down: only the same call keeps its choices.
     pub(super) fn before_anything(
         what: impl Into<String>,
@@ -52,7 +73,7 @@ impl Halt {
             person: true,
             what: what.into(),
             next: next.into(),
-            again: Some(again),
+            then: Then::Run(again),
             whole: None,
         })
     }
@@ -62,7 +83,7 @@ impl Halt {
             person,
             what: what.into(),
             next: next.into(),
-            again: None,
+            then: Then::Setup,
             whole: None,
         })
     }
@@ -166,7 +187,7 @@ fn render(halt: &Halt, here: &[String]) -> String {
     for line in halt.next.lines() {
         let _ = writeln!(out, "  {line}");
     }
-    if halt.again.is_none() {
+    if matches!(halt.then, Then::Setup) {
         out.push_str("  Then run `agent-fleet setup` again: what is done stays.\n");
     }
     out
@@ -180,7 +201,7 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
         next: "fix what is named above; if it is not clear, show all of this to someone who \
                can help"
             .into(),
-        again: None,
+        then: Then::Setup,
         whole: None,
     });
     let token_file = ctx.cli.token_file.clone();
@@ -204,7 +225,7 @@ pub(super) async fn report(ctx: &Ctx, dir: &Path, journal: Option<&Journal>, e: 
     let said = render(&halt, &here);
     print!("{}", named(&clean(said)));
     // As it was given, so not passed through `named`.
-    if let Some(command) = &halt.again {
+    if let Then::Run(command) = &halt.then {
         println!(
             "  Then run the same command again:\n    {}",
             clean(command.clone())
@@ -263,7 +284,7 @@ mod tests {
             person: false,
             what: "w".into(),
             next: "run `agent-fleet setup --remove` first".into(),
-            again: None,
+            then: Then::Setup,
             whole: None,
         };
         let said = render(&halt, &[]);
@@ -284,7 +305,7 @@ mod tests {
     #[test]
     fn a_stop_has_three_parts_and_says_who_is_next() {
         let halt = |person| Halt {
-            again: None,
+            then: Then::Setup,
             whole: None,
             person,
             what: "w".into(),
@@ -297,5 +318,10 @@ mod tests {
              What to do next:\n  n1\n  n2\n  Then run `agent-fleet setup` again: what is done stays.\n"
         );
         assert!(render(&halt(true), &[]).contains("What needs you:\n  w"));
+        let alone = Halt {
+            then: Then::Nothing,
+            ..halt(false)
+        };
+        assert!(render(&alone, &[]).ends_with("  n1\n  n2\n"));
     }
 }

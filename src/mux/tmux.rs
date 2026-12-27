@@ -284,6 +284,9 @@ pub struct Tmux {
     /// Test: how much longer a read of the process table takes.
     #[cfg(test)]
     pub(crate) slow_table: AtomicU64,
+    /// How many processes of the last list had their arguments read.
+    #[cfg(test)]
+    args_read: AtomicU64,
     /// The server's name (`tmux -L`).
     socket: String,
     /// Where `setup --service` puts the unit of that server. With one there, only it starts
@@ -296,6 +299,8 @@ pub struct Tmux {
     session: String,
     /// The fleet instance its panes' `agent-fleet` talks to (`spawn::pane_identity`).
     pub(crate) instance: String,
+    /// Starts of the skipped unit since its server last answered.
+    unit_starts: AtomicU32,
     /// The server's pid as the last listing gave it; 0 while there is none.
     server: AtomicU32,
     feed: OnceLock<watch::Sender<Shot>>,
@@ -325,11 +330,14 @@ impl Tmux {
             socket: format!("agent-fleet-{instance}"),
             session: session.to_string(),
             instance: instance.to_string(),
+            unit_starts: AtomicU32::new(0),
             server: AtomicU32::new(0),
             #[cfg(test)]
             after_rows: AtomicU64::new(0),
             #[cfg(test)]
             slow_table: AtomicU64::new(0),
+            #[cfg(test)]
+            args_read: AtomicU64::new(0),
             feed: OnceLock::new(),
         })
     }
@@ -344,6 +352,12 @@ impl Tmux {
         self.unit = file.to_path_buf();
         self.unit_says = std::sync::Mutex::new(Some(says));
         self
+    }
+
+    /// This server as if there were no unit: none of its commands leaves the server to one, and
+    /// none is started.
+    pub(crate) fn leave_unit(&mut self) {
+        self.unit = std::path::PathBuf::new();
     }
 
     /// The name of its server, as `-L` takes it.
@@ -505,21 +519,51 @@ impl Tmux {
     /// The unit's name and word while its server does not answer; `None`: it answers, or there
     /// is no unit, and then a window starts a server.
     pub(crate) async fn away(&self) -> Option<(String, crate::service_unit::Away)> {
-        if !crate::service_unit::made(&self.unit) {
-            return None;
-        }
-        // Any other fault is the window's to report.
-        let none = self.server().await.err()?.is::<NotTaken>();
-        let name = self.unit.file_name()?.to_string_lossy().into_owned();
-        if !none {
-            return None;
-        }
+        let name = self.unit_without_server().await?;
         #[cfg(test)]
         if let Some(says) = *self.unit_says.lock().unwrap() {
             return Some((name, says));
         }
         let says = crate::service_unit::ask(&name).await;
-        Some((name, says))
+        let starts = self.unit_starts.load(Ordering::Relaxed);
+        Some((name, crate::service_unit::answer(&says, starts)))
+    }
+
+    /// The unit's name, while there is a unit and its server does not answer.
+    async fn unit_without_server(&self) -> Option<String> {
+        if !crate::service_unit::made(&self.unit) {
+            return None;
+        }
+        match self.server().await {
+            Ok(_) => {
+                self.unit_starts.store(0, Ordering::Relaxed);
+                return None;
+            }
+            // Any other fault is the window's to report.
+            Err(e) if !e.is::<NotTaken>() => return None,
+            Err(_) => {}
+        }
+        Some(self.unit.file_name()?.to_string_lossy().into_owned())
+    }
+
+    /// Starts the unit whose start was skipped, now that no server answers; says what it did.
+    /// The one place that does: [`Tmux::away`] only asks.
+    pub(crate) async fn start_skipped_unit(&self) -> Option<String> {
+        use crate::service_unit as unit;
+        let name = self.unit_without_server().await?;
+        let starts = self.unit_starts.load(Ordering::Relaxed);
+        if !unit::due(&unit::ask(&name).await, starts) {
+            return None;
+        }
+        self.unit_starts.store(starts + 1, Ordering::Relaxed);
+        let mut said = match unit::start(&name).await {
+            Ok(()) => format!("started {name}: its start was skipped, and its server is gone"),
+            Err(e) => format!("{name} could not be started: {e:#}"),
+        };
+        if starts + 1 == unit::SKIPPED_STARTS {
+            said.push_str("; no more tries until a server answers");
+        }
+        Some(said)
     }
 
     /// The pid of a server that answers beside its unit, which did not start it.
@@ -551,9 +595,16 @@ impl Tmux {
             self.after_rows.load(Ordering::Relaxed),
         ))
         .await;
-        let t = tokio::task::spawn_blocking(crate::kill::table)
+        // Only who runs under whom, by name: `kill::table` also reads arguments and services,
+        // one `ps` for each `agent-fleet` process, at every list (#2529).
+        let t = tokio::task::spawn_blocking(crate::kill::names)
             .await
             .context("ps")??;
+        #[cfg(test)]
+        self.args_read.store(
+            t.values().filter(|p| p.args.is_some()).count() as u64,
+            Ordering::Relaxed,
+        );
         #[cfg(test)]
         tokio::time::sleep(Duration::from_millis(
             self.slow_table.load(Ordering::Relaxed),
@@ -972,6 +1023,14 @@ impl Tmux {
             "pane.process_info" => {
                 let (r, _) = self.pane(&s("pane_id")).await?;
                 Ok(json!({ "process_info": { "shell_pid": r.pid, "window_id": r.window } }))
+            }
+            // herdr lists its workspaces with their labels; here the window of a pane has one.
+            "pane.window_name" => {
+                let (r, _) = self.pane(&s("pane_id")).await?;
+                let name = self
+                    .run(&["display-message", "-p", "-t", &r.window, "#{window_name}"])
+                    .await?;
+                Ok(json!({ "window_name": name.trim() }))
             }
             "workspace.create" => self.window_in(&s("cwd"), &s("label")).await,
             "worktree.create" => {
@@ -1411,6 +1470,26 @@ mod tests {
         assert!(no_start());
     }
 
+    /// A scratch host has the instance's name and a tmux of its own: the unit is not its own.
+    #[tokio::test]
+    async fn a_scratch_port_leaves_the_unit_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("unit");
+        std::fs::write(&file, crate::service_unit::MARK).unwrap();
+        let instance = format!("t{}-scratch", std::process::id());
+        let t = Tmux::new(&instance, "s").unwrap();
+        let t = t.under_unit(&file, crate::service_unit::Away::Down);
+        let port = crate::mux::Mux::Tmux(std::sync::Arc::new(t)).without_units();
+        let crate::mux::Mux::Tmux(t) = &port else {
+            panic!("tmux");
+        };
+        let cmd = t.command(&["new-session"]);
+        assert!(!cmd.as_std().get_args().any(|a| a == "-N"));
+        let port = port.with_seat(dir.path(), "s", "i");
+        assert_eq!(port.server_away().await, None);
+        assert_eq!(port.start_skipped_unit().await, None);
+    }
+
     #[test]
     fn a_renamed_window_keeps_its_issue() {
         assert_eq!(window_renamed("w-1 #718", "w-9"), "w-9 #718");
@@ -1545,6 +1624,27 @@ mod tests {
         let fake = dir.join("claude");
         std::fs::copy(sh, &fake).unwrap();
         fake.to_string_lossy().into_owned()
+    }
+
+    /// A list asks for the arguments of no process, also with an `agent-fleet` one running.
+    #[tokio::test]
+    async fn a_list_of_panes_reads_no_process_arguments() {
+        let Some(srv) = Server::start() else { return };
+        srv.tmux(&["new-session", "-d", "-s", "fleet", "sleep 600"]);
+        let dir = tempfile::tempdir().unwrap();
+        let named = dir.path().join("agent-fleet");
+        std::os::unix::fs::symlink("/bin/sleep", &named).unwrap();
+        let mut child = std::process::Command::new(&named)
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let seen = crate::kill::names().unwrap();
+        let listed = srv.tmux.panes().await;
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(seen[&child.id()].name, "agent-fleet");
+        assert!(!listed.unwrap().is_empty());
+        assert_eq!(srv.tmux.args_read.load(Ordering::Relaxed), 0);
     }
 
     /// A pane that ends between the list and the process table is not one its agent left: that

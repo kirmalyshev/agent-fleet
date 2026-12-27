@@ -309,7 +309,15 @@ async fn only_the_boards_own_page_with_the_shared_token_opens_a_lead() {
     assert_eq!(status(COORD, Some("scoped"), None).await, Some(403));
     assert_eq!(status(WORKER, shared, None).await, Some(403));
     assert_eq!(status("agent:h/s/nobody", shared, None).await, Some(403));
-    assert_eq!(status(FAR, shared, None).await, Some(409));
+    // Another machine's seat is upgraded, and told why in messages: its host offers nothing.
+    let mut far = rig.open(FAR, shared, None).await.unwrap();
+    assert_eq!(next(&mut far).await["type"], "machine");
+    assert_eq!(next(&mut far).await["type"], "answers");
+    let end = next(&mut far).await;
+    assert_eq!(
+        (&end["type"], &end["final"]),
+        (&json!("gone"), &json!(true))
+    );
     assert!(rig.open(LEAD, shared, None).await.is_ok());
 
     let list = format!("http://{}/board/panes", rig.addr);
@@ -323,12 +331,13 @@ async fn only_the_boards_own_page_with_the_shared_token_opens_a_lead() {
     assert_eq!(shown, [COORD, FAR, LEAD], "the coordinator, then the leads");
     assert!(panes[0]["reason"].is_null());
     let why = panes[1]["reason"].as_str().unwrap();
-    assert!(why.contains("on host elsewhere, another computer"), "{why}");
+    assert_eq!(why, "it runs on host elsewhere, another computer");
     let command = format!("agent-fleet peek {FAR}");
-    assert_eq!(
-        panes[1]["commands"],
-        serde_json::json!([{ "machine": "elsewhere", "command": command }])
-    );
+    // Its host offers nothing: what shows the screen there, then what turns reading on.
+    let says = "Shows its screen there, once";
+    let first = serde_json::json!({ "says": says, "machine": "elsewhere", "command": command });
+    assert_eq!(panes[1]["commands"][0], first);
+    assert_eq!(panes[1]["commands"].as_array().unwrap().len(), 3);
     assert!(panes[0].get("commands").is_none());
     assert!(panes[0].get("pane").is_none(), "no pane id leaves the hub");
 }
@@ -822,4 +831,117 @@ async fn an_uploaded_file_is_pasted_as_its_path_with_no_enter() {
     let path = crate::files::dropped(&files.join(&file));
     assert!(path.contains("up\\ loads"), "{path}");
     assert_eq!(calls[0].1["text"], format!("{path} "));
+}
+
+/// The ping rules, on a host whose socket stops answering without closing.
+#[tokio::test]
+async fn a_host_whose_line_dies_silently_ends_the_view_to_be_tried_again() {
+    let rig = rig_pinging(Duration::from_millis(500)).await;
+    std::fs::write(rig.dir.path().join("pane-tokens"), "panes:elsewhere abc\n").unwrap();
+    let dial = |path: String| {
+        let mut request = format!("ws://{}{path}", rig.addr)
+            .into_client_request()
+            .unwrap();
+        let bearer = "Bearer abc".parse().unwrap();
+        request.headers_mut().insert("authorization", bearer);
+        async { tokio_tungstenite::connect_async(request).await.unwrap().0 }
+    };
+    // Listed and not connected: tried again, not given up.
+    let mut early = rig.open(FAR, Some("shared"), None).await.unwrap();
+    assert_eq!(next(&mut early).await["type"], "machine");
+    assert_eq!(next(&mut early).await["type"], "answers");
+    let end = next(&mut early).await;
+    assert!(
+        end["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not connected now"),
+        "{end}"
+    );
+    assert!(end["final"].is_null(), "{end}");
+
+    let mut control = dial("/host/panes".into()).await;
+    let (asked, mut open) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        while let Some(Ok(said)) = control.next().await {
+            if let Ws::Text(text) = said {
+                let _ = asked
+                    .send(serde_json::from_str::<Value>(&text).unwrap())
+                    .await;
+            }
+        }
+    });
+    until("the host is registered", || {
+        rig.hub.lock().unwrap().remote.has("elsewhere")
+    })
+    .await;
+    let mut page = rig.open(FAR, Some("shared"), None).await.unwrap();
+    assert_eq!(next(&mut page).await["type"], "machine");
+    assert_eq!(next(&mut page).await["type"], "answers");
+    let view = open.recv().await.unwrap()["view"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Never read: it answers no ping.
+    let _silent = dial(format!("/host/pane?view={view}")).await;
+    let end = next(&mut page).await;
+    assert!(
+        end["reason"].as_str().unwrap().contains("was lost"),
+        "{end}"
+    );
+    assert!(end["final"].is_null(), "{end}");
+}
+
+/// The list sends nobody to mint a token that is there: a host named in `pane-tokens` is expected
+/// back for a while after the hub starts or its socket goes.
+#[tokio::test]
+async fn the_list_waits_for_a_named_host_before_it_says_it_is_gone() {
+    let rig = rig().await;
+    std::fs::write(rig.dir.path().join("pane-tokens"), "panes:elsewhere abc\n").unwrap();
+    let list = format!("http://{}/board/panes", rig.addr);
+    let client = reqwest::Client::new();
+    let far = async || {
+        let got = client
+            .get(&list)
+            .bearer_auth("shared")
+            .send()
+            .await
+            .unwrap();
+        got.json::<Value>().await.unwrap()["panes"][1].clone()
+    };
+    let is_away = async || !far().await["reason"].is_null();
+    let just = far().await;
+    assert!(
+        just["reason"].is_null() && just.get("commands").is_none(),
+        "{just}"
+    );
+
+    let mut request = format!("ws://{}/host/panes", rig.addr)
+        .into_client_request()
+        .unwrap();
+    let bearer = "Bearer abc".parse().unwrap();
+    request.headers_mut().insert("authorization", bearer);
+    let (control, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    until("the host is registered", || {
+        rig.hub.lock().unwrap().remote.has("elsewhere")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!is_away().await, "connected");
+    drop(control);
+    until("the socket is gone", || {
+        !rig.hub.lock().unwrap().remote.has("elsewhere")
+    })
+    .await;
+    assert!(!is_away().await, "it just left");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let gone = far().await;
+    let why = gone["reason"].as_str().unwrap();
+    assert!(why.contains("is not connected"), "{why}");
+    let commands = gone["commands"].to_string();
+    assert!(
+        commands.contains("panes on") && !commands.contains("mint-token"),
+        "{commands}"
+    );
+    assert_eq!(gone["price"], crate::remote_pane::WHO_READS, "{gone}");
 }

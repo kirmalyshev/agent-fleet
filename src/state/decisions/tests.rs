@@ -438,10 +438,11 @@ fn a_changed_answer_takes_over_the_line_of_the_old_one() {
         assert_eq!(l.holding(), [if chain { "C" } else { "B" }]);
         l.re(PERSON, marked(true), a2.as_str());
         assert_eq!(l.holding(), ["A2"]);
-        // Changed once more while it is a comment: it does not come back beside that.
+        // Changed once more while it is a comment: a decision again, but the newer one holds.
         l.re(PERSON, marked(false), a2.as_str());
         l.say(LEAD, changing("D", &newest));
-        l.refused(PERSON, marked(true), a2.as_str());
+        l.re(PERSON, marked(true), a2.as_str());
+        assert!(l.book.entries[&a2].mark.is_decision());
         assert_eq!(l.holding(), ["D"]);
     }
 }
@@ -605,8 +606,20 @@ fn a_new_answer_takes_over_what_the_old_one_stood_on() {
     l.re(PERSON, marked(false), a2.as_str());
     assert_eq!(l.holding(), ["B"]);
     l.say(LEAD, changing("C", &b));
-    l.refused(PERSON, marked(true), a2.as_str());
+    l.re(PERSON, marked(true), a2.as_str());
     assert_eq!(l.holding(), ["C"]);
+}
+
+#[test]
+fn an_answer_whose_changes_was_struck_is_made_a_decision_again() {
+    let mut l = Log::new();
+    let (ask, a) = l.answered("A");
+    let b = l.say(LEAD, changing("B", &a));
+    let a2 = l.re(PERSON, answer_of("A2"), ask.as_str());
+    l.re(PERSON, marked(false), a2.as_str());
+    l.re(PERSON, struck(), b.as_str());
+    l.re(PERSON, marked(true), a2.as_str());
+    assert_eq!(l.holding(), ["A2"]);
 }
 
 /// A line as a reader of the entries sees it: joined by the same question, by `changes`, and by

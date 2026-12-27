@@ -7,6 +7,9 @@
 # It builds in one warm worktree, `merge-gate.result` next to the checkout, with its own target/.
 # It first runs scripts/lint-agents.sh (#1053) and `cargo fmt --check` on the merge result, and
 # for a change of the board page webkit-gate.sh (#2113), which needs Bun, docker and an image.
+# Up to 3 failed tests get a second run by themselves (#2224), none of a file the gate's PRs
+# change; each is listed in issue $flaky_issue. The price: a rare race these PRs bring in through a
+# file they do not touch can pass on the second run.
 # Tests named in merge-gate.known-failures (this script's own directory, so base branch content)
 # are skipped: host-specific failures that pass in CI.
 # What cargo prints goes to `merge-gate.logs/<pr>.log` next to the checkout; a failed step prints
@@ -61,11 +64,155 @@ slow() {
         $1 == "Running" { bin = $2 == "unittests" ? $3 : $2 }
         /^test result:/ && $NF + 0 >= 10 { print "merge gate: " bin " ran " $NF }' "$@"
 }
+flaky_issue=${AGENT_FLEET_GATE_FLAKY_ISSUE:-2536}
+# What the second run has to say, printed last: `agent-fleet merge` shows the end of the output.
+second=
+say_second() {
+    second="$second$1
+"
+}
+# The failed tests of the red run whose whole output is $1, as `<target>\t<test>` lines. Fails
+# unless cargo names, for every red target, as many tests as its result line counts: a test
+# program that crashed or was killed has none.
+failed_tests() {
+    awk '
+        /^ *Running / { n = 0; list = 0; count = 0 }
+        /^failures:$/ { n = 0; list = 1; next }
+        list && /^    [A-Za-z0-9_:]+$/ { name[++n] = $1; next }
+        list && /^$/ { next }
+        { list = 0 }
+        /^test result: FAILED\. / { for (i = 2; i <= NF; i++) if ($i == "failed;") count = $(i - 1) }
+        /^error: test failed, to rerun pass `/ {
+            target = $0; sub(/^[^`]*`/, "", target); sub(/`.*/, "", target)
+            if (count > 0 && count == n) {
+                named[target] = 1
+                for (i = 1; i <= n; i++) print target "\t" name[i]
+            }
+            count = 0; n = 0
+        }
+        /^error: [0-9]+ targets? failed:$/ { final = 1; next }
+        final && /^    `.*`$/ {
+            target = $0; sub(/^ *`/, "", target); sub(/`$/, "", target)
+            total++
+            if (!(target in named) || target !~ /^--(lib|(bin|test) [A-Za-z0-9_-]+)$/) bad = 1
+            next
+        }
+        { final = 0 }
+        END { exit bad || !total }
+    ' "$1"
+}
+# The files of the test $2 of the target $1; nothing when they are not found. A unit test's is
+# the longest part of its path that is a file, and for a file of tests also the module above it.
+test_files() {
+    case $1 in
+    "--test "*)
+        t=${1#--test }
+        [ ! -f "tests/$t.rs" ] || echo "tests/$t.rs"
+        [ ! -d "tests/$t" ] || git ls-files "tests/$t"
+        ;;
+    *)
+        path=$2
+        while case $path in *::*) true ;; *) false ;; esac do
+            path=${path%::*}
+            d=src/$(echo "$path" | sed 's|::|/|g')
+            for f in "$d.rs" "$d/mod.rs"; do
+                [ -f "$f" ] || continue
+                echo "$f"
+                case ${path##*::} in *tests*)
+                    up=${d%/*}
+                    for above in "$up.rs" "$up/mod.rs"; do [ ! -f "$above" ] || echo "$above"; done
+                    [ "$up" != src ] || echo src/main.rs
+                    ;;
+                esac
+                return 0
+            done
+        done
+        ;;
+    esac
+}
+# Why the failed tests in the file $1 get no second run; nothing when they do.
+no_second_run() {
+    count=$(wc -l <"$1")
+    [ "$count" -le 3 ] || { echo "$((count)) tests failed, more than 3"; return; }
+    command -v timeout >/dev/null 2>&1 || { echo "no \`timeout\` on this machine"; return; }
+    changed=$(git diff --name-only "$base_tip" HEAD)
+    if echo "$changed" | grep -Eq '^(tests/[^/]+/|\.cargo/|build\.rs$|Cargo\.(toml|lock)$)'; then
+        echo "these PRs change what the tests share or are built from"
+        return
+    fi
+    while IFS="$tab" read -r target name; do
+        files=$(test_files "$target" "$name")
+        [ -n "$files" ] || { echo "no file found for $name"; return; }
+        for f in $files; do
+            ! echo "$changed" | grep -qxF "$f" || { echo "$name is in $f, which these PRs change"; return; }
+        done
+    done <"$1"
+}
+# One comment on the list's issue for the tests in the file $1, which the second run $2.
+list_flaky() {
+    repo=${pr%#*}
+    before=$(timeout 60 gh issue view "$flaky_issue" --repo "$repo" --json comments \
+        --jq '.comments[] | select((.createdAt | fromdate) > now - 604800) | .body' </dev/null 2>/dev/null) || {
+        before=
+        say_second "merge gate: could not read issue #$flaky_issue: whether a test was listed before is not known"
+    }
+    prs=
+    for m in ${stack:-$n}; do prs="$prs #${m%%:*}"; done
+    body=
+    while IFS="$tab" read -r target name; do
+        body="$body- \`$target $name\`: $2 the second run, load ${load%%[ ,]*}, $(date -u +%Y-%m-%d),$prs
+"
+        ! echo "$before" | grep -qF "\`$target $name\`:" ||
+            say_second "merge gate: listed twice in 7 days: $name: open an issue with an owner"
+    done <"$1"
+    timeout 60 gh issue comment "$flaky_issue" --repo "$repo" --body "$body" </dev/null >/dev/null 2>&1 ||
+        say_second "merge gate: could not list the second run in issue #$flaky_issue"
+}
+# A second run of the failed tests of the red runs in $@, their whole output in $log after it.
+# Returns whether all of them passed.
+second_run() {
+    tab=$(printf '\t')
+    list="$logs/$n.failed"
+    : >"$list"
+    why=
+    for out in "$@"; do
+        failed_tests "$out" >>"$list" || why="a red test program does not name its failed tests"
+        [ "$out" = "$log" ] || cat "$out" >>"$log"
+    done
+    [ -n "$why" ] || why=$(no_second_run "$list")
+    if [ -n "$why" ]; then
+        step "no second run: $why"
+        return 1
+    fi
+    step "second run of $(($(wc -l <"$list"))) failed test(s), by themselves"
+    until_s=$(($(now) + ${AGENT_FLEET_GATE_RETRY_SECS:-300}))
+    result=passed
+    for target in $(cut -f1 "$list" | sort -u | tr ' ' '#'); do
+        target=$(echo "$target" | tr '#' ' ')
+        names=$(awk -F "$tab" -v t="$target" '$1 == t { print $2 }' "$list")
+        want=$(($(echo "$names" | wc -l)))
+        left=$((until_s - $(now)))
+        again="$logs/$n.again"
+        # shellcheck disable=SC2086
+        { [ "$left" -gt 0 ] &&
+            timeout -k 10 "$left" cargo test $target -- --exact --test-threads=1 $names >"$again" 2>&1 </dev/null &&
+            grep -q "^test result: ok\. $want passed;" "$again"; } || result=failed
+        [ ! -f "$again" ] || cat "$again" >>"$log"
+        rm -f "$again"
+    done
+    list_flaky "$list" "$result"
+    while IFS="$tab" read -r target name; do
+        say_second "merge gate: $result on a second run: $target $name"
+    done <"$list"
+    rm -f "$list"
+    [ "$result" = passed ]
+}
 # The tests, after their compile: `two_hosts`, one test of half a minute that mostly waits, runs
 # beside every other test binary (#1790). Both are waited for, and either refuses.
 run_tests() {
     # The machine's load before the tests add to it: two gates' times compare only at like load.
-    step "load at the start of the test step: $(uptime | sed 's/.*load average[s]*: *//')"
+    load=$(uptime | sed 's/.*load average[s]*: *//')
+    step "load at the start of the test step: $load"
     # Not refused: a host without tmux could merge nothing, and the PR's CI runs those tests.
     tmux -V >/dev/null 2>&1 || step "tmux is missing on this host: the live tmux tests are skipped here"
     build test --no-run
@@ -84,22 +231,33 @@ run_tests() {
     pid=
     if [ -f tests/two_hosts.rs ]; then
         # shellcheck disable=SC2086
-        cargo test --test two_hosts -- $skip >"$beside" 2>&1 &
+        cargo test --no-fail-fast --test two_hosts -- $skip >"$beside" 2>&1 &
         pid=$!
     fi
     failed=
     # shellcheck disable=SC2086
-    cargo test $others -- $skip >"$log" 2>&1 || failed=$log
+    # Every target runs: a second run of the failed tests must not stand for ones never run.
+    cargo test --no-fail-fast $others -- $skip >"$log" 2>&1 || failed=$log
     if [ -n "$pid" ]; then
         wait "$pid" || failed="$failed $beside"
     fi
-    for out in $failed; do
-        "$here/gate-report.sh" "$out" >&2
-        echo "the whole output: $out" >&2
-    done
-    [ -z "$failed" ] || fail "cargo test failed on the merge result"
+    if [ -n "$failed" ]; then
+        # Read before the second run adds to the log.
+        report=$(for out in $failed; do "$here/gate-report.sh" "$out"; done)
+        # shellcheck disable=SC2086
+        second_run $failed || {
+            echo "$report" >&2
+            echo "the whole output: $log" >&2
+            printf %s "$second" >&2
+            fail "cargo test failed on the merge result"
+        }
+    fi
     step "cargo test took $(($(now) - from))s"
-    slow "$log" ${pid:+"$beside"}
+    if [ -n "$second" ]; then
+        mv "$log" "$logs/$n.flaky.log"
+    else
+        slow "$log" ${pid:+"$beside"}
+    fi
     rm -f "$beside"
 }
 
@@ -259,3 +417,4 @@ if [ -z "${AGENT_FLEET_REPLAY_DB:-}" ] &&
 fi
 [ -z "$stack" ] || step "passed tree $(git rev-parse 'HEAD^{tree}')"
 step "passed at $(git rev-parse --short HEAD)"
+printf %s "$second" >&2

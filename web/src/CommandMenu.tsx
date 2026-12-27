@@ -1,5 +1,5 @@
 // Cmd/Ctrl+K: type to go somewhere or to do what needs no second question.
-import {useLayoutEffect, useMemo, type KeyboardEvent} from 'react';
+import {useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent} from 'react';
 import {useAppShellMobile} from '@astryxdesign/core/AppShell';
 import {CommandPalette, CommandPaletteFooter, CommandPaletteInput, useCommandPaletteContext} from '@astryxdesign/core/CommandPalette';
 import {Icon} from '@astryxdesign/core/Icon';
@@ -24,6 +24,22 @@ const HINTS: [string[], string][] = [
 /** The field is the only one here and always has the focus: a ring around it says nothing. */
 const noRing = (field: HTMLInputElement | null) => void (field && (field.style.outline = 'none'));
 
+/** What was typed while the menu was still on its way (#2090): searched for once, as if typed here. */
+function Typed({start}: {start: string}) {
+  const palette = useCommandPaletteContext();
+  const done = useRef(false);
+  useEffect(() => {
+    if (done.current || !palette || !start) return;
+    // A tick later: opening, the palette searches for nothing after this has run.
+    const soon = setTimeout(() => {
+      done.current = true;
+      palette.setSearch(start);
+    });
+    return () => clearTimeout(soon);
+  }, [palette, start]);
+  return null;
+}
+
 /**
  * Keeps a result marked, so Enter takes the first: the library marks none until an arrow, and
  * unmarks at each keystroke. Before the paint (#1788): a result on the screen with no mark would
@@ -43,7 +59,9 @@ export function CommandMenu({
   all,
   icons,
   onRun,
+  start = '',
 }: {
+  start?: string;
   isOpen: boolean;
   onOpenChange: (isOpen: boolean) => void;
   all: Command[];
@@ -85,7 +103,12 @@ export function CommandMenu({
         <CommandPaletteInput
           label="Search the board"
           placeholder="Go to a tab, an agent, a task or a question…"
-          endContent={<MarkFirst />}
+          endContent={
+            <>
+              <Typed start={start} />
+              <MarkFirst />
+            </>
+          }
           ref={noRing}
           // A held Enter takes nothing from a menu it has only just met.
           onKeyDown={(event: KeyboardEvent) => event.key === 'Enter' && event.repeat && event.preventDefault()}

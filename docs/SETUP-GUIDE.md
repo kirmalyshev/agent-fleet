@@ -70,6 +70,10 @@ You need the repository, written `OWNER/NAME`, and the folder on this computer t
 it. Find them yourself where you can. No copy yet: ask which folder to put it in, then
 `gh repo clone OWNER/NAME <folder>`.
 
+On Linux, read
+[To have it start with the computer](#to-have-it-start-with-the-computer) before you go on: that
+question goes with this yes.
+
 Then ask the person for a yes. Tell them, in your own plain words:
 
 - setup starts programs on this computer that keep running after you are done;
@@ -129,13 +133,22 @@ Other flags:
 
 ## To have it start with the computer
 
-Only for a new fleet on Linux, and only if the person wants it. Tell them what becomes a service (a
+On Linux, and only if the person wants it. Tell them what becomes a service (a
 program that starts by itself, also after a restart): the hub, the host and, with tmux, tmux itself.
-With it, all of their services start with the computer too. After their yes, add `--service --agreed
-services` to the setup command of step 2. With herdr the agents do not come back whole yet: one that
-herdr brings back runs without the fleet's settings.
+With it, all of their services start with the computer too. The coordinator does not come back by
+itself: after a restart `agent-fleet setup` is still needed. The services run under their user's
+service manager: if it ends (memory running out can end it), they all stay down until the person runs
+`sudo systemctl start user@$(id -u)` or restarts the computer. Say all that before they answer. After
+their yes, for a new fleet, add `--service --agreed services` to the setup command of step 2. With herdr the agents do
+not come back whole yet: one that herdr brings back runs without the fleet's settings.
 
-A fleet that already runs cannot be moved to services yet: setup says so and changes nothing.
+A fleet that `setup` started in panes can be moved, and no agent is ended or started again. For a
+fleet that runs, do not pass `--agreed` at first: run `agent-fleet setup --service`, which changes
+nothing and lists what it would stop, close and turn on. Tell the person that list, and only after
+their yes run `agent-fleet setup --service --agreed services`. If it says that a service cannot read a
+repository, tell them, and only on their word add `--agreed unreadable` too. The way back into panes
+is the same in two steps: `agent-fleet setup --no-service`, then, after their yes,
+`agent-fleet setup --no-service --agreed services`.
 
 ## A second fleet, or a fleet with a name
 
@@ -171,6 +184,14 @@ Setup that cannot go on says `setup stopped.`, and then three parts:
 Tell the person all three in plain words. Do the next step, keeping the rules above, then run the
 same command again: what is done stays. The same fix failing twice: stop, and tell the person what
 failed, what did work and what you tried.
+
+Claude Code and a folder it was not told to trust: setup says so before it starts anything. The
+person does what it names, in a terminal of their own. Then run the command it prints, which keeps
+your choices.
+
+`the coordinator is not started yet: …`: this computer has no room for one more agent now. Tell the
+person. The host starts it by itself, for up to 2 h: look with `agent-fleet setup --check`, and once
+it is up run setup once more.
 
 The coordinator has not started work: it is probably waiting for the person. Ask them to open a
 terminal, type the command that setup named, open `coordinator` there and answer what it asks. Then
@@ -221,10 +242,12 @@ Then tell the person:
 3. Questions for them wait on the board, in **Inbox**, and they answer them there.
 4. What still waits for them, if anything, such as a sign-in or the question about the folder.
 5. What you installed and started, and in which herdr workspaces: `fleet hub`, `fleet host` and
-   `coordinator`. Settings are in the folder that setup named; `fleet.toml` there
+   `coordinator`. With services, the hub and the host have no workspace: only `coordinator` is
+   there. Settings are in the folder that setup named; `fleet.toml` there
    says which agents run without asking.
 6. After the computer restarts, the fleet does not come back by itself. Ask your agent to run
-   `agent-fleet setup` again.
+   `agent-fleet setup` again. With services, the hub and the host do come back, the coordinator does
+   not: the same command brings it.
 7. "Agents already running here? Ask your coordinator: which agents already run on this computer?"
 
 Say what you saw, not only that a command ended well.
@@ -270,6 +293,8 @@ agent-fleet setup --remove
 ```
 
 It closes what setup started. Settings, records, the secret and the copies of the repository stay.
+Before it asks about the coordinator it says which one that is: its name, its window, since when it
+runs and who asked for it. Read that to them before they answer.
 The program itself stays installed, and so do services made by hand.
 
 - While agents run, it takes nothing away and names them. Ask the person before you end one with

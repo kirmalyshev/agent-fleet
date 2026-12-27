@@ -50,6 +50,8 @@ pub(crate) struct Facts<'a> {
     /// The last session seen under the name is not the one proved the fleet's.
     pub(crate) moved: bool,
     pub(crate) spot: Spot,
+    /// The folder it worked in, when that is proved gone: what took its record with it.
+    pub(crate) gone: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +79,12 @@ pub(crate) fn decide(f: &Facts) -> Verdict {
     }
     let record = match f.record {
         Read::Found(r) => r,
-        Read::Missing => return Cannot("it has no start record".into()),
+        Read::Missing => {
+            return Cannot(match &f.gone {
+                Some(folder) => format!("its folder is gone: {folder}"),
+                None => "it has no start record".into(),
+            });
+        }
         Read::Unreadable(why) => {
             return Cannot(format!("its start record cannot be read: {why}"));
         }
@@ -220,6 +227,7 @@ mod tests {
             runs: Runs::No,
             moved: false,
             spot: Spot::Shell,
+            gone: None,
         }
     }
 
@@ -278,6 +286,16 @@ mod tests {
         assert!(matches!(decide(&facts(&not_asked)), Stays(_)));
         let agreed = of(|r| r.origin = Origin::TakenIn { may_return: true });
         assert_eq!(decide(&facts(&agreed)), Back(Way::SamePane));
+    }
+
+    #[test]
+    fn one_whose_folder_took_its_record_says_the_folder() {
+        let gone = Facts {
+            gone: Some("/w/tree".into()),
+            ..facts(&Read::Missing)
+        };
+        let why = "its folder is gone: /w/tree".to_string();
+        assert_eq!(decide(&gone), Verdict::Cannot(why));
     }
 
     #[test]
