@@ -930,6 +930,11 @@ fn go_home_if<R: Runtime>(
     show_hub(&window, None);
     let home = lock(&state.home).clone();
     if let Some(mut home) = home {
+        // Never the page the web view may still be on: with only the part after `#` changed it
+        // would stay on that page, and a board still loading would then arrive over it.
+        static TRIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let trip = TRIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        home.set_query(Some(&format!("n={trip}")));
         home.set_fragment(Some(then));
         let _ = window.navigate(home);
     }
