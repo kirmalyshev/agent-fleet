@@ -151,8 +151,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
-    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken` and `ownerless` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `seat`, `waiting`, `undelivered`, `refused`, `watch`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `record`, `orphan-pr`, `tmp`, `temp`, `unknown-pane`, `name`, `host`, `path`, `target`, `rotate`, `context`, `behind`, `slow-ci`, `browser`, `panes`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `scan`, `free-lead`, `old-tasks`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-pane`, `name`, `path`, `lead`, `tick`, `shipped`, `unproven`, `missing`, `record`, `program`, `program-refused`, `program-unknown`, `forge`, `forge-broken`, `ownerless`, `free-lead` and `old-tasks` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -1222,6 +1222,29 @@ pub fn lead_findings(
             )
         })
         .collect()
+}
+
+/// `free-lead`: work a free lead could be given (#2576). `old-tasks`: tasks nobody holds that
+/// are too old to be offered.
+pub fn free_lead_findings(found: &crate::lead_advice::Offers) -> Vec<Finding> {
+    let mut out: Vec<Finding> = found
+        .offers
+        .iter()
+        .map(|o| finding("free-lead", &o.lead, o.text()))
+        .collect();
+    if found.old > 0 {
+        out.push(finding(
+            "old-tasks",
+            "tasks",
+            format!(
+                "{} task(s) with no owner that nobody moved for {} days: give or close each \
+                 (`agent-fleet task ls`; `task add <task> --to <agent>`, `task rm <task>`)",
+                found.old,
+                crate::lead_advice::OLD.num_days()
+            ),
+        ));
+    }
+    out
 }
 
 /// `watch`: the machine's `[idle]` in `dir` does not load, so this host retires no agent for

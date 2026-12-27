@@ -338,6 +338,14 @@ impl Task {
         }
     }
 
+    /// When its owner released it or ended, if nobody owns it since.
+    pub(crate) fn released_at(&self) -> Option<DateTime<Utc>> {
+        match &self.phase {
+            TaskPhase::Orphaned { released_at, .. } => Some(*released_at),
+            _ => None,
+        }
+    }
+
     /// The owner while the task is open, or the owner it finished with. This is the view the
     /// fleet's finished-work logic reads; it is never a claim the hub protects.
     pub fn owner_or_finisher(&self) -> Option<&str> {

@@ -45,6 +45,8 @@ export const FINDING_PLAIN: Record<string, readonly [who: string, next: string, 
   // Worktrees and disk
   forgotten: ["the repository's lead", "A worktree no agent holds. A clean one goes with `dev clean` or the host's sweep; one with unsaved work waits for its lead."],
   ownerless: ["the repository's lead", "A worktree nothing says who made, with its size and what holds it; reported only."],
+  "free-lead": ["the coordinator", "A lead free for 30 min and a task in its repositories that nobody holds; the coordinator is asked once whether to give it."],
+  "old-tasks": ["the coordinator", "Tasks nobody holds that nobody moved for 14 days; they are offered to no lead until someone gives or closes them."],
   unpushed: ["the branch's agent or lead", "Commits on no remote; reported until they are pushed."],
   tmp: ["the host's sweep", "An agent's temp folder, with its size; the host's sweep removes it once its agent is down."],
   temp: ["the host's sweep", "A large folder in a temp root, with its owner if proven; reported only."],
