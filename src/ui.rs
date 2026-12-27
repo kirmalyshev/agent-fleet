@@ -155,7 +155,7 @@ pub fn heavy(s: &State, now: DateTime<Utc>) -> String {
             let _ = writeln!(out, "  this host names only the oldest running job");
         }
         if let Some(next) = jobs.and_then(|q| q.next.as_deref()) {
-            let _ = writeln!(out, "  next: {next}");
+            let _ = writeln!(out, "  {next}");
         }
     }
     out
@@ -2119,7 +2119,7 @@ mod tests {
             let found = |l: &str| l.contains("runs ") && l.contains(who) && l.contains(scope);
             assert!(out.lines().any(found), "{who}: {out}");
         }
-        assert!(out.contains("next: next is held by memory"), "{out}");
+        assert!(out.contains("  next is held by memory"), "{out}");
         assert!(!out.contains("names only the oldest"), "{out}");
 
         // A later report without it clears it.
