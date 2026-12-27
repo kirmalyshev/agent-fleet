@@ -153,7 +153,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
 | | `restart.requested` | agent, host, mcp? (MCP servers to add, by exact name; #1271) — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell). Refused before anything closes when the multiplexer would not start the program under the agent's name (herdr and a pane-id name, #2512) | | agent, host |
 | | `restart.result` | agent, outcome (`restarted`; `refused`: the agent was left as it was; `failed`: it did not come back), text — folds only from the host the request names, once. A restart writes no `agent.down` or `agent.up`, so the agent's session, role, lead, tasks and keeps are untouched | re = the request | host |
-| | `giveup.requested` | host, path — a give-up of a tree with no owner, asked of the host the tree is on (#1830); that host checks the event's actor as for `retire --worktree --give-up` run there, and carries out a request up to 10 min old. Where a machine runs several host agents, one works at a time and a refusal is held 3 min, so that the one that can close the panes answers. `retire --worktree <path> --give-up --host <host>` writes it, as the agent of the pane it runs in, else as that machine's host; `--as` is not read | | agent, host |
+| | `giveup.requested` | host, path — a give-up of a tree with no owner, asked of the host the tree is on (#1830); that host checks the event's actor as for `retire --worktree --give-up` run there, and carries out a request up to 10 min old. Where a machine runs several host agents, one works at a time and a refusal is held 3 min, so that the one that can close the panes answers. `retire --worktree <path> --give-up --host <host>` writes it, as the agent of the pane it runs in, else as that machine's host; `--as` is not read. With `--card <id>` (#2797) the path is a scratch folder of a gone agent and the id goes in `re`: see below | re = the card, when one is given | agent, host |
 | | `giveup.result` | ok (the tree is gone), text — folds only from the host the request names, once | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
@@ -2019,6 +2019,30 @@ name the tree and its last commit. The answer on the card counts from the moment
 It closes the panes of those in panes. One outside every pane (a tab of another terminal app) is
 left running and named in the output; a repository's own `retire` script may still refuse for it.
 
+A person's yes to one scratch folder of a gone agent is carried out the same way (#2797):
+`retire --worktree <folder> --give-up --host <host> --card <id>`, always through the hub. The
+host checks all of it, and again right before the delete:
+- asked by the root coordinator, and no other;
+- the card was answered by a person's press with one of its options, whose first word is `yes`
+  or `да` and which holds nothing that takes it back (`not`, `keep`, `only`, `except`, `but`,
+  `first`, `later`, `after` and their Russian words); it was carried out by no give-up before;
+- the folder's full path, or one that resolves to it, stands as a whole word in the question or the context (a `--run`
+  command is a line of it), no other scratch or kept folder or recorded tree does, and the
+  question, the option or the command with the path says to delete or remove (`удалить`,
+  `убрать` and their forms);
+- the folder is, or is in, the scratch or the held scratch of an agent that is not up, due
+  back, lost or being spawned, under this name or one it took since; or it is below the
+  scratchpad of a Claude session that no config folder shows live, root and pad this user's own
+  and not kept by name;
+- it is a folder itself, not a link; a link inside is removed, never followed; no linked git
+  worktree ties it to anything outside it; nothing in it was written after the card was raised
+  (the index files and the folder times inside a git dir aside), and what cannot be read refuses;
+- no process has it open or stands in it, and none that may does so unread.
+
+Changed, untracked and ignored files and commits on no remote of each repository in it,
+submodules included, and the files in no repository, are listed by name in the host's log, with
+the card's question and answer, before the folder goes; the answer takes the first 16 KB.
+
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own
 detail for text — to the agent's declared lead, else to an up `root-coordinator` (from
@@ -2177,7 +2201,12 @@ cancelled, every rule's retire looks for it again before it runs, and a `retire`
 the agent all the same. `doctor`'s `stale` recommendation reads the whole list, and
 so does a `seat` finding before it proposes a retire. The `task.ended` rule leaves the tree's
 counts to the retire, which reads the tree live. The `review.recorded` rule leaves out those and
-open tasks (the review task closes after the post), and takes any unanswered tell. A handoff of a
+open tasks (the review task closes after the post), and takes any unanswered tell. It asks once
+per idle stretch, and a `retire` by hand that was refused does not stop it; a person's `--decide`
+does. For a reviewer in its author's tree whose pull request is merged or closed it also asks when
+every task of the reviewer has ended without a recorded review, and it asks again an hour after its
+own last ask while nothing above keeps the agent (#2437). A rule's refused retire rings nobody for
+it: `ps` lists it under `NOT CLEANED UP` with the reason while it rests since that refusal. A handoff of a
 worn-out implementer or of a lead past its context size waits for a running background job.
 A background job or a kept process may never end. Once every task of the agent has ended and it
 has idled 8 h, neither holds the `task.ended` retire; a handoff waits for a job no longer than
@@ -2556,6 +2585,16 @@ the host re-reads it each minute.
   pushed — reads exactly like a fleet-made one and can be removed (#903). Each removal and
   each kept tree —
   with why — is a line in `sweep-last.json`; the INFO tell keeps only the one-line form below.
+- A record names a path, not the tree that stands there (#2795). A tree made after the last end
+  of every agent the records and the marker name for it, and after each one's last spawn answer
+  by ten minutes, is none of theirs: the sweep and `retire` leave it, the report saying `made
+  after its recorded owner had ended`. A tree whose own marker names one of them is theirs
+  however late it was made. For an agent the log has no end of, the path's
+  agentless-since is a bound too; with no bound at all this says nothing. A birth that cannot be
+  read keeps the tree. It is the birth of the tree's git admin dir, else the mtime of its
+  `commondir`, and no dead tree's clock starts before it. A retire of a gone agent then closes
+  its pane and succeeds, the tree untouched; `retire --worktree` by path refuses. Such a tree is
+  its maker's to remove.
 - An agent's own `git worktree add` trees are the fleet's too (#442): a pane process's cwd
   sights linked worktrees into the `agent-trees.json` record, and a linked worktree of a
   connected repo whose directory or branch names exactly one non-lead agent of this host
@@ -3142,7 +3181,10 @@ repository's `.agent-fleet/fleet.toml`, else of the machine's, else 250000. A le
 tell (`ref` `rotate:<session>`, the same session again after 6 h) saying why, what to write in its handover (open
 work and who waits on it, what it promised in words, what it decided and why, what it was about
 to do) and to run `agent-fleet handoff <name> --note '<handover>'`. It is only asked: no host
-hands a lead over by its size. One lead is asked at a time over the whole hub: the next once that
+hands a lead over by its size. The host first builds the request of a handover to the lead's own profile; where
+that would be refused it sends no `ROTATE`, asks the next lead that is due, and `doctor` on that
+machine names the lead and why (`rotate-refused`). A handoff to the agent's own profile does not ask
+the profile's `host`, which says where a new agent of it starts; a handoff to another profile does. One lead is asked at a time over the whole hub: the next once that
 one was handed over or refused, or after 1 h, the one asked longest ago first (two hosts that
 look in the same moment may each ask one). The coordinator is not asked while a lead's handover is
 open (`spawn.requested` with no result yet). Of a repository's `[coordinator]` table only
@@ -3624,6 +3666,19 @@ deliberately starts outside its own parents, such as through `systemd-run`. `--p
 the host's own retires and `setup` retiring the agent of its own test need no card.
 `[retire] by_agents = true` in the machine's `fleet.toml` turns the rule off.
 
+**With no card, a lead asks for the cleanup now.** A `retire <agent>` with no `--decide`, no
+`--replace-lead` and no card, run by an agent above `<agent>` in its chain, goes through when
+`<agent>` lacks nothing the `task.ended` cleanup asks: it is up, idle or done for 5 min, started by
+the fleet, has a task that ended, and nothing of `idle::ended_keeps` holds it. The command names
+what is missing. A refused lead is told to clear it and run it again, or to leave it to the
+cleanup, and a peer to ask the agent's lead; only the root coordinator is told of the card. When
+the hub took the write and holds no retire of it (the agent worked meanwhile, or one is open), the
+command says so at once. It writes `retire.requested` with `rule: idle.task_ended`, so the host treats it
+as its own rule's ask (new work, open PRs, the tree, commits on no remote), and before it runs it
+the host also asks its settings (`auto_retire`, `exempt`, a program read from a file) and the pane
+(an empty input box, no list of sessions, no background shell). A host older than this rule skips
+those last two. A refusal there does not stop the cleanup's own ask later.
+
 `agent-fleet retire` of an agent on another host (#1390) prints the `retire.requested` id and
 returns once the hub took the request: the host runs it when it gets there. `retire --result <id>`
 prints its answer and the other hosts' tree lines, and fails while there is none; a request is
@@ -4050,7 +4105,8 @@ machine with no snapshot takes what it sees as its baseline, but for PRs that fa
 change line of a `TICK` that another machine told within two intervals is taken into the snapshot
 and not told again), `[profiles]` —
 a `kind` (the `agent.start` program), `args`, `unset_env`, `env` and `env_file`, a `prefix` for agent
-names, an optional per-repo `cap`, a `fallback`, `handoff_min`, an optional profile-level
+names, an optional per-repo `cap` (the live and pending agents of the profile; a reviewer at rest with
+its review recorded and nothing new waiting for it is not counted, #2437), a `fallback`, `handoff_min`, an optional profile-level
 `host` pin, an optional `review` profile (see Reviewer at READY) with its `review_ready`
 opt-in, and `browser` (see Browser
 tools) — and `[[rules]]`, first

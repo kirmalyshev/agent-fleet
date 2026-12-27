@@ -437,6 +437,13 @@ HOSTS
             hosts(s, now)
         );
     }
+    let kept = s.rule_refused();
+    if !kept.is_empty() {
+        let _ = writeln!(out, "\n{:<44} {:>7}  WHY", "NOT CLEANED UP", "ASKED");
+        for (id, r, why) in kept {
+            let _ = writeln!(out, "{id:<44} {:>7}  {why}", ago(now, r.since));
+        }
+    }
     let behind: Vec<_> = s
         .agents
         .iter()

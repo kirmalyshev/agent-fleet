@@ -9,6 +9,7 @@ pub(crate) mod ctx;
 pub(crate) mod found;
 pub(crate) mod gate;
 pub(crate) mod goals;
+pub(crate) mod handover;
 pub(crate) mod kill;
 pub(crate) mod leads;
 pub(crate) mod merges;
@@ -515,6 +516,16 @@ pub(crate) enum Cmd {
         #[arg(long = "for")]
         for_agent: Option<String>,
     },
+    /// Hand a folder of your own scratch to the fleet: this computer's host removes it, build
+    /// output you are done with. It goes only when the folder is inside the scratch of the agent
+    /// whose pane you run in (its folder of the fleet's, or the scratchpad of the Claude session
+    /// that runs there), is a cargo target or Xcode derived data by what is in it, holds no git
+    /// repository and no file of a secret's name, and no process has it open or works in it.
+    /// Otherwise it stays, and the answer says why.
+    HandOver {
+        /// The folder.
+        folder: PathBuf,
+    },
     /// Run a command detached, in its own process group, recorded as this agent's job: the
     /// `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the
     /// group id; its start time pins the record against pid reuse) attribute it and its whole
@@ -833,7 +844,8 @@ pub(crate) enum Cmd {
     /// the handoff could not close; the worktree is the replacement's. For an agent on another
     /// host the retire is queued and the command returns at once: read the answer with
     /// `--result <event id>` (an agent that asked is also sent it). An agent needs the
-    /// person's yes: `ask retire <agent>`, then `--card <id>`.
+    /// person's yes: `ask retire <agent>`, then `--card <id>`. Its lead needs none for an
+    /// agent that the cleanup would take as it is.
     Retire {
         /// The agent: a name or full id.
         #[arg(required_unless_present_any = ["worktree", "result"], conflicts_with = "worktree")]
@@ -870,8 +882,10 @@ pub(crate) enum Cmd {
         #[arg(long, conflicts_with_all = ["worktree", "decide", "replace_lead"])]
         pane_only: bool,
         /// The person's yes, which an agent needs: the card `ask retire` raised about this
-        /// agent, answered yes by a press. It serves one retire.
-        #[arg(long, value_name = "CARD", conflicts_with_all = ["worktree", "result", "pane_only"])]
+        /// agent, answered yes by a press. It serves one retire. With --worktree --give-up
+        /// --host: the card that asked to delete that one scratch folder of a gone agent; the
+        /// root coordinator alone, and the host checks the card and the folder.
+        #[arg(long, value_name = "CARD", conflicts_with_all = ["result", "pane_only"])]
         card: Option<String>,
     },
     /// Restart an agent's program (to apply an update) and resume the same session in the same
