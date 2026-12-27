@@ -1255,6 +1255,9 @@ impl Host {
                 &mut trep,
             )
             .await;
+            // What a cut-off fetch left in a connected repository's pack folder (#2650).
+            let now = std::time::SystemTime::now();
+            crate::sweep::fetch_left::sweep(&job.repos, probe, now, &mut trep).await;
             if let Some(cli) = crate::devin::cli_dir() {
                 crate::devin::sweep_sessions(&cli, &mut trep).await;
                 crate::devin::sweep_versions(&cli, std::time::SystemTime::now(), &mut trep).await;

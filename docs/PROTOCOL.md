@@ -2557,6 +2557,10 @@ the host re-reads it each minute.
   all the same, and at most once in 24 h one kept line gives how many would go, the sum of
   their sizes (`up to`: layers are shared) and the key. Without the key a container, image or
   record that cannot be read or written makes no line.
+- A due sweep removes, from the `objects/pack` of each connected repository, the plain files
+  named `tmp_pack_*`, `tmp_idx_*` or `tmp_rev_*` that were last written 24 hours ago or more and
+  that no process has open (#2650); a probe that cannot be read keeps the file, said in the
+  report. It runs no `git gc` and no `git prune`, which would also take unreachable commits.
 - `[sweep] docker_prune = true` (the machine's fleet.toml; default off, #515): a due sweep
   prunes a local Docker daemon (the current context's endpoint and any `DOCKER_HOST` are
   `unix://`) whose data root (`docker info`'s `DockerRootDir`) sits on a filesystem short as
