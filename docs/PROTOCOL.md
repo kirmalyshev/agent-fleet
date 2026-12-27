@@ -1300,7 +1300,9 @@ digested: it waits for the recipient's next `agent-fleet read` (#1162). An `IDLE
 at (#1930); one ring a pass, as the recipient reads them all on it. The host logs, once per tell
 and reason, why a tell for one of its agents is not rung.
 
-No unread tell is silently discarded. A tell still unread (delivered or not) 24 h after it was sent, or to an agent
+No unread tell is silently discarded. A STOP or HOLD does not expire: it brakes until it is read
+(#2714). One to an agent that is gone or replaced is still a dead letter, and the merge of that
+agent, or of the one that replaced it, stays refused until the letter is read. A tell still unread (delivered or not) 24 h after it was sent, or to an agent
 down (`agent.down`) for 10 min (a listing flap that comes back up is not), is a **dead letter**:
 the recipient's host (for an expired one, also the coordinator's host, so a tell to an agent whose
 host is gone still arrives) writes one

@@ -156,9 +156,10 @@ impl Msg {
     }
 
     /// Unread `MSG_EXPIRE` after it was sent: no longer rung, it goes to the coordinator — or,
-    /// a quiet kind, drops unrung. A dead letter itself never expires.
+    /// a quiet kind, drops unrung. A dead letter itself never expires, and neither does the merge
+    /// brake: a STOP or HOLD holds until it is read (#2714).
     pub fn expired(&self, now: DateTime<Utc>) -> bool {
-        self.kind != DEADLETTER && now - self.since > MSG_EXPIRE
+        ![DEADLETTER, "STOP", "HOLD"].contains(&self.kind.as_str()) && now - self.since > MSG_EXPIRE
     }
 }
 
@@ -265,6 +266,12 @@ pub const UNREAD_ESCALATE: chrono::Duration = chrono::Duration::minutes(10);
 
 /// A `working` agent with no turn boundary this long is likely hung: unread tells to it go back.
 pub const WORKING_HUNG: chrono::Duration = chrono::Duration::minutes(60);
+
+/// A STOP or HOLD that became a dead letter.
+fn dead_brake(tell: &Mail) -> bool {
+    matches!(tell.msg.kind.as_str(), "STOP" | "HOLD")
+        && matches!(tell.state(), MailState::DeadLettered { .. })
+}
 
 /// A status report or an informational tell: nothing for anyone to act on (#456: `TellKind`).
 pub(super) fn quiet_kind(kind: &str) -> bool {
@@ -517,6 +524,10 @@ impl State {
         if let (Some(at), Some((due, _))) = (m.ended(), &mut self.mail_due.0) {
             *due = at.min(*due);
         }
+        // A letter that ends releases the tell it held, which may be past due by now.
+        if moved && m.msg.kind == DEADLETTER && m.ended().is_some() {
+            self.mail_due = MailDue(None);
+        }
         if moved {
             self.peer_follow(id);
         }
@@ -532,18 +543,46 @@ impl State {
             && due >= cut
             && len == self.mail.len()
         {
-            debug_assert!(!self.mail.values().any(expired), "a tell is past due");
+            debug_assert!(
+                !self
+                    .mail
+                    .values()
+                    .any(|m| expired(m) && !self.held_brake(m)),
+                "a tell is past due"
+            );
             return;
         }
+        // A dead STOP or HOLD stays as long as its letter brakes, and its old end is kept out
+        // of `due`: reading the letter asks for the next scan (`move_mail`). One pass over the
+        // mail, as this runs for every new tell; only the past-due brakes are looked at again.
+        let mut brakes = Vec::new();
         let mut due = DateTime::<Utc>::MAX_UTC;
-        self.mail.retain(|_, m| {
-            let keep = !expired(m);
-            if keep && let Some(at) = m.ended() {
-                due = due.min(at);
+        self.mail.retain(|id, m| {
+            if !expired(m) {
+                if let Some(at) = m.ended() {
+                    due = due.min(at);
+                }
+                return true;
             }
-            keep
+            let brake = dead_brake(m);
+            if brake {
+                brakes.push(id.clone());
+            }
+            brake
         });
+        for id in brakes {
+            if !self.mail.get(&id).is_some_and(|m| self.held_brake(m)) {
+                self.mail.remove(&id);
+            }
+        }
         self.mail_due = MailDue(Some((due, self.mail.len())));
+    }
+
+    /// A STOP or HOLD that became a dead letter nobody has read yet (#2714).
+    fn held_brake(&self, tell: &Mail) -> bool {
+        dead_brake(tell)
+            && matches!(tell.state(), MailState::DeadLettered { letter, .. }
+                if self.mail.get(letter).is_some_and(Mail::queued))
     }
 
     /// The tells the digest `digest` stands for.
@@ -1067,17 +1106,40 @@ impl State {
         v
     }
 
-    /// An unread STOP or HOLD (the merge brake, #855) whose ref is `repo#pr`, to `me` or a role
-    /// it holds (what `agent-fleet read` shows and releases): the oldest.
+    /// An unread STOP or HOLD (the merge brake, #855) whose ref is `repo#pr`, to `me`, a role
+    /// it holds (what `agent-fleet read` shows and releases) or one it replaced: the oldest. One
+    /// that became a dead letter counts until the letter is read (#2714).
     pub fn unread_brake(&self, repo: &str, pr: u64, me: &str) -> Option<(&String, &Msg)> {
         // Either form, however the repository numbers: a brake too many only stops a merge.
         let targets = [format!("{repo}#{pr}"), format!("{repo}#pr{pr}")];
         let me = self.current(me);
-        self.queued()
-            .map(|(id, m)| (id, &m.msg))
-            .filter(|(_, m)| m.to == me || self.recipient(&m.to) == Some(me))
-            .filter(|(_, m)| matches!(m.kind.as_str(), "STOP" | "HOLD"))
-            .filter(|(_, m)| targets.iter().any(|t| m.reference.eq_ignore_ascii_case(t)))
+        let mine = |to: &str| {
+            let mut next = self.recipient(to);
+            // Bounded: a chain of replacements is short, and a loop in one must not hang a merge.
+            for _ in 0..16 {
+                match next {
+                    Some(id) if self.current(id) == me => return true,
+                    Some(id) => next = self.superseded(id),
+                    None => break,
+                }
+            }
+            to == me
+        };
+        self.mail
+            .iter()
+            .filter(|(_, m)| m.queued() || self.held_brake(m))
+            .filter(|(_, m)| matches!(m.msg.kind.as_str(), "STOP" | "HOLD"))
+            .filter(|(_, m)| {
+                targets
+                    .iter()
+                    .any(|t| m.msg.reference.eq_ignore_ascii_case(t))
+            })
+            .filter(|(_, m)| mine(&m.msg.to))
+            // The one to read is the letter, once there is one.
+            .map(|(id, m)| match m.state() {
+                MailState::DeadLettered { letter, .. } => (letter, &m.msg),
+                _ => (id, &m.msg),
+            })
             .min_by_key(|(id, m)| (m.since, *id))
     }
 
@@ -3844,6 +3906,61 @@ mod tests {
         );
     }
 
+    /// #2714: a STOP to an agent that is gone becomes a dead letter; it still brakes that agent
+    /// and the one that replaced it, however old, until the letter is read.
+    #[test]
+    fn a_dead_lettered_stop_brakes_until_its_letter_is_read() {
+        let now = Utc::now();
+        let mut s = digesting_state(now, "idle");
+        let (old, new) = ("agent:h/s/old", "agent:h/s/new");
+        let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "old", "agent": old, "host": "h", "session": "s", "repo": "o/r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        s.spawns.insert(
+            "r1".into(),
+            crate::state::Spawn::requested(req, "host:h".into(), String::new(), now),
+        );
+        s.spawns.get_mut("r1").unwrap().handoff = crate::handoff::Handoff::Replaced {
+            by: new.into(),
+            old_closed: true,
+            name: Default::default(),
+        };
+        let (id, mut stop) = relay("stop", "agent:h/s/worker", "STOP", "x", now);
+        stop.to = old.into();
+        s.mail.insert(id, crate::tell::Mail::sent(stop));
+        let (id, letter) = relay("letter", "host:h", DEADLETTER, "x", now);
+        s.mail.insert(id, crate::tell::Mail::sent(letter));
+        let at = now;
+        assert!(s.move_mail(
+            "stop",
+            crate::tell::MailEvent::DeadLetter {
+                letter: "letter",
+                at
+            }
+        ));
+        s.prune_mail(now + chrono::Duration::days(3));
+        for me in [old, new] {
+            assert_eq!(
+                s.unread_brake("owner/repo", 1, me)
+                    .map(|(id, _)| id.as_str()),
+                Some("letter"),
+                "{me}"
+            );
+        }
+        assert!(s.unread_brake("owner/repo", 1, "agent:h/s/other").is_none());
+        // Its old end is not what the next scan waits for, or every step would scan the mail.
+        let later = now + chrono::Duration::days(3);
+        assert!(s.mail_due.0.is_some_and(|(due, _)| due > later - READ_KEPT));
+        let by = COORDINATOR;
+        let read = crate::tell::MailEvent::Read { by, at: later };
+        assert!(s.move_mail("letter", read));
+        assert!(s.unread_brake("owner/repo", 1, new).is_none());
+        s.prune_mail(later);
+        assert!(!s.mail.contains_key("stop"), "released, then pruned");
+    }
+
     /// A rotation nudge joins the root's digest; `rotate_acks` reads its original id.
     #[test]
     fn the_hosts_rotate_nudge_joins_a_digest() {
@@ -4490,6 +4607,9 @@ mod tests {
             !msg(DEADLETTER, 100).expired(now),
             "a dead letter waits for the coordinator"
         );
+        for k in ["STOP", "HOLD"] {
+            assert!(!msg(k, 100).expired(now), "{k} brakes until it is read");
+        }
         for k in ["BLOCKED", "ASK", "FYI"] {
             assert!(msg(k, 30).stale(now).is_none(), "{k} is never stale");
             assert!(!msg(k, 23).expired(now), "{k} at 23h still rings");
