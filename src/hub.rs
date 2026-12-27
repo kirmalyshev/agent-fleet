@@ -2697,6 +2697,7 @@ fn router_shared(hub: Shared, tokens: Tokens) -> Router {
         .route("/assess", get(get_assess))
         .route("/disk", get(get_disk))
         .route("/did", get(get_did))
+        .route("/did/field", get(get_field))
         .route("/kept", get(get_kept))
         .route("/tokens", get(get_tokens))
         .route("/board", get(get_board))
@@ -3721,6 +3722,33 @@ async fn get_did(AxState(hub): AxState<Shared>, headers: HeaderMap) -> Response 
 }
 
 async fn read_did(hub: Shared) -> anyhow::Result<crate::did::Report> {
+    read_tally(hub, |tally, _| tally.report(chrono::Utc::now())).await
+}
+
+/// `GET /did/field?days=<n>`: the rows the Stats page draws (#2573), off the same tally as
+/// `/did` and the state. It carries what only the Inbox shows, so it is open to who reads that,
+/// and the page stores none of it.
+async fn get_field(
+    AxState(hub): AxState<Shared>,
+    headers: HeaderMap,
+    Query(q): Query<OfDays>,
+) -> Response {
+    let days = q.days.unwrap_or(crate::did::field::DAYS);
+    let answer = read_tally(hub, move |tally, hub| {
+        let hub = hub.lock().unwrap();
+        tally.field(&hub.state, &hub.prices, chrono::Utc::now(), days)
+    });
+    match answer.await {
+        Ok(v) => zipped_json(&headers, &v),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// Reads what the log got since the last reader into the tally, and answers `of` it.
+async fn read_tally<T: Send + 'static>(
+    hub: Shared,
+    of: impl FnOnce(&crate::did::Tally, &Shared) -> T + Send + 'static,
+) -> anyhow::Result<T> {
     let kept = hub.lock().unwrap().did.clone();
     let mut kept = kept.lock_owned().await;
     tokio::task::spawn_blocking(move || {
@@ -3744,7 +3772,7 @@ async fn read_did(hub: Shared) -> anyhow::Result<crate::did::Report> {
                 break;
             }
         }
-        Ok::<_, anyhow::Error>(tally.report(chrono::Utc::now()))
+        Ok::<_, anyhow::Error>(of(tally, &hub))
     })
     .await?
 }
@@ -6386,7 +6414,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        for path in ["/did", "/disk", "/tokens"] {
+        for path in ["/did", "/did/field", "/disk", "/tokens"] {
             let got = reqwest::Client::new()
                 .get(format!("{base}{path}"))
                 .bearer_auth("tok")
