@@ -370,7 +370,10 @@ impl Tally {
             *agent = to.to_string();
         }
         if let Some(tasks) = self.holding.remove(from) {
-            self.holding.entry(to.to_string()).or_default().extend(tasks);
+            self.holding
+                .entry(to.to_string())
+                .or_default()
+                .extend(tasks);
         }
         for lead in self.asked.iter_mut().filter_map(|a| a.lead.as_mut()) {
             if lead == from {

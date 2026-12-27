@@ -504,18 +504,44 @@ mod tests {
     #[test]
     fn a_change_of_an_agent_with_two_tasks_has_no_title() {
         let task = |n, id: &str| {
-            event(n, 3, LEAD, "task.assigned", Some(id), json!({"agent": WORKER}))
+            event(
+                n,
+                3,
+                LEAD,
+                "task.assigned",
+                Some(id),
+                json!({"agent": WORKER}),
+            )
         };
         let made = |n, id: &str, title: &str| {
-            event(n, 3, LEAD, "task.created", Some(id), json!({"title": title}))
+            event(
+                n,
+                3,
+                LEAD,
+                "task.created",
+                Some(id),
+                json!({"title": title}),
+            )
         };
         let ready = |n, pr: u32| {
-            event(n, 4, WORKER, "msg.sent", None,
-                json!({"to": LEAD, "kind": "READY", "ref": format!("o/r#{pr}"), "text": "ready"}))
+            event(
+                n,
+                4,
+                WORKER,
+                "msg.sent",
+                None,
+                json!({"to": LEAD, "kind": "READY", "ref": format!("o/r#{pr}"), "text": "ready"}),
+            )
         };
         let merged = |n, pr: u32| {
-            event(n, 5, "host:h", "pr.state", None,
-                json!({"repo": "o/r", "pr": pr, "state": "merged"}))
+            event(
+                n,
+                5,
+                "host:h",
+                "pr.state",
+                None,
+                json!({"repo": "o/r", "pr": pr, "state": "merged"}),
+            )
         };
         let got = field(&[
             made(1, "task:p/1", "one"),
@@ -523,12 +549,23 @@ mod tests {
             task(3, "task:p/1"),
             task(4, "task:p/2"),
             ready(5, 1),
-            event(6, 4, WORKER, "task.state", Some("task:p/1"), json!({"state": "completed"})),
+            event(
+                6,
+                4,
+                WORKER,
+                "task.state",
+                Some("task:p/1"),
+                json!({"state": "completed"}),
+            ),
             ready(7, 2),
             merged(8, 1),
             merged(9, 2),
         ]);
-        let titles: Vec<_> = got.changes.iter().map(|c| c.task_title.as_deref()).collect();
+        let titles: Vec<_> = got
+            .changes
+            .iter()
+            .map(|c| c.task_title.as_deref())
+            .collect();
         assert_eq!(titles, [None, Some("two")]);
         assert_eq!(got.firsts.len(), 1);
         assert_eq!(got.firsts[0].title, "two");
