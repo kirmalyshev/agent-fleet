@@ -22,6 +22,19 @@ impl Drop for Held {
     }
 }
 
+impl Held {
+    /// Puts `text` in the lock's file in place of what stood there, with no sync.
+    pub(crate) fn note(&self, text: &str) -> std::io::Result<()> {
+        self.0.set_len(0)?;
+        std::os::unix::fs::FileExt::write_all_at(&self.0, text.as_bytes(), 0)
+    }
+
+    /// Says on the file, by its time of change, that the holder moved just now. No sync.
+    pub(crate) fn touch(&self) -> std::io::Result<()> {
+        self.0.set_modified(std::time::SystemTime::now())
+    }
+}
+
 /// For a child that is to keep the lock held while it runs.
 impl AsRawFd for Held {
     fn as_raw_fd(&self) -> RawFd {

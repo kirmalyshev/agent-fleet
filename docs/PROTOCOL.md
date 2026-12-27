@@ -1651,6 +1651,11 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   A line counts as spooled once it is synced, which its writer does after it lets go of the spool
   lock (#2611). Sent lines may stay at the head until the replay has caught up, which empties the
   file in place; it is rewritten only when lines stay unsent, after a refusal, or past 500 sent.
+  Who replays writes its pid, start time and command into `spool.flush` and marks the file's time
+  after each line it sends. Past 60 s with no mark, a writer that finds the replay taken names
+  that program and since when, and so does `doctor` on that machine (`spool`). Only a pid that is
+  alive with the start time written is named; with none, as under an older binary, nothing is
+  added. Nothing ends it (#2618).
   A writer that finds replay busy appends while holding the spool lock, so a later direct write
   cannot overtake it. The replayer keeps draining lines appended during replay until the spool
   is empty, the hub gives a transient failure, or the caller's per-pass limit is reached. A writer
