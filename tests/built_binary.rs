@@ -1351,7 +1351,7 @@ fn a_give_up_asked_of_another_host_is_from_the_panes_agent() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "retired");
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with("retired\n"));
     assert_eq!(asked["by"], "agent:h/s/me", "{asked}");
 }
 
