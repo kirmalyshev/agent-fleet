@@ -739,6 +739,10 @@ struct Runner<'a, H: Hub> {
     /// The tree the base must have: the one the last stack was built on, or the one the last
     /// merge left. `None` before the first stack.
     expect: Option<String>,
+    /// The commits of this batch's merges, oldest first.
+    commits: Vec<String>,
+    /// `[merge] ends_older_runs` of the base, as the newest check read it.
+    ends: Vec<String>,
     report: String,
     /// The PRs of the newest red stack.
     red: Vec<u64>,
@@ -800,6 +804,8 @@ pub(crate) async fn run<H: Hub>(
         co,
         stack: BTreeMap::new(),
         expect: None,
+        commits: Vec::new(),
+        ends: Vec::new(),
         report: String::new(),
         red: Vec::new(),
         alone: 0,
@@ -953,6 +959,7 @@ impl<H: Hub> Runner<'_, H> {
         let heads = heads.join(" ");
         let a = self.s.ask(pr, tip, state);
         let cfg = super::base_config(self.s.gh, self.s.repo, &self.base, self.s.machine).await?;
+        self.ends = cfg.merge.ends_older_runs;
         let gate = cfg.merge.gate.context("the [merge] gate is gone")?;
         let said = std::sync::Mutex::new(Vec::<String>::new());
         let say = |l: String| {
@@ -1000,16 +1007,23 @@ impl<H: Hub> Runner<'_, H> {
         let covered = self.stack.get(&pr).context("merging a PR no stack holds")?;
         let a = self.s.ask(pr, &sha, &state);
         let merged = run_detaching(&a, None, Some(covered), self.say).await?;
-        let commit = merged.commit.clone();
-        if commit.is_none() {
+        let Some(commit) = merged.commit.clone() else {
             bail!("#{pr}: the merge is only queued: a merge queue allows no batch");
-        }
+        };
         (self.say)(merged_line(self.s.repo, pr, &merged));
         let after = covered.after.clone();
+        self.commits.push(commit.clone());
+        let commit = Some(commit);
         self.step(BatchStep::Merged { pr, commit }).await?;
         self.ran.merged.push(pr);
         if let Some(done) = terminal_done(self.s.repo, pr, merged, None) {
             self.hub.write(None, Known::MergeDone(done)).await?;
+        }
+        // Not the first of the lot, and never the newest.
+        if let [_, .., old, new] = &self.commits[..] {
+            let of = (old.as_str(), new.as_str());
+            let (gh, repo) = (self.s.gh, self.s.repo);
+            super::old_runs::end(gh, repo, of, &self.ends, self.s.tick, self.say).await;
         }
         let tip = fetch(&self.co, &self.base, &[]).await?;
         if tree_of(&self.co, &tip).await? != after {
@@ -1213,6 +1227,8 @@ mod tests {
         dir: tempfile::TempDir,
         /// The configured gate: `merge-gate.sh` is the one that replays for a reducer PR.
         gate: &'static str,
+        /// `[merge] ends_older_runs` of the machine.
+        ends: &'static [&'static str],
         gh: String,
         work: PathBuf,
         hub: Memory,
@@ -1364,6 +1380,23 @@ case "$*" in
       tree=$( { $g ls-tree main; printf '100644 blob %s\tother\n' $blob; } | $g mktree )
       $g update-ref refs/heads/main $($g commit-tree $tree -p main -m other)
     fi ;;
+  "api repos/o/r/actions/runs?head_sha="*)
+    c=${2#*head_sha=}; c=${c%%&*}; l=
+    for n in 1 2 3 4; do
+      [ "$(cat $d/merged$n 2>/dev/null)" = "$c" ] || continue
+      [ "$(cat $d/unlisted 2>/dev/null)" = "$n" ] && continue
+      l="{\"id\":${n}0,\"workflow_id\":1,\"name\":\"Rust\",\"status\":\"in_progress\"}"
+      # A workflow with a `paths` filter, which only this commit started.
+      { [ -f $d/two ] || [ "$(cat $d/filtered 2>/dev/null)" = "$n" ]; } &&
+        l="$l,{\"id\":${n}1,\"workflow_id\":2,\"name\":\"Phone app\",\"status\":\"queued\"}"
+    done
+    echo "{\"workflow_runs\":[$l]}" ;;
+  "api repos/o/r/actions/runs/"??/jobs*)
+    c=success; [ -f $d/job_failed ] && c=failure
+    echo "{\"total_count\":1,\"jobs\":[{\"name\":\"test\",\"conclusion\":\"$c\"}]}" ;;
+  "api -X POST repos/o/r/actions/runs/"*/cancel)
+    [ -f $d/refused ] && { echo "gh: Forbidden (HTTP 403)" >&2; exit 1; }
+    r=${4%/cancel}; echo ${r##*/} >> $d/cancelled ;;
   *) echo "fake gh: unexpected $*" >&2; exit 3 ;;
 esac
 "#;
@@ -1371,6 +1404,7 @@ esac
             Self {
                 gh: gh.display().to_string(),
                 gate: "gate.sh",
+                ends: &["Rust"],
                 dir,
                 work,
                 hub,
@@ -1380,6 +1414,7 @@ esac
         async fn run(&self) -> (Result<Ran>, Vec<String>) {
             let machine = Config {
                 gate: Some(self.gate.into()),
+                ends_older_runs: self.ends.iter().map(|n| n.to_string()).collect(),
                 ..Config::default()
             };
             let work = self.work.clone();
@@ -1746,6 +1781,71 @@ esac
         });
         assert!(bad.await.is_err());
         assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// A lot of `n`, with `file` saying `what` to the fake: the runs it cancelled, and its lines.
+    async fn old_runs(n: u64, file: &str, what: &str) -> (Vec<String>, String) {
+        let (cancelled, said, _) = old_runs_of(&["Rust", "Phone app"], n, file, what).await;
+        (cancelled, said)
+    }
+
+    /// [`old_runs`] under `ends_older_runs = ends`, with the calls `gh` got.
+    async fn old_runs_of(
+        ends: &'static [&'static str],
+        n: u64,
+        file: &str,
+        what: &str,
+    ) -> (Vec<String>, String, String) {
+        let prs: Vec<(u64, &str)> = [(1, "a"), (2, "b"), (3, "c"), (4, "d")]
+            .into_iter()
+            .take(n as usize)
+            .collect();
+        let mut f = Fleet::new(&prs);
+        f.ends = ends;
+        std::fs::write(f.dir.path().join(file), what).unwrap();
+        let (_, said) = f.run().await;
+        let calls = std::fs::read_to_string(f.dir.path().join("calls")).unwrap();
+        let cancelled = std::fs::read_to_string(f.dir.path().join("cancelled"));
+        let cancelled = cancelled.unwrap_or_default();
+        let cancelled = cancelled.lines().map(Into::into).collect();
+        (cancelled, said.join("\n"), calls)
+    }
+
+    #[tokio::test]
+    async fn only_the_named_workflows_runs_are_ended_and_none_named_asks_nothing() {
+        let (cancelled, _, calls) = old_runs_of(&[], 3, "two", "").await;
+        assert_eq!(cancelled, [""; 0]);
+        assert!(!calls.contains("actions/runs?head_sha"), "{calls}");
+        assert_eq!(old_runs_of(&["Rust"], 3, "two", "").await.0, ["20"]);
+        assert_eq!(old_runs(3, "two", "").await.0, ["20", "21"]);
+    }
+
+    #[tokio::test]
+    async fn a_lot_keeps_the_runs_of_its_first_and_newest_merge() {
+        assert_eq!(old_runs(4, "none", "").await.0, ["20", "30"]);
+        assert_eq!(old_runs(2, "none", "").await.0, [""; 0]);
+        // A workflow the newer commit did not start stays: nothing else checks that change.
+        assert_eq!(old_runs(3, "filtered", "2").await.0, ["20"]);
+    }
+
+    #[tokio::test]
+    async fn a_batch_that_stops_half_way_keeps_the_newest_merges_run() {
+        // Another's push after the third merge stops the batch.
+        let (cancelled, said) = old_runs(4, "elsewhere", "3").await;
+        assert_eq!(cancelled, ["20"], "{said}");
+    }
+
+    #[tokio::test]
+    async fn a_run_with_a_failed_job_a_refusal_and_an_unlisted_run_are_only_said() {
+        for (file, what, line) in [
+            ("job_failed", "", "goes on: a job failed"),
+            ("refused", "", "HTTP 403"),
+            ("unlisted", "3", "is listed"),
+        ] {
+            let (cancelled, said) = old_runs(3, file, what).await;
+            assert_eq!(cancelled, [""; 0], "{file}: {said}");
+            assert!(said.contains(line), "{file}: {said}");
+        }
     }
 
     #[tokio::test]

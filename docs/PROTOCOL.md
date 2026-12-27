@@ -4539,7 +4539,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    own gate) gives `[merge]`: `gate`, a script path in the repository, and `host`, the fleet host
    that runs the merge; `up_to_date = true` (default false) refuses a head that does not contain
    the base's tip, and is set only once every host runs a binary that knows it; `label_checks`, a
-   list of `{label, check, if_run}` (below). Only GitHub's 404 means no file; then the
+   list of `{label, check, if_run}` (below); `ends_older_runs`, the workflows whose older runs a
+   batch cancels ([Batches](#batches); set it on a host only once that host runs a version that
+   knows it, as an older one refuses the table). Only GitHub's 404 means no file; then the
    `[merge]` of the merging host's own machine fleet.toml applies (none: no gate, this host). A repository file wins
    wholesale (one that only adds to the machine's file counts as none here) and the machine table is never merged into it; neither comes from the PR head. The machine file may give `[merge.repos."owner/repo"]` (slug case-insensitive): a listed repository gets only that table, an unlisted one the machine-wide keys (#1062). The key is read only from the machine file and an older binary refuses it, so set it on a host only once that host runs this build. Any other read error refuses.
    `scripts/merge-gate.sh` is a gate for the machine table (#1051): it fetches the PR head `refs/pull/<n>/head` (checks it
@@ -4810,6 +4812,13 @@ dir).
   voids the proof. Each merge asks for the base's runs anew, the jobs of a run that ended only
   once a batch (a re-run is read anew), and waits for no `UNKNOWN` of GitHub's `mergeable`:
   conflicts are worked out from the trees.
+- **The base's runs of a lot:** off unless `[merge] ends_older_runs` names workflows, as GitHub
+  shows their names (`ends_older_runs = ["Rust"]`): elsewhere a push run may be a deploy under
+  way. After each merge the batch cancels the unfinished push runs of those workflows of the
+  merge before it (#2696), never of its first or its newest merge: the gate passed the tip. A run
+  stays when a job of it failed (its red stays readable), or when the newer commit did not start
+  its workflow (a `paths` filter). What GitHub does not list or refuses is said, and the batch goes
+  on. A cancelled commit gets no tag from CI. It needs a token that may write Actions.
 - **Red:** every red is run a second time. The stack is halved until one PR is left of it, green
   parts merging at once. If the last red stack held more than that PR, the gate first runs on it
   alone on the base as it is: the gate also compares with the base and asks things of single PRs
