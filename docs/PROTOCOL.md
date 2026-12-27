@@ -4935,7 +4935,15 @@ its own which an older release passes over and keeps reading; `panes typing on` 
 `panes on` or `off` drops it. `remote = "type"` never types. Before each write the host asks its
 own files, fold and multiplexer: the key and token still there, the agent up in the same life and
 still in its pane, and, without `anyway`, not at a prompt; whatever the hub or the page says of it
-counts for nothing. A change of the word ends the view without `final`, and what still waited to
+counts for nothing.
+
+So that nothing is typed late, a host sends `{"type":"beat","at":<ms of its wall clock>}` each
+second on a view that types, the hub passes its number on and nothing else, and the page puts `"beat":<the newest
+`at` it had when the key was pressed>` on each `text`, `paste`, `key` and `send`. At each write,
+the paste and the Enter of a message each, the host refuses (`it came too late`) an input whose
+beat is missing, later than its clock, or more than 5 s behind it: a stalled line or a sleeping
+machine on either side hands over old keys. The hub refuses at once, `the line to that computer is
+stalled`, while its newest beat is more than 5 s old. A change of the word ends the view without `final`, and what still waited to
 be typed is dropped. The host logs once a view that it is typed into. `scrolled` is said to a view
 that only reads too; only a write scrolls the pane. `gone` with `"final": true`
 is not tried again; without it the page retries. At most 4 views a host; a host has 10 s to answer;

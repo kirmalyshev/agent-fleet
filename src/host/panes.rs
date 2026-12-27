@@ -22,7 +22,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use super::Host;
 use crate::event::AgentState;
 use crate::mux::view::{Output, View, sessions};
-use crate::pane_input::{self, Gate, Input, Sent, Took, Typist, refused};
+use crate::pane_input::{self, Gate, Input, Sent, Timely, Took, Typist, refused, wall_ms};
 use crate::remote_pane::{
     self, CONNECTED, LINK, MAX_MESSAGE, MAX_VIEWS, Muxes, Open, OrcaPanes, gone,
 };
@@ -266,6 +266,11 @@ async fn prove(offer: &Offer, open: &Open) -> Result<(View, String), String> {
     Ok((target, name.to_string()))
 }
 
+/// What a view that types is told each second, and every input comes back with.
+fn beat() -> String {
+    json!({ "type": "beat", "at": wall_ms() }).to_string()
+}
+
 async fn send(socket: &mut Socket, text: String) -> Option<()> {
     tokio::time::timeout(STALLED, socket.send(Message::Text(text.into())))
         .await
@@ -276,7 +281,7 @@ async fn send(socket: &mut Socket, text: String) -> Option<()> {
 /// The typing of one view. Dropped with it, and what still waits to be typed with it: nothing
 /// is written after its view ended.
 struct Typing {
-    inputs: mpsc::Sender<(Input, Option<u64>)>,
+    inputs: mpsc::Sender<Sent>,
     answers: mpsc::Receiver<String>,
     _task: tokio::task::JoinSet<()>,
     agent: String,
@@ -309,7 +314,7 @@ impl Typing {
 
     /// `Err`: the view ends, rather than leave an input out.
     fn input(&mut self, text: &str) -> Result<(), String> {
-        let Ok(Sent { n, input }) = serde_json::from_str(text) else {
+        let Ok(sent) = serde_json::from_str::<Sent>(text) else {
             return Ok(());
         };
         // For the machine's owner: who types is never unseen, and what is typed never logged.
@@ -320,7 +325,7 @@ impl Typing {
             );
         }
         self.inputs
-            .try_send((input, n))
+            .try_send(sent)
             .map_err(|_| "it was typed faster than the pane takes it".into())
     }
 }
@@ -366,7 +371,7 @@ impl Gate for Pane {
 
 impl Typist for Pane {
     /// Words, keys and the composer's message: whatever else arrives is refused here too.
-    async fn take(&self, input: Input) -> Took {
+    async fn take(&self, input: Input, beat: Option<u64>) -> Took {
         match input {
             Input::Text { .. } | Input::Paste { .. } | Input::Key { .. } => {}
             Input::Send { ref files, .. } if files.is_empty() => {}
@@ -377,7 +382,12 @@ impl Typist for Pane {
             | Input::Fit { .. }
             | Input::Release => return Took::Answer(refused("that is not done there")),
         }
-        pane_input::write(self, &self.target, input).await
+        let timely = Timely {
+            gate: self,
+            beat,
+            clock: wall_ms,
+        };
+        pane_input::write(&timely, &self.target, input).await
     }
 }
 
@@ -414,7 +424,7 @@ async fn view(offer: Offer, open: Open, token: String) {
     // Before any frame: the hub takes it as the view's first word or not at all.
     if types {
         let said = json!({ "type": "typing", "on": true }).to_string();
-        if send(&mut socket, said).await.is_none() {
+        if send(&mut socket, said).await.is_none() || send(&mut socket, beat()).await.is_none() {
             return;
         }
     }
@@ -470,6 +480,9 @@ async fn show(
                         return None;
                     }
                     let _ = socket.flush().await;
+                    if types {
+                        send(socket, beat()).await?;
+                    }
                     let replaced = offer.host.view().ok().is_some_and(|v| {
                         !v.state.board_seats().contains(&open.agent.as_str())
                             || v.state.agents.get(&open.agent).is_none_or(|a| a.life != open.life)

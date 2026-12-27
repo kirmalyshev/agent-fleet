@@ -59,6 +59,9 @@ pub(crate) enum Input {
 pub(crate) struct Sent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) n: Option<u64>,
+    /// The newest beat of the far computer that the page had when this was typed (#2500).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) beat: Option<u64>,
     #[serde(flatten)]
     pub(crate) input: Input,
 }
@@ -114,7 +117,46 @@ pub(crate) enum Took {
 }
 
 pub(crate) trait Typist: Sync {
-    fn take(&self, input: Input) -> impl Future<Output = Took> + Send;
+    fn take(&self, input: Input, beat: Option<u64>) -> impl Future<Output = Took> + Send;
+}
+
+/// How old a beat may be when its input is written.
+pub(crate) const LATE_MS: u64 = 5_000;
+
+/// The wall clock, in ms: it goes on while a machine sleeps, a monotonic one does not.
+pub(crate) fn wall_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// `gate`, and the input not older than [`LATE_MS`] by `clock` at the moment of each write: a
+/// line that stalled, or a machine that slept, hands over what was typed long ago.
+pub(crate) struct Timely<'a, G, C> {
+    pub(crate) gate: &'a G,
+    /// The beat the input came with, made by this same clock.
+    pub(crate) beat: Option<u64>,
+    pub(crate) clock: C,
+}
+
+impl<G: Gate, C: Fn() -> u64 + Sync> Gate for Timely<'_, G, C> {
+    async fn may(&self) -> Result<(), String> {
+        self.gate.may().await?;
+        // Last, right before the write. One from the future is not one of this clock's.
+        let age = (self.beat).and_then(|beat| (self.clock)().checked_sub(beat));
+        if age.is_none_or(|ms| ms > LATE_MS) {
+            return Err("it came too late".into());
+        }
+        Ok(())
+    }
+
+    fn blocked(&self) -> bool {
+        self.gate.blocked()
+    }
+
+    fn file(&self, file: &str) -> Option<String> {
+        self.gate.file(file)
+    }
 }
 
 pub(crate) fn refused(why: &str) -> String {
@@ -223,7 +265,7 @@ async fn compose(
 /// `out` what was written and what was not. Ends when either side of it is closed.
 pub(crate) async fn type_in<M: From<String> + Send>(
     typist: impl Typist,
-    mut inputs: mpsc::Receiver<(Input, Option<u64>)>,
+    mut inputs: mpsc::Receiver<Sent>,
     out: mpsc::Sender<M>,
 ) {
     let mut held = None;
@@ -244,7 +286,12 @@ pub(crate) async fn type_in<M: From<String> + Send>(
                 }
             },
         };
-        let Some((mut input, mut n)) = next else {
+        let Some(Sent {
+            mut input,
+            mut n,
+            mut beat,
+        }) = next
+        else {
             return;
         };
         // A call can take 100 ms while panes render: what was typed meanwhile goes as one
@@ -252,18 +299,20 @@ pub(crate) async fn type_in<M: From<String> + Send>(
         // burst ending in one as a paste.
         while input.is_plain() {
             let Ok(more) = inputs.try_recv() else { break };
-            match (&mut input, more) {
-                (Input::Text { text }, (Input::Text { text: more }, last)) if printable(&more) => {
-                    text.push_str(&more);
-                    n = last;
+            match (&mut input, &more.input) {
+                (Input::Text { text }, Input::Text { text: added }) if printable(added) => {
+                    text.push_str(added);
+                    n = more.n;
+                    // The oldest of them says how old the write is.
+                    beat = beat.zip(more.beat).map(|(a, b)| a.min(b));
                 }
-                (_, other) => {
-                    held = Some(other);
+                _ => {
+                    held = Some(more);
                     break;
                 }
             }
         }
-        let answer = match typist.take(input).await {
+        let answer = match typist.take(input, beat).await {
             Took::Quiet => None,
             Took::Written => {
                 unsaid = n.or(unsaid);
@@ -294,5 +343,50 @@ pub(crate) async fn type_in<M: From<String> + Send>(
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    struct Open;
+
+    impl Gate for Open {
+        async fn may(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn blocked(&self) -> bool {
+            false
+        }
+        fn file(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    /// The clock is the gate's to be given: a sleep is a test without waiting.
+    #[tokio::test]
+    async fn an_input_is_written_only_within_its_time_of_the_clock() {
+        let now = AtomicU64::new(10_000);
+        let may = async |beat: Option<u64>| {
+            let timely = Timely {
+                gate: &Open,
+                beat,
+                clock: || now.load(Ordering::SeqCst),
+            };
+            timely.may().await
+        };
+        assert_eq!(may(Some(10_000)).await, Ok(()));
+        assert_eq!(may(Some(10_000 - LATE_MS)).await, Ok(()));
+        for late in [None, Some(10_001), Some(10_000 - LATE_MS - 1)] {
+            assert_eq!(may(late).await, Err("it came too late".into()), "{late:?}");
+        }
+        // Asked again at each write: the Enter of a message whose paste was in time.
+        let beat = Some(10_000);
+        assert_eq!(may(beat).await, Ok(()));
+        now.store(3_600_000, Ordering::SeqCst);
+        assert!(may(beat).await.is_err());
     }
 }

@@ -36,6 +36,8 @@ struct Line {
     addr: String,
     delay_ms: Arc<AtomicU64>,
     cut: Arc<AtomicBool>,
+    /// The bytes wait and arrive later, as on a line that stalls.
+    held: Arc<AtomicBool>,
     open: Arc<Mutex<Vec<TcpStream>>>,
 }
 
@@ -46,8 +48,10 @@ impl Line {
             addr: listener.local_addr().unwrap().to_string(),
             delay_ms: Arc::default(),
             cut: Arc::default(),
+            held: Arc::default(),
             open: Arc::default(),
         };
+        let held = line.held.clone();
         let (hub, delay, cut, open) = (
             hub.to_string(),
             line.delay_ms.clone(),
@@ -67,11 +71,14 @@ impl Line {
                 }
                 let back = (far.try_clone().unwrap(), near.try_clone().unwrap());
                 for (mut from, mut to) in [(near, far), back] {
-                    let delay = delay.clone();
+                    let (delay, held) = (delay.clone(), held.clone());
                     std::thread::spawn(move || {
                         let mut buf = [0; 16 * 1024];
                         while let Ok(n @ 1..) = from.read(&mut buf) {
                             std::thread::sleep(Duration::from_millis(delay.load(Ordering::SeqCst)));
+                            while held.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(50));
+                            }
                             if to.write_all(&buf[..n]).is_err() {
                                 break;
                             }
@@ -795,9 +802,16 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     assert!(said.contains("Who can type then:"), "{said}");
     let typing = std::fs::read_to_string(&setting).unwrap();
 
-    let say = async |socket: &mut Socket, said: Value| {
+    // As the page does: with the newest beat it has had.
+    let at = AtomicU64::new(0);
+    let say = async |socket: &mut Socket, mut said: Value| {
+        said["beat"] = at.load(Ordering::SeqCst).into();
         let said = Message::Text(said.to_string().into());
         socket.send(said).await.unwrap();
+    };
+    let beaten = async |socket: &mut Socket| {
+        let beat = message(socket, "beat").await;
+        at.store(beat["at"].as_u64().unwrap(), Ordering::SeqCst);
     };
     // A view that types: the second `machine`, before the first frame.
     let typed_view = async || {
@@ -805,7 +819,7 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
         assert_eq!(message(&mut v, "machine").await["typing"], false);
         assert_eq!(message(&mut v, "machine").await["typing"], true);
         // Any frame: what was typed has written over the pane's first words.
-        message(&mut v, "terminal.frame").await;
+        beaten(&mut v).await;
         v
     };
     let got = || std::fs::read_to_string(fleet.path("got-coordinator")).unwrap_or_default();
@@ -832,12 +846,40 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
             "words-sent\r",
         ),
     ] {
+        beaten(&mut page).await;
         say(&mut page, input.clone()).await;
         assert_eq!(message(&mut page, "typed").await["n"], input["n"]);
         fleet.until(lands, || got().contains(lands).then_some(()));
     }
     say(&mut page, json!({"type": "history"})).await;
     assert!(message(&mut page, "refused").await["n"].is_null());
+
+    // A line that stalls hands over later what was typed into it: too late by then, and the
+    // host says so of each. Meanwhile the hub says so itself.
+    beaten(&mut page).await;
+    line.held.store(true, Ordering::SeqCst);
+    say(
+        &mut page,
+        json!({"type": "text", "text": "held-key\r", "n": 20}),
+    )
+    .await;
+    let send = json!({"type": "send", "text": "held-message", "files": [], "n": 21});
+    say(&mut page, send).await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    say(
+        &mut page,
+        json!({"type": "text", "text": "stalled-key\r", "n": 22}),
+    )
+    .await;
+    let no = message(&mut page, "refused").await;
+    assert_eq!(no["n"], 22, "{no}");
+    assert!(no["reason"].as_str().unwrap().contains("stalled"), "{no}");
+    line.held.store(false, Ordering::SeqCst);
+    for n in [20, 21] {
+        let no = message(&mut page, "refused").await;
+        assert_eq!(no["n"], n, "{no}");
+        assert!(no["reason"].as_str().unwrap().contains("too late"), "{no}");
+    }
 
     // A cut line: what was typed into it is never typed afterwards.
     line.cut();
@@ -897,7 +939,15 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     let shell = std::fs::read_to_string(fleet.path("got-shell")).unwrap();
     assert_eq!(shell, "");
 
-    for never in ["into-the-cut", "after-off", "while-reading", "to-a-shell"] {
+    for never in [
+        "held-key",
+        "held-message",
+        "stalled-key",
+        "into-the-cut",
+        "after-off",
+        "while-reading",
+        "to-a-shell",
+    ] {
         assert!(!got().contains(never), "{never}");
     }
     let logs = fleet.logs();

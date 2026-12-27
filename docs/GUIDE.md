@@ -1627,8 +1627,8 @@ line in `pane-tokens` beside the hub's log. Screen bytes cross your network as t
 carries them: plain HTTP, so private only over a private link such as Tailscale. A host reaches
 an `https` hub address with the public certificate authorities only, and these two sockets take no
 proxy from the environment. Where a machine runs several hosts, one of them shows its panes.
-`panes.toml` there holds what was turned on. A `remote = "type"` in it only reads: typing will
-have a command of its own.
+`panes.toml` there holds what was turned on. A `remote = "type"` in it only reads: typing has a
+command of its own.
 
 **Typing** is turned on apart, on the same machine, once reading is on:
 

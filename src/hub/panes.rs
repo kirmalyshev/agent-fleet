@@ -420,7 +420,7 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
     let heard = Arc::new(Mutex::new(Instant::now()));
     let (sizes, mut resize) = mpsc::channel(4);
     // The socket is read apart from the pane's calls, so a slow one does not hide a pong.
-    let (typed, inputs) = mpsc::channel::<(Input, Option<u64>)>(1024);
+    let (typed, inputs) = mpsc::channel::<Sent>(1024);
     // Apart from the input task, so a probe's answer never waits for a pane call. Only the newest
     // waits: the page asks several at once and listens for the last one's number.
     let (probe, mut probes) = watch::channel(None);
@@ -442,11 +442,11 @@ async fn serve(socket: WebSocket, hub: Shared, local: Local, seat: Seat, target:
             while let Some(Ok(message)) = stream.next().await {
                 *heard.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 if let Message::Text(text) = message
-                    && let Ok(Sent { n, input }) = serde_json::from_str(&text)
+                    && let Ok(sent @ Sent { .. }) = serde_json::from_str::<Sent>(&text)
                 {
-                    if matches!(input, Input::Probe) {
-                        let _ = probe.send(n);
-                    } else if typed.send((input, n)).await.is_err() {
+                    if matches!(sent.input, Input::Probe) {
+                        let _ = probe.send(sent.n);
+                    } else if typed.send(sent).await.is_err() {
                         return;
                     }
                 }
@@ -515,7 +515,8 @@ impl Gate for Own {
 }
 
 impl Typist for Own {
-    async fn take(&self, input: Input) -> Took {
+    // Its own machine's panes: nothing waits on a line between.
+    async fn take(&self, input: Input, _: Option<u64>) -> Took {
         match input {
             Input::History { lines } => Took::Answer(match self.target.history(lines).await {
                 Ok(text) => json!({ "type": "history", "text": text }).to_string(),

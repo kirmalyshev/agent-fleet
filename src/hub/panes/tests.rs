@@ -1017,6 +1017,13 @@ async fn words_reach_another_machine_only_when_its_host_says_it_types() {
     );
     assert_eq!(next(&mut page).await, json!({"type": "composes"}));
     assert_eq!(next(&mut page).await["type"], "newline");
+    // Until its first beat the hub passes nothing on.
+    say(&mut page, text.clone()).await;
+    let no = next(&mut page).await;
+    assert_eq!((&no["type"], &no["n"]), (&json!("refused"), &json!(1)));
+    let beat = json!({"type": "beat", "at": 7});
+    say(&mut host, beat.clone()).await;
+    assert_eq!(next(&mut page).await, beat);
     say(&mut page, json!({"type": "history"})).await;
     let no = next(&mut page).await;
     assert!(no["type"] == "refused" && no["n"].is_null(), "{no}");
@@ -1071,6 +1078,8 @@ async fn words_reach_another_machine_only_when_its_host_says_it_types() {
     for _ in 0..3 {
         next(&mut page).await;
     }
+    say(&mut host, json!({"type": "beat", "at": 7})).await;
+    next(&mut page).await;
     std::fs::write(&tokens, "").unwrap();
     say(&mut page, text).await;
     let end = next(&mut page).await;

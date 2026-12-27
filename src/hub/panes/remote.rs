@@ -16,7 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::{CHECK, STALLED, Seat, replaced};
 use crate::cmdline::sh_quote;
 use crate::hub::{Shared, Tokens, error};
-use crate::pane_input::{Input, Sent, refused};
+use crate::pane_input::{Input, LATE_MS, Sent, refused};
 use crate::remote_pane::{MAX_MESSAGE, MAX_VIEWS, Open, gone};
 
 /// How long a host has to dial the view's socket.
@@ -297,6 +297,7 @@ fn probed(text: &str) -> Option<String> {
 #[derive(Debug, PartialEq)]
 enum Passed {
     Typed,
+    Beat,
     Scrolled,
     Frame,
     Refused,
@@ -311,6 +312,7 @@ fn passed(text: &str, types: bool) -> Option<Passed> {
     }
     match serde_json::from_str::<Kind>(text).ok()?.r#type {
         "typed" if types => Some(Passed::Typed),
+        "beat" if types => Some(Passed::Beat),
         // Said to a reader too: what it sees is then not the pane's newest.
         "scrolled" => Some(Passed::Scrolled),
         "terminal.frame" => Some(Passed::Frame),
@@ -355,6 +357,22 @@ fn forwarded(text: &str) -> Result<String, String> {
         Some(why) => Err(why.into()),
         None => serde_json::to_string(&sent).map_err(|e| e.to_string()),
     }
+}
+
+/// The host's beat as the page gets it: the hub adds nothing, renews nothing.
+fn beat_of(text: &str) -> Option<String> {
+    let at = serde_json::from_str::<Value>(text).ok()?["at"].as_u64()?;
+    Some(json!({ "type": "beat", "at": at }).to_string())
+}
+
+/// Said at once while the host's beats stay away: it would only refuse it later, as too late.
+fn stalled(text: &str) -> String {
+    let n = serde_json::from_str::<Value>(text).map_or(Value::Null, |v| v["n"].clone());
+    let mut said = json!({ "type": "refused", "reason": "the line to that computer is stalled" });
+    if !n.is_null() {
+        said["n"] = n;
+    }
+    said.to_string()
 }
 
 /// An input of the browser's for a host that does not type, refused under its number.
@@ -425,6 +443,8 @@ async fn live(
     };
     // The host says that it types first or never: the page decides its look before a frame.
     let (mut first, mut types, mut typed) = (true, false, false);
+    // When the host's newest beat came.
+    let mut beaten: Option<Instant> = None;
     let mut check = tokio::time::interval(CHECK);
     let mut beat = tokio::time::interval_at((Instant::now() + ping).into(), ping);
     // Pings sent and not yet followed by anything heard: the browser's, then the host's.
@@ -448,7 +468,13 @@ async fn live(
                     // Nothing else of a host reaches the page: not a word that would have it
                     // offer typing, from whoever holds that host's token.
                     let Some(kind) = passed(&text, types) else { continue };
-                    if say(browser, text.as_str().to_string()).await.is_none() {
+                    let mut said = text.as_str().to_string();
+                    if kind == Passed::Beat {
+                        // The host's number and no other word; one without a number is none.
+                        let Some(beat) = beat_of(&text) else { continue };
+                        (said, beaten) = (beat, Some(Instant::now()));
+                    }
+                    if say(browser, said).await.is_none() {
                         break End::Stalled;
                     }
                     if kind == Passed::Gone {
@@ -465,6 +491,9 @@ async fn live(
                         Some(answer) => Some(answer),
                         // No keystroke leaves the hub for a host that does not type.
                         None if !types => refusal(&text),
+                        None if beaten.is_none_or(|at| {
+                            at.elapsed() > Duration::from_millis(LATE_MS)
+                        }) => Some(stalled(&text)),
                         None => match forwarded(&text) {
                             Ok(input) => {
                                 if let Some(end) = over() {
@@ -686,6 +715,16 @@ mod tests {
     }
 
     #[test]
+    fn a_beat_is_passed_as_its_number_alone() {
+        let said = beat_of(r#"{"type":"beat","at":7,"typing":true}"#).unwrap();
+        let said: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(said, json!({"type": "beat", "at": 7}));
+        for none in [r#"{"type":"beat"}"#, r#"{"type":"beat","at":"7"}"#] {
+            assert_eq!(beat_of(none), None, "{none}");
+        }
+    }
+
+    #[test]
     fn a_hosts_name_is_quoted_in_what_a_person_pastes() {
         let [mint, on] = commands("x;rm -rf ~", Some("a b"));
         let mint = mint["command"].as_str().unwrap();
@@ -709,6 +748,9 @@ mod tests {
         assert_eq!(passed(typed, false), None);
         assert_eq!(passed(typed, true), Some(Passed::Typed));
         let scrolled = r#"{"type":"scrolled","back":true}"#;
+        let beat = r#"{"type":"beat","at":1}"#;
+        assert_eq!(passed(beat, false), None);
+        assert_eq!(passed(beat, true), Some(Passed::Beat));
         for types in [false, true] {
             assert_eq!(passed(scrolled, types), Some(Passed::Scrolled));
         }
@@ -723,7 +765,7 @@ mod tests {
     #[test]
     fn only_words_keys_and_the_composers_message_go_to_a_host() {
         for said in [
-            r#"{"type":"text","text":"a","n":1}"#,
+            r#"{"type":"text","text":"a","n":1,"beat":7}"#,
             r#"{"type":"paste","text":"a\nb","n":2}"#,
             r#"{"type":"key","key":"up","n":3}"#,
             r#"{"type":"send","text":"a","files":[],"anyway":false,"n":4}"#,
