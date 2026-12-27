@@ -19,7 +19,7 @@ env:
 jobs:
   binary:
     runs-on: macos-26-intel
-    timeout-minutes: 30
+    timeout-minutes: 50
     env:
       TARGET: aarch64-apple-darwin
       # As the hosts build it.
@@ -33,7 +33,7 @@ jobs:
       timeout-minutes: 10
       run: scripts/ci-downloads.sh "$TARGET"
     - name: Build
-      timeout-minutes: 25
+      timeout-minutes: 35
       run: |
         cargo install --locked --path . --root out --target "$TARGET"
     # It cannot run here: the host that installs it asks its `--version` (update.rs).
