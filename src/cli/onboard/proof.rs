@@ -69,15 +69,9 @@ pub(super) struct Wanted {
     pub again: bool,
 }
 
-/// Runs the test, or says why not. An error is a test that did not pass.
-pub(super) async fn run(
-    ctx: &Ctx,
-    journal: &mut Journal,
-    slug: &str,
-    checkout: &Path,
-    wanted: Wanted,
-) -> Result<()> {
-    let data = &ctx.paths.dir;
+/// Says where no test is to be run here, and why: `true` then. Said with the other marked lines,
+/// above what `setup` says in sentences.
+pub(super) fn settled(data: &Path, journal: &mut Journal, wanted: &Wanted) -> Result<bool> {
     if !wanted.again
         && let Some(proof) = run::proof(data)?
     {
@@ -87,15 +81,28 @@ pub(super) async fn run(
             "the fleet passed its test on {} (`agent-fleet setup --test --again` tests again)",
             proof.at.format("%Y-%m-%d")
         )));
-        return Ok(());
+        return Ok(true);
     }
     if !wanted.agreed && !(wanted.asked && run::said_yes(data, Agreed::TestTask)?) {
         say(fyi(
             "not tested: the test is one small task on your agent program's plan; \
              `agent-fleet setup --agreed test-task` runs it",
         ));
-        return Ok(());
+        return Ok(true);
     }
+    Ok(false)
+}
+
+/// Runs the test of a fleet that [`settled`] left to be tested. An error is a test that did not
+/// pass.
+pub(super) async fn run(
+    ctx: &Ctx,
+    journal: &mut Journal,
+    slug: &str,
+    checkout: &Path,
+    wanted: Wanted,
+) -> Result<()> {
+    let data = &ctx.paths.dir;
     journal.doing = Step::Testing;
     let limit = wait();
     let now = state(ctx).await.context("the hub does not answer")?;

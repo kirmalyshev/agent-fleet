@@ -971,11 +971,27 @@ struct Choice {
     no_forge: bool,
 }
 
+/// Takes `--agreed <yes>` out of the words of a command, in either spelling.
+fn drop_yes(args: &mut Vec<String>, yes: Agreed) {
+    let (word, joined) = (yes.word(), format!("--agreed={}", yes.word()));
+    args.retain(|a| *a != joined);
+    while let Some(i) = args
+        .windows(2)
+        .position(|w| w[0] == "--agreed" && w[1] == word)
+    {
+        args.drain(i..=i + 1);
+    }
+}
+
 /// This call, to be run again from anywhere, with every choice it was given.
-fn same_command(instance: &str) -> String {
+fn same_command(instance: &str, data: &Path) -> String {
     let mut args: Vec<String> = std::env::args_os()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    // A yes this fleet has written down is not asked of the person again.
+    if run::said_yes(data, Agreed::WorkWithoutAsking).unwrap_or(false) {
+        drop_yes(&mut args, Agreed::WorkWithoutAsking);
+    }
     if instance != DEFAULT_INSTANCE && !args.iter().any(|a| a.starts_with("--instance")) {
         args.splice(1..1, ["--instance".into(), instance.to_string()]);
     }
@@ -989,7 +1005,13 @@ fn same_command(instance: &str) -> String {
 
 /// Claude's trust in the folders, which only the person can give (#2151): asked for before
 /// anything starts, all folders at once. The fleet writes none.
-fn trust_first(dir: &Path, choice: &Choice, instance: &str, person: bool) -> Result<()> {
+fn trust_first(
+    dir: &Path,
+    data: &Path,
+    choice: &Choice,
+    instance: &str,
+    person: bool,
+) -> Result<()> {
     if !claude_setup(choice.program) {
         return Ok(());
     }
@@ -1017,7 +1039,7 @@ fn trust_first(dir: &Path, choice: &Choice, instance: &str, person: bool) -> Res
         return Err(Halt::before_anything(
             "setup has started nothing yet",
             next.join("\n"),
-            same_command(instance),
+            same_command(instance, data),
         ));
     }
     let named: Vec<&str> = folders.iter().rev().map(|(_, name)| *name).collect();
@@ -1039,7 +1061,7 @@ fn trust_first(dir: &Path, choice: &Choice, instance: &str, person: bool) -> Res
     Err(Halt::before_anything(
         "setup has started nothing yet",
         next.join("\n"),
-        same_command(instance),
+        same_command(instance, data),
     ))
 }
 
@@ -2361,7 +2383,7 @@ async fn steps(
         .and_then(|p| p.program)
         .is_some_and(|p| p.alive());
     if !coordinated && !in_pane {
-        trust_first(dir, &choice, &ctx.cli.instance, person)?;
+        trust_first(dir, &ctx.paths.dir, &choice, &ctx.cli.instance, person)?;
     }
     journal.doing = Step::HubUp;
     let written = setup::init(dir, &found)?;
@@ -2426,6 +2448,19 @@ async fn steps(
         Some(_) => Some(units::linger(&ctx.paths.dir, say)?),
         None => None,
     };
+    let wanted = proof::Wanted {
+        agreed: answers.agreed.contains(&Agreed::TestTask),
+        asked: answers.test,
+        again: answers.again,
+    };
+    let tested = proof::settled(&ctx.paths.dir, journal, &wanted)?;
+    let config = fleet_config::machine_dir(&ctx.cli.instance);
+    if let Some(line) = crate::limits::off_line(config.as_deref()) {
+        say(fyi(line));
+    }
+    if chat::seated(&ctx.paths.dir) {
+        println!("{}", chat::SEATED);
+    }
     show_board(ctx, &url, person).await?;
     println!();
     let signed_out: Vec<&str> = agents
@@ -2448,7 +2483,7 @@ async fn steps(
         dir.display()
     );
     if chat::seated(&ctx.paths.dir) {
-        println!("{}\n\n{}", chat::SEATED, named(chat::IN_CHAT));
+        println!("{}", named(chat::IN_CHAT));
     } else {
         println!("{}", named(after_restart(at_boot, kind)));
     }
@@ -2457,7 +2492,7 @@ async fn steps(
     chat::say_later(&ctx.paths.dir, kind, Some(coordinator), not_moved);
     println!(
         "{}",
-        named("`agent-fleet setup --remove` takes away what setup started.")
+        named("To take away what setup started, run `agent-fleet setup --remove`.")
     );
     if at_boot.is_some() && std::env::var_os("SSH_AUTH_SOCK").is_some() {
         println!("The services do not have the keys of your ssh agent after a restart.");
@@ -2467,12 +2502,9 @@ async fn steps(
     let checkout = repos
         .get(&slug)
         .context("the repository is not connected")?;
-    let wanted = proof::Wanted {
-        agreed: answers.agreed.contains(&Agreed::TestTask),
-        asked: answers.test,
-        again: answers.again,
-    };
-    proof::run(ctx, journal, &slug, checkout, wanted).await?;
+    if !tested {
+        proof::run(ctx, journal, &slug, checkout, wanted).await?;
+    }
     Ok(())
 }
 
@@ -2982,6 +3014,28 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 mod tests {
     /// A choice of `setup` that the next command would lose is one the person's agent does not
     /// know it made (#2227).
+    #[test]
+    fn a_yes_is_taken_out_of_a_command_and_every_other_choice_stays() {
+        let mut args: Vec<String> = [
+            "agent-fleet",
+            "setup",
+            "--agreed",
+            "work-without-asking",
+            "--agreed",
+            "services",
+            "--agreed=work-without-asking",
+            "--program",
+            "claude",
+        ]
+        .map(String::from)
+        .into();
+        drop_yes(&mut args, Agreed::WorkWithoutAsking);
+        assert_eq!(
+            args.join(" "),
+            "agent-fleet setup --agreed services --program claude"
+        );
+    }
+
     #[test]
     fn the_next_command_keeps_every_choice_setup_takes() {
         // These are other commands: none of them comes to the stop.

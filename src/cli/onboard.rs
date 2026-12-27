@@ -592,12 +592,7 @@ pub(crate) async fn setup_fleet(ctx: Ctx, remove: bool, answers: Answers) -> Res
     if crate::forge::no_connected_repo_on_github() {
         missing.retain(|(program, _)| *program != "gh");
     }
-    let config = crate::fleet_config::machine_dir(&ctx.cli.instance);
-    let done = steps::run(ctx, &dir, answers, agents, missing).await;
-    if let Some(line) = crate::limits::off_line(config.as_deref()) {
-        println!("{line}");
-    }
-    done
+    steps::run(ctx, &dir, answers, agents, missing).await
 }
 
 /// `setup --check`. Ends the process with 1 while something is to fix.
