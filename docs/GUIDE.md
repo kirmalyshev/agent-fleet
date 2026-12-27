@@ -2469,7 +2469,10 @@ answer is marked as a question that should not have come (`avoidable` in `agent-
 no other answer says anything about that, so nothing adds to the "needed" count since #2881.
 Before it a tick that was on until taken off marked every answer, "avoidable" also when nobody
 touched it. When the answer came
-in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. When
+in chat, `agent-fleet ask withdraw <id> --reason <why> --answer <what was said>` keeps it. With
+`--from-now-on` (also on `goal decide`) it is marked as holding from now on, and only such notes,
+and those written before the mark, stand open under **What you told your leads** on the Goals
+page; the rest are under **All notes**. When
 someone else than the asker writes it, the hub tells the asker those words in the same step. That
 does not close another agent's card that has a command, comes from a host, or is about a new
 goal, a merge, a deploy, money, deleting, sending outside, access or a login, personal or

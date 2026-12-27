@@ -1095,17 +1095,20 @@ where
             ask,
             reason,
             answer,
+            from_now_on,
         }) => {
             let id = ctx.ask_id(ask).await?;
             let answer = answer.clone();
             let answer = answer.map(cli::chat::words_or_stdin).transpose()?;
+            // Said of an answer only: a plain withdrawal says nothing of it.
+            let standing = answer.is_some().then_some(*from_now_on);
             let e = Envelope::new(
                 ctx.me().await?,
                 &ctx.cli.project,
                 Known::AskWithdrawn(AskWithdrawn {
                     answer,
                     reason: reason.clone(),
-                    standing: None,
+                    standing,
                 }),
             );
             if let Err(err) = ctx.write(e.re(&id)).await {

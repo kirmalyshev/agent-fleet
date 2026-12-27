@@ -138,7 +138,7 @@ function NoteRow({note, token}: {note: Note; token: string}) {
       }
       description={
         <VStack gap={0.5} hAlign="stretch">
-          <Dim>{`${note.project} · said in ${note.said === 'chat' ? 'chat' : 'Start new'} · ${dayTime(note.at)}`}</Dim>
+          <Dim>{`${note.project} · said in ${note.said === 'chat' ? 'chat' : 'Start new'} · ${dayTime(note.at)}${note.standing ? ' · holds from now on' : ''}`}</Dim>
           {strike !== null && <Withdrawn note={note} strike={strike} told={here?.told} token={token} onUndone={() => setHere({strike: null})} />}
           {isMobile && wrong}
         </VStack>

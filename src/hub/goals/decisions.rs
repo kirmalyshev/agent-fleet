@@ -85,6 +85,9 @@ pub(super) struct NotedLine {
     struck: Option<String>,
     #[serde(rename = "canUndo")]
     can_undo: bool,
+    /// Whether it holds from now on; absent: its writer was not asked (#2584).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    standing: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -309,6 +312,7 @@ pub(super) fn noted(state: &State, book: &Book) -> Vec<NotedLine> {
                 _ => None,
             },
             can_undo: book.can_undo_in(id, |i| read.holding.contains(i)),
+            standing: e.holds,
         })
         .collect()
 }
@@ -316,6 +320,11 @@ pub(super) fn noted(state: &State, book: &Book) -> Vec<NotedLine> {
 impl NotedLine {
     pub(super) fn is_struck(&self) -> bool {
         self.struck.is_some()
+    }
+
+    /// An answer to one case: it is among all the notes, and does not stand open.
+    pub(super) fn is_of_one_case(&self) -> bool {
+        self.standing == Some(false)
     }
 }
 
