@@ -15,6 +15,8 @@ let retry;
 let known = [];
 /** Whether the list offers to forget. */
 let editing = false;
+/** What each hub answered on this visit of the list, or is being asked. */
+let answers = new Map();
 
 function failed(trouble) {
   if (trouble?.kind === 'damaged') return show('damaged');
@@ -42,7 +44,8 @@ const STATE = {away: 'Not answering', refused: 'Does not let this phone in'};
 
 /** Asks a hub once whether it answers, and writes it on its row. Only for a row on the screen. */
 async function check(id, note) {
-  const answer = await invoke('check', {id}).catch(() => 'away');
+  if (!answers.has(id)) answers.set(id, invoke('check', {id}).catch(() => 'away'));
+  const answer = await answers.get(id);
   note.textContent = STATE[answer] ?? '';
   note.className = STATE[answer] ? 'warn' : '';
 }
@@ -87,6 +90,7 @@ async function home() {
     return failed(trouble);
   }
   editing = false;
+  answers = new Map();
   // With no hub yet, pairing is all there is to do.
   $('form').hidden = known.length > 0;
   list();
@@ -98,9 +102,14 @@ async function open(hub, delay = 1000) {
   const another = waiting?.id !== hub.id;
   waiting = hub;
   clearTimeout(retry);
+  $('reopen').hidden = true;
   // The board behind the list is gone back to as it was; else it is opened as any other.
-  if (hub.open && (await invoke('back', {id: hub.id}).catch(() => false))) return;
-  if (waiting?.id !== hub.id) return;
+  if (hub.open) {
+    const went = await invoke('back', {id: hub.id}).catch(() => 'no');
+    if (went === 'went' || waiting?.id !== hub.id) return;
+    hub.open = false;
+    if (went === 'lost') return lost(hub);
+  }
   if ($('wait').hidden) show('wait');
   // A retry keeps the words of the failure before it on the screen.
   if (another) {
@@ -128,6 +137,21 @@ async function open(hub, delay = 1000) {
     $('wait-why').textContent = (refused ? `${trouble.message}. If it was removed there, forget it here and pair again.` : `${trouble?.message ?? trouble}. Trying again.`);
     retry = setTimeout(() => open(hub, Math.min(delay * 2, 15000)), delay);
   }
+}
+
+/** Said before the board is loaded anew, which clears what it kept: the person goes on. */
+function lost(hub) {
+  const name = hub.name ?? hub.address;
+  // Nothing opens it by itself.
+  waiting = null;
+  show('wait');
+  $('wait-title').textContent = `The connection to ${name} was lost`;
+  $('wait-address').textContent = hub.name ? hub.address : '';
+  $('wait-why').textContent = 'The phone closed it. What was typed there and not sent is lost.';
+  $('others-box').hidden = true;
+  $('reopen').textContent = `Open ${name}`;
+  $('reopen').hidden = false;
+  $('reopen').onclick = () => open(hub);
 }
 
 // Back to the app, or a network again: try at once.

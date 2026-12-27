@@ -44,7 +44,8 @@ are in [docs/PROTOCOL.md](../docs/PROTOCOL.md#phones).
 - **The way back**: the list of hubs leaves the board's forwarder open and clears nothing, so
   "Back to <hub>" (and a tap on that hub) loads the board again on the same port: drafts, attached
   files and the place in a list are there. What the page holds in its memory alone is not. It ends
-  when another hub is opened, the hub is forgotten, or the system takes the port.
+  when another hub is opened, the hub is forgotten, or the system takes the port; then the app
+  says so before it loads the board anew.
 - **Back from the background**, a forwarder whose port the system took is replaced.
 - **Forget and Start over** drop the hub's forwarder, which holds its key, and the web view's
   data.

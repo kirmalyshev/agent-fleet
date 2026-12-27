@@ -216,6 +216,9 @@ await step('09-a-lost-port-comes-back-after-the-background', async () => {
   await driver.execute('mobile: backgroundApp', {seconds: 5});
   await sleep(5000);
   await inWeb();
+  // The app says that the port was lost, and waits for the person.
+  await until(`return location.hostname !== '127.0.0.1' && document.getElementById('reopen')?.hidden === false`, 'the lost port was not said');
+  await click('#reopen');
   await until(`return location.hostname === '127.0.0.1' && location.origin !== ${JSON.stringify(before)} && document.body.innerText.includes('Inbox')`, 'the board did not come back on a new port');
 });
 await step('10-forget-drops-the-connection-and-the-cookie', async () => {

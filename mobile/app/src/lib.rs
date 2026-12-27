@@ -178,21 +178,27 @@ async fn check(app: State<'_, App>, id: String) -> Result<&'static str, Trouble>
 }
 
 /// Goes back to the kept board of the hub `id`, over the same forwarder: nothing is cleared and
-/// no new secret made, so what its page kept is there. `false`: there is no such way, and the
-/// board is opened as usual.
+/// no new secret made, so what its page kept is there: `went`. `no`: there is no such way, and
+/// the board is opened as usual. `lost`: the system took the forwarder's port, so opening it
+/// again clears what the board kept, and the person is told before that.
 #[tauri::command]
 async fn back<R: Runtime>(
     window: WebviewWindow<R>,
     app: State<'_, App>,
     id: String,
-) -> Result<bool, Trouble> {
+) -> Result<&'static str, Trouble> {
     let turn = lock(&app.way).ask();
     let open = app.open.lock().await;
     let Some(open) = open.as_ref().filter(|open| open.id == id) else {
-        return Ok(false);
+        return Ok("no");
     };
+    if !lock(&app.way).kept() {
+        return Ok("no");
+    }
     if !open.forwarder.alive().await {
-        return Ok(false);
+        // Said once: the next call opens it as usual.
+        lock(&app.way).release();
+        return Ok("lost");
     }
     // A phone removed on the hub is told so by `open`. A hub that is slow or away is not waited
     // for: its board says so itself.
@@ -200,10 +206,10 @@ async fn back<R: Runtime>(
     if let Ok(Ok(Some(Err(agent_fleet_phone::Failure::Refused)))) =
         tokio::time::timeout(REFUSES, hubs.probe(&id)).await
     {
-        return Ok(false);
+        return Ok("no");
     }
     let Some(at) = lock(&app.way).back(turn) else {
-        return Ok(false);
+        return Ok("no");
     };
     let gone = Url::parse(&at).ok().map(|at| window.navigate(at));
     if !matches!(gone, Some(Ok(()))) {
@@ -211,7 +217,7 @@ async fn back<R: Runtime>(
         way.leave(None);
         return Err(Trouble::new("other", "the board did not open"));
     }
-    Ok(true)
+    Ok("went")
 }
 
 /// The person went elsewhere: a board still being opened does not appear.

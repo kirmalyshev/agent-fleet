@@ -44,14 +44,19 @@ impl Way {
         self.turn += 1;
     }
 
-    /// To the app's page, from a board that was at `at`; it is kept.
+    /// To the app's page, from a board that was at `at`; it is kept. Not one that was still at its
+    /// launch address: it never got the launch's cookie, so it is opened anew.
     pub fn leave(&mut self, at: Option<String>) {
         self.cancel();
         if let Place::Board { origin } = &self.place {
             let root = format!("{origin}/");
-            self.place = Place::Kept {
-                at: at.filter(|at| at.starts_with(&root)).unwrap_or(root),
-                origin: origin.clone(),
+            let launching = format!("{root}__launch");
+            self.place = match at {
+                Some(at) if at.starts_with(&launching) => Place::App,
+                at => Place::Kept {
+                    at: at.filter(|at| at.starts_with(&root)).unwrap_or(root),
+                    origin: origin.clone(),
+                },
             };
         }
     }
@@ -292,5 +297,9 @@ mod tests {
         way.release();
         let turn = way.ask();
         assert_eq!(way.back(turn), None);
+        // Left before the launch ended: nothing to go back to.
+        assert!(way.show(turn, "http://127.0.0.1:1".to_owned()));
+        way.leave(Some("http://127.0.0.1:1/__launch?k=0".to_owned()));
+        assert!(!way.kept());
     }
 }
