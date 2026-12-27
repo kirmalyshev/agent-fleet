@@ -1579,6 +1579,9 @@ rules (the role moves, nothing else), skips `task.renamed`, and refuses a `host.
   directory. The next write from any `agent-fleet` process on that machine, and the host agent's sync
   loop, replay it in order before anything new. One process replays at a time; the spool is
   rewritten by write-then-rename, and replay is idempotent, so a crash mid-replay is harmless.
+  A line counts as spooled once it is synced, which its writer does after it lets go of the spool
+  lock (#2611). Sent lines may stay at the head until the replay has caught up, which empties the
+  file in place; it is rewritten only when lines stay unsent, after a refusal, or past 500 sent.
   A writer that finds replay busy appends while holding the spool lock, so a later direct write
   cannot overtake it. The replayer keeps draining lines appended during replay until the spool
   is empty, the hub gives a transient failure, or the caller's per-pass limit is reached. A writer

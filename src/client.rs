@@ -272,7 +272,7 @@ fn write_line(path: &Path, line: &str) -> Result<File> {
 
 /// How many sent lines the spool may hold in front of the unsent ones before it is rewritten
 /// without them, while writers keep the replay from catching up.
-const SENT_KEPT: usize = 500;
+const SENT_KEPT: usize = if cfg!(test) { 3 } else { 500 };
 
 /// How long ordinary writes spool without asking the hub after a post got no answer.
 const COOLDOWN: Duration = Duration::from_secs(60);
@@ -2816,6 +2816,46 @@ mod tests {
             assert_eq!(ids, want, "{step}");
             hub.abort();
         }
+    }
+
+    /// #2611: writers that keep the replay from catching up do not grow the file for ever:
+    /// past `SENT_KEPT` sent lines it is rewritten without them, and each lands once, in order.
+    #[tokio::test]
+    async fn sent_lines_that_pile_up_leave_the_spool_while_writers_go_on() {
+        use std::sync::{Arc, Mutex};
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let writer = Arc::new(Client::new(&base, "tok".into(), spool));
+        let events: Arc<Vec<_>> = Arc::new((0..12).map(block).collect());
+        // The ids posted, and the most lines the file held at a post.
+        let seen = Arc::new(Mutex::new((Vec::new(), 0)));
+        // Each post finds one more line appended, until all are in.
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post({
+                let (writer, events, seen) = (writer.clone(), events.clone(), seen.clone());
+                move |axum::Json(raw): axum::Json<Value>| async move {
+                    let mut seen = seen.lock().unwrap();
+                    seen.0.push(raw["id"].as_str().unwrap().to_string());
+                    if let Some(next) = events.get(seen.0.len()) {
+                        writer.queue(next).unwrap();
+                    }
+                    seen.1 = seen.1.max(writer.spool_lines().unwrap().len());
+                    axum::Json(serde_json::json!({}))
+                }
+            }),
+        );
+        let hub = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        writer.queue(&events[0]).unwrap();
+        let f = writer.flush_spool().await.unwrap();
+        assert_eq!((f.sent, f.left), (12, 0));
+        assert!(writer.spool_lines().unwrap().is_empty());
+        let (ids, most) = seen.lock().unwrap().clone();
+        assert_eq!(ids, events.iter().map(|e| e.id.clone()).collect::<Vec<_>>());
+        assert!(most <= SENT_KEPT + 1, "{most} lines");
+        hub.abort();
     }
 
     /// #2611: the file is emptied under the lock, so a line appended at any time is sent.
