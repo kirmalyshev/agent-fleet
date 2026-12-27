@@ -722,7 +722,7 @@ impl SeatIdle {
         );
         if self.retirable {
             t += &format!(
-                "; nothing is left in it: `agent-fleet retire {}` frees the seat",
+                "; nothing is left in it: close its task and the cleanup frees the seat; by hand, the person's yes: `agent-fleet ask retire {} '<why>'`",
                 self.agent
             );
         }
@@ -7713,7 +7713,7 @@ profile = "devin"
             "devin",
             "waits on nothing",
             "task:r/9",
-            "agent-fleet retire",
+            "agent-fleet ask retire",
         ] {
             assert!(f[0].detail.contains(want), "{want}: {}", f[0].detail);
         }
