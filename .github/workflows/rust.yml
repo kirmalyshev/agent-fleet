@@ -433,10 +433,18 @@ jobs:
         config: .github/cargo-test.toml
       timeout-minutes: 5
       continue-on-error: true
+    - name: Install tmux
+      timeout-minutes: 5
+      run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
     # It builds the hub too: no `cargo build`, which would compile dependencies the `test` cache
     # does not hold, for a binary without the tests' features.
     - name: The tests of tests/ that run here, not in `test`
       timeout-minutes: 12
+      env:
+        # Without it the live tmux tests would skip and read green.
+        AGENT_FLEET_REQUIRE_TMUX: "1"
+        # As in `test`: these tests wait, and all of a file run at once.
+        RUST_TEST_THREADS: "32"
       run: scripts/ci-test.sh elsewhere
     # Also after a failed test, so that each failure is named.
     - name: "`agent-fleet setup` on a clean machine"
