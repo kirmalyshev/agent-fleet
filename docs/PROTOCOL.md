@@ -4653,7 +4653,7 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    A job does not count either when GitHub lost its machine or never gave it one (#2713): its one failure annotation
    (`check-runs/<job>/annotations`) is, whole, "The hosted runner lost communication with the server. ..." or "The
    job was not acquired by Runner of type hosted even after multiple attempts". Another or a second failure
-   annotation, or no answer, leaves it failed; an answer not given is asked again. When such a job is in a
+   annotation, or no answer, leaves it failed; one not given, or with no failure in it yet, is asked again. When such a job is in a
    workflow's newest run and no job of that run failed for another reason, the tick (never on a dry run or a
    replica, never the merge) re-runs it if the run is on its first attempt and it is the only lost one, and tells
    the root and the leads once. On a later attempt it is said as never tested; with several lost, or a refused

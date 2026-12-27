@@ -211,8 +211,8 @@ impl Cache {
         Some(found)
     }
 
-    /// GitHub's annotations of the job `id`, which never change once it ended; `None`, and
-    /// nothing kept, when it did not give them.
+    /// GitHub's annotations of the job `id`; `None` when it did not give them. Kept once they
+    /// hold a failure: GitHub can list that one a moment after the job ended.
     async fn annotations(&self, bin: &str, repo: &str, id: u64) -> Option<Value> {
         let key = format!("{repo} job {id} annotations");
         let kept = self.used.lock().unwrap().get(&key).cloned();
@@ -220,7 +220,10 @@ impl Cache {
             Some(v) => v,
             None => crate::forge::annotations(bin, repo, id).await.ok()?,
         };
-        self.used.lock().unwrap().insert(key, found.clone());
+        let mut all = found.as_array().into_iter().flatten();
+        if all.any(|a| a["annotation_level"] == "failure") {
+            self.used.lock().unwrap().insert(key, found.clone());
+        }
         Some(found)
     }
 }

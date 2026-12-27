@@ -353,6 +353,19 @@ esac
         assert!(gh.read(&cache).await.red.is_empty(), "asked again");
     }
 
+    /// Read within seconds of the job's end: nothing yet, then the sentence.
+    #[tokio::test]
+    async fn an_answer_with_no_failure_yet_is_asked_again() {
+        for early in [said(&[]), json!([])] {
+            let gh = lost_mac(SENTENCES[0]);
+            gh.put("said-31", &early);
+            let cache = Cache::default();
+            assert_eq!(gh.read(&cache).await.red.len(), 1, "{early}");
+            gh.put("said-31", &said(&[SENTENCES[0]]));
+            assert!(gh.read(&cache).await.red.is_empty(), "{early}");
+        }
+    }
+
     #[tokio::test]
     async fn another_failed_job_in_the_run_stays_red_and_nothing_is_run_again() {
         let gh = lost_mac(SENTENCES[0]);
