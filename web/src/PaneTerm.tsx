@@ -158,6 +158,8 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
   const [isFitted, setFitted] = useState(false);
   // The hub can only read this pane's screen (Orca): no history and no resize.
   const [onlyReads, setOnlyReads] = useState(false);
+  // Somebody has it scrolled back in herdr, so the screen shown is an old one.
+  const [isScrolledBack, setScrolledBack] = useState(false);
   // This pane's own files on their way: up to three terminals are drawn at once.
   const [files, setFiles] = useState<Attached[]>([]);
   const waiting = useRef<Attached[]>([]);
@@ -363,6 +365,8 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
         lose();
         // The next hub says for itself.
         if (next.state === 'connecting') newline.current = null;
+        // The next hub says for itself.
+        if (next.state === 'connecting') setScrolledBack(false);
         isNew = true;
         if (next.state === 'connecting') saidComposes = false;
         // The hub releases a held size with its socket.
@@ -387,6 +391,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
           if (reading.current.isRead) refresh.current();
           else if (reading.current.isBack) setNew(true);
         } else if (message.type === 'reads') setOnlyReads(true);
+        else if (message.type === 'scrolled') setScrolledBack(message.isBack);
         else if (message.type === 'newline') newline.current = message.text;
         else if (message.type === 'composes') {
           saidComposes = true;
@@ -581,6 +586,7 @@ export function PaneTerm({agent, token, split, about, below, isPhone = false, ha
           </StackItem>
         )}
       </HStack>
+      {isScrolledBack && <Text type="supporting" role="status">Scrolled back in Herdr. Typing goes to the end.</Text>}
       {refused && <Text type="supporting">{`Not typed: ${refused}.`}</Text>}
       {unsent.length > 0 && (
         <HStack gap={2} vAlign="center" data-unsent role="status">
