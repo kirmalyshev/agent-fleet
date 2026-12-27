@@ -1,5 +1,6 @@
 //! Text views. Each is a pure function of the state and the current time.
 
+use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use chrono::{DateTime, Utc};
@@ -963,7 +964,10 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
     }
     across_section(&mut out, s, now);
     out.push('\n');
-    out.push_str(&doctor(&crate::doctor::findings(s, now)));
+    out.push_str(&doctor(
+        &crate::doctor::findings(s, now),
+        &crate::doctor::shared_files(s),
+    ));
     let _ = writeln!(out, "\n== hosts ({})", s.hosts.len());
     for (h, x) in &s.hosts {
         let gb = |b: u64| b as f64 / 1e9;
@@ -997,12 +1001,129 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
     out
 }
 
-pub fn doctor(f: &[crate::doctor::Finding]) -> String {
+/// `doctor` as a reader gets it (#2581): what was not checked, then what needs a look, then
+/// what only informs, then each large kind as a count. Only the print folds: the findings,
+/// their keys and `--json` are whole. A kind this does not know keeps a line of its own, on top.
+/// `shared` is `doctor::shared_files`.
+pub fn doctor(f: &[crate::doctor::Finding], shared: &[(String, usize)]) -> String {
     let mut out = format!("== findings ({})\n", f.len());
+    let (mut skipped, mut top, mut later) = (Vec::new(), Vec::new(), Vec::new());
+    let mut folded: BTreeMap<(&str, &str), Vec<&crate::doctor::Finding>> = BTreeMap::new();
     for x in f {
+        // Which programs a machine knows is nothing to look at; a refused one is its own kind.
+        if x.kind == "program" {
+            continue;
+        }
+        match folds(x) {
+            Some(by) => folded.entry((x.kind, by)).or_default().push(x),
+            None if x.kind == "skipped" => skipped.push(x),
+            None if INFORMS.contains(&x.kind) => later.push(x),
+            None => top.push(x),
+        }
+    }
+    let line = |out: &mut String, x: &crate::doctor::Finding| {
         let _ = writeln!(out, "{:<10} {}  {}", x.kind, x.subject, x.detail);
+    };
+    for x in skipped.into_iter().chain(top).chain(later) {
+        line(&mut out, x);
+    }
+    for ((kind, by), group) in folded {
+        match group[..] {
+            [one] => line(&mut out, one),
+            _ => {
+                let said = fold(kind, by, &group, shared);
+                let _ = writeln!(out, "{kind:<10} {said} (`doctor --json` has each)");
+            }
+        }
     }
     out
+}
+
+/// Kinds that only inform: below those that may need an act.
+const INFORMS: [&str; 6] = ["shipped", "quota", "build", "slow-ci", "bundles", "heavy"];
+
+/// Why an orphan PR waits, as `orphanpr` words it. Any other ending keeps its own line.
+const PR_WAITS: [&str; 5] = [
+    "a draft waits for a person",
+    "touches a guarded surface, waits for a person",
+    "a newer merged PR or a closed issue does not cover all its issues",
+    "an agent's branch is unknown, so nothing is closed",
+    "--apply closes it",
+];
+
+/// What `x` is counted with: none for a finding that keeps its own line.
+fn folds(x: &crate::doctor::Finding) -> Option<&str> {
+    match x.kind {
+        // Two agents in one worktree is no pair of worktrees.
+        "duplicate" => x.subject.contains(" + ").then_some(""),
+        // The sweep's own sums are a count already.
+        "tmp" => (x.subject != "leftover-scratch").then_some(""),
+        "orphan-pr" => {
+            let (_, why) = x.detail.rsplit_once("; ")?;
+            PR_WAITS.contains(&why).then_some(why)
+        }
+        // By machine.
+        "unmanaged" => {
+            let at = x.subject.strip_prefix("agent:").unwrap_or(&x.subject);
+            at.split(['/', ':']).next()
+        }
+        // A hold nobody was told of stays.
+        "held" => x.detail.ends_with(" told").then_some(""),
+        "kept" => Some(""),
+        // Unsaved work keeps its own line.
+        "forgotten" => x.detail.ends_with(": remove it").then_some(""),
+        _ => None,
+    }
+}
+
+/// The one line for `group`, two or more of `kind`.
+fn fold(
+    kind: &str,
+    by: &str,
+    group: &[&crate::doctor::Finding],
+    shared: &[(String, usize)],
+) -> String {
+    let n = group.len();
+    let subjects = || {
+        let all: Vec<&str> = group.iter().map(|x| x.subject.as_str()).collect();
+        all.join(", ")
+    };
+    match kind {
+        "duplicate" => {
+            let most: Vec<String> = shared
+                .iter()
+                .take(5)
+                .map(|(file, n)| format!("{file} ({n})"))
+                .collect();
+            let most = match most.is_empty() {
+                true => String::new(),
+                false => format!("; most worktrees: {}", most.join(", ")),
+            };
+            format!("{n} pairs of worktrees change the same files{most}")
+        }
+        "tmp" => {
+            // `<size> MB[ of memory] in <path>; …`; a kept folder's words may have no size.
+            let mb: u64 = group
+                .iter()
+                .filter_map(|x| x.detail.split_once(" MB")?.0.parse::<u64>().ok())
+                .sum();
+            let with = |words| group.iter().filter(|x| x.detail.contains(words)).count();
+            format!(
+                "{n} temp folders, {mb} MB; {} nothing keeps, {} hold work",
+                with("; nothing keeps it"),
+                with("; kept: holds work")
+            )
+        }
+        "orphan-pr" => format!("{n} open PRs no agent holds, {by}: {}", subjects()),
+        "unmanaged" => format!("{n} sessions on {by} run outside the fleet"),
+        "held" => format!("{n} agents wait on something outside the fleet, each lead told"),
+        "kept" => format!("{n} processes kept on purpose"),
+        "forgotten" => format!(
+            "{n} worktrees with no agent and nothing unsaved: {}",
+            subjects()
+        ),
+        _ => format!("{n}: {}", subjects()),
+    }
 }
 
 /// `ms` as `850ms`, `1.2s`, `3m10s`.
@@ -1150,6 +1271,91 @@ pub fn open_in_browser(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2581: what was not checked, then what may need an act (an unknown kind with it), then
+    /// what informs, then the counts; what guards work is named in its line.
+    #[test]
+    fn doctor_prints_alarms_first_and_counts_the_large_kinds() {
+        let f = |kind: &'static str, subject: &str, detail: &str| crate::doctor::Finding {
+            kind,
+            subject: subject.into(),
+            detail: detail.into(),
+        };
+        let all = [
+            f("duplicate", "h:/a + h:/b", "x and y both change f.rs"),
+            f("duplicate", "h:/a + h:/c", "x and z both change f.rs"),
+            f("duplicate", "h:/w", "2 agents in one worktree: x, y"),
+            f(
+                "tmp",
+                "agent:h/s/a",
+                "4 MB in /t/a; no agent up; nothing keeps it",
+            ),
+            f(
+                "tmp",
+                "agent:h/s/b",
+                "6 MB in /t/b; kept: holds work: /t/b/x",
+            ),
+            f("quota", "h:codex", "week 91% used"),
+            f("program", "h", "built-in: claude"),
+            f(
+                "forgotten",
+                "h:/x",
+                "no agent for 3d, 8 unpushed commits, 0 dirty files",
+            ),
+            f(
+                "forgotten",
+                "h:/y",
+                "no agent, nothing unsaved, last commit 5d ago: remove it",
+            ),
+            f(
+                "forgotten",
+                "h:/z",
+                "no agent, nothing unsaved, last commit 8d ago: remove it",
+            ),
+            f("held", "agent:h/s/c", "held: a release; l told"),
+            f("held", "agent:h/s/d", "held: a release; nobody to tell"),
+            f(
+                "orphan-pr",
+                "o/r#1",
+                "b: 3d quiet; a draft waits for a person",
+            ),
+            f(
+                "orphan-pr",
+                "o/r#2",
+                "b: 4d quiet; a draft waits for a person",
+            ),
+            f("orphan-pr", "o/r", "could not read: no"),
+            f("brand-new", "h", "an alarm nothing folds"),
+            f("skipped", "doctor", "out of time"),
+        ];
+        let text = doctor(&all, &[("f.rs".into(), 3)]);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "== findings (17)");
+        assert!(lines[1].starts_with("skipped"), "{text}");
+        for top in [
+            "2 agents in one worktree",
+            "8 unpushed commits",
+            "nobody to tell",
+            "could not read",
+            "an alarm nothing folds",
+        ] {
+            let at = lines.iter().position(|l| l.contains(top)).unwrap();
+            let quota = lines.iter().position(|l| l.starts_with("quota")).unwrap();
+            assert!(at < quota, "{top}: {text}");
+        }
+        for said in [
+            "2 pairs of worktrees change the same files; most worktrees: f.rs (3)",
+            "2 temp folders, 10 MB; 1 nothing keeps, 1 hold work",
+            "2 open PRs no agent holds, a draft waits for a person: o/r#1, o/r#2",
+            "2 worktrees with no agent and nothing unsaved: h:/y, h:/z",
+            // One of a kind keeps its own words.
+            "held: a release; l told",
+        ] {
+            assert!(text.contains(said), "{said}: {text}");
+        }
+        assert!(!text.contains("built-in"), "{text}");
+        assert_eq!(lines.len(), 13, "{text}");
+    }
 
     fn event(
         at: DateTime<Utc>,

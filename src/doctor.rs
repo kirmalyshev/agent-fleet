@@ -150,6 +150,46 @@ const SHARED_BY_ALL: &[&str] = &[
     "uv.lock",
 ];
 
+/// A file this many worked worktrees change is one every change touches, as a code map or a
+/// spec is: sharing it says nothing about duplicate work (#2581).
+const MANY_BRANCHES: usize = 10;
+
+/// Each file that two or more of `busy` change, with how many do, the most shared first. Lock
+/// files and those `MANY_BRANCHES` change are left out.
+fn shared_among<'s>(busy: &[(&String, &'s Worktree)]) -> Vec<(&'s str, usize)> {
+    let mut by: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, w) in busy {
+        for f in &w.state.files {
+            if !SHARED_BY_ALL.iter().any(|l| f.ends_with(l)) {
+                *by.entry(f).or_default() += 1;
+            }
+        }
+    }
+    let mut out: Vec<(&str, usize)> = by
+        .into_iter()
+        .filter(|(_, n)| (2..MANY_BRANCHES).contains(n))
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    out
+}
+
+/// `shared_among` the worktrees live agents work in, for the line that folds the pairs.
+pub fn shared_files(s: &State) -> Vec<(String, usize)> {
+    let keys: BTreeSet<&String> = s
+        .agents
+        .values()
+        .filter_map(|a| worktree_of(s, a).map(|(k, _)| k))
+        .collect();
+    let busy: Vec<(&String, &Worktree)> = keys
+        .into_iter()
+        .filter_map(|k| s.worktrees.get_key_value(k))
+        .collect();
+    shared_among(&busy)
+        .into_iter()
+        .map(|(f, n)| (f.to_string(), n))
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `ownerless`, `unpushed`, `orphan`, `hog`, `foreign` (info), `breach`,
@@ -2463,7 +2503,8 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
                 out.push(finding("role", id, format!("its lead {lead} is down")));
             }
             if let Some(l) = s.roles.get(lead)
-                && l.level <= r.level
+                // A domain lead may lead other domain leads (#2581).
+                && (l.level < r.level || (l.level == r.level && l.level != Level::DomainLead))
             {
                 out.push(finding(
                     "role",
@@ -2538,15 +2579,14 @@ pub fn findings_with(s: &State, now: DateTime<Utc>, heavy: HeavyLimits) -> Vec<F
         .keys()
         .filter_map(|k| s.worktrees.get_key_value(*k))
         .collect();
+    let shared_at_all: BTreeSet<&str> = shared_among(&busy).into_iter().map(|x| x.0).collect();
     for (i, (ka, a)) in busy.iter().enumerate() {
         for (kb, b) in &busy[i + 1..] {
             let shared: Vec<&String> = a
                 .state
                 .files
                 .iter()
-                .filter(|f| {
-                    b.state.files.contains(f) && !SHARED_BY_ALL.iter().any(|l| f.ends_with(l))
-                })
+                .filter(|f| b.state.files.contains(f) && shared_at_all.contains(f.as_str()))
                 .collect();
             if !shared.is_empty() {
                 out.push(finding(
@@ -4789,6 +4829,30 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_many_worktrees_change_makes_no_pair() {
+        let now = Utc::now();
+        let mut s = State::default();
+        for i in 0..MANY_BRANCHES {
+            let own: &str = if i < 2 { "src/x.rs" } else { "src/y.rs" };
+            let cwd = format!("/w/{i}");
+            let files: &[&str] = if i < 3 { &["MAP.md", own] } else { &["MAP.md"] };
+            let w = tree(&cwd, files, 0, 0, now);
+            s.worktrees.insert(worktree_key("h", &w.state.path), w);
+            s.agents.insert(
+                format!("agent:h/s/{i}"),
+                agent(AgentState::Working, now, &cwd, 0, 1),
+            );
+        }
+        let pairs: Vec<_> = findings(&s, now)
+            .into_iter()
+            .filter(|f| f.kind == "duplicate")
+            .map(|f| f.subject)
+            .collect();
+        assert_eq!(pairs, ["h:/w/0 + h:/w/1"]);
+        assert_eq!(shared_files(&s), [("src/x.rs".to_string(), 2)]);
+    }
+
+    #[test]
     fn each_kind_of_trouble_is_found() {
         let now = Utc::now();
         let h = |n| now - Duration::hours(n);
@@ -6601,21 +6665,26 @@ mod tests {
             s.agents
                 .insert(id.into(), agent(AgentState::Working, now, "/w/a", 50, 1));
         }
-        let role = |lead: Option<&str>| Role {
-            level: Level::DomainLead,
+        let role = |level, lead: Option<&str>| Role {
+            level,
             lead: lead.map(str::to_string),
             domain: None,
             by: "agent:h/s/root".into(),
             since: now,
         };
-        s.roles
-            .insert("agent:h/s/worker".into(), role(Some("agent:h/s/lead")));
-        s.roles.insert("agent:h/s/lead".into(), role(None));
+        let two = |s: &mut State, level| {
+            let lead = Some("agent:h/s/lead");
+            s.roles.insert("agent:h/s/worker".into(), role(level, lead));
+            s.roles.insert("agent:h/s/lead".into(), role(level, None));
+        };
+        two(&mut s, Level::DomainLead);
+        assert_eq!(kinds(&findings(&s, now)), vec![]);
+        two(&mut s, Level::ImplementationLead);
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("role", "agent:h/s/worker")]);
         assert_eq!(
             f[0].detail,
-            "reports to agent:h/s/lead, a domain-lead, but is a domain-lead"
+            "reports to agent:h/s/lead, a implementation-lead, but is a implementation-lead"
         );
     }
 
