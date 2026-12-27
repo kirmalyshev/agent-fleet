@@ -2246,6 +2246,7 @@ mod tests {
                     claude_untrusted: None,
                     commit: None,
                     behind_since: None,
+                    held: None,
                     renames: false,
                     succeeds: false,
                     scanned_at: None,

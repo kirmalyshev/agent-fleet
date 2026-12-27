@@ -84,6 +84,10 @@ pub(crate) struct Detaching {
     pub held: HeldBy,
     /// All it wrote of its sessions. `Err`: a record is there and cannot be read.
     pub records: fn(&std::path::Path) -> anyhow::Result<Records>,
+    /// Whether it ever ran a session in the background: where not, no other record is read.
+    pub has_background: fn(&std::path::Path) -> bool,
+    /// Whether its record of the process `pid` says a background session.
+    pub background: fn(&std::path::Path, u32) -> bool,
     /// The variable that names its folder, when a person set one.
     pub folder_var: &'static str,
     /// Its commands that end a session, and that also take what the session left.
@@ -102,6 +106,8 @@ pub(crate) struct Records {
     /// `(from, to)`: the session `from` went on as `to`, moved by the program itself. A copy a
     /// person started is not one.
     pub moved: Vec<(String, String)>,
+    /// The sessions whose own record says they began in the background (#2619).
+    pub born: std::collections::HashSet<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -1102,7 +1102,15 @@ pub fn board(s: &State, now: DateTime<Utc>) -> String {
 /// their keys and `--json` are whole. A kind this does not know keeps a line of its own, on top.
 /// `shared` is `doctor::shared_files`.
 pub fn doctor(f: &[crate::doctor::Finding], shared: &[(String, usize)]) -> String {
-    let mut out = format!("== findings ({})\n", f.len());
+    let mut out = format!("== findings ({}", f.len());
+    let programs = f.iter().filter(|x| x.kind == "program").count();
+    if programs > 0 {
+        let _ = write!(
+            out,
+            ", {programs} `program` not printed: `doctor --json` has them"
+        );
+    }
+    out.push_str(")\n");
     let (mut skipped, mut top, mut later) = (Vec::new(), Vec::new(), Vec::new());
     let mut folded: BTreeMap<(&str, &str), Vec<&crate::doctor::Finding>> = BTreeMap::new();
     for x in f {
@@ -1212,7 +1220,7 @@ fn fold(
         }
         "orphan-pr" => format!("{n} open PRs no agent holds, {by}: {}", subjects()),
         "unmanaged" => format!("{n} sessions on {by} run outside the fleet"),
-        "held" => format!("{n} agents wait on something outside the fleet, each lead told"),
+        "held" => format!("{n} agents are held, each lead told"),
         "kept" => format!("{n} processes kept on purpose"),
         "forgotten" => format!(
             "{n} worktrees with no agent and nothing unsaved: {}",
@@ -1426,7 +1434,10 @@ mod tests {
         ];
         let text = doctor(&all, &[("f.rs".into(), 3)]);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines[0], "== findings (17)");
+        assert_eq!(
+            lines[0],
+            "== findings (17, 1 `program` not printed: `doctor --json` has them)"
+        );
         assert!(lines[1].starts_with("skipped"), "{text}");
         for top in [
             "2 agents in one worktree",
@@ -1806,6 +1817,7 @@ mod tests {
                 claude_untrusted: None,
                 commit: None,
                 behind_since: None,
+                held: None,
                 renames: false,
                 succeeds: false,
                 scanned_at: None,

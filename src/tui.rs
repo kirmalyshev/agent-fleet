@@ -21,7 +21,9 @@ use crate::agent_id::short;
 use crate::doctor::{Finding, findings};
 use crate::event::{AgentState, Known, TaskState, TaskStateChanged, TaskUnassigned};
 use crate::flow::ProjectFlow;
+use crate::retire::NotRemoved;
 use crate::state::{State, worktree_key, worktree_of};
+use crate::sweep::Keep;
 use crate::ui::ago;
 
 /// What the screen needs from the CLI: reads with a note on where they came from, and writes.
@@ -95,7 +97,6 @@ const TABS: [(Tab, &str); 9] = [
 
 /// An action waiting for `y`.
 enum Pending {
-    Kill(Vec<u32>, String, Option<chrono::DateTime<Utc>>),
     Remove(Removal),
     /// The task, the write, its verb and the attempt the screen showed when it was asked.
     Task(String, Box<Known>, &'static str, Option<String>),
@@ -168,7 +169,9 @@ async fn step(fleet: &impl Fleet, mut r: Removal) -> Stepped {
         Err(why) => return kept(why),
     };
     if matches!(r.step, Step::Check) {
-        let how = if hook(&r.repo).is_some() {
+        let machine = crate::fleet_config::machine_dir(fleet.instance());
+        let script = crate::retire::caller_script(Path::new(&r.repo), machine.as_deref());
+        let how = if !matches!(script, Ok(None)) {
             "the repository's own retire hook"
         } else {
             // lint-allow(proof): the question's wording; `retire` removes, after the check above.
@@ -187,14 +190,21 @@ async fn step(fleet: &impl Fleet, mut r: Removal) -> Stepped {
     }
     // `retire` reads git as it locks: off the screen's thread too.
     let (repo, path) = (r.repo.clone(), r.path.clone());
+    let machine = crate::fleet_config::machine_dir(fleet.instance());
     let rt = tokio::runtime::Handle::current();
-    let removed = tokio::task::spawn_blocking(move || rt.block_on(retire(&repo, &path))).await;
+    let removed =
+        tokio::task::spawn_blocking(move || rt.block_on(retire(&repo, &path, machine.as_deref())))
+            .await;
     match removed {
-        Ok(Ok(())) => {
+        Ok(Ok(note)) => {
             let gh = crate::forge::program();
-            Stepped::Done(removed_line(fleet, &gh, &r.repo, &r.path, branch.as_deref()).await)
+            let mut line = removed_line(fleet, &gh, &r.repo, &r.path, branch.as_deref()).await;
+            if let Some(note) = note {
+                line += &format!("; {note}");
+            }
+            Stepped::Done(line)
         }
-        Ok(Err(e)) => Stepped::Done(e),
+        Ok(Err(e)) => Stepped::Done(e.to_string()),
         Err(e) => Stepped::Done(format!("the removal failed: {e}")),
     }
 }
@@ -1080,15 +1090,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             if host != fleet.host() {
                 return app.say(format!("those run on {host}; kill them there"));
             }
-            let mut args = vec!["kill".to_string()];
-            args.extend(pids.iter().map(u32::to_string));
-            app.mode = Mode::Confirm(
-                format!(
-                    "agent-fleet {}? (it checks again and may refuse)",
-                    args.join(" ")
-                ),
-                Pending::Run(args),
-            );
+            app.mode = ask_kill(&pids, "");
         }
         (Tab::Resources, 'L') => command(app, "resource limit "),
         (Tab::Resources, 'U') => {
@@ -1165,17 +1167,17 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             if p.procs.host != fleet.host() {
                 return app.say(format!("those run on {}; kill them there", p.procs.host));
             }
-            let pids = p.procs.pids.clone();
-            let list: Vec<String> = pids.iter().map(u32::to_string).collect();
-            app.mode = Mode::Confirm(
-                format!(
-                    "kill {} ({}) in {}?",
-                    list.join(" "),
-                    p.procs.names.join(", "),
-                    home(&p.procs.path)
-                ),
-                Pending::Kill(pids, p.procs.path.clone(), p.procs.read_at),
+            // Only what a removed folder left; `agent-fleet kill` judges each pid itself (#2714).
+            if !matches!(Path::new(&p.procs.path).try_exists(), Ok(false)) {
+                return app
+                    .say("its folder is still there: K kills only what a removed folder left");
+            }
+            let what = format!(
+                " ({}, in {})",
+                p.procs.names.join(", "),
+                home(&p.procs.path)
             );
+            app.mode = ask_kill(&p.procs.pids, &what);
         }
         (Tab::Worktrees, 'x') => {
             let Some(key) = app.worktree_keys().get(at).cloned() else {
@@ -1217,6 +1219,20 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     }
 }
 
+/// `agent-fleet kill <pids>`, waiting for `y`: the only way the screen ends a process. `what`
+/// follows the command in the question only.
+fn ask_kill(pids: &[u32], what: &str) -> Mode {
+    let mut args = vec!["kill".to_string()];
+    args.extend(pids.iter().map(u32::to_string));
+    Mode::Confirm(
+        format!(
+            "agent-fleet {}{what}? (it checks again and may refuse)",
+            args.join(" ")
+        ),
+        Pending::Run(args),
+    )
+}
+
 /// Opens the command line with `line` typed.
 fn command(app: &mut App, line: &str) {
     app.note = None;
@@ -1230,15 +1246,6 @@ fn pids_of(f: &Finding) -> Vec<u32> {
     })
 }
 
-/// `<repo>/.agent-fleet/hook`, when the repository ships one: it knows the stack, databases and
-/// caches a worktree holds, which fleet cannot.
-pub fn hook(repo: &str) -> Option<std::path::PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let p = Path::new(repo).join(".agent-fleet/hook");
-    let meta = std::fs::metadata(&p).ok()?;
-    (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(p)
-}
-
 async fn act(fleet: &impl Fleet, pending: Pending) -> String {
     match pending {
         Pending::Task(task, body, verb, attempt) => match fleet.task(&task, *body, attempt).await {
@@ -1250,116 +1257,52 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
             Ok(id) => format!("answered {}: {id}", short(&ask)),
             Err(e) => format!("answer failed: {e:#}"),
         },
-        Pending::Kill(pids, dir, read_at) => {
-            let host = fleet.host();
-            let (state, _) = match fleet.snapshot().await {
-                Ok(x) => x,
-                Err(e) => return format!("kill skipped: no proof state: {e:#}"),
-            };
-            // The scan's own table: cwds come from lsof on macOS, where /proc does not exist.
-            let Some(live) = crate::scan::table_wait().await else {
-                return "kill skipped: process table unreadable".into();
-            };
-            let now = Utc::now();
-            let mut out = Vec::new();
-            for pid in pids {
-                // A pid may have been reused since the scan. Kill only a process whose own
-                // directory is deleted (Linux) and inside `dir`, which is itself gone; never herdr or a
-                // pane's shell. When the same `<host>:<pid>` has an explicit proof record,
-                // that state machine is the permission even though this group record is the
-                // legacy cwd-backed proof; a live keep's cover vetoes either proof.
-                let started = live.0.get(&pid).and_then(|p| p.started);
-                let proof_permits =
-                    crate::doctor::legacy_proof_permits(&state, &host, pid, started, now);
-                let keep_covered = crate::scan::keep_covers(&state, &live, &host, pid, now);
-                let cwd = live.0.get(&pid).and_then(|p| p.cwd.as_deref());
-                // Linux marks a removed cwd; macOS has no such marker, so there the gone `dir`
-                // alone is the proof.
-                let removed =
-                    live.0.get(&pid).is_some_and(|p| p.deleted) || !cfg!(target_os = "linux");
-                let comm = |p: u32| live.0.get(&p).map_or("", |p| p.name.as_str());
-                let ppid = live.0.get(&pid).map_or(0, |p| p.ppid);
-                let terminal = comm(pid) == "herdr" || comm(ppid) == "herdr";
-                // `dir` gone and the cwd inside it, and on Linux the cwd marked deleted.
-                // The attempt bound `agent-fleet kill` applies to this group evidence.
-                let attempt = crate::doctor::proof_attempt(
-                    &crate::doctor::Killable {
-                        dir: Some(dir.clone()),
-                        scan_proof: None,
-                        evidence_at: read_at,
-                    },
-                    started,
-                );
-                let here = proof_permits
-                    && attempt
-                    && !keep_covered
-                    && !terminal
-                    && removed
-                    && !Path::new(&dir).exists()
-                    && cwd.is_some_and(|c| c == dir || c.starts_with(&format!("{dir}/")));
-                if !here {
-                    out.push(format!("{pid} skipped (no longer there)"));
-                    continue;
-                }
-                // SAFETY: kill only sends a signal.
-                let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-                out.push(if rc == 0 {
-                    format!("{pid} sent TERM")
-                } else {
-                    format!("{pid} failed")
-                });
-            }
-            out.join(", ")
-        }
         Pending::Remove(_) => unreachable!("runs between keys"),
     }
 }
 
-/// Removes the worktree at `path` of the checkout `repo`: the repo's `.agent-fleet/hook retire`,
-/// else `sweep::remove_tree`, which refuses uncommitted or untracked files and takes a tree with
-/// clean, pushed submodules. `Err` is the line to show.
-pub async fn retire(repo: &str, path: &str) -> Result<(), String> {
+/// Removes the worktree at `path` of the checkout `repo`: by the repository's own script
+/// (`retire::caller_script`), else `sweep::remove_tree`, which refuses uncommitted or untracked
+/// files and takes a tree with clean, pushed submodules. `machine`: the instance's config dir.
+/// Ok: the tree is gone, with what could not be done after. `Err` is the line to show.
+pub async fn retire(
+    repo: &str,
+    path: &str,
+    machine: Option<&Path>,
+) -> std::result::Result<Option<String>, NotRemoved> {
+    let refused = |why: String| Keep::plain(format!("refused: {why}"));
     // Locked, and refused over real uncommitted changes, as every other removal (#120).
-    let hook = hook(repo);
-    let base = crate::fleet_config::load_in(Path::new(repo), None)
+    let script = crate::retire::caller_script(Path::new(repo), machine).map_err(refused)?;
+    let base = crate::fleet_config::load_in(Path::new(repo), machine)
         .map_or_else(|_| "origin/main".into(), |(c, _)| c.base);
-    let Some(_held) = crate::retire::hold(
+    let Some(held) = crate::retire::hold(
         Path::new(repo),
         path,
         &base,
-        hook.is_some(),
+        script.as_deref(),
         Duration::from_secs(30),
     )
     .await
-    .map_err(|why| format!("refused: {why}"))?
+    .map_err(refused)?
     else {
-        return Ok(());
+        return Ok(None);
     };
-    let Some(hook) = hook else {
-        let tree = Path::new(path);
-        let head = crate::sweep::git(tree, &["rev-parse", "HEAD"])
+    if let Some(script) = script {
+        return crate::retire::run_caller_script(Path::new(repo), path, &script, &held)
             .await
-            .map_err(|why| format!("refused: {why}"))?;
-        return crate::sweep::remove_tree(tree, head.trim())
-            .await
-            .map_err(|why| format!("refused: {why}"));
-    };
-    let _lock = crate::treelock::lift(Path::new(path));
-    let out = tokio::process::Command::new(hook)
-        .args(["retire", path])
-        .output()
-        .await;
-    match out {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err(format!(
-            "refused: {}",
-            String::from_utf8_lossy(&o.stderr)
-                .lines()
-                .last()
-                .unwrap_or("?")
-        )),
-        Err(e) => Err(format!("could not run: {e}")),
+            .map_err(|n| NotRemoved {
+                why: n.why.within("refused: "),
+                ..n
+            });
     }
+    let tree = Path::new(path);
+    let head = crate::sweep::git(tree, &["rev-parse", "HEAD"])
+        .await
+        .map_err(refused)?;
+    crate::sweep::remove_tree(tree, head.trim())
+        .await
+        .map_err(|why| why.within("refused: "))?;
+    Ok(None)
 }
 
 /// The outcome line of a removed worktree: when its branch still has an open PR, the line says
@@ -2615,9 +2558,9 @@ fn help(f: &mut Frame) {
             "Agents        t tell · f focus its herdr pane · R role · H handoff --to <profile>",
         ),
         Line::raw(
-            "Worktrees     x remove one no agent or spawn holds (.agent-fleet/hook retire, else",
+            "Worktrees     x remove one no agent or spawn holds (the repo's retire script, else",
         ),
-        Line::raw("                git worktree remove) · K kill the processes left in it"),
+        Line::raw("                git worktree remove) · K kill what a removed one left running"),
         Line::raw("Tasks         n new (task add) · a assign · d done · u release · x cancel"),
         Line::raw("              b block · B unblock · p dep add · P dep rm"),
         Line::raw("Findings      Enter go to its subject · K kill a hung or orphaned process"),
@@ -2758,7 +2701,7 @@ mod tests {
         );
         std::fs::write(wt.join("work.txt"), "x").unwrap();
         let (r, w) = (repo.to_str().unwrap(), wt.to_str().unwrap());
-        let e = retire(r, w).await.unwrap_err();
+        let e = retire(r, w, None).await.unwrap_err().to_string();
         assert!(e.starts_with("refused") && wt.exists(), "{e}");
         std::fs::remove_file(wt.join("work.txt")).unwrap();
         // A clean, pushed submodule is no reason to keep it, though plain git wants `--force`.
@@ -2771,10 +2714,10 @@ mod tests {
         g(&wt, &["-c", allow, "submodule", "add", "-q", url, "s"]);
         g(&wt, &["commit", "-q", "-m", "sub"]);
         std::fs::write(wt.join("s/work.txt"), "x").unwrap();
-        let e = retire(r, w).await.unwrap_err();
+        let e = retire(r, w, None).await.unwrap_err().to_string();
         assert!(e.starts_with("refused") && wt.exists(), "{e}");
         std::fs::remove_file(wt.join("s/work.txt")).unwrap();
-        retire(r, w).await.unwrap();
+        retire(r, w, None).await.unwrap();
         assert!(!wt.exists());
     }
 
@@ -3221,6 +3164,52 @@ mod tests {
             Mode::Input(Input::Command, buf) => words(&format!("{buf}{rest}")).unwrap(),
             Mode::Confirm(_, Pending::Run(args)) => args.clone(),
             _ => panic!("no command"),
+        }
+    }
+
+    #[tokio::test]
+    async fn k_on_a_worktree_asks_kill_for_a_gone_folder_only() {
+        let note = |app: &App| app.note.as_ref().unwrap().0.clone();
+        let fleet = Told(Default::default());
+        let there = tempfile::tempdir().unwrap();
+        let gone = there.path().join("gone");
+        let gone_path = gone.to_str().unwrap().to_string();
+        for (path, want) in [(gone.as_path(), Some("kill 41 42")), (there.path(), None)] {
+            let mut app = App::new();
+            app.state.worktree_procs.insert(
+                "h:w".into(),
+                crate::state::Procs {
+                    procs: crate::event::WorktreeProcs {
+                        host: "h".into(),
+                        path: path.to_str().unwrap().into(),
+                        procs: 2,
+                        rss_kb: 1,
+                        cpu_pct: 0,
+                        names: vec!["node".into()],
+                        pids: vec![41, 42],
+                        orphaned: true,
+                        read_at: None,
+                    },
+                    ts: Utc::now(),
+                },
+            );
+            app.tab = Tab::Worktrees;
+            app.tables[Tab::Worktrees as usize].select(Some(0));
+            action(&mut app, 'K', &fleet).await;
+            match want {
+                Some(want) => {
+                    assert_eq!(line(&app, "").join(" "), want);
+                    let Mode::Confirm(ask, _) = &app.mode else {
+                        panic!("no question")
+                    };
+                    let named = format!("agent-fleet {want} (node, in {})?", home(&gone_path));
+                    assert!(ask.starts_with(&named), "{ask}");
+                }
+                None => {
+                    assert!(matches!(app.mode, Mode::Normal), "{}", note(&app));
+                    assert!(note(&app).contains("still there"), "{}", note(&app));
+                }
+            }
         }
     }
 

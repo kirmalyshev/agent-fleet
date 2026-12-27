@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
+use futures_util::stream::{self, StreamExt};
 use serde_json::Value;
 
 use crate::event::{Level, MsgSent};
@@ -152,6 +153,9 @@ pub struct Ci {
 /// How many push runs are listed; older ones are not looked at.
 const LISTED: usize = 50;
 
+/// How many runs' jobs are asked for side by side.
+const AT_ONCE: usize = 6;
+
 /// The jobs of finished runs, which never change; a re-run is a new attempt, so another key.
 /// [`Cache::save`] writes only what was asked for since [`Cache::load`], so nothing piles up.
 #[derive(Default)]
@@ -184,7 +188,10 @@ impl Cache {
         let id = id_of(run);
         let key = format!("{repo} {id} {}", run["attempt"]);
         let finished = run["status"] == "completed";
-        let kept = self.old.get(&key).filter(|_| finished).cloned();
+        // Asked before in this process, else kept in the file.
+        let kept = self.used.lock().unwrap().get(&key).cloned();
+        let kept = kept.or_else(|| self.old.get(&key).cloned());
+        let kept = kept.filter(|_| finished);
         let found = match kept {
             Some(v) => v,
             None => {
@@ -610,6 +617,17 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         .flatten()
         .map(name_of)
         .collect();
+    // The runs whose jobs are judged, asked side by side: a red branch has tens of them.
+    let may_hold_failed =
+        |r: &&Value| failed(r) || matches!(r["conclusion"].as_str(), Some("cancelled" | ""));
+    let asks: Vec<_> = checks_prs
+        .iter()
+        .flat_map(|w| since_green(runs_of, w).0)
+        .filter(may_hold_failed)
+        .map(|r| async move { (id_of(r), cache.jobs(bin, repo, r).await) })
+        .collect();
+    let mut asked: BTreeMap<u64, Option<Value>> =
+        stream::iter(asks).buffered(AT_ONCE).collect().await;
     let mut dropped = Vec::new();
     let mut jobs = BTreeMap::new();
     let mut unread = Vec::new();
@@ -623,12 +641,11 @@ pub async fn read(bin: &str, repo: &str, branch: &str, cache: &Cache) -> Result<
         }
         let mut decided = false;
         for r in newer {
-            let cancelled_or_going = matches!(r["conclusion"].as_str(), Some("cancelled" | ""));
-            if !failed(r) && !cancelled_or_going {
+            if !may_hold_failed(&r) {
                 continue;
             }
             let run = id_of(r);
-            let found = cache.jobs(bin, repo, r).await;
+            let found = asked.remove(&run).flatten();
             if found.as_ref().and_then(listed).is_none() {
                 unread.push(format!(
                     "{workflow}: the jobs of run {run} were not read whole; a failed job there may be missed"
@@ -1564,7 +1581,10 @@ esac
             let file = self.dir.path().join("asked");
             let got = std::fs::read_to_string(&file).unwrap_or_default();
             let _ = std::fs::remove_file(file);
-            got.lines().map(String::from).collect()
+            // Asked side by side, so in no order: newest first.
+            let mut got: Vec<String> = got.lines().map(String::from).collect();
+            got.sort_by(|a, b| b.cmp(a));
+            got
         }
     }
 
@@ -1627,6 +1647,24 @@ esac
         gh.push(&[("success", 4, 1)]);
         tick().await;
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+    }
+
+    /// One cache for two looks, as the merges of a lot share it: a run that ended is not asked
+    /// about again, and one that has turned red since is read.
+    #[tokio::test]
+    async fn a_second_look_asks_no_jobs_of_an_ended_run() {
+        let gh = Gh::new();
+        gh.push(&[("cancelled", 2, 1), ("success", 1, 1)]);
+        gh.jobs_of(2, &ran(&[("web", "success")]));
+        let cache = Cache::default();
+        assert!(gh.read(&cache).await.red.is_empty());
+        assert_eq!(gh.asked(), ["2"]);
+        assert!(gh.read(&cache).await.red.is_empty());
+        assert!(gh.asked().is_empty());
+        gh.push(&[("failure", 3, 1), ("cancelled", 2, 1), ("success", 1, 1)]);
+        gh.jobs_of(3, &ran(&[("web", "failure")]));
+        assert_eq!(gh.read(&cache).await.red.len(), 1);
+        assert_eq!(gh.asked(), ["3"]);
     }
 
     #[tokio::test]

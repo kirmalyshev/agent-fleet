@@ -139,8 +139,14 @@ fn answers(wanted: &Wanted) -> Result<(), String> {
     Err(no)
 }
 
-/// Starts ssh and waits until the forwarded port takes a connection.
-fn open_tunnel(destination: &str, port: u16) -> Result<Child, String> {
+/// Starts ssh for `attempt`, which holds it from then on, and waits until the forwarded port
+/// takes a connection. `false`: a newer attempt took over, and has ended this one's ssh.
+fn open_tunnel(
+    link: &Mutex<Link<Child>>,
+    attempt: u64,
+    destination: &str,
+    port: u16,
+) -> Result<bool, String> {
     // Taken by another program, the port would answer in the tunnel's place.
     TcpListener::bind(("127.0.0.1", port))
         .map_err(|_| format!("Port {port} is in use on this computer."))?;
@@ -153,6 +159,11 @@ fn open_tunnel(destination: &str, port: u16) -> Result<Child, String> {
     // A window's program gets a console window for each console program unless told not to.
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    // Under the lock from the check to the hold: a newer attempt finds no ssh it cannot end.
+    let mut held = link.lock().unwrap();
+    if !held.is_connecting(attempt) {
+        return Ok(false);
+    }
     let mut ssh = command
         .spawn()
         .map_err(|e| format!("ssh did not start: {e}"))?;
@@ -169,20 +180,34 @@ fn open_tunnel(destination: &str, port: u16) -> Result<Child, String> {
             said.drain(..cut.unwrap_or(0));
         }
     });
+    if let Err(ssh) = held.hold(attempt, ssh) {
+        end(Some(ssh));
+        return Ok(false);
+    }
+    drop(held);
     let until = Instant::now() + TUNNEL_WITHIN;
     while Instant::now() < until {
-        if !matches!(ssh.try_wait(), Ok(None)) {
-            end(Some(ssh));
-            let _ = reader.join();
-            let why = said.lock().unwrap().trim().to_string();
-            return Err(format!("ssh to {destination} ended: {why}"));
+        {
+            let mut held = link.lock().unwrap();
+            let Some(ssh) = held.tunnel(attempt) else {
+                return Ok(false);
+            };
+            if !matches!(ssh.try_wait(), Ok(None)) {
+                let tunnel = held.failed(attempt);
+                drop(held);
+                end(tunnel);
+                let _ = reader.join();
+                let why = said.lock().unwrap().trim().to_string();
+                return Err(format!("ssh to {destination} ended: {why}"));
+            }
         }
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return Ok(ssh);
+            return Ok(true);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    end(Some(ssh));
+    let tunnel = link.lock().unwrap().failed(attempt);
+    end(tunnel);
     Err(format!("ssh to {destination} opened no tunnel in 30 s."))
 }
 
@@ -242,18 +267,19 @@ fn connect(
     state.home.lock().unwrap().get_or_insert(shown);
     let (attempt, old) = state.link.lock().unwrap().start();
     end(old);
-    let tunnel = match &wanted.ssh {
-        Some(destination) => Some(open_tunnel(destination, wanted.port())?),
-        None => None,
-    };
+    if let Some(destination) = &wanted.ssh
+        && !open_tunnel(&state.link, attempt, destination, wanted.port())?
+    {
+        return Ok(());
+    }
     if let Err(e) = answers(&wanted) {
+        let tunnel = state.link.lock().unwrap().failed(attempt);
         end(tunnel);
         return Err(e);
     }
-    let tunneled = tunnel.is_some();
-    if let Err(tunnel) = state.link.lock().unwrap().opened(attempt, tunnel) {
-        // A later attempt took over.
-        end(tunnel);
+    let tunneled = wanted.ssh.is_some();
+    if !state.link.lock().unwrap().opened(attempt) {
+        // A later attempt took over, and has ended this one's tunnel.
         return Ok(());
     }
     // Only the next start misses it: this connection stands.
