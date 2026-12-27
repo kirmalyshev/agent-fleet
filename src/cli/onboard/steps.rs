@@ -21,7 +21,9 @@ use super::run::{self, Agreed, Journal, Step};
 use super::shift::At;
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
-use super::{ASK_LIMIT, Found, Line, board, good, local, named, note, service, session, skill};
+use super::{
+    ASK_LIMIT, Found, Line, board, fix, good, local, named, note, service, session, skill,
+};
 use crate::cli::ctx::{Ctx, open_board, other_instances, read_token};
 use crate::cli::remote_board;
 use crate::client::{DEFAULT_INSTANCE, HubSays};
@@ -33,8 +35,9 @@ use crate::platform::UserServices;
 use crate::program::Program;
 use crate::program::start::Coordinator;
 use crate::program::start::claude_setup;
+use crate::seat::{At as SeatAt, Read, Seat};
 use crate::state::{Spawn, State};
-use crate::{agent_id, forge, kill, lean, orphanpr, rotate, setup};
+use crate::{agent_id, forge, kill, lean, orphanpr, queued, rotate, setup, spawn};
 
 /// What a person gives on the command line in place of an answer.
 #[derive(Default)]
@@ -923,6 +926,12 @@ fn strongest_profile(fleet: &FleetConfig, program: &str, wanted: Option<&str>) -
         .map(|(name, _)| name.clone())
 }
 
+/// The model of the strongest profile of `program`, when it names one.
+pub(crate) fn strongest_model(fleet: &FleetConfig, program: &str) -> Option<String> {
+    let profile = strongest_profile(fleet, program, None)?;
+    model_of(&fleet.profiles.get(&profile)?.args).map(String::from)
+}
+
 /// The model a profile's `args` name, in either spelling.
 fn model_of(args: &[String]) -> Option<&str> {
     let mut args = args.iter();
@@ -1537,6 +1546,99 @@ fn connect(dir: &Path, choice: &Choice) -> Result<String> {
     }
 }
 
+/// After the way back the coordinator runs in a pane the host opened. Where `setup` had started
+/// the one the move ended, in the pane `from`, its record names this one, so that `--remove`
+/// still takes it away.
+pub(crate) async fn follow_moved(ctx: &Ctx, from: &str, kind: &str) -> Result<()> {
+    let made = Made::load(&ctx.paths.dir)?;
+    if !made.pane(Role::Coordinator).is_some_and(|p| p.pane == from) {
+        return Ok(());
+    }
+    let Some(socket) = herdr_socket(&made.session)? else {
+        return Ok(());
+    };
+    let mux = Mux::herdr(socket);
+    let name = Program::of(kind).context("an unknown program")?.process;
+    let found = until(PROGRAM_WAIT, async || {
+        let listed = herdr_call(&mux, "agent.list", serde_json::json!({}))
+            .await
+            .ok()?;
+        let pane = (listed["agents"].as_array()?.iter())
+            .find(|a| a["name"] == crate::seat::COORDINATOR)?["pane_id"]
+            .as_str()?
+            .to_string();
+        let now = read(&mux, &pane).await.ok()??;
+        let program = child_named(&now, name)?;
+        Some(MadePane {
+            role: Role::Coordinator,
+            pane,
+            workspace: now.window.clone().unwrap_or_default(),
+            shell: now.shell,
+            program: Some(program),
+            typed: false,
+        })
+    })
+    .await;
+    if let Some(found) = found {
+        // Read again: the wait was long enough for another command to write it.
+        let mut made = Made::load(&ctx.paths.dir)?;
+        if moved(&mut made, from, found) {
+            made.save(&ctx.paths.dir)?;
+        }
+    }
+    Ok(())
+}
+
+/// Puts `to` in place of the coordinator recorded in the pane `from`; no other record is touched.
+fn moved(made: &mut Made, from: &str, to: MadePane) -> bool {
+    let ours = made.pane(Role::Coordinator).is_some_and(|p| p.pane == from);
+    if ours {
+        made.put(to);
+    }
+    ours
+}
+
+/// Whether the coordinator sits in a chat, so that `setup` starts none; an error while it is
+/// on its way or nobody can tell.
+fn seat_holds_it(data: &Path) -> Result<bool> {
+    match crate::seat::read(data) {
+        Read::Missing
+        | Read::Seat(Seat {
+            at: SeatAt::Home, ..
+        }) => Ok(false),
+        Read::Seat(Seat {
+            at: SeatAt::Seated { .. },
+            ..
+        }) => Ok(true),
+        Read::Seat(_) => Err(Halt::failed(
+            "the coordinator is being moved: nothing was started",
+            "wait a minute, then run `agent-fleet setup` again",
+        )),
+        Read::Unreadable(why) => Err(Halt::failed(
+            format!("{why}: nothing was started"),
+            "a newer agent-fleet may have written it: see `agent-fleet doctor`",
+        )),
+    }
+}
+
+/// The host and the hub serve a coordinator in a chat: they stay until it is back.
+fn seat_lets_remove(data: &Path) -> Result<()> {
+    match crate::seat::read(data) {
+        Read::Missing
+        | Read::Seat(Seat {
+            at: SeatAt::Home, ..
+        }) => Ok(()),
+        Read::Seat(_) => bail!(
+            "{}: nothing was taken away. {}, then run this again",
+            crate::seat::MOVED,
+            crate::seat::WAY_BACK
+        ),
+        Read::Unreadable(why) => {
+            bail!("{why}: nothing was taken away; see `agent-fleet doctor`")
+        }
+    }
+}
+
 async fn served(ctx: &Ctx, slug: &str) {
     let name = ctx.host_name();
     let seen = until(REPORT_WAIT, async || {
@@ -1555,6 +1657,37 @@ async fn served(ctx: &Ctx, slug: &str) {
     }
 }
 
+/// Says before anything is handed out that it will only wait, where this computer's disk has no
+/// room for an agent's tree. A notice: `setup` goes on.
+async fn say_if_too_full(ctx: &Ctx, dir: &Path, slug: &str) {
+    let Ok(repos) = fleet_config::registered(dir) else {
+        return;
+    };
+    let Some(Ok((fleet, _))) = repos
+        .get(slug)
+        .map(|checkout| fleet_config::load(checkout, &ctx.cli.instance))
+    else {
+        return;
+    };
+    let now = state(ctx).await;
+    if let Some(line) = now.and_then(|s| too_full_line(&fleet, &s, &ctx.host_name())) {
+        say(note(line));
+    }
+}
+
+fn too_full_line(fleet: &FleetConfig, state: &State, host: &str) -> Option<String> {
+    let (free, needed) = spawn::too_full(fleet, state, host)?;
+    Some(format!(
+        "This computer is too full for a first agent: {:.1} GB of disk are free, {:.1} GB are \
+         needed. What you ask for waits up to {} hours, and starts by itself if there is room \
+         by then.",
+        // Down and up: a disk a little short never reads as having what is needed.
+        (free / 100_000_000) as f64 / 10.0,
+        needed.div_ceil(100_000_000) as f64 / 10.0,
+        queued::MAX_WAIT.num_hours()
+    ))
+}
+
 async fn coordinator(
     ctx: &Ctx,
     dir: &Path,
@@ -1565,6 +1698,13 @@ async fn coordinator(
     let (session, socket) = (panes.session.clone(), panes.socket.clone());
     let socket = socket.as_deref();
     let up = async || state(ctx).await?.coordinator().map(str::to_string);
+    // The seat before the list: a seated chat that is not listed is still the coordinator.
+    if seat_holds_it(&ctx.paths.dir)? {
+        let open = crate::seat::app_open();
+        let line = crate::seat::in_chat(open);
+        say(if open { good(line) } else { fix(line) });
+        return Ok(());
+    }
     // The list may still hold the one from before a restart, of the computer or of its host
     // (#2498): the host takes it off once it can ask the multiplexer.
     if let Some(id) = up().await
@@ -1586,6 +1726,13 @@ async fn coordinator(
     if let Some(id) = up().await {
         say(good(format!("the coordinator is up ({id})")));
         return record_coordinator(ctx, panes, program, &id).await;
+    }
+    // Before a pane is made: the start in it would refuse (#2409).
+    if let Some(why) = crate::ended::unproved::refusal(&ctx.paths.dir) {
+        return Err(Halt::failed_alone(
+            why,
+            "end what is named above, then run `agent-fleet setup` again",
+        ));
     }
     let repos = fleet_config::registered(dir)?;
     let (slug, checkout) = repos.iter().next().context("no repository is connected")?;
@@ -2034,6 +2181,7 @@ async fn steps(
     journal.reached(Step::HostUp)?;
     journal.doing = Step::Connected;
     served(ctx, &slug).await;
+    say_if_too_full(ctx, dir, &slug).await;
     journal.reached(Step::Connected)?;
     journal.doing = Step::CoordinatorUp;
     coordinator(ctx, dir, &mut panes, choice.program, person).await?;
@@ -2342,6 +2490,7 @@ async fn label_of(mux: &Mux, pane: &MadePane) -> Option<String> {
 
 /// `agent-fleet setup --remove`.
 pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
+    seat_lets_remove(&ctx.paths.dir)?;
     let mut made = Made::load(&ctx.paths.dir)?;
     // Only a host that ran as this began may be noted as one that this run ended.
     let host = made.pane(Role::Host).and_then(|p| p.program);
@@ -2579,6 +2728,27 @@ pub(crate) async fn remove(mut ctx: Ctx, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_disk_is_said_and_one_with_room_is_not() {
+        let fleet = FleetConfig::parse(&crate::setup::fleet_toml(&["claude"])).unwrap();
+        let with = |free: u64| {
+            let mut s = State::default();
+            let host = serde_json::from_value(json!({"agents": 0, "disk_free": free,
+                "disk_total": 100_000_000_000u64, "ts": Utc::now()}));
+            s.hosts.insert("h".into(), host.unwrap());
+            too_full_line(&fleet, &s, "h")
+        };
+        let line = with(9_000_000_000).unwrap();
+        assert!(
+            line.contains("9.0 GB of disk are free, 10.0 GB are needed"),
+            "{line}"
+        );
+        assert!(line.contains("up to 2 hours"), "{line}");
+        let close = with(9_960_000_000).unwrap();
+        assert!(close.contains("9.9 GB of disk are free"), "{close}");
+        assert_eq!(with(10_000_000_000), None);
+    }
 
     #[test]
     fn a_refusal_prints_no_command_that_writes_in_an_agents_name() {
@@ -2902,5 +3072,66 @@ mod tests {
         for unclear in [&b""[..], b"error: busy", b"{}", br#"{"running":true}"#] {
             assert!(socket_of(unclear).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod seat_tests {
+    use super::*;
+
+    #[test]
+    fn the_record_follows_a_moved_coordinator_and_no_other() {
+        let pane = |pane: &str| MadePane {
+            role: Role::Coordinator,
+            pane: pane.into(),
+            workspace: String::new(),
+            shell: None,
+            program: None,
+            typed: false,
+        };
+        let at = |made: &Made| made.pane(Role::Coordinator).map(|p| p.pane.clone());
+        let mut made = Made::default();
+        assert!(!moved(&mut made, "w3", pane("w5")));
+        assert_eq!(at(&made), None, "setup had started none");
+        made.put(pane("w3"));
+        assert!(!moved(&mut made, "w4", pane("w5")));
+        assert_eq!(at(&made).as_deref(), Some("w3"), "a person's was moved");
+        assert!(moved(&mut made, "w3", pane("w5")));
+        assert_eq!(at(&made).as_deref(), Some("w5"));
+    }
+
+    #[test]
+    fn setup_and_remove_ask_the_seat_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        assert!(!seat_holds_it(data).ok().unwrap());
+        assert!(seat_lets_remove(data).is_ok());
+        let place = crate::seat::Place {
+            session: "s".into(),
+            program: "claude".into(),
+            url: "u".into(),
+            token_file: "t".into(),
+        };
+        let at = |at| {
+            let seat = Seat {
+                version: 1,
+                attempt: "one".into(),
+                at,
+            };
+            crate::seat::write(data, &seat).unwrap();
+        };
+        at(SeatAt::Agreed(place.clone()));
+        assert!(seat_holds_it(data).is_err());
+        assert!(seat_lets_remove(data).is_err());
+        at(SeatAt::Seated {
+            place,
+            thread: "th".into(),
+        });
+        assert!(seat_holds_it(data).ok().unwrap());
+        let why = format!("{:#}", seat_lets_remove(data).unwrap_err());
+        assert!(why.contains("move --to herdr"), "{why}");
+        std::fs::write(crate::seat::path(data), "{").unwrap();
+        assert!(seat_holds_it(data).is_err());
+        assert!(seat_lets_remove(data).is_err());
     }
 }

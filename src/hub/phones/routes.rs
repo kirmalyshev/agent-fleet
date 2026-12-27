@@ -39,6 +39,7 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
         .route("/board/goals/history", get(goals::get_history))
         .route("/board/goals/none", get(goals::get_no_goal))
         .route("/board/goals/reached", get(goals::get_reached))
+        .route("/board/goals/notes", get(goals::decisions::get_notes))
         .route(
             "/board/goals/decisions",
             get(goals::decisions::get_decisions),
@@ -62,6 +63,10 @@ pub(in crate::hub) fn phone_router(hub: Shared, operator: Scope) -> Router {
             post(files::post_file).layer(DefaultBodyLimit::max(crate::files::MAX_FILE_BYTES)),
         )
         .route("/files/{file}", get(files::get_file))
+        .layer(middleware::from_fn_with_state(
+            hub.clone(),
+            crate::hub::commit::committed,
+        ))
         .layer(middleware::from_fn_with_state(operator, grant))
         .with_state(hub)
 }

@@ -194,6 +194,7 @@ impl<'a> Move<'a> {
     }
 
     async fn no_open_work(&self, at: At) -> Result<()> {
+        coordinator_stays(&self.ctx.paths.dir)?;
         let Some(known) = state(self.ctx).await else {
             // A move that was broken off may have left no hub, after a restart for one: only
             // finishing it brings one back.
@@ -811,6 +812,28 @@ fn spawn_holds_until(spawn: &Spawn, now: DateTime<Utc>) -> Option<DateTime<Utc>>
     (now <= until).then_some(until)
 }
 
+/// The host carries out a coordinator's move between a pane and a chat, and a move into or out
+/// of services replaces the host: not while the coordinator is on its way. A chat that sits
+/// stays where it is.
+fn coordinator_stays(data: &Path) -> Result<()> {
+    use crate::seat::{At, Read, Seat};
+    match crate::seat::read(data) {
+        Read::Missing
+        | Read::Seat(Seat {
+            at: At::Home | At::Seated { .. },
+            ..
+        }) => Ok(()),
+        Read::Seat(_) => Err(Halt::failed(
+            "the coordinator is being moved between a pane and a chat; nothing was changed",
+            "wait until it is there, and run this again",
+        )),
+        Read::Unreadable(why) => Err(Halt::failed(
+            format!("{why}: nothing was changed"),
+            "a newer agent-fleet may have written it: see `agent-fleet doctor`",
+        )),
+    }
+}
+
 /// What is on its way on `host` that a gap with no hub or no host could break, one line each. A
 /// move and the way back start only with none.
 fn open_work(state: &State, host: &str) -> Vec<String> {
@@ -943,6 +966,28 @@ impl Ask<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// #2227: a service move replaces the host, which carries out the coordinator's move.
+    #[test]
+    fn no_service_move_while_the_coordinator_is_on_its_way() {
+        let dir = tempfile::tempdir().unwrap();
+        super::coordinator_stays(dir.path()).unwrap();
+        let seat = |state: &str| {
+            let json = format!(
+                r#"{{"version":1,"attempt":"a","state":"{state}","session":"s",
+                    "program":"claude","url":"http://127.0.0.1:1","token_file":"/none",
+                    "thread":"mcp:chat"}}"#
+            );
+            std::fs::write(crate::seat::path(dir.path()), json).unwrap();
+            super::coordinator_stays(dir.path())
+        };
+        seat("seated").unwrap();
+        for on_its_way in ["agreed", "old_ended", "returning"] {
+            assert!(seat(on_its_way).is_err(), "{on_its_way}");
+        }
+        std::fs::write(crate::seat::path(dir.path()), "{").unwrap();
+        assert!(super::coordinator_stays(dir.path()).is_err());
+    }
+
     use super::*;
     use crate::event::{Actor, ActorKind, Envelope, Known, RetireRequested, SpawnStarted};
     use crate::state::Retire;

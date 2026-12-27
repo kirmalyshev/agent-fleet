@@ -17,7 +17,7 @@ export function Page({
   children,
 }: {
   title: string;
-  summary: string;
+  summary?: string;
   /** Left out, with `onFilter`, by a page with nothing to filter. */
   filter?: string;
   onFilter?: (filter: string) => void;
@@ -33,7 +33,7 @@ export function Page({
             <div style={{paddingInlineEnd: 'var(--corner-room, 0px)'}}>
               <Heading level={1}>{title}</Heading>
             </div>
-            <Text color="secondary">{summary}</Text>
+            {summary && <Text color="secondary">{summary}</Text>}
           </VStack>
         </StackItem>
         {onFilter && <Filter width={isMobile ? '100%' : 220} value={filter ?? ''} onChange={onFilter} />}

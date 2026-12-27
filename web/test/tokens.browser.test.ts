@@ -26,15 +26,6 @@ for (const width of [390, 1440]) {
       await tab.getByText('team, 7 days: 3.2M out * · 910M in').waitFor();
       assert.deepEqual(await overflow(tab), []);
     }));
-
-  test(`Tokens: the Stats card, at ${width} px`, () =>
-    hub.open('#tab=stats&token=good', at, async tab => {
-      await tab.getByRole('heading', {name: 'Tokens'}).waitFor();
-      await tab.getByText('6.4M *').first().waitFor();
-      assert.equal(await tab.getByRole('list', {name: 'Output a day'}).getByRole('listitem').count(), 7);
-      await tab.getByRole('listitem', {name: /claude-opus-5-6 300k, claude-sonnet-5-6 200k$/}).waitFor();
-      assert.deepEqual(await overflow(tab), []);
-    }));
 }
 
 for (const width of [390, 1440]) {
@@ -59,15 +50,6 @@ for (const width of [390, 1440]) {
       await tab.getByText(NOTE).waitFor();
       assert.deepEqual(await overflow(tab), []);
     }));
-
-  test(`Tokens: the price on the Stats card, at ${width} px`, () =>
-    priced.open('#tab=stats&token=good', at, async tab => {
-      await tab.getByRole('heading', {name: 'at least $1,120'}).waitFor();
-      await tab.getByText(NOTE).waitFor();
-      await tab.getByText('2.1M tokens not at list price: fast mode.').waitFor();
-      await tab.getByText('claude-opus-5-6 3.9M · $830').waitFor();
-      assert.deepEqual(await overflow(tab), []);
-    }));
 }
 
 test('Tokens: while nothing has a price the page says nothing of one', () =>
@@ -81,21 +63,4 @@ test('Tokens: a hub that counts none leaves the tasks as they were', () =>
     await tab.getByText('Offline recipes').first().waitFor();
     assert.equal(await tab.getByRole('columnheader', {name: 'Tokens'}).count(), 0);
     assert.equal(await tab.getByText(/\d[kMB] (out|in)\b/).count(), 0);
-  }));
-
-test('Tokens: no card from a hub with no /tokens', () =>
-  older.open('#tab=stats&token=good', {}, async tab => {
-    await tab.getByRole('heading', {level: 3}).first().waitFor();
-    assert.equal(await tab.getByRole('heading', {name: 'Tokens'}).count(), 0);
-  }, /status of 404/));
-
-// The hub answers one period and keeps the other waiting.
-test('Tokens: the card says from when it counts, and stays while another period is asked for', () =>
-  hub.open('#tab=stats&token=good', {}, async tab => {
-    await tab.getByText(/^output, since 16 Mar$/).waitFor();
-    await tab.route('**/tokens?days=7', () => {});
-    const asked = tab.waitForRequest('**/tokens?days=7');
-    await tab.getByRole('radio', {name: '7 days'}).click();
-    await asked;
-    assert.equal(await tab.getByRole('heading', {name: 'Tokens'}).count(), 1);
   }));

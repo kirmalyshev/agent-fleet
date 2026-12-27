@@ -12,6 +12,7 @@ mod agent_id;
 mod asklog;
 mod assess;
 mod batch;
+mod battery;
 mod behind;
 mod bench;
 mod born;
@@ -62,6 +63,7 @@ mod leftovers;
 mod limits;
 mod load_watch;
 mod lock;
+mod mask;
 mod merge;
 mod mux;
 mod orphanpr;
@@ -101,6 +103,7 @@ mod scan_held;
 mod scorecard;
 mod scratch_host;
 mod seat;
+mod seat_move;
 mod service_unit;
 mod setup;
 mod shipped;
@@ -309,6 +312,9 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         // the bash guard and the wrapped status line run even when the instance directory
         // cannot be made.
         let paths = Paths::from_env(&cli.instance).ok();
+        if let Some(paths) = &paths {
+            seat::hooked(&paths.dir, seat::var);
+        }
         match cmd {
             HookCmd::Bash { grok } => {
                 let mut input = String::new();
@@ -625,6 +631,23 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             cmd: Some(CoordinatorCmd::Tick { .. }),
             ..
         } => return cli::coordinator::tick(&ctx).await,
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Move { to }),
+            ..
+        } => {
+            return match to.as_str() {
+                "t3code" => cli::coordinator_move::into_chat(&ctx).await,
+                _ => cli::coordinator_move::back(&ctx).await,
+            };
+        }
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Forget),
+            ..
+        } => return cli::coordinator::forget(&ctx.paths.dir),
+        Cmd::Coordinator {
+            cmd: Some(CoordinatorCmd::Claim { word }),
+            ..
+        } => return cli::coordinator_move::claim(&ctx, word).await,
         Cmd::Hub { listen, db, check } => {
             if *check {
                 let db = db.clone().unwrap_or_else(|| ctx.paths.hub_db());
@@ -823,7 +846,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             };
             // Held while this host runs; the exec of a self-update lets it go and takes it anew.
             let every = std::time::Duration::from_secs(5);
-            crate::fleet_config::hold_flags(&cfg.data_dir, &cfg.checkouts, every).await;
+            crate::fleet_config::hold_flags(&cfg.data_dir, &cfg.checkouts, &cfg.host, every).await;
             // The chat's folder, for a seated coordinator (#2227). Written again at each
             // start when the program's path or the hooks changed.
             if let Err(e) = cmdline::this_exe().and_then(|exe| {
@@ -833,6 +856,8 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     hub: ctx.cli.hub.as_deref(),
                     token_file: ctx.cli.token_file.as_deref(),
                 };
+                chat_folder::remember(&fleet);
+                cmdline::note_running_build(&cfg.data_dir);
                 chat_folder::write_if_seated(&cfg.data_dir, &exe, &fleet)
             }) {
                 eprintln!("agent-fleet host: the coordinator's chat folder: {e:#}");
@@ -1324,7 +1349,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                     if *json {
                         println!("{}", serde_json::to_string_pretty(&missing)?);
                     } else if !missing.is_empty() {
-                        print!("{}", ui::doctor(&missing));
+                        print!("{}", ui::doctor(&missing, &[]));
                     }
                     return Err(e);
                 }
@@ -1375,6 +1400,13 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
                              commands since the limits went on, start it again or /clear"
                         ),
                     }),
+            );
+            f.extend(
+                client::stalled_replay(&ctx.paths.spool()).map(|detail| doctor::Finding {
+                    kind: "spool",
+                    subject: ctx.host_name(),
+                    detail,
+                }),
             );
             update_restart::say(&mut f, &update_restart::read(&ctx.paths.dir));
             let host = ctx.host_name();
@@ -1438,7 +1470,12 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if let Some(d) = crate::fleet_config::machine_dir(&ctx.cli.instance) {
                 f.extend(doctor::shipped_findings(&d, &ctx.cli.instance));
             }
-            f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir));
+            let listed = state.coordinator().is_some();
+            f.extend(doctor::coordinator_seat_findings(&ctx.paths.dir, listed));
+            f.extend(doctor::free_lead_findings(&lead_watch::offered(
+                &state,
+                crate::fleet_config::machine_dir(&ctx.cli.instance).as_deref(),
+            )));
             let waits = host::comeback_waits(&ctx.paths.dir);
             f.extend(doctor::comeback_findings(waits));
             let dir = crate::fleet_config::machine_dir(&ctx.cli.instance);
@@ -1687,7 +1724,11 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
             if *json {
                 println!("{}", serde_json::to_string_pretty(&f)?);
             } else {
-                print!("{}{}", ui::doctor(&f), ui::heavy(&state, now));
+                print!(
+                    "{}{}",
+                    ui::doctor(&f, &doctor::shared_files(&state)),
+                    ui::heavy(&state, now)
+                );
             }
         }
         Cmd::Migrate { .. } => return cli::tasks::migrate(&ctx).await,
@@ -1716,6 +1757,7 @@ async fn run(matches: clap::ArgMatches, mut cli: Cli) -> Result<()> {
         Cmd::Goals { .. } => return cli::goals::goals(&ctx).await,
         Cmd::Decisions { .. } => return cli::tasks::decisions(&ctx, now).await,
         Cmd::DismissRed { .. } => return cli::merges::dismiss_red(&ctx).await,
+        Cmd::Said { .. } => return cli::said::said(&ctx).await,
         Cmd::Pr { .. } => return cli::prs::pr(&ctx).await,
         Cmd::Dep { .. } => return cli::tasks::dep(&ctx).await,
         Cmd::Block { .. } => return cli::tasks::block(&ctx).await,
