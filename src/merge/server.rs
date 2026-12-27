@@ -1,5 +1,6 @@
-//! The merge of a pull request on OneDev: the server's preview commit, checked and pushed to the
-//! base as a fast-forward, so what was built and gated is what lands.
+//! The merge of a pull request on a server of the settings, OneDev or GitLab: the server's preview
+//! commit, checked and pushed to the base as a fast-forward, so what was built and gated is what
+//! lands.
 
 use std::path::Path;
 use std::time::Duration;
@@ -10,20 +11,17 @@ use super::{
     Ask, BaseConfig, Config, Detach, Merged, NotOpen, approved, brake, config_of, head_matches,
     post_skip_review, review_config_of, review_gate, run_gate, sha8, worker_repo_of,
 };
-use crate::forge::Check;
-use crate::forge::onedev::Server;
-use crate::forge::onedev::pulls::Landing;
+use crate::forge::{Check, Landing, Remote as Server};
 use crate::git::{answer as git, scrub_git_env};
 
 /// How long the one push may take.
 const PUSH_LIMIT: Duration = Duration::from_secs(120);
 
-/// Fetches the base into its remote-tracking ref, and the pull request's refs.
-async fn fetch(co: &Path, base: &str, n: u64) -> Result<()> {
+/// Fetches the base into its remote-tracking ref, and `other` refs of the pull request.
+async fn fetch(co: &Path, base: &str, other: &[&str]) -> Result<()> {
     let base = format!("+refs/heads/{base}:refs/remotes/origin/{base}");
-    let head = format!("refs/pulls/{n}/head");
-    let merge = format!("refs/pulls/{n}/merge");
-    let args = ["fetch", "-q", "origin", &base, &head, &merge];
+    let mut args = vec!["fetch", "-q", "origin", &base];
+    args.extend_from_slice(other);
     crate::update::retry_fetch(|| git(co, &args))
         .await
         .map(drop)
@@ -80,24 +78,31 @@ pub(crate) async fn plan(
 ) -> Result<Config> {
     required(repo, pr)?;
     let found = server.landing(pr).await?;
-    fetch(co, &found.base, pr).await?;
+    fetch(co, &found.base, &[&server.pr_ref(pr)]).await?;
     let tip = server.tip(found.project, &found.base).await?;
     Ok(base_config(co, repo, &tip, machine).await?.merge)
 }
 
 /// The server's preview of the merge: a commit of exactly the base's tip and the reviewed head.
 /// It follows a push by a moment, so a stale one is read again before it refuses.
-async fn preview(a: &Ask<'_>, co: &Path, found: &Landing, tip: &str) -> Result<String> {
+async fn preview(
+    a: &Ask<'_>,
+    server: &Server,
+    co: &Path,
+    found: &Landing,
+    tip: &str,
+) -> Result<String> {
     let (base, head) = (found.base.as_str(), found.head.as_str());
     let n = a.pr;
-    let merge = format!("refs/pulls/{n}/merge");
+    let merge = server.merge_ref(n);
     let mut seen = String::from("none");
     for _ in 0..5 {
-        fetch(co, base, n).await?;
+        server.make_preview(n).await?;
         let listed = git(co, &["ls-remote", "origin", &merge])
             .await
             .map_err(|e| anyhow!("git ls-remote origin {merge}: {e}"))?;
         if let Some(sha) = listed.split_whitespace().next() {
+            fetch(co, base, &[&server.pr_ref(n), &merge]).await?;
             let parents = git(co, &["rev-list", "--parents", "-n", "1", sha])
                 .await
                 .map_err(|e| anyhow!("git rev-list {sha}: {e}"))?;
@@ -137,7 +142,7 @@ fn judge(required: &[String], builds: &[Check], commit: &str) -> Result<(), Stri
     }
     let name = |c: &Check| c.name.clone().unwrap_or_default();
     for job in required {
-        if !builds.iter().any(|c| name(c) == *job) {
+        if !builds.iter().any(|c| of_job(&name(c), job)) {
             return Err(format!("the required job {job} has no build of {at}"));
         }
     }
@@ -150,6 +155,42 @@ fn judge(required: &[String], builds: &[Check], commit: &str) -> Result<(), Stri
         return Err(format!("a build of the job {} of {at} is {how}", name(c)));
     }
     Ok(())
+}
+
+/// Whether the build `name` is one of the job `job`: GitLab names each of a matrix
+/// `job: [..]` and each of a parallel one `job 1/3`.
+fn of_job(name: &str, job: &str) -> bool {
+    let Some(rest) = name.strip_prefix(job) else {
+        return false;
+    };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    rest.is_empty()
+        || rest.starts_with(": [")
+        || rest
+            .strip_prefix(' ')
+            .and_then(|r| r.split_once('/'))
+            .is_some_and(|(i, n)| number(i) && number(n))
+}
+
+/// The server's own word against the merge, which a push would not ask; it is not said at once.
+async fn server_agrees(a: &Ask<'_>, server: &Server) -> Result<()> {
+    let mut said = None;
+    for _ in 0..5 {
+        said = server.says_no(a.pr).await?;
+        match said.as_deref() {
+            None => return Ok(()),
+            Some("checking" | "unchecked" | "preparing" | "approvals_syncing") => {
+                tokio::time::sleep(a.tick * 3).await;
+            }
+            Some(_) => break,
+        }
+    }
+    bail!(
+        "#{}: {} says it cannot be merged: {}",
+        a.pr,
+        server.forge(),
+        said.unwrap_or_default()
+    )
 }
 
 /// The refspec of the one push: a full commit to a full branch, never forced.
@@ -232,14 +273,35 @@ pub(super) async fn run(
     head_matches(&found.head, a.sha).map_err(|e| anyhow!("#{n}: {e}"))?;
     brake(a, a.hub)?;
     let required = required(a.repo, n)?;
+    if let Some(why) = &found.refused {
+        bail!("#{n}: {why}; a person merges it at {}", server.pr_url(n));
+    }
     let co = (a.checkout)()?;
-    fetch(&co, &found.base, n).await?;
+    fetch(&co, &found.base, &[&server.pr_ref(n)]).await?;
     let tip = server.tip(found.project, &found.base).await?;
-    let merge = preview(a, &co, &found, &tip).await?;
-    let (head, base) = (found.head, found.base);
+    // Where only the head is built, it has to hold the base: then its tree is what lands.
+    if !server.builds_the_preview()
+        && git(&co, &["merge-base", "--is-ancestor", &tip, &found.head])
+            .await
+            .is_err()
+    {
+        bail!(
+            "#{n}: the branch is behind {}: its pipeline did not build what would land. Bring the base into the branch and run it again",
+            found.base
+        );
+    }
+    let merge = preview(a, server, &co, &found, &tip).await?;
+    let (head, base, source) = (found.head, found.base, found.source);
+    let built = match server.builds_the_preview() {
+        true => merge.clone(),
+        false => head.clone(),
+    };
     let mut cfg = base_config(&co, a.repo, &tip, a.machine).await?;
     if !cfg.merge.label_checks.is_empty() {
-        bail!("#{n}: [merge] label_checks is not checked on OneDev, so nothing is merged");
+        bail!(
+            "#{n}: [merge] label_checks is not checked on {}, so nothing is merged",
+            server.forge()
+        );
     }
     // A worker of another repository has its profiles there: not read here, so its review
     // cannot be judged.
@@ -250,14 +312,15 @@ pub(super) async fn run(
     {
         cfg.review
             .unreadable
-            .insert(wr, "not read for a OneDev repository".into());
+            .insert(wr, "not read for a repository on a server".into());
     }
     let mut proven = Default::default();
     let approved_sha = approved(a, a.hub, &base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &co, &tip, &merge, say).await?;
-    let builds = server.builds(&merge).await?;
-    judge(&required, &builds, &merge).map_err(|e| anyhow!("#{n}: {e}"))?;
+    let builds = server.builds(&built).await?;
+    judge(&required, &builds, &built).map_err(|e| anyhow!("#{n}: {e}"))?;
+    server_agrees(a, server).await?;
     if let Some(gate) = &cfg.merge.gate {
         match detach {
             Some(d) => d.run_gate(a, gate, &base, &merge, say).await?,
@@ -268,7 +331,7 @@ pub(super) async fn run(
     }
     // Again right before the push: the gate takes minutes.
     let now = server.landing(n).await?;
-    if now.state != "OPEN" || now.head != head || now.base != base {
+    if now.state != "OPEN" || now.head != head || now.base != base || now.refused.is_some() {
         bail!("#{n}: the head, the base or the state moved during the merge: run it again");
     }
     let tip_now = server.tip(found.project, &base).await?;
@@ -286,14 +349,25 @@ pub(super) async fn run(
     brake(a, fresh.as_ref())?;
     let approved_sha = approved(a, fresh.as_ref(), &base, &head, &mut proven, say).await?;
     review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
-    let builds = server.builds(&merge).await?;
-    judge(&required, &builds, &merge).map_err(|e| anyhow!("#{n}: {e}"))?;
+    let builds = server.builds(&built).await?;
+    judge(&required, &builds, &built).map_err(|e| anyhow!("#{n}: {e}"))?;
+    server_agrees(a, server).await?;
     let pushed = push(&co, server, &refspec(&merge, &base)?).await;
     // The server is asked whether it landed: an answer can be lost. Nothing is pushed again.
     if let Err(e) = pushed
         && server.tip(found.project, &base).await.ok().as_deref() != Some(merge.as_str())
     {
         return Err(anyhow!("#{n}: {e:#}"));
+    }
+    // A push of the branch after the look above did not get in, and nobody else would say so.
+    if let Some((project, branch)) = source
+        && let Ok(newer) = server.tip(project, &branch).await
+        && newer != head
+    {
+        say(format!(
+            "#{n}: {branch} has newer commits (it is at {}) which did not land",
+            sha8(&newer)
+        ));
     }
     if let Some(reason) = a.skip_review
         && let Err(e) = post_skip_review(a, &approved_sha, reason).await
@@ -310,7 +384,7 @@ pub(super) async fn run(
 }
 
 /// A submodule pin the merge moves is refused unless a reason allows it: the fleet does not
-/// prove on OneDev that it moves forward.
+/// prove on a server that it moves forward.
 async fn pins(
     a: &Ask<'_>,
     co: &Path,
@@ -333,7 +407,7 @@ async fn pins(
         match a.allow_pin_rewind {
             Some(reason) => say(format!("#{}: ALLOWED pin change: {path} — {reason}", a.pr)),
             None => bail!(
-                "#{}: refused: the submodule pin {path} moves, and on OneDev the fleet cannot tell whether forward; a deliberate one: --allow-pin-rewind=<reason>",
+                "#{}: refused: the submodule pin {path} moves, and on a server the fleet cannot tell whether forward; a deliberate one: --allow-pin-rewind=<reason>",
                 a.pr
             ),
         }

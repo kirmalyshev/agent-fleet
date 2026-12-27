@@ -418,8 +418,7 @@ is merged by a person. A fleet older than this one ignores `required_jobs` and m
 
 `dev prs` lists its open merge requests with their conflicts and jobs, and agents open, review and
 judge them as on OneDev above: `pr open` and `pr comment`, `group/app#pr3` for the merge request
-(`group/app#3` is an issue), a `READY` and a verdict at the head it has now. `agent-fleet merge`
-does not merge there yet: a person does. A line of a comment or a description that starts with `/`
+(`group/app#3` is an issue), a `READY` and a verdict at the head it has now. A line of a comment or a description that starts with `/`
 is sent with a `\` before it, since GitLab would run it as a command of the token's account.
 
 ```toml
@@ -437,6 +436,20 @@ red even where its pipeline passes without it (`allow_failure`); a manual job no
 that the pipeline does not wait for, is left out. A commit with 100 builds or more shows no checks. A merge request from a fork shows no checks. A
 GitLab served under a sub-path (`https://host/gitlab/...`) is not supported: the whole path of the
 `url` is read as the project's.
+
+`agent-fleet merge group/app#pr3 <sha>` merges one at a time, as on OneDev above (the server's
+preview commit, the gate, one push without force), with what GitLab needs on top:
+
+- `required_jobs` in the `[forge."group/app"]` entry; a matrix or parallel job is named without
+  its part (`check`). GitLab builds the head, not the merge, so **the branch has to hold its base**.
+- Every job of every pipeline of the head has to have succeeded, the last try of each; one that
+  failed, runs or was skipped refuses, and so does a head with no job.
+- Refused: a merge request from a fork, squash (required, or ticked on it), fast-forward only,
+  merge trains, `--batch`, and anything GitLab itself says is in the way (draft, open threads,
+  missing approvals): a push would not ask it.
+- The token has to be one that may push to the base: on a protected branch, by default, the role
+  Maintainer.
+- A commit pushed to the branch in the last moment does not land, and the merge says so.
 
 **Which pull requests the fleet watches** is a setting per repository, in the machine's
 `fleet.toml` only:

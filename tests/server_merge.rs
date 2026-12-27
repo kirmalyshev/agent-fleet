@@ -1,5 +1,6 @@
-//! `agent-fleet merge` on OneDev refuses, and pushes nothing (#2141). The server is a stand-in
-//! that answers from a bare repository and notes every attempt to push to it.
+//! `agent-fleet merge` on OneDev and on GitLab refuses, and pushes nothing (#2141). The server is
+//! a stand-in that answers from a bare repository and notes every attempt to push to it. A file
+//! in its folder changes what it says of the merge request.
 
 #![cfg(unix)]
 
@@ -56,6 +57,8 @@ fn server(t: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
             };
             let (status, body) = if at.contains("git-receive-pack") {
                 ("401 Unauthorized", String::new())
+            } else if at.starts_with("/api/v4/") {
+                ("200 OK", gitlab(&t, at))
             } else if at == "/~api/users/me" {
                 ("200 OK", r#"{"id":1,"name":"robot"}"#.into())
             } else if at.starts_with("/~api/pulls?") {
@@ -101,6 +104,50 @@ fn post(addr: &str, token: &str, event: &str) {
         said.lines().next().unwrap_or_default().contains("200"),
         "{said}"
     );
+}
+
+/// What the stand-in answers as a GitLab does.
+fn gitlab(t: &Path, at: &str) -> String {
+    let tip = |branch: &str| {
+        sh(
+            t,
+            &format!("git -C origin.git rev-parse refs/heads/{branch}"),
+        )
+    };
+    let has = |name: &str| t.join(name).exists();
+    if at == "/api/v4/user" {
+        r#"{"id":1,"username":"robot"}"#.into()
+    } else if at == "/api/v4/projects/team%2Fapp" {
+        r#"{"id":2,"default_branch":"base","merge_method":"merge"}"#.into()
+    } else if at.ends_with("/merge_ref") {
+        r#"{"commit_id":"made"}"#.into()
+    } else if at == "/api/v4/projects/team%2Fapp/merge_requests/2" {
+        let projects = if has("fork") {
+            r#""source_project_id":9,"target_project_id":2,"#
+        } else if has("unnamed") {
+            ""
+        } else {
+            r#""source_project_id":2,"target_project_id":2,"#
+        };
+        let status = if has("draft") {
+            "draft_status"
+        } else {
+            "mergeable"
+        };
+        format!(
+            r#"{{"iid":2,"state":"opened",{projects}"sha":"{}","source_branch":"feat","target_branch":"base","detailed_merge_status":"{status}"}}"#,
+            tip("feat")
+        )
+    } else if let Some(branch) = at.strip_prefix("/api/v4/projects/2/repository/branches/") {
+        format!(r#"{{"commit":{{"id":"{}"}}}}"#, tip(branch))
+    } else if at.contains("/statuses?") {
+        let status = if has("red") { "failed" } else { "success" };
+        format!(r#"[{{"name":"check: [a]","status":"{status}"}}]"#)
+    } else if at.contains("/notes") {
+        "[]".into()
+    } else {
+        "{}".into()
+    }
 }
 
 struct Fleet {
@@ -159,6 +206,11 @@ impl Fleet {
     /// A hub, a stand-in server, and pull request 2 of `team/app`, approved at its head. Its
     /// gate runs `during`, a shell script, when there is one.
     fn start() -> Self {
+        Self::on("onedev")
+    }
+
+    /// The same on a server of the `kind`.
+    fn on(kind: &str) -> Self {
         let home = tempfile::tempdir().unwrap();
         let t = home.path();
         sh(
@@ -187,13 +239,21 @@ impl Fleet {
             "git commit -q --allow-empty -m feat && git push -q origin HEAD:refs/heads/feat HEAD:refs/pulls/2/head",
         );
         let head = sh(&t.join("app"), "git rev-parse HEAD");
+        let merge_at = match kind {
+            "gitlab" => "refs/merge-requests/2",
+            _ => "refs/pulls/2",
+        };
+        sh(
+            &t.join("app"),
+            &format!("git push -q origin HEAD:{merge_at}/head"),
+        );
         let merge = sh(
             &t.join("app"),
             "git commit-tree -p HEAD~1 -p HEAD -m merge 'HEAD^{tree}'",
         );
         sh(
             &t.join("app"),
-            &format!("git push -q origin {merge}:refs/pulls/2/merge && git reset -q --hard HEAD~1"),
+            &format!("git push -q origin {merge}:{merge_at}/merge && git reset -q --hard HEAD~1"),
         );
         let (url, asked) = server(t);
         std::fs::create_dir_all(t.join("cfg")).unwrap();
@@ -201,7 +261,7 @@ impl Fleet {
         std::fs::write(
             t.join("cfg/fleet.toml"),
             format!(
-                "[repos]\n\"team/app\" = \"{0}/app\"\n[forge.\"team/app\"]\nkind = \"onedev\"\nurl = \"{url}/team/app\"\ntoken_file = \"{0}/onedev-token\"\nrequired_jobs = [\"check\"]\n",
+                "[repos]\n\"team/app\" = \"{0}/app\"\n[forge.\"team/app\"]\nkind = \"{kind}\"\nurl = \"{url}/team/app\"\ntoken_file = \"{0}/onedev-token\"\nrequired_jobs = [\"check\"]\n",
                 t.display()
             ),
         )
@@ -347,5 +407,41 @@ fn a_hold_that_arrives_while_the_gate_runs_stops_the_push() {
     std::fs::write(fleet.at().join("during"), during).unwrap();
     let (ok, said) = fleet.merge();
     assert!(!ok && said.contains("an unread HOLD"), "{said}");
+    assert!(!fleet.pushed(), "{said}");
+}
+
+/// The control of the next one: all is well on GitLab too, and the push is tried.
+#[test]
+fn a_merge_on_gitlab_that_all_is_well_with_is_pushed() {
+    let fleet = Fleet::on("gitlab");
+    let (ok, said) = fleet.merge();
+    assert!(!ok && said.contains("the push was refused"), "{said}");
+    assert!(fleet.pushed(), "{said}");
+}
+
+#[test]
+fn what_gitlab_alone_refuses_is_not_pushed() {
+    for (flag, words) in [
+        ("fork", "comes from a fork"),
+        ("unnamed", "comes from a fork, or names no project"),
+        ("red", "is failure"),
+        ("draft", "cannot be merged: draft_status"),
+    ] {
+        let fleet = Fleet::on("gitlab");
+        std::fs::write(fleet.at().join(flag), "").unwrap();
+        let (ok, said) = fleet.merge();
+        assert!(!ok && said.contains(words), "{flag}: {said}");
+        assert!(!fleet.pushed(), "{flag}: {said}");
+    }
+    // The base has a commit the branch does not hold.
+    let fleet = Fleet::on("gitlab");
+    let app = fleet.at().join("app");
+    let other = sh(
+        &app,
+        "git commit-tree -p origin/base -m other 'origin/base^{tree}'",
+    );
+    sh(&app, &format!("git push -q origin {other}:refs/heads/base"));
+    let (ok, said) = fleet.merge();
+    assert!(!ok && said.contains("the branch is behind base"), "{said}");
     assert!(!fleet.pushed(), "{said}");
 }

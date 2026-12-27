@@ -27,9 +27,9 @@ use crate::run_mode::{UPDATE_LOCK, merge_work, update_lock};
 
 mod gate_trees;
 mod labels;
-pub(crate) mod onedev;
 mod rebuild;
 mod serve;
+pub(crate) mod server;
 pub(crate) mod stack;
 
 pub(crate) use serve::serve;
@@ -2104,17 +2104,14 @@ pub(crate) async fn run_detaching(
     say: &(dyn Fn(String) + Sync),
 ) -> Result<Merged> {
     let n = a.pr;
-    if let Some(crate::forge::Remote::GitLab(server)) = crate::forge::remote_of(a.repo) {
-        bail!(
-            "#{n}: agent-fleet merge does not merge on GitLab yet: a person merges it at {}",
-            server.pr_url(n)
-        );
-    }
-    if let Some(server) = crate::forge::onedev_of(a.repo) {
+    if let Some(server) = crate::forge::remote_of(a.repo) {
         if covered.is_some() {
-            bail!("#{n}: no batch on OneDev: merge one pull request at a time");
+            bail!(
+                "#{n}: no batch on {}: merge one pull request at a time",
+                server.forge()
+            );
         }
-        return onedev::run(a, &server, detach, say).await;
+        return server::run(a, &server, detach, say).await;
     }
     let pr = pr_view(a).await?;
     // A repeated request (a host restarted before its answer went out) finds its own merge.

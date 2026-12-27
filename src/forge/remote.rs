@@ -1,8 +1,8 @@
 //! The server a repository's entry names, whichever it is: what a caller asks of either.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
-use super::{Ended, NotAPr, OpenPr, Opened, PrCommits, gitlab, onedev};
+use super::{Check, Ended, Landing, NotAPr, OpenPr, Opened, PrCommits, gitlab, onedev};
 
 /// A repository's server.
 #[derive(Debug, Clone)]
@@ -30,6 +30,11 @@ impl Remote {
         }
     }
 
+    /// The page of the project's pull requests.
+    pub fn pulls_url(&self) -> String {
+        either!(self, s => s.pulls_url())
+    }
+
     pub fn pr_url(&self, number: u64) -> String {
         either!(self, s => s.pr_url(number))
     }
@@ -40,6 +45,63 @@ impl Remote {
             Remote::OneDev(_) => format!("refs/pulls/{number}/head"),
             Remote::GitLab(_) => format!("refs/merge-requests/{number}/head"),
         }
+    }
+
+    /// The ref of the server's preview of the merge of the pull request `number`.
+    pub fn merge_ref(&self, number: u64) -> String {
+        match self {
+            Remote::OneDev(_) => format!("refs/pulls/{number}/merge"),
+            Remote::GitLab(_) => format!("refs/merge-requests/{number}/merge"),
+        }
+    }
+
+    pub(crate) async fn landing(&self, number: u64) -> Result<Landing> {
+        either!(self, s => s.landing(number).await)
+    }
+
+    /// The commit `branch` of the project is at on the server.
+    pub(crate) async fn tip(&self, project: u64, branch: &str) -> Result<String> {
+        either!(self, s => s.tip(project, branch).await)
+    }
+
+    /// Where a server makes its preview only when asked, asks.
+    pub(crate) async fn make_preview(&self, number: u64) -> Result<()> {
+        match self {
+            Remote::OneDev(_) => Ok(()),
+            Remote::GitLab(s) => s.make_preview(number).await,
+        }
+    }
+
+    /// What the server itself holds against the merge and would not say at a push.
+    pub(crate) async fn says_no(&self, number: u64) -> Result<Option<String>> {
+        match self {
+            Remote::OneDev(_) => Ok(None),
+            Remote::GitLab(s) => s.says_no(number).await,
+        }
+    }
+
+    /// Whether a build runs on the preview commit, or on the head alone: then only a head that
+    /// holds the base is built as what lands.
+    pub(crate) fn builds_the_preview(&self) -> bool {
+        matches!(self, Remote::OneDev(_))
+    }
+
+    pub(crate) async fn builds(&self, sha: &str) -> Result<Vec<Check>> {
+        match self {
+            Remote::OneDev(s) => s.builds(sha).await,
+            Remote::GitLab(s) => s
+                .builds(sha)
+                .await?
+                .context("the head has more builds than one page holds, so they are not judged"),
+        }
+    }
+
+    pub(crate) fn git_url(&self) -> String {
+        either!(self, s => s.git_url())
+    }
+
+    pub(crate) fn git_auth(&self) -> Result<[(&'static str, String); 3]> {
+        either!(self, s => s.git_auth())
     }
 
     pub async fn open_prs(&self, mine: bool) -> Result<Vec<OpenPr>> {

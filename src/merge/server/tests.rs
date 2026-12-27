@@ -89,3 +89,19 @@ async fn one_ref_goes_out_and_no_hook_runs() {
     );
     assert!(!t.join("hooked").exists(), "a hook of the checkout ran");
 }
+
+#[test]
+fn a_named_job_is_met_by_its_own_builds_and_no_others() {
+    for name in ["check", "check: [red]", "check: [a, b]", "check 2/3"] {
+        assert!(of_job(name, "check"), "{name}");
+    }
+    for name in [
+        "checks",
+        "check-docs",
+        "check docs",
+        "check 2/x",
+        "pre check",
+    ] {
+        assert!(!of_job(name, "check"), "{name}");
+    }
+}
