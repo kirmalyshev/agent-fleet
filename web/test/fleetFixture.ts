@@ -2,6 +2,12 @@ import type {Told, Disk} from '../src/freed.ts';
 import type {Fleet} from '../src/fleet.ts';
 import type {Flow, Rest, Stats} from '../src/rest.ts';
 
+/**
+ * The moment this data is made at. Its days count from it, so a page that shows them is held at it
+ * (`fakeHub`'s `now`): with its own clock, a run over 00:00 UTC is a day ahead of them (#2516).
+ */
+export const NOW = Date.now();
+
 const at = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
 const REPO = '/Users/dev/code/storefront-checkout-and-payments-service';
 const worktree = (path: string, branch: string, more: object = {}) => ({state: {host: 'studio', repo: REPO, path, branch, last_commit: at(95), ...more}});
@@ -86,7 +92,7 @@ export const FLOW: Flow = {
 
 // Invented: a day's gigabytes by repository, and by what its record does not say.
 const FREED = [9, 0, 0, 0, 4, 0, 21, 38, 17, 92, 6, 29, 11, 24, 33, 12, 16].flatMap((gb, i) => {
-  const day = new Date(Date.now() - (16 - i) * 86_400_000).toISOString().slice(0, 10);
+  const day = new Date(NOW - (16 - i) * 86_400_000).toISOString().slice(0, 10);
   const cut = (repo: string | null, host: string, bytes: number, swept = false) =>
     ({day, host, repo, swept, bytes, cleanups: Math.ceil(bytes / 3e9), largest: Math.min(bytes, 4e9)});
   if (!gb) return [];
@@ -98,7 +104,7 @@ const FREED = [9, 0, 0, 0, 4, 0, 21, 38, 17, 92, 6, 29, 11, 24, 33, 12, 16].flat
 });
 const total = FREED.reduce((n, c) => n + c.bytes, 0);
 const cleanups = FREED.reduce((n, c) => n + c.cleanups, 0);
-const since = new Date(Date.now() - 16 * 86_400_000).toISOString();
+const since = new Date(NOW - 16 * 86_400_000).toISOString();
 const byDay: Record<string, {cleanups: number}> = {};
 for (const c of FREED) byDay[c.day] = {cleanups: (byDay[c.day]?.cleanups ?? 0) + c.cleanups};
 export const DISK: Told & {measured: Disk} = {

@@ -18,16 +18,13 @@ const set = (next: State) => {
 /** Whether the hub still has this build's files. */
 const isGone = () => fetch(import.meta.url, {method: 'HEAD', cache: 'no-store'}).then(reply => reply.status === 404, () => false);
 
-/** What Astryx loads when first needed: taken early, so that an update later takes nothing away. */
-const astryxLazy = () => (import.meta.env.DEV ? Promise.resolve() : import(/* @vite-ignore */ new URL('./lazy.js', import.meta.url).href));
-
 let loading: Promise<void> | null = null;
 
 /** One request at a time; a failed one is forgotten, so the next call asks again. */
 export function loadLate(): void {
   if (state.late) return;
-  loading ??= Promise.all([import('./late.ts'), astryxLazy()]).then(
-    ([late]) => set({late, error: null}),
+  loading ??= import('./late.ts').then(
+    late => set({late, error: null}),
     async () => {
       loading = null;
       set({late: null, error: (await isGone()) ? 'other-build' : 'failed'});

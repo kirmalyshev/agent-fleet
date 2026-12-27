@@ -13,12 +13,24 @@ use crate::host::{Config, Host};
 
 /// `hub_db` is where this machine's hub keeps its log, when it has one; `tick` are the arguments
 /// that start `coordinator tick` against the hub this host was given.
-pub async fn run(cfg: Config, client: Client, hub_db: PathBuf, tick: Vec<String>) -> Result<()> {
-    crate::host::run(cfg, client, |host| loops(host, hub_db, tick)).await
+pub async fn run(
+    cfg: Config,
+    client: Client,
+    hub_db: PathBuf,
+    tick: Vec<String>,
+    instance: String,
+) -> Result<()> {
+    crate::host::run(cfg, client, |host| loops(host, hub_db, tick, instance)).await
 }
 
 /// Ends when one of them stops, which none is meant to do.
-async fn loops(host: Arc<Host>, hub_db: PathBuf, tick: Vec<String>) -> Result<()> {
+async fn loops(
+    host: Arc<Host>,
+    hub_db: PathBuf,
+    tick: Vec<String>,
+    instance: String,
+) -> Result<()> {
+    tokio::spawn(crate::host::panes_loop(host.clone(), instance));
     tokio::select! {
         r = tokio::spawn(crate::watch::watch_loop(host.clone())) => bail!("the watch tick stopped: {r:?}"),
         r = tokio::spawn(requests_loop(host.clone())) => bail!("spawning stopped: {r:?}"),
@@ -68,6 +80,11 @@ async fn requests_loop(host: Arc<Host>) {
             }
         };
         let (state, events) = (&view.state, &view.events);
+        // Ahead of spawning: a spawn waits while the unit is on its way. It can hold this loop for
+        // up to 25 s (10 to ask, 15 to start), three times at most.
+        if let Some(line) = host.cfg.mux.start_skipped_unit().await {
+            eprintln!("agent-fleet host: {line}");
+        }
         crate::spawn::serve(&host, state, events, &mut spawns_seen).await;
         crate::retire::serve(&host, &mut retire_served).await;
         crate::leftovers::serve_giveups(&host, &mut giveups_taken).await;

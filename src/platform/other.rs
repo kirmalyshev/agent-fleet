@@ -135,6 +135,10 @@ pub fn data_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     super::procfs::xdg_data_dir(env)
 }
 
+pub fn has_network_route() -> Option<bool> {
+    None
+}
+
 pub(crate) mod groups {
     use anyhow::{Result, bail};
 

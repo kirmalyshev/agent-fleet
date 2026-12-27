@@ -21,16 +21,21 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{OnceCell, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 
 use super::phones::Peer;
 use super::{Scope, Shared, Tokens, error, operator_only, reject};
 use crate::event::AgentState;
 use crate::event::Level;
-use crate::mux::view::{Fit, Output, View, orca_panes, sessions};
-use crate::mux::{ORCA_BIN, Panes};
+use crate::mux::ORCA_BIN;
+use crate::mux::view::{Fit, Output, View, sessions};
 use crate::program::Program;
+use crate::remote_pane::{Muxes, OrcaPanes, WHO_READS, find, tty_size};
 use crate::state::State;
+
+mod remote;
+use remote::Offered;
+pub(super) use remote::{Ping, Remote, control, host_view};
 
 /// The WebSocket subprotocol of a pane. The token is offered beside it as `token.<hex>`: a
 /// browser cannot set `Authorization` on a WebSocket, and a token never goes in a URL.
@@ -72,24 +77,6 @@ impl Default for Local {
             ping: Duration::from_secs(30),
         }
     }
-}
-
-/// Read off the tty itself: herdr's layout rectangles include borders and a scrollbar that its
-/// config turns on and off, and its API names no column count.
-fn tty_size(shell_pid: u32) -> Option<(u16, u16)> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let out = std::process::Command::new("ps")
-        .args(["-o", "tty=", "-p", &shell_pid.to_string()])
-        .output()
-        .ok()?;
-    let tty = String::from_utf8(out.stdout).ok()?;
-    let tty = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
-        .open(format!("/dev/{}", tty.trim()))
-        .ok()?;
-    let size = rustix::termios::tcgetwinsize(&tty).ok()?;
-    (size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col, size.ws_row))
 }
 
 /// One agent the view offers, as the fold has it.
@@ -146,11 +133,7 @@ fn session_and_name(agent: &str) -> Option<(&str, &str)> {
     Some((parts.next()?, parts.next()?))
 }
 
-/// Orca's terminals, read once however many seats are in them, and only when one is.
-type OrcaPanes = OnceCell<Result<Panes, String>>;
-
-/// Where a seat's terminal is, or why the view has none. A tmux pane id is `%N` and an Orca
-/// terminal handle `term_…`, which no herdr pane id is; `fleet` is the instance whose tmux
+/// Where a seat's terminal is, or why the view has none. `fleet` is the instance whose tmux
 /// server this hub may talk to.
 async fn locate(
     local: &Local,
@@ -165,18 +148,12 @@ async fn locate(
     }
     let pane = seat.pane.as_deref().ok_or("it has no pane")?;
     let (session, name) = session_and_name(&seat.agent).ok_or("its id names no session")?;
-    if pane.starts_with('%') {
-        let fleet = fleet.ok_or("this hub has no instance, so no tmux server")?;
-        return View::tmux(fleet, session, pane, name).await;
-    }
-    if pane.starts_with("term_") {
-        let panes = orca.get_or_init(|| orca_panes(&local.orca)).await;
-        let panes = panes.as_ref().map_err(Clone::clone)?;
-        return View::orca(&local.orca, panes, pane, name);
-    }
-    let sock = sessions.as_ref().map_err(Clone::clone)?.get(session);
-    let sock = sock.ok_or_else(|| format!("no herdr session {session} runs here"))?;
-    Ok(View::herdr(&local.herdr, sock, session, pane))
+    let muxes = Muxes {
+        herdr: &local.herdr,
+        orca: &local.orca,
+        fleet,
+    };
+    find(&muxes, session, name, pane, sessions, orca).await
 }
 
 /// Why the view has no terminal of an agent of another machine (#2500), and what shows its screen.
@@ -205,21 +182,58 @@ pub(super) async fn get_panes(
     if let Err(r) = operator_only(&scope) {
         return reject(r);
     }
-    let (local, fleet, seats) = {
+    let (local, fleet, seats, table) = {
         let hub = hub.lock().unwrap();
-        (hub.local.clone(), hub.instance.clone(), seats(&hub.state))
+        let seats = seats(&hub.state);
+        let table = hub.pane_tokens.clone();
+        (hub.local.clone(), hub.instance.clone(), seats, table)
+    };
+    // The file is read without the hub's lock.
+    let named: Vec<bool> = seats
+        .iter()
+        .map(|s| (table.as_deref()).is_some_and(|t| Tokens::names_pane_host(t, &s.host)))
+        .collect();
+    let offered: Vec<Offered> = {
+        let hub = hub.lock().unwrap();
+        let of = |(s, named): (&Seat, &bool)| hub.remote.offered(&s.host, *named);
+        seats.iter().zip(&named).map(of).collect()
     };
     let sessions = sessions(&local.herdr).await;
     let mut panes: Vec<Value> = Vec::with_capacity(seats.len());
     let orca = OrcaPanes::new();
-    for s in &seats {
+    for (s, offered) in seats.iter().zip(offered) {
         let mut v = json!(s);
-        let found = locate(&local, fleet.as_deref(), s, &sessions, &orca).await;
-        v["reason"] = json!(found.err());
-        // The page shows the command apart, with Copy.
-        if s.host != local.host {
-            v["reason"] = json!(elsewhere(&s.host));
-            v["commands"] = json!([{ "machine": s.host, "command": peek(&s.agent) }]);
+        if s.host == local.host {
+            let found = locate(&local, fleet.as_deref(), s, &sessions, &orca).await;
+            v["reason"] = json!(found.err());
+        } else {
+            v["remote"] = true.into();
+            // Offered: it opens here, and there is nothing to run.
+            v["reason"] = Value::Null;
+            let peek = || {
+                let command = peek(&s.agent);
+                json!({ "says": "Shows its screen there, once", "machine": s.host, "command": command })
+            };
+            let [mint, mut on] = remote::commands(&s.host, fleet.as_deref());
+            match offered {
+                Offered::Now => {}
+                Offered::Away => {
+                    v["reason"] = json!(format!(
+                        "host {} is not connected: its host is down, or reading was turned off there",
+                        s.host
+                    ));
+                    on["says"] =
+                        "If it was turned off: turns it on with the file carried there before"
+                            .into();
+                    v["commands"] = json!([peek(), on]);
+                    v["price"] = WHO_READS.into();
+                }
+                Offered::Never => {
+                    v["reason"] = json!(format!("it runs on host {}, another computer", s.host));
+                    v["commands"] = json!([peek(), mint, on]);
+                    v["price"] = WHO_READS.into();
+                }
+            }
         }
         panes.push(v);
     }
@@ -306,6 +320,15 @@ async fn open(
         );
     };
     seat.peer = peer;
+    if seat.host != local.host {
+        return match ws {
+            Ok(ws) => ws
+                .protocols([PROTOCOL])
+                .max_message_size(MAX_INPUT)
+                .on_upgrade(move |socket| remote::view(socket, hub, seat, local.ping)),
+            Err(e) => e.into_response(),
+        };
+    }
     let sessions = sessions(&local.herdr).await;
     let orca = OrcaPanes::new();
     let target = match locate(&local, fleet.as_deref(), &seat, &sessions, &orca).await {

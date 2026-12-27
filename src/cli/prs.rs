@@ -62,9 +62,10 @@ pub(crate) async fn pr(ctx: &Ctx) -> Result<()> {
             let open = server
                 .open(&branch, &head, title, body.as_deref(), base.as_deref())
                 .await?;
+            let name = crate::forge::pr_name(repo, open.number);
             match open.existed {
-                true => println!("already open: {} (into {})", open.url, open.target),
-                false => println!("opened: {} (into {})", open.url, open.target),
+                true => println!("already open: {name} {} (into {})", open.url, open.target),
+                false => println!("opened: {name} {} (into {})", open.url, open.target),
             }
         }
         PrCmd::Comment {

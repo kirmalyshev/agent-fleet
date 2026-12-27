@@ -3,11 +3,12 @@
 // Needs ffmpeg and Playwright's Chromium, as `docs/images/render-diagrams.py` does.
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
-import {mkdtempSync, readFileSync, rmSync, statSync} from 'node:fs';
+import {mkdtempSync, rmSync, statSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {chromium} from 'playwright';
+import {appFile, boardPage} from './appFiles.ts';
 import {diskOf, TODAY} from './diskFixture.ts';
 import {BOARD} from './fixture.ts';
 import {fontAt} from './fontFiles.ts';
@@ -27,7 +28,9 @@ try {
   await page.clock.setFixedTime(`${TODAY}T18:00:00Z`);
   await page.route('**/*', route => {
     const {pathname} = new URL(route.request().url());
-    if (pathname === '/') return route.fulfill({contentType: 'text/html; charset=utf-8', body: readFileSync(new URL('../../src/board-next.html', import.meta.url))});
+    if (pathname === '/') return route.fulfill({contentType: 'text/html; charset=utf-8', body: boardPage()});
+    const script = appFile(pathname);
+    if (script !== undefined) return route.fulfill({contentType: 'text/javascript', body: script});
     const font = fontAt(pathname);
     if (font) return route.fulfill({contentType: 'font/woff2', body: font});
     return pathname in answers ? route.fulfill({json: answers[pathname]}) : route.fulfill({status: 404});

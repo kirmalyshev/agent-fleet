@@ -506,6 +506,8 @@ where
 enum Post {
     Ok {
         duplicate: bool,
+        /// The hub's id for it: where a retry stands for an older event, that one's.
+        id: Option<String>,
     },
     Refused(Refused),
     /// Unreachable, timed out, or any answer that says nothing about the event (401, 404, 429,
@@ -677,6 +679,7 @@ impl Client {
         if status.is_success() {
             Post::Ok {
                 duplicate: body["duplicate"].as_bool().unwrap_or(false),
+                id: body["id"].as_str().map(str::to_string),
             }
         } else if matches!(
             status,
@@ -727,7 +730,7 @@ impl Client {
         let (f, own_post) = self.flush_spool_or_append(Some(&raw), None).await?;
         if let Some(post) = own_post {
             return match post {
-                Post::Ok { duplicate } => Ok(Sent::Accepted { duplicate }),
+                Post::Ok { duplicate, .. } => Ok(Sent::Accepted { duplicate }),
                 Post::Refused(r) => Err(r.into()),
                 Post::Transient(why) => Ok(Sent::Spooled(why)),
             };
@@ -742,7 +745,7 @@ impl Client {
             )));
         }
         match self.post(&raw).await {
-            Post::Ok { duplicate } => Ok(Sent::Accepted { duplicate }),
+            Post::Ok { duplicate, .. } => Ok(Sent::Accepted { duplicate }),
             Post::Refused(r) => Err(r.into()),
             Post::Transient(why) => {
                 self.spool_append(&raw)?;
@@ -823,6 +826,11 @@ impl Client {
     /// An exclusive write needs the sequencer: with the hub unreachable it fails instead of spooling.
     /// It also waits for the spool: overtaking a spooled release would earn a false 409.
     pub async fn write_exclusive(&self, e: &Envelope<Known>) -> Result<bool> {
+        Ok(self.write_exclusive_id(e).await?.0)
+    }
+
+    /// `write_exclusive`, with the id the hub answered.
+    pub async fn write_exclusive_id(&self, e: &Envelope<Known>) -> Result<(bool, String)> {
         let raw = self.check(e)?;
         let f = self.flush_spool().await?;
         if f.left > 0 {
@@ -835,7 +843,7 @@ impl Client {
             );
         }
         match self.post(&raw).await {
-            Post::Ok { duplicate } => Ok(duplicate),
+            Post::Ok { duplicate, id } => Ok((duplicate, id.unwrap_or_else(|| e.id.clone()))),
             Post::Refused(r) => Err(r.into()),
             Post::Transient(why) => {
                 bail!(
@@ -1835,6 +1843,60 @@ mod tests {
         assert!(spool.exists());
         hub.abort();
         other.abort();
+    }
+
+    /// #2494: a second root said while the hub was away arrives late and is refused. It is
+    /// dropped with the reason, and what was kept behind it goes on.
+    #[tokio::test]
+    async fn a_refused_late_root_does_not_block_the_writes_kept_behind_it() {
+        use crate::event::{AgentRole, AgentUp, Level};
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = start_hub(listener, &dir.path().join("hub.db")).await;
+        let spool = dir.path().join("spool.jsonl");
+        let c = Client::new(&base, "tok".into(), spool.clone());
+        let as_agent = |id: &str, body: Known| {
+            let actor = Actor {
+                kind: ActorKind::Agent,
+                id: id.into(),
+            };
+            Envelope::new(actor, "p", body)
+        };
+        let root = |id: &str| {
+            let role = AgentRole {
+                agent: id.into(),
+                level: Some(Level::RootCoordinator),
+                lead: None,
+                domain: None,
+            };
+            as_agent(id, Known::AgentRole(role))
+        };
+        let first = "agent:a/s/coordinator";
+        let up = AgentUp {
+            agent: first.into(),
+            host: "a".into(),
+            kind: None,
+            state: crate::event::AgentState::Idle,
+            pane: None,
+        };
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:a".into(),
+        };
+        c.write(&Envelope::new(host, "p", Known::AgentUp(up)))
+            .await
+            .unwrap();
+        c.write(&root(first)).await.unwrap();
+        for kept in [root("agent:b/s/coordinator"), block(1)] {
+            c.spool_append(&serde_json::to_value(&kept).unwrap())
+                .unwrap();
+        }
+        let f = c.flush_spool().await.unwrap();
+        assert_eq!((f.sent, f.rejected, f.left), (1, 1, 0), "{f:?}");
+        let why = std::fs::read_to_string(spool.with_extension("verdicts.jsonl")).unwrap();
+        assert!(why.contains("another coordinator is up"), "{why}");
+        hub.abort();
     }
 
     /// A stand-in hub that answers while `up`, and otherwise drops the connection. Counts what

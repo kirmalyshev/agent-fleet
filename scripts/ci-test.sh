@@ -26,10 +26,11 @@ fi
 log=$(mktemp)
 binlog=$(mktemp)
 passed=$(mktemp)
+stamped=$(mktemp)
 # The tests' own TMPDIR, empty: what is in it afterwards, a test left behind.
 left=$(mktemp -d)
 # Under `set -e` a failure here would end the trap and turn a green run red, saying nothing.
-trap 'rm -f "$log" "$binlog" "$passed"; chmod -R u+rwX "$left" || true; rm -rf "$left" || true' EXIT
+trap 'rm -f "$log" "$binlog" "$passed" "$stamped"; chmod -R u+rwX "$left" || true; rm -rf "$left" || true' EXIT
 export TMPDIR="$left"
 others=
 if [ -n "$tests" ]; then
@@ -37,6 +38,12 @@ if [ -n "$tests" ]; then
     # shellcheck disable=SC2086
     cargo test --no-fail-fast $tests >"$log" 2>&1 &
     others=$!
+    # The run beside is printed at its end, so GitHub gives all its lines one time: each gets the
+    # time it was written here, which says when a test ended. Read from the file, not a pipe: a
+    # process a test leaves would hold a pipe open, and the job with it.
+    tail -n +1 -f --pid="$others" "$log" |
+        perl -MPOSIX=strftime -ne '$| = 1; print strftime("%H:%M:%SZ ", gmtime), $_' >"$stamped" &
+    stamps=$!
 fi
 failed=0
 # Through `tee`, so that a run cut by its time limit has shown what it ran. A pipe hides the
@@ -47,13 +54,17 @@ failed=0
 if [ -n "$others" ]; then
     wait "$others" || failed=1
     echo "--- the tests of tests/ ---"
-    cat "$log"
+    if wait "$stamps"; then cat "$stamped"; else cat "$log"; fi
 fi
 if [ -n "$(ls -A "$left")" ]; then
     level=error
     if [ "${GITHUB_EVENT_NAME:-}" = push ]; then level=warning; fi
     echo "::$level::the tests left these in their TMPDIR. A test takes away what it makes: hold a tempfile::TempDir for as long as the folder is used."
-    ls -A "$left" | head -40
+    # Whose it is shows in what it holds and when it was last changed (#2511): time (UTC), bytes
+    # and path, no contents. Each leftover first, then what is in them, 3 deep; 40 lines in all.
+    listed() { TZ=UTC0 find "$left" "$@" -printf '%TY-%Tm-%TdT%TH:%TM:%TS %s %P\n' 2>/dev/null | sort -k3; }
+    { listed -mindepth 1 -maxdepth 1; listed -mindepth 2 -maxdepth 4; } |
+        sed 's/\.[0-9]* /Z /' | head -40
     if [ "$level" = error ]; then failed=1; fi
 fi
 # The job ends with its slowest test, on every pull request: one that waits out a limit goes in

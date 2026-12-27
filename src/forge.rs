@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 pub mod github;
@@ -96,6 +96,23 @@ pub async fn open_heads(gh: &str, repo: &str, limit: usize) -> Result<Vec<Head>>
     github::open_heads(gh, repo, limit).await
 }
 
+/// The newest `limit` CI runs of `repo`'s `branch` that `event` started, each with `fields`.
+pub async fn runs_started_by(
+    gh: &str,
+    repo: &str,
+    branch: &str,
+    event: &str,
+    fields: &str,
+    limit: usize,
+) -> Result<Vec<serde_json::Value>> {
+    github::runs_started_by(gh, repo, branch, event, fields, limit).await
+}
+
+/// How the commit `head` stands to `base`: `ahead`, `behind`, `identical` or `diverged`.
+pub async fn compare_status(gh: &str, repo: &str, base: &str, head: &str) -> Result<String> {
+    github::compare_status(gh, repo, base, head).await
+}
+
 /// The program a repository's forge is asked through, for a caller that hands it on:
 /// `AGENT_FLEET_GH`, else `gh`.
 pub fn program() -> String {
@@ -163,7 +180,82 @@ pub fn open_heads_now(
 /// How a PR that left the open list ended: `None` while it is still open. A number that is no
 /// pull request reads as closed, which ends a lifecycle opened under an issue number.
 pub async fn ended_pr(gh: &str, repo: &str, pr: u64) -> Result<Option<Ended>> {
-    github::ended_pr(gh, repo, pr).await
+    match sources().onedev(repo)? {
+        Some(server) => within(15, server.ended_pr(repo, pr)).await,
+        None => github::ended_pr(gh, repo, pr).await,
+    }
+}
+
+/// The OneDev server the settings name for `repo`, if they do. An entry that cannot be read
+/// names none.
+pub fn onedev_of(repo: &str) -> Option<onedev::Server> {
+    sources().onedev(repo).ok().flatten()
+}
+
+/// The jobs the settings name for merges of `repo`; empty when they name none.
+pub fn required_jobs(repo: &str) -> Result<Vec<String>> {
+    let Some(dir) = sources().config_dir else {
+        return Ok(Vec::new());
+    };
+    let entries = crate::fleet_config::onedev_entries(&dir)?;
+    let entry = entries.iter().find(|(n, _)| n.eq_ignore_ascii_case(repo));
+    Ok(entry
+        .and_then(|(_, e)| e.required_jobs.clone())
+        .unwrap_or_default())
+}
+
+/// The machine's fleet.toml, as a refusal names it.
+pub fn settings_file() -> String {
+    match sources().config_dir {
+        Some(dir) => dir.join("fleet.toml").display().to_string(),
+        None => "the machine's fleet.toml".into(),
+    }
+}
+
+/// Refuses a repository whose pull requests the fleet cannot read: one on neither GitHub nor a
+/// OneDev server the settings name.
+pub fn require_pulls(repo: &str) -> Result<()> {
+    match sources().onedev(repo)? {
+        Some(_) => Ok(()),
+        None => require_github(repo),
+    }
+}
+
+/// The page of the pull request `<repo>#<n>`.
+pub fn pr_url(repo: &str, n: u64) -> String {
+    match onedev_of(repo) {
+        Some(server) => server.pr_url(n),
+        None => format!("https://github.com/{repo}/pull/{n}"),
+    }
+}
+
+/// The ref a fetch of the head of the pull request `n` of `repo` asks for.
+pub fn pr_ref(repo: &str, n: u64) -> String {
+    match onedev_of(repo) {
+        Some(_) => format!("refs/pulls/{n}/head"),
+        None => format!("pull/{n}/head"),
+    }
+}
+
+/// How a tell writes the pull request `n` of `repo`: `#pr<n>` where `#<n>` is an issue.
+pub fn pr_name(repo: &str, n: u64) -> String {
+    match onedev_of(repo) {
+        Some(_) => format!("{repo}#pr{n}"),
+        None => format!("{repo}#{n}"),
+    }
+}
+
+/// Of `repos`, those that number issues and pull requests apart; `None` when the settings
+/// cannot be read, so nothing is said of any.
+pub fn numbered_apart(repos: &[String]) -> Option<Vec<String>> {
+    let s = sources();
+    let mut apart = Vec::new();
+    for repo in repos {
+        if s.onedev(repo).ok()?.is_some() {
+            apart.push(repo.clone());
+        }
+    }
+    Some(apart)
 }
 
 /// What a forge says of an issue. A caller that needs one field leaves the others.
@@ -193,17 +285,43 @@ pub struct PrCommits {
 
 /// Whether the forge says `<repo>#<n>` is not a pull request, and why. No answer is not a yes.
 pub async fn not_a_pr(gh: &str, repo: &str, n: u64) -> Option<NotAPr> {
-    github::not_a_pr(gh, repo, n).await
+    match sources().onedev(repo).ok()? {
+        Some(server) => within(15, async { Ok(server.not_a_pr(n).await) })
+            .await
+            .ok()?,
+        None => github::not_a_pr(gh, repo, n).await,
+    }
 }
 
 /// Whether `<repo>#<pr>` is still open, within 10 s; an unreadable one is no proof either way.
 pub async fn pr_open(gh: &str, repo: &str, pr: u64) -> Result<bool> {
-    github::pr_open(gh, repo, pr).await
+    match sources().onedev(repo)? {
+        Some(server) => within(10, server.pr_open(pr)).await,
+        None => github::pr_open(gh, repo, pr).await,
+    }
 }
 
 /// The head and commits of `<repo>#<pr>`, within 10 s.
 pub async fn pr_commits(gh: &str, repo: &str, pr: u64) -> Result<PrCommits> {
-    github::pr_commits(gh, repo, pr).await
+    match sources().onedev(repo)? {
+        Some(server) => within(10, server.pr_commits(pr)).await,
+        None => github::pr_commits(gh, repo, pr).await,
+    }
+}
+
+/// The head of `<repo>#<pr>` where a OneDev server has it; `None` for every other repository.
+async fn onedev_head(repo: &str, pr: u64) -> Result<Option<String>> {
+    match sources().onedev(repo)? {
+        Some(server) => Ok(Some(within(10, server.pr_commits(pr)).await?.head)),
+        None => Ok(None),
+    }
+}
+
+/// `read`, which may be several requests, within `secs` in all.
+async fn within<T>(secs: u64, read: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(secs), read)
+        .await
+        .with_context(|| format!("OneDev did not answer within {secs} s"))?
 }
 
 /// Whether `error`, of a call above, says there is no such repository, or none this account
@@ -221,6 +339,24 @@ pub async fn issue(repo: &str, n: u64) -> Result<Issue> {
 /// usable. `gh` is the program to run for a repository on GitHub.
 pub async fn issue_closed(gh: &str, repo: &str, n: &str) -> Option<bool> {
     github::issue_closed(gh, repo, n).await
+}
+
+/// What the forge's CLI says about a `github.com` URL that answered 404 anonymously (#2351).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkCheck {
+    /// Confirmed to exist via authenticated API.
+    Exists,
+    /// Confirmed missing (authenticated API answered 404).
+    Missing(String),
+    /// Cannot tell (unsupported URL shape, `gh` missing or not signed in, 401/403, or other error).
+    Unknown,
+    /// Network or timeout error from `gh`.
+    Offline,
+}
+
+/// Checks whether a `github.com` URL exists using the host's `gh` login, within `limit` (#2351).
+pub async fn check_github_link(url: &str, limit: std::time::Duration) -> LinkCheck {
+    github::check_link(&github::bin(), url, limit).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,11 +457,19 @@ async fn onedev_looked(
         ))
     });
     let mut out = Vec::new();
+    // Said once per repository, here: the list is not compared with the server's.
+    let jobs = match entry.required_jobs.as_deref() {
+        Some(jobs) if !jobs.is_empty() => format!(
+            "A merge wants a green build of {} (required_jobs, a person's word: it is not compared with the server's) and of every other job of the commit",
+            jobs.join(", ")
+        ),
+        _ => "No required_jobs is named, so `agent-fleet merge` merges nothing there".into(),
+    };
     let (broken, what) = match checked {
         Ok((branch, warning)) => {
             out.extend(warning.map(|w| (true, repo.clone(), w)));
             let what = format!(
-                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests and `pr open` makes one; the fleet reviews and merges none yet. OneDev does not tell which checks are required, has no merge queue, and a branch that requires a review is merged by a person"
+                "OneDev answers and the token signs in{branch}. `dev prs` lists its pull requests, agents open, review and merge them. {jobs}. The fleet merges only with a merge commit: a pull request set to squash or rebase is merged by a person. OneDev has no merge queue, and a branch that requires a review is merged by a person"
             );
             (false, what)
         }

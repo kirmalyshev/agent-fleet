@@ -1123,6 +1123,23 @@ pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), Keep> {
         .await
         .map_err(Keep::unproven)?
         .ok_or_else(|| Keep::plain("no main checkout for it"))?;
+    let submodules = unchanged(tree, vetted).await?;
+    let t = tree.to_string_lossy();
+    // Ignored files (build output) do not stop it; no prune, which would drop other trees'
+    // metadata too.
+    let args: &[&str] = if submodules {
+        &["worktree", "remove", "--force", &t]
+    } else {
+        &["worktree", "remove", &t]
+    };
+    let _lock = crate::treelock::lift(tree);
+    ask(&main, args).await.map(|_| ())
+}
+
+/// What [`remove_tree`] proves right before it removes: HEAD still `vetted`, nothing changed or
+/// untracked, and nothing in a submodule that only this tree holds. `true`: it has submodules
+/// git removes only with `--force`. Removes nothing.
+pub(crate) async fn unchanged(tree: &Path, vetted: &str) -> Result<bool, Keep> {
     if ask(tree, &["rev-parse", "HEAD"]).await?.trim() != vetted {
         return Err(Keep::plain("HEAD moved since the proof"));
     }
@@ -1135,18 +1152,11 @@ pub(crate) async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), Keep> {
     tokio::task::spawn_blocking(move || crate::retire::repos_pushed_in_pass(&t))
         .await
         .map_err(Keep::unproven)??;
-    let t = tree.to_string_lossy();
-    // Ignored files (build output) do not stop it; no prune, which would drop other trees'
-    // metadata too.
-    let args: &[&str] = match submodules_pushed_blocking(tree).await {
-        None => &["worktree", "remove", &t],
-        Some(true) => &["worktree", "remove", "--force", &t],
-        Some(false) => {
-            return Err(submodule_work());
-        }
-    };
-    let _lock = crate::treelock::lift(tree);
-    ask(&main, args).await.map(|_| ())
+    match submodules_pushed_blocking(tree).await {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => Err(submodule_work()),
+    }
 }
 
 /// `retire::submodules_pushed` off the async executor: it shells out to git per submodule.
@@ -1791,6 +1801,11 @@ async fn sweep_target_caches_with(
         Ok(m) => m,
         Err(e) => return skipped(rep, format!("{e:#}")),
     };
+    // A folder proved absent, as `~/.cache` on a new computer, has nothing to sweep. A link that
+    // points nowhere is there, and it fails below as anything else that cannot be read.
+    if std::fs::symlink_metadata(cache).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return;
+    }
     match free(cache) {
         Ok(f) if f >= cfg.target_cache_free_gb => return,
         Ok(_) => {}
@@ -5656,6 +5671,32 @@ mod tests {
             "{rep:?}"
         );
         assert_eq!(rep.freed, held);
+    }
+
+    #[tokio::test]
+    async fn a_cache_folder_that_is_not_there_is_nothing_to_sweep() {
+        let root = tmp("t2151nocache");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut c = cfg28();
+        c.target_cache_free_gb = 1e12; // always short
+        let mut rep = Report::default();
+        sweep_target_caches(&root.join("not/yet"), &c, idle_probe(), &mut rep).await;
+        assert!(rep.kept.is_empty() && rep.removed.is_empty(), "{rep:?}");
+    }
+
+    #[tokio::test]
+    async fn a_cache_folder_that_cannot_be_read_stays_a_problem() {
+        let root = tmp("t2151badcache");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("file"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("gone"), root.join("dangling")).unwrap();
+        let mut c = cfg28();
+        c.target_cache_free_gb = 1e12;
+        for cache in ["file/under", "dangling"] {
+            let mut rep = Report::default();
+            sweep_target_caches(&root.join(cache), &c, idle_probe(), &mut rep).await;
+            assert_eq!(rep.kept.len(), 1, "{cache}: {rep:?}");
+        }
     }
 
     #[tokio::test]
