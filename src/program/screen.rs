@@ -142,6 +142,9 @@ pub(crate) struct Lines {
     pub context_full: fn(&str) -> bool,
     /// The line is an error banner.
     pub error: fn(&str) -> bool,
+    /// Whether the screen is one of the program's own where typed text is not for this session:
+    /// its list of sessions, where a line starts another one (#2617).
+    pub session_list: fn(&str) -> bool,
 }
 
 /// The lines of a program with no wording of its own on record.
@@ -154,6 +157,7 @@ pub(super) const USUAL: Lines = Lines {
     },
     context_full: any_context_full,
     error: usual_error,
+    session_list: |_| false,
 };
 
 /// The lines of an agent whose program is not known at all: any program's count.
@@ -167,6 +171,7 @@ const ANY: Lines = Lines {
     },
     context_full: any_context_full,
     error: |l| (super::devin::LINES.error)(l) || usual_error(l),
+    session_list: |_| false,
 };
 
 pub(super) fn usual_rate_limit(line: &str) -> Option<Duration> {
@@ -201,6 +206,11 @@ impl Lines {
             Some(k) => Program::of(k).map_or(&USUAL, |p| p.screen.lines),
         }
     }
+}
+
+/// Whether a `kind` agent's `screen` is its program's list of sessions: nothing is typed there.
+pub(crate) fn session_list(kind: Option<&str>, screen: &str) -> bool {
+    (Lines::of(kind).session_list)(screen)
 }
 
 /// The cause of a known blocking startup screen on a `kind` agent's `screen`, if one shows.

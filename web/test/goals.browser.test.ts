@@ -152,7 +152,7 @@ for (const size of WIDTHS) {
     board = {...BOARD, inbox: [], given: {coordinator: agent('coordinator'), sent: []}, goals: NO_GOALS};
     return open('#tab=goals&token=good', size, async tab => {
       await tab.getByRole('heading', {name: 'No goals yet'}).waitFor();
-      await tab.getByText('A goal is a result you want.', {exact: false}).waitFor();
+      await tab.getByText('A goal is a result you want. Say it once: the fleet splits it into tasks and works until it is reached.', {exact: true}).waitFor();
       // One button, in the middle: none in the corner.
       assert.equal(await tab.getByRole('button', {name: 'Start new'}).count(), 1);
       await tab.getByRole('button', {name: 'Start new'}).click();
