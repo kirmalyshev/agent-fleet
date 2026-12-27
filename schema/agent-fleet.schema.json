@@ -2561,7 +2561,7 @@
           "description": "A PR's merge lifecycle ended — `agent-fleet merge` merged it or found it no longer open.",
           "properties": {
             "commit": {
-              "description": "The merge commit on the base branch, when `gh` reported it.",
+              "description": "The merge commit on the base branch, or the head where none is named; absent for a PR\nclosed without a merge.",
               "type": [
                 "string",
                 "null"
