@@ -17,13 +17,17 @@ cargo build
 
 ## Build, test, lint
 
-Run all three before every commit. CI runs all three on Linux, and the tests on macOS.
+Before every commit, run `cargo fmt` and the tests of what you changed, by name:
 
 ```sh
 cargo fmt
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --bin agent-fleet <name>    # a test in src/
+cargo test --test <file> <name>        # a test in tests/
 ```
+
+The whole `cargo test` and `cargo clippy --all-targets -- -D warnings` run on GitHub at every push,
+on Linux, and the tests on macOS once it is on `main`. A change is ready when they are green there.
+Run `scripts/clippy-mac.sh`, and what GitHub cannot show, by hand.
 
 Each worktree builds into its own `target/` (cargo's default; retire removes it with the tree).
 Never point two worktrees at one target dir (`build.target-dir`, `CARGO_TARGET_DIR`): the test
@@ -88,7 +92,7 @@ installers goes there.
 | `src/cli/ctx.rs` | `Ctx`, the context every command runs in: the parsed command line and the data directories, the hub client, who `me` is, state and event reads, event writes and ownership writes; its `tui::Fleet` impl; `read_token`, `open_board`, `host_name`, `short`. |
 | `src/cli/peek.rs` | `peek`: the visible screen of an agent of this machine, read through the multiplexer and printed with no control characters. Nothing on the wire (#1884). |
 | `src/cli/found.rs` | `found` (#2193): the agents the fleet does not know, from T3 Code's chats and the hosts' scan. `found/windows.rs` says which tmux pane or Orca terminal a process of this machine sits in, by proof; `found/take.rs` takes a chat in on the person's yes and gives it back. |
-| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `onboard/proof.rs` runs the last test (#2151): one small task through the fleet, read from the state, and its agent taken away. `onboard/skill.rs` writes the `fleet` skill (`skills/fleet/SKILL.md`) into the person's own folders for `setup --chat-skill` (on trial), and takes it away. `scripts/setup-e2e.sh` runs it all on a clean HOME. `onboard/units.rs` makes and takes away the systemd user services of `setup --service`. |
+| `src/cli/onboard.rs` | `setup` (#1899): `--check` says the programs, sign-ins, settings, hub, host, repositories and coordinator of this machine, each in one line. `onboard/steps.rs` does what is not done and proves each step; `onboard/made.rs` records what was made and takes away only that, by pid and start time. `onboard/board.rs` opens the board once for a `setup` that an agent ran. `onboard/run.rs` keeps the run, the person's yes and the settings files written, in `setup-record.json`; `onboard/stop.rs` says what failed, what is on the computer and what to do. `onboard/session.rs` picks the herdr session and says why a coordinator does not start. `onboard/proof.rs` runs the last test (#2151): one small task through the fleet, read from the state, and its agent taken away. `onboard/skill.rs` writes the `fleet` skill (`skills/fleet/SKILL.md`) into the person's own folders for `setup --chat-skill` (on trial), and takes it away. `scripts/setup-e2e.sh` runs it all on a clean HOME. `onboard/units.rs` makes and takes away the systemd user services of `setup --service`. `onboard/steps/migrate.rs` moves a running fleet from panes into services and back (`--no-service`); `onboard/shift.rs` is the table of where that move stands. `scripts/setup-service-e2e.sh` runs the services and the move in a container with its own systemd. |
 | `src/cli/peers.rs` | `peer add`, `rm` and `ls`: the links to other hubs (#2570), refused to an agent. |
 | `src/cli/phones.rs` | `pair` (the QR code and link, only for a person's terminal) and `devices` (#1853). |
 | `src/cli/remote_board.rs` | `ui` over ssh: who is at the other end (`SSH_CONNECTION`, tmux's current one), whether a person reads the output, the `ssh -N -L` line, and the steps `init`, README and GUIDE share. |
@@ -164,7 +168,8 @@ installers goes there.
 | `src/host/presence.rs` | The host's presence: each herdr pane's agent coming up (`agent_up`, a birth or a resume), listed, back at its shell (and its lead told), adopted, renamed (`RENAME_RETRY`) and going down, with its hand-over; the sessions each agent ran (`sessions.json`); and the inventory, the pane watch, `observe` and the presence loop that feed them. |
 | `src/host/quota.rs` | The host's quota: each program's usage read on the quota tick (`QUOTA_EVERY`) from where its own file says (`Account::quota`: the newest file it writes, renewed by a run of it (devin), or a probe run off the loop (agy), keeping a killed probe's partial output); the balance of each key; each profile's Claude account, `claude_account_sources`; each published when it changed (`Quotas`); and the coordinator's rotation on the same tick (`rotate_once`: the nudge, a dead child's finish, a failure the record never heard). |
 | `src/host/ran.rs` | The multiplexer server each agent was last seen running under (`ran-under.json`): a pane back at its shell under another server is a lost agent (#2215). |
-| `src/host/comeback.rs` | #2215: who was up under the multiplexer's server and what each held (`mux-up.json`); the list of those to come back when another one answers (`return.json`) and what is logged of it. Starts nothing. |
+| `src/host/comeback.rs` | #2215: who was up under the multiplexer's server and what each held (`mux-up.json`); the list of those to come back when another one answers (`return.json`) and what is logged of it. |
+| `src/host/comeback/start.rs` | #2215: the host starts those of the list itself, one after the other, behind `[comeback] start` (off by default): the search for a session that already runs, the start, what an agent gets back, and who hears of one not brought back. |
 | `src/host/starts.rs` | The host's side of the start record: kept right on each scan, its session proved as soon as it is seen (#2215), and made for an agent already up that is proved the fleet's. |
 | `src/host/restart.rs` | The host's side of `agent-fleet restart`: the runs (`restarts.json`), the wait for the turn's end, the refusals, `/exit`, the resume, the proof, and the pane held meanwhile (`restart_holds`). |
 | `src/host/restart/right.rs` | #2215: putting a bare program right after a loss: the proof, the wait for rest, the shell set up again, the starts. |
@@ -199,6 +204,8 @@ installers goes there.
 | `src/lock.rs` | File locks between programs of this machine: taken at once, within a time limit, or waited for. |
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
 | `src/forge/onedev.rs` | A OneDev server over its REST API: the reads (`onedev/pulls.rs`: one pull request), and in `onedev/writes.rs` a pull request and a comment; the token from its file, to that server alone. Its tests answer as a real server did. |
+| `src/forge/gitlab.rs` | A GitLab server over its REST API: reads only, the token from its file, to that server alone. |
+| `src/forge/server.rs` | What the servers asked over REST share: where the `url` may point, how the token is read and sent. |
 | `src/forge/open.rs` | Pull requests and their checks, as every forge's answer is read into. |
 | `src/forge/reads.rs` | What a merge asks a forge before it writes (`Via`: the program and its time limit); GitHub's answers are in `src/forge/github/reads.rs`, its `gh` with exit codes and a 404 in `src/forge/github/answer.rs`. |
 | `src/forge/writes.rs` | What a merge writes to a forge, each read back when it failed; GitHub's side is `src/forge/github/writes.rs`. |
@@ -238,11 +245,12 @@ installers goes there.
 | `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
 | `src/sweep/leftover.rs` | The scratch folders no other pass takes (#2288): every condition for one to go, the private list of what keeps each, and the removal a machine's `[sweep]` turns on. |
 | `src/sweep/tmp.rs` | The disk sweep's pass over old leftovers directly under `/tmp` and, on Linux, `$TMPDIR` (#1477), and when a tmpfs is pressure. |
-| `src/devin.rs` | Devin's leftovers: the sessions a retire deletes and the old installed versions the sweep removes. |
+| `src/devin.rs` | Devin's leftovers: the sessions a retire deletes, the sweep's retry of one that failed, and the old installed versions it removes. |
 | `src/transcripts.rs` | Claude Code transcript leftovers (`[retire] transcripts`): path-to-folder-name encoding, config-dir resolution, the folders a retire takes and the sweep's dead-folder pass. |
 | `src/born.rs` | The record a worktree gets at birth: the spawn mark and how the tree came to be, written by spawn and by the PostToolUse hook for a tree an agent made itself. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
-| `src/signal/card.rs` | The card check of `hook signal` on `Stop`: a coordinator or a lead whose last message asks a question with no card is refused the end of the turn, once (#1538). `fixtures/` holds the turns its tests read. |
+| `src/signal/card.rs` | The card check of `hook signal` on `Stop`: a coordinator or a lead whose last message leaves the operator a step with no card is refused the end of the turn, once (#1538, #2565). `fixtures/` holds the turns its tests read. |
+| `src/signal/card/steps.rs` | What in a message is a step left to the operator: a question, a `! <command>`, a request to act, an item of what waits for them; from the words, English and Russian. |
 | `src/scratch_host.rs` | When a host is a scratch host (its data dir is disposable) and which multiplexers it refuses (#1559). |
 | `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). Also which tell, if any, is the prompt of the turn that just ended (#2160). |
 | `src/quota.rs` | The files a program's usage quota is read from, claude's accounts, and `hook statusline`. |
@@ -321,6 +329,7 @@ installers goes there.
 | `build.rs` | Embeds the commit the binary is built from. |
 | `scripts/merge-gate.sh` | The merge-result gate for a machine's `[merge] gate` (#1051): builds and tests the merge of the PR head into the base tip, made locally (#1084), or a batch's stack on it (#2006), with `cargo fmt --check`, Clippy and the tests; a change of `src/board-next.html` or `web/` also runs `webkit-gate.sh`, the WebKit tests in Playwright's container (once, five times when `web/package.json`, `web/bun.lock` or anything under `web/src/theme/` changed; no Bun, docker or image on the host refuses, #2113); without tmux it says that the live tmux tests are skipped; `merge-gate.known-failures` lists the #740 tests it skips. With `AGENT_FLEET_REPLAY_DB` set on the merging host, a PR touching the reducer or event types also gets `agent-fleet api replay` of that log against the base tip's build (#1052); a changed fold refuses unless the PR body names every path that differs, in lines of the form `replay: expected /lead_load /hosts/*/session` (bare paths, space-separated; a path covers what is below it, `*` is the replay's mask and no pattern; a line with no path covers nothing; in a stack the lines of the PRs that touch the reducer count together). A failed cargo step prints `gate-report.sh`'s short account of it and keeps its whole output in `merge-gate.logs/<pr>.log` beside the checkout (#1760). Up to 3 failed tests get a second run by themselves, listed in #2536 (#2224). |
 | `tests/` | Tests that run the built binary, the README diagram check, the check that no new pair of modules uses each other (`module_pairs.rs`), the check that no module names an agent program more often (`program_names.rs`), and the [state machine example](docs/STATE-MACHINES.md). |
+| `assets/icon/` | The fleet's icon: `ship.svg` is the master (Lucide's `Ship`, its licence in `LICENSE.lucide`), and `node assets/icon/render.mjs` makes `desktop/icons/`, `mobile/app/icons/icon.png`, the favicon in `web/index.html` and the previews beside it (wants `web/`'s packages and Playwright's Chromium; build `web/` after it). Never change those by hand. |
 | `docs/images/` | Screenshots, and the animated diagrams of the README and the guide: `diagrams.html` is their source, `uv run docs/images/render-diagrams.py` re-renders the GIFs. `disk-card.png` is the board's disk card with the invented data of `web/test/diskFixture.ts`: `npm run picture:disk` in `web/` takes it again (after `npm ci`; wants ffmpeg and `npx playwright install chromium`). `demo.gif` is a recording of a throwaway fleet, taken by hand (#1836): no script here renders it again, so take it anew when the board it shows has changed much. |
 
 ## Conventions
@@ -372,8 +381,8 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 `main`, merge it into your branch. The PR body states:
 
 - **What changed and why**, and the issue it closes.
-- **Checks run**, with their results (`cargo fmt --check`, `clippy`, `cargo test`, any manual
-  run).
+- **Checks run**, with their results (`cargo fmt --check`, the tests you ran by name, clippy and
+  `cargo test` on GitHub at the head, any manual run).
 - **What you did not verify**, for example macOS when you tested on Linux, or a multi-machine
   setup.
 

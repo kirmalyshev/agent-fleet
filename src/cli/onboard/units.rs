@@ -14,6 +14,11 @@ use crate::{kill, platform, service_unit, setup};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
+/// Said with every yes to services: what keeps them all down, and what brings them back.
+pub(super) const MANAGER_ENDS: &str = "The services run under your user's service manager. If it \
+     ends (memory running out can end it), they all stay down until you run `sudo systemctl start \
+     user@$(id -u)` or restart the computer.";
+
 /// The services, in the order `--remove` takes them: the host reports its end to the hub, and
 /// tmux's end takes its panes.
 const ROLES: [&str; 3] = ["host", "hub", "tmux"];
@@ -40,7 +45,7 @@ pub(super) struct Unit<'a> {
 
 /// The unit file. A fault starts it again after a pause, five times in five minutes and no more.
 /// `OOMPolicy=continue`: one process ended for memory ends no other of the unit.
-fn text(instance: &str, u: &Unit) -> Result<String> {
+pub(super) fn text(instance: &str, u: &Unit) -> Result<String> {
     let words = |args: &[String]| -> Result<String> {
         let words: Result<Vec<String>> = args.iter().map(|a| word(a, true)).collect();
         Ok(words?.join(" "))
@@ -67,6 +72,12 @@ fn text(instance: &str, u: &Unit) -> Result<String> {
                          i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done";
             let mut post: Vec<String> = vec!["/bin/sh".into(), "-c".into(), ready.into()];
             post.extend(u.command.iter().take(3).cloned());
+            // Not started beside a server that answers: skipped, which is no failure, and the
+            // host starts it once that server is gone.
+            let none = "! \"$0\" \"$1\" \"$2\" list-sessions >/dev/null 2>&1";
+            let mut check: Vec<String> = vec!["/bin/sh".into(), "-c".into(), none.into()];
+            check.extend(u.command.iter().take(3).cloned());
+            service += &format!("ExecCondition={}\n", words(&check)?);
             service += &format!("ExecStartPost={}\n", words(&post)?);
             // Not the home folder, where a unit starts: every pane would keep it busy.
             service += "WorkingDirectory=/\n";
@@ -282,25 +293,154 @@ fn loginctl(args: &[&str]) -> Option<std::process::Output> {
     kill::limited_sync(c, LIMIT).ok()
 }
 
+/// Whether this user's services start with the computer now; `None` when the computer gives no
+/// answer, which is neither.
+pub(super) fn lingers() -> Option<bool> {
+    loginctl(&["show-user", &user(), "-p", "Linger", "--value"])
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes")
+}
+
 /// Has this user's services start with the computer. `false`: the computer refused, and the line
 /// says what a person types.
 pub(super) fn linger(data_dir: &Path, say: impl Fn(Line)) -> Result<bool> {
-    let user = user();
-    let on = loginctl(&["show-user", &user, "-p", "Linger", "--value"])
-        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "yes");
-    if on {
+    let was = lingers();
+    if was == Some(true) {
         return Ok(true);
     }
-    if loginctl(&["enable-linger", &user]).is_some_and(|o| o.status.success()) {
+    let user = user();
+    // On record before it is done, so that the way back knows whose it is. Only when the
+    // computer said it was off: what may have been on already is never turned off.
+    if was == Some(false) {
         run::change_services(data_dir, |s| s.linger = true)?;
+    }
+    if loginctl(&["enable-linger", &user]).is_some_and(|o| o.status.success()) {
         say(good("your services start with the computer"));
         return Ok(true);
+    }
+    if was == Some(false) {
+        run::change_services(data_dir, |s| s.linger = false)?;
     }
     say(note(format!(
         "the services start only when you sign in: run `sudo loginctl enable-linger {user}` to \
          have them start with the computer"
     )));
     Ok(false)
+}
+
+/// Turns lingering off again, when the record says this setup turned it on. Never while tmux's
+/// server runs in its unit: it is in the user's service manager then, which without lingering
+/// ends at the last sign-out, and every agent with it.
+pub(super) fn unlinger(data_dir: &Path, instance: &str, say: impl Fn(Line)) -> Result<()> {
+    if !run::services(data_dir)?.linger {
+        return Ok(());
+    }
+    let user = user();
+    if let Some(line) = holds_lingering(instance) {
+        say(note(line));
+        return Ok(());
+    }
+    if loginctl(&["disable-linger", &user]).is_some_and(|o| o.status.success()) {
+        run::change_services(data_dir, |s| s.linger = false)?;
+    } else {
+        say(note(format!(
+            "lingering stays on: `sudo loginctl disable-linger {user}` turns it off"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether taking tmux's service away ends the server `pid`: its unit is on record and runs it.
+/// systemd still names the server of a unit whose file is gone, and nothing stops that one.
+pub(super) fn stop_ends(data_dir: &Path, instance: &str, pid: u32) -> Result<bool> {
+    let name = service_unit::name(instance, "tmux");
+    let made = run::services(data_dir)?;
+    let on_record = |w: &Wrote| w.file.file_name().is_some_and(|f| f == name.as_str());
+    Ok(made.units.iter().any(on_record) && main_pid(&name)? == Some(pid))
+}
+
+/// Why lingering has to stay, if it does. systemd keeps a running unit whose file is gone.
+pub(super) fn holds_lingering(instance: &str) -> Option<String> {
+    let server = main_pid(&service_unit::name(instance, "tmux"));
+    lingering_stays(server, &user())
+}
+
+/// Only systemd saying that no server runs lets lingering be turned off.
+fn lingering_stays(server: Result<Option<u32>>, user: &str) -> Option<String> {
+    let why = match server {
+        Ok(None) => return None,
+        Ok(Some(_)) => "tmux's server, with your agents, runs in your service manager".to_string(),
+        Err(e) => format!("whether tmux's server runs in your service manager is not known ({e})"),
+    };
+    Some(format!(
+        "lingering stays on: {why}, which would end with your last sign-out. Once your agents have \
+         ended: `loginctl disable-linger {user}`"
+    ))
+}
+
+/// The process systemd runs for `name` now; `None` when it says that none runs. No answer is an
+/// error, never that.
+pub(super) fn main_pid(name: &str) -> Result<Option<u32>> {
+    let mut c = Command::new("systemctl");
+    c.args(["--user", "show", "-p", "MainPID", "--value", name]);
+    let out = kill::limited_sync(c, LIMIT).ok();
+    let out = out
+        .as_ref()
+        .map(|o| (o.status.success(), o.stdout.as_slice()));
+    pid_in(name, out)
+}
+
+/// [`main_pid`] of what `systemctl` answered: whether it succeeded, and what it printed.
+fn pid_in(name: &str, answer: Option<(bool, &[u8])>) -> Result<Option<u32>> {
+    let pid = answer
+        .filter(|(ok, _)| *ok)
+        .and_then(|(_, out)| String::from_utf8_lossy(out).trim().parse::<u32>().ok());
+    let Some(pid) = pid else {
+        bail!("systemctl did not say which process {name} runs");
+    };
+    Ok((pid != 0).then_some(pid))
+}
+
+/// What the service manager gives every service, beside what its unit names.
+pub(super) fn manager_env() -> Vec<(String, String)> {
+    let mut c = Command::new("systemctl");
+    c.args(["--user", "show-environment"]);
+    let out = kill::limited_sync(c, LIMIT).map(|o| o.stdout);
+    String::from_utf8_lossy(&out.unwrap_or_default())
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Takes `role`'s unit away on the way back into panes. The hub's and the host's services end
+/// with it; tmux's server is left running, and only its unit goes.
+pub(super) fn retire(data_dir: &Path, instance: &str, role: &str) -> Result<()> {
+    let name = service_unit::name(instance, role);
+    let recorded = run::services(data_dir)?.units;
+    let named = |w: &&Wrote| w.file.file_name().is_some_and(|f| f == name.as_str());
+    let Some(wrote) = recorded.iter().find(named) else {
+        return Ok(());
+    };
+    let file = wrote.file.clone();
+    if file.exists() {
+        if !wrote.unchanged() {
+            let now = if role == "tmux" { "" } else { " --now" };
+            bail!(
+                "{} was changed since setup wrote it, so it is left as it is, and {name} still \
+                 runs as before: keep a copy of your change, then `systemctl --user disable{now} {name}`, \
+                 delete the file, run `systemctl --user daemon-reload` and `agent-fleet setup` again",
+                file.display()
+            );
+        }
+        // `--now` ends what the unit runs: the hub and the host, never tmux's server.
+        let now = (role != "tmux").then_some("--now");
+        let args: Vec<&str> = ["disable"].into_iter().chain(now).chain([&*name]).collect();
+        systemctl(&args)?;
+        std::fs::remove_file(&file).with_context(|| format!("delete {}", file.display()))?;
+        systemctl(&["daemon-reload"])?;
+    }
+    run::change_services(data_dir, |s| s.units.retain(|w| w.file != file))
 }
 
 /// The folders of `path` that are there and are not temporary, each once.
@@ -428,6 +568,18 @@ mod tests {
     use super::*;
     use crate::client::DEFAULT_INSTANCE;
 
+    #[test]
+    fn no_answer_of_systemctl_is_not_that_nothing_runs() {
+        assert_eq!(pid_in("u", Some((true, b"0\n"))).unwrap(), None);
+        assert_eq!(pid_in("u", Some((true, b"41\n"))).unwrap(), Some(41));
+        for answer in [None, Some((false, b"0\n".as_slice())), Some((true, b""))] {
+            assert!(pid_in("u", answer).is_err(), "{answer:?}");
+        }
+        assert!(lingering_stays(pid_in("u", None), "a").is_some());
+        assert!(lingering_stays(Ok(Some(41)), "a").is_some());
+        assert!(lingering_stays(Ok(None), "a").is_none());
+    }
+
     fn of(role: &'static str, command: &[&str]) -> String {
         let u = Unit {
             role,
@@ -471,6 +623,13 @@ mod tests {
             .unwrap();
         assert!(post.contains("until \\\"$$0\\\""), "{post}");
         assert!(post.ends_with("\"/bin/tmux\" \"-L\" \"s\""), "{post}");
+        let check = tmux
+            .lines()
+            .find(|l| l.starts_with("ExecCondition="))
+            .unwrap();
+        assert!(check.contains("! \\\"$$0\\\""), "{check}");
+        assert!(check.ends_with("\"/bin/tmux\" \"-L\" \"s\""), "{check}");
+        assert!(!host.contains("ExecCondition="), "{host}");
         assert_eq!(service_unit::role_name(DEFAULT_INSTANCE, "hub"), "hub");
     }
 
