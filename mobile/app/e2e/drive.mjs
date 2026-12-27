@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {mkdirSync, writeFileSync} from 'node:fs';
+import net from 'node:net';
 import {remote} from 'webdriverio';
 
 const [system, app, work] = process.argv.slice(2);
@@ -61,9 +62,9 @@ const openHub = name => page(`[...document.querySelectorAll('#list li button:fir
 /** What `script` resolves to in the page. */
 const awaited = script => driver.execute(`return (async () => { ${script} })().catch(e => "threw: " + e)`);
 
-async function pair(which) {
+async function pair(which, over = link => link) {
   // The hub may name itself already: one name, ours.
-  const link = `${hubs('link', which).replace(/&name=[^&]*/, '')}&name=demo-${which}`;
+  const link = over(`${hubs('link', which).replace(/&name=[^&]*/, '')}&name=demo-${which}`);
   // With a hub paired already, the form is behind its button.
   await click('#add');
   await (await driver.$('#link')).setValue(link);
@@ -241,16 +242,18 @@ await step('05-both-are-there-after-a-restart', async () => {
   assert.deepEqual(names.map(n => n.split(' ')[0]), ['demo-a', 'demo-b']);
 });
 // From the press to the board drawn with its rows: an upper bound, by the time one look takes.
+// And its parts: the press to the navigation's start, and from there to the board drawn.
 const drawn = async press => {
   const from = await page(`const at = Date.now(); ${press}; return at`);
   const seen = `location.hostname === '127.0.0.1' && document.body.innerText.includes('First steps') && !!document.querySelector('textarea')`;
-  return Number(await driver.waitUntil(() => page(`return ${seen} ? Date.now() : 0`).catch(() => 0), {timeout: 60000, interval: 30, timeoutMsg: 'the board was not drawn'})) - from;
+  const [at, began] = await driver.waitUntil(() => page(`return ${seen} ? [Date.now(), performance.timeOrigin] : null`).catch(() => null), {timeout: 60000, interval: 30, timeoutMsg: 'the board was not drawn'});
+  return {all: at - from, asked: Math.round(began - from), loaded: Math.round(at - began)};
 };
 // The element of the page that scrolls; how far it can differs from screen to screen.
 const SCROLLER = `[...document.querySelectorAll('*')].find(e => e.scrollHeight > e.clientHeight + 20 && /auto|scroll/.test(getComputedStyle(e).overflowY))`;
 await step('05b-the-way-back-keeps-words-files-and-the-place', async () => {
   try {
-    const first = await drawn(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith('demo-a')).click()`);
+    const {all: first} = await drawn(`[...document.querySelectorAll('#list li button:first-child')].find(b => b.textContent.startsWith('demo-a')).click()`);
     console.log(`first load ${first} ms`);
     const words = 'A made-up task';
     await (await driver.$('textarea')).setValue(words);
@@ -263,16 +266,19 @@ await step('05b-the-way-back-keeps-words-files-and-the-place', async () => {
     // The times first, each said at once: what is lost on the way is told after them.
     const took = [];
     const lost = [];
-    for (let go = 0; go < 5; go++) {
+    const parts = [];
+    for (let go = 0; go < 10; go++) {
       await toHubs();
-      took.push(await drawn(`document.getElementById('back').click()`));
-      console.log(`back ${go + 1}: ${took[go]} ms`);
+      const {all, asked, loaded} = await drawn(`document.getElementById('back').click()`);
+      took.push(all);
+      parts.push(`${asked}+${loaded}`);
+      console.log(`back ${go + 1}: ${all} ms: ${asked} to the navigation, ${loaded} to drawn`);
       await sleep(1000);
       const kept = await page(`return {words: document.querySelector('textarea').value, file: document.body.innerText.includes('made-up.txt'), place: (${SCROLLER})?.scrollTop ?? 0}`);
       if (kept.words !== words || !kept.file || kept.place !== place) lost.push(`go ${go + 1}: ${JSON.stringify(kept)}`);
     }
     const sorted = [...took].sort((a, b) => a - b);
-    const times = `back: middle ${sorted[2]} ms, worst ${sorted[4]} ms of ${took.join(' ')}; first load ${first} ms; place ${place}`;
+    const times = `back: middle ${Math.round((sorted[4] + sorted[5]) / 2)} ms, worst ${sorted[9]} ms of ${took.join(' ')}; to the navigation + to drawn: ${parts.join(' ')}; first load ${first} ms; place ${place}`;
     console.log(times);
     assert.ok(place > 0, `nothing to scroll, so the place was not tried; ${times}`);
     assert.deepEqual(lost, [], times);
@@ -403,6 +409,66 @@ await step('10-forget-drops-the-connection-and-the-cookie', async () => {
   await page(`const row = [...document.querySelectorAll('#list li')].find(li => li.textContent.startsWith('demo-b')); row.lastChild.click(); row.lastChild.click();`);
   await driver.waitUntil(async () => (await listed()).length === 1, {timeout: 30000, timeoutMsg: 'still listed'});
   await driver.waitUntil(async () => (await cookies()) === 0, {timeout: 30000, timeoutMsg: 'the cookie is still there'});
+});
+
+await step('11-a-late-refusal-of-the-hub-just-left-moves-nothing', async () => {
+  // Hub a paired again through a relay that can hold its answers back.
+  let held = 0;
+  const relay = net.createServer(phone => {
+    const hub = net.connect(17720, '127.0.0.1');
+    const later = act => setTimeout(act, held);
+    phone.on('data', data => hub.write(data));
+    phone.on('end', () => hub.end());
+    hub.on('data', data => later(() => phone.write(data)));
+    hub.on('end', () => later(() => phone.end()));
+    for (const socket of [phone, hub]) socket.on('error', () => (phone.destroy(), hub.destroy()));
+  });
+  await new Promise(done => relay.listen(17730, '127.0.0.1', done));
+  try {
+    await pair('b');
+    await toHubs();
+    await pair('a', link => link.replace(/(:|%3A)17720/, '$117730'));
+    await toHubs();
+    await sleep(2000);
+    // Two answers to wait for, so twice this until the refusal is heard.
+    held = 4500;
+    hubs('remove', 'a', 'e2e');
+    const since = Date.now();
+    await click('#back');
+    await driver.switchContext('NATIVE_APP');
+    try {
+      const strip = await driver.$(STRIP);
+      await strip.waitForDisplayed({timeout: 5000});
+      await strip.click();
+      // A page that did not say is asked about.
+      const go = await driver.$(isIos ? '~Go' : 'android=new UiSelector().textMatches("(?i)go")');
+      if (await go.waitForDisplayed({timeout: 2000}).catch(() => false)) await go.click();
+    } finally {
+      await inWeb();
+    }
+    await onScreen('home');
+    await openHub('demo-b');
+    await sleep(500);
+    if (await page(`return document.getElementById('ask')?.hidden === false`)) await click('#switch');
+    await onBoard();
+    const took = Date.now() - since;
+    assert.ok(took < 8000, `hub b was not up before the refusal came: ${took} ms`);
+    const origin = await page('return location.origin');
+    await sleep(12000);
+    assert.equal(await page('return location.origin'), origin);
+    assert.ok(await page(`return document.body.innerText.includes('Inbox')`), 'the board of hub b is gone');
+    await driver.switchContext('NATIVE_APP');
+    try {
+      assert.ok(await (await driver.$(isIos ? '-ios predicate string:label BEGINSWITH "demo-b"' : 'android=new UiSelector().textStartsWith("demo-b")')).isDisplayed(), 'the strip does not name hub b');
+    } finally {
+      await inWeb();
+    }
+    return `hub b up after ${took} ms`;
+  } finally {
+    held = 0;
+    relay.close();
+    relay.unref();
+  }
 });
 
 await driver.deleteSession();

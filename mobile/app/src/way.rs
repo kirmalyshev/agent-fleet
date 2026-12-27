@@ -83,6 +83,12 @@ impl Way {
         Some(at)
     }
 
+    /// Whether the board the call `turn` showed is still the one up, so that an answer it left
+    /// waiting may act. Not once anything else was asked, or the board was left.
+    pub fn still_up(&self, turn: Turn) -> bool {
+        turn.0 == self.turn && matches!(self.place, Place::Board { .. })
+    }
+
     pub fn kept(&self) -> bool {
         matches!(self.place, Place::Kept { .. })
     }
@@ -212,6 +218,42 @@ mod tests {
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
+    }
+
+    #[test]
+    fn a_late_answer_acts_only_while_the_board_of_its_way_back_is_up() {
+        let mut way = Way::default();
+        let turn = way.ask();
+        assert!(way.show(turn, "http://127.0.0.1:1".into()));
+        let again = |way: &mut Way| {
+            way.leave(Some("http://127.0.0.1:1/goals".into()));
+            let turn = way.ask();
+            assert!(way.back(turn).is_some());
+            assert!(way.still_up(turn));
+            turn
+        };
+
+        // A newer call.
+        let back = again(&mut way);
+        way.ask();
+        assert!(!way.still_up(back));
+
+        // The list.
+        let back = again(&mut way);
+        way.leave(None);
+        assert!(!way.still_up(back));
+
+        // The list, then the same hub again: A, the list, A.
+        let first = again(&mut way);
+        let second = again(&mut way);
+        assert!(!way.still_up(first) && way.still_up(second));
+
+        // Another hub.
+        way.leave(None);
+        way.release();
+        let other = way.ask();
+        assert!(way.show(other, "http://127.0.0.1:2".into()));
+        assert!(!way.still_up(second) && way.still_up(other));
     }
 
     #[tokio::test]

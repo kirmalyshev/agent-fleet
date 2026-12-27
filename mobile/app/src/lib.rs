@@ -20,7 +20,7 @@ use tauri::{AppHandle, Manager, Runtime, State, WebviewUrl, WebviewWindow, Webvi
 use url::Url;
 
 use nav::Nav;
-use way::{Way, lock, switch, unless_left};
+use way::{Turn, Way, lock, switch, unless_left};
 
 const HUB_PAGE: &str = include_str!("hub_page.js");
 const WINDOW: &str = "main";
@@ -42,8 +42,6 @@ const MAY_LOSE: &str = "This page did not answer. Unsent words on it may be lost
 static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How long a row of the list waits for its hub.
 const ANSWERS: Duration = Duration::from_secs(3);
-/// How long the way back waits to hear that the hub is away or no longer lets the phone in.
-const REFUSES: Duration = Duration::from_millis(500);
 /// The clearing of the web view's data is not waited for by the system's own call: this long at
 /// least, and then until no launch cookie is left.
 const CLEARING: Duration = Duration::from_millis(700);
@@ -67,6 +65,8 @@ struct App {
 
 struct Open {
     id: String,
+    /// As the strip shows it; kept here so that the way back reads no key store.
+    name: Option<String>,
     forwarder: Forwarder,
 }
 
@@ -203,9 +203,11 @@ async fn check(app: State<'_, App>, id: String) -> Result<&'static str, Trouble>
 }
 
 /// Goes back to the kept board of the hub `id`, over the same forwarder: nothing is cleared and
-/// no new secret made, so what its page kept is there: `went`. `away`: the hub does not answer,
-/// the board stays kept, and the caller asks again. `no`: there is no such way (the system took
-/// the forwarder's port, or the hub refuses the phone), and the board is opened as usual.
+/// no new secret made, so what its page kept is there: `went`. `no`: there is no such way (the
+/// system took the forwarder's port), and the board is opened as usual.
+///
+/// The hub is not waited for. Its answer is listened for, and acts only while this way back's
+/// board is still up.
 #[tauri::command]
 async fn back<R: Runtime>(
     window: WebviewWindow<R>,
@@ -220,68 +222,56 @@ async fn back<R: Runtime>(
     if !open.forwarder.alive().await {
         return Ok("no");
     }
-    // A hub that is slow to answer is not waited for. Its answer is still listened for: a phone
-    // removed on the hub is told so on the app's own page, by `open`, soon or late.
     let hubs = hubs_of(&app)?;
-    let mut asked = tauri::async_runtime::spawn({
-        let (hubs, id) = (hubs.clone(), id.clone());
-        async move { refusal(hubs.probe(&id).await) }
-    });
-    let mut slow = false;
-    match tokio::time::timeout(REFUSES, &mut asked).await {
-        Ok(Ok(Some(agent_fleet_phone::Failure::Refused))) => {
-            // Its words cannot be sent any more: nothing to keep, or to ask about.
-            lock(&app.way).release();
-            return Ok("no");
-        }
-        Ok(Ok(Some(agent_fleet_phone::Failure::Unreachable))) => return Ok("away"),
-        Ok(_) => {}
-        Err(_) => slow = true,
-    }
     let Some(at) = lock(&app.way).back(turn) else {
         return Ok("no");
     };
-    let name = hubs
-        .list()?
-        .into_iter()
-        .find(|hub| hub.id == id)
-        .map(|hub| hub.name.unwrap_or(hub.address));
     let gone = Url::parse(&at).ok().map(|at| window.navigate(at));
     if !matches!(gone, Some(Ok(()))) {
         let mut way = lock(&app.way);
         way.leave(None);
         return Err(Trouble::new("other", "the board did not open"));
     }
-    show_hub(&window, name.as_deref());
-    if slow {
-        let app = window.app_handle().clone();
-        tauri::async_runtime::spawn(async move {
-            if let Ok(Some(agent_fleet_phone::Failure::Refused)) = asked.await {
-                refused_late(&app, &id).await;
+    show_hub(&window, open.name.as_deref());
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        match hubs.probe(&id).await {
+            Ok(Some(Err(agent_fleet_phone::Failure::Refused))) => refused_late(&app, turn, &id),
+            Ok(Some(Err(agent_fleet_phone::Failure::Unreachable))) => {
+                away_late(&app, turn, &id, at).await
             }
-        });
-    }
+            _ => {}
+        }
+    });
     Ok("went")
 }
 
-/// Why the hub did not let the phone in, if it did not.
-fn refusal(
-    probed: Result<Option<Result<(), agent_fleet_phone::Failure>>, VaultError>,
-) -> Option<agent_fleet_phone::Failure> {
-    probed.ok().flatten().and_then(Result::err)
+/// The hub refuses the phone: off its board, whose every request is refused, to the app's page,
+/// which says it. Nothing of that board can be sent any more, so it is not kept.
+fn refused_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str) {
+    if go_home_if(app, &format!("open={id}"), Some((turn, None))) {
+        lock(&app.state::<App>().way).release();
+    }
 }
 
-/// The hub `id` refused after its board was shown again: off that board, whose every request is
-/// refused, to the app's page, which says it.
-async fn refused_late<R: Runtime>(app: &AppHandle<R>, id: &str) {
-    let state = app.state::<App>();
-    let open = state.open.lock().await;
-    let shown = open.as_ref().is_some_and(|open| open.id == id);
-    if !shown || lock(&state.way).board().is_none() {
-        return;
+/// The hub does not answer: off its board to the waiting screen, the board kept at `at`. Not over
+/// words that the page alone holds.
+async fn away_late<R: Runtime>(app: &AppHandle<R>, turn: Turn, id: &str, at: String) {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if let Some(window) = app.get_webview_window(WINDOW) {
+        let until = tokio::time::Instant::now() + SAYS;
+        let (all, memory) = (asks(&window, UNSENT), asks(&window, IN_MEMORY));
+        let all = answered(all, until).await;
+        if answered(memory, until).await == Some(true) {
+            return;
+        }
+        let state = app.state::<App>();
+        if !lock(&state.way).still_up(turn) {
+            return;
+        }
+        *lock(&state.unsent) = all;
     }
-    go_home(app, &format!("open={id}"));
-    lock(&state.way).release();
+    go_home_if(app, &format!("wait={id}"), Some((turn, Some(at))));
 }
 
 /// Before another hub takes the kept board's place: `no`, `yes`, or `maybe`.
@@ -462,7 +452,15 @@ async fn open<R: Runtime>(
         };
         let origin = forwarder.origin();
         let id = id.clone();
-        Ok((Open { id, forwarder }, origin))
+        let name = name.clone();
+        Ok((
+            Open {
+                id,
+                name,
+                forwarder,
+            },
+            origin,
+        ))
     };
     let shown = &app.shown;
     let go = |open: &Open| {
@@ -470,7 +468,7 @@ async fn open<R: Runtime>(
         let launch = Url::parse(&open.forwarder.launch_url()).map_err(|_| failed())?;
         window.navigate(launch).map_err(|_| failed())?;
         *lock(shown) = Some(open.id.clone());
-        show_hub(&window, name.as_deref());
+        show_hub(&window, open.name.as_deref());
         Ok(())
     };
     let stale = Trouble::new("stale", "another call took over");
@@ -889,19 +887,45 @@ pub extern "system" fn Java_io_github_kirmalyshev_agentfleet_phone_MainActivity_
 
 /// Leaves the board for the app's page. `then` is the part after `#`.
 fn go_home<R: Runtime>(app: &AppHandle<R>, then: &str) {
+    go_home_if(app, then, None);
+}
+
+/// [`go_home`], for a late answer of the way back `late.0` only while its board is up; `false`:
+/// it is not, and nothing was done. `late.1` is where that way back went.
+fn go_home_if<R: Runtime>(
+    app: &AppHandle<R>,
+    then: &str,
+    late: Option<(Turn, Option<String>)>,
+) -> bool {
     let Some(window) = app.get_webview_window(WINDOW) else {
-        return;
+        return false;
     };
     let state = app.state::<App>();
     // Where the board is, for the way back; asked before the lock, which the answer may need.
-    let at = window.url().ok().map(String::from);
-    lock(&state.way).leave(at);
+    let mut at = window.url().ok().map(String::from);
+    {
+        let mut way = lock(&state.way);
+        if let Some((turn, went)) = late {
+            if !way.still_up(turn) {
+                return false;
+            }
+            // A board that never loaded may leave another page's address here.
+            if let Some(went) = went {
+                let origin = Url::parse(&went).ok().map(|url| url.origin());
+                at = at
+                    .filter(|at| Url::parse(at).ok().map(|url| url.origin()) == origin)
+                    .or(Some(went));
+            }
+        }
+        way.leave(at);
+    }
     show_hub(&window, None);
     let home = lock(&state.home).clone();
     if let Some(mut home) = home {
         home.set_fragment(Some(then));
         let _ = window.navigate(home);
     }
+    true
 }
 
 /// Back in the foreground. The system may have taken a suspended app's port away: then the

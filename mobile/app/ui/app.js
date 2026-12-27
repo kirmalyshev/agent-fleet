@@ -19,6 +19,8 @@ let editing = false;
 let agreed = null;
 /** What each hub answered on this visit of the list, or is being asked. */
 let answers = new Map();
+/** The answers that have come. */
+let heard = new Map();
 
 function failed(trouble) {
   if (trouble?.kind === 'damaged') return show('damaged');
@@ -47,7 +49,9 @@ const STATE = {away: 'Not answering', refused: 'Does not let this phone in'};
 /** Asks a hub once whether it answers, and writes it on its row. Only for a row on the screen. */
 async function check(id, note) {
   if (!answers.has(id)) answers.set(id, invoke('check', {id}).catch(() => 'away'));
-  const answer = await answers.get(id);
+  const asked = answers.get(id);
+  const answer = await asked;
+  if (answers.get(id) === asked) heard.set(id, answer);
   note.textContent = STATE[answer] ?? '';
   note.className = STATE[answer] ? 'warn' : '';
 }
@@ -68,7 +72,8 @@ function list() {
       const note = element('span', hub.open ? '' : 'Checking…', 'dim');
       const go = row(hub, ...(hub.open ? [element('span', '✓ Open now', 'now')] : []), note);
       if (hub.open) item.className = 'open';
-      else check(hub.id, note);
+      // The open hub too: its answer, if it has come by the press, spares a look at a dead board.
+      check(hub.id, note);
       const remove = element('button', 'Forget', 'forget');
       remove.hidden = !editing;
       remove.onclick = async () => {
@@ -98,6 +103,7 @@ async function home() {
   }
   editing = false;
   answers = new Map();
+  heard = new Map();
   agreed = null;
   // With no hub yet, pairing is all there is to do.
   $('form').hidden = known.length > 0;
@@ -145,8 +151,11 @@ function waitFor(hub) {
   );
 }
 
-/** Opens the board; a hub that is away is tried again, less and less often. */
-async function open(hub, delay = 1000) {
+/**
+ * Opens the board; a hub that is away is tried again, less and less often. `told`: what the app
+ * has just heard from the hub.
+ */
+async function open(hub, delay = 1000, told) {
   if (!(await mayLeave(hub))) return;
   const name = hub.name ?? hub.address;
   // A retry keeps the words of the failure before it on the screen.
@@ -161,10 +170,16 @@ async function open(hub, delay = 1000) {
   };
   // The board behind the list is gone back to as it was; else it is opened as any other.
   if (hub.open) {
-    const went = await invoke('back', {id: hub.id}).catch(() => 'no');
-    if (went === 'went' || waiting?.id !== hub.id) return;
+    // While it is waited for, it is asked anew. From the list, what it said there, if it has:
+    // the way back itself waits for nothing.
+    const answer = told ?? (another ? heard.get(hub.id) : await invoke('check', {id: hub.id}).catch(() => 'away'));
+    if (waiting?.id !== hub.id) return;
     // Away: the board stays kept, and is gone back to when the hub answers.
-    if (went === 'away') return failing(`${name} is not answering`, AWAY);
+    if (answer === 'away') return failing(`${name} is not answering`, AWAY);
+    if (answer !== 'refused') {
+      const went = await invoke('back', {id: hub.id}).catch(() => 'no');
+      if (went === 'went' || waiting?.id !== hub.id) return;
+    }
     hub.open = false;
   }
   if (another || $('wait').hidden) waitFor(hub);
@@ -267,6 +282,10 @@ async function start() {
   if (then.startsWith('open=')) {
     const hub = known.find(h => h.id === then.slice(5));
     if (hub) await open(hub);
+  } else if (then.startsWith('wait=')) {
+    // The hub of the board just left does not answer.
+    const hub = known.find(h => h.id === then.slice(5));
+    if (hub) await open(hub, 1000, 'away');
   } else if (!then) {
     const last = !known.some(hub => hub.open) && known.find(hub => hub.last);
     if (last) last.atStart = true;
