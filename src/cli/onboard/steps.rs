@@ -23,7 +23,8 @@ use super::shift::At;
 use super::stop::{self, Halt};
 use super::units::{self, Unit};
 use super::{
-    ASK_LIMIT, Found, Line, board, fix, good, local, named, note, service, session, skill,
+    ASK_LIMIT, Found, Line, board, fix, fyi, good, local, named, note, pending, service, session,
+    skill,
 };
 use crate::cli::ctx::{Ctx, open_board, other_instances, read_token};
 use crate::cli::remote_board;

@@ -754,7 +754,7 @@ mod tests {
         });
         assert_eq!(
             marks(&lines),
-            [Mark::Fix, Mark::Note, Mark::Good, Mark::Note]
+            [Mark::Fix, Mark::Said, Mark::Good, Mark::Said]
         );
         assert!(lines[0].text.contains("systemctl --user start"));
         let far = fleet(&Fleet {
@@ -804,7 +804,7 @@ mod tests {
         let other = programs(&needed, &[], &two);
         assert_eq!(
             marks(&other),
-            [Mark::Good, Mark::Good, Mark::Note, Mark::Note]
+            [Mark::Good, Mark::Good, Mark::Note, Mark::Said]
         );
         let many = [found("codex", None), found("agy", None)];
         let lines = programs(&needed, &[], &many);

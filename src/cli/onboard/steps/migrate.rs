@@ -18,7 +18,7 @@ use super::super::stop::Halt;
 use super::super::units::{self, Unit};
 use super::{
     Answers, Ctx, HUB_PORT, HUB_WAIT, Panes, REPORT_WAIT, ask, child_named, command_line, exe_name,
-    good, hub_says, lasting, local, multiplexer, named, note, own_unit, reported, say,
+    good, hub_says, lasting, local, multiplexer, named, note, own_unit, pending, reported, say,
     services_possible, session_of, state, tmux_unit, until,
 };
 use crate::batch::BatchPhase;

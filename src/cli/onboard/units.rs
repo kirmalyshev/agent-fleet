@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use super::run::{self, Wrote};
-use super::{Line, fix, good, note};
+use super::{Line, fix, fyi, good, note};
 use crate::{kill, platform, service_unit, setup};
 
 const LIMIT: Duration = Duration::from_secs(60);
