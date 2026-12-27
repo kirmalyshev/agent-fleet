@@ -16,6 +16,72 @@ pub struct Giveup {
     pub since: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<GiveupResult>,
+    /// The card with a person's yes, the request's `re`: asks for one scratch folder (#2797).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
+}
+
+/// The words a card is read by, whole and in any case. A yes is the option's first word.
+const YES: [&str; 2] = ["yes", "да"];
+const TAKEN_BACK: [&str; 8] = [
+    "not",
+    "don't",
+    "keep",
+    "не",
+    "оставить",
+    "оставь",
+    "оставьте",
+    "оставим",
+];
+const DELETE: [&str; 23] = [
+    "delete",
+    "deletes",
+    "deleted",
+    "deleting",
+    "remove",
+    "removes",
+    "removed",
+    "removing",
+    "удалить",
+    "удали",
+    "удалите",
+    "удаляем",
+    "удалять",
+    "удаление",
+    "удаления",
+    "удалением",
+    "удалено",
+    "убрать",
+    "убери",
+    "уберите",
+    "уберем",
+    "уберём",
+    "убираем",
+];
+
+fn words(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase().replace('’', "'"))
+}
+
+fn any_of(text: &str, list: &[&str]) -> bool {
+    words(text).any(|w| list.contains(&w.as_str()))
+}
+
+/// The parts of `text` that can be a path: a whole one each, its quotes and stops taken off.
+fn paths(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| c.is_whitespace() || "\"'`()[]<>{},;=«»“”".contains(c))
+        .map(|p| p.trim_end_matches(['.', ':', '!', '?', '/']))
+        .filter(|p| p.contains('/'))
+}
+
+/// What a person's yes was: the card's words, for the log, and when it was raised.
+#[derive(Debug, PartialEq)]
+pub struct CardYes {
+    pub question: String,
+    pub answer: String,
+    pub raised: DateTime<Utc>,
 }
 
 impl State {
@@ -30,6 +96,7 @@ impl State {
                         by_kind: e.actor.kind,
                         since: e.ts,
                         result: None,
+                        card: e.re.clone(),
                     },
                 );
                 while self.giveups.len() > MAX_GIVEUPS {
@@ -48,6 +115,76 @@ impl State {
             }
             _ => {}
         }
+    }
+}
+
+impl State {
+    /// Whether `card` is a person's yes to deleting the one folder `folder` of `host`, not used
+    /// yet (#2797). It says nothing of the folder itself.
+    pub fn card_to_give_up(&self, card: &str, host: &str, folder: &str) -> Result<CardYes, String> {
+        let ask = self
+            .asks
+            .get(card)
+            .ok_or(format!("there is no card {card}"))?;
+        let a = match ask {
+            // `by` is the agent that answered; a press has none.
+            AskState::Answered(a) if a.by.is_none() => a,
+            AskState::Answered(_) => {
+                return Err(format!(
+                    "card {card} was answered by an agent, not a person"
+                ));
+            }
+            AskState::Withdrawn(_) => return Err(format!("card {card} is withdrawn")),
+            _ => return Err(format!("card {card} is not answered yet")),
+        };
+        let label = |o: &str| o.split(" — ").next().unwrap_or(o).to_string();
+        let Some(option) = (a.ask.options.iter()).find(|o| **o == a.answer || label(o) == a.answer)
+        else {
+            return Err(format!(
+                "card {card} was not answered with one of its options"
+            ));
+        };
+        let first = words(option).next();
+        if !first.is_some_and(|w| YES.contains(&w.as_str())) {
+            return Err(format!("card {card} is answered {:?}, not a yes", a.answer));
+        }
+        if any_of(option, &TAKEN_BACK) {
+            return Err(format!("card {card}: {option:?} takes its yes back"));
+        }
+        let context = a.ask.context.as_deref().unwrap_or_default();
+        let lines = || std::iter::once(a.ask.question.as_str()).chain(context.lines());
+        if !lines().flat_map(paths).any(|p| p == folder) {
+            return Err(format!("card {card} does not name {folder}"));
+        }
+        // A scratch or kept folder, or a tree on record: with a second one the yes is not clear.
+        let another = |p: &str| {
+            p != folder
+                && !p.starts_with(&format!("{folder}/"))
+                && (p.contains("agent-fleet/tmp/")
+                    || p.contains("/.held/")
+                    || self.worktrees.contains_key(&format!("{host}:{p}")))
+        };
+        if let Some(p) = lines().flat_map(paths).find(|p| another(p)) {
+            return Err(format!("card {card} names another folder too: {p}"));
+        }
+        let command = |l: &str| l.starts_with("$ ") && paths(l).any(|p| p == folder);
+        if !any_of(&a.ask.question, &DELETE)
+            && !any_of(option, &DELETE)
+            && !context.lines().any(|l| command(l) && any_of(l, &DELETE))
+        {
+            return Err(format!("card {card} does not ask to delete {folder}"));
+        }
+        let used = self.giveups.iter().find(|(_, g)| {
+            g.card.as_deref() == Some(card) && g.result.as_ref().is_some_and(|r| r.ok)
+        });
+        if let Some((id, _)) = used {
+            return Err(format!("card {card} is used by the give-up {id}"));
+        }
+        Ok(CardYes {
+            question: a.ask.question.clone(),
+            answer: a.answer.clone(),
+            raised: a.ask.since,
+        })
     }
 }
 

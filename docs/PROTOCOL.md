@@ -153,7 +153,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
 | | `restart.requested` | agent, host, mcp? (MCP servers to add, by exact name; #1271) — `agent-fleet restart`: the agent's host ends its program and resumes the same session in the same pane. Folds only from who may: the agent, its lead chain, the root coordinator, or a host actor (a person at a shell). Refused before anything closes when the multiplexer would not start the program under the agent's name (herdr and a pane-id name, #2512) | | agent, host |
 | | `restart.result` | agent, outcome (`restarted`; `refused`: the agent was left as it was; `failed`: it did not come back), text — folds only from the host the request names, once. A restart writes no `agent.down` or `agent.up`, so the agent's session, role, lead, tasks and keeps are untouched | re = the request | host |
-| | `giveup.requested` | host, path — a give-up of a tree with no owner, asked of the host the tree is on (#1830); that host checks the event's actor as for `retire --worktree --give-up` run there, and carries out a request up to 10 min old. Where a machine runs several host agents, one works at a time and a refusal is held 3 min, so that the one that can close the panes answers. `retire --worktree <path> --give-up --host <host>` writes it, as the agent of the pane it runs in, else as that machine's host; `--as` is not read | | agent, host |
+| | `giveup.requested` | host, path — a give-up of a tree with no owner, asked of the host the tree is on (#1830); that host checks the event's actor as for `retire --worktree --give-up` run there, and carries out a request up to 10 min old. Where a machine runs several host agents, one works at a time and a refusal is held 3 min, so that the one that can close the panes answers. `retire --worktree <path> --give-up --host <host>` writes it, as the agent of the pane it runs in, else as that machine's host; `--as` is not read. With `--card <id>` (#2797) the path is a scratch folder of a gone agent and the id goes in `re`: see below | re = the card, when one is given | agent, host |
 | | `giveup.result` | ok (the tree is gone), text — folds only from the host the request names, once | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
@@ -2015,6 +2015,27 @@ over a clean tree. The answer and the host's log
 name the tree and its last commit. The answer on the card counts from the moment it is given. The caller is the agent of the pane the command runs in; `--as` is not read.
 It closes the panes of those in panes. One outside every pane (a tab of another terminal app) is
 left running and named in the output; a repository's own `retire` script may still refuse for it.
+
+A person's yes to one scratch folder of a gone agent is carried out the same way (#2797):
+`retire --worktree <folder> --give-up --host <host> --card <id>`, always through the hub. The
+host checks all of it, and again right before the delete:
+- asked by the root coordinator, and no other;
+- the card was answered by a person's press with one of its options, whose first word is `yes`
+  or `да` and which holds none of `not`, `don't`, `keep`, `не`, `оставить`; it was carried out
+  by no give-up before;
+- the folder's full path stands as a whole word in the question or the context (a `--run`
+  command is a line of it), no other scratch or kept folder or recorded tree does, and the
+  question, the option or the command with the path says to delete or remove (`удалить`,
+  `убрать` and their forms);
+- the folder is, or is in, the scratch or the held scratch of an agent that is not up, not due
+  back and not being spawned;
+- it is its own full path; no link in it leads out; no linked git worktree ties it to anything
+  outside it; nothing in it was written after the card was raised (the index a `git status`
+  rewrites aside), and what cannot be read refuses;
+- no process has it open or stands in it, and none that may does so unread.
+
+Changed or untracked files and commits on no remote of each repository in it are listed by name
+in the answer and the host's log, with the card's question and answer, before the folder goes.
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
 — `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own

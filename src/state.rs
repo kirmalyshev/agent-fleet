@@ -29,7 +29,7 @@ pub use given::MAX_ANSWER;
 pub(crate) use given::SETUP_TEST_CHAT;
 pub use given::{ANSWERS, BOARD_TASK, CHAT_REF, GivenPhase, GivenWork, Outcome};
 pub use given::{chat_task_head, chat_task_text};
-pub use giveups::Giveup;
+pub use giveups::{CardYes, Giveup};
 pub(crate) use goals::*;
 pub use jobs::Job;
 #[cfg(test)]

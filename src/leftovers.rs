@@ -3,6 +3,8 @@
 //! marks the tree, a lead removes what nothing needs, and the operator's answer on the card goes
 //! to the root coordinator.
 
+mod card;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -418,6 +420,10 @@ async fn answer_giveup(
             false,
             format!("{path}: asked too long ago; nothing removed"),
         );
+    }
+    if let Some(card) = g.card.as_deref() {
+        let base = crate::tmpdir::base();
+        return card::give_up(s, &g.request.host, base.as_deref(), g, card).await;
     }
     // A host that restarted between the removal and its answer.
     if !Path::new(path).exists() {
@@ -1356,6 +1362,7 @@ mod tests {
             by_kind: ActorKind::Agent,
             since,
             result: None,
+            card: None,
         };
         for (g, why) in [
             (ask("agent:other/s/dv-1", now), "only the one asked"),
@@ -1454,6 +1461,7 @@ mod tests {
                 by_kind: ActorKind::Agent,
                 since: now,
                 result: None,
+                card: None,
             };
             s.giveups.insert(id.into(), g);
         }
