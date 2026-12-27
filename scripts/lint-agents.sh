@@ -13,6 +13,9 @@
 #   event  a new `Known` variant whose type name has no row in docs/PROTOCOL.md.
 #   proof  a new `libc::kill`, `remove_dir_all` or `git worktree remove` call site outside
 #          the modules that own the proofs (#902), test code excepted.
+# And, with no marker to silence it: a line the diff adds that starts with a conflict marker (seven
+# < or >), in any file git reads as text. A marker quoted on purpose is indented. A line of seven =
+# counts only between those two, so they are what is looked for: alone it underlines a heading.
 # Takes the head sha as its one argument, as a merge gate does. POSIX sh and awk only.
 set -eu
 head=${1:-HEAD}
@@ -84,7 +87,20 @@ for a in "$tmp"/added/*.rs; do
     }' >>"$tmp/findings"
 done
 
+git diff -U0 --no-color --no-ext-diff "$mb" "$head" >"$tmp/all"
+awk '
+  /^diff / { hunk = 0 }
+  !hunk && /^\+\+\+ / { f = substr($0, 7); sub(/\t$/, "", f); next }
+  /^@@/ { hunk = 1; match($0, /\+[0-9]+/); n = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
+  hunk && /^\+/ { if ($0 ~ /^\+(<<<<<<<|>>>>>>>)/) print f ":" n ": conflict marker"; n++ }
+' "$tmp/all" >"$tmp/markers"
+
 failed=0
+if [ -s "$tmp/markers" ]; then
+  cat "$tmp/markers"
+  echo "lint-agents: a merge left conflict markers; resolve them." >&2
+  failed=1
+fi
 if [ -s "$tmp/findings" ]; then
   cat "$tmp/findings"
   echo "lint-agents: AGENTS.md rules tripped; fix them, or add '// lint-allow(<rule>): <reason>' on or above the line." >&2
