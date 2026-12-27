@@ -17,13 +17,17 @@ cargo build
 
 ## Build, test, lint
 
-Run all three before every commit. CI runs all three on Linux, and the tests on macOS.
+Before every commit, run `cargo fmt` and the tests of what you changed, by name:
 
 ```sh
 cargo fmt
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --bin agent-fleet <name>    # a test in src/
+cargo test --test <file> <name>        # a test in tests/
 ```
+
+The whole `cargo test` and `cargo clippy --all-targets -- -D warnings` run on GitHub at every push,
+on Linux, and the tests on macOS once it is on `main`. A change is ready when they are green there.
+Run `scripts/clippy-mac.sh`, and what GitHub cannot show, by hand.
 
 Each worktree builds into its own `target/` (cargo's default; retire removes it with the tree).
 Never point two worktrees at one target dir (`build.target-dir`, `CARGO_TARGET_DIR`): the test
@@ -198,6 +202,8 @@ installers goes there.
 | `src/lock.rs` | File locks between programs of this machine: taken at once, within a time limit, or waited for. |
 | `src/forge/github.rs` | GitHub's answers: the only way a `gh` command is made (`command`, refused for a repository that is not on GitHub), and how one is run where the caller has no time limit of its own: one of 60 s. `tests/forge_gate.rs` counts who still asks it past `src/forge.rs`. |
 | `src/forge/onedev.rs` | A OneDev server over its REST API: the reads (`onedev/pulls.rs`: one pull request), and in `onedev/writes.rs` a pull request and a comment; the token from its file, to that server alone. Its tests answer as a real server did. |
+| `src/forge/gitlab.rs` | A GitLab server over its REST API: reads only, the token from its file, to that server alone. |
+| `src/forge/server.rs` | What the servers asked over REST share: where the `url` may point, how the token is read and sent. |
 | `src/forge/open.rs` | Pull requests and their checks, as every forge's answer is read into. |
 | `src/forge/reads.rs` | What a merge asks a forge before it writes (`Via`: the program and its time limit); GitHub's answers are in `src/forge/github/reads.rs`, its `gh` with exit codes and a 404 in `src/forge/github/answer.rs`. |
 | `src/forge/writes.rs` | What a merge writes to a forge, each read back when it failed; GitHub's side is `src/forge/github/writes.rs`. |
@@ -237,11 +243,12 @@ installers goes there.
 | `src/sweep/scratchpad.rs` | The disk sweep's pass over ended Claude sessions' scratchpads (#1402): who owns one, and the proof that nothing in it is unique work. |
 | `src/sweep/leftover.rs` | The scratch folders no other pass takes (#2288): every condition for one to go, the private list of what keeps each, and the removal a machine's `[sweep]` turns on. |
 | `src/sweep/tmp.rs` | The disk sweep's pass over old leftovers directly under `/tmp` and, on Linux, `$TMPDIR` (#1477), and when a tmpfs is pressure. |
-| `src/devin.rs` | Devin's leftovers: the sessions a retire deletes and the old installed versions the sweep removes. |
+| `src/devin.rs` | Devin's leftovers: the sessions a retire deletes, the sweep's retry of one that failed, and the old installed versions it removes. |
 | `src/transcripts.rs` | Claude Code transcript leftovers (`[retire] transcripts`): path-to-folder-name encoding, config-dir resolution, the folders a retire takes and the sweep's dead-folder pass. |
 | `src/born.rs` | The record a worktree gets at birth: the spawn mark and how the tree came to be, written by spawn and by the PostToolUse hook for a tree an agent made itself. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
-| `src/signal/card.rs` | The card check of `hook signal` on `Stop`: a coordinator or a lead whose last message asks a question with no card is refused the end of the turn, once (#1538). `fixtures/` holds the turns its tests read. |
+| `src/signal/card.rs` | The card check of `hook signal` on `Stop`: a coordinator or a lead whose last message leaves the operator a step with no card is refused the end of the turn, once (#1538, #2565). `fixtures/` holds the turns its tests read. |
+| `src/signal/card/steps.rs` | What in a message is a step left to the operator: a question, a `! <command>`, a request to act, an item of what waits for them; from the words, English and Russian. |
 | `src/scratch_host.rs` | When a host is a scratch host (its data dir is disposable) and which multiplexers it refuses (#1559). |
 | `src/shown.rs` | The tells `hook unread` printed and nothing proves shown yet (#1270): one file per agent, and what the session's transcript says of each (`Fate`). Also which tell, if any, is the prompt of the turn that just ended (#2160). |
 | `src/quota.rs` | The files a program's usage quota is read from, claude's accounts, and `hook statusline`. |
@@ -372,8 +379,8 @@ Branch from `main` and open the PR against `main`. Keep it to one change. To cat
 `main`, merge it into your branch. The PR body states:
 
 - **What changed and why**, and the issue it closes.
-- **Checks run**, with their results (`cargo fmt --check`, `clippy`, `cargo test`, any manual
-  run).
+- **Checks run**, with their results (`cargo fmt --check`, the tests you ran by name, clippy and
+  `cargo test` on GitHub at the head, any manual run).
 - **What you did not verify**, for example macOS when you tested on Linux, or a multi-machine
   setup.
 

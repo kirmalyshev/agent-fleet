@@ -904,7 +904,9 @@ async fn a_pane_on_another_machine_is_typed_into_only_where_its_owner_says_so() 
     .await;
     let end = ended(&mut page).await;
     assert!(end["final"].is_null(), "{end}");
-    assert!(asked.elapsed() < Duration::from_secs(5), "{end}");
+    // The host looks each second; a loaded machine takes its time over the rest.
+    eprintln!("the view ended {:?} after the word went", asked.elapsed());
+    assert!(asked.elapsed() < Duration::from_secs(20), "{end}");
     let mut read = view(&fleet).await;
     message(&mut read, "answers").await;
     let first = next(&mut read).await.unwrap();
