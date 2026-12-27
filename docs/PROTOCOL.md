@@ -980,6 +980,12 @@ by the lead after 2 rings and that ring's retransmit wait goes to the root as a 
 (`[unread by the lead, …]`), not a day later.
 The host agent of the recipient's machine types it into the agent as
 
+A host can be up here while its agents belong to another hub, so a tell may come from an agent
+this hub knows nothing of (#2634). `read`, `hook unread` and the ring then name the sender by its
+full id and `(of another hub)`. `tell` to that id is refused, naming the ref of its newest tell:
+the way back is a comment there. `tell <short name>` goes to the agent of this hub, and says so
+when an agent of another hub by that name told the caller.
+
 ```
 [fleet <from>→<to>] <TYPE> <ref>: <text> (ack <id>)
 ```
