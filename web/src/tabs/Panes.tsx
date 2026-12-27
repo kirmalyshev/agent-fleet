@@ -571,7 +571,7 @@ export function PanesTab({board, token, skew, askedAt, asked}: Props) {
       {isLimitsOpen && (
         <div style={{paddingInline: 'var(--spacing-3)'}}>
           <Text type="supporting" color="secondary">
-            herdr, tmux and Orca panes; some panes, such as Orca’s, are only their screen, read about once a second. A pane of another computer is only read, once that is turned on there, with no history. No mouse. History is
+            herdr, tmux and Orca panes; some panes, such as Orca’s, are only their screen, read about once a second. A pane of another computer is read once that is turned on there, and typed into only where that computer says so, with no files and no history. No mouse. History is
             the recent output, read when you ask. The browser keeps some shortcuts, such as Ctrl+W.
           </Text>
         </div>

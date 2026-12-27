@@ -121,7 +121,7 @@ function answerNothing({parser}: Terminal) {
 type Props = {
   agent: string;
   token: string;
-  /** The other computer it runs on (#2500): its screen is only shown, and nothing here types. */
+  /** The other computer it runs on (#2500): nothing here types until that computer says it takes typing. */
   remote?: string;
   /** One of several panes: who it is, its buttons and this view's in one row, and the split's frame is the only one. */
   split?: {name: ReactNode; tools: ReactNode; isFocused: boolean};
@@ -164,8 +164,10 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
   // An app's terminal on this machine that the hub only reads (#804): `reads` and `answers`, and no
   // `composes`. Decided at a socket's first frame, as `composes` comes after `answers`.
   const [isAppOnly, setAppOnly] = useState(false);
+  // Another computer's pane that takes typing: said on a socket before its first frame, or never.
+  const [typesThere, setTypesThere] = useState(false);
   /** Nothing here types. */
-  const isShut = isRemote || isAppOnly;
+  const isShut = (isRemote && !typesThere) || isAppOnly;
   // For what hears a key, a paste or a socket.
   const shut = useRef(isShut);
   shut.current = isShut;
@@ -288,7 +290,8 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
   const addNow = useRef(add);
   addNow.current = add;
   const box = useRef<HTMLDivElement>(null);
-  useDropTarget(isShut ? noBox : box, add);
+  // Files go to the hub's machine: none for another computer's pane, typed into or not.
+  useDropTarget(isRemote || isAppOnly ? noBox : box, add);
   useFailedFiles(files, remove);
   useEffect(() => {
     isDrawn.current = true;
@@ -343,6 +346,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
     let saidComposes = false;
     let saidReads = false;
     let saidAnswers = false;
+    let saidTypes = false;
     const shutTo = (is: boolean) => {
       shut.current = is;
       term.options.disableStdin = is;
@@ -389,7 +393,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
         // The next hub says for itself.
         if (next.state === 'connecting') newline.current = null;
         isNew = true;
-        if (next.state === 'connecting') saidComposes = saidReads = saidAnswers = false;
+        if (next.state === 'connecting') saidComposes = saidReads = saidAnswers = saidTypes = false;
         // The hub releases a held size with its socket.
         setFitted(false);
       },
@@ -402,7 +406,8 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
             if (isNew) {
               setComposes(saidComposes);
               setOnlyReads(saidReads);
-              shutTo(isRemote || (saidReads && saidAnswers && !saidComposes));
+              setTypesThere(saidTypes);
+              shutTo(isRemote ? !saidTypes : saidReads && saidAnswers && !saidComposes);
             }
             isNew = false;
             // xterm 6 without scrollback can keep the screen scrolled by one row over a resize. The
@@ -434,7 +439,13 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
           setHistory(message.text);
         }
         else if (message.type === 'fit') setFitted(message.on);
-        else if (message.type === 'machine') setNotTyped(message.why);
+        else if (message.type === 'machine') {
+          setNotTyped(message.why);
+          if (!message.isTyping) return;
+          saidTypes = true;
+          setTypesThere(true);
+          shutTo(false);
+        }
         else if (message.type === 'refused') setRefused(message.why);
       },
       onUnsent: more => setUnsent(before => [...before, ...more]),
@@ -469,14 +480,14 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
       event.stopPropagation();
       // A copied file or screenshot; a copied text has none.
       const copied = [...(event.clipboardData?.files ?? [])];
-      if (copied.length) return addNow.current(copied);
+      if (copied.length) return void (isRemote || addNow.current(copied));
       const text = event.clipboardData?.getData('text/plain');
       if (text) into.current(pasted(text));
     };
     const element = host.current!;
     // Scrolling up at the top of the live screen reads back.
     const view = box.current!;
-    if (!isRemote) view.addEventListener('paste', paste, true);
+    view.addEventListener('paste', paste, true);
     const atTop = () => {
       const {isRead, isBack, onlyReads} = reading.current;
       return !isRemote && !isRead && !isBack && !onlyReads && view.scrollTop <= 0;
@@ -570,11 +581,11 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
   // Narrow, what is read back wraps to the screen; else it keeps the pane's columns.
   const wrapped = isNarrow && box.current ? {cols: Math.max(20, Math.floor((box.current.clientWidth - 8) / (WRAPPED_FONT * 0.61))), fontSize: WRAPPED_FONT} : size;
   const composer = composes && isMine && hasField && (
-    <PaneComposer agent={agent} isPhone={isPhone} isTouch={isTouch} isLive={link.state === 'live'} isBlocked={isBlocked} stateAt={stateAt} send={(input, settle) => send.current(input, undefined, settle)} />
+    <PaneComposer agent={agent} hasNoFiles={isRemote} isPhone={isPhone} isTouch={isTouch} isLive={link.state === 'live'} isBlocked={isBlocked} stateAt={stateAt} send={(input, settle) => send.current(input, undefined, settle)} />
   );
   return (
     <VStack gap={1} height="100%" ref={view} data-pane-view="" {...(!onlyReads && !isRemote && {'data-can-read': ''})}>
-      {isRemote && <Text type="supporting" data-remote="">{`On ${remote}, another computer. Read only. ${notTyped ?? ''}`}</Text>}
+      {isRemote && <Text type="supporting" data-remote="">{`On ${remote}, another computer. ${typesThere ? 'Typing goes there.' : `Read only. ${notTyped ?? ''}`}`}</Text>}
       {isAppOnly && <Text type="supporting">Only to read here: type in the app</Text>}
       <HStack gap={split ? 1 : 2} vAlign="center" wrap={split ? 'nowrap' : 'wrap'}>
         {split?.name}
@@ -601,12 +612,12 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
             onClick={fit}
           />
         )}
-        {!isShut && <PlusMenu add={add} isDisabled={link.state !== 'live'} />}
+        {!isShut && !isRemote && <PlusMenu add={add} isDisabled={link.state !== 'live'} />}
         {about}
         {/* A phone and a split have no room for the hint; the socket's state still shows. */}
         {((!isNarrow && !split && !isShut) || note || (isShut && isFocused)) && (
           <Text type="supporting" color="secondary" maxLines={split ? 1 : 0}>
-            {!isNarrow && !split && !onlyReads && !isShut && `${isFitted ? HELD : FITS} `}
+            {!isNarrow && !split && !onlyReads && !isShut && !isRemote && `${isFitted ? HELD : FITS} `}
             {!code && hasFailed && <Button size="sm" label="Reload" onClick={() => location.reload()} />}
             {link.state === 'gone' && link.isFinal && <Button size="sm" label="Try again" style={{marginInlineEnd: 8}} onClick={() => setTries(n => n + 1)} />}
             {note ?? (isShut ? `${spoken(keyFor('leave')!.press[0])} leaves it.` : isFocused ? `Typing goes to this pane. ${spoken(keyFor('leave')!.press[0])} leaves it.` : `Watching. ${isAndroid ? 'Type in the field below the terminal.' : 'Click the terminal to type.'}`)}
@@ -630,7 +641,7 @@ export function PaneTerm({agent, token, remote, split, about, below, isPhone = f
           <Button size="sm" variant="ghost" label="Dismiss" style={{flexShrink: 0}} onClick={() => setUnsent([])} />
         </HStack>
       )}
-      {!hasField && !isShut && <KeptMessage agent={agent} isLive={link.state === 'live'} send={(input, settle) => send.current(input, undefined, settle)} />}
+      {!hasField && !isShut && <KeptMessage agent={agent} hasNoFiles={isRemote} isLive={link.state === 'live'} send={(input, settle) => send.current(input, undefined, settle)} />}
       {isBack && (
         <ReadBar
           find={find}
