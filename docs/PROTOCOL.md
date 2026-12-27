@@ -3474,7 +3474,10 @@ the memory floor the build counts, so nothing starts beside it.
 Where jobs run one at a time (`max_load_per_core = 0`, the default), or where `[heavy] update_last
 = true` says so, the update goes behind every job. Its build starts only when no job runs or waits
 and memory is over the floor; it files no ticket meanwhile, so it stands in front of nobody, and
-its age counts for nothing. A running build is ended when a job that waits finds no memory beside it, by the count its own admission uses, or memory is under the floor beside a job that runs. It holds no merge gate. `doctor` says it only once tries with no quiet moment have gone on
+its age counts for nothing. A running build is ended when a job that waits finds no memory beside
+it, by the count its own admission uses, or memory is under the floor beside a job that runs. It
+holds no merge gate while it waits or builds; once the new binary is installed, new gates wait for
+the restart, as on any machine (#2651). `doctor` says it only once tries with no quiet moment have gone on
 for 12 hours; nothing pushes the update ahead. A binary from before `update_last` refuses the whole
 file, so no fleet.toml takes the key until every host runs one that knows it; an older binary's
 waiter counts a running build as any job, and its own waiting build keeps a ticket, which newer
