@@ -30,6 +30,8 @@ struct Mux {
     /// A permission prompt comes up as the next paste lands.
     prompts: Option<Shared>,
     calls: Vec<(String, Value)>,
+    /// How far the pane is scrolled back, and whether `pane.scroll` is refused.
+    scrolled: (u64, bool),
 }
 
 struct Rig {
@@ -94,6 +96,13 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
             let reply = {
                 let mut mux = mux.lock().unwrap();
                 match method.as_str() {
+                    // Asked with every check, so it is not among the writes a test counts.
+                    "pane.get" => {
+                        json!({ "result": { "pane": { "scroll": { "offset_from_bottom": mux.scrolled.0 } } } })
+                    }
+                    "pane.scroll" if mux.scrolled.1 => {
+                        json!({ "error": { "code": "unknown_method" } })
+                    }
                     "pane.process_info" => {
                         json!({ "result": { "process_info": { "shell_pid": mux.cols } } })
                     }
@@ -110,6 +119,9 @@ fn serve_mux(sock: &Path, mux: Arc<Mutex<Mux>>) {
                             blocked(&hub);
                         }
                         mux.calls.push((method.clone(), req["params"].clone()));
+                        if method == "pane.scroll" {
+                            mux.scrolled.0 = 0;
+                        }
                         json!({ "result": { "read": { "text": "older\nlines" } } })
                     }
                 }
@@ -158,6 +170,7 @@ esac
         agent: Some(None),
         prompts: None,
         calls: Vec::new(),
+        scrolled: (0, false),
     }));
     serve_mux(&sock, mux.clone());
     let mut hub = Hub::new(Store::memory().unwrap()).unwrap();
@@ -944,4 +957,221 @@ async fn the_list_waits_for_a_named_host_before_it_says_it_is_gone() {
         "{commands}"
     );
     assert_eq!(gone["price"], crate::remote_pane::WHO_READS, "{gone}");
+}
+
+/// #2500: input reaches a host only when the view's first word from it says it types.
+#[tokio::test]
+async fn words_reach_another_machine_only_when_its_host_says_it_types() {
+    let rig = rig().await;
+    up(&rig.hub, FAR, "elsewhere", "w1:p9");
+    let tokens = rig.dir.path().join("pane-tokens");
+    std::fs::write(&tokens, "panes:elsewhere abc\n").unwrap();
+    let dial = async |path: String| {
+        let url = format!("ws://{}{path}", rig.addr);
+        let mut request = url.into_client_request().unwrap();
+        let bearer = "Bearer abc".parse().unwrap();
+        request.headers_mut().insert("authorization", bearer);
+        tokio_tungstenite::connect_async(request).await.unwrap().0
+    };
+    let mut control = dial("/host/panes".into()).await;
+    until("the host is registered", || {
+        rig.hub.lock().unwrap().remote.has("elsewhere")
+    })
+    .await;
+    // A page and the host's end of its view.
+    let view = async |control: &mut Socket| {
+        let mut page = rig.open(FAR, Some("shared"), None).await.unwrap();
+        assert_eq!(next(&mut page).await["type"], "machine");
+        assert_eq!(next(&mut page).await["type"], "answers");
+        let id = next(control).await["view"].as_str().unwrap().to_string();
+        (page, dial(format!("/host/pane?view={id}")).await)
+    };
+    let text = json!({"type": "text", "text": "ls", "n": 1});
+
+    // A host that shows a frame first never types, whatever it says after.
+    let (mut page, mut host) = view(&mut control).await;
+    let frame = json!({"type": "terminal.frame", "bytes": ""});
+    say(&mut host, frame.clone()).await;
+    say(&mut host, json!({"type": "typing", "on": true})).await;
+    say(&mut host, json!({"type": "typed", "n": 1})).await;
+    say(&mut host, frame.clone()).await;
+    assert_eq!(next(&mut page).await, frame);
+    assert_eq!(next(&mut page).await, frame);
+    // A scroll is said to a page that only reads.
+    let scrolled = json!({"type": "scrolled", "back": true});
+    say(&mut host, scrolled.clone()).await;
+    assert_eq!(next(&mut page).await, scrolled);
+    say(&mut page, text.clone()).await;
+    let no = next(&mut page).await;
+    assert_eq!((&no["type"], &no["n"]), (&json!("refused"), &json!(1)));
+    say(&mut host, frame.clone()).await;
+    assert_eq!(next(&mut page).await, frame);
+
+    // One that says it first: the page gets its controls and the host the words.
+    let (mut page, mut host) = view(&mut control).await;
+    say(&mut host, json!({"type": "typing", "on": true})).await;
+    let machine = next(&mut page).await;
+    assert_eq!(
+        machine,
+        json!({"type": "machine", "host": "elsewhere", "typing": true})
+    );
+    assert_eq!(next(&mut page).await, json!({"type": "composes"}));
+    assert_eq!(next(&mut page).await["type"], "newline");
+    // Until its first beat the hub passes nothing on.
+    say(&mut page, text.clone()).await;
+    let no = next(&mut page).await;
+    assert_eq!((&no["type"], &no["n"]), (&json!("refused"), &json!(1)));
+    let beat = json!({"type": "beat", "at": 7});
+    say(&mut host, beat.clone()).await;
+    assert_eq!(next(&mut page).await, beat);
+    say(&mut page, json!({"type": "history"})).await;
+    let no = next(&mut page).await;
+    assert!(no["type"] == "refused" && no["n"].is_null(), "{no}");
+    say(&mut page, text.clone()).await;
+    // The first thing the host gets: what the hub refused never left it.
+    assert_eq!(next(&mut host).await, text);
+    say(&mut host, json!({"type": "typed", "n": 1})).await;
+    assert_eq!(next(&mut page).await, json!({"type": "typed", "n": 1}));
+
+    // Another view of the same host, as after a reconnect: what one view was told holds for no
+    // other. Every kind of input is refused under its number, before the host dials and after.
+    drop((page, host));
+    let inputs = [
+        json!({"type": "text", "text": "ls", "n": 1}),
+        json!({"type": "paste", "text": "ls", "n": 2}),
+        json!({"type": "key", "key": "up", "n": 3}),
+        json!({"type": "send", "text": "ls", "files": [], "n": 4}),
+    ];
+    let refused = async |page: &mut Socket| {
+        for input in &inputs {
+            say(page, input.clone()).await;
+            let no = next(page).await;
+            assert_eq!((&no["type"], &no["n"]), (&json!("refused"), &input["n"]));
+            assert!(no["reason"].is_string(), "{no}");
+        }
+    };
+    let mut page = rig.open(FAR, Some("shared"), None).await.unwrap();
+    assert_eq!(next(&mut page).await["type"], "machine");
+    assert_eq!(next(&mut page).await["type"], "answers");
+    let id = next(&mut control).await["view"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    refused(&mut page).await;
+    let mut host = dial(format!("/host/pane?view={id}")).await;
+    refused(&mut page).await;
+    // The frame is the next the page gets, and nothing reached the host.
+    say(&mut host, frame.clone()).await;
+    assert_eq!(next(&mut page).await, frame);
+    let quiet = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            if let Some(Ok(Ws::Text(t))) = host.next().await {
+                return t;
+            }
+        }
+    });
+    assert!(quiet.await.is_err(), "the host got input");
+
+    // Its token taken away: the view ends and nothing more is passed.
+    let (mut page, mut host) = view(&mut control).await;
+    say(&mut host, json!({"type": "typing", "on": true})).await;
+    for _ in 0..3 {
+        next(&mut page).await;
+    }
+    say(&mut host, json!({"type": "beat", "at": 7})).await;
+    next(&mut page).await;
+    std::fs::write(&tokens, "").unwrap();
+    say(&mut page, text).await;
+    let end = next(&mut page).await;
+    assert_eq!(
+        (&end["type"], &end["final"]),
+        (&json!("gone"), &json!(true))
+    );
+    assert_eq!(next(&mut host).await, Value::Null);
+}
+
+/// The next message that is not a frame: a scroll is said whenever the check finds it.
+async fn said(socket: &mut Socket) -> Value {
+    loop {
+        let v = next(socket).await;
+        if v["type"] != "terminal.frame" {
+            return v;
+        }
+    }
+}
+
+fn methods(rig: &Rig) -> Vec<String> {
+    rig.calls().into_iter().map(|c| c.0).collect()
+}
+
+/// #2500: a pane scrolled back in herdr shows its old screen, and what was typed went unseen.
+#[tokio::test]
+async fn a_pane_scrolled_back_is_said_and_brought_down_before_what_is_typed() {
+    let rig = rig().await;
+    rig.mux.lock().unwrap().scrolled.0 = 1157;
+    let mut socket = rig.open(LEAD, Some("shared"), None).await.unwrap();
+    hello(&mut socket).await;
+    assert_eq!(
+        next(&mut socket).await,
+        json!({"type": "scrolled", "back": true})
+    );
+    assert_eq!(next(&mut socket).await["type"], "terminal.frame");
+    // Only watching never scrolls.
+    tokio::time::sleep(CHECK * 4).await;
+    assert!(rig.calls().is_empty(), "{:?}", rig.calls());
+    say(&mut socket, json!({"type": "text", "text": "a", "n": 1})).await;
+    loop {
+        if said(&mut socket).await == json!({"type": "scrolled", "back": false}) {
+            break;
+        }
+    }
+    assert_eq!(methods(&rig), ["pane.scroll", "pane.send_text"]);
+    assert_eq!(rig.calls()[0].1["offset_from_bottom"], 0);
+    // At the end already: no call of its own for the next key.
+    say(&mut socket, json!({"type": "key", "key": "up", "n": 2})).await;
+    until("the key is written", || rig.calls().len() == 3).await;
+    assert_eq!(methods(&rig)[2], "pane.send_keys");
+
+    // Scrolled at the machine while the view is open, then the composer's message.
+    rig.mux.lock().unwrap().scrolled.0 = 40;
+    loop {
+        if said(&mut socket).await == json!({"type": "scrolled", "back": true}) {
+            break;
+        }
+    }
+    say(&mut socket, json!({"type": "send", "text": "go", "n": 3})).await;
+    until("the message is written", || rig.calls().len() == 6).await;
+    assert_eq!(
+        methods(&rig)[3..],
+        ["pane.scroll", "pane.send_input", "pane.send_text"]
+    );
+}
+
+#[tokio::test]
+async fn a_pane_that_herdr_does_not_scroll_down_is_not_typed_into_unseen() {
+    let rig = rig().await;
+    rig.mux.lock().unwrap().scrolled = (3, true);
+    let mut socket = rig.open(LEAD, Some("shared"), None).await.unwrap();
+    hello(&mut socket).await;
+    assert_eq!(next(&mut socket).await["type"], "scrolled");
+    for (n, input) in [
+        json!({"type": "text", "text": "a"}),
+        json!({"type": "paste", "text": "a"}),
+        json!({"type": "send", "text": "a"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = input;
+        input["n"] = json!(n + 1);
+        say(&mut socket, input).await;
+        let answer = said(&mut socket).await;
+        assert_eq!(answer["type"], "refused", "{answer}");
+        assert_eq!(answer["n"], n + 1);
+    }
+    assert!(
+        methods(&rig).iter().all(|m| m == "pane.scroll"),
+        "{:?}",
+        methods(&rig)
+    );
 }

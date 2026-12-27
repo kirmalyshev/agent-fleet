@@ -244,6 +244,13 @@ impl Host {
     /// What a start of `session` with `record` is made from, its source read again. `Ok(None)`:
     /// it is the coordinator's and the seat is someone's in a chat.
     fn start_of(&self, record: &Record, session: &str) -> Result<Option<Start>, String> {
+        // Asked before `/exit` and before a shell is set up.
+        if let Some(why) = self.cfg.mux.agent_name_problem(short(&record.agent)) {
+            return Err(format!(
+                "{why}. Rename it: agent-fleet rename {} <new-name>",
+                record.agent
+            ));
+        }
         let Some(settings) = record.settings_file() else {
             return Err("its record names no settings file of the fleet".into());
         };

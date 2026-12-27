@@ -1,7 +1,8 @@
 //! The card check of `hook signal` on `Stop` (#1538): a coordinator or a lead whose last message
-//! asks a question, with no card of its own raised or named in the turn and no open card on the
-//! operator's board named in the message, is told to raise one and
-//! the turn goes on. It rides the `Stop` hook every fleet claude already has, so an update of the
+//! leaves the operator a step (`steps`) with no card for it is told to raise one and the turn
+//! goes on. One step is covered by a card of its own raised or named in the turn, or an open card
+//! on the operator's board named in the message. Of several steps each needs its own: named in
+//! its paragraph, or raised in the turn (#2565). It rides the `Stop` hook every fleet claude already has, so an update of the
 //! binary reaches running agents. Once a turn: the retry carries `stop_hook_active`. Silent for
 //! implementers, other programs, subagents and on any error.
 
@@ -13,13 +14,16 @@ use serde_json::{Value, json};
 
 use crate::client::Paths;
 use crate::event::Level;
-use crate::state::State;
+use crate::state::{AskState, State};
+
+mod steps;
+use steps::steps;
 
 /// The cap on one check; past it the turn ends unchecked.
 const BUDGET: Duration = Duration::from_secs(3);
 
 /// What the refused agent reads.
-const REASON: &str = "agent-fleet: your last message asks a question, and this turn raised no card and named no open one. A question to the operator is a card in the same turn: raise it now with `agent-fleet ask <task> \"<question>\" --rule \"<rule>\" --why \"<one sentence>\" --option ... --rec ... --context ...`, then repeat it in chat and say it is on the board. If its card is already open, name the card id (`agent-fleet ask ls`). If your message asks the operator nothing, end the turn again: this check does not repeat.";
+const REASON: &str = "agent-fleet: your last message leaves the operator a step (a question, a `! <command>`, a request to act, an item of what waits for them) that has no card. Each step is a card in the same turn: raise it now with `agent-fleet ask <task> \"<question>\" --rule \"<rule>\" --why \"<one sentence>\" --option ... --rec ... --context ...`, then say it in chat and name the card id beside that step. If its card is already open, name the id there (`agent-fleet ask ls`). If your message asks the operator nothing, end the turn again: this check does not repeat.";
 
 /// The hook's stdout for a `Stop` that must not end the turn, else `None`.
 pub async fn hook(
@@ -35,7 +39,8 @@ pub async fn hook(
         return None;
     }
     let message = v["last_assistant_message"].as_str()?;
-    if !asks_question(message) {
+    let steps = steps(message);
+    if steps.is_empty() {
         return None;
     }
     let transcript = v["transcript_path"].as_str()?;
@@ -49,50 +54,11 @@ pub async fn hook(
         let client = crate::client::Client::new(&url, token, paths.spool());
         let state = client.state().await.ok()?;
         let turn = turn(&std::fs::read_to_string(transcript).ok()?)?;
-        uncarded(&state, &agent, message, &turn)
+        uncarded(&state, &agent, message, &steps, &turn)
             .then(|| json!({ "decision": "block", "reason": REASON }).to_string())
     })
     .await
     .ok()?
-}
-
-/// Whether `message` holds a question of its own: a `?` that ends a word, outside code,
-/// quoted text, quote blocks and links.
-fn asks_question(message: &str) -> bool {
-    let mut fenced = false;
-    message.lines().any(|line| {
-        let line = line.trim_start();
-        if line.starts_with("```") || line.starts_with("~~~") {
-            fenced = !fenced;
-            return false;
-        }
-        if fenced || line.starts_with('>') {
-            return false;
-        }
-        let mut until = None;
-        let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
-            match until {
-                Some(end) if c == end => until = None,
-                Some(_) => {}
-                None => match c {
-                    '`' | '"' => until = Some(c),
-                    '«' => until = Some('»'),
-                    '“' => until = Some('”'),
-                    // A `?` of a URL's query is followed by none of these.
-                    '?' | '？'
-                        if chars
-                            .peek()
-                            .is_none_or(|n| n.is_whitespace() || "*_)]".contains(*n)) =>
-                    {
-                        return true;
-                    }
-                    _ => {}
-                },
-            }
-        }
-        false
-    })
 }
 
 /// The turn a `Stop` ends, as the session's transcript has it.
@@ -137,11 +103,10 @@ fn turn(transcript: &str) -> Option<Turn> {
     None
 }
 
-/// Whether `agent`, a coordinator or a lead, raised no card in `turn` and named none of its open
-/// ones there or in `message`. An open card of another agent on the operator's board counts when
-/// `message` names it, as a coordinator does who passes on a worker's question: the operator reads
-/// the id there (#1461).
-fn uncarded(state: &State, agent: &str, message: &str, turn: &Turn) -> bool {
+/// Whether `agent`, a coordinator or a lead, left one of `steps` without a card. An open card of
+/// another agent on the operator's board counts where it is named, as a coordinator does who
+/// passes on a worker's question: the operator reads the id there (#1461).
+fn uncarded(state: &State, agent: &str, message: &str, steps: &[String], turn: &Turn) -> bool {
     if state
         .roles
         .get(agent)
@@ -149,15 +114,31 @@ fn uncarded(state: &State, agent: &str, message: &str, turn: &Turn) -> bool {
     {
         return false;
     }
-    !state.asks.iter().any(|(id, a)| {
-        let named = message.contains(id.as_str());
-        if a.ask().by == agent {
-            a.ask().since >= turn.start
-                || a.open().is_some() && (named || turn.said.contains(id.as_str()))
-        } else {
-            named && a.open().is_some_and(|ask| ask.addressee.is_none())
-        }
-    })
+    let raised = |a: &AskState| a.ask().by == agent && a.ask().since >= turn.start;
+    // Named to the operator, a card asks them only while it is open and theirs to answer.
+    let shows = |a: &AskState| {
+        raised(a)
+            || a.open()
+                .is_some_and(|ask| ask.by == agent || ask.addressee.is_none())
+    };
+    let names = |text: &str| {
+        state
+            .asks
+            .iter()
+            .any(|(id, a)| text.contains(id.as_str()) && shows(a))
+    };
+    if steps.len() > 1 {
+        let spare = state
+            .asks
+            .iter()
+            .filter(|(id, a)| raised(a) && !steps.iter().any(|step| step.contains(id.as_str())));
+        return steps.iter().filter(|step| !names(step)).count() > spare.count();
+    }
+    !names(message)
+        && !state.asks.iter().any(|(id, a)| {
+            raised(a)
+                || a.ask().by == agent && a.open().is_some() && turn.said.contains(id.as_str())
+        })
 }
 
 #[cfg(test)]

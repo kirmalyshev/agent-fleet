@@ -632,13 +632,19 @@ pub(crate) fn connected(own: &str) -> Result<Vec<std::path::PathBuf>> {
     Ok(all)
 }
 
+/// A folder under `instances/` that is no fleet to ask after: no file of one, or only a drained
+/// spool (#2623). Any other is read, and one that cannot be keeps every tree.
+fn not_an_instance(dir: &std::path::Path) -> bool {
+    worktree::no_fleet_files(&[dir.to_path_buf()]) || client::only_a_drained_spool(dir)
+}
+
 /// The state of each instance on this machine that has a fleet, by name, but the one whose data
 /// dir is `own` (a canonical path).
 pub(crate) async fn other_instances(own: Option<String>) -> Result<Vec<(String, Result<State>)>> {
     let all = Paths::instance_dirs().context("the instances cannot be listed")?;
     let mut out = Vec::new();
     for (name, dir) in all {
-        if own.as_ref() == Some(&dir) || worktree::no_fleet_files(&[dir.clone().into()]) {
+        if own.as_ref() == Some(&dir) || not_an_instance(std::path::Path::new(&dir)) {
             continue;
         }
         let mut cli = Cli::try_parse_from(["agent-fleet", "tui"])?;
@@ -653,6 +659,32 @@ pub(crate) async fn other_instances(own: Option<String>) -> Result<Vec<(String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_drained_spool_is_no_instance() {
+        let dir = |files: &[(&str, &str)]| {
+            let d = tempfile::tempdir().unwrap();
+            for (name, text) in files {
+                std::fs::write(d.path().join(name), text).unwrap();
+            }
+            d
+        };
+        let drained: &[(&str, &str)] =
+            &[("spool.jsonl", ""), ("spool.lock", ""), ("spool.flush", "")];
+        assert!(not_an_instance(dir(drained).path()));
+        for read in [
+            ("spool.jsonl", "{}\n"),
+            ("spool.rejected.jsonl", "{}\n"),
+            ("spool.verdicts.jsonl", "{}\n"),
+            ("hub", "http://127.0.0.1:1"),
+            ("brief.md", ""),
+        ] {
+            let mut files = drained.to_vec();
+            files.retain(|(name, _)| *name != read.0);
+            files.push(read);
+            assert!(!not_an_instance(dir(&files).path()), "{read:?}");
+        }
+    }
 
     #[tokio::test]
     async fn an_ownership_write_is_refused_not_spooled_from_a_replica() {
@@ -713,6 +745,7 @@ mod tests {
                 "task:p/1",
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             )
             .await
@@ -980,6 +1013,7 @@ mod tests {
             "task:p/1",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .await
@@ -1061,6 +1095,7 @@ mod tests {
             "task:p/1",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Canceled,
+                reason: None,
             }),
             Some(first.id.clone()),
         )

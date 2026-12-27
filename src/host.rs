@@ -251,6 +251,8 @@ pub(crate) struct Host {
     /// Sequences herdr reports. Every row of one inventory carries its sequence; a detection
     /// applied after it carries a newer one, so the older list cannot remove it.
     next_report: AtomicU64,
+    /// Whether this host has listed its panes: before that, a pane it does not know may be there.
+    inventoried: std::sync::atomic::AtomicBool,
     /// The last `agent.list` a reader of the fleet's panes took, and when it was asked (#725).
     listed: Mutex<Option<(Instant, Value)>>,
     /// Agents that left their pane since the delivery loop's last pass.
@@ -332,6 +334,8 @@ pub(crate) struct Host {
     pub(crate) reject_rings: Mutex<HashSet<String>>,
     /// Spawns whose adoption answer the hub refused for good: never offered again (#755).
     pub(crate) adopt_refused: Mutex<HashSet<String>>,
+    /// Since when each adoption waits for a retire of its tree to end, so that wait ends too.
+    pub(crate) adopt_waits: Mutex<HashMap<String, DateTime<Utc>>>,
     /// Spawns wait for tmux's unit to have its server, and that has been said.
     pub(crate) awaits_server: std::sync::atomic::AtomicBool,
 }
@@ -694,6 +698,7 @@ impl Host {
             sessions,
             next_epoch: AtomicU64::new(1),
             next_report: AtomicU64::new(1),
+            inventoried: Default::default(),
             listed: Mutex::default(),
             incarnations: Default::default(),
             fs: if cfg!(test) {
@@ -757,6 +762,7 @@ impl Host {
             rejects: Mutex::default(),
             reject_rings: Mutex::default(),
             adopt_refused: Mutex::default(),
+            adopt_waits: Mutex::default(),
             awaits_server: Default::default(),
         }
     }
@@ -1836,6 +1842,11 @@ impl Host {
         if self.cfg.scratch.is_none() {
             self.reap_orphans(state, &procs, &proved, now).await;
             self.stop_scratch_left(view.clone(), &procs).await;
+            let host = self.clone();
+            tokio::spawn(async move {
+                host.settle_held(false, &mut crate::sweep::Report::default())
+                    .await;
+            });
         }
         self.publish_services(serviced, &procs, state).await;
         self.clear_ended(state, &procs, read_at).await;
@@ -2654,6 +2665,46 @@ impl Host {
         );
         if !them.is_empty() {
             tokio::spawn(stop_scratch(view, host, them));
+        }
+    }
+
+    /// #2567: proves and empties the scratch dirs moved aside, and tells each agent's lead once
+    /// what stays. With `again` the ones already said are asked once more.
+    async fn settle_held(&self, again: bool, rep: &mut crate::sweep::Report) {
+        static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let Some(base) = crate::tmpdir::base() else {
+            return;
+        };
+        if !base.join(crate::tmpdir::repos::HELD).is_dir() {
+            return;
+        }
+        // A pass already running sees what this one would.
+        let Ok(_one) = ONE.try_lock() else {
+            return;
+        };
+        let checkouts: Vec<PathBuf> = match self.cfg.checkouts_now() {
+            Ok(c) => c.into_values().collect(),
+            Err(e) => {
+                eprintln!("agent-fleet host: held scratch not looked at: {e:#}");
+                return;
+            }
+        };
+        let tell = crate::sweep::proof::sweep_held(
+            &base,
+            &self.cfg.host,
+            &checkouts,
+            again,
+            crate::sweep::real_probe,
+            crate::sweep::real_pr_head,
+            rep,
+        )
+        .await;
+        for (agent, words) in tell {
+            let repo = self.view().ok().and_then(|v| {
+                crate::state::find_spawn(&v.state, &agent).map(|sp| sp.request.repo.clone())
+            });
+            let repo = repo.unwrap_or_else(|| agent.clone());
+            self.tell_lead(&agent, &repo, None, &words).await;
         }
     }
 
@@ -4256,6 +4307,8 @@ pub(crate) mod tests {
         pub(super) prompt_delay: Mutex<u64>,
         /// `agent.read` answers with an error.
         pub(super) unreadable: Mutex<bool>,
+        /// The same for a read that asks for the styles, alone.
+        pub(super) unstyled: Mutex<bool>,
         /// What `agent.read` shows; a prompt is appended to it when `echo` is set.
         pub(super) screen: Mutex<String>,
         pub(super) echo: Mutex<bool>,
@@ -4384,7 +4437,10 @@ pub(crate) mod tests {
                             let text = fake.screen.lock().unwrap().clone();
                             let delay = *fake.delay.lock().unwrap();
                             tokio::time::sleep(Duration::from_millis(delay)).await;
-                            let answer = if *fake.unreadable.lock().unwrap() {
+                            let styled = req["params"]["format"] == "ansi";
+                            let answer = if *fake.unreadable.lock().unwrap()
+                                || styled && *fake.unstyled.lock().unwrap()
+                            {
                                 format!(
                                     "{}\n",
                                     json!({ "id": req["id"], "error": { "code": "x", "message": ERROR_WORDS } })
@@ -5022,7 +5078,25 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         assert_eq!(sends(), 0);
-        assert_eq!(kinds(), ["CARD", "STALLED"]);
+        // #2566: nobody stands above the coordinator, so the operator is asked, not told into
+        // the chat that is held, and the card stays while it is.
+        assert_eq!(kinds(), ["CARD"]);
+        let held = || {
+            let inbox = host.view().unwrap().state.inbox();
+            let ours = |c: &str| c.starts_with("box:");
+            inbox
+                .iter()
+                .filter(|c| c.ask.cause.as_deref().is_some_and(ours))
+                .count()
+        };
+        assert_eq!(held(), 1);
+        let view = host.view().unwrap();
+        let now = chrono::Utc::now() + chrono::Duration::hours(1);
+        let told = view.state.card_tell(now, "END").map(|m| m.text);
+        assert!(
+            !told.is_some_and(|t| t.contains("are held")),
+            "the coordinator is not told of its own held box"
+        );
 
         *status.lock().unwrap() = "completed";
         let info = json!({ "name": "a", "agent": "claude", "agent_status": "done" });
@@ -5032,6 +5106,15 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
         assert_eq!(sends(), 1, "{:?}", types(&host));
+        // The loop may still be waiting for the card's turn to start: its next pass takes it.
+        for _ in 0..100 {
+            if held() == 0 {
+                break;
+            }
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(held(), 0, "the chat takes tells again");
         let cards = kinds().iter().filter(|k| *k == "CARD").count();
         assert_eq!(cards, 1, "written once");
     }

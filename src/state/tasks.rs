@@ -121,6 +121,9 @@ pub struct Task {
     /// Who wrote its `task.created`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+    /// What the forge last said of its record (#2573); none yet is `open`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<crate::event::TaskRecord>,
 }
 
 /// The owner directly before the newest one (#1586), a release in between or not.
@@ -164,6 +167,9 @@ impl Serialize for Task {
         }
         if let Some(by) = &self.created_by {
             out.serialize_entry("created_by", by)?;
+        }
+        if let Some(record) = &self.record {
+            out.serialize_entry("record", record)?;
         }
         out.serialize_entry("state", &self.state())?;
         out.end()
@@ -265,6 +271,8 @@ struct TaskJson {
     goal: Option<super::goals::TaskGoal>,
     #[serde(default)]
     created_by: Option<String>,
+    #[serde(default)]
+    record: Option<crate::event::TaskRecord>,
 }
 
 impl<'de> Deserialize<'de> for Task {
@@ -291,6 +299,7 @@ impl<'de> Deserialize<'de> for Task {
             before: t.before,
             goal: t.goal,
             created_by: t.created_by,
+            record: t.record,
         })
     }
 }
@@ -470,6 +479,7 @@ pub(crate) fn task_for_test(
         before: None,
         goal: None,
         created_by: None,
+        record: None,
     }
 }
 
@@ -1039,6 +1049,18 @@ impl State {
                                     terminal: Some(e.id.clone()),
                                 })
                             }
+                        } else if d.state == TaskState::Submitted
+                            && (e.re.is_some() || assignment == LEGACY_ASSIGNMENT)
+                        {
+                            // #2576: nobody works on it, so it is work to claim again. It names
+                            // the release's assignment, or a late write of an older one could.
+                            if e.actor.kind == ActorKind::Host
+                                || self.may_write_task(actor, last_owner)
+                            {
+                                Ok(TaskPhase::Queued)
+                            } else {
+                                Err(format!("{actor} did not own the task and is not its lead"))
+                            }
                         } else {
                             Err("an ownerless task has no owner to report progress".into())
                         }
@@ -1250,11 +1272,22 @@ impl State {
             before: None,
             goal: None,
             created_by: None,
+            record: None,
         })
     }
 }
 
 impl State {
+    /// #2573: a task with no link to a record is linked by its id, so under a new one what
+    /// the forge said of the old one no longer stands.
+    pub(super) fn forget_record_by_id(&mut self, id: &str) {
+        if let Some(t) = self.tasks.get_mut(id)
+            && t.url.as_deref().and_then(record_url).is_none()
+        {
+            t.record = None;
+        }
+    }
+
     /// The fold of the events only tasks read: a task's creation, assignment and state, its
     /// dependencies and blockers, and a handoff's task move.
     /// Moved verbatim from `fold_one`, in the order it held them; `fold_one` calls it for these
@@ -1270,7 +1303,11 @@ impl State {
                     if t.title == *id {
                         t.title = d.title.clone();
                     }
-                    t.url = t.url.take().or(d.url.clone());
+                    if t.url.is_none() && d.url.is_some() {
+                        t.url = d.url.clone();
+                        // #2573: the record read before spoke of another link.
+                        t.record = None;
+                    }
                     t.created_by.get_or_insert_with(|| e.actor.id.clone());
                 }
             }
@@ -1338,6 +1375,14 @@ impl State {
             Known::DepAdded(d) => {
                 if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id)) {
                     t.blocked_by.insert(d.on.clone());
+                }
+            }
+            Known::TaskRecord(d) => {
+                // A record of a task nobody wrote of makes none.
+                if let Some(t) = e.task.as_deref().and_then(|id| self.tasks.get_mut(id))
+                    && d.may_follow(t.record.as_ref())
+                {
+                    t.record = Some(d.clone());
                 }
             }
             Known::DepRemoved(d) => {
@@ -1504,6 +1549,7 @@ mod tests {
         s.apply(
             &agent_ev(Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }))
             .into_event(),
         );
@@ -1513,6 +1559,95 @@ mod tests {
             Some("agent:h/s/a"),
             "history kept"
         );
+    }
+
+    /// #2573: what the forge says of a task's record is one value, moved by the table: by date,
+    /// whatever the state, and a task nobody wrote of is not made.
+    #[test]
+    fn a_record_moves_only_as_the_table_lists() {
+        use RecordState::{Completed, NotPlanned, Open};
+        let mut s = State::default();
+        s.apply(&said(Completed, 2));
+        assert!(s.tasks.is_empty(), "a record makes no task");
+        s.apply(&created(None));
+        for (state, day, then) in [
+            // A first `open` is kept with its date: an older close stays out.
+            (Open, 3, (Open, 3)),
+            (Completed, 2, (Open, 3)),
+            (Completed, 4, (Completed, 4)),
+            // The same state, later: a reopening between the two was missed.
+            (Completed, 6, (Completed, 6)),
+            (Open, 5, (Completed, 6)),
+            (NotPlanned, 1, (Completed, 6)),
+            (Completed, 1, (Completed, 6)),
+            (Completed, 6, (Completed, 6)),
+            (Open, 7, (Open, 7)),
+            (NotPlanned, 8, (NotPlanned, 8)),
+        ] {
+            s.apply(&said(state, day));
+            let got = s.tasks["task:p/1"].record.as_ref().map(|r| (r.state, r.at));
+            assert_eq!(got, Some((then.0, date(then.1))), "{state:?} on {day}");
+        }
+        let kept = serde_json::to_value(&s.tasks["task:p/1"]).unwrap();
+        let back: Task = serde_json::from_value(kept.clone()).unwrap();
+        assert_eq!(back, s.tasks["task:p/1"]);
+        // A state file from before the field, or from a binary rolled back to.
+        let mut old = kept;
+        old.as_object_mut().unwrap().remove("record");
+        let old: Task = serde_json::from_value(old).unwrap();
+        assert_eq!(old.record, None);
+    }
+
+    /// #2573: a record stands for the link it was read of.
+    #[test]
+    fn a_changed_link_drops_the_record() {
+        use RecordState::Completed;
+        let url = "https://github.com/o/p/issues/9";
+        let rename = |from: &str, to: &str| {
+            let body = Known::TaskRenamed(crate::event::TaskRenamed {
+                title: None,
+                to: Some(to.into()),
+            });
+            let mut e = agent_ev(body).into_event();
+            e.task = Some(from.into());
+            e
+        };
+        // A link given to a task that had none; the same words again change nothing.
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&created(None));
+        s.apply(&said(Completed, 2));
+        s.apply(&created(Some(url)));
+        assert_eq!(s.tasks["task:p/1"].record, None);
+        s.apply(&said(Completed, 2));
+        s.apply(&created(Some(url)));
+        assert!(s.tasks["task:p/1"].record.is_some());
+        // Linked by its url, a new id leaves it; linked by its id, it does not.
+        s.apply(&rename("task:p/1", "task:p/linked"));
+        assert!(s.tasks["task:p/linked"].record.is_some());
+        let mut s = State::default();
+        s.follows_renames("h");
+        s.apply(&created(None));
+        s.apply(&said(Completed, 2));
+        s.apply(&rename("task:p/1", "task:p/2"));
+        assert_eq!(s.tasks["task:p/2"].record, None);
+    }
+
+    fn date(day: u32) -> DateTime<Utc> {
+        format!("2026-03-{day:02}T00:00:00Z").parse().unwrap()
+    }
+
+    fn said(state: RecordState, day: u32) -> Event {
+        let at = date(day);
+        agent_ev(Known::TaskRecord(TaskRecord { state, at })).into_event()
+    }
+
+    fn created(url: Option<&str>) -> Event {
+        agent_ev(Known::TaskCreated(TaskCreated {
+            title: "one".into(),
+            url: url.map(str::to_string),
+        }))
+        .into_event()
     }
 
     #[test]
@@ -1586,6 +1721,7 @@ mod tests {
             b,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -1608,6 +1744,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -1866,6 +2003,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::InputRequired,
+                reason: None,
             }),
         )
         .re(&assigned.id)
@@ -1992,7 +2130,7 @@ mod tests {
             [
                 "owned/input-required",
                 "orphaned/input-required",
-                "-",
+                "queued",
                 "-",
                 "-",
                 "finished/completed",
@@ -2029,7 +2167,12 @@ mod tests {
         let s = State::default();
         for (row, (phase_name, phase)) in phases.iter().enumerate() {
             for (col, mv) in moves.iter().enumerate() {
-                let state = |state| Known::TaskState(TaskStateChanged { state });
+                let state = |state| {
+                    Known::TaskState(TaskStateChanged {
+                        state,
+                        reason: None,
+                    })
+                };
                 let body = match *mv {
                     "owner-ended" | "owner-ended-bare" => {
                         for strict in [false, true] {
@@ -2089,6 +2232,7 @@ mod tests {
                 Known::TaskUnassigned(TaskUnassigned { reason: None }),
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             ] {
                 let bare = task_ev(owner, body.clone()).into_event();
@@ -2139,6 +2283,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -2197,6 +2342,7 @@ mod tests {
             b,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&assigned.id)
@@ -2229,6 +2375,7 @@ mod tests {
             b,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&assigned.id)
@@ -2248,12 +2395,64 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&assigned.id)
         .into_event();
         let s = State::fold(&[assigned, release, done]);
         assert_eq!(s.tasks["task:p/1"].state(), TaskState::Completed);
+    }
+
+    /// #2576: the one road from a released task back to `submitted`, and who may not take it.
+    #[test]
+    fn a_released_task_goes_back_to_submitted_only_by_a_write_that_names_it() {
+        let (a, b) = ("agent:h/s/a", "agent:h/s/b");
+        let assigned = assign_ev(a, a).into_event();
+        let release = task_ev(a, Known::TaskUnassigned(TaskUnassigned { reason: None }))
+            .re(&assigned.id)
+            .into_event();
+        let released = [assigned.clone(), release];
+        // A release as it was always written folds as it did: the owner is kept.
+        let s = State::fold(&released);
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+        assert_eq!(s.tasks["task:p/1"].owner_or_last_owner(), Some(a));
+
+        let back = |actor: &str, re: &str| {
+            let reason = Some("released".into());
+            let state = TaskState::Submitted;
+            task_ev(actor, Known::TaskState(TaskStateChanged { state, reason }))
+                .re(re)
+                .into_event()
+        };
+        let mut host = back("host:h", &assigned.id);
+        host.actor.kind = ActorKind::Host;
+        assert_eq!(s.refuses_task_event(&host), None);
+        let mut bare = back(a, &assigned.id);
+        bare.re = None;
+        for refused in [back(b, &assigned.id), back(a, "older"), bare] {
+            let s = State::fold(released.iter().chain([&refused]));
+            assert_eq!(s.tasks["task:p/1"].state(), TaskState::Working);
+        }
+
+        // Back in the queue, a late write of the old owner changes nothing.
+        let state = TaskState::Completed;
+        let done = Known::TaskState(TaskStateChanged {
+            state,
+            reason: None,
+        });
+        let late = task_ev(a, done).re(&assigned.id).into_event();
+        let s = State::fold(released.iter().chain([&host, &late]));
+        assert_eq!(s.tasks["task:p/1"].state(), TaskState::Submitted);
+        assert_eq!(s.tasks["task:p/1"].owner_or_last_owner(), None);
+    }
+
+    #[test]
+    fn a_task_state_written_without_a_reason_reads_and_writes_as_it_did() {
+        let old = serde_json::json!({"state": "working"});
+        let d: TaskStateChanged = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(d.reason, None);
+        assert_eq!(serde_json::to_value(&d).unwrap(), old);
     }
 
     #[test]
@@ -2294,6 +2493,7 @@ mod tests {
                 a,
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             )
             .re(re)
@@ -2353,9 +2553,15 @@ mod tests {
         let assigned = assign_ev(a, a).into_event();
         s.apply(&assigned);
         let host_write = |state| {
-            by("host:h", Known::TaskState(TaskStateChanged { state }))
-                .task("task:p/1")
-                .re(&assigned.id)
+            by(
+                "host:h",
+                Known::TaskState(TaskStateChanged {
+                    state,
+                    reason: None,
+                }),
+            )
+            .task("task:p/1")
+            .re(&assigned.id)
         };
         for (state, ok) in [
             (TaskState::Completed, true),
@@ -2390,6 +2596,7 @@ mod tests {
             "host:h",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Canceled,
+                reason: None,
             }),
         )
         .task("task:p/1")
@@ -2412,6 +2619,7 @@ mod tests {
             "host:h",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:p/1")
@@ -2448,6 +2656,7 @@ mod tests {
             "host:h",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .task("task:x/review-fix")
@@ -2476,6 +2685,7 @@ mod tests {
             "host:h",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Canceled,
+                reason: None,
             }),
         )
         .task("task:p/fix")
@@ -2494,6 +2704,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&assigned.id)
@@ -2502,6 +2713,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Working,
+                reason: None,
             }),
         )
         .into_event();
@@ -2509,6 +2721,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Failed,
+                reason: None,
             }),
         )
         .into_event();
@@ -2603,6 +2816,7 @@ mod tests {
             "agent:h/s/a",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .into_event();
@@ -2621,6 +2835,7 @@ mod tests {
             "agent:h/s/a",
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Submitted,
+                reason: None,
             }),
         )
         .into_event();
@@ -2698,10 +2913,13 @@ mod tests {
             }))
             .task("task:p/1")
             .into_event();
-            let ended = agent_ev(Known::TaskState(TaskStateChanged { state }))
-                .task("task:p/1")
-                .re(&assigned.id)
-                .into_event();
+            let ended = agent_ev(Known::TaskState(TaskStateChanged {
+                state,
+                reason: None,
+            }))
+            .task("task:p/1")
+            .re(&assigned.id)
+            .into_event();
             let s = State::fold(&[
                 up_ev(owner),
                 assigned,
@@ -3353,6 +3571,7 @@ mod tests {
                 a,
                 Known::TaskState(TaskStateChanged {
                     state: TaskState::Completed,
+                    reason: None,
                 }),
             )
             .task("task:p/fix")
@@ -3575,6 +3794,7 @@ mod tests {
         s.apply(
             &agent_ev(Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }))
             .into_event(),
         );
@@ -3598,6 +3818,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -3616,6 +3837,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -3653,6 +3875,7 @@ mod tests {
             sweeper,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Canceled,
+                reason: None,
             }),
         )
         .into_event();
@@ -3669,6 +3892,7 @@ mod tests {
             a,
             Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }),
         )
         .re(&first.id)
@@ -3708,12 +3932,14 @@ mod tests {
         s.apply(
             &agent_ev(Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }))
             .into_event(),
         );
         s.apply(
             &agent_ev(Known::TaskState(TaskStateChanged {
                 state: TaskState::Working,
+                reason: None,
             }))
             .into_event(),
         );
@@ -3858,6 +4084,7 @@ mod tests {
         s3.apply(
             &agent_ev(Known::TaskState(TaskStateChanged {
                 state: TaskState::Completed,
+                reason: None,
             }))
             .task("task:app/7")
             .into_event(),

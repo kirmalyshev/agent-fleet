@@ -380,7 +380,7 @@ impl super::Host {
             }
         }
         let held = seat_move::noted(data).and_then(|n| n.old);
-        match crate::rotate::await_exit(sock, pane, held.as_ref()).await {
+        match crate::rotate::await_exit(sock, pane, program, held.as_ref()).await {
             Ok(left) => left.iter().for_each(|l| say(data, l)),
             Err(e) if e.is::<crate::rotate::AtShell>() => {
                 return self.no_successor(seat, &format!("{e:#}")).await;
@@ -432,7 +432,12 @@ impl super::Host {
         let ansi = got
             .ok()
             .and_then(|v| v["read"]["text"].as_str().map(str::to_string));
+        // The list of sessions has a prompt line too, and it reads as a draft: named first.
+        let listed = crate::stuck::screen_of(self, pane)
+            .await
+            .is_some_and(|t| crate::program::screen::session_list(Some(program), &t));
         let why = match ansi.map(|a| crate::program::screen::typed(program, &a)) {
+            _ if listed => Some("its pane shows the program's list of sessions"),
             Some(Some(false)) => None,
             Some(Some(true)) => Some("its prompt line holds an unsent draft"),
             Some(None) => Some("its prompt line is not on the screen (a dialog?)"),
@@ -1195,6 +1200,15 @@ mod tests {
         *fake.screen.lock().unwrap() = prompt_box("half a thought");
         let why = host.hold_exit("w:1", "claude").await.expect("held");
         assert!(why.contains("unsent draft"), "{why}");
+        host.end_old(&seat, "w:1").await.unwrap();
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        // The list of sessions has a prompt line too: it is named, not taken for a draft.
+        let rule = "─".repeat(40);
+        *fake.screen.lock().unwrap() = format!(
+            "  Working\n{rule}\n❯ describe a task for a new session\n{rule}\n  ? for shortcuts"
+        );
+        let why = host.hold_exit("w:1", "claude").await.expect("held");
+        assert!(why.contains("list of sessions"), "{why}");
         host.end_old(&seat, "w:1").await.unwrap();
         assert!(fake.prompts.lock().unwrap().is_empty());
         *fake.screen.lock().unwrap() = prompt_box("");

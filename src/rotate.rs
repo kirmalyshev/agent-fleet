@@ -4,7 +4,9 @@
 
 use crate::mux::Mux;
 pub(crate) use crate::platform::started_exact as process_started;
+use crate::program::screen::session_list;
 use crate::program::start::rotates;
+use crate::stuck::InBox;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -971,6 +973,7 @@ pub async fn finish(
             late,
             steps: None,
             folder: None,
+            tells: None,
         },
     )
     .await
@@ -984,6 +987,8 @@ pub struct FinishWatch<'a> {
     pub steps: Option<&'a tokio::sync::mpsc::UnboundedSender<StepWrite>>,
     /// `[coordinator] cwd`: the replacement starts there.
     pub folder: Option<Folder<'a>>,
+    /// The fleet's tells by id: a doorbell of one left unsent in the box is the fleet's own.
+    pub tells: Option<&'a std::collections::BTreeSet<String>>,
 }
 
 /// One step fact for the rotation file. `OldGone` carries an acknowledgement: the swap may not
@@ -1077,6 +1082,7 @@ async fn tell_step_proved(
 async fn leave(
     sock: &Mux,
     pane: &str,
+    kind: &str,
     held: Option<&Held>,
     w: &Waits,
     late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
@@ -1119,7 +1125,7 @@ async fn leave(
         if !closed
             && screen(sock, pane)
                 .await
-                .is_ok_and(|t| ended::shows_list(&t))
+                .is_ok_and(|t| session_list(Some(kind), &t))
         {
             let Some(held) = held else {
                 bail!(
@@ -1269,8 +1275,13 @@ fn once() -> Waits {
 /// Waits for the session in `pane`, asked to `/exit`, to leave, and answers its exit dialog.
 /// What had to be left of it comes back; [`AtShell`]: it ended, and the pane still shows its
 /// list of sessions.
-pub(crate) async fn await_exit(sock: &Mux, pane: &str, held: Option<&Held>) -> Result<Vec<String>> {
-    leave(sock, pane, held, &once(), None, None).await
+pub(crate) async fn await_exit(
+    sock: &Mux,
+    pane: &str,
+    kind: &str,
+    held: Option<&Held>,
+) -> Result<Vec<String>> {
+    leave(sock, pane, kind, held, &once(), None, None).await
 }
 
 /// Ends the session of `held` that the program moved to the background, its pane only viewing
@@ -1301,10 +1312,12 @@ async fn swap(
         late,
         steps,
         folder,
+        tells,
     } = watch;
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
     let mut resting = false;
+    let mut kind = String::new();
     for _ in 0..REST_TRIES {
         herdr_call(
             sock,
@@ -1316,6 +1329,10 @@ async fn swap(
         let got = herdr_call(sock, "agent.get", json!({ "target": pane })).await?;
         let status = got["agent"]["agent_status"].as_str().unwrap_or_default();
         if matches!(status, "idle" | "done") {
+            got["agent"]["agent"]
+                .as_str()
+                .unwrap_or_default()
+                .clone_into(&mut kind);
             resting = true;
             break;
         }
@@ -1326,6 +1343,16 @@ async fn swap(
     // The turn's end may be an hour after the first check.
     if let Some(folder) = folder {
         folder_reachable(sock, pane, folder.path)
+            .await
+            .context("the old session was not told to exit; it is still the coordinator")?;
+    }
+    // A list of sessions has no input box: nothing is typed there, so there is none to clear.
+    let listed = screen(sock, pane)
+        .await
+        .is_ok_and(|t| session_list(Some(&kind), &t));
+    // A person's unsent words hold everything: nothing is begun yet, so nothing to undo.
+    if !listed {
+        clear_box(sock, pane, &kind, tells)
             .await
             .context("the old session was not told to exit; it is still the coordinator")?;
     }
@@ -1347,6 +1374,14 @@ async fn swap(
         )?,
         None => false,
     };
+    // Only a session proved moved to the background is closed with the list on the screen.
+    if listed && !moved {
+        bail!(
+            "{pane} shows the program's list of its sessions, not an input box; nothing was \
+             typed there and the old session was not told to exit. Open the coordinator's \
+             session there (enter), or close the list, then rotate again"
+        );
+    }
     match held.as_ref().filter(|_| moved) {
         Some(held) => {
             left = ended::finish_off(held, false, w.exit, w.retry)
@@ -1370,7 +1405,7 @@ async fn swap(
             dialog_answered: false,
         },
     );
-    let ended_in_leave = leave(sock, pane, held.as_ref(), w, late, steps).await;
+    let ended_in_leave = leave(sock, pane, &kind, held.as_ref(), w, late, steps).await;
     if let Err(e) = ended_in_leave.map(|more| left.extend(more)) {
         // The old session is proved gone: this one goes to the standing leads as it is.
         if e.is::<AtShell>() {
@@ -1393,20 +1428,7 @@ async fn swap(
         };
         bail!("{e:#}{esc}; the pane's screen ended:\n{tail}");
     }
-    // The pane at its shell is not proof for a program that can move a session away from it.
-    if let Some(held) = &held
-        && ended::ask(held, true) != ended::Answer::Ended
-    {
-        let more = ended::finish_off(held, true, w.exit, w.retry)
-            .await
-            .map_err(|e| {
-                AtShell(format!(
-                    "the old session left {pane}, but its conversation may still run; no new \
-                     session started, so that there are never two: {e:#}. Look with: claude agents"
-                ))
-            })?;
-        left.extend(more);
-    }
+    left.extend(still_ended(held.as_ref(), pane, w).await?);
     if let Err(e) = tell_step_proved(steps, Step::OldGone).await {
         return Err(AtShell(format!(
             "{e:#}; the old session is already gone from {pane}; inspect the pane and the rotation state before starting its replacement"
@@ -1426,6 +1448,8 @@ async fn swap(
         Some(folder) => move_or_say(sock, pane, folder, CD_WAIT.min(w.shell)).await,
         None => None,
     };
+    // Those waits can take minutes, and a session may have begun meanwhile: look once more.
+    left.extend(still_ended(held.as_ref(), pane, w).await?);
     left.extend(held.as_ref().and_then(ended::unseen).map(str::to_string));
     let elsewhere = elsewhere.into_iter().chain(left).collect::<Vec<_>>();
     let elsewhere = (!elsewhere.is_empty()).then(|| elsewhere.join("; "));
@@ -1738,6 +1762,23 @@ fn exit_chosen(screen: &str) -> bool {
     })
 }
 
+/// The pane at its shell is not proof for a program that can move a session away from it: asked
+/// of its records, and what the program moved on is ended. What had to be left comes back.
+async fn still_ended(held: Option<&Held>, pane: &str, w: &Waits) -> Result<Vec<String>> {
+    let Some(held) = held.filter(|h| ended::ask(h, true) != ended::Answer::Ended) else {
+        return Ok(Vec::new());
+    };
+    let left = ended::finish_off(held, true, w.exit, w.retry)
+        .await
+        .map_err(|e| {
+            AtShell(format!(
+                "the old session left {pane}, but its conversation may still run; no new session \
+                 started, so that there are never two: {e:#}. Look with: claude agents"
+            ))
+        })?;
+    Ok(left)
+}
+
 /// Closes a program's list of sessions, back to the pane's shell: `ctrl+c` twice, once more if
 /// the program is still there after `w.retry`.
 async fn close_list(sock: &Mux, pane: &str, w: &Waits) -> Result<()> {
@@ -1763,6 +1804,36 @@ async fn close_list(sock: &Mux, pane: &str, w: &Waits) -> Result<()> {
          coordinator claude --pane {pane}"
     ))
     .into())
+}
+
+/// Makes sure nothing stands in the input box before `/exit` is typed there: a doorbell of the
+/// fleet whose Enter did not land is sent and its turn waited out, anything else is refused.
+async fn clear_box(
+    sock: &Mux,
+    pane: &str,
+    kind: &str,
+    tells: Option<&std::collections::BTreeSet<String>>,
+) -> Result<()> {
+    let text = match crate::stuck::in_box(sock, pane, kind).await? {
+        None => return Ok(()),
+        Some(InBox::SessionList) => bail!("{pane} shows the program's list of sessions"),
+        Some(InBox::Text(text)) => text,
+    };
+    if !crate::tell::our_ring(&text, |id| tells.is_some_and(|t| t.contains(id))) {
+        bail!("its input box holds unsent text in {pane}");
+    }
+    keys(sock, pane, &["enter"]).await?;
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    herdr_call(
+        sock,
+        "agent.wait",
+        json!({ "target": pane, "until": ["idle", "done"], "timeout_ms": 600_000 }),
+    )
+    .await?;
+    if crate::stuck::in_box(sock, pane, kind).await?.is_some() {
+        bail!("a doorbell of the fleet still stands unsent in {pane}");
+    }
+    Ok(())
 }
 
 async fn screen(sock: &Mux, pane: &str) -> Result<String> {
@@ -2683,6 +2754,7 @@ mod tests {
                 late: None,
                 steps: Some(&step_tx),
                 folder: None,
+                tells: None,
             },
         )
         .await
@@ -2990,6 +3062,10 @@ mod tests {
         on_stay: bool,
         /// Whether the dialog is answered.
         answered: Mutex<bool>,
+        /// The program's list of sessions is on the screen.
+        list: bool,
+        /// What stands unsent in the input box until an `enter`.
+        boxed: Mutex<Option<String>>,
         /// `agent.send_keys`, in order.
         keys: Mutex<Vec<String>>,
         /// `agent.rename`, as (target, name).
@@ -3094,8 +3170,23 @@ mod tests {
 
         /// `agent.read`: the dialog verbatim while it is up.
         fn read(&self) -> serde_json::Value {
+            let rule = "─".repeat(20);
+            let boxed = self.boxed.lock().unwrap().clone();
+            if self.list {
+                let list = format!(
+                    "{rule}\n❯ describe a task for a new session\n{rule}\n  ? for shortcuts\n"
+                );
+                return json!({ "read": { "text": list } });
+            }
             let text = match self.dialog_up() {
-                false => "❯ \n".to_string(),
+                false => match boxed {
+                    // The list of sessions, its box empty.
+                    Some(t) if t.contains("Needs input") => {
+                        format!("\x1b[0m{t}\n{rule}\n❯ \n{rule}\n")
+                    }
+                    Some(t) => format!("\x1b[0m{rule}\n❯ {t}\n{rule}\n"),
+                    None => "❯ \n".to_string(),
+                },
                 true if self.on_stay => EXIT_DIALOG
                     .replace("❯ 1.", "  1.")
                     .replace("  3. Stay", "❯ 3. Stay"),
@@ -3103,6 +3194,55 @@ mod tests {
             };
             json!({ "read": { "text": text } })
         }
+    }
+
+    /// #2566: `/exit` is never typed after a person's text; a doorbell of the fleet left
+    /// unsent is sent first.
+    #[tokio::test]
+    async fn exit_is_typed_only_into_an_empty_box() {
+        let ours = "[fleet lead→coordinator] OK r#1: go (ack 01A)";
+        let list = "x\n  Needs input\n  Working\n  Completed";
+        for (boxed, exits) in [("half a thought", false), (list, false), (ours, true)] {
+            let pane = Pane {
+                boxed: Mutex::new(Some(boxed.into())),
+                ..Pane::default()
+            };
+            let (d, fake, sock, start) = rig(pane, 0).await;
+            let backup = rotating_path(d.path());
+            let tells = std::collections::BTreeSet::from(["01A".to_string()]);
+            let watch = FinishWatch {
+                tells: Some(&tells),
+                ..FinishWatch::default()
+            };
+            let done =
+                finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch).await;
+            assert_eq!(done.is_ok(), exits, "{boxed}: {done:?}");
+            let sent: &[&str] = if exits { &["/exit"] } else { &[] };
+            assert_eq!(*fake.prompts.lock().unwrap(), sent, "{boxed}");
+        }
+    }
+
+    /// #2617: what is typed into the list of sessions starts a session of its own.
+    #[tokio::test]
+    async fn nothing_is_typed_into_the_list_of_sessions() {
+        let pane = Pane {
+            list: true,
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig(pane, 0).await;
+        let backup = rotating_path(d.path());
+
+        let why = finish(&sock, "w:1", "coordinator", &start, &backup, &FAST, None)
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{why:#}").contains("list of its sessions"),
+            "{why:#}"
+        );
+        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert!(fake.keys.lock().unwrap().is_empty());
+        assert_eq!(starts(d.path()), 0);
     }
 
     #[tokio::test]
@@ -3409,6 +3549,9 @@ mod tests {
                     "agent.send_keys" => {
                         for k in req["params"]["keys"].as_array().unwrap() {
                             let k = k.as_str().unwrap().to_string();
+                            if k == "enter" {
+                                fake.boxed.lock().unwrap().take();
+                            }
                             if k == "enter" && !fake.deaf {
                                 *fake.answered.lock().unwrap() = true;
                             }
@@ -3652,6 +3795,73 @@ mod tests {
         assert_eq!(starts(d.path()), 0);
     }
 
+    /// The waits between the proof and the start take minutes: a session may begin meanwhile.
+    #[tokio::test]
+    async fn a_session_that_begins_after_the_proof_stops_the_start() {
+        // Both carry the pane's name. `read` ends by itself when its pipe closes.
+        let dir = tempfile::tempdir().unwrap();
+        let records = dir.path().join("claude");
+        std::fs::create_dir_all(records.join("sessions")).unwrap();
+        std::fs::create_dir_all(records.join("daemon")).unwrap();
+        let named = || {
+            let child = std::process::Command::new("sh")
+                .args(["-c", "read _"])
+                .env("CLAUDE_CONFIG_DIR", &records)
+                .env("AGENT_FLEET_AGENT", "test-coordinator")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            Shell(child)
+        };
+        let (shell, late) = (named(), named());
+        let (pid, late_pid) = (shell.0.id(), late.0.id());
+        let now = Utc::now().timestamp_millis();
+        std::fs::write(
+            records.join(format!("sessions/{pid}.json")),
+            json!({ "pid": pid, "sessionId": "s", "startedAt": now }).to_string(),
+        )
+        .unwrap();
+        // macOS may hide the environment of a system program: then there is no record to find.
+        if crate::platform::environ(pid).is_none() {
+            return;
+        }
+        let pane = Pane {
+            shell: Some(shell),
+            ..Pane::default()
+        };
+        let (d, _fake, sock, start) = rig(pane, 0).await;
+        let (tx, mut steps) = tokio::sync::mpsc::unbounded_channel::<StepWrite>();
+        let roster = records.join("daemon/roster.json");
+        tokio::spawn(async move {
+            while let Some((step, done)) = steps.recv().await {
+                if step == Step::OldGone {
+                    let worker = json!({ "sessionId": "late", "replPid": late_pid,
+                        "startedAt": Utc::now().timestamp_millis(),
+                        "dispatch": { "source": "shell" } });
+                    let all = json!({ "proto": 1, "workers": { "late": worker } });
+                    std::fs::write(&roster, all.to_string()).unwrap();
+                }
+                if let Some(done) = done {
+                    let _ = done.send(Ok(()));
+                }
+            }
+        });
+        let watch = FinishWatch {
+            steps: Some(&tx),
+            ..FinishWatch::default()
+        };
+        let backup = rotating_path(d.path());
+
+        let why = finish_watched(&sock, "w:1", "coordinator", &start, &backup, &FAST, watch)
+            .await
+            .unwrap_err();
+
+        assert!(why.is::<AtShell>(), "{why:#}");
+        assert!(format!("{why:#}").contains("claude stop late"), "{why:#}");
+        assert_eq!(starts(d.path()), 0);
+        drop(late);
+    }
+
     #[test]
     fn the_start_command_follows_a_recovery_only_past_old_gone() {
         let said = |at_shell, old_gone| {
@@ -3706,13 +3916,16 @@ mod tests {
 
         let calls = fake.calls.lock().unwrap().clone();
         let rest = ["agent.wait", "agent.get"];
+        // The box is read right before `/exit`, so it is never typed over a person's text.
         assert_eq!(
-            calls[..6],
+            calls[..8],
             [
                 rest[0],
                 rest[1],
                 rest[0],
                 rest[1],
+                "agent.read",
+                "agent.read",
                 "pane.process_info",
                 "agent.prompt"
             ],
@@ -3742,7 +3955,7 @@ mod tests {
         };
         let err = format!(
             "{:#}",
-            leave(&sock, "w:1", None, &waits, None, None)
+            leave(&sock, "w:1", "claude", None, &waits, None, None)
                 .await
                 .unwrap_err()
         );
@@ -3764,7 +3977,7 @@ mod tests {
         };
         let err = tokio::time::timeout(
             Duration::from_secs(5),
-            leave(&sock, "w:1", None, &waits, None, None),
+            leave(&sock, "w:1", "claude", None, &waits, None, None),
         )
         .await
         .expect("no wait on a closed pane")

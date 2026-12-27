@@ -3426,15 +3426,9 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(bin.join("devin"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
-        let db = rusqlite::Connection::open(cli.join("sessions.db")).unwrap();
-        db.execute_batch(
-            "drop table if exists sessions;
-             create table sessions (id text primary key, working_directory text not null,
-               created_at integer not null);",
-        )
-        .unwrap();
+        let db = crate::devin::tests::test_db(&cli);
         db.execute(
-            "insert into sessions values ('cord-bistro', ?1, ?2)",
+            "insert or replace into sessions values ('cord-bistro', ?1, ?2, ?2)",
             rusqlite::params![wt.to_string_lossy(), old.timestamp() + 60],
         )
         .unwrap();
@@ -3492,12 +3486,13 @@ mod tests {
         }
         assert!(!wt.exists(), "{by_lead:?}");
         for _ in 0..1000 {
-            if std::fs::read_to_string(&log).is_ok_and(|s| s.ends_with('\n')) {
+            if std::fs::read_to_string(&log).is_ok_and(|s| s.contains("cord-bistro\n")) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "rm cord-bistro\n");
+        let asked = std::fs::read_to_string(&log).unwrap();
+        assert!(asked.contains("rm --force cord-bistro\n"), "{asked}");
     }
 
     /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree

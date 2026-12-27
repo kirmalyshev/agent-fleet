@@ -80,6 +80,11 @@ impl Table {
         Ok(table)
     }
 
+    /// The list price of a million output tokens of `model`, in dollars.
+    pub fn output_rate(&self, model: &str) -> Option<f64> {
+        Some(self.rows.get(model)?.output)
+    }
+
     /// The prompt size above which `model`'s requests have rates of their own.
     pub fn priced_apart_above(&self, model: &str) -> Option<u64> {
         Some(self.rows.get(model)?.above.as_ref()?.prompt_over)

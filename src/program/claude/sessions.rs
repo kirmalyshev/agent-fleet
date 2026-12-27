@@ -14,7 +14,6 @@ pub(super) const DETACHING: Detaching = Detaching {
     folder,
     held,
     records,
-    lists,
     folder_var: "CLAUDE_CONFIG_DIR",
     stop: "stop",
     remove: "rm",
@@ -46,6 +45,15 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
         Ok(all) => Ok(all.filter_map(|e| Some(e.ok()?.path())).collect()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e).with_context(|| format!("list {}", dir.display())),
+    }
+}
+
+/// Whether `file` is there. Only a clean "no such file" says it is not.
+fn found(file: &Path) -> Result<bool> {
+    match std::fs::metadata(file) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
     }
 }
 
@@ -109,8 +117,12 @@ fn records(folder: &Path) -> Result<Records> {
                     }
                     bail!("{}: {job} names no session", roster.display());
                 };
-                // One that still waits for work has no conversation, and writes nothing.
-                if source == "spare" {
+                // A spare that still waits has no conversation. One that took work keeps the
+                // source `spare`: its job's state is written before its prompt is recorded or
+                // any hook of it runs (measured on 2.1.358).
+                // Not proved: the state came some 3 s after the keys, so words typed within
+                // that time before a look are not seen by it.
+                if source == "spare" && !found(&folder.join("jobs").join(job).join("state.json"))? {
                     out.live.retain(|l| l.session != session);
                     continue;
                 }
@@ -141,8 +153,15 @@ fn records(folder: &Path) -> Result<Records> {
             }
         }
     }
-    // Beside the jobs' folders there are files of its own (`pins.json`).
-    for job in entries(&folder.join("jobs"))?.iter().filter(|j| j.is_dir()) {
+    for job in entries(&folder.join("jobs"))? {
+        // Beside the jobs' folders there are files of its own (`pins.json`).
+        match std::fs::metadata(&job) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => continue,
+            // Removed since the listing (`claude rm`): gone is gone.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", job.display())),
+        }
         let Some(state) = read(&job.join("state.json"))? else {
             continue;
         };
@@ -157,17 +176,4 @@ fn records(folder: &Path) -> Result<Records> {
         }
     }
     Ok(out)
-}
-
-/// The list's own input line at the bottom, with its key hints under it.
-fn lists(screen: &str) -> bool {
-    let bottom: Vec<&str> = screen
-        .lines()
-        .rev()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .take(4)
-        .collect();
-    bottom.contains(&"❯ describe a task for a new session")
-        && bottom.iter().any(|l| l.contains("? for shortcuts"))
 }

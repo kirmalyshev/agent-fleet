@@ -185,13 +185,25 @@ fn a_stranger_without_a_job_is_named_by_its_process() {
     assert!(!why.contains("claude stop 7503"), "{why}");
 }
 
-/// A spare worker waits for work: it is no conversation.
+/// A spare worker that waits for work is no conversation; one that took work stays `spare`.
 #[test]
 fn a_spare_worker_is_no_session() {
     let f = Folder::new();
     f.session(1004, B, "bg", "idle");
     f.roster(&[(B, 1004, "spare", String::new())]);
     assert_eq!(f.records().unwrap().live, Vec::new());
+    f.job(B, None, "none");
+    // An entry that is gone by the time it is looked at, as after `claude rm`.
+    std::os::unix::fs::symlink("gone", f.0.path().join("jobs/removed")).unwrap();
+    let live = f.records().unwrap().live;
+    assert_eq!(live.len(), 1, "a session born in the list: {live:?}");
+    assert_eq!(live[0].job.as_deref(), Some("a01fda05"));
+    // What cannot be told is not "waiting": the job's folder is a file here.
+    // lint-allow(proof): a folder in the temp dir this test made.
+    std::fs::remove_dir_all(f.0.path().join("jobs/a01fda05")).unwrap();
+    std::fs::write(f.0.path().join("jobs/a01fda05"), "").unwrap();
+    assert!(f.records().is_err());
+    assert!(matches!(ask(&f.held(1000), true), Answer::Unknown(_)));
 }
 
 #[test]
@@ -478,25 +490,4 @@ async fn end_names_the_quiet_shells() {
             "{note}"
         );
     }
-}
-
-#[test]
-fn the_list_of_sessions_is_known_by_its_own_lines() {
-    let list = "  Your session moved to the background · enter to open · esc to return\n\
-                \n❯ ✻ hello         ok, done.\n\
-                ────────────────\n\
-                ❯ describe a task for a new session\n\
-                ────────────────\n\
-                \x20 ⏵⏵ auto mode · enter to return · space to reply · ctrl+x to remove · ? for shortcuts\n";
-    assert!(shows_list(list));
-    assert!(shows_list(&list.replace(
-        "⏵⏵ auto mode · enter to return · space to reply · ctrl+x to remove",
-        "session still running · ctrl+x to stop · enter to return"
-    )));
-    let session =
-        "● ok, done.\n────\n❯ \n────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents\n";
-    assert!(!shows_list(session));
-    assert!(!shows_list(&format!(
-        "{list}a line quoted above\n{session}"
-    )));
 }
