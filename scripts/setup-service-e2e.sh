@@ -472,7 +472,15 @@ root rm /home/u/.local/share/agent-fleet/setup.json
 last=$(user 'agent-fleet ps' | grep -o '^agent:[^ ]*after-the-move' | head -1)
 user "agent-fleet retire ${last##*/} --as $coordinator </dev/null" >"$out" 2>&1 ||
   { cat "$out"; fail "the agent was not retired"; }
-for _ in $(seq 120); do windows | grep -qi move || break; sleep 1; done
-! windows | grep -qi move || { user 'agent-fleet ps' || true; fail "the agent is still there"; }
-remove_with_yes
+# The window goes before the retirement is on record, and the record is what `--remove` reads.
+for _ in $(seq 120); do user 'agent-fleet ps' | grep -q after-the-move || break; sleep 1; done
+! user 'agent-fleet ps' | grep -q after-the-move ||
+  { user 'agent-fleet ps'; fail "the agent is still there"; }
+# No coordinator runs since its server ended, so `--remove` has nothing to ask.
+user 'cd repo && agent-fleet setup --remove </dev/null' >"$out" 2>&1 ||
+  { cat "$out"; fail "--remove without a record of the panes failed"; }
+cat "$out"
+for unit in $units; do
+  user "test ! -e .config/systemd/user/$unit.service" || fail "$unit is still there"
+done
 echo "setup-service-e2e: ok"
