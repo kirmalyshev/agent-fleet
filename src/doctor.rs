@@ -1741,15 +1741,25 @@ fn spawned_since(s: &State, agent: &str, since: DateTime<Utc>) -> bool {
         })
 }
 
-/// The intentional hold on an agent's open task: an open blocker, else an unfinished dep.
-/// `None` when no open task of its is held.
-pub fn held(s: &State, id: &str) -> Option<String> {
-    for (tid, t) in &s.tasks {
-        if t.owner() != Some(id) || t.state().is_terminal() {
-            continue;
-        }
-        for b in s.blockers.values() {
-            if b.task.as_deref() == Some(tid) && !s.blocker_answered(id, b) {
+/// One thing that holds an agent on purpose.
+pub enum AgentHold<'a> {
+    /// An open blocker on a task it owns.
+    Blocker {
+        id: &'a str,
+        task: &'a str,
+        b: &'a crate::state::Blocker,
+    },
+    /// A task it owns waits for another that is not finished.
+    Dep { task: &'a str, dep: &'a str },
+    /// Its own `agent-fleet wait`.
+    Wait(&'a crate::state::Blocker),
+}
+
+impl AgentHold<'_> {
+    /// As `ps`, `doctor` and the `HELD` ring say it.
+    pub fn text(&self) -> String {
+        match self {
+            AgentHold::Blocker { b, .. } => {
                 let mut d = format!("held: {}", b.what);
                 if let Some(o) = &b.owner {
                     d += &format!(" · {o}");
@@ -1757,27 +1767,56 @@ pub fn held(s: &State, id: &str) -> Option<String> {
                 if let Some(w) = &b.unblocks_when {
                     d += &format!(" · unblocks {w}");
                 }
-                return Some(d);
+                d
             }
-        }
-        if let Some(dep) = t
-            .blocked_by
-            .iter()
-            .find(|d| s.tasks.get(*d).is_none_or(|dt| !dt.state().is_terminal()))
-        {
-            return Some(format!("held: waits for {dep}"));
+            AgentHold::Dep { dep, .. } => format!("held: waits for {dep}"),
+            AgentHold::Wait(b) => match &b.unblocks_when {
+                Some(w) => format!("held: {} · until {w}", b.what),
+                None => format!("held: {}", b.what),
+            },
         }
     }
-    declared_wait(s, id)
+
+    /// When it was set; a dependency records no such moment.
+    pub fn since(&self) -> Option<DateTime<Utc>> {
+        match self {
+            AgentHold::Blocker { b, .. } | AgentHold::Wait(b) => Some(b.since),
+            AgentHold::Dep { .. } => None,
+        }
+    }
 }
 
-/// An agent's own `agent-fleet wait` ([`State::wait_of`]), as `held` says it.
-pub fn declared_wait(s: &State, id: &str) -> Option<String> {
-    let b = s.wait_of(id)?;
-    Some(match &b.unblocks_when {
-        Some(w) => format!("held: {} · until {w}", b.what),
-        None => format!("held: {}", b.what),
-    })
+/// Every intentional hold on `id`: per open task of its, the open blockers and unfinished deps,
+/// then its own declared wait.
+pub fn holds_of<'a>(s: &'a State, id: &'a str) -> impl Iterator<Item = AgentHold<'a>> {
+    let tasks = s
+        .tasks
+        .iter()
+        .filter(move |(_, t)| t.owner() == Some(id) && !t.state().is_terminal());
+    tasks
+        .flat_map(move |(tid, t)| {
+            let blockers = s
+                .blockers
+                .iter()
+                .filter(move |(_, b)| b.task.as_deref() == Some(tid) && !s.blocker_answered(id, b));
+            let deps = t
+                .blocked_by
+                .iter()
+                .filter(|d| s.tasks.get(*d).is_none_or(|dt| !dt.state().is_terminal()));
+            blockers
+                .map(|(bid, b)| AgentHold::Blocker {
+                    id: bid,
+                    task: tid,
+                    b,
+                })
+                .chain(deps.map(|dep| AgentHold::Dep { task: tid, dep }))
+        })
+        .chain(s.wait_of(id).map(AgentHold::Wait))
+}
+
+/// The intentional hold on an agent: the first of [`holds_of`]. `None` when nothing holds it.
+pub fn held(s: &State, id: &str) -> Option<String> {
+    holds_of(s, id).next().map(|h| h.text())
 }
 
 /// A "~21m" or "ETA 3h" in a hold's scope, as a duration.

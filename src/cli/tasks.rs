@@ -860,8 +860,36 @@ pub(crate) async fn wait(ctx: &Ctx) -> Result<()> {
             Known::BlockerRaised(body),
         ))
         .await?;
+    } else {
+        // The wait is one way of three to be held; say what stays, so it is not a surprise.
+        let mut none = true;
+        for line in crate::doctor::holds_of(&s, &me.id).filter_map(|h| still_held(&h)) {
+            println!("{line}");
+            none = false;
+        }
+        if none {
+            println!("nothing holds you now");
+        }
     }
     Ok(())
+}
+
+/// What `wait --clear` leaves holding its caller, and how that ends. `None` for a wait of its
+/// own, which the clear has just ended.
+fn still_held(h: &crate::doctor::AgentHold<'_>) -> Option<String> {
+    use crate::doctor::AgentHold;
+    match h {
+        AgentHold::Blocker { id, task, b } => Some(format!(
+            "still held: {task}: {} (set by {}, since {}); ends with: agent-fleet unblock {id}",
+            b.what,
+            b.by,
+            b.since.format("%-d %b %H:%MZ")
+        )),
+        AgentHold::Dep { task, dep } => Some(format!(
+            "still held: {task} waits for {dep}; ends when that task does"
+        )),
+        AgentHold::Wait(_) => None,
+    }
 }
 
 pub(crate) async fn unblock(ctx: &Ctx) -> Result<()> {
@@ -1750,6 +1778,43 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2446: `wait --clear` ends the caller's own wait alone, and says what else holds it.
+    #[test]
+    fn wait_clear_says_what_still_holds() {
+        let at = "2026-12-27T07:46:00Z".parse().unwrap();
+        let blocker = crate::state::Blocker {
+            task: Some("task:r/1".into()),
+            what: "tree not closed".into(),
+            owner: None,
+            unblocks_when: None,
+            wake_at: None,
+            pid: None,
+            started: None,
+            by: "agent:h/s/a".into(),
+            since: at,
+        };
+        let say = |h| super::still_held(&h);
+        assert_eq!(
+            say(crate::doctor::AgentHold::Blocker {
+                id: "01B",
+                task: "task:r/1",
+                b: &blocker
+            })
+            .unwrap(),
+            "still held: task:r/1: tree not closed (set by agent:h/s/a, since 27 Dec 07:46Z); \
+             ends with: agent-fleet unblock 01B"
+        );
+        assert!(
+            say(crate::doctor::AgentHold::Dep {
+                task: "task:r/1",
+                dep: "task:r/2"
+            })
+            .unwrap()
+            .contains("waits for task:r/2")
+        );
+        assert_eq!(say(crate::doctor::AgentHold::Wait(&blocker)), None);
+    }
 
     #[test]
     fn the_way_on_from_a_refused_chat_answer_names_a_named_fleet() {
